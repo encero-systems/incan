@@ -1,10 +1,12 @@
 """Retain qualified driver-unit identities and dependency scans without admitting them for reuse."""
 
 from std.encoding.hex import hexlify
+from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
-from release_support import digest, tree_bytes, tree_digest, write_json
+from release_helpers import manifest_string, read_json
+from release_support import append_bytes, digest, tree_bytes, tree_digest, write_json
 
 
 pub model DriverEvidence:
@@ -14,7 +16,14 @@ pub model DriverEvidence:
     pub directory: Path
     pub units: int
     pub bytes: int
+    pub manifest_member: str
+    pub manifest_sha256: str
 
+    pub def receipt_reference(self) -> JsonValue:
+        """Name the retained diagnostic manifest by its release-relative path and content digest."""
+        return JsonValue.object(
+            {"manifest": JsonValue.string(self.manifest_member), "sha256": JsonValue.string(self.manifest_sha256)},
+        )
 
 pub model DriverQualification:
     """The exact compiler, complete sysroot and selected SDK identities that qualify driver evidence."""
@@ -38,8 +47,29 @@ pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) 
     )
 
 
+pub def retain_driver_build_evidence(
+    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path,
+) -> Result[DriverEvidence, str]:
+    """Retain the selected build's diagnostics under its compiler and sysroot identities before cleanup."""
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    mut sysroot_text = manifest_string(manifest, "sysroot")?
+    if not sysroot_text.startswith("/"):
+        sysroot_text = toolchain.joinpath(sysroot_text).0
+    sysroot = Path(sysroot_text)
+    sdk = get_or("SDKROOT", "")
+    mut sdk_settings = Path("")
+    if sdk != "":
+        sdk_settings = Path(sdk).joinpath("SDKSettings.json")
+    target = source.joinpath("loaves/toolchain/incan-rustc-driver/target/incan/rust/release")
+    retained = retain_driver_evidence(target, executable, companion, output, sysroot.joinpath("bin/rustc"), sysroot, sdk_settings)?
+    append_bytes(output.joinpath("timings.tsv"), "driver-unit-evidence", retained.bytes)?
+    return Ok(retained)
+
+
 pub def retain_driver_evidence(
     target: Path,
+    executable: Path,
+    companion: Path,
     output: Path,
     compiler: Path,
     sysroot: Path,
@@ -50,10 +80,12 @@ pub def retain_driver_evidence(
 
     1. Key the evidence by the exact compiler executable, complete sysroot and selected SDK settings.
     2. Copy each library's dependency scan and portable native-input proof while recording its published identity.
-    3. Retain the location-bound driver binary's scan with its explicit identity refusal, never as reusable evidence.
+    3. Retain the placed driver and linker scans and their selected producer identities when recorded.
     """
     qualification = driver_qualification(compiler, sysroot, sdk_settings)?
-    directory = output.joinpath("driver-units").joinpath(qualification.identity)
+    manifest_member = f"driver-units/{qualification.identity}/manifest.json"
+    manifest = output.joinpath(manifest_member)
+    directory = manifest.parent()
     directory.mkdir(true, true).map_err((error) => error.message())?
 
     mut units: list[JsonValue] = []
@@ -64,17 +96,23 @@ pub def retain_driver_evidence(
     if len(units) == 0:
         return Err(f"driver build retained no Rust library dependency scans: {target.0}")
 
-    binary = retain_driver_binary(target, directory)?
+    binary = retain_binary_evidence(executable, directory)?
+    linker = retain_binary_evidence(companion, directory)?
     write_json(
-        directory.joinpath("manifest.json"),
+        manifest,
         JsonValue.object(
             {"schema": JsonValue.string("incan.release-driver-units/1"), "qualification": qualification_json(
                 qualification,
-            ), "units": JsonValue.array(units), "binary": binary},
+            ), "units": JsonValue.array(units), "binary": binary, "companion": linker},
         ),
     )?
     bytes = tree_bytes(directory)?
-    return Ok(DriverEvidence(identity=qualification.identity, directory=directory, units=len(units), bytes=bytes))
+    return Ok(
+        DriverEvidence(
+            identity=qualification.identity, directory=directory, units=len(units), bytes=bytes,
+            manifest_member=manifest_member, manifest_sha256=digest(manifest)?,
+        ),
+    )
 
 
 def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
@@ -119,23 +157,84 @@ def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
     )
 
 
-def retain_driver_binary(target: Path, evidence: Path) -> Result[JsonValue, str]:
-    """Retain the driver binary's dependency scan while declaring why it has no portable unit identity."""
-    source = target.joinpath("bin/incan-rustc-driver.d")
-    if not source.is_file():
-        return Err(f"driver binary dependency scan is absent: {source.0}")
+pub def verify_driver_binary(binary: Path) -> Result[None, str]:
+    """Verify the selected executable and dep-info before taking a fixed-point snapshot."""
+    scan = dependency_scan(binary)
+    _ = driver_binary_unit(binary, scan, digest(binary)?, digest(scan)?)?
+    return Ok(None)
+
+
+def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, str]:
+    """Retain the selected executable's scan and verify both of its placed payloads."""
+    scan = dependency_scan(binary)
+    binary_digest = digest(binary)?
+    scan_bytes = scan.read_bytes().map_err((error) => error.message())?
+    scan_digest = hexlify(sha256.digest(scan_bytes))
+    mut identity = JsonValue.null()
+    mut refusal = JsonValue.string("builder did not record a binary unit identity")
+    if let Some(selected) = driver_binary_unit(binary, scan, binary_digest, scan_digest)?:
+        identity = JsonValue.string(selected)
+        refusal = JsonValue.null()
     destination = evidence.joinpath("binary")
     destination.mkdir(true, true).map_err((error) => error.message())?
-    _ = source.copy(destination.joinpath("incan-rustc-driver.d"), true, true).map_err((error) => error.message())?
+    scan_name = f"{binary.name()}.d"
+    destination.joinpath(scan_name).write_bytes(scan_bytes).map_err((error) => error.message())?
     return Ok(
         JsonValue.object(
-            {"unit": JsonValue.string("incan-rustc-driver"), "unit_identity": JsonValue.null(), "identity_refusal": JsonValue.string(
-                "absolute runtime search path",
-            ), "dependency_scan": JsonValue.string("binary/incan-rustc-driver.d"), "dependency_sha256": JsonValue.string(
-                digest(source)?,
-            )},
+            {
+                "unit": JsonValue.string(binary.name()),
+                "unit_identity": identity,
+                "identity_refusal": refusal,
+                "executable_sha256": JsonValue.string(binary_digest),
+                "dependency_scan": JsonValue.string(f"binary/{scan_name}"),
+                "dependency_sha256": JsonValue.string(scan_digest),
+            },
         ),
     )
+
+
+def dependency_scan(binary: Path) -> Path:
+    """Name the dep-info member that Oven publishes alongside a Rust binary."""
+    return Path(f"{binary.0}.d")
+
+
+def driver_binary_unit(binary: Path, scan: Path, binary_digest: str, scan_digest: str) -> Result[Option[str], str]:
+    """Require matching publication records for both members when either member has a record."""
+    binary_record = Path(f"{binary.0}.oven-unit")
+    scan_record = Path(f"{scan.0}.oven-unit")
+    if not publication_exists(binary_record)? and not publication_exists(scan_record)?:
+        return Ok(None)
+    selected = recorded_binary_unit(binary_record, binary_digest)?
+    if recorded_binary_unit(scan_record, scan_digest)? != selected:
+        return Err(f"driver executable and dependency scan name different units: {binary.0}")
+    return Ok(Some(selected))
+
+
+def publication_exists(record: Path) -> Result[bool, str]:
+    """Detect a record even when a symbolic link is dangling, and keep host errors distinct from absence."""
+    if record.is_symlink():
+        return Ok(true)
+    return record.try_exists().map_err((error) => error.message())
+
+
+def recorded_binary_unit(record: Path, expected_digest: str) -> Result[str, str]:
+    """Read one ordinary Oven publication and require its exact payload digest."""
+    if record.is_symlink() or not record.is_file():
+        return Err(f"driver binary unit record must be a regular file: {record.0}")
+    text = record.read_text("utf-8", "strict").map_err((error) => error.message())?
+    document = JsonValue.parse(text).map_err((error) => error.message())?
+    schema = document.require("schema").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if schema != "incan.oven.unit-publication/1":
+        return Err(f"unsupported driver binary unit record: {record.0}")
+    payload = document.require("payload").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if payload != expected_digest:
+        return Err(f"driver binary unit payload digest disagrees: {record.0}")
+    refusal = document.require("refusal").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if refusal != "":
+        return Err(f"driver binary unit record was refused: {record.0}")
+    identity = document.require("unit").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    require_identity(identity, record)?
+    return Ok(identity)
 
 
 def qualification_json(qualification: DriverQualification) -> JsonValue:

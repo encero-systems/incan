@@ -4,19 +4,22 @@ from rust::std::process import Command
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
-from std.hash import file_digest, sha256
+from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.unit_admission import decode_unit_admission
 from native_build import NativeContext, build_support_tool, runtime_root, share_seed_generations
 from relink_driver import (
     install_driver,
+    paired_driver_suffix,
     prepare_compiler_home,
     readmit,
     refresh_compiler_home,
+    release_seed_manifest,
+    selected_driver_build,
     withdraw_installed_providers,
 )
-from release_support import TOOLCHAIN_DIRECTORY
+from release_support import TOOLCHAIN_DIRECTORY, digest
 
 # The fields of an installed manifest every compiler home needs, before its registry fields.
 const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
@@ -113,6 +116,61 @@ def test_standard_provider_refresh_rebinds_and_readmits_the_compiler_home() -> R
     root = installed.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY + "/native")
     assert root.joinpath("final").0 in compiler_text, compiler_text
     assert root.joinpath("seed").0 not in compiler_text, compiler_text
+    require_moved_compiler_runtime(temporary.path().resolve().map_err((error) => error.message())?, builder, requests)?
+    return Ok(None)
+
+
+def require_moved_compiler_runtime(scratch: Path, builder: Path, requests: Path) -> Result[None, str]:
+    """Rebind a moved compiler home and retry admission while keeping the same-content prior root."""
+    home = scratch.joinpath("retained-home")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    compiler = home.joinpath("compiler-build")
+    cache = Path("cache/installed-rust")
+    member = cache.joinpath("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sysroot")
+    original = home.joinpath(member.0)
+    original.mkdir(true, true).map_err((error) => error.message())?
+    original.joinpath("state").write_bytes(b"immutable runtime").map_err((error) => error.message())?
+    toolchain.joinpath("registry").mkdir(true, true).map_err((error) => error.message())?
+    # An absolute driver keeps the copied compiler manifest bytes identical across the move.
+    write_manifest(toolchain, "{\"driver\":\"/immutable/driver\",\"sysroot\":\"sysroot\",\"externs\":[]}")?
+    toolchain.joinpath("sysroot").symlink_to(Path("../../").joinpath(member.0)).map_err((error) => error.message())?
+    refresh_compiler_home(builder.0, home, compiler, [], true)?
+    source_alias = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("sysroot")
+    assert manifest_path(source_alias.parent(), "sysroot")? == source_alias.0
+    assert source_alias.resolve().map_err((error) => error.message())?.0 == original.0
+
+    moved_home = scratch.joinpath("moved-retained-home")
+    _ = home.copy(moved_home, false, true).map_err((error) => error.message())?
+    moved_compiler = moved_home.joinpath("compiler-build")
+    moved_alias = moved_compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("sysroot")
+    assert moved_alias.resolve().map_err((error) => error.message())?.0 == original.0
+    missing_builder = scratch.joinpath("missing-builder")
+    match refresh_compiler_home(missing_builder.0, moved_home, moved_compiler, [], true):
+        Err(reason) => assert reason.contains(f"cannot run {missing_builder.0}:"), reason
+        Ok(_) => return Err("the missing builder must leave the changed runtime awaiting admission")
+    assert moved_alias.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(member.0).0
+    copied_cache = moved_compiler.joinpath(cache.0)
+    assert copied_cache.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(cache.0).0
+    copied_registry = moved_alias.parent().joinpath("registry")
+    moved_registry = moved_home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("registry")
+    assert copied_registry.resolve().map_err((error) => error.message())?.0 == moved_registry.0
+    assert source_alias.resolve().map_err((error) => error.message())?.0 == original.0
+    assert original.joinpath("state").read_bytes().map_err((error) => error.message())? == b"immutable runtime"
+
+    before = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
+    refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
+    after = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    request = f"{moved_compiler.0} --internal-readmit\n"
+    assert after == before + request, after
+
+    # Restoring the cache link re-establishes admission even when the alias and manifest already select this root.
+    copied_cache.unlink().map_err((error) => error.message())?
+    refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
+    refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
+    repaired = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    assert repaired == after + request, repaired
+    assert moved_alias.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(member.0).0
     return Ok(None)
 
 
@@ -192,7 +250,7 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     installed_text = get_or("INCAN_HOME", "")
     if installed_text == "":
         return Err("INCAN_HOME is required for the real compiler-home readmission regression")
-    installed = Path(installed_text)
+    installed = Path(installed_text).resolve().map_err((error) => error.message())?
     builder = installed.joinpath("bin/incan")
     if not builder.is_file():
         return Err(f"installed builder is missing: {builder.0}")
@@ -216,7 +274,14 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     if len(components) < 3 or not components[2].startswith("sha256-"):
         return Err(f"registry extern has no entry identity: {selected}")
     identity = "sha256:" + components[2][len("sha256-"):]
-    # 2. This is the production readmission boundary, not a command-recording stub.
+    # 2. The production reader authenticates the sibling alias as part of the compiler home's admission.
+    installed_toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    installed_sysroot = installed_toolchain.joinpath("sysroot")
+    if installed_sysroot.is_symlink() and manifest_path(installed_toolchain, "sysroot")? == installed_sysroot.0:
+        sysroot = manifest_path(toolchain, "sysroot")?
+        assert sysroot == toolchain.joinpath("sysroot").0
+        original = installed_sysroot.resolve().map_err((error) => error.message())?
+        assert Path(sysroot).resolve().map_err((error) => error.message())?.0 == original.0
     readmit(builder.0, compiler, [])?
     physical = artifact.resolve().map_err((error) => error.message())?
     assert physical.0 != artifact.0
@@ -279,6 +344,47 @@ def test_the_compiler_home_reads_a_release_candidates_registry_where_the_candida
     search = manifest.require("search").and_then((value) => value.expect_array()).map_err((error) => error.message())?
     registry_search = search[0].expect_str().map_err((error) => error.message())?
     assert registry_search == named.joinpath("registry/entries/sha256-a/artifacts").0, registry_search
+    require_release_seed_runtime(temporary.path().resolve().map_err((error) => error.message())?)?
+    return Ok(None)
+
+
+def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
+    """Preserve the source runtime while a release and its compiler home bind their own aliases."""
+    root = scratch.joinpath("cache/release-rust")
+        .joinpath("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/toolchains/runtime")
+    root.mkdir(true, true).map_err((error) => error.message())?
+    seed = scratch.joinpath("retained-seed").joinpath(TOOLCHAIN_DIRECTORY)
+    seed.mkdir(true, true).map_err((error) => error.message())?
+    seed.joinpath("sysroot").symlink_to(root).map_err((error) => error.message())?
+    raw = MANIFEST_HEAD + "\"search\":[]}"
+    manifest = JsonValue.parse(raw).map_err((error) => error.message())?
+    candidate_home = scratch.joinpath("retained-candidate")
+    candidate = candidate_home.joinpath(TOOLCHAIN_DIRECTORY)
+    candidate.mkdir(true, true).map_err((error) => error.message())?
+    write_manifest(candidate, release_seed_manifest(manifest, seed, candidate)?)?
+    candidate_alias = candidate.joinpath("sysroot")
+    assert manifest_path(candidate, "sysroot")? == candidate_alias.0
+    assert candidate_alias.resolve().map_err((error) => error.message())?.0 == root.0
+    assert manifest_path(candidate, "driver")? == seed.joinpath("bin/incan-rustc-driver-a").0
+
+    compiler = candidate_home.joinpath("compiler-build")
+    assert prepare_compiler_home(candidate_home, compiler)?
+    compiler_toolchain = compiler.joinpath(TOOLCHAIN_DIRECTORY)
+    compiler_alias = compiler_toolchain.joinpath("sysroot")
+    assert manifest_path(compiler_toolchain, "sysroot")? == compiler_alias.0
+    assert compiler_alias.resolve().map_err((error) => error.message())?.0 == root.0
+    assert seed.joinpath("sysroot").resolve().map_err((error) => error.message())?.0 == root.0
+
+    configured = scratch.joinpath("configured-runtime")
+    configured.mkdir(true, true).map_err((error) => error.message())?
+    mut fields = JsonValue.parse(raw)
+        .and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    fields["sysroot"] = JsonValue.string(configured.0)
+    other_candidate = scratch.joinpath("configured-candidate").joinpath(TOOLCHAIN_DIRECTORY)
+    other_candidate.mkdir(true, true).map_err((error) => error.message())?
+    write_manifest(other_candidate, release_seed_manifest(JsonValue.object(fields), seed, other_candidate)?)?
+    assert manifest_path(other_candidate, "sysroot")? == configured.0
+    assert other_candidate.joinpath("sysroot").resolve().map_err((error) => error.message())?.0 == configured.0
     return Ok(None)
 
 
@@ -340,11 +446,21 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
         .map_err((error) => error.message())?
     built = temporary.path().joinpath("incan-rustc-driver")
     built.write_bytes(b"driver").map_err((error) => error.message())?
-    digest = hexlify(file_digest(built, "sha256").map_err((error) => error.message())?)
-    name = f"incan-rustc-driver-{digest[:12]}"
-    # The standard ABI cache already exists, so the stub driver is never run.
-    toolchain.joinpath(f"rust-abi/std-{name}.rustabi").write_bytes(b"abi").map_err((error) => error.message())?
-    _ = install_driver(toolchain, built, "sysroot")?
+    driver_digest = digest(built)?
+    linker = temporary.path().joinpath("separate-view/incan-link")
+    linker.parent().mkdir(true, true).map_err((error) => error.message())?
+    linker.write_bytes(b"linker").map_err((error) => error.message())?
+    reported = f"binary: {built.0}\nbinary: {linker.0}\n"
+    selected = selected_driver_build(reported)?
+    assert selected.executable.0 == built.0
+    assert selected.companion.0 == linker.0
+    match selected_driver_build(reported + f"binary: {built.0}\n"):
+        Ok(_) => return Err("driver build selected one of two reported drivers")
+        Err(reason) => assert "must report one" in reason, reason
+    suffix = paired_driver_suffix(driver_digest, digest(linker)?)
+    name = f"incan-rustc-driver-{suffix}"
+    sysroot = fixture_sysroot(toolchain)?
+    _ = install_driver(toolchain, selected.executable, selected.companion, sysroot.0, fixture_standard_abi)?
     text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
     manifest = JsonValue.parse(text).map_err((error) => error.message())?
     driver = manifest.require("driver").and_then((value) => value.expect_str()).map_err((error) => error.message())?
@@ -355,7 +471,8 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
         .map_err((error) => error.message())?
     assert len(caches) == 1
     cache = caches[0].expect_str().map_err((error) => error.message())?
-    assert cache == f"rust-abi/std-{name}.rustabi", cache
+    abi_digest = hexlify(sha256.digest(b"abi"))
+    assert cache == f"rust-abi/std-{abi_digest}.rustabi", cache
     return Ok(None)
 
 
@@ -378,13 +495,10 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
         .map_err((error) => error.message())?
     built = temporary.path().joinpath("incan-rustc-driver")
     built.write_bytes(b"driver").map_err((error) => error.message())?
-    digest = hexlify(file_digest(built, "sha256").map_err((error) => error.message())?)
-    # The standard ABI cache already exists, so the stub driver is never run.
-    toolchain
-        .joinpath(f"rust-abi/std-incan-rustc-driver-{digest[:12]}.rustabi")
-        .write_bytes(b"abi")
-        .map_err((error) => error.message())?
-    _ = install_driver(toolchain, built, "sysroot")?
+    linker = built.parent().joinpath("incan-link")
+    linker.write_bytes(b"linker").map_err((error) => error.message())?
+    sysroot = fixture_sysroot(toolchain)?
+    _ = install_driver(toolchain, built, linker, sysroot.0, fixture_standard_abi)?
     text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
     manifest = JsonValue.parse(text).map_err((error) => error.message())?
     assert manifest.get("compiler_records") == None, text
@@ -480,34 +594,121 @@ def executable(path: Path, text: str) -> Result[None, str]:
 
 
 def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_one() -> Result[None, str]:
-    """
-    The development linker built beside the driver is installed beside it under the driver's digest, where the driver
-    looks for it, and the linker an earlier relinked driver shipped is removed with that driver.
-    """
+    """Select the current pair and sysroot ABI, preserving earlier files and refusing conflicting bytes."""
     temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
     toolchain.joinpath("rust-abi").mkdir(true, true).map_err((error) => error.message())?
     toolchain.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("bin/incan-rustc-driver-a").write_bytes(b"earlier").map_err((error) => error.message())?
-    toolchain.joinpath("bin/incan-link-a").write_bytes(b"earlier linker").map_err((error) => error.message())?
-    toolchain
-        .joinpath("toolchain.json")
-        .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}")
-        .map_err((error) => error.message())?
+    earlier = toolchain.joinpath("bin/incan-rustc-driver-a")
+    earlier_linker = toolchain.joinpath("bin/incan-link-a")
+    earlier.write_bytes(b"old driver").map_err((error) => error.message())?
+    earlier_linker.write_bytes(b"old linker").map_err((error) => error.message())?
+    manifest = toolchain.joinpath("toolchain.json")
+    original = b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"
+    manifest.write_bytes(original).map_err((error) => error.message())?
     built = temporary.path().joinpath("incan-rustc-driver")
     built.write_bytes(b"driver").map_err((error) => error.message())?
-    temporary.path().joinpath("incan-link").write_bytes(b"linker").map_err((error) => error.message())?
-    digest = hexlify(file_digest(built, "sha256").map_err((error) => error.message())?)
-    toolchain
-        .joinpath(f"rust-abi/std-incan-rustc-driver-{digest[:12]}.rustabi")
-        .write_bytes(b"abi")
-        .map_err((error) => error.message())?
-    _ = install_driver(toolchain, built, "sysroot")?
-    installed = toolchain.joinpath(f"bin/incan-link-{digest[:12]}")
-    assert installed.read_bytes().map_err((error) => error.message())? == b"linker"
-    assert not toolchain.joinpath("bin/incan-link-a").exists(), "the earlier driver's linker stayed installed"
-    assert not toolchain.joinpath("bin/incan-rustc-driver-a").exists()
+    source_linker = built.parent().joinpath("incan-link")
+    driver_digest = digest(built)?
+    sysroot = fixture_sysroot(toolchain)?
+
+    # 1. Refuse an incomplete pair, then reuse a complete pair at its installed pathname.
+    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+        Ok(_) => assert false, "installed a driver with no built companion"
+        Err(message) => assert "needs a built companion" in message, message
+    assert manifest.read_bytes().map_err((error) => error.message())? == original
+    source_linker.write_bytes(b"first linker").map_err((error) => error.message())?
+    first_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
+    alias = temporary.path().joinpath("rust-sysroot-alias")
+    alias.symlink_to(sysroot).map_err((error) => error.message())?
+    first = install_driver(toolchain, built, source_linker, alias.0, fixture_standard_abi)?
+    assert first.name() == f"incan-rustc-driver-{first_suffix}"
+    first_abi = selected_abi(toolchain)?
+    first_manifest = manifest.read_bytes().map_err((error) => error.message())?
+    same = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    assert same.0 == first.0
+    assert selected_abi(toolchain)?.0 == first_abi.0
+    assert manifest.read_bytes().map_err((error) => error.message())? == first_manifest
+
+    # 2. Changed metadata at the same sysroot path selects another ABI with the same driver and companion.
+    metadata = sysroot.joinpath("fixture.abi")
+    metadata.write_bytes(b"changed abi").map_err((error) => error.message())?
+    changed = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    assert changed.0 == first.0
+    changed_abi = selected_abi(toolchain)?
+    assert changed_abi.0 != first_abi.0
+    assert first_abi.read_bytes().map_err((error) => error.message())? == b"abi"
+    assert changed_abi.read_bytes().map_err((error) => error.message())? == b"changed abi"
+
+    # 3. A changed companion selects a fresh pair while retaining the identical ABI.
+    source_linker.write_bytes(b"second linker").map_err((error) => error.message())?
+    second_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
+    second = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
+    assert second.0 != first.0
+    assert second.name() == f"incan-rustc-driver-{second_suffix}"
+    assert selected_abi(toolchain)?.0 == changed_abi.0
+    before = manifest.read_bytes().map_err((error) => error.message())?
+    selected = JsonValue.parse(manifest.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err(
+        (error) => error.message(),
+    )?
+    relative = selected.require("driver").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    assert relative == f"bin/{second.name()}", relative
+
+    # 4. Neither a wrong ABI nor a wrong companion at a generation path changes the current manifest.
+    metadata.write_bytes(b"third abi").map_err((error) => error.message())?
+    third_abi_digest = hexlify(sha256.digest(b"third abi"))
+    abi_conflict = toolchain.joinpath(f"rust-abi/std-{third_abi_digest}.rustabi")
+    abi_conflict.write_bytes(b"wrong abi").map_err((error) => error.message())?
+    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+        Ok(_) => assert false, "selected an ABI with the wrong digest"
+        Err(message) => assert "ABI conflicts" in message, message
+    assert manifest.read_bytes().map_err((error) => error.message())? == before
+    assert abi_conflict.read_bytes().map_err((error) => error.message())? == b"wrong abi"
+    source_linker.write_bytes(b"third linker").map_err((error) => error.message())?
+    conflict_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
+    conflict = toolchain.joinpath(f"bin/incan-link-{conflict_suffix}")
+    conflict.write_bytes(b"conflicting bytes").map_err((error) => error.message())?
+    match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
+        Ok(_) => assert false, "installed an immutable generation despite a conflicting development linker"
+        Err(message) => assert "development linker generation conflicts" in message, message
+    assert manifest.read_bytes().map_err((error) => error.message())? == before
+    assert not toolchain.joinpath(f"bin/incan-rustc-driver-{conflict_suffix}").exists()
+    assert conflict.read_bytes().map_err((error) => error.message())? == b"conflicting bytes"
+    assert first.read_bytes().map_err((error) => error.message())? == b"driver"
+    assert second.read_bytes().map_err((error) => error.message())? == b"driver"
+    first_linker = toolchain.joinpath(f"bin/incan-link-{first_suffix}")
+    second_linker = toolchain.joinpath(f"bin/incan-link-{second_suffix}")
+    assert first_linker.read_bytes().map_err((error) => error.message())? == b"first linker"
+    assert second_linker.read_bytes().map_err((error) => error.message())? == b"second linker"
+    assert earlier.read_bytes().map_err((error) => error.message())? == b"old driver"
+    assert earlier_linker.read_bytes().map_err((error) => error.message())? == b"old linker"
     return Ok(None)
+
+
+def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
+    """Place fixture metadata below the manifest's sysroot."""
+    sysroot = toolchain.joinpath("sysroot")
+    sysroot.mkdir(true, true).map_err((error) => error.message())?
+    sysroot.joinpath("fixture.abi").write_bytes(b"abi").map_err((error) => error.message())?
+    return Ok(sysroot)
+
+
+def fixture_standard_abi(_driver: Path, sysroot: str, output: Path) -> Result[None, str]:
+    """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
+    selected = Path(sysroot)
+    assert selected.resolve().map_err((error) => error.message())?.0 == sysroot
+    data = selected.joinpath("fixture.abi").read_bytes().map_err((error) => error.message())?
+    output.write_bytes(data).map_err((error) => error.message())?
+    return Ok(None)
+
+
+def selected_abi(toolchain: Path) -> Result[Path, str]:
+    """Read the one ABI path selected by the manifest."""
+    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
+    manifest = JsonValue.parse(text).map_err((error) => error.message())?
+    caches = manifest.require("rust_abi").and_then((value) => value.expect_array()).map_err((error) => error.message())?
+    assert len(caches) == 1
+    return Ok(toolchain.joinpath(caches[0].expect_str().map_err((error) => error.message())?))
 
 
 def test_a_candidate_home_installs_its_runtime_where_an_installed_home_has_it() -> Result[None, str]:

@@ -18,6 +18,7 @@ from release_support import (
     cancel_background_step,
     finish_background_step,
     log_tail,
+    reserved_admitted,
     run_reserved_steps,
     run_step,
     start_background_step,
@@ -137,15 +138,31 @@ pub def publish_support(context: NativeContext, helper: Path) -> Result[None, st
     return readmit_build_home(context, helper, "support-readmit")
 
 
-pub def readmit_build_home(context: NativeContext, helper: Path, phase: str) -> Result[None, str]:
-    """Explicitly replace the page in the unfinished build home's own installation catalog."""
+pub model DriverFactRequest:
+    """An exclusive transfer destination and the two views selected by the candidate compiler build."""
+
+    pub compiler_home: Path
+    pub driver: Path
+    pub linker: Path
+    pub destination: Path
+
+
+pub def readmit_build_home(
+    context: NativeContext, helper: Path, phase: str, driver_facts: Option[DriverFactRequest] = None,
+) -> Result[None, str]:
+    """Replace the installation page, retaining the producing Facts only for the selected candidate relink."""
+    mut arguments = ["--readmit"]
+    if let Some(selected) = driver_facts:
+        arguments = arguments + [
+            "--retain-driver-facts", selected.compiler_home.0, selected.driver.0, selected.linker.0, selected.destination.0,
+        ]
     return require_native_step(
         context,
         step(
             context,
             phase,
             helper.0,
-            ["--readmit"],
+            arguments,
             common_environment(context),
             context.repo,
             context.evidence.joinpath(f"{phase}.log"),
@@ -405,8 +422,11 @@ def build_standard_package(
 ) -> Result[None, str]:
     """Describe, compile, publish, and atomically select one standard package profile."""
     prepared = prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?
+    name = prepared.name
     require_native_step(context, prepared.child)?
-    return complete_standard_package(context, helper, prepared, admitted)
+    complete_standard_package(context, helper, prepared)?
+    readmit_build_home(context, helper, f"{prepared.child.name}-readmit")?
+    return append_standard_packages(admitted, [name])
 
 
 def prepare_standard_package(
@@ -432,17 +452,17 @@ def prepare_standard_package(
     temporary = TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)).map_err((error) => error.message())?
     staged = temporary.path()
     unit = staged.joinpath(f"{name}.unit.json")
+    phase = f"{phase_prefix}std-{package}-{profile}"
     environment = {"SELFBUILD_LIBRARY_OUTPUT": staged.0, "SELFBUILD_ADMITTED_STDLIB": admitted.0}
     prepared = helper_json(
         context,
         helper,
         [context.repo.0, package, profile],
         environment,
-        f"std-{package}-{profile}-describe",
+        f"{phase}-describe",
     )?
     write_json(unit, prepared)?
-    identify(context, helper, unit, false, f"std-{package}-{profile}-identify")?
-    phase = f"{phase_prefix}std-{package}-{profile}"
+    identify(context, helper, unit, false, f"{phase}-identify")?
     return Ok(
         PreparedStandardPackage(
             package=package,
@@ -462,17 +482,14 @@ def complete_standard_package(
     context: NativeContext,
     helper: Path,
     package: PreparedStandardPackage,
-    admitted: Path,
 ) -> Result[None, str]:
-    """Publish and select one fully compiled standard unit, prove its requested graph, and admit it to consumers."""
-    publish(context, helper, package.unit, package.staged, false, f"std-{package.package}-{package.profile}-publish")?
+    """Publish a compiled standard unit and its graph before the enclosing wave admits them."""
+    publish(context, helper, package.unit, package.staged, false, f"{package.child.name}-publish")?
     require_requested_codegraph(package.requested_graph, package.staged, package.name)?
     output = package.parent.joinpath(package.profile)
     replace_directory(package.temporary, output)?
     if package.profile == "release":
         replace_symlink(Path("release"), package.parent.joinpath("debug"))?
-    append_line(admitted, package.name)?
-    readmit_build_home(context, helper, f"std-{package.package}-{package.profile}-readmit")?
     return Ok(None)
 
 
@@ -484,19 +501,48 @@ def build_standard_wave(
     admitted: Path,
     phase_prefix: str,
 ) -> Result[None, str]:
-    """Describe, compile, and publish one dependency-ready wave before dependent package descriptions begin."""
+    """
+    Build one dependency-ready wave under a single installation admission.
+
+    1. Prepare every member against the preceding wave, then compile them within the available capacity.
+    2. Publish in declaration order. Admit the whole wave before adding it to the next wave's dependency roster.
+    """
+    # 1. Every member reads the same admitted dependencies.
     mut prepared: list[PreparedStandardPackage] = []
     for package in packages:
         prepared.append(prepare_standard_package(context, helper, package, profile, admitted, phase_prefix)?)
-    run_standard_compiles(context, prepared)?
+    run_standard_compiles(context, prepared, profile, phase_prefix)?
+
+    # 2. A partial publication never reaches the next wave's admission or dependency roster.
+    names = [package.name for package in prepared]
     for package in prepared:
-        complete_standard_package(context, helper, package, admitted)?
-    return Ok(None)
+        complete_standard_package(context, helper, package)?
+    readmit_build_home(context, helper, f"{prepared[0].child.name}-wave-readmit")?
+    return append_standard_packages(admitted, names)
 
 
-def run_standard_compiles(context: NativeContext, packages: list[PreparedStandardPackage]) -> Result[None, str]:
+def run_standard_compiles(
+    context: NativeContext,
+    packages: list[PreparedStandardPackage],
+    profile: str,
+    phase_prefix: str,
+) -> Result[None, str]:
     """Compile independent standard units together under the release's count and memory reservations."""
-    planned = [ReservedStep(child=package.child, reservation=STANDARD_RESERVATION_BYTES) for package in packages]
+    mut prioritize_data = false
+    if len(packages) == 3 and profile == "release" and phase_prefix == "candidate-":
+        reservations = [STANDARD_RESERVATION_BYTES for _ in packages]
+        waiting = [index for index in range(len(reservations))]
+        opening = reserved_admitted(reservations, waiting, [], context.jobs, context.memory)
+        prioritize_data = len(opening) == 2
+
+    mut planned: list[ReservedStep] = []
+    for package in packages:
+        compile = ReservedStep(child=package.child, reservation=STANDARD_RESERVATION_BYTES)
+        # Data held the candidate Release wave's publication barrier. Start it in the opening pair when both fit.
+        if prioritize_data and package.package == "data":
+            planned = [compile] + planned
+        else:
+            planned.append(compile)
     return require_reserved_success(context, planned)
 
 
@@ -900,12 +946,11 @@ def replace_symlink(source: Path, destination: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def append_line(path: Path, line: str) -> Result[None, str]:
-    """Append one newline-terminated item to a small release inventory."""
-    mut text = ""
-    if path.is_file():
-        text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
-    return path.write_text(text + line + "\n", "utf-8", "strict", None).map_err((error) => error.message())
+def append_standard_packages(path: Path, packages: list[str]) -> Result[None, str]:
+    """Extend the build's dependency roster with the newly admitted packages in publication order."""
+    text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    added = "\n".join(packages) + "\n"
+    return path.write_text(text + added, "utf-8", "strict", None).map_err((error) => error.message())
 
 
 def lines(text: str) -> list[str]:

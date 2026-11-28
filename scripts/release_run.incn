@@ -5,7 +5,9 @@ a child process: named, logged, timed and, where the phase needs it, required to
 
 from rust::std::time import Instant
 from std.fs import Path
+from driver_evidence import DriverEvidence
 from native_build import NativeContext
+from portable_driver_pair import PortableDriverPair
 from release_verifier_teardown import finish_installed_verifier
 from release_support import (
     TOOLCHAIN_DIRECTORY,
@@ -44,11 +46,14 @@ pub model ReleaseRun:
 
 
 pub model Candidate:
-    """Candidate build context and its shipped Oven and language server."""
+    """Candidate build context and shipped tools, with local-build driver and retained diagnostics when present."""
 
     pub context: NativeContext
     pub oven: Path
     pub lsp: Path
+    pub driver: Option[Path] = None
+    pub driver_evidence: Option[DriverEvidence] = None
+    pub driver_pair: Option[PortableDriverPair] = None
 
 
 pub def release_paths(output: Path) -> ReleasePaths:

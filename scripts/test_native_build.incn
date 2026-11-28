@@ -1,17 +1,57 @@
 """Verify scheduling and launcher selection for the native tools a release ships."""
 
+from rust::std::process import Command
 from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
 
 from native_build import (
     PROJECT_RESERVATION_BYTES,
     STANDARD_RESERVATION_BYTES,
     NativeContext,
     ShippedToolOverlap,
+    StandardProfile,
+    build_standard_packages,
     shipped_tool_overlap,
     tool_build_plan,
 )
 
+from release_support import STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace
+
 const GIB: int = 1073741824
+
+# One stand-in for the native description helper and driver. Each output records the package the driver received.
+const RECORDING_NATIVE: str = """#!/usr/bin/env ruby
+case ARGV.first
+when "--unit"
+  package = ARGV.fetch(2)
+  if package == "compression" && File.file?(File.join(ENV.fetch("DEV8_LANE"), "refuse-compile"))
+    abort "recording driver refused compression"
+  end
+  File.write(ARGV.fetch(3), package)
+when "--readmit"
+  exit 0
+else
+  case ARGV.fetch(1)
+  when "identify"
+    File.write(ARGV.fetch(2) + ".arguments", "")
+  when "publish"
+    unit = File.basename(ARGV.fetch(2), ".unit.json")
+    refuse = File.join(ENV.fetch("DEV8_LANE"), "refuse-publish")
+    if unit == "compression" && File.file?(refuse)
+      abort "recording helper refused compression publication"
+    end
+    exit 0
+  else
+    if ARGV.fetch(1) == "vocab"
+      admitted = File.readlines(ENV.fetch("SELFBUILD_ADMITTED_STDLIB"), chomp: true)
+      abort "vocab was offered an incomplete or reordered wave" unless admitted.last(3) == %w[codecs compression data]
+    end
+    generation = File.basename(File.dirname(ENV.fetch("SELFBUILD_ADMITTED_STDLIB")))
+    puts %({"generation":"#{generation}"})
+  end
+end
+"""
 
 
 def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_read() -> Result[None, str]:
@@ -19,6 +59,7 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
     Oven is the longest shipped build: with two children it runs beside the debug waves and the language server, which
     take turns in the other; with three every one runs beside the others; with one, or without memory for a second
     project child beside a standard one, they run in turn. Each worker inherits the launcher's own build home.
+    The candidate Release wave also starts Data and Codecs together, publishes in declared order, and admits once.
     """
     assert shipped_tool_overlap(1, 64 * GIB) == ShippedToolOverlap.Serial
     assert shipped_tool_overlap(2, 64 * GIB) == ShippedToolOverlap.OvenBeside
@@ -50,4 +91,181 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
         assert plan.child.environment["INCAN_HOME"] == home, phase
         assert "OVEN_ENGINE_BINARY" in plan.child.environment, f"{phase}: worker launcher is inherited"
         assert plan.child.environment["OVEN_ENGINE_BINARY"] == builder, phase
+    return verify_candidate_release_wave()
+
+
+def verify_candidate_release_wave() -> Result[None, str]:
+    """Check the ordinary candidate wave under parallel, serial, constrained-memory, and refusal controls."""
+    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    root = temporary.path()
+    sources = root.joinpath("source")
+    for package in STANDARD_PACKAGES:
+        project = sources.joinpath(f"loaves/stdlib/{package}")
+        project.mkdir(true, true).map_err((error) => error.message())?
+        manifest = f"[project]\nname = \"{package}\"\n"
+        project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+    driver = root.joinpath("recording-native")
+    driver.write_text(RECORDING_NATIVE, "utf-8", "strict", None).map_err((error) => error.message())?
+    status = Command.new("chmod").arg("755").arg(driver.0).status().map_err((error) => str(error))?
+    assert status.success(), "the recording native helper must be executable"
+
+    pair_bytes = 2 * STANDARD_RESERVATION_BYTES
+    for name, jobs, memory, opening, refusal in [
+        ("two-slots", 2, pair_bytes, 2, ""),
+        ("three-slots", 3, 3 * STANDARD_RESERVATION_BYTES, 3, ""),
+        ("serial", 1, pair_bytes, 1, ""),
+        ("memory", 2, pair_bytes - 1, 1, ""),
+        ("compile-refused", 2, pair_bytes, 2, "compile"),
+        ("publication-refused", 2, pair_bytes, 2, "publish"),
+    ]:
+        verify_candidate_wave_control(root.joinpath(name), sources, driver, jobs, memory, opening, refusal)?
     return Ok(None)
+
+
+def verify_candidate_wave_control(
+    lane: Path,
+    sources: Path,
+    driver: Path,
+    jobs: int,
+    memory: int,
+    opening: int,
+    refusal: str,
+) -> Result[None, str]:
+    """Run one isolated build and compare the actual scheduler trace with the published products."""
+    home = lane.joinpath("home")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    manifest = JsonValue.object({"driver": JsonValue.string(driver.0), "sysroot": JsonValue.string("sysroot")})
+    text = manifest.to_json().map_err((error) => error.message())?
+    toolchain.joinpath("toolchain.json").write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+    if refusal != "":
+        lane.joinpath(f"refuse-{refusal}").write_bytes(b"refuse").map_err((error) => error.message())?
+    trace_dir = lane.joinpath("trace")
+    trace = ReleaseTrace.open(trace_dir)?
+    evidence = lane.joinpath("evidence")
+    evidence.mkdir(true, true).map_err((error) => error.message())?
+    context = NativeContext(
+        repo=sources,
+        lane=lane,
+        home=home,
+        builder=driver.0,
+        stdlib="",
+        evidence=evidence,
+        timings=evidence.joinpath("timings.tsv"),
+        jobs=jobs,
+        memory=memory,
+        timeout_seconds=60,
+        trace=Some(trace),
+    )
+    check_seed_evidence = opening == 2 and refusal == ""
+    if check_seed_evidence:
+        build_standard_packages(context, driver, "", [StandardProfile.Release])?
+    match build_standard_packages(context, driver, "candidate-", [StandardProfile.Release]):
+        Ok(_) =>
+            assert refusal == "", "a refused standard unit must fail the build"
+        Err(message) =>
+            if refusal == "publish":
+                assert "recording helper refused compression publication" in message, message
+            else:
+                assert refusal == "compile" and "candidate-std-compression-release" in message, message
+                assert "recording driver refused compression" in message, message
+
+    if check_seed_evidence:
+        verify_standard_generation_evidence(evidence)?
+
+    declaration = ["codecs", "compression", "data"]
+    mut prepared: list[str] = []
+    mut published: list[str] = []
+    mut individual_admissions: list[str] = []
+    for package in declaration:
+        phase = f"candidate-std-{package}-release"
+        prepared += [f"{phase}-describe", f"{phase}-identify"]
+        published.append(f"{phase}-publish")
+        individual_admissions.append(f"{phase}-readmit")
+        product = toolchain.joinpath(f"loaves/{package}/release/lib{package}.rlib")
+        if refusal == "" or (refusal == "publish" and package == "codecs"):
+            assert product.read_text("utf-8", "strict").map_err((error) => error.message())? == package, package
+        else:
+            assert not product.exists(), package
+
+    if refusal != "":
+        admitted = evidence.joinpath("candidate-standards/release-admitted.txt")
+        roster = admitted.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+        assert len([name for name in declaration if name in roster]) == 0, "a refused wave gained an admission"
+
+    mut compile_order = declaration
+    if opening == 2:
+        compile_order = ["data", "codecs", "compression"]
+    compiles = [f"candidate-std-{package}-release" for package in compile_order]
+    next_wave = ["candidate-std-codecs-release-wave-readmit", "candidate-std-vocab-release-describe"]
+    watched = prepared + compiles + published + individual_admissions + next_wave
+    begins, compile_events = candidate_wave_trace(trace_dir, watched, compiles)?
+    mut expected = prepared + compiles
+    if refusal == "":
+        expected += published + next_wave
+    elif refusal == "publish":
+        expected += published[:2]
+    assert begins == expected, "candidate Release starts: " + ", ".join(begins)
+    assert len(compile_events) == 6, "each compiler starts and completes once"
+    if opening > 1:
+        assert compile_events[:opening] == compiles[:opening], "all opening compilers must overlap"
+        assert compile_events[opening] == "completed", "another compile must wait for an opening slot"
+    else:
+        mut serial: list[str] = []
+        for compile in compiles:
+            serial += [compile, "completed"]
+        assert compile_events == serial, "the constrained wave must compile serially"
+    return Ok(None)
+
+
+def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
+    """Check that two Release passes in one evidence directory retain their own logs and timing rows."""
+    timings = evidence.joinpath("timings.tsv").read_text("utf-8", "strict").map_err((error) => error.message())?
+    timed = [line.split("\t")[0] for line in timings.split("\n")]
+    for prefix, generation in [("", "standards"), ("candidate-", "candidate-standards")]:
+        primitives = f"{prefix}std-primitives-release"
+        description = evidence.joinpath(f"{primitives}-describe.log")
+        text = description.read_text("utf-8", "strict").map_err((error) => error.message())?
+        document = JsonValue.parse(text).map_err((error) => error.message())?
+        assert trace_text(document, "generation")? == generation, description.0
+        for phase in [
+            f"{primitives}-describe", f"{primitives}-identify", primitives, f"{primitives}-publish",
+            f"{primitives}-readmit", f"{prefix}std-codecs-release-wave-readmit",
+        ]:
+            assert evidence.joinpath(f"{phase}.log").is_file(), phase
+            assert len([entry for entry in timed if entry == phase]) == 1, phase
+    return Ok(None)
+
+
+def candidate_wave_trace(
+    directory: Path,
+    wave_steps: list[str],
+    compiles: list[str],
+) -> Result[tuple[list[str], list[str]], str]:
+    """Read the selected wave's starts and compiler completions in their recorded order."""
+    paths = directory.glob("*.jsonl").map_err((error) => error.message())?
+    assert len(paths) == 1, "the release scheduler must own one trace stream"
+    text = paths[0].read_text("utf-8", "strict").map_err((error) => error.message())?
+    mut starts: list[str] = []
+    mut compile_events: list[str] = []
+    mut compile_ids: list[str] = []
+    for line in text.split("\n"):
+        if line == "":
+            continue
+        record = JsonValue.parse(line).map_err((error) => error.message())?
+        kind = trace_text(record, "kind")?
+        if kind == "begin":
+            step = trace_text(record, "function")?
+            if step in wave_steps:
+                starts.append(step)
+            if step in compiles:
+                compile_events.append(step)
+                compile_ids.append(trace_text(record, "id")?)
+        elif kind == "end" and trace_text(record, "id")? in compile_ids:
+            compile_events.append("completed")
+    return Ok((starts, compile_events))
+
+
+def trace_text(record: JsonValue, key: str) -> Result[str, str]:
+    """Read a required string from the scheduler trace."""
+    return record.require(key).and_then((value) => value.expect_str()).map_err((error) => error.message())

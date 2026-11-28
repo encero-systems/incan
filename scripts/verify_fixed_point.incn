@@ -2,6 +2,7 @@
 
 from rust::std::time import Instant
 from std.fs import Path
+from driver_evidence import verify_driver_binary
 from native_build import (
     NativeContext,
     StandardGeneration,
@@ -22,30 +23,29 @@ pub model Artifact:
     pub path: Path
 
 
-pub def prove_fixed_point(context: NativeContext) -> Result[None, str]:
+pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, str]:
     """
     Build and compare the release in six steps.
 
-    1. Retain generation one's six named files.
+    1. Retain generation one's five named files.
     2. Build generation two with generation one.
-    3. Retain generation two's six named files.
+    3. Retain generation two's five named files.
     4. Build generation three with generation two.
     5. Retain generation three and compare generations two and three byte for byte.
     6. Retain all three digest sets and refuse any fixed-point mismatch.
     """
     evidence = context.evidence.joinpath("generations")
     evidence.mkdir(true, true).map_err((error) => error.message())?
-    artifacts = named_artifacts(context)?
+    # 1-2. Generation one was authenticated by candidate production. Its Oven builds generation two.
+    first = snapshot_generation(evidence, named_artifacts(context, driver)?, "generation-one")?
+    second_driver = rebuild_generation(context, evidence, first["oven"], "generation-two")?
 
-    # 1-2. Generation one is evidence and the immutable producer of generation two, never the comparison baseline.
-    first = snapshot_generation(evidence, artifacts, "generation-one")?
-    rebuild_generation(context, evidence, first["oven"], "generation-two")?
+    # 3-4. The second generation's Oven builds the third while selecting its own physical driver.
+    second = snapshot_generation(evidence, named_artifacts(context, second_driver)?, "generation-two")?
+    third_driver = rebuild_generation(context, evidence, second["oven"], "generation-three")?
 
-    # 3-4. Both compared generations are produced from this source by a compiler produced from this source.
-    second = snapshot_generation(evidence, artifacts, "generation-two")?
-    rebuild_generation(context, evidence, second["oven"], "generation-three")?
-
-    # 5-6. Missing snapshots already refuse; only exact generation-two/generation-three bytes establish the fixed point.
+    # 5-6. Both compared generations took their files from the build that produced them.
+    artifacts = named_artifacts(context, third_driver)?
     third = snapshot_generation(evidence, artifacts, "generation-three")?
     mismatches = compare_generations(artifacts, second, third)?
     write_evidence(evidence, artifacts, first, second, third, mismatches)?
@@ -54,18 +54,17 @@ pub def prove_fixed_point(context: NativeContext) -> Result[None, str]:
     return Ok(None)
 
 
-pub def named_artifacts(context: NativeContext) -> Result[list[Artifact], str]:
+def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifact], str]:
     """
     Return DD-0010's five byte-bearing release outputs in stable order.
 
     The Rust runtime is the support build's. The lowering is Rust and statically linked into the driver, so the driver
     artifact carries it; it is no longer a separate library the toolchain compiles.
     """
-    driver = context.repo.joinpath("loaves/toolchain/incan-rustc-driver/target/incan")
     runtime = runtime_library(context.home)?
     primitives = context.home.joinpath(f"{TOOLCHAIN_DIRECTORY}/loaves/incan_stdlib_primitives/release")
     return Ok([
-        Artifact(name="driver", path=driver.joinpath("rust/release/bin/incan-rustc-driver")),
+        Artifact(name="driver", path=driver),
         Artifact(name="runtime", path=runtime),
         Artifact(name="standard-floor", path=primitives.joinpath("libincan_stdlib_primitives.rlib")),
         Artifact(name="oven", path=context.lane.joinpath("oven-bin/incan")),
@@ -87,10 +86,10 @@ def snapshot_generation(evidence: Path, artifacts: list[Artifact], generation: s
     return Ok(snapshots)
 
 
-def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[None, str]:
+def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, generation: str) -> Result[Path, str]:
     """Produce one complete successor with the preceding generation's retained Oven and selected compiler home."""
     driver_started = Instant.now()
-    relink(
+    built = relink(
         Relink(
             repo=context.repo,
             bootstrap=context.lane.joinpath("bootstrap"),
@@ -102,6 +101,7 @@ def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, ge
         ),
     )?
     append_timing(context.timings, f"{generation}-driver", driver_started.elapsed().as_secs_f64())?
+    verify_driver_binary(built.executable)?
     helper = context.lane.joinpath("out/native-builds/toolchain-native")
     successor = NativeContext(
         repo=context.repo,
@@ -119,7 +119,7 @@ def rebuild_generation(context: NativeContext, evidence: Path, builder: Path, ge
     build_standard_packages(successor, helper, f"{generation}-", standard_profiles(StandardGeneration.Candidate))?
     _ = build_tool(successor, "oven", true, f"{generation}-oven")?
     _ = build_tool(successor, "contracts", true, f"{generation}-runner")?
-    return Ok(None)
+    return Ok(built.executable)
 
 
 def compare_generations(
