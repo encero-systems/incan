@@ -322,11 +322,18 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     assert oven_a.joinpath("tests/fixture.txt").is_file()
     assert oven_a.parent().parent().joinpath("workbench/app/loaf.toml").is_file()
     assert oven_a.parent().parent().joinpath("loaves").is_symlink()
+    for oven in [oven_a, oven_b]:
+        contracts_projects = oven.parent().joinpath("contracts/fixtures/project")
+        assert contracts_projects.is_symlink()
+        driver_fixture = contracts_projects.joinpath("refusals/unstable_facet/facet/main.rs")
+        assert read(driver_fixture)? == "shared binary fixture"
     assert planned[3].log.0 == logs.joinpath("003-test_record_scope.log").0
     # Every invocation has exited before the worker checkouts go; the Loaf projects they name are not theirs to remove.
     remove_worker_projects(planned)?
     assert not oven_a.parent().parent().exists() and not oven_b.parent().parent().exists()
     assert root.joinpath("loaves").is_dir() and loaf_a.joinpath("tests/test_one.incn").is_file()
+    driver_fixture = root.joinpath("workspaces/contracts/fixtures/project/refusals/unstable_facet/facet/main.rs")
+    assert read(driver_fixture)? == "shared binary fixture"
     return Ok(None)
 
 
@@ -724,6 +731,7 @@ def fixture(root: Path) -> Result[None, str]:
     write(root, "workspaces/oven/src/test_engine_protocol.incn", "")?
     write(root, "workspaces/oven/src/main.incn", "")?
     write(root, "workspaces/oven/tests/fixture.txt", "fixture")?
+    write(root, "workspaces/contracts/fixtures/project/refusals/unstable_facet/facet/main.rs", "shared binary fixture")?
     write(root, "workbench/app/loaf.toml", "[project]\nname = \"workbench\"\nversion = \"0.1.0\"\n")?
     write(root, "workspaces/oven/src/test_note.md", "")?
     write(root, "loaves/group_b/loaf_a/tests/test_two.incn", "")?

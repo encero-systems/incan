@@ -9,6 +9,7 @@ from toolchain_types import NativeCrate, InstalledCompiler
 from compiler_record_admission import CompilerRecordPin
 from frozen_inputs import Document
 from installation_capability import driver_profiles
+from installation_runtime import installed_runtime
 from page_values import read_value, write_value
 from payload_types import InstalledPayload, PayloadAdmission
 
@@ -104,6 +105,7 @@ pub def decode(view: MappedView) -> Result[Installation, str]:
     toolchain.supports_plan_module_selection_digest = profiles.plan_selection
     toolchain.supports_library_checked_local = profiles.library_local
     toolchain.supports_provider_body_count = profiles.provider_body_count
+    toolchain.installed_runtime = installed_runtime(toolchain, documents)?
     if toolchain.supports_plan_module_selection_digest and profile != PROFILE:
         return Err("driver capability requires installation page profile /33")
     return Ok(

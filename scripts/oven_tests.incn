@@ -420,8 +420,8 @@ def isolated_oven_project(root: Path, evidence: Path, position: int) -> Result[P
 
 pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     """
-    Lay out an Oven project at `checkout` as a worker project is: its own copy of the Oven sources and tests and of the
-    workbench, beside links to the checkout's Loaves and examples. Return the Oven project.
+    Copy the Oven sources, tests, and workbench into a worker checkout. Link the Loaves, examples, and shared
+    Contracts project fixtures at their checkout-relative paths. Return the Oven project.
     """
     project = checkout.joinpath("workspaces/oven")
     project.mkdir(true, true).map_err((error) => error.message())?
@@ -441,6 +441,12 @@ pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     checkout.joinpath("loaves").symlink_to(root.joinpath("loaves")).map_err((error) => error.message())?
     # Tests read example projects as fixtures through the same relative path as in the checkout.
     checkout.joinpath("examples").symlink_to(root.joinpath("examples")).map_err((error) => error.message())?
+    contracts_fixtures = "workspaces/contracts/fixtures"
+    checkout.joinpath(contracts_fixtures).mkdir(true, true).map_err((error) => error.message())?
+    project_fixtures = f"{contracts_fixtures}/project"
+    checkout.joinpath(project_fixtures).symlink_to(root.joinpath(project_fixtures)).map_err(
+        (error) => error.message(),
+    )?
     return Ok(project)
 
 

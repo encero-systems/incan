@@ -554,8 +554,8 @@ def unit_outputs(
         publish_native_inputs(facet, request, built, search, unit)?
     mut programs: list[str] = []
     if facet.project == root.0 and facet.domain == DependencyDomain.Target:
-        for name, source in declared.binaries:
-            programs.append(compile_binary(name, source, facet, declared, output, request, local_built, search)?)
+        for binary in declared.binaries:
+            programs.append(compile_binary(binary, facet, declared, output, request, local_built, search)?)
     return Ok((library, programs))
 
 

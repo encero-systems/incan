@@ -27,6 +27,7 @@ from unit_reading import read_unit
 from unit_transport import read_unit_document
 from unit_freshness import artifact_files, record, unit_key
 from codegen import compiled_arguments
+from native_driver_facts import retain_release_driver_facts
 
 
 def main() -> Result[None, str]:
@@ -39,8 +40,15 @@ def main() -> Result[None, str]:
     """
     # 1. Only support production and a package/profile description are accepted.
     arguments = [argument for argument in args()]
-    if len(arguments) == 2 and arguments[1] == "--readmit":
+    if len(arguments) >= 2 and arguments[1] == "--readmit":
+        retain_pair = len(arguments) == 7 and arguments[2] == "--retain-driver-facts"
+        if len(arguments) != 2 and not retain_pair:
+            return Err("invalid toolchain readmission operands")
         _ = readmit_selected_installation()?
+        if retain_pair:
+            return retain_release_driver_facts(
+                Path(arguments[3]), Path(arguments[4]), Path(arguments[5]), Path(arguments[6]),
+            )
         return Ok(None)
     if len(arguments) >= 4 and arguments[2] in ["identify", "publish", "codegraph"]:
         return publish_prepared(arguments)

@@ -70,7 +70,7 @@ def probed(rustc: str, arguments: list[str], settings: list[tuple[str, str]] = [
     return Ok(printed)
 
 
-def run_text(program: str, arguments: list[str], settings: list[tuple[str, str]]) -> Result[str, str]:
+pub def run_text(program: str, arguments: list[str], settings: list[tuple[str, str]]) -> Result[str, str]:
     """Run a program to completion with `settings` in its environment and return its stdout; a failure its stderr."""
     mut command = Command.new(program)
     for argument in arguments:

@@ -28,7 +28,7 @@ from publication import publish_binary
 from rust_activation import DependencyDomain
 from rust_binaries import binary_arguments, binary_environment
 from rust_build import library_arguments, linking
-from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_manifest import RustBinary, RustFacet, package_environment, rust_facet
 from rust_target import decoded
 from toolchain import Toolchain
 from unit_freshness import compiler_fingerprint, fingerprint
@@ -125,8 +125,8 @@ def facet_graphs(
     if declared.kind != "":
         graphs.append(library_graph(facet, declared, own, prepared, inputs, search, toolchain)?)
     if own:
-        for name, source in declared.binaries:
-            graphs.append(binary_graph(name, source, facet, declared, prepared, root, inputs, search, toolchain)?)
+        for binary in declared.binaries:
+            graphs.append(binary_graph(binary, facet, declared, prepared, root, inputs, search, toolchain)?)
     return Ok(graphs)
 
 
@@ -164,8 +164,7 @@ def library_graph(
 
 
 def binary_graph(
-    name: str,
-    source: str,
+    binary: RustBinary,
     facet: LocalFacet,
     declared: RustFacet,
     prepared: GraphDependencies,
@@ -175,16 +174,17 @@ def binary_graph(
     toolchain: Toolchain,
 ) -> Result[GraphUnit, str]:
     """The graph of one of the project's `[[rust.bin]]` crates, exported once per digest of its inputs."""
+    name = binary.name
     crate_id = name.replace("-", "_")
-    arguments = binary_arguments(name, source, facet, declared, prepared.request, prepared.built, search)?
-    environment = binary_environment(prepared.request.rustc, facet.project, declared, crate_id)?
-    keyed = inputs + [facet.domain.value(), f"binary:{name}", str(sorted(facet.features))]
+    arguments = binary_arguments(name, binary.source, facet, declared, prepared.request, prepared.built, search)?
+    environment, _ = binary_environment(prepared.request.rustc, Some(toolchain), facet.project, declared, binary, crate_id)?
+    keyed = inputs + [facet.domain.value(), f"binary:{name}", str(sorted(facet.features))] + binary.access.identity_lines()
     graph = checked_export(
         facet,
         f"{declared.package}:{name}",
         arguments,
         environment,
-        declared.unstable,
+        binary.unstable(),
         keyed,
         toolchain,
     )?

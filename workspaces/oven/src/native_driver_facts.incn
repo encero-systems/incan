@@ -1,0 +1,95 @@
+"""Retain both native binary Facts selected by one release compiler build."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from bakery import fact_member, find_executable_payload
+from bakery_records import Fact, layout_fact_text
+from files import json_text
+from home_paths import select_bakery
+from observation import FileMetadata, file_metadata
+from payload_types import PayloadAdmission
+from rust_bakery import rust_unit_name
+from unit_publication import verified_payload
+
+
+pub def retain_release_driver_facts(
+    compiler_home: Path, driver: Path, linker: Path, destination: Path,
+) -> Result[None, str]:
+    """Read the two reported release binary views through the same Bakery the compiler build selected."""
+    if driver.name() != "incan-rustc-driver" or linker.name() != "incan-link":
+        return Err("release compiler evidence requires the reported driver and development linker views")
+    # Readmission itself uses the candidate home. The compiler's build resolved its Bakery using the compiler home.
+    store = select_bakery(get_or("INCAN_BAKERY", ""), Ok(compiler_home))?.path
+    return retain_binary_pair(store, driver, linker, destination)
+
+
+pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination: Path) -> Result[None, str]:
+    """Publish a completed two-Fact report to a new path after verifying both placed binaries and scans."""
+    if driver.name() == linker.name():
+        return Err("a native binary pair must have two distinct binary names")
+    primary = retain_binary_fact(store, driver)?
+    companion = retain_binary_fact(store, linker)?
+    report = JsonValue.object({
+        "schema": JsonValue.string("incan.release-driver-facts/1"),
+        "driver": primary,
+        "companion": companion,
+    })
+    temporary = TemporaryDirectory.try_new_with(".driver-facts-", "", Some(destination.parent())).map_err(
+        (error) => error.message(),
+    )?
+    pending = temporary.path().joinpath("pair.json")
+    pending.write_text(json_text(report)? + "\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    # A reader sees one complete report or no report. An earlier result at the chosen name is never replaced.
+    return destination.hardlink_to(pending).map_err((error) => error.message())
+
+
+def retain_binary_fact(store: Path, binary: Path) -> Result[JsonValue, str]:
+    """Select the complete stored Fact by the exact view's unit and executable digest."""
+    scan = Path(f"{binary.0}.d")
+    executable, executable_info = selected_view(binary)?
+    dependencies, dependency_info = selected_view(scan)?
+    if executable.identity != dependencies.identity:
+        return Err(f"native binary and dependency scan name different producers: {binary.0}")
+    fact = match find_executable_payload(store, executable.identity, binary.name(), executable.payload)?:
+        Some(selected) => selected
+        None => return Err(f"the producing Bakery has no exact executable Fact for {binary.0}")
+    if (
+        fact.identity != executable.identity
+        or fact.name != rust_unit_name("binary", binary.name(), "")
+        or fact.kind != "rust binary"
+        or len(fact.reaches) != 0
+        or len(fact.files) != 2
+    ):
+        return Err(f"the producing Bakery names another native binary Fact: {binary.0}")
+    require_member(fact, binary.name(), executable, executable_info, true)?
+    require_member(fact, scan.name(), dependencies, dependency_info, false)?
+    document = JsonValue.parse(layout_fact_text(fact, "rust binary")?).map_err((error) => error.message())?
+    return Ok(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)}))
+
+
+def selected_view(path: Path) -> Result[tuple[PayloadAdmission, FileMetadata], str]:
+    """Read the published producer only while the placed regular file still has its recorded generation."""
+    if path.is_symlink():
+        return Err(f"native binary Fact requires a regular view: {path.0}")
+    admission = verified_payload(path)?
+    info = match file_metadata(path)?:
+        Some(found) => found
+        None => return Err(f"native binary view is missing: {path.0}")
+    if admission.refusal != "" or not info.is_file() or info.stamp() != admission.observation:
+        return Err(f"native binary view no longer has its published generation: {path.0}")
+    return Ok((admission, info))
+
+
+def require_member(
+    fact: Fact, name: str, view: PayloadAdmission, info: FileMetadata, executable: bool,
+) -> Result[None, str]:
+    """Require the selected view, stored payload and member role to agree exactly."""
+    member = match fact_member(fact, name):
+        Some(found) => found
+        None => return Err(f"native binary Fact lacks its selected member: {name}")
+    owner_may_execute = info.mode // 64 % 2 == 1
+    if member.digest != view.payload or member.size != info.size or member.program != executable or owner_may_execute != executable:
+        return Err(f"native binary Fact disagrees with its selected member: {name}")
+    return Ok(None)

@@ -7,7 +7,8 @@ from rust_units import build_dependencies
 from rust_binaries import compile_binary
 from rust_build import RustBuild, prepared_build, rust_output
 from rust_registry import selected_registry
-from rust_manifest import rust_facet
+from rust_manifest import RustBinary, rust_facet
+from toolchain_access import ToolchainAccess
 from rust_target import target_configuration
 
 
@@ -56,8 +57,7 @@ pub def build_rust_tests(request: RustBuild) -> Result[list[str], str]:
         if declared.library != "" and declared.kind != "incan":
             name = declared.crate_name
             binary = compile_binary(
-                name,
-                declared.library,
+                RustBinary(name=name, source=declared.library, access=ToolchainAccess()),
                 facet,
                 declared,
                 output,
@@ -69,15 +69,14 @@ pub def build_rust_tests(request: RustBuild) -> Result[list[str], str]:
                 library_key,
             )?
             programs.append(binary)
-        for name, source in declared.binaries:
+        for binary in declared.binaries:
             programs.append(
-                compile_binary(name, source, facet, declared, output, prepared, built, [], true, "bin", library_key)?,
+                compile_binary(binary, facet, declared, output, prepared, built, [], true, "bin", library_key)?,
             )
         for source in integrations:
             name = source.name()[0:len(source.name()) - len(".rs")]
             binary = compile_binary(
-                name,
-                source.0,
+                RustBinary(name=name, source=source.0, access=ToolchainAccess()),
                 facet,
                 declared,
                 output,

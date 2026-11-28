@@ -1,6 +1,7 @@
 """Admit one installation's normalized frozen inputs once through sealed bakery pages."""
 
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from store_selection_records import encode_binding, read_binding
 from rust::std::sync import Arc
 from rust::std::thread import sleep
@@ -29,11 +30,13 @@ from store_path_conversion import claim, snapshot
 from toolchain_types import NativeCrate, Toolchain
 from installation_capability import (
     DriverCapabilityIntake,
+    DriverCapabilityProof,
     driver_document,
     driver_profiles,
     probe_driver_capability,
 )
 from installation_documents import capture as capture_documents
+from installation_runtime import installed_runtime, rebind_install_runtime, runtime_document
 from frozen_inputs import clear as clear_documents, select as select_documents
 
 # How many times admission reads an installation that first use may still be settling, and the pause between reads.
@@ -206,7 +209,7 @@ pub def retain(
     First use settles records inside an installation, so another process can change what an attempt just read. That
     attempt describes no single generation, so admission reads again, and only a failure that persists refuses.
     """
-    return retain_generation(directory, producer, prepared, false, DriverCapabilityIntake.Legacy)
+    return retain_generation(directory, producer, prepared, false, DriverCapabilityIntake.Legacy, None)
 
 
 pub def readmit(
@@ -214,10 +217,11 @@ pub def readmit(
     producer: (Path) -> Result[Toolchain, str],
     prepared: Option[Tuple[Toolchain, str]],
     intake: DriverCapabilityIntake,
+    runtime: Option[RetainedRuntimeReceipt] = None,
 ) -> Result[Installation, str]:
     """Explicitly replace the owner's admitted installation with its verified selection."""
     SCOPE.forget()
-    return retain_generation(directory, producer, prepared, true, intake)
+    return retain_generation(directory, producer, prepared, true, intake, runtime)
 
 
 pub def restore_selection(directory: Path, previous: Option[str]) -> Result[None, str]:
@@ -242,6 +246,7 @@ def retain_generation(
     prepared: Option[Tuple[Toolchain, str]],
     replace: bool,
     intake: DriverCapabilityIntake,
+    runtime: Option[RetainedRuntimeReceipt],
 ) -> Result[Installation, str]:
     """Admit through the single installation-page route, optionally replacing an owner-mutated build generation."""
     # Concurrent first admissions recheck under the same installation claim.
@@ -253,7 +258,7 @@ def retain_generation(
             return Ok(page)
     match prepared:
         Some((toolchain, generation)) =>
-            match admit_generation(directory, toolchain, generation, store, key, intake):
+            match admit_generation(directory, toolchain, generation, store, key, intake, runtime):
                 Ok(page) => return Ok(page)
                 Err(_reason) => pass
         None => pass
@@ -262,7 +267,7 @@ def retain_generation(
         if attempt > 0:
             sleep(Duration.from_millis(ADMISSION_RETRY_MS))
         generation = observe(directory.joinpath("toolchain.json"))?.stamp
-        match admit_generation(directory, producer(directory)?, generation, store, key, intake):
+        match admit_generation(directory, producer(directory)?, generation, store, key, intake, runtime):
             Ok(page) => return Ok(page)
             Err(reason) => failure = reason
     return Err(failure)
@@ -275,6 +280,7 @@ def admit_generation(
     store: Path,
     key: str,
     intake: DriverCapabilityIntake,
+    runtime: Option[RetainedRuntimeReceipt],
 ) -> Result[Installation, str]:
     """
     Make one attempt to admit the installation's current generation.
@@ -285,7 +291,7 @@ def admit_generation(
     """
     # 1. An earlier attempt's selected documents never describe this generation.
     clear_documents()
-    page = capture(directory, toolchain, generation, intake)?
+    page = capture(directory, toolchain, generation, intake, runtime)?
     data = encode(page)?
     digest = hexlify(sha256.digest(data))
     # 2. Local production uses the same portable admission as a supplied sealed set.
@@ -349,6 +355,7 @@ def capture(
     toolchain: Toolchain,
     generation: str,
     intake: DriverCapabilityIntake,
+    staged_runtime: Option[RetainedRuntimeReceipt],
 ) -> Result[Installation, str]:
     """
     Capture manifest membership, complete normalized intent and exact content identities at one generation.
@@ -377,10 +384,11 @@ def capture(
     mut documents = captured.documents
     if driver_profiles(installed, documents)?.plan_selection:
         return Err(f"{toolchain.driver}: installed documents did not authenticate the driver capability")
-    proof = match intake:
-        DriverCapabilityIntake.Legacy => None
-        DriverCapabilityIntake.Selected => probe_driver_capability(toolchain.driver, toolchain.sysroot)?
-        DriverCapabilityIntake.Staged(verified) => verified
+    alias = Path(toolchain.sysroot)
+    runtime = match staged_runtime:
+        Some(verified) => Some(verified)
+        None => rebind_install_runtime(directory, alias)?
+    proof = capture_driver_proof(intake, toolchain.driver, toolchain.sysroot, runtime != None)?
     if let Some(driver) = proof:
         document = driver_document(installed.driver, driver)
         profiles = driver_profiles(installed, [document])?
@@ -388,6 +396,9 @@ def capture(
         installed.supports_library_checked_local = profiles.library_local
         installed.supports_provider_body_count = profiles.provider_body_count
         documents.append(document)
+    if let Some(verified) = runtime:
+        documents.append(runtime_document(directory, alias, verified)?)
+    installed.installed_runtime = installed_runtime(installed, documents)?
     rustc = Path(toolchain.sysroot).joinpath("bin").joinpath("rustc").0
     installed.rust_version = compiler_version(rustc)?
     installed.default_deployment_target = deployment_target(rustc, installed.rust_version, [])?
@@ -414,6 +425,17 @@ def capture(
     if not current(page):
         return Err(f"{directory.0}: installation changed while reading its manifests")
     return Ok(page)
+
+
+def capture_driver_proof(
+    intake: DriverCapabilityIntake, driver: str, sysroot: str, retained_runtime: bool,
+) -> Result[Option[DriverCapabilityProof], str]:
+    """Reuse the staged driver proof or probe the selected driver when its installation requires one."""
+    match intake:
+        DriverCapabilityIntake.Legacy if not retained_runtime => return Ok(None)
+        DriverCapabilityIntake.Legacy | DriverCapabilityIntake.Selected =>
+            return probe_driver_capability(driver, sysroot)
+        DriverCapabilityIntake.Staged(verified) => return Ok(verified)
 
 
 def default_sdk_identity(sysroot: str) -> Result[str, str]:
