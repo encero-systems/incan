@@ -58,7 +58,6 @@ pub def report_fixture_build(binary: str, project: Path, store: Path, trace: Opt
     command.arg("build")
         .arg(project.0)
         .args(["--profile", "release", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
     if let Some(directory) = trace:
         command.env("INCAN_ENGINE_TRACE", directory.0)
@@ -87,7 +86,6 @@ pub def lowering_example_run(
         .arg(source.0)
         .args(["--profile", "release", "--engine-report"])
         .env("INCAN_NATIVE_PLAN_REPORT", source.parent().joinpath("native.plan").0)
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?

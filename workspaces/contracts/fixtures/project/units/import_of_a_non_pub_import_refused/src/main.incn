@@ -1,6 +1,4 @@
 # behavior: a name one module imports without pub is no export of that module (RFC 176): importing it from there is refused with INCAN-I0001, and the hint names the module that exports it, whether the importer is checked against the module's source (the first entry) or, on the records route, against the namespace the first entry published (the second entry), as Oven's toolchain once took PayloadAdmission from unit_publication
-# environment:
-#   INCAN_ENGINE=records
 # cli-commands:
 #   run src/main.incn
 #   run src/again.incn

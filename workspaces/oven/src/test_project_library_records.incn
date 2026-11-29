@@ -148,7 +148,6 @@ def command(binary: str, project: Path, bakery: Path, action: str) -> Result[tup
         .arg(action)
         .arg(project.joinpath("src/main.incn").0)
         .current_dir(project.0)
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", bakery.0)
         .env("OVEN_ENGINE_BINARY", binary)
         .output()

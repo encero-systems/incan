@@ -10,7 +10,7 @@ Dev.8 keeps native build artifacts in the project or installed toolchain that ow
 | Standard package library and sidecars | `<home>/toolchains/0.6.0-dev.8/loaves/<package>/<profile>/` |
 | Unit input observations | `<project>/target/incan/observations/` |
 | Graph inspection cache | `<project>/target/incan/codegraph/` |
-| Resident owner endpoints | `<home>/owners/` |
+| Compiler worker locks and console sinks | `<home>/owners/` |
 
 A library's native output and checked sidecars form one artifact set. Copying only an rlib or only an `.incnlib` does not preserve the package. Toolchain packing collects the installed closure and rewrites its path-bearing documents for relocation.
 

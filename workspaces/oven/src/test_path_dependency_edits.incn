@@ -27,7 +27,7 @@ model FixtureRun:
 pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Result[None, str]:
     """
     A longer body in the path dependency moves the declaration the unchanged program calls; the program then prints
-    the edited text, as the first engine does.
+    the edited text.
     """
     scratch = scratch_directory()?
     app = path_dependency_fixture(scratch.path(), "greeting, other", "f\"{greeting()}; {other()}\"")?
@@ -37,8 +37,6 @@ pub def test_a_moved_dependency_declaration_reaches_an_unchanged_program() -> Re
     assert cold.output == "from the library; unchanged\n", cold.output
     edit_library(scratch.path(), "\"from the library\"", "\"from the edited library\"")?
     edited = records_run(binary, app, store)?
-    first = first_engine_run(binary, app, scratch.path().joinpath("first-store"))?
-    assert edited.output == first, f"records engine: {edited.output}; first engine: {first}"
     assert edited.output == "from the edited library; unchanged\n", edited.output
     text = edited.report.to_json().map_err((error) => error.message())?
     assert proof_count(edited.report, "body_evaluations")? >= 1, text
@@ -234,7 +232,6 @@ def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None)
     child = command
         .current_dir(app.0)
         .args(["run", "src/main.incn", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
         .spawn()
@@ -248,20 +245,3 @@ def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None)
     report = command_proof(outcome.stdout)?
     lines = output.split("\n")
     return Ok(FixtureRun(report=report, output="\n".join(lines[1:]), pid=pid))
-
-
-def first_engine_run(binary: str, app: Path, store: Path) -> Result[str, str]:
-    """Run the program through the first engine and return its output."""
-    outcome = Command
-        .new(binary)
-        .current_dir(app.0)
-        .args(["run", "src/main.incn"])
-        .env("INCAN_ENGINE", "legacy")
-        .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
-    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
-    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    if not outcome.status.success():
-        return Err(f"first engine run: status={outcome.status.code()} stdout={output} stderr={errors}")
-    return Ok(output)

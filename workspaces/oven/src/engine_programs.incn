@@ -52,7 +52,7 @@ from engine_program_records import (
 )
 from features import FeatureRequest
 from home import StandardPackage, dependency_artifact_dir
-from owner_endpoint import prepare_directory
+from resident_endpoints import prepare_directory
 from incan_units import (
     Made, check_prepared, executable_project_root, executable_view, obtain_executable, prepare_project_library,
     program_binary, view_executable,
@@ -858,7 +858,7 @@ def requested_unit(
     standard: Option[list[StandardPackage]],
 ) -> Result[UnitDescription, str]:
     """
-    Describe the unit a request asks for, as the first engine describes it: the root's unit with the features, program
+    Describe the unit a request asks for: the root's unit with the features, program
     entries and interop target its caller parsed (`unit_options`), and a `lib.incn` root as a library.
     """
     options = decode_unit_options(unit_options)?

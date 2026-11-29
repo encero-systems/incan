@@ -76,8 +76,8 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
     if file_digest(inspector)? != provenance[2]:
         return Err("installed Oven operational surface differs from the measured client")
     executed = Command.new(inspector.0).args(["inspect", "dependencies", source.0, "--profile", "release"])
-        .env("INCAN_HOME", home.0).env("INCAN_ENGINE", "records").env("INCAN_ENGINE_TRACE", trace.0)
-        .env("INCAN_BAKERY", output.joinpath("inspection-store").0).env("OVEN_OWNER", "off")
+        .env("INCAN_HOME", home.0).env("INCAN_ENGINE_TRACE", trace.0)
+        .env("INCAN_BAKERY", output.joinpath("inspection-store").0)
         .env_remove("INCAN_STDLIB").env_remove("INCAN_SOURCE_ROOT").current_dir(hello.0)
         .output().map_err((error) => str(error))?
     write(output.joinpath("dependencies.txt"), str(RustString.from_utf8_lossy(executed.stdout).into_owned()))?

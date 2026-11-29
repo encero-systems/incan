@@ -7,8 +7,7 @@ from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
-from engine_selector import Engine, select as select_engine
-from engine_client import deliver_program, execute as execute_records, execute_overlay, serve_overlays
+from engine_client import execute as execute_records, execute_overlay, serve_overlays
 from engine_unit_options import unit_options_text
 from overlay_request import parse_overlay, parse_serve
 from engine_proofs import report as proof_report
@@ -23,8 +22,8 @@ from intake import read_project, source_root_of, entry_source
 from files import read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
-from unit_rust import compile_incan_library, compile_library_unit, describe_native, prepare_native, toolchain_for
-from incan_units import check_unit, compile_unit, make_unit, program_binary, report_dependencies, run_program
+from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
+from incan_units import make_unit, program_binary, report_dependencies, run_program
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
 from rust_lint import lint_rust
@@ -51,13 +50,10 @@ from runner_options import RUNNER_VALUE_OPTIONS, RunnerOptions, split_runner_opt
 from test_batches import batch_groups, batch_of, module_of
 from project_library import planned_program, with_testing_features
 from inline_source import inline, inline_arguments
-from owner_client import owned, status_code
-from owner_protocol import Reply
-from owner_endpoint import stop_owners
+from resident_stop import stop_residents
 from observation import trace_boundary
 from installation_page import begin_command as begin_installation_command
 from home_views import selected_home_view
-from owner_service import serve_owner
 from graph_inspection import inspect_codegraph, options as graph_options
 from interop_plan import inspect_interop_plan, plan_options
 from interop_stage import stage_interop, stage_options
@@ -217,38 +213,15 @@ def dispatch(command: str, rest: list[str]) -> None:
             Ok(report) => println(report)
         return
     if records_route(command, rest):
-        match select_engine(get_or("INCAN_ENGINE", "legacy")):
-            Err(reason) =>
-                fail(f"{invoked()} {command}: engine refusal {refusal_code(reason.kind)}: {reason.detail}", 2)
-            Ok(Engine.Records) =>
-                records_command(command, rest)
-                return
-            Ok(Engine.Legacy) => pass
-    if command == "run":
-        run(rest)
-        return
-    if command == "check":
-        check(rest)
+        records_command(command, rest)
         return
     if command == "lint":
         lint(rest)
-        return
-    if command == "test":
-        test(rest)
-        return
-    if command == "build":
-        build(rest)
-        return
-    if command == "describe-unit":
-        describe_unit(rest)
         return
     if command == "fmt":
         match format_options(rest):
             Err(reason) => argument_error("fmt", reason)
             Ok(options) => finish("fmt", format_paths(options))
-        return
-    if command == "--internal-owner":
-        finish("owner", serve_owner(rest))
         return
     if command == "interop":
         if len(rest) > 0 and rest[0] == "bake":
@@ -296,12 +269,12 @@ def dispatch_internal_command(command: str, rest: list[str]) -> bool:
             Ok(_) => return true
         return true
     if command == "--internal-readmit":
-        # A relink rewrote the installation it owns; this is its explicit re-admission, never a user command. Owners and
-        # compiler workers still hold the earlier installation, so they stop first. The arguments are the compiler files
-        # the relink removed, whose admission records retire.
+        # A relink rewrote the installation it owns; this is its explicit re-admission, never a user command. Engines and
+        # compiler workers still hold the earlier installation, so the engines exit and the workers become unreachable
+        # first. The arguments are the compiler files the relink removed, whose admission records retire.
         begin_installation_command()
-        match stop_owners():
-            Err(reason) => fail(f"{invoked()}: cannot stop the home's owners before re-admission: {reason}", 1)
+        match stop_residents():
+            Err(reason) => fail(f"{invoked()}: cannot stop the home's engines before re-admission: {reason}", 1)
             Ok(_) => pass
         match readmit_relinked_installation(rest):
             Err(reason) => fail(f"{invoked()}: cannot re-admit the relinked installation: {reason}", 1)
@@ -373,7 +346,7 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             syntax_error("inspect", f"unknown command `{rest[0]}`")
         syntax_error(
             "inspect",
-            "inspects `dependencies PATH`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs` with INCAN_ENGINE=records",
+            "inspects `dependencies PATH`, `interop-plan [--target TRIPLE] [PATH]`, or `run ID --proofs`",
         )
     if command == "inspect" and len(rest) > 0 and rest[0] == "bindings":
         match binding_options(rest[1:]):
@@ -532,7 +505,7 @@ def fail(message: str, code: i32) -> None:
 
 
 def records_command(command: str, arguments: list[str]) -> None:
-    """Dispatch only connected records capabilities; unsupported commands never enter the legacy path."""
+    """Dispatch a project command to the engine; a Rust project without an Incan entry builds here."""
     if command == "inspect" and len(arguments) == 3 and arguments[0] == "run" and arguments[2] == "--proofs":
         match bakery().and_then((store) => proof_report(store, arguments[1])):
             Ok(text) => println(text)
@@ -570,7 +543,7 @@ def records_command(command: str, arguments: list[str]) -> None:
                     # A Rust project is no Incan unit: its build stays in this process, as it always has.
                     if command == "build":
                         prepared_lock(command, options)
-                        build_selected(options)
+                        build_rust_project(options)
                         return
                     fail(f"{invoked()} {command}: records engine requires an Incan program", 1)
                 Ok(Some(selected)) => source = selected
@@ -579,7 +552,7 @@ def records_command(command: str, arguments: list[str]) -> None:
             match unit_options_text(options):
                 Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
                 Ok(text) => unit_options = text
-            # Check observes one source reach like the legacy checker; it does not mutate a project lock, and warns of
+            # Check observes one source reach; it does not mutate a project lock, and warns of
             # the manifest entries this toolchain tolerates as every other project command does.
             mut admission = ClientStoreAdmission()
             if command != "check":
@@ -749,25 +722,12 @@ def warn_tolerated_entries(command: str, path: Path) -> None:
 
 def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     """
-    Make the unit's executable, through its owner or in this process, and become it; direct source execution always
-    stays in process and a refused compile is the run's result.
+    Make a direct or inline source's executable in this process and become it; a refused compile is the run's result.
 
-    1. The project's owner makes the executable when it serves a project unit.
-    2. Otherwise describe the unit, compile it here and keep the stored executable while its inputs are unchanged.
-    3. Become the program.
+    1. Describe the unit, compile it here and keep the stored executable while its inputs are unchanged.
+    2. Become the program.
     """
-    # 1. When the project's owner serves the unit, it made the executable, and a refused compile is the run's result.
-    if not options.direct:
-        requesting = begin_work()
-        owned = via_owner("run", options, Path(options.path))
-        record_work(Operation.LegacyRequest, options.path, requesting)
-        match owned:
-            Some(reply) =>
-                if reply.exit != 0:
-                    return Ok(status_code(reply.exit))
-                return run_program(Path(reply.binary), passed, options.argv0, false, reply.identity)
-            None => pass
-    # 2. Otherwise this process describes and compiles the unit, keeping the stored executable while its inputs hold.
+    # 1. This process describes and compiles the unit, keeping the stored executable while its inputs hold.
     preparing = begin_work()
     mut unit = describe(
         Path(options.path),
@@ -783,23 +743,14 @@ def ran(options: Options, passed: list[str]) -> Result[i32, str]:
     toolchain = toolchain_for(unit)?
     binary = program_binary(unit)
     made = make_unit(planned_program(unit, options.direct)?, toolchain, binary, true)?
-    record_work(Operation.LegacyPrepare, options.path, preparing)
+    record_work(Operation.DirectPrepare, options.path, preparing)
     if made.code != 0:
         return Ok(made.code)
-    # 3. The process becomes the program, so its exit status is the run's; it keeps the view's name as its own.
+    # 2. The process becomes the program, so its exit status is the run's; it keeps the view's name as its own.
     mut argv0 = binary.0
     if let Some(selected) = options.argv0:
         argv0 = selected
     return run_program(made.launch, passed, Some(argv0), false, made.identity)
-
-
-def via_owner(command: str, options: Options, entry: Path) -> Option[Reply]:
-    """The reply of the project's resident owner, which has made the executable; `None` when this process should."""
-    # A unit verified against a declared interop target is described and compiled in this process.
-    if len(options.substitutes) > 0 or len(options.program_entries) > 0 or options.interop_target != "":
-        return None
-    request = options.request
-    return owned(command, entry, options.profile, request.features, request.default_features, request.all_features)
 
 
 def test(arguments: list[str]) -> None:
@@ -955,13 +906,9 @@ def relative_name(source: Path, root: Path) -> str:
 
 def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[i32, Path], str]:
     """
-    Make a test unit's executable through its owner or in this process. Testing features change what is collected,
-    so a unit with any is compiled here, with each feature active.
+    Make a test unit's executable in this process, with each testing feature active; the bakery keeps the stored
+    executable while the unit's inputs are unchanged.
     """
-    if len(runner.features) == 0:
-        match via_owner("test", options, Path(options.path)):
-            Some(reply) => return Ok((status_code(reply.exit), Path(reply.binary)))
-            None => pass
     mut unit = describe(
         Path(options.path),
         options.profile,
@@ -973,43 +920,6 @@ def compiled_tests(options: Options, runner: RunnerOptions) -> Result[tuple[i32,
     unit.kind = "test"
     unit = with_testing_features(unit, runner.features)
     return compile_tests(unit, toolchain_for(unit)?)
-
-
-def check(arguments: list[str]) -> None:
-    """Check the unit whose entry source is PATH; the report is text, or JSON with `--format json`."""
-    mut format = "text"
-    mut own: list[str] = []
-    mut index = 0
-    while index < len(arguments):
-        if arguments[index] == "--format" and index + 1 < len(arguments):
-            format = arguments[index + 1]
-            index += 2
-            continue
-        own.append(arguments[index])
-        index += 1
-    if format != "text" and format != "json":
-        fail(f"{invoked()} check: `--format` is text or json, got `{format}`", 2)
-    match parse_options(own, "."):
-        Err(reason) => syntax_error("check", reason)
-        Ok(options) =>
-            selected = validated("check", located("check", options))
-            warn_tolerated_entries("check", Path(selected.path))
-            finish("check", checked(selected, format), format)
-
-
-def checked(options: Options, format: str) -> Result[i32, str]:
-    """
-    Describe an ordinary unit, then let checking prepare its dependencies and exact native inputs once. A directory,
-    or no PATH, checks the entry `build` selects for the Loaf at or above it.
-    """
-    mut source = Path(options.path)
-    if source.is_dir():
-        match entry_source(source, options.manifests)?:
-            Some(entry) => source = entry
-            None => return Err(f"{source.0}: the Loaf has no Incan entry to check; name a source file")
-    described = describe(source, options.profile, options.request, options.manifests)?
-    unit = with_c_abi_target(described, options.interop_target)?
-    return check_unit(unit, toolchain_for(unit)?, format)
 
 
 def inspected_dependencies(options: Options) -> Result[i32, str]:
@@ -1111,27 +1021,8 @@ def lint(arguments: list[str]) -> None:
             finish("lint", rust_request(selected).and_then((request) => lint_rust(request)))
 
 
-def build(arguments: list[str]) -> None:
-    """
-    Compile an Incan source unit or a Rust project against the installed toolchain's registry units. Without PATH, or
-    with a directory, the unit is the enclosing Loaf's.
-    """
-    match parse_options(arguments, ".", true):
-        Err(reason) => syntax_error("build", reason)
-        Ok(options) =>
-            selected = validated("build", located("build", options))
-            prepared_lock("build", selected)
-            build_selected(selected)
-
-
-def build_selected(options: Options) -> None:
-    """Build an Incan source if the path names one, else the Rust project it names, printing its binaries."""
-    match entry_source(Path(options.path), options.manifests):
-        Err(reason) => fail(f"{invoked()} build: {reason}", 1)
-        Ok(Some(source)) =>
-            finish("build", built(options, source))
-            return
-        Ok(None) => pass
+def build_rust_project(options: Options) -> None:
+    """Build the Rust project PATH names, which has no Incan entry, against the installed registry; print its binaries."""
     if options.output != "":
         fail(f"{invoked()} build: OUTPUT_DIR requires an Incan program build", 1)
     match build_project(options):
@@ -1169,47 +1060,10 @@ def rust_request(options: Options) -> Result[RustBuild, str]:
     return Ok(request)
 
 
-def built(options: Options, source: Path) -> Result[i32, str]:
-    """
-    Build a source file or a project's conventional library or main program, preparing its path dependencies.
-
-    1. A library takes no program entries, and no build takes `--argv0`.
-    2. A program is built by the project's owner when it serves the unit.
-    3. Otherwise describe the unit and build it here: a library into its artifact directory, a program into `bin`.
-    """
-    # 1. A library takes no program entries, and no build takes `--argv0`.
-    library = source.name() == "lib.incn"
-    if options.argv0 != None or (library and len(options.program_entries) > 0):
-        return Err("--argv0 requires run; program entries require a program unit")
-    # 2. A program the project's owner serves is built there, and this process only reports the owner's status.
-    if not library:
-        match via_owner("build", options, source):
-            Some(reply) => return delivered(options, status_code(reply.exit), Path(reply.binary))
-            None => pass
-    # 3. Anything else is described and built here: a library into its artifact directory, a program into `bin`.
-    mut unit = describe(source, options.profile, options.request, options.manifests)?
-    unit = with_c_abi_target(unit, options.interop_target)?
-    unit.program_entries = options.program_entries
-    mut output = program_binary(unit)
-    if library:
-        if options.output != "":
-            return Err("OUTPUT_DIR requires an Incan program build")
-        unit.kind = "library"
-        directory = dependency_artifact_dir(unit.project_root, unit.package, unit.profile)
-        output = directory.joinpath(f"lib{crate_name(unit)}.rlib")
-        toolchain = toolchain_for(unit)?
-        ready = prepare_native(unit, toolchain)?
-        status = compile_library_unit(ready, toolchain, output)?
-        if status != 0 or not options.codegraph:
-            return Ok(status)
-        return published_library_graph(ready, toolchain, directory)
-    return delivered(options, compile_unit(planned_program(unit, false)?, toolchain_for(unit)?, output)?, output)
-
-
 def records_library_graph(command: str, options: Options, source: Path, built: Result[i32, str]) -> Result[i32, str]:
     """
-    A records library build asked for its graph: the engine built the library, and the graph is exported and published
-    here by the first engine's own route, as `inspect codegraph` exports a graph in this process.
+    A library build asked for its graph: the engine built the library, and the graph is exported and published here,
+    as `inspect codegraph` exports a graph in this process.
     """
     code = built?
     if command != "build" or not options.codegraph or code != 0:
@@ -1221,16 +1075,8 @@ def records_library_graph(command: str, options: Options, source: Path, built: R
     return published_library_graph(ready, toolchain, dependency_artifact_dir(unit.project_root, unit.package, unit.profile))
 
 
-def delivered(options: Options, code: i32, binary: Path) -> Result[i32, str]:
-    """After a successful program build, place a fresh copy of the executable in OUTPUT_DIR, as 0.5.1's build did."""
-    if code != 0 or options.output == "":
-        return Ok(code)
-    deliver_program(options.output, binary)?
-    return Ok(0)
-
-
 def owner(arguments: list[str]) -> None:
-    """`oven owner stop`: stop the resident owners of this home."""
+    """`oven owner stop`: stop this home's engines, waiting until they exit, and make its compiler workers retire."""
     match unknown_option(arguments):
         Some(reason) => syntax_error("owner", reason)
         None => pass
@@ -1238,9 +1084,9 @@ def owner(arguments: list[str]) -> None:
         syntax_error("owner", f"unknown command `{arguments[0]}`")
     if arguments != ["stop"]:
         syntax_error("owner", "expected `stop`")
-    match stop_owners():
+    match stop_residents():
         Err(reason) => fail(f"oven owner: {reason}", 1)
-        Ok(stopped) => println(f"stopped {stopped} owners")
+        Ok(stopped) => println(f"stopped {stopped.engines} engine(s) and {stopped.workers} compiler worker(s)")
 
 
 def expected_artifacts(arguments: list[str]) -> list[str]:

@@ -12,7 +12,15 @@ from pub::incan_platform.trace import flush as flush_trace
 from compiler_worker import pool_size
 from decimal_text import digits_only
 from engine_channel import Channel, Envelope
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, owner_uid, record_endpoint, transport, withdraw_endpoint
+from engine_endpoint import (
+    HANDSHAKE_SECONDS,
+    endpoint,
+    owner_uid,
+    record_endpoint,
+    record_identity,
+    transport,
+    withdraw_endpoint,
+)
 from engine_messages import (
     Accepted,
     Cancelled,
@@ -87,8 +95,11 @@ pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None
     # A caller whose runtime directory names another socket path finds this one through the store; without the
     # record only callers sharing this environment can.
     _ = record_endpoint(selected.record, selected.socket)
+    # `oven owner stop` and re-admission find every running generation through its identity record.
+    record_identity(selected.identity_record, identity)?
     mut state = ServiceState(identity=identity, store=root, last_active=0)
     outcome = event_loop(listener, state, idle)
+    discard_file(Path(selected.identity_record))
     withdraw_endpoint(selected.record, selected.socket)
     discard_file(Path(selected.socket))
     return outcome

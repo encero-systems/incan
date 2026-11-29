@@ -1,6 +1,6 @@
 # CLI reference
 
-An Incan installation provides two commands, `oven` and `incan`, as one program. `oven` is the project command: it runs, checks, tests, builds and describes units, inspects their operational facts, and manages the bakery and resident owners. `incan` is the language command: compiler diagnostics, formatting, semantic inspection, the context server and the toolchain. Except for explicit direct-source execution, `incan run`, `incan check`, `incan test` and `incan build` perform the same operation as the `oven` command of the same name: the same unit, profile, features, artifacts and exit status.
+An Incan installation provides two commands, `oven` and `incan`, as one program. `oven` is the project command: it runs, checks, tests, builds and describes units, inspects their operational facts, and manages the bakery and its resident processes. `incan` is the language command: compiler diagnostics, formatting, semantic inspection, the context server and the toolchain. Except for explicit direct-source execution, `incan run`, `incan check`, `incan test` and `incan build` perform the same operation as the `oven` command of the same name: the same unit, profile, features, artifacts and exit status.
 
 ## Usage
 
@@ -224,7 +224,7 @@ Trust controls only whether unattended preparation and the language server may r
 
 An uncaught bounds failure on a list read prints the `IndexError` message and the authored `path:line:column` when that location is available.
 
-With `INCAN_ENGINE=records`, `PATH` selects the unit legacy mode selects, with the same options, and the profile must be `debug` or `release`. A unit the engine keeps no declaration records for, such as a library, a unit with Cloves, vocabulary or foreign headers, or one with feature selections, additional program entries or `--interop-target`, is compiled whole under the identity of all its inputs; an `--engine-report` counts it in `whole_unit_compiles` and its `checks` names the reason. Editable Incan path dependencies are captured with the program. Build and run select the same compiled unit. The program runs only after successful capture and native selection. `--engine-report` retains a proof report and prints one JSON line before any program output. Without that flag, proof reporting adds no console output. The flag is refused in legacy mode.
+The profile must be `debug` or `release`. A unit the engine keeps no declaration records for, such as a library, a unit with Cloves, vocabulary or foreign headers, or one with feature selections, additional program entries or `--interop-target`, is compiled whole under the identity of all its inputs; an `--engine-report` counts it in `whole_unit_compiles` and its `checks` names the reason. Editable Incan path dependencies are captured with the program. Build and run select the same compiled unit. The program runs only after successful capture and native selection. `--engine-report` retains a proof report and prints one JSON line before any program output. Without that flag, proof reporting adds no console output.
 
 ## `oven check`
 
@@ -232,7 +232,7 @@ Checks the source at `PATH` without producing an executable. A directory, or no 
 
 The JSON report has `schema_version: 2`, Boolean `ok`, and a `diagnostics` array. Diagnostic entries carry `code`, `severity`, `phase`, `origin`, `message`, `primary_span`, `notes`, `hints` and `explain`, with additional related or comparison fields when applicable. `explain` is always the string `incan explain CODE`, with the diagnostic's code. Message wording is not stable. A span carries its source file and positions, including byte offsets.
 
-With `INCAN_ENGINE=records`, `PATH` selects a unit as records-mode [`run`](#oven-run) does, `--format` accepts `text` or `json`, and the check writes no lock.
+`PATH` selects a unit as [`run`](#oven-run) does, and the check writes no lock.
 
 ## `oven lint`
 
@@ -285,7 +285,7 @@ A library source named `lib.incn` produces an rlib and checked library sidecars.
 
 `--report json` runs the same build and prints one JSON build report on stdout, or writes it to `--report-output PATH`. The build's own output goes to stderr, and the command exits with the build's status. The report has `schema_version` `1`, `command` `build`, `incan_version`, `path` (the given `PATH`, empty without one), `profile` (the `--profile` value, `debug` without one), `status` (`succeeded` or `failed`), `exit_code`, `artifacts`, each with `kind` (`executable` or `library`), `path` and, when the file exists, `size` and `sha256`, and `timings` with `total_milliseconds`. Without `PATH` the artifacts are those of the project at the working directory. A `--report` other than `json`, and `--report-output` without `--report json`, exit `2`.
 
-With `INCAN_ENGINE=records`, `PATH` selects a unit as records-mode [`run`](#oven-run) does, with the same `--engine-report` behavior, and `OUTPUT_DIR` receives the built program as in legacy mode. A `PATH` without an Incan entry builds its Rust project as legacy mode does. Build does not execute the selected program; program arguments and `--argv0` exit `2`.
+`PATH` selects a unit as [`run`](#oven-run) does, with the same `--engine-report` behavior, and `OUTPUT_DIR` receives a fresh copy of the built program. A `PATH` without an Incan entry builds its Rust project against the installed registry. Build does not execute the selected program; program arguments and `--argv0` exit `2`.
 
 ## `oven describe-unit`
 
@@ -322,7 +322,7 @@ Formats one or more files or directory trees, or the current directory without `
 
 ## `oven owner stop`
 
-Stops resident project owners belonging to the selected Incan home. An owner also retires on its own, after any request it is serving: once it has served nothing for `OVEN_OWNER_IDLE` seconds, or within about a second of its socket or its home being removed. `OVEN_OWNER=off` disables owner use for run, build and test. Executables may still be reused with owners disabled. Tests execute afresh even when their executable is reused.
+Stops the resident processes of the selected Incan home: every engine serving its bakery, whatever toolchain generation started it, and its compiler workers. An engine first finishes the request it is serving. The command returns once every engine has exited, and exits `1` when an engine still runs after 600 seconds. The command withdraws each compiler worker's socket; a worker that nothing can reach retires after the requests it already holds. The command prints `stopped N engine(s) and M compiler worker(s)`. An engine also retires on its own once it has served nothing for 600 seconds.
 
 ## `oven bakery gc`
 
@@ -538,7 +538,7 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 
 ## `oven inspect run ID --proofs`
 
-Requires `INCAN_ENGINE=records`. `ID` is the 32-character lowercase hexadecimal `run` field printed by a command with `--engine-report`. The command prints that retained report as one JSON object; an unknown or malformed id is an error. Reports are retained only when explicitly requested. 0.5.1's `incan inspect oven` and `oven inspect oven`, which read an Oven Alpha receipt, exit `2` naming this command.
+`ID` is the 32-character lowercase hexadecimal `run` field printed by a command with `--engine-report`. The command prints that retained report as one JSON object; an unknown or malformed id is an error. Reports are retained only when explicitly requested. 0.5.1's `incan inspect oven` and `oven inspect oven`, which read an Oven Alpha receipt, exit `2` naming this command.
 
 | Field | JSON type | Contract |
 | --- | --- | --- |
@@ -576,17 +576,14 @@ A release build of `incan` carries a release signer, stamped into the program by
 
 | Name | Contract |
 | --- | --- |
-| `INCAN_HOME` | Toolchain, cache and owner home. Default: `.incan` under `HOME`, or `USERPROFILE` when `HOME` is absent. |
+| `INCAN_HOME` | Toolchain, bakery and cache home. Default: `.incan` under `HOME`, or `USERPROFILE` when `HOME` is absent. |
 | `INCAN_STDLIB` | Optional directory containing standard-package source directories with `loaf.toml`; otherwise the installed toolchain's `stdlib` directory is selected. Compiled artifacts belong to the installed toolchain and selected profile. Its sources, like those of any standard, runtime or compiler Loaf a build reaches through a path, must be the ones the installed native generation was built from: a build that reaches an installed native crate whose selected sources differ is refused before anything compiles, naming each such crate. |
-| `INCAN_ENGINE` | `legacy` (default) or `records`. It applies to `run`, `check`, `test`, `build`, `describe-unit` and `inspect run`; every other command ignores it, and on those six another value exits `2` with `INCAN_ENGINE must be legacy or records`. Records mode runs `run`, `check` and `build` on unit records, runs `test` and `describe-unit` as legacy mode does, and serves `inspect run ID --proofs`. A records-mode request it does not implement exits `1` without falling back to legacy. |
 | `OVEN_BODY_REFUSALS` | `default` or `list`. With `list`, a records-mode compile checks every compiled body's source projection before publishing and fails with `compiled body projection refusal list (N):` followed by each numbered refusal; `default` stops at the first. Another value fails the command with `OVEN_BODY_REFUSALS must be default or list`. |
 | `INCAN_JOBS` | A positive integer: how many ready Rust units a build compiles at once, and how many compiler workers one compiler generation runs. Default: the CPU count. The worker count never exceeds what physical memory holds at the workers' footprint ceiling. Another value selects the default. |
 | `INCAN_C_COMPILER` | `host` selects the host C compiler for [`[c]`](project_configuration.md#c) Cloves. A build that compiles a Clove without it is refused. |
 | `INCAN_C_ABI_CLANG` | The Clang executable that verifies checked C bindings, in place of the installed toolchain's own Clang or the platform's; see [`std.interop`](../../language/reference/stdlib/interop.md). |
 | `INCAN_BAKERY` | Optional bakery directory for one invocation. It overrides `storage.root` in the home's `config.toml` without changing the file; otherwise the [storage policy](#storage-policy) selects the bakery, `<INCAN_HOME>/bakery` by default. |
 | `INCAN_SYSROOT` | Explicit local Rust sysroot for installation. Otherwise installation probes Rustup `1.98.0`, then `rustc`. Identity verification is required. |
-| `OVEN_OWNER` | `off` disables resident owner use. |
-| `OVEN_OWNER_IDLE` | Seconds a resident owner started by this command may serve nothing before it retires: a whole number, at least `4`. Default: `600`. |
 | `INCAN_ENGINE_TRACE` | Existing directory, the [tracing](#tracing) channel. |
 
 ## Tracing

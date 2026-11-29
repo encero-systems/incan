@@ -412,7 +412,6 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             console="",
-            worker_generation="",
             native_closures=NativeClosureInput(),
             registry_lock=optional_path(document, "registry_lock", directory)?,
             c_compiler=optional_path(document, "c_compiler", directory)?,

@@ -1,6 +1,5 @@
 # behavior: a records build and a run of another program compile one shared project library
 # environment:
-#   INCAN_ENGINE=records
 #   INCAN_BAKERY=target/case-bakery
 # cli-commands:
 #   oven build src/main.incn
