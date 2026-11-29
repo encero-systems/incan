@@ -19,6 +19,7 @@ fn panic_message<R>(run: impl FnOnce() -> R + std::panic::UnwindSafe) -> Option<
     }
 }
 
+/// Copy a literal into the owned `String` that the runtime's text parameters take.
 fn text(value: &str) -> String {
     value.to_owned()
 }
@@ -26,6 +27,8 @@ fn text(value: &str) -> String {
 mod scalars {
     use super::*;
 
+    /// Ints, floats and bools format with the language spelling: integral floats keep `.0`, floats from `1e16` up
+    /// switch to exponent form, and `-0.0` keeps its sign.
     #[test]
     fn scalar_formatting_keeps_the_language_spelling() {
         assert_eq!(format_int(-42), "-42");
@@ -39,6 +42,8 @@ mod scalars {
         assert_eq!(format_bool(false), "false");
     }
 
+    /// Debug spellings match what tuple display prints: integral floats keep `.0`, unit is `()`, and text is quoted
+    /// and escaped.
     #[test]
     fn debug_spellings_match_tuple_display() {
         assert_eq!(debug_int(1), "1");
@@ -48,6 +53,7 @@ mod scalars {
         assert_eq!(debug_text(&text("x\n")), "\"x\\n\"");
     }
 
+    /// A failed assertion panics with `AssertionError`, followed by `: message` only when a message was given.
     #[test]
     fn assertion_failures_carry_the_language_payload() {
         assert_eq!(
@@ -60,6 +66,7 @@ mod scalars {
         );
     }
 
+    /// A nonzero range step passes, and a zero step raises the language's `range()` ValueError.
     #[test]
     fn range_validation_rejects_a_zero_step() {
         validate_range(0, 5, 1);
@@ -69,6 +76,8 @@ mod scalars {
         );
     }
 
+    /// Zero, either signed zero, empty text and empty lists are false while NaN is true, and `boolean_and` and
+    /// `boolean_or` combine like their operators.
     #[test]
     fn truth_follows_the_language_rules() {
         assert!(!truth_int(0) && truth_int(-1));
@@ -80,6 +89,8 @@ mod scalars {
         assert!(boolean_or(false, true) && !boolean_or(false, false));
     }
 
+    /// `abs` of `i64::MIN` and an overflowing integer `sum` raise their builtin overflow ValueErrors, and a bool `sum`
+    /// counts the true items.
     #[test]
     fn absolute_and_sum_keep_their_overflow_errors() {
         assert_eq!(absolute_int(-7), 7);
@@ -97,6 +108,8 @@ mod scalars {
         assert_eq!(sum_int(&vec![i64::MIN, -0]), i64::MIN);
     }
 
+    /// `min` and `max` read borrowed lists of every scalar carrier, and an empty list raises the empty-sequence
+    /// ValueError.
     #[test]
     fn extrema_borrow_their_lists() {
         assert_eq!(minimum_int(&vec![3, 1, 2]), 1);
@@ -113,6 +126,7 @@ mod scalars {
         );
     }
 
+    /// Integer powers wrap at each width as the release runtime does, and honor only the low 32 bits of the exponent.
     #[test]
     fn integer_power_wraps_like_the_release_runtime() {
         assert_eq!(power_i64(2, 62), 4611686018427387904);
@@ -127,6 +141,7 @@ mod scalars {
         assert_eq!(power_i64(7, 1 << 32), 1);
     }
 
+    /// Float powers of both widths give the native `powf` result.
     #[test]
     fn float_power_uses_the_native_operation() {
         assert_eq!(power_f64(2.0, 0.5), 2.0_f64.powf(0.5));
@@ -134,6 +149,7 @@ mod scalars {
         assert_eq!(power_f32(2.0, 3.0), 8.0);
     }
 
+    /// Text files round-trip UTF-8, and reading a missing file returns the native error's display text.
     #[test]
     fn files_report_their_native_errors() {
         let directory = std::env::temp_dir().join(format!("incan-runtime-{}", std::process::id()));
@@ -156,6 +172,8 @@ mod scalars {
 mod numbers {
     use super::*;
 
+    /// Exact-width casts follow the language: wider integers keep their low 64 bits, floats truncate toward zero and
+    /// saturate, and NaN becomes zero.
     #[test]
     fn exact_widths_cast_like_the_language() {
         assert_eq!(int_u64(u64::MAX), -1);
@@ -171,6 +189,8 @@ mod numbers {
         assert_eq!(float_usize(4), 4.0);
     }
 
+    /// Exact-width numbers format with their own display, integral floats of both widths keep `.0`, and a small
+    /// `f32` stays in positional form.
     #[test]
     fn exact_widths_format_with_their_display() {
         assert_eq!(format_i8(-13), "-13");
@@ -183,6 +203,8 @@ mod numbers {
         assert_eq!(format_usize(7), "7");
     }
 
+    /// Floor division and modulo round toward negative infinity at each width, and an integer zero divisor raises
+    /// ZeroDivisionError.
     #[test]
     fn python_division_keeps_flooring_and_zero_errors() {
         assert_eq!(py_floor_div_i8(-7, 3), -3);
@@ -198,6 +220,7 @@ mod numbers {
         );
     }
 
+    /// Negating a signed minimum wraps back to that minimum instead of overflowing.
     #[test]
     fn negation_wraps_at_the_minimum() {
         assert_eq!(negate_i8(5), -5);
@@ -206,6 +229,8 @@ mod numbers {
         assert_eq!(negate_isize(isize::MIN), isize::MIN);
     }
 
+    /// Text parses to int and float, and rejected input, surrounding whitespace included, raises the
+    /// `cannot convert` ValueError.
     #[test]
     fn parsing_keeps_the_language_errors() {
         assert_eq!(parse_int(&text("42")), 42);
@@ -224,6 +249,7 @@ mod numbers {
         );
     }
 
+    /// Finite and NaN checks answer for each float width on its own carrier.
     #[test]
     fn float_classification_uses_the_carrier() {
         assert!(is_finite_f64(1.0) && !is_finite_f64(f64::INFINITY));
@@ -231,6 +257,7 @@ mod numbers {
         assert!(is_finite_f32(1.0) && is_nan_f64(f64::NAN));
     }
 
+    /// The explicit u8 checked, wrapping and saturating operations give the native results at overflow.
     #[test]
     fn u8_policies_are_the_native_ones() {
         assert_eq!(checked_add_u8(250, 10), None);
@@ -247,6 +274,7 @@ mod numbers {
         assert_eq!(saturating_pow_u8(2, 8), 255);
     }
 
+    /// Decimals format with their written scale but compare by numeric value, so `1.0` equals `1.00`.
     #[test]
     fn decimals_compare_by_value() {
         let one = decimal_from_parts(10, 1);
@@ -263,6 +291,8 @@ mod numbers {
 mod texts {
     use super::*;
 
+    /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
+    /// Unicode scalars and keep the legacy helpers' results.
     #[test]
     fn text_operations_keep_their_legacy_results() {
         let sample = text("  Héllo, World  ");
@@ -278,6 +308,8 @@ mod texts {
         assert_eq!(concat_text(&text("ab"), &text("cd")), "abcd");
     }
 
+    /// Containment, prefix and suffix checks and the ordering and equality comparisons on text give the language's
+    /// results.
     #[test]
     fn text_predicates_and_comparisons() {
         assert!(contains_text(&text("hello"), &text("ell")));
@@ -291,6 +323,8 @@ mod texts {
         assert!(equal_text(&text("a"), &text("a")) && unequal_text(&text("a"), &text("b")));
     }
 
+    /// A separator split keeps empty pieces, an omitted separator keeps the whole input, whitespace splitting drops
+    /// empty pieces at Unicode spaces, and joining puts the separator between items.
     #[test]
     fn splitting_and_joining() {
         assert_eq!(split_text(&text("a,b,,c"), &text(",")), vec!["a", "b", "", "c"]);
@@ -302,6 +336,7 @@ mod texts {
         );
     }
 
+    /// Text iterates and enumerates by Unicode scalar, bytes enumerate as integers, and lists enumerate from index 0.
     #[test]
     fn text_iteration_yields_scalars() {
         assert_eq!(text_items(&text("hé!")), vec!["h", "é", "!"]);
@@ -314,6 +349,8 @@ mod texts {
         );
     }
 
+    /// Codecs accept only normalized UTF-8 labels and the `strict` or `replace` policies, and each rejected option
+    /// keeps its coded error text.
     #[test]
     fn text_codec_policies_and_errors() {
         assert!(text_codec_encoding_valid(&text(" UTF_8 ")));
@@ -354,6 +391,7 @@ mod texts {
         );
     }
 
+    /// Frozen text formats through its display, and frozen bytes report their length and copy into an owned buffer.
     #[test]
     fn frozen_text_observations() {
         assert_eq!(format_frozen(FrozenCarrier::new("frozen")), "frozen");
@@ -365,6 +403,8 @@ mod texts {
 mod lists_and_collections {
     use super::*;
 
+    /// List reads and writes accept negative indices as Python does, and sorting, slicing, search, concatenation and
+    /// mutation give the legacy results.
     #[test]
     fn list_operations_keep_python_indexing() {
         let mut values = empty_list::<i64>();
@@ -392,6 +432,8 @@ mod lists_and_collections {
         assert_eq!(clone_list(&values), vec![8, 7]);
     }
 
+    /// Writing through a reborrowed element of a list of exclusive references changes the referenced value, at
+    /// negative and positive indices.
     #[test]
     fn stored_exclusive_references_are_reborrowed_to_their_referent() {
         let mut first = String::from("ada");
@@ -402,6 +444,7 @@ mod lists_and_collections {
         assert_eq!((first.as_str(), second.as_str()), ("Leiden", "grace!"));
     }
 
+    /// An out-of-range read, a pop from an empty list and a failed search raise their IndexError and ValueError texts.
     #[test]
     fn list_errors_keep_their_messages() {
         assert_eq!(
@@ -418,6 +461,8 @@ mod lists_and_collections {
         );
     }
 
+    /// Dictionary reads copy values out, default and optional reads cover absent keys, and a missing key raises the
+    /// quoted KeyError.
     #[test]
     fn dictionaries_copy_values_and_report_missing_keys() {
         let mut values = empty_dict::<String, i64>();
@@ -450,6 +495,8 @@ mod lists_and_collections {
         assert_eq!(target, values);
     }
 
+    /// Sets deduplicate inserts, a cursor reads in the live iteration order, and an out-of-bounds cursor raises
+    /// IndexError.
     #[test]
     fn sets_keep_membership_and_cursors() {
         let mut values = empty_set::<i64>();
@@ -471,6 +518,8 @@ mod lists_and_collections {
         assert_eq!(grown, HashSet::from([1, 2, 3, 4]));
     }
 
+    /// Zip polling draws the left item before the right one, so a shorter right list still advances the left cursor,
+    /// and a clone resumes at its own cursors.
     #[test]
     fn zip_cursors_poll_left_before_right() {
         let mut zipped = zip_lists(vec![1, 2, 3], vec![text("a"), text("b")]);
@@ -552,6 +601,8 @@ mod statics_and_names {
         assert!(!begin_unit_module_initialization(loaf, 0));
     }
 
+    /// A callable name is registered per module and address, a later registration renames it, and an unregistered
+    /// pair reads `<callable>`.
     #[test]
     fn callable_names_are_scoped_by_module() {
         assert_eq!(callable_name(text("m"), 41), "<callable>");
@@ -575,8 +626,11 @@ mod statics_and_names {
         assert_eq!(callable_name(text("m"), 1), "decorated");
     }
 
+    /// An initializer that reenters its own decorated binding raises the recursive-initialization ValueError instead
+    /// of deadlocking.
     #[test]
     fn recursive_decorated_binding_is_refused() {
+        /// Initialize the `loop` binding with this function as its own publisher, so publishing reenters the claim.
         fn reenter() {
             initialize_binding(
                 text("m2"),
@@ -607,6 +661,7 @@ mod statics_and_names {
 mod failures {
     use super::*;
 
+    /// Unwrapping None or an Err panics with the standard library's texts, the error formatted through Debug.
     #[test]
     fn unwraps_keep_the_standard_messages() {
         assert_eq!(
@@ -619,6 +674,8 @@ mod failures {
         );
     }
 
+    /// Failed Some, Ok, Err and None pattern assertions panic with the `std.testing` texts, and a custom message
+    /// replaces the default text.
     #[test]
     fn pattern_assertions_keep_std_testing_messages() {
         assert_eq!(
@@ -640,11 +697,15 @@ mod failures {
         assert_eq!(panic_message(|| missing_some_with(text("why"))).as_deref(), Some("why"));
     }
 
+    /// A raises assertion passes on the expected error category and otherwise fails naming what was raised, or with
+    /// the custom message when one is given.
     #[test]
     fn raises_assertions_match_the_error_category() {
+        /// Raise a ValueError with the message `bad`.
         fn value_error() {
             incan_std_primitives::errors::raise_value_error("bad");
         }
+        /// Return without raising anything.
         fn quiet() {}
         assert_raises_deferred(value_error, text("ValueError"), String::new());
         assert_eq!(
@@ -661,6 +722,8 @@ mod failures {
         );
     }
 
+    /// Newtype parsing keeps the native error text, newtype sums wrap, checked hook results pass or panic with their
+    /// context, and validation errors format with their code.
     #[test]
     fn newtype_and_validation_helpers() {
         assert_eq!(parse_newtype_int(text("12")), Ok(12));
@@ -681,6 +744,7 @@ mod failures {
         );
     }
 
+    /// Carriers format through Debug, payloads clone natively, and `raise_value_error` panics as a ValueError.
     #[test]
     fn carriers_use_their_native_traits() {
         assert_eq!(format_carrier(&Some(3)), "Some(3)");
@@ -688,6 +752,7 @@ mod failures {
         assert_eq!(raise_value_error_message(), Some(text("ValueError: stop")));
     }
 
+    /// Catch the panic text `raise_value_error` produces for the message `stop`.
     fn raise_value_error_message() -> Option<String> {
         panic_message(|| raise_value_error(text("stop")))
     }
@@ -702,6 +767,8 @@ mod models {
         label: String,
     }
 
+    /// Models print, compare and round-trip JSON through their derived traits, generic display drops a float's `.0`,
+    /// and scalars serialize as JSON.
     #[test]
     fn model_operations_use_the_derived_traits() {
         let left = Point { x: 1, label: text("a") };
@@ -726,6 +793,7 @@ mod models {
 mod frozen {
     use super::*;
 
+    /// Frozen lists and sets report their length and yield items, display texts and owned bytes in baked order.
     #[test]
     fn frozen_lists_and_sets_read_in_baked_order() {
         let list = freeze_list(vec![text("b"), text("a")]);
@@ -747,6 +815,8 @@ mod frozen {
         assert_eq!(frozen_set_text_items(set), vec![text("3"), text("1")]);
     }
 
+    /// Frozen dicts keep duplicate keys in baked order, text and scalar lookups take the first matching key, and a
+    /// missing key raises the quoted KeyError.
     #[test]
     fn frozen_dicts_find_first_matching_keys() {
         let dict = incan_std_primitives::frozen::FrozenDict::new(&[("a", 1_i64), ("b", 2), ("a", 3)]);
@@ -776,14 +846,18 @@ mod generator_chains {
     use super::*;
     use incan_std_primitives::iter::Generator;
 
+    /// Wrap an integer list in a lazy list generator.
     fn ints(values: Vec<i64>) -> Generator<i64> {
         list_generator(values)
     }
 
+    /// Drain a generator into a list, in the order it yields.
     fn collect<T>(values: Generator<T>) -> Vec<T> {
         values.collect()
     }
 
+    /// A range source yields one item per poll and then reports exhaustion, and once, empty and set sources yield
+    /// their items.
     #[test]
     fn sources_poll_lazily() {
         let mut source = range_generator(0, 3, 1);
@@ -800,6 +874,8 @@ mod generator_chains {
         assert_eq!(from_set, vec![1, 2]);
     }
 
+    /// Take, skip, batch, chain, enumerate, zip, while, filter and map adapters keep source order and their limits,
+    /// and a negative take yields nothing.
     #[test]
     fn adapters_keep_their_order_and_limits() {
         assert_eq!(collect(take_generator(ints(vec![1, 2, 3]), 2)), vec![1, 2]);
@@ -846,6 +922,8 @@ mod generator_chains {
         );
     }
 
+    /// Step, flat-map and callable expansions yield each item's expansion in source order, for every carrier they
+    /// accept.
     #[test]
     fn expansions_draw_each_step_when_polled() {
         assert_eq!(

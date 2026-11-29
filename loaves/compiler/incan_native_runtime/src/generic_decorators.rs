@@ -36,6 +36,7 @@ static CACHES: LazyLock<Mutex<Vec<(usize, BindingCache)>>> = LazyLock::new(|| Mu
 /// Dynamic callable names, scoped by declaring module: `(module, address, name)`.
 static NAMES: LazyLock<Mutex<Vec<(String, usize, String)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 
+/// Lock the mutex, recovering the guard from a poisoned lock instead of panicking.
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }

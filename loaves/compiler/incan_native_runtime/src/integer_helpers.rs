@@ -12,6 +12,7 @@ pub(crate) trait WrappingFactor: Copy {
 macro_rules! wrapping_factor {
     ($($carrier:ty),*) => {
         $(impl WrappingFactor for $carrier {
+            /// Multiply through the carrier's native `wrapping_mul`.
             fn wrapping_factor(self, other: Self) -> Self {
                 self.wrapping_mul(other)
             }
