@@ -287,8 +287,8 @@ struct AdmittedDictionary {
 }
 
 /// Distinct admitted dictionaries one process keeps; a compiler and a settlement each read more than a few families
-/// in turn, so a short window evicted every set before it recurred.
-const RECENT_DICTIONARY_SETS: usize = 64;
+/// in turn, most of them under a single description, so a short window evicted every set before it recurred.
+const RECENT_DICTIONARY_SETS: usize = 128;
 
 static RECENT_DICTIONARIES: std::sync::Mutex<std::collections::VecDeque<AdmittedDictionary>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
@@ -318,7 +318,7 @@ fn admitted_dictionary<'a>(
     let mut body = Span::new(payload, origin);
     let eligible = inputs
         .encoded_descriptions
-        .filter(|(descriptions, _)| (2..=1024).contains(&descriptions.len()));
+        .filter(|(descriptions, _)| (1..=1024).contains(&descriptions.len()));
     let before = budget.left();
     let depth = budget.depth();
     if let Some((supplied, _)) = eligible {
