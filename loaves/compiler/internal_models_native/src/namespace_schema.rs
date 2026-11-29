@@ -44,6 +44,7 @@ pub fn executable_type_descriptions(include_declarations: bool) -> Vec<Descripti
     descriptions
 }
 
+/// Return every shape description of the checked namespace closure, in generated alphabetical order.
 pub fn namespace_descriptions() -> Vec<Description> {
     vec![
         shape_access_mode(),

@@ -1,6 +1,8 @@
 // Shape descriptions of the namespace closure, `access_mode` to `incan_primitive_type` in generated alphabetical order.
 // Included by `namespace_schema.rs`, translated mechanically from the reference module's generated descriptions.
 
+/// The `checked_namespace.AccessMode` record description: an explicit ownership mode, the type component that requests
+/// it and the underlying type.
 fn shape_access_mode() -> Description {
     model_description(
         b"\x62\x2f\x44\x95\x5c\x42\x00",
@@ -13,6 +15,8 @@ fn shape_access_mode() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiAlias` record description: an alias's name, anchor, target path and visibility, and the
+/// function or type it projects.
 fn shape_api_alias() -> Description {
     model_description(
         b"\x38\x96\xed\xb4\x16\x0b\x00",
@@ -36,6 +40,8 @@ fn shape_api_alias() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiCallableMetadata` record description: a callable's ownership, name, anchor, type
+/// parameters, receiver, parameters, return type and async flag.
 fn shape_api_callable_metadata() -> Description {
     model_description(
         b"\x51\xa0\x86\xd2\x00\x6d\x00",
@@ -53,6 +59,8 @@ fn shape_api_callable_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiClass` record description: a class's name, anchor, noncanonical docstring and sections,
+/// decorators, type parameters, base class, traits and adoptions, derives, fields, properties and methods.
 fn shape_api_class() -> Description {
     model_description(
         b"\x1c\x0f\x94\x55\x99\xfd\x00",
@@ -83,6 +91,7 @@ fn shape_api_class() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiConst` record description: a constant's name, anchor, type and optional literal value.
 fn shape_api_const() -> Description {
     model_description(
         b"\x53\xb6\xe9\x9d\x46\x9b\x00",
@@ -96,6 +105,8 @@ fn shape_api_const() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiDeclaration` enum description: one variant per declaration kind, `Function` to `Partial`,
+/// each wrapping that kind's API record.
 fn shape_api_declaration() -> Description {
     enum_schema(
         b"\x97\x08\x42\x8a\x03\xcc\x00",
@@ -204,6 +215,8 @@ fn shape_api_declaration() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiDocstring` record description: a parsed docstring's summary and its parameter, return,
+/// field, alias and decorator sections.
 fn shape_api_docstring() -> Description {
     model_description(
         b"\xfe\xfe\xfb\x4a\x64\xba\x00",
@@ -219,6 +232,7 @@ fn shape_api_docstring() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiDocstringEntry` record description: one named docstring entry and its description.
 fn shape_api_docstring_entry() -> Description {
     model_description(
         b"\xea\x6a\xca\xa3\xe0\x8b\x00",
@@ -230,6 +244,8 @@ fn shape_api_docstring_entry() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiDocstringReturn` record description: the documented return type, when written, and its
+/// description.
 fn shape_api_docstring_return() -> Description {
     model_description(
         b"\x2d\x7f\x97\xf3\x16\x82\x00",
@@ -241,6 +257,8 @@ fn shape_api_docstring_return() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiEnum` record description: an enum's name, anchor, noncanonical docstring and sections,
+/// decorators, type parameters, traits and adoptions, value type, variants, variant aliases, methods and derives.
 fn shape_api_enum() -> Description {
     model_description(
         b"\x66\xae\x2f\x01\x31\x1c\x00",
@@ -275,6 +293,8 @@ fn shape_api_enum() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiEnumVariant` record description: a variant's name, canonical identity, field types and
+/// optional value.
 fn shape_api_enum_variant() -> Description {
     model_description(
         b"\xe6\xd8\xdd\xf0\x1b\xb1\x00",
@@ -288,6 +308,7 @@ fn shape_api_enum_variant() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiEnumVariantAlias` record description: an alias name and the variant it targets.
 fn shape_api_enum_variant_alias() -> Description {
     model_description(
         b"\x16\x76\x18\x0a\xee\xbd\x00",
@@ -299,6 +320,8 @@ fn shape_api_enum_variant_alias() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiFunction` record description: a function's ownership, name, anchor, noncanonical docstring
+/// and sections, decorators, type parameters, parameters, return type and async flag.
 fn shape_api_function() -> Description {
     model_description(
         b"\xe1\xb4\x06\x3d\xa2\xe5\x00",
@@ -322,6 +345,8 @@ fn shape_api_function() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiMethod` record description: a method's ownership, name, canonical identity, visibility,
+/// alias target, anchor, docstring, decorators, signature, body flag and made-private lifecycle.
 fn shape_api_method() -> Description {
     model_description(
         b"\x24\xce\xdf\xee\xa4\xa7\x00",
@@ -355,6 +380,8 @@ fn shape_api_method() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiModel` record description: a model's name, anchor, noncanonical docstring and sections,
+/// decorators, type parameters, traits and adoptions, derives, fields, properties and methods.
 fn shape_api_model() -> Description {
     model_description(
         b"\xc9\xf3\xa3\x4a\xd8\x9f\x00",
@@ -384,6 +411,8 @@ fn shape_api_model() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiNewtype` record description: a newtype's declaration header, Rust-type flag, underlying
+/// type, checked constructor, value constraints, implicit coercion flag and methods.
 fn shape_api_newtype() -> Description {
     model_description(
         b"\xa5\x8b\xe0\xc9\x86\x03\x00",
@@ -416,6 +445,8 @@ fn shape_api_newtype() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiPartial` record description: a partial's name, anchor, target path and kind, presets, and
+/// the resulting type parameters, parameters, return type and async flag.
 fn shape_api_partial() -> Description {
     model_description(
         b"\xef\x97\x29\x37\x75\xf5\x00",
@@ -434,6 +465,8 @@ fn shape_api_partial() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiProjectedFunction` record description: the source path of a function an alias projects,
+/// its callable metadata and its decorators.
 fn shape_api_projected_function() -> Description {
     model_description(
         b"\x7b\x0d\xb3\x09\x24\x99\x00",
@@ -446,6 +479,7 @@ fn shape_api_projected_function() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiProperty` record description: a property's name, canonical identity and return type.
 fn shape_api_property() -> Description {
     model_description(
         b"\x65\xa8\x15\x37\x29\xb5\x00",
@@ -458,6 +492,7 @@ fn shape_api_property() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiStatic` record description: a static's name, anchor and type.
 fn shape_api_static() -> Description {
     model_description(
         b"\xf3\x0e\x61\xc4\x6b\xc4\x00",
@@ -470,6 +505,8 @@ fn shape_api_static() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiTrait` record description: a trait's name, anchor, noncanonical docstring and sections,
+/// decorators, type parameters, supertraits, required fields and methods.
 fn shape_api_trait() -> Description {
     model_description(
         b"\xe6\x32\xe4\x53\x86\xa4\x00",
@@ -492,6 +529,7 @@ fn shape_api_trait() -> Description {
     )
 }
 
+/// The `checked_namespace.ApiTypeAlias` record description: an alias declaration's name, anchor and type alias export.
 fn shape_api_type_alias() -> Description {
     model_description(
         b"\x89\x9d\xc2\x08\x68\xa6\x00",
@@ -504,6 +542,8 @@ fn shape_api_type_alias() -> Description {
     )
 }
 
+/// The `checked_namespace.CanonicalIdentityExport` record description: a published identity's namespace, origin,
+/// declaration name, kind spelling and declaration span.
 fn shape_canonical_identity_export() -> Description {
     model_description(
         b"\xf1\xbb\x07\x0a\x87\xe5\x00",
@@ -518,6 +558,8 @@ fn shape_canonical_identity_export() -> Description {
     )
 }
 
+/// The `checked_namespace.CanonicalIdentityNamespaceExport` enum description: the lexical, member or module-path
+/// namespace of a published identity.
 fn shape_canonical_identity_namespace_export() -> Description {
     enum_schema(
         b"\x2f\xca\xc8\xfd\xb6\xa9\x00",
@@ -530,6 +572,8 @@ fn shape_canonical_identity_namespace_export() -> Description {
     )
 }
 
+/// The `checked_namespace.CanonicalIdentityOriginExport` enum description: a package library and module path, a Rust
+/// crate path, or a builtin.
 fn shape_canonical_identity_origin_export() -> Description {
     enum_schema(
         b"\x25\x18\x22\x30\xed\x42\x00",
@@ -553,6 +597,8 @@ fn shape_canonical_identity_origin_export() -> Description {
     )
 }
 
+/// The `checked_namespace.CanonicalIdentitySpanExport` record description: an optional expansion and the noncanonical
+/// start and end byte offsets.
 fn shape_canonical_identity_span_export() -> Description {
     model_description(
         b"\x18\x80\xe9\x67\x01\x51\x00",
@@ -565,6 +611,8 @@ fn shape_canonical_identity_span_export() -> Description {
     )
 }
 
+/// The `checked_namespace.CanonicalSymbolId` record description: a symbol's namespace, origin, declaration name, kind,
+/// optional scope discriminant and declaration span.
 fn shape_canonical_symbol_id() -> Description {
     model_description(
         b"\x28\xcd\xd4\x29\xf7\xec\x00",
@@ -584,6 +632,8 @@ fn shape_canonical_symbol_id() -> Description {
     )
 }
 
+/// The `checked_namespace.CheckedApiMetadata` record description: the API schema version, derivable traits, module path
+/// and declarations.
 fn shape_checked_api_metadata() -> Description {
     model_description(
         b"\x3b\xa3\x24\x83\x9c\x88\x00",
@@ -597,6 +647,9 @@ fn shape_checked_api_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.CheckedNamespaceInterface` record description, the namespace row's root: API metadata,
+/// identity and member maps, constructor defaults, nominal scope, provider carriers, and compiled libraries, providers
+/// and types.
 fn shape_checked_namespace_interface() -> Description {
     model_description(
         b"\x78\xd2\xc9\xd3\x8a\xe9\x00",
@@ -642,6 +695,8 @@ fn shape_checked_namespace_interface() -> Description {
     )
 }
 
+/// The `checked_namespace.DecoratorArgMetadata` enum description: a positional or named decorator argument and its
+/// value.
 fn shape_decorator_arg_metadata() -> Description {
     enum_schema(
         b"\x1c\xe4\x23\x0b\x70\xb4\x00",
@@ -668,6 +723,8 @@ fn shape_decorator_arg_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.DecoratorCallArgMetadata` enum description: a positional, named, positional-unpack or
+/// keyword-unpack argument of a call inside a decorator value.
 fn shape_decorator_call_arg_metadata() -> Description {
     enum_schema(
         b"\x27\x26\x60\x14\xd2\x7b\x00",
@@ -712,6 +769,7 @@ fn shape_decorator_call_arg_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.DecoratorDictEntry` record description: one key and value of a dict in a decorator value.
 fn shape_decorator_dict_entry() -> Description {
     model_description(
         b"\x28\x6b\xa6\x8b\x36\x27\x00",
@@ -723,6 +781,8 @@ fn shape_decorator_dict_entry() -> Description {
     )
 }
 
+/// The `checked_namespace.DecoratorMetadata` record description: a decorator's path, source name, span, type arguments,
+/// arguments and the callable it decorates.
 fn shape_decorator_metadata() -> Description {
     model_description(
         b"\x36\x81\xcf\x30\xaf\xc4\x00",
@@ -742,6 +802,8 @@ fn shape_decorator_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.DecoratorValue` enum description: a literal, a constant or symbol reference, a list, dict,
+/// call or type, or an unsupported value with its reason.
 fn shape_decorator_value() -> Description {
     enum_schema(
         b"\xdc\x40\x7c\x00\x2e\x08\x00",
@@ -810,6 +872,7 @@ fn shape_decorator_value() -> Description {
     )
 }
 
+/// The `checked_namespace.DefaultValue` enum description: a literal default, or one built by the constructor it names.
 fn shape_default_value() -> Description {
     enum_schema(
         b"\x15\x4e\x90\xb7\xaa\x31\x00",
@@ -829,6 +892,7 @@ fn shape_default_value() -> Description {
     )
 }
 
+/// The `checked_namespace.EnumValueExport` enum description: a variant's string or integer value.
 fn shape_enum_value_export() -> Description {
     enum_schema(
         b"\x1b\x2f\x92\x0f\xa3\xca\x00",
@@ -848,6 +912,7 @@ fn shape_enum_value_export() -> Description {
     )
 }
 
+/// The `checked_namespace.EnumValueTypeExport` enum description: whether an enum's values are strings or integers.
 fn shape_enum_value_type_export() -> Description {
     enum_schema(
         b"\xe7\xec\x50\xd6\x77\x34\x00",
@@ -859,6 +924,8 @@ fn shape_enum_value_type_export() -> Description {
     )
 }
 
+/// The `checked_namespace.FieldExport` record description: a field's name, identities, rename history and its
+/// lifecycle, type and surface name, visibility, default, alias, description and made-private lifecycle.
 fn shape_field_export() -> Description {
     model_description(
         b"\x54\x73\x8c\x6f\xe6\x1a\x00",
@@ -891,6 +958,8 @@ fn shape_field_export() -> Description {
     )
 }
 
+/// The `checked_namespace.HirSourceSpan` record description: the noncanonical start and end byte offsets and an
+/// optional expansion.
 fn shape_hir_source_span() -> Description {
     model_description(
         b"\x74\xa6\xfa\x8e\x93\x39\x00",
@@ -903,6 +972,8 @@ fn shape_hir_source_span() -> Description {
     )
 }
 
+/// The `checked_namespace.ImplementationAssociatedTypeExport` record description: an associated type's name and its
+/// bound type.
 fn shape_implementation_associated_type_export() -> Description {
     model_description(
         b"\x94\x24\x68\xd9\x78\xce\x00",
@@ -914,6 +985,8 @@ fn shape_implementation_associated_type_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ImplementationTraitBoundExport` record description: a trait path, its type arguments and
+/// associated types, and the bound's origin.
 fn shape_implementation_trait_bound_export() -> Description {
     model_description(
         b"\xd7\x4a\x78\x83\x4f\xde\x00",
@@ -931,6 +1004,8 @@ fn shape_implementation_trait_bound_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ImplementationTraitBoundOriginExport` enum description: a standard trait, a Rust capability
+/// or a source callable bound.
 fn shape_implementation_trait_bound_origin_export() -> Description {
     enum_schema(
         b"\x67\xc4\xe6\x49\xba\x25\x00",
@@ -943,6 +1018,8 @@ fn shape_implementation_trait_bound_origin_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ImplementationTypeParamExport` record description: an implementation type parameter's name
+/// and trait bounds.
 fn shape_implementation_type_param_export() -> Description {
     model_description(
         b"\x6c\xc5\x0e\x51\x0d\xce\x00",
@@ -954,6 +1031,8 @@ fn shape_implementation_type_param_export() -> Description {
     )
 }
 
+/// The `checked_namespace.IncanCallableParam` record description: a parameter's optional name, checked type, kind,
+/// default and preset flags, mutability, native ownership and input access.
 fn shape_incan_callable_param() -> Description {
     model_description(
         b"\x1a\x38\x6a\xe7\x38\xbb\x00",
@@ -971,6 +1050,8 @@ fn shape_incan_callable_param() -> Description {
     )
 }
 
+/// The `checked_namespace.IncanCallableParamKind` enum description: a normal, rest-positional or rest-keyword
+/// parameter.
 fn shape_incan_callable_param_kind() -> Description {
     enum_schema(
         b"\xad\xae\xc8\x80\xf6\x97\x00",
@@ -983,6 +1064,8 @@ fn shape_incan_callable_param_kind() -> Description {
     )
 }
 
+/// The `checked_namespace.IncanInputAccess` enum description: inferred, shared, exclusive, owned or inferred-shared
+/// argument access.
 fn shape_incan_input_access() -> Description {
     enum_schema(
         b"\xe1\xe2\x4d\xb1\x5d\x4d\x00",
@@ -997,6 +1080,8 @@ fn shape_incan_input_access() -> Description {
     )
 }
 
+/// The `checked_namespace.IncanPrimitiveType` enum description: the scalar, text, bytes and unit primitives, with a
+/// numeric type carried by its identifier.
 fn shape_incan_primitive_type() -> Description {
     enum_schema(
         b"\x64\xe3\xbf\x3b\x13\x3a\x00",

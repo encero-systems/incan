@@ -6,6 +6,7 @@ use internal_models_bindings::{Description, Value};
 
 const SEARCH: &[u8] = b"tcpath\x00";
 
+/// Declare the search index row holding the ordered search directories.
 fn description() -> Description {
     model_description(
         SEARCH,
@@ -14,6 +15,7 @@ fn description() -> Description {
     )
 }
 
+/// Whether the paths are strictly increasing, and so sorted and distinct.
 fn canonical(paths: &[String]) -> bool {
     paths.windows(2).all(|pair| pair[1] > pair[0])
 }

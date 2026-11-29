@@ -18,6 +18,7 @@ struct UnitField {
     presence: &'static str,
 }
 
+/// Build one `UnitField` in a `const` context, keeping each field table one compact literal.
 const fn f(
     name: &'static str,
     selector: &'static [u8],
@@ -275,6 +276,7 @@ const KINDS: [(&[u8], &str); 8] = [
     (b"unitac\x00", "unit_access"),
 ];
 
+/// Declare one version 2 record description per unit record kind, in `KINDS` order.
 fn descriptions() -> Result<Vec<Description>, String> {
     KINDS
         .iter()
@@ -292,14 +294,18 @@ fn descriptions() -> Result<Vec<Description>, String> {
         .collect()
 }
 
+/// Format a JSON shape mismatch as a `TypeError` message.
 fn type_error(detail: &str) -> String {
     format!("TypeError: {detail}")
 }
 
+/// Borrow a JSON object's members, or refuse any other JSON value.
 fn expect_object(document: &Json) -> Result<&serde_json::Map<String, Json>, String> {
     document.as_object().ok_or_else(|| type_error("expected JSON object"))
 }
 
+/// Project one JSON object of `kind` into a typed record in selector order, refusing a missing field that is not
+/// omittable, a null where the field must be omitted, and unknown fields.
 fn project_object(kind: &str, document: &Json) -> Result<Value, String> {
     let object = expect_object(document)?;
     let mut output: Vec<ValueField> = Vec::new();
@@ -331,6 +337,7 @@ fn project_object(kind: &str, document: &Json) -> Result<Value, String> {
     Ok(Value::Record(output))
 }
 
+/// Project one field's JSON value, as a list of items when the field holds several.
 fn project_field(spec: &UnitField, document: &Json) -> Result<Value, String> {
     if spec.multiple {
         let elements = document.as_array().ok_or_else(|| type_error("expected JSON array"))?;
@@ -343,6 +350,7 @@ fn project_field(spec: &UnitField, document: &Json) -> Result<Value, String> {
     project_item(spec.item, document)
 }
 
+/// Project one JSON item by its kind: text, Boolean, `u32`, sorted name bindings, or a nested record.
 fn project_item(kind: &str, document: &Json) -> Result<Value, String> {
     match kind {
         "text" => Ok(Value::Text(
@@ -383,6 +391,8 @@ fn project_item(kind: &str, document: &Json) -> Result<Value, String> {
     }
 }
 
+/// Restore one typed record of `kind` as a JSON object after checking its field count and selectors; an absent optional
+/// field is omitted, or null when nullable.
 fn read_object(kind: &str, stored: &Value) -> Result<NativeJsonValue, String> {
     let specs = fields(kind)?;
     let Value::Record(encoded) = stored else {
@@ -418,6 +428,7 @@ fn read_object(kind: &str, stored: &Value) -> Result<NativeJsonValue, String> {
     Ok(NativeJsonValue::object(output))
 }
 
+/// Restore one field's value as JSON, as an array when the field holds several items.
 fn read_field(spec: &UnitField, value: &Value) -> Result<NativeJsonValue, String> {
     if spec.multiple {
         let values = items(value)?
@@ -429,6 +440,7 @@ fn read_field(spec: &UnitField, value: &Value) -> Result<NativeJsonValue, String
     read_item(spec.item, value)
 }
 
+/// Restore one item by its kind, refusing an integer outside `u32` and bindings without unique sorted keys.
 fn read_item(kind: &str, value: &Value) -> Result<NativeJsonValue, String> {
     match kind {
         "text" => Ok(NativeJsonValue::string(text(value)?)),

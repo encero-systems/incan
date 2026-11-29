@@ -17,6 +17,7 @@ pub struct CompilerExportMember {
 }
 crate::incan_debug::incan_debug!(CompilerExportMember { key, revision });
 
+/// Declare the export row: the membership digest and the key and binary revision pairs.
 fn description() -> Description {
     model_description(
         EXPORT,
@@ -28,6 +29,8 @@ fn description() -> Description {
     )
 }
 
+/// Decode a member's revision into its 32 digest bytes, refusing a key not strictly after `previous` or a revision that
+/// is not lowercase SHA-256 hex.
 fn checked_revision(member: &CompilerExportMember, previous: &str) -> Result<Vec<u8>, String> {
     if member.key.as_str() <= previous {
         return Err("compiler record export requires nonempty keys in unique ascending order".into());
@@ -39,6 +42,8 @@ fn checked_revision(member: &CompilerExportMember, previous: &str) -> Result<Vec
     Ok(revision)
 }
 
+/// Hash the export selector and each member's length-prefixed key and hex revision, so a reordered, renamed or changed
+/// roster yields a different digest.
 fn membership_digest(members: &[CompilerExportMember]) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(EXPORT);

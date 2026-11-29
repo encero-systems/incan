@@ -9,6 +9,8 @@ use crate::plan_wire_rows::{enum_schema, variant_schema};
 use internal_models_bindings::Description;
 
 pub const CALLABLE_PRODUCT: &[u8] = b"\xbe\x74\x60\x00\x53\x41\x00";
+/// The `callable_products.CallableInventory` record description: the namespace and environment names at their source
+/// spans, the inventory origin, each callable header with its signature, and the owner entries.
 fn shape_callable_inventory() -> Description {
     model_description(
         b"\x37\x21\x48\x67\xb8\x28\x00",
@@ -35,6 +37,8 @@ fn shape_callable_inventory() -> Description {
     )
 }
 
+/// The `callable_products.CallableHeader` record description: a callable's stable and canonical identities, visibility,
+/// per-parameter mutation flags, package, version, source path, replay identity and function export.
 fn shape_callable_header() -> Description {
     model_description(
         b"\x16\x52\x78\xc9\xea\x7f\x00",
@@ -53,6 +57,9 @@ fn shape_callable_header() -> Description {
     )
 }
 
+/// The `callable_products.CallableOwner` record description: one owner's header, signature, meaning and source texts,
+/// the reads it performs, its declaration, local and final checker bytes, its identity-pair contexts and its body
+/// bytes.
 fn shape_callable_owner() -> Description {
     model_description(
         b"\x3c\x3b\x48\x11\xea\xd7\x00",
@@ -77,6 +84,8 @@ fn shape_callable_owner() -> Description {
     )
 }
 
+/// The `callable_products.CallableRead` record description: a name one callable reads, its origin, the stable candidate
+/// declarations, the canonical declarations with their signatures and the named inputs at their source spans.
 fn shape_callable_read() -> Description {
     model_description(
         b"\x8e\x98\xfd\x62\xde\xad\x00",
@@ -103,6 +112,8 @@ fn shape_callable_read() -> Description {
     )
 }
 
+/// The `callable_products.FunctionExport` record description: a function's ownership contract, source and emitted
+/// names, type parameters, parameters, return type and async flag.
 fn shape_function_export() -> Description {
     model_description(
         b"\xbc\x0a\xfd\xf0\xb3\xec\x00",
@@ -119,6 +130,8 @@ fn shape_function_export() -> Description {
     )
 }
 
+/// The `callable_products.StableDeclarationId` record description: a declaration's symbol namespace, origin, name,
+/// kind, module-level or nested location and optional signature.
 fn shape_stable_declaration_id() -> Description {
     model_description(
         b"\xcc\x14\x67\xc5\x13\xc3\x00",
@@ -134,6 +147,8 @@ fn shape_stable_declaration_id() -> Description {
     )
 }
 
+/// The `callable_products.StableDeclarationLocation` enum description: a module-level declaration, or one nested in an
+/// owner at a binding ordinal.
 fn shape_location() -> Description {
     enum_schema(
         b"\xb8\x57\xb7\x6c\x29\x6c\x00",

@@ -20,6 +20,7 @@ crate::incan_debug::incan_debug!(CheckedBodyCounts {
     decoded
 });
 
+/// Declare the `incan.checked-body-counts/1` row: `checked`, `decoded` and `reused` as `i64` fields in selector order.
 fn description() -> Description {
     model_description(
         COUNTS,
@@ -32,6 +33,7 @@ fn description() -> Description {
     )
 }
 
+/// Whether every count is nonnegative, the one invariant both encoding and decoding enforce.
 fn valid(counts: &CheckedBodyCounts) -> bool {
     counts.checked >= 0 && counts.reused >= 0 && counts.decoded >= 0
 }

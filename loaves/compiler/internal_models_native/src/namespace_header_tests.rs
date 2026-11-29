@@ -6,6 +6,8 @@ use crate::namespace_headers::{
     NamespaceHeaderValue, decode_namespace_header, encode_namespace_header, namespace_header_of,
 };
 
+/// A current namespace record value: two lowering witness pairs, two package roots, one settled call read, known call
+/// reads and an identity proof.
 fn namespace() -> GraphNamespaceValue {
     GraphNamespaceValue {
         module: "src/domain.incn".into(),

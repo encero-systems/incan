@@ -50,6 +50,7 @@ pub fn decoded_call_reads(value: &Value) -> Result<Vec<SettledCallRead>, CodecFa
     Ok(result)
 }
 
+/// Read a text value, reporting anything else as malformed.
 fn text(value: &Value) -> Result<String, CodecFault> {
     match value {
         Value::Text(found) => Ok(found.clone()),
@@ -59,6 +60,7 @@ fn text(value: &Value) -> Result<String, CodecFault> {
 
 const OWNER_CALLS: &[u8] = b"owncal\x00";
 
+/// Declare the owner call-read row: the owner identity, kernel reader, settled reads and source.
 fn owner_description() -> Description {
     model_description(
         OWNER_CALLS,
@@ -72,6 +74,7 @@ fn owner_description() -> Description {
     )
 }
 
+/// Require a nonempty owner, reader and source, and refuse any read recorded by another reader.
 fn check_owner_reads(identity: &str, reader: &str, source: &str, reads: &[SettledCallRead]) -> Result<(), String> {
     if identity.is_empty() || reader.is_empty() || source.is_empty() {
         return Err("missing executable call witness owner".into());

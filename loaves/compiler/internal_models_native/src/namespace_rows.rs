@@ -58,6 +58,7 @@ const INVALID_CELL: &str = "invalid logical cell in a checked namespace";
 // A single Body IR edge can cross a collection, a typed cell and a nominal record.
 const EXECUTABLE_DEPTH: i64 = 512;
 
+/// Encode a member identity as its six big-endian selector bytes, refusing a number wider than 48 bits.
 fn selector(number: u64) -> Result<Vec<u8>, String> {
     if number > 0xffff_ffff_ffff {
         return Err("namespace member identity exceeds six bytes".into());
@@ -65,6 +66,7 @@ fn selector(number: u64) -> Result<Vec<u8>, String> {
     Ok(number.to_be_bytes()[2..].to_vec())
 }
 
+/// Decode six big-endian selector bytes into a member identity, refusing any other length.
 fn selector_number(value: &[u8]) -> Result<u64, String> {
     if value.len() != 6 {
         return Err("namespace member identity must have six bytes".into());
@@ -74,6 +76,8 @@ fn selector_number(value: &[u8]) -> Result<u64, String> {
         .fold(0_u64, |result, byte| (result << 8) | u64::from(*byte)))
 }
 
+/// Convert compiler fields into Crumb value fields, marking the reserved documentation and coordinate selectors
+/// noncanonical.
 fn fields(values: &[NamespaceField]) -> Result<Vec<ValueField>, String> {
     values
         .iter()
@@ -119,6 +123,7 @@ fn logical(cell: &NamespaceAtom) -> Result<Value, String> {
     })
 }
 
+/// Reconstruct compiler fields from admitted value fields, decoding each six-byte identity.
 fn read_fields(values: &[ValueField]) -> Result<Vec<NamespaceField>, String> {
     values
         .iter()
@@ -131,6 +136,7 @@ fn read_fields(values: &[ValueField]) -> Result<Vec<NamespaceField>, String> {
         .collect()
 }
 
+/// Read eight big-endian bytes as an `f64`, or `None` for any other length.
 fn float_bits(data: &[u8]) -> Option<f64> {
     let bytes: [u8; 8] = data.try_into().ok()?;
     Some(f64::from_bits(u64::from_be_bytes(bytes)))

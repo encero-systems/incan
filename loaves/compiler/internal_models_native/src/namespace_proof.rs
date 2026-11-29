@@ -14,6 +14,7 @@ pub fn namespace_proof_output_suffix() -> String {
     ".cmpns5.graph-body-output".to_owned()
 }
 
+/// The proof row: the physical binding digest, the module name and the module path.
 fn description() -> Description {
     model_description(
         SELECTOR,

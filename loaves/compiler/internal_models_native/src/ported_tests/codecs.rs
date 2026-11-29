@@ -24,6 +24,7 @@ use crate::record_scope::{ReadScope, RecordKey, RecordRead};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
+/// Owned copies of string literals, for fixture rows.
 fn strings(items: &[&str]) -> Vec<String> {
     items.iter().map(|item| (*item).to_owned()).collect()
 }
@@ -46,6 +47,8 @@ fn refused(family: &str, selector: &str, values: &[&str]) -> String {
     }
 }
 
+/// A final record's constructor field bindings and constructor-field requirements validate only with consistent counts
+/// and indices, canonical integer spellings and a named owner.
 #[test]
 fn constructor_rows_refuse_a_malformed_binding() {
     assert_eq!(refused("constructor", "field-binding", &["2", "1", "0", "1", "1"]), "");
@@ -75,6 +78,8 @@ fn constructor_rows_refuse_a_malformed_binding() {
     assert_eq!(refused("constructor", "arguments", &["0", "0", "0"]), "malformed");
 }
 
+/// All 22 checked type alternatives validate, and type variables, shared and mutable references, and a type's parameter
+/// or result placement stay distinct.
 #[test]
 fn checked_types_retain_every_alternative() {
     let trait_identity = CanonicalSymbolId {
@@ -134,6 +139,7 @@ fn checked_types_retain_every_alternative() {
     assert_ne!(owner_then_method, method_then_owner);
 }
 
+/// A `stable` project record key for `owner` in the given family.
 fn checked_key(family: &str) -> RecordKey {
     RecordKey {
         family: family.into(),
@@ -145,6 +151,7 @@ fn checked_key(family: &str) -> RecordKey {
     }
 }
 
+/// A checking basis reads back only under its own output key, refuses raw bytes, and encodes only a full SHA-256 root.
 #[test]
 fn checking_basis_requires_the_matching_output_and_digest() -> Result<(), String> {
     let (local, settled) = (checked_key("local"), checked_key("final"));
@@ -161,6 +168,8 @@ fn checking_basis_requires_the_matching_output_and_digest() -> Result<(), String
     Ok(())
 }
 
+/// Import closures alone rank modules and certify which sources a module covers, and a closure naming an absent
+/// supplier or a repeated module is refused.
 #[test]
 fn compiler_import_closures_certify_modules_without_namespace_bodies() -> Result<(), String> {
     let rows = vec![strings(&["helpers.incn"]), strings(&["main.incn", "helpers.incn"])];
@@ -182,6 +191,8 @@ fn compiler_import_closures_certify_modules_without_namespace_bodies() -> Result
     Ok(())
 }
 
+/// A method lookup's candidates round-trip, a member page reads only under its own receiver key, and unordered
+/// candidates or an incomplete lookup are refused.
 #[test]
 fn only_a_complete_scoped_lookup_can_authenticate_overload_members() -> Result<(), String> {
     let rows = vec![strings(&[
@@ -220,6 +231,8 @@ fn only_a_complete_scoped_lookup_can_authenticate_overload_members() -> Result<(
     Ok(())
 }
 
+/// Checker publication counts round-trip byte for byte, while a repeated restored owner, a reusable count above the
+/// total, or the version 1 JSON report is refused.
 #[test]
 fn checker_publication_round_trip() -> Result<(), String> {
     let counted = CheckerRecordCounts {

@@ -49,6 +49,8 @@ pub fn checker_report_suffix() -> String {
     ".checker-report.crumb".to_owned()
 }
 
+/// Declare the checker report row: version 3 with the restored Body IR owners, or version 2 without them when
+/// `previous` is set.
 fn description(previous: bool) -> Description {
     let mut fields = vec![
         ModelField::new(b"all___", "all_declarations", "i64"),
@@ -64,6 +66,8 @@ fn description(previous: bool) -> Description {
     model_description(REPORT, "incan.checker-reuse/3", &fields)
 }
 
+/// Whether the counts agree: reusable declarations lie in `0..=all_declarations`, each restored owner list has distinct
+/// nonempty names and no more entries than reusable declarations, and every refusal is named with a positive count.
 fn valid(counts: &CheckerRecordCounts) -> bool {
     if counts.reusable_declarations < 0 || counts.reusable_declarations > counts.all_declarations {
         return false;

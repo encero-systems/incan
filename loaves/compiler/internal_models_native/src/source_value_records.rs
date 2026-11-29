@@ -9,6 +9,7 @@ pub const SOURCE_PROFILE: &str = "incan.source-projection/1";
 const SOURCE_TEXT: &[u8] = b"srctxt\x00";
 const DOCUMENTATION: &[u8] = b"srcdoc\x00";
 
+/// Declare the source text row holding one semantic source slice.
 fn description() -> Description {
     model_description(
         SOURCE_TEXT,
@@ -39,6 +40,7 @@ pub fn source_value(key: &RecordKey, stored: &[u8]) -> Result<Vec<u8>, String> {
     Ok(stored.to_vec())
 }
 
+/// Declare the documentation row: owner and documentation source pairs.
 fn documentation_description() -> Description {
     model_description(
         DOCUMENTATION,

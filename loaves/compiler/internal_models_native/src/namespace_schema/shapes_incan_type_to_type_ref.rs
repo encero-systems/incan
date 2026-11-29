@@ -157,6 +157,8 @@ fn incan_type_trailing_variants() -> Vec<internal_models_bindings::Metadata> {
     ]
 }
 
+/// The `checked_namespace.LifecycleMetadata` record description: the optional `since`, `retire_in`, `message`, `by` and
+/// `issue` facts of a lifecycle notice.
 fn shape_lifecycle_metadata() -> Description {
     model_description(
         b"\x7f\x6d\xcc\xb1\x34\xb0\x00",
@@ -171,6 +173,7 @@ fn shape_lifecycle_metadata() -> Description {
     )
 }
 
+/// The `checked_namespace.LoafIdentity` record description: a Loaf's name, version, digest and feature projection.
 fn shape_loaf_identity() -> Description {
     model_description(
         b"\x97\x79\xa0\x56\xd0\x87\x00",
@@ -184,6 +187,8 @@ fn shape_loaf_identity() -> Description {
     )
 }
 
+/// The `checked_namespace.MadePrivateExport` record description: the lifecycle facts of a member that used to be
+/// public, with its optional replacement.
 fn shape_made_private_export() -> Description {
     model_description(
         b"\xae\xee\x71\xbb\x1d\x3f\x00",
@@ -199,6 +204,7 @@ fn shape_made_private_export() -> Description {
     )
 }
 
+/// The `checked_namespace.MemberVisibilityExport` enum description: a private or public member.
 fn shape_member_visibility_export() -> Description {
     enum_schema(
         b"\x5d\x56\x09\xe2\x5e\x89\x00",
@@ -210,6 +216,8 @@ fn shape_member_visibility_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NamespaceCompiledType` record description: a compiled type's dependency key, source path,
+/// scope-binding flag, canonical identity and selected provider index.
 fn shape_namespace_compiled_type() -> Description {
     model_description(
         b"\x48\x86\x34\x67\x37\x70\x00",
@@ -224,6 +232,8 @@ fn shape_namespace_compiled_type() -> Description {
     )
 }
 
+/// The `checked_namespace.NamespaceMemberIdentities` record description: the canonical identities of one declaration's
+/// variants, fields, properties and methods, by member name.
 fn shape_namespace_member_identities() -> Description {
     model_description(
         b"\x6a\x52\x90\x80\x58\x47\x00",
@@ -249,6 +259,8 @@ fn shape_namespace_member_identities() -> Description {
     )
 }
 
+/// The `checked_namespace.NativeUnionExport` record description: a native union's owner, Rust name, member types,
+/// closure members and items, semantic type, local nominals and checked projection.
 fn shape_native_union_export() -> Description {
     model_description(
         b"\x5a\xab\x40\xc5\xd8\x37\x00",
@@ -282,6 +294,8 @@ fn shape_native_union_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NativeUnionOwnerExport` enum description: a union owned by the containing artifact or by a
+/// selected Loaf.
 fn shape_native_union_owner_export() -> Description {
     enum_schema(
         b"\x7a\x23\xbd\x1d\x95\xe4\x00",
@@ -301,6 +315,8 @@ fn shape_native_union_owner_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NativeUnionProjection` record description: the dependency root that selected a native owner,
+/// the Rust owner, member types and nominal origins by Rust spelling.
 fn shape_native_union_projection() -> Description {
     model_description(
         b"\xae\xc2\xfc\xd9\x76\xfb\x00",
@@ -318,6 +334,8 @@ fn shape_native_union_projection() -> Description {
     )
 }
 
+/// The `checked_namespace.NewtypeConstraintExport` record description: one bound key, its integer value and its
+/// spelling.
 fn shape_newtype_constraint_export() -> Description {
     model_description(
         b"\x54\x6b\x40\xd9\x54\x99\x00",
@@ -330,6 +348,8 @@ fn shape_newtype_constraint_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NewtypeConstraintKeyExport` enum description: the greater-or-equal, greater, less-or-equal
+/// and less bound keys.
 fn shape_newtype_constraint_key_export() -> Description {
     enum_schema(
         b"\x90\x0c\x47\x12\x55\x3d\x00",
@@ -343,6 +363,8 @@ fn shape_newtype_constraint_key_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NominalTypeOriginExport` record description: the providing Loaf and canonical identity of a
+/// nominal type.
 fn shape_nominal_type_origin_export() -> Description {
     model_description(
         b"\x4b\x2b\x68\x50\x49\x51\x00",
@@ -354,6 +376,8 @@ fn shape_nominal_type_origin_export() -> Description {
     )
 }
 
+/// The `checked_namespace.NumericTypeId` enum description: the fixed-width and pointer-sized integers, the two floats
+/// and `Bool`.
 fn shape_numeric_type_id() -> Description {
     enum_schema(
         b"\x6c\x50\x2a\xc2\x36\xf1\x00",
@@ -378,6 +402,8 @@ fn shape_numeric_type_id() -> Description {
     )
 }
 
+/// The `checked_namespace.OwnershipContract` record description: the schema version, the explicit access modes and the
+/// optional result source dependency.
 fn shape_ownership_contract() -> Description {
     model_description(
         b"\x42\xf2\xe7\x99\x85\xb2\x00",
@@ -394,6 +420,7 @@ fn shape_ownership_contract() -> Description {
     )
 }
 
+/// The `checked_namespace.OwnershipExport` enum description: a checked ownership contract, or `Unsupported`.
 fn shape_ownership_export() -> Description {
     enum_schema(
         b"\xb8\xdf\xa1\xe0\x41\x74\x00",
@@ -413,6 +440,7 @@ fn shape_ownership_export() -> Description {
     )
 }
 
+/// The `checked_namespace.OwnershipMode` enum description: borrowed, mutably borrowed, owned or reference access.
 fn shape_ownership_mode() -> Description {
     enum_schema(
         b"\xf3\xf8\x60\x85\x7e\x6c\x00",
@@ -426,6 +454,8 @@ fn shape_ownership_mode() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamDefaultCallArgExport` record description: an optional argument name and its value in a
+/// call default.
 fn shape_param_default_call_arg_export() -> Description {
     model_description(
         b"\x37\x4d\x05\x46\x8e\x14\x00",
@@ -437,6 +467,8 @@ fn shape_param_default_call_arg_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamDefaultCallSignatureExport` record description: the parameters and return type of the
+/// function a call default invokes.
 fn shape_param_default_call_signature_export() -> Description {
     model_description(
         b"\xbc\x6d\xac\x92\x63\xb8\x00",
@@ -448,6 +480,7 @@ fn shape_param_default_call_signature_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamDefaultDictEntryExport` record description: one key and value of a dict default.
 fn shape_param_default_dict_entry_export() -> Description {
     model_description(
         b"\x30\x1e\x27\x35\x04\x05\x00",
@@ -459,6 +492,8 @@ fn shape_param_default_dict_entry_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamDefaultExport` enum description: a parameter default as a literal, list, dict, constant
+/// reference, function or method call, or `Unsupported`.
 fn shape_param_default_export() -> Description {
     enum_schema(
         b"\x00\x2c\xab\x1e\x9f\x8c\x00",
@@ -536,6 +571,8 @@ fn shape_param_default_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamExport` record description: a parameter's name, type and surface type name, kind,
+/// default flag, mutability and default value.
 fn shape_param_export() -> Description {
     model_description(
         b"\x5e\x91\xae\xd5\xa3\x2f\x00",
@@ -552,6 +589,7 @@ fn shape_param_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ParamKindExport` enum description: a normal, rest-positional or rest-keyword parameter.
 fn shape_param_kind_export() -> Description {
     enum_schema(
         b"\x98\xca\x24\x18\x12\xa0\x00",
@@ -564,6 +602,7 @@ fn shape_param_kind_export() -> Description {
     )
 }
 
+/// The `checked_namespace.PartialPresetExport` record description: a preset parameter's name, type and value.
 fn shape_partial_preset_export() -> Description {
     model_description(
         b"\x29\x47\x9c\xd6\x1f\x71\x00",
@@ -576,6 +615,8 @@ fn shape_partial_preset_export() -> Description {
     )
 }
 
+/// The `checked_namespace.PartialTargetKindExport` enum description: the function, constructor or partial a partial
+/// applies, or `Unknown`.
 fn shape_partial_target_kind_export() -> Description {
     enum_schema(
         b"\x73\xf5\xc6\x30\x9e\xd9\x00",
@@ -591,6 +632,7 @@ fn shape_partial_target_kind_export() -> Description {
     )
 }
 
+/// The `checked_namespace.PresetDictEntryExport` record description: one key and value of a dict preset.
 fn shape_preset_dict_entry_export() -> Description {
     model_description(
         b"\x03\xf9\x61\x50\x0b\x9a\x00",
@@ -602,6 +644,8 @@ fn shape_preset_dict_entry_export() -> Description {
     )
 }
 
+/// The `checked_namespace.PresetModelFieldExport` record description: one field name and value of a model literal
+/// preset.
 fn shape_preset_model_field_export() -> Description {
     model_description(
         b"\x14\xd7\x34\x18\x52\x7c\x00",
@@ -613,6 +657,8 @@ fn shape_preset_model_field_export() -> Description {
     )
 }
 
+/// The `checked_namespace.PresetValueExport` enum description: a partial's preset as a literal, collection, dict,
+/// constant reference or model literal, or `Unsupported`.
 fn shape_preset_value_export() -> Description {
     enum_schema(
         b"\x72\x29\x6e\x3e\x41\xd6\x00",
@@ -698,6 +744,7 @@ fn shape_preset_value_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ReceiverExport` enum description: an immutable or mutable method receiver.
 fn shape_receiver_export() -> Description {
     enum_schema(
         b"\x01\xe4\xc4\x81\x1d\xd1\x00",
@@ -709,6 +756,8 @@ fn shape_receiver_export() -> Description {
     )
 }
 
+/// The `checked_namespace.ResultDependency` record description: the source slot a result depends on, its stored-field
+/// identities and whether it sits inside an aggregate.
 fn shape_result_dependency() -> Description {
     model_description(
         b"\x31\x92\x2d\xd7\x70\x01\x00",
@@ -721,6 +770,7 @@ fn shape_result_dependency() -> Description {
     )
 }
 
+/// The `checked_namespace.RuntimeBuiltinType` enum description, whose one runtime builtin is `ValidationError`.
 fn shape_runtime_builtin_type() -> Description {
     enum_schema(
         b"\x47\x4e\x41\xb7\xad\x42\x00",
@@ -729,6 +779,8 @@ fn shape_runtime_builtin_type() -> Description {
     )
 }
 
+/// The `checked_namespace.SafeMetadataValue` enum description: an integer, float, Boolean, string, bytes or `None`
+/// literal.
 fn shape_safe_metadata_value() -> Description {
     enum_schema(
         b"\x60\x9c\xc1\x89\xaa\x5a\x00",
@@ -764,6 +816,8 @@ fn shape_safe_metadata_value() -> Description {
     )
 }
 
+/// The `checked_namespace.ScopeDiscriminant` record description: the introducing scope that tells apart same-named
+/// locals, parameters, receivers and generic binders within one origin.
 fn shape_scope_discriminant() -> Description {
     model_description(
         b"\x8e\x43\xe8\xa1\x20\x56\x00",
@@ -772,6 +826,8 @@ fn shape_scope_discriminant() -> Description {
     )
 }
 
+/// The `checked_namespace.SemanticSourceTargetKind` enum description: the kind of declaration or binding a symbol
+/// names, with `Other` carrying any further spelling.
 fn shape_semantic_source_target_kind() -> Description {
     enum_schema(
         b"\xa9\x55\x47\x03\xfa\x2e\x00",
@@ -809,6 +865,7 @@ fn shape_semantic_source_target_kind() -> Description {
     )
 }
 
+/// The `checked_namespace.SourceAnchor` record description: a declaration's anchor id and source span.
 fn shape_source_anchor() -> Description {
     model_description(
         b"\xf4\xa0\x92\xc4\xac\xca\x00",
@@ -820,6 +877,7 @@ fn shape_source_anchor() -> Description {
     )
 }
 
+/// The `checked_namespace.SourceSlot` enum description: a parameter by index, or the receiver.
 fn shape_source_slot() -> Description {
     enum_schema(
         b"\xc1\xd2\x4d\x18\x3c\xca\x00",
@@ -835,6 +893,7 @@ fn shape_source_slot() -> Description {
     )
 }
 
+/// The `checked_namespace.SymbolNamespace` enum description: the lexical, member or module-path namespace of a symbol.
 fn shape_symbol_namespace() -> Description {
     enum_schema(
         b"\xb3\xba\x1e\xd7\x41\xdb\x00",
@@ -847,6 +906,8 @@ fn shape_symbol_namespace() -> Description {
     )
 }
 
+/// The `checked_namespace.SymbolOrigin` enum description: a module path, a package library and module path, a Rust
+/// crate path, or a builtin.
 fn shape_symbol_origin() -> Description {
     enum_schema(
         b"\xca\x6e\x16\x1f\x17\xe2\x00",
@@ -875,6 +936,7 @@ fn shape_symbol_origin() -> Description {
     )
 }
 
+/// The `checked_namespace.TypeAliasExport` record description: an alias's name, type parameters and target type.
 fn shape_type_alias_export() -> Description {
     model_description(
         b"\x2f\xa9\x68\xc7\x01\xa3\x00",
@@ -887,6 +949,8 @@ fn shape_type_alias_export() -> Description {
     )
 }
 
+/// The `checked_namespace.TypeBoundExport` record description: a bound trait's name, source name, module path, type
+/// arguments, implementation type parameters and inferred flag.
 fn shape_type_bound_export() -> Description {
     model_description(
         b"\x52\x0b\x90\x61\x48\xca\x00",
@@ -906,6 +970,8 @@ fn shape_type_bound_export() -> Description {
     )
 }
 
+/// The `checked_namespace.TypeComponent` record description: a parameter slot, or the result when absent, and the child
+/// path under that type.
 fn shape_type_component() -> Description {
     model_description(
         b"\xfb\x49\x7d\xd9\x8d\xfa\x00",
@@ -917,6 +983,7 @@ fn shape_type_component() -> Description {
     )
 }
 
+/// The `checked_namespace.TypeParamExport` record description: a type parameter's name and trait bounds.
 fn shape_type_param_export() -> Description {
     model_description(
         b"\x80\x54\x9e\x0e\xb4\x90\x00",
@@ -928,6 +995,8 @@ fn shape_type_param_export() -> Description {
     )
 }
 
+/// The `checked_namespace.TypeRef` enum description: a manifest type reference, from named and applied types through
+/// functions, tuples, references and Rust paths to native unions, ownership modes and traits.
 fn shape_type_ref() -> Description {
     enum_schema(
         b"\x20\xbf\x1c\x61\x74\x20\x00",

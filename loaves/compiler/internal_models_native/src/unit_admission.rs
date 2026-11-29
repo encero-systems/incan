@@ -26,6 +26,8 @@ crate::incan_debug::incan_debug!(PayloadAdmission {
     refusal
 });
 
+/// Declare the version 2 admission row: facts, location, observation, source provenance, payload, refusal and unit
+/// identity.
 fn description() -> Description {
     model_description(
         ADMISSION,

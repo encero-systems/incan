@@ -31,6 +31,7 @@ fn identity(name: &str, kind: DeclarationKind) -> CanonicalSymbolId {
     }
 }
 
+/// A ten-byte span at the start of `src/main.incn`, outside any expansion.
 fn span() -> HirSourceSpan {
     HirSourceSpan {
         file: "src/main.incn".into(),
@@ -40,6 +41,7 @@ fn span() -> HirSourceSpan {
     }
 }
 
+/// The checked unit type, which every fixture body returns.
 fn unit() -> CheckedType {
     CheckedType::Primitive(CheckedPrimitiveType::Unit)
 }

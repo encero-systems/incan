@@ -31,6 +31,7 @@ crate::incan_debug::incan_debug!(NamespaceHeaderValue {
     call_reads
 });
 
+/// Declare the header row: call reads, flattened lowering witness pairs, module, package roots and identity proof.
 fn description() -> Description {
     model_description(
         SELECTOR,

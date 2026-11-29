@@ -23,6 +23,7 @@ crate::incan_debug::incan_debug!(CompilerContributors {
     operations
 });
 
+/// Declare the contributor row: operations, profile, scope and vocabulary in selector order.
 fn description() -> Description {
     model_description(
         ROW,
@@ -36,6 +37,8 @@ fn description() -> Description {
     )
 }
 
+/// Whether the roster is admissible: a `release` or `debug` profile, a 64-character scope, and vocabulary and operation
+/// names that are nonempty, sorted and distinct.
 fn valid(value: &CompilerContributors) -> bool {
     if !matches!(value.profile.as_str(), "release" | "debug") || value.scope.chars().count() != 64 {
         return false;
@@ -64,6 +67,7 @@ pub fn encode_compiler_contributors(value: &CompilerContributors) -> Result<Vec<
     )
 }
 
+/// Decode a list of text names, leaving their order for `valid` to check.
 fn names(value: &Value) -> Result<Vec<String>, String> {
     items(value)?.iter().map(text).collect()
 }

@@ -6,6 +6,7 @@ use internal_models_bindings::{Description, Value};
 
 const SELECTION: &[u8] = b"stores\x00";
 
+/// Declare the selection row: the store key and the target it selects.
 fn description() -> Description {
     model_description(
         SELECTION,

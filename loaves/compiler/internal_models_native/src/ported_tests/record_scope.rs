@@ -19,6 +19,7 @@ impl RecordSource for Source {
     }
 }
 
+/// A `body` record key for `main` under the given origin.
 fn key(origin: &str) -> RecordKey {
     RecordKey {
         family: "body".into(),
@@ -30,6 +31,7 @@ fn key(origin: &str) -> RecordKey {
     }
 }
 
+/// A request for the `package` key with the given selection and byte limit.
 fn request(selection: RecordSelection, byte_limit: i64) -> RecordRequest {
     RecordRequest {
         key: key("package"),
@@ -38,6 +40,7 @@ fn request(selection: RecordSelection, byte_limit: i64) -> RecordRequest {
     }
 }
 
+/// A payload selection of `length` bytes at `offset` in `reference`.
 fn payload(reference: &str, offset: i64, length: i64) -> RecordSelection {
     RecordSelection::Payload(PayloadSelection {
         reference: reference.into(),
@@ -46,6 +49,7 @@ fn payload(reference: &str, offset: i64, length: i64) -> RecordSelection {
     })
 }
 
+/// Preparation evidence for the `package` output, with a rank certificate and selector witnesses.
 fn preparation() -> PreparationEvidence {
     PreparationEvidence {
         output: key("package"),
@@ -54,6 +58,7 @@ fn preparation() -> PreparationEvidence {
     }
 }
 
+/// The read scope the fixture facts are bound to.
 fn scope() -> ReadScope {
     ReadScope {
         snapshot: "snapshot".into(),
@@ -61,6 +66,7 @@ fn scope() -> ReadScope {
     }
 }
 
+/// A selected fact bound to the given scope, request and revision, carrying `value` and its selection digest.
 fn fact(scope: &ReadScope, request: &RecordRequest, revision: &str, value: &[u8], digest: &str) -> SelectedFact {
     SelectedFact {
         evidence: RevisionEvidence {
@@ -74,14 +80,18 @@ fn fact(scope: &ReadScope, request: &RecordRequest, revision: &str, value: &[u8]
     }
 }
 
+/// Read `request` through a source that replies with `reply`.
 fn read(reads: &mut RecordReads, reply: RecordRead, request: &RecordRequest) -> RecordRead {
     reads.read(&Source(reply), request)
 }
 
+/// Whether finishing failed with exactly the expected fault.
 fn refused(result: Result<ReadReceipt, ReadFault>, expected: ReadFault) -> bool {
     result.err() == Some(expected)
 }
 
+/// Found and absent facts in scope are returned and counted, the receipt keeps their witnesses in order, and the closed
+/// scope refuses any later read.
 #[test]
 fn scoped_record_evidence() {
     let scope = scope();
@@ -122,6 +132,8 @@ fn scoped_record_evidence() {
     assert!(refused(reads.finish(), ReadFault::ClosedScope));
 }
 
+/// A supplier fault poisons later reads and the receipt, and a fact from another snapshot, profile or request, one
+/// without a revision, or a read outside the preparation is refused.
 #[test]
 fn fault_and_binding_controls() {
     let scope = scope();
@@ -196,6 +208,8 @@ fn fault_and_binding_controls() {
     assert!(refused(reads.finish(), ReadFault::OutsidePreparation));
 }
 
+/// An empty activation and an empty member page yield receipts, while an empty snapshot, missing selector witnesses, an
+/// absent fact without an exclusion digest, a short payload or a changed selection is refused.
 #[test]
 fn empty_invalid_and_selector_controls() {
     let scope = scope();
@@ -301,6 +315,8 @@ fn empty_invalid_and_selector_controls() {
     }
 }
 
+/// A field read must fit its byte limit, and a prepared reader admits reads only for its own snapshot, profile and
+/// stage.
 #[test]
 fn field_and_preparation_controls() {
     let scope = scope();

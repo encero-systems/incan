@@ -66,6 +66,7 @@ pub fn checking_basis_key(output: &RecordKey) -> Result<String, String> {
     ))
 }
 
+/// One local or final checking output key and the SHA-256 digest of its completed receipt.
 fn basis_description() -> Description {
     model_description(
         BASIS_SELECTOR,
@@ -287,6 +288,7 @@ pub fn ranked_output_suffix() -> String {
     ".ranked.cmpns5.graph-body-output".to_owned()
 }
 
+/// One list per project source: the source followed by the project sources it transitively imports.
 fn import_order_description() -> Description {
     model_description(
         IMPORT_ORDER_ROW,

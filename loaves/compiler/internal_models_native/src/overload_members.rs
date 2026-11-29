@@ -39,6 +39,8 @@ pub fn method_lookup_suffix() -> String {
     format!(".methods{}", ranked_output_suffix())
 }
 
+/// Declare the method lookup row: per lookup, the reader, module, receiver, method and candidates, or the reader alone
+/// when retained.
 fn inventory_description() -> Description {
     model_description(
         INVENTORY,
@@ -65,6 +67,8 @@ pub fn encode_method_lookups(rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
     )
 }
 
+/// Decode overload candidates, refusing an empty set, names out of strict ascending order, or names holding a newline
+/// or tab.
 fn canonical_members(values: &[Value]) -> Result<Vec<String>, String> {
     let mut names: Vec<String> = Vec::with_capacity(values.len());
     let mut prior = String::new();
@@ -137,6 +141,7 @@ pub fn read_method_lookups(encoded: &[u8]) -> Result<MethodReads, String> {
     })
 }
 
+/// Declare the overload member page: its receiver-scoped key and ordered candidates.
 fn page_description() -> Description {
     model_description(
         MEMBER_PAGE,
@@ -206,6 +211,7 @@ pub fn read_method_members(scope: &ReadScope, request: &RecordRequest, encoded: 
     })
 }
 
+/// Decode a member page's candidates, refusing a page recorded under another key.
 fn member_names(key: &RecordKey, encoded: &[u8]) -> Result<Vec<String>, String> {
     let fields = decode_graph_row(encoded, MEMBER_PAGE, &page_description(), 2)?;
     if read_key(&fields[0].value)? != *key {

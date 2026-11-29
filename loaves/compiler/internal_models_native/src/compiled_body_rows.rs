@@ -224,6 +224,7 @@ fn encode_compiled_namespace_value(value: &CompiledNamespaceValue) -> Result<Vec
     encoded_row(&namespace_description(5), record(NAMESPACE_SELECTOR, fields))
 }
 
+/// Wrap the fields as one record row under its selector key.
 fn record(key: &[u8], fields: Vec<ValueField>) -> RowRecord {
     RowRecord {
         key: key.to_vec(),
@@ -231,6 +232,8 @@ fn record(key: &[u8], fields: Vec<ValueField>) -> RowRecord {
     }
 }
 
+/// Declare the version 7 published namespace row: dependencies, member witnesses, module, the durable namespace record,
+/// semantic interface digest, call reads and call contracts.
 fn published_namespace_description() -> Description {
     model_description(
         PUBLISHED_NAMESPACE_SELECTOR,
@@ -506,6 +509,8 @@ fn member_values(members: &[Vec<String>]) -> Result<Vec<Value>, CodecFault> {
     Ok(values)
 }
 
+/// Encode settled call contracts as target, digest, reader and owner tuples, refusing targets out of strict ascending
+/// order, an owner without a reader, or a digest that is not a full `sha256:` spelling.
 fn contract_values(contracts: &[SettledCallContract]) -> Result<Vec<Value>, CodecFault> {
     let mut values = Vec::with_capacity(contracts.len());
     let mut previous = "";
@@ -527,6 +532,8 @@ fn contract_values(contracts: &[SettledCallContract]) -> Result<Vec<Value>, Code
     Ok(values)
 }
 
+/// Decode call contract tuples under the same target order, owner and digest rules, refusing more than `MAX_FIELDS`
+/// entries.
 fn read_contracts(value: &Value) -> Result<Vec<SettledCallContract>, CodecFault> {
     let Value::List(entries) = value else {
         return Err(Malformed);

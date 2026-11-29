@@ -13,6 +13,7 @@ pub struct ManifestCacheValue {
 }
 crate::incan_debug::incan_debug!(ManifestCacheValue { digest, payload });
 
+/// Map a cache family name to its row selector and byte bound, refusing an unknown family.
 fn family(kind: &str) -> Result<(&'static [u8], i64), String> {
     match kind {
         "identity" => Ok((b"lfmdig\x00", 8192)),
@@ -27,6 +28,7 @@ fn family(kind: &str) -> Result<(&'static [u8], i64), String> {
 /// bound, so the cache of a dependency with a large Rust ABI was never written.
 const WORK_PER_BOUND_BYTE: i64 = 16;
 
+/// Declare the version 2 cache row of one family: checksum, observed generation, manifest digest and admitted value.
 fn header(key: &[u8], kind: &str) -> Description {
     model_description(
         key,
@@ -40,6 +42,8 @@ fn header(key: &[u8], kind: &str) -> Description {
     )
 }
 
+/// Hash the family key, the observed generation, the manifest digest and the payload's SHA-256 together, so none can
+/// change alone.
 fn checksum(key: &[u8], guard: &[u8], digest: &[u8], payload: &[u8]) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(key);
@@ -158,6 +162,7 @@ fn summary_description() -> Description {
     )
 }
 
+/// Whether the names are strictly increasing, and so sorted and distinct.
 fn ordered(value: &[String]) -> bool {
     value.windows(2).all(|pair| pair[1] > pair[0])
 }
@@ -191,6 +196,7 @@ pub fn encode_manifest_inventory(row: &ManifestInventory) -> Result<Vec<u8>, Str
     )
 }
 
+/// Decode a text list, refusing one that is not strictly increasing.
 fn strings(value: &Value) -> Result<Vec<String>, String> {
     let result = items(value)?.iter().map(text).collect::<Result<Vec<_>, _>>()?;
     if !ordered(&result) {
@@ -199,6 +205,7 @@ fn strings(value: &Value) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
+/// Decode one inventory Boolean, refusing any other value.
 fn flag(value: &Value) -> Result<bool, String> {
     match value {
         Value::Boolean(found) => Ok(*found),
