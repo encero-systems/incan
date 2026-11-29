@@ -34,7 +34,7 @@ model Bench:
         archive = self.evidence.joinpath("source.tar")
         run_command("git", ["-C", self.repository.0, "archive", "--format=tar", "-o", archive.0, self.revision])?
         selected = run_command("git", ["-C", self.repository.0, "rev-parse", self.revision + "^{commit}"])?
-        toolchain = self.home.joinpath("toolchains/0.6.0-dev.9")
+        toolchain = self.home.joinpath("toolchains/0.6.0-dev.10")
         manifest = toolchain.joinpath("toolchain.json")
         installed = parse(manifest.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err((error) => error.message())?
         driver = Path(located(toolchain, text(installed, "driver")?))

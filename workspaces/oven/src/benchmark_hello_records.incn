@@ -61,7 +61,7 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
     """Use a separate dependency inspection and bakery after the timed cold build has finished."""
     oven = Path(get_or("INCAN", ""))
     home = Path(get_or("INCAN_HOME", ""))
-    toolchain = home.joinpath("toolchains/0.6.0-dev.9")
+    toolchain = home.joinpath("toolchains/0.6.0-dev.10")
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     provenance = read(hello.parent().joinpath("identity.txt"))?.split("\n")
     if len(provenance) < 6 or provenance[2] != file_digest(oven)? or provenance[4] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))? or provenance[5] != file_digest(toolchain.joinpath("toolchain.json"))?:
