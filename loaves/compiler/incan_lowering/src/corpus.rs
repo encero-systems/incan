@@ -174,6 +174,7 @@ pub struct Corpus {
 }
 
 impl Corpus {
+    /// A corpus rooted at `root`; nothing is read until a case or blob is asked for.
     pub fn open(root: &Path) -> Self {
         Self {
             root: root.to_path_buf(),
@@ -192,15 +193,18 @@ impl Corpus {
         Ok(cases)
     }
 
+    /// Decode the captured case at `path`; refuses a file that cannot be read or is not an encoded case.
     pub fn case(&self, path: &Path) -> Result<Case, String> {
         let bytes = std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
         postcard::from_bytes(&bytes).map_err(|error| format!("cannot decode {}: {error}", path.display()))
     }
 
+    /// The bytes of the shared blob with this digest; refuses a missing blob.
     pub fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
         std::fs::read(self.root.join("blobs").join(digest)).map_err(|error| format!("missing blob {digest}: {error}"))
     }
 
+    /// The shared blob with this digest as UTF-8 text; refuses a missing blob or one that is not UTF-8.
     pub fn text(&self, digest: &str) -> Result<String, String> {
         String::from_utf8(self.blob(digest)?).map_err(|error| format!("blob {digest} is not text: {error}"))
     }
@@ -218,10 +222,12 @@ impl Corpus {
         Ok(decoded)
     }
 
+    /// Decode each module reference in order, refusing at the first that does not decode.
     pub fn modules(&self, references: &[String]) -> Result<Vec<BodyIrModule>, String> {
         references.iter().map(|reference| self.module(reference)).collect()
     }
 
+    /// The shared text blobs with these digests, in order.
     pub fn texts(&self, digests: &[String]) -> Result<Vec<String>, String> {
         digests.iter().map(|digest| self.text(digest)).collect()
     }
@@ -251,6 +257,7 @@ impl Corpus {
             .map_err(|error| format!("cannot decode {}: {error}", path.display()))
     }
 
+    /// Write each captured file into `directory` as the reference wrote it, leaving every other file in place.
     pub fn restore(&self, files: &[(String, String)], directory: &Path) -> Result<(), String> {
         self.restore_renamed(files, directory, &BTreeMap::new())
     }
@@ -274,6 +281,8 @@ impl Corpus {
         self.restore_renamed(files, directory, names)
     }
 
+    /// Write each captured file into `directory`, renaming the module initializers a reference `.incnfunction` product
+    /// calls to `names` where the rename can be trusted; other files are written as captured.
     fn restore_renamed(
         &self,
         files: &[(String, String)],

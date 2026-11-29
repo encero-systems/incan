@@ -103,6 +103,7 @@ pub fn retain_body_unions(unions: &mut Vec<IncanType>, retained: &BTreeSet<Incan
     retain_body_union_types(unions, retained, &mut added, body);
 }
 
+/// Append each union in a body's return type, then in each local's type, that the program index does not yet retain.
 fn retain_body_union_types(
     unions: &mut Vec<IncanType>,
     retained: &BTreeSet<IncanType>,

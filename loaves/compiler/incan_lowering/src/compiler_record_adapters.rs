@@ -27,16 +27,22 @@ fn as_record_model<From: Serialize, To: DeserializeOwned>(value: &From) -> Optio
         .and_then(|bytes| postcard::from_bytes(&bytes).ok())
 }
 
+/// Validate a plan checked type with the record model's validator; a type that does not read as the record model is
+/// invalid.
 fn valid_checked_type(ty: &CheckedType) -> bool {
     as_record_model::<_, internal_models_native::checked_types::CheckedType>(ty)
         .is_some_and(|record| internal_models_native::checked_types::valid_checked_type(&record))
 }
 
+/// Validate a plan identity with the record model's validator; an identity that does not read as the record model is
+/// invalid.
 fn valid_canonical_symbol_id(identity: &CanonicalSymbolId) -> bool {
     as_record_model::<_, internal_models_native::compiler_records::CanonicalSymbolId>(identity)
         .is_some_and(|record| internal_models_native::compiler_records::valid_canonical_symbol_id(&record))
 }
 
+/// Validate a plan source span with the record model's validator; a span that does not read as the record model is
+/// invalid.
 fn valid_hir_source_span(span: &HirSourceSpan) -> bool {
     as_record_model::<_, internal_models_native::compiler_records::HirSourceSpan>(span)
         .is_some_and(|record| internal_models_native::compiler_records::valid_hir_source_span(&record))
@@ -159,6 +165,8 @@ pub fn native_checked_type(ty: &CheckedType) -> Result<IncanType, String> {
     native_checked_type_unchecked(ty)
 }
 
+/// Restore a checked type that was already validated as a whole, recursing without validating each alternative again; a
+/// function result, type token, reference, array or pointer refuses an empty inner type list.
 fn native_checked_type_unchecked(ty: &CheckedType) -> Result<IncanType, String> {
     let first = |types: &[CheckedType]| -> Result<IncanType, String> {
         native_checked_type_unchecked(types.first().ok_or("invalid authored checked type")?)
@@ -253,6 +261,8 @@ pub fn authored_plan_checked_type(
     Ok(authored)
 }
 
+/// Select the source file of the identity's owning module, or the fallback file for a native or builtin identity;
+/// refuses a missing or empty file.
 fn selected_source_file(
     identity: &NativeCanonicalSymbolId,
     fallback_source_file: &str,
@@ -272,6 +282,8 @@ fn selected_source_file(
     }
 }
 
+/// Select the version a package identity's library resolved to, refusing a missing or empty one; other origins have no
+/// version.
 fn selected_package_version(
     identity: &NativeCanonicalSymbolId,
     package_versions: &BTreeMap<String, String>,
@@ -285,6 +297,8 @@ fn selected_package_version(
     }
 }
 
+/// Complete each nested trait identity of a checked type with its owning module file and selected package version,
+/// rebuilding the composite alternatives around them.
 fn complete_checked_type_provenance(
     ty: CheckedType,
     fallback_source_file: &str,
@@ -380,6 +394,8 @@ fn complete_authored_provenance(
     })
 }
 
+/// Select the source file of a record origin's owning module, keying a package module as `pub::NAME::PATH`, or the
+/// fallback file for a native or builtin origin; refuses a missing or empty file.
 fn authored_source_file(
     origin: &SymbolOrigin,
     fallback_source_file: &str,
@@ -427,6 +443,7 @@ pub fn semantic_key_matches_native(authored: &Option<CheckedType>, native: &Inca
     }
 }
 
+/// Map each native symbol namespace to the record namespace of the same name.
 fn symbol_namespace(namespace: NativeSymbolNamespace) -> SymbolNamespace {
     match namespace {
         NativeSymbolNamespace::OrdinaryLexical => SymbolNamespace::OrdinaryLexical,
@@ -435,6 +452,7 @@ fn symbol_namespace(namespace: NativeSymbolNamespace) -> SymbolNamespace {
     }
 }
 
+/// Map a native symbol origin to the record origin, giving a package origin `package_version` as its selected version.
 fn symbol_origin(origin: &NativeSymbolOrigin, package_version: &str) -> SymbolOrigin {
     match origin {
         NativeSymbolOrigin::Module(path) => SymbolOrigin::Module(path.clone()),
@@ -450,6 +468,7 @@ fn symbol_origin(origin: &NativeSymbolOrigin, package_version: &str) -> SymbolOr
     }
 }
 
+/// Map each native declaration kind to the record kind of the same name, keeping an `Other` spelling.
 fn declaration_kind(kind: &SemanticSourceTargetKind) -> DeclarationKind {
     use SemanticSourceTargetKind as Native;
     match kind {
@@ -480,6 +499,8 @@ fn declaration_kind(kind: &SemanticSourceTargetKind) -> DeclarationKind {
     }
 }
 
+/// Convert native callable parameters to record parameters, converting each type with the given source file and package
+/// version and keeping every flag.
 fn checked_parameters(
     parameters: &[IncanCallableParam],
     source_file: &str,
@@ -510,6 +531,7 @@ fn checked_parameters(
         .collect()
 }
 
+/// Map a native primitive type to the record primitive, converting a sized numeric through `checked_numeric_type`.
 fn checked_primitive_type(primitive: &IncanPrimitiveType) -> CheckedPrimitiveType {
     match primitive {
         IncanPrimitiveType::Int => CheckedPrimitiveType::Int,
@@ -524,6 +546,7 @@ fn checked_primitive_type(primitive: &IncanPrimitiveType) -> CheckedPrimitiveTyp
     }
 }
 
+/// Map each native numeric type id to the record numeric type of the same name.
 fn checked_numeric_type(numeric: NumericTypeId) -> CheckedNumericType {
     match numeric {
         NumericTypeId::I8 => CheckedNumericType::I8,
@@ -544,6 +567,7 @@ fn checked_numeric_type(numeric: NumericTypeId) -> CheckedNumericType {
     }
 }
 
+/// Map each record symbol namespace back to the native namespace of the same name.
 fn native_symbol_namespace(namespace: &SymbolNamespace) -> NativeSymbolNamespace {
     match namespace {
         SymbolNamespace::OrdinaryLexical => NativeSymbolNamespace::OrdinaryLexical,
@@ -552,6 +576,8 @@ fn native_symbol_namespace(namespace: &SymbolNamespace) -> NativeSymbolNamespace
     }
 }
 
+/// Map a record symbol origin back to the native origin, keeping a package's name as the library and dropping its
+/// version.
 fn native_symbol_origin(origin: &SymbolOrigin) -> NativeSymbolOrigin {
     match origin {
         SymbolOrigin::Module(path) => NativeSymbolOrigin::Module(path.clone()),
@@ -564,6 +590,7 @@ fn native_symbol_origin(origin: &SymbolOrigin) -> NativeSymbolOrigin {
     }
 }
 
+/// Map each record declaration kind back to the native kind of the same name, keeping an `Other` spelling.
 fn native_declaration_kind(kind: &DeclarationKind) -> SemanticSourceTargetKind {
     use SemanticSourceTargetKind as Native;
     match kind {
@@ -594,6 +621,8 @@ fn native_declaration_kind(kind: &DeclarationKind) -> SemanticSourceTargetKind {
     }
 }
 
+/// Restore record callable parameters as native parameters, restoring each type without validating it again and keeping
+/// every flag.
 fn native_checked_parameters(parameters: &[CheckedCallableParam]) -> Result<Vec<IncanCallableParam>, String> {
     parameters
         .iter()
@@ -622,6 +651,7 @@ fn native_checked_parameters(parameters: &[CheckedCallableParam]) -> Result<Vec<
         .collect()
 }
 
+/// Map a record primitive type back to the native primitive, restoring a sized numeric through `native_numeric_type`.
 fn native_primitive_type(primitive: &CheckedPrimitiveType) -> IncanPrimitiveType {
     match primitive {
         CheckedPrimitiveType::Int => IncanPrimitiveType::Int,
@@ -636,6 +666,7 @@ fn native_primitive_type(primitive: &CheckedPrimitiveType) -> IncanPrimitiveType
     }
 }
 
+/// Map each record numeric type back to the native numeric type id of the same name.
 fn native_numeric_type(numeric: &CheckedNumericType) -> NumericTypeId {
     match numeric {
         CheckedNumericType::I8 => NumericTypeId::I8,

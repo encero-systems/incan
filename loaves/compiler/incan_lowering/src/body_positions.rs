@@ -17,11 +17,13 @@ struct BodyPositions<'a> {
 }
 
 impl BodyPositions<'_> {
+    /// Record a span's column and its line relative to the owner's line.
     fn add(&mut self, span: &HirSourceSpan) {
         let current = indexed_location(self.starts, span, self.file);
         self.nodes.push((current.line - self.owner_line, current.column));
     }
 
+    /// Record each parameter's default spans, then the parameter's own span.
     fn parameters(&mut self, values: &[CallableParam]) {
         for parameter in values {
             self.default(&parameter.default);
@@ -29,6 +31,7 @@ impl BodyPositions<'_> {
         }
     }
 
+    /// Record a source default's computation span and statements, or an unsupported default's span; others have none.
     fn default(&mut self, value: &CallableParamDefault) {
         match value {
             CallableParamDefault::Source(computation) => {
@@ -40,6 +43,8 @@ impl BodyPositions<'_> {
         }
     }
 
+    /// Record the spans a callee carries: the parameter defaults of a method's native trait delegation, or a provider
+    /// operation's inputs.
     fn calls(&mut self, callee: &Callee) {
         match callee {
             Callee::Method(target) => {
@@ -58,6 +63,8 @@ impl BodyPositions<'_> {
         }
     }
 
+    /// Record the spans nested in an assigned value: an `isinstance` target, closure and generator bodies (closure body
+    /// before parameters), and each match arm's body before its guard.
     fn assignment(&mut self, value: &Rvalue) {
         match value {
             Rvalue::IsInstance(payload) => self.add(&payload.target.span),
@@ -76,6 +83,7 @@ impl BodyPositions<'_> {
         }
     }
 
+    /// Record each statement's nested spans, then its own span, visiting an `if`'s else branch before its then branch.
     fn statements(&mut self, values: &[Statement]) {
         for statement in values {
             match &statement.kind {

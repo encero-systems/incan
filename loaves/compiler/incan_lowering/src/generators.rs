@@ -53,6 +53,7 @@ fn generator_item(ty: &IncanType) -> Result<(ListLeaf, i64), String> {
     Ok((primitive_leaf(ty, false)?, 0))
 }
 
+/// Lay out an iterator's item as a tuple type, from a tuple or a generic tuple annotation; any other item is refused.
 fn iterator_pair_type(ty: &IncanType) -> Result<PlanType, String> {
     match ty {
         IncanType::Tuple(elements) => tuple_type(elements),
@@ -69,10 +70,12 @@ pub fn generator_shape(ty: &PlanType) -> Option<(ListLeaf, i64)> {
     }
 }
 
+/// Whether a plan type is a lazy generator held by value, not through a mutable reference.
 pub fn is_generator_type(ty: &PlanType) -> bool {
     matches!(ty, PlanType::Generator(..))
 }
 
+/// Whether a plan type is a mutable reference to a lazy generator.
 pub fn is_generator_reference(ty: &PlanType) -> bool {
     matches!(ty, PlanType::GeneratorMutRef(..))
 }

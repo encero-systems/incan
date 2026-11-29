@@ -243,18 +243,21 @@ fn adds_checked_facts(source: &BodyIrModule, context: &BodyIrModule, module: &Bo
             .any(|d| !context.native_union_declarations.contains(d))
 }
 
+/// Whether the declarations already hold one with the candidate's canonical identity, whatever its layout.
 fn has_nominal(declarations: &[NominalDeclaration], candidate: &NominalDeclaration) -> bool {
     declarations
         .iter()
         .any(|declaration| declaration.canonical == candidate.canonical)
 }
 
+/// Whether the declarations already hold an enum with the candidate's canonical identity, whatever its layout.
 fn has_enum(declarations: &[EnumDeclaration], candidate: &EnumDeclaration) -> bool {
     declarations
         .iter()
         .any(|declaration| declaration.canonical == candidate.canonical)
 }
 
+/// Whether any body of the retained context already represents the candidate's canonical body.
 fn has_body(context: &BodyIrModule, candidate: &Body) -> bool {
     has_body_prefix(context, candidate, context.bodies.len())
 }
@@ -337,6 +340,8 @@ fn append_runtime_storage(context: &mut BodyIrModule, module: &BodyIrModule) {
     }
 }
 
+/// Whether the source context already holds the candidate nominal record; refuses a record with the same canonical
+/// identity that differs from it.
 fn retains_source_nominal(declarations: &[NominalDeclaration], candidate: &NominalDeclaration) -> Result<bool, String> {
     for declaration in declarations {
         if declaration.canonical != candidate.canonical {
@@ -353,6 +358,8 @@ fn retains_source_nominal(declarations: &[NominalDeclaration], candidate: &Nomin
     Ok(false)
 }
 
+/// Whether the source context already holds the candidate enum record; refuses a record with the same canonical
+/// identity that differs from it.
 fn retains_source_enum(declarations: &[EnumDeclaration], candidate: &EnumDeclaration) -> Result<bool, String> {
     for declaration in declarations {
         if declaration.canonical != candidate.canonical {
@@ -369,6 +376,8 @@ fn retains_source_enum(declarations: &[EnumDeclaration], candidate: &EnumDeclara
     Ok(false)
 }
 
+/// Whether the context already holds the candidate's physical nominal layout, matched by canonical identity and native
+/// type arguments; refuses a matched layout that differs from it.
 fn retains_concrete_nominal(
     declarations: &[NominalDeclaration],
     candidate: &NominalDeclaration,
@@ -390,6 +399,8 @@ fn retains_concrete_nominal(
     Ok(false)
 }
 
+/// Whether the context already holds the candidate's physical enum layout, matched by canonical identity and native
+/// type arguments; refuses a matched layout that differs from it.
 fn retains_concrete_enum(declarations: &[EnumDeclaration], candidate: &EnumDeclaration) -> Result<bool, String> {
     for declaration in declarations {
         if declaration.canonical != candidate.canonical

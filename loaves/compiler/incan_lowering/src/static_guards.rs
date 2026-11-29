@@ -464,6 +464,7 @@ fn call(callee: CalleeKind, arguments: Vec<Operand>, span: &SourceSpan) -> Termi
     )
 }
 
+/// A plan local of type `ty` placed at the accessor's span.
 fn local(ty: &PlanType, span: &SourceSpan) -> Local {
     Local {
         ty: ty.clone(),
@@ -471,6 +472,7 @@ fn local(ty: &PlanType, span: &SourceSpan) -> Local {
     }
 }
 
+/// A named accessor parameter of type `ty` placed at the accessor's span.
 fn parameter(name: &str, ty: &PlanType, span: &SourceSpan) -> Parameter {
     Parameter {
         name: name.into(),

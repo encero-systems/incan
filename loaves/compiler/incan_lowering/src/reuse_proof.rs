@@ -148,6 +148,8 @@ pub fn changed_bodies(
     changes
 }
 
+/// Key each body of a module by its module path, name and ordinal among same-named bodies, so an edited capture's
+/// bodies meet their base counterparts in order.
 fn keyed_bodies(module: &BodyIrModule) -> Vec<((String, String, usize), &Body)> {
     let path = module.module_id.path();
     let mut ordinals: BTreeMap<&str, usize> = BTreeMap::new();

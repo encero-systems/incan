@@ -77,6 +77,7 @@ pub fn statement_iterator_locals(kind: &StatementKind) -> Vec<i64> {
     result
 }
 
+/// Whether a plan type is a list held by value or through a shared or mutable reference.
 pub fn is_list(ty: &PlanType) -> bool {
     list_shape(ty).is_some()
 }
@@ -86,6 +87,7 @@ pub fn is_owned_list(ty: &PlanType) -> bool {
     matches!(ty, PlanType::List(..))
 }
 
+/// Whether an iteration polls a builtin collection or range directly, without a user-defined `__next__` dispatch.
 pub fn is_builtin_iteration(protocol: &IterProtocol) -> bool {
     matches!(protocol, IterProtocol::Builtin)
 }
@@ -140,6 +142,7 @@ pub fn exclusive_reference(ty: &PlanType) -> Option<PlanType> {
     Some(exclusive)
 }
 
+/// Whether a plan type is a mutable reference to a list, set or dictionary.
 pub fn is_mutable_list_reference(ty: &PlanType) -> bool {
     matches!(
         ty,
@@ -168,6 +171,7 @@ pub fn taking_iterator_locals(block: &Block) -> Vec<i64> {
     taking_block_locals(block, &list_iterator_locals(block))
 }
 
+/// The cursor locals in `iterators` that a block's statements move out of, including those in nested control flow.
 fn taking_block_locals(block: &Block, iterators: &[i64]) -> Vec<i64> {
     let mut result = Vec::new();
     for statement in &block.stmts {
@@ -176,6 +180,8 @@ fn taking_block_locals(block: &Block, iterators: &[i64]) -> Vec<i64> {
     result
 }
 
+/// The cursor locals in `iterators` that one statement moves out of, by a plain move or within its match arms, unsafe
+/// region, race arms, loop or branches.
 fn taking_statement_locals(kind: &StatementKind, iterators: &[i64]) -> Vec<i64> {
     let mut result = Vec::new();
     match kind {
@@ -217,12 +223,14 @@ fn taking_statement_locals(kind: &StatementKind, iterators: &[i64]) -> Vec<i64> 
     result
 }
 
+/// Append the builtin cursor locals polled in a match arm's guard and body statements.
 fn collect_arm_iterator_locals(arm: &MatchArm, result: &mut Vec<i64>) {
     for statement in arm.guard_stmts.iter().chain(&arm.body_stmts) {
         result.extend(statement_iterator_locals(&statement.kind));
     }
 }
 
+/// Append the cursor locals in `iterators` that a match arm's guard and body statements move out of.
 fn collect_arm_taking_locals(arm: &MatchArm, iterators: &[i64], result: &mut Vec<i64>) {
     for statement in arm.guard_stmts.iter().chain(&arm.body_stmts) {
         result.extend(taking_statement_locals(&statement.kind, iterators));

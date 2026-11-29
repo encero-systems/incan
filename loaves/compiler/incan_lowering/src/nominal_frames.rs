@@ -25,12 +25,15 @@ pub fn called_members(body: &Body) -> Vec<SelectedMember> {
     selected
 }
 
+/// Collect the selected members a block's statements call, in statement order.
 fn collect_member_block(body: &Body, block: &Block, selected: &mut Vec<SelectedMember>) {
     for statement in &block.stmts {
         collect_member_statement(body, &statement.kind, selected);
     }
 }
 
+/// Collect the member a method call selects for its first argument's receiver, and the members called in nested
+/// branches, loops, unsafe regions, race arms and match arms.
 fn collect_member_statement(body: &Body, kind: &StatementKind, selected: &mut Vec<SelectedMember>) {
     match kind {
         StatementKind::Call {
@@ -62,6 +65,7 @@ fn collect_member_statement(body: &Body, kind: &StatementKind, selected: &mut Ve
     }
 }
 
+/// Collect the members called in the arms of an assigned match; other values call none.
 fn collect_member_value(body: &Body, value: &Rvalue, selected: &mut Vec<SelectedMember>) {
     if let Rvalue::Match { arms, .. } = value {
         for arm in arms {
@@ -70,6 +74,8 @@ fn collect_member_value(body: &Body, value: &Rvalue, selected: &mut Vec<Selected
     }
 }
 
+/// Record a method target's canonical identity with the receiver type its first argument proves, once per identity and
+/// receiver; an unproven receiver or a target without an identity adds nothing.
 fn collect_member_target(
     body: &Body,
     target: &MethodTarget,
@@ -93,6 +99,7 @@ fn collect_member_target(
     }
 }
 
+/// Collect the members a match arm calls, its guard statements before its body.
 fn collect_member_arm(body: &Body, arm: &MatchArm, selected: &mut Vec<SelectedMember>) {
     for statement in &arm.guard_stmts {
         collect_member_statement(body, &statement.kind, selected);
@@ -110,6 +117,8 @@ fn selected_receiver_type(body: &Body, argument: &ArgumentElement) -> Option<Inc
     }
 }
 
+/// The type an operand proves: a type token's represented type or an unprojected local's checked type; other constants
+/// and projected places prove none.
 fn selected_operand_type(body: &Body, value: &Operand) -> Option<IncanType> {
     match value {
         Operand::Constant(Constant::TypeToken(ty)) => Some(ty.clone()),

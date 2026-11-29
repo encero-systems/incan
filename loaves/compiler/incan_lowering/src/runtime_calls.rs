@@ -42,6 +42,7 @@ pub struct RuntimeRedirects {
     pub missing: Vec<RuntimeRequirement>,
 }
 
+/// An empty redirect index, before any runtime signature of the unit is settled.
 pub fn runtime_redirects() -> RuntimeRedirects {
     RuntimeRedirects::default()
 }

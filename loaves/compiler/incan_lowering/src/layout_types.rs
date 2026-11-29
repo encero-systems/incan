@@ -421,6 +421,7 @@ fn layout_reaches(
     }
 }
 
+/// Whether a checked type is the native `str` path, whose shared reference lays out as a string slice.
 fn is_native_str(ty: &IncanType) -> bool {
     matches!(ty, IncanType::RustInteropPath(path) if path == "str")
 }
@@ -661,6 +662,8 @@ fn zip_pair_type(
     }
 }
 
+/// Lay out exactly two element types as a `zip` iterator over their tuple's layout; any other count, or a tuple that
+/// does not lay out, admits no pair.
 fn pair_layout(
     constructors: &ConstructorIndex,
     nominals: &[NominalDeclaration],

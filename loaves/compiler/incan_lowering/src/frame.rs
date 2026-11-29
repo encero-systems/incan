@@ -111,10 +111,12 @@ impl Builder {
         &self.program.constructors
     }
 
+    /// The checked value enum declarations, shared with the program context.
     pub fn value_enums(&self) -> &[ValueEnumDeclaration] {
         &self.program.value_enums
     }
 
+    /// The checked decorated bindings, shared with the program context.
     pub fn decorated_bindings(&self) -> &[DecoratedBinding] {
         &self.program.decorated_bindings
     }
@@ -400,6 +402,7 @@ pub fn retain_invocation_loan(builder: &mut Builder, storage: i64, lent: &Operan
     }
 }
 
+/// The locals a call's arguments copy or move; storage lent to one of them is released once the call returns.
 fn lent_locals(arguments: &[Operand]) -> Vec<i64> {
     arguments
         .iter()

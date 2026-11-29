@@ -69,6 +69,7 @@ impl EmittedFrames {
     }
 }
 
+/// An empty emitted-frame index, before any frame of the unit is lowered.
 pub fn no_emitted_frames() -> EmittedFrames {
     EmittedFrames::default()
 }
@@ -853,6 +854,8 @@ pub fn validate_program_entry_selection(
     Ok(())
 }
 
+/// Find the selected entry's body in its owning module and refuse it unless its native function is the standalone
+/// `main`; `false` when the module has no such body.
 fn validate_selected_entry_body(module: &BodyIrModule, identity: &CanonicalSymbolId) -> Result<bool, String> {
     for body in &module.bodies {
         if body.canonical.as_ref() == Some(identity) {
@@ -865,6 +868,8 @@ fn validate_selected_entry_body(module: &BodyIrModule, identity: &CanonicalSymbo
     Ok(false)
 }
 
+/// Find the selected entry's body in the retained context and refuse it unless it is named `main`; `false` when the
+/// context has no such body.
 fn validate_retained_entry_body(context: &BodyIrModule, identity: &CanonicalSymbolId) -> Result<bool, String> {
     for body in &context.bodies {
         if body.canonical.as_ref() == Some(identity) {

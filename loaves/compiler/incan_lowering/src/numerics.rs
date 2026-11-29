@@ -92,6 +92,7 @@ pub fn sized_numeric(ty: &PlanType) -> Option<SizedNumeric> {
     })
 }
 
+/// Whether a plan type is one of the sized numeric scalars `sized_numeric` names a carrier for.
 pub fn has_sized_numeric(ty: &PlanType) -> bool {
     sized_numeric(ty).is_some()
 }

@@ -65,6 +65,7 @@ struct Tally {
     mismatches: Vec<String>,
 }
 
+/// Convert a runtime requirement to its corpus form, the span as postcard bytes (empty when it does not encode).
 fn requirement(value: &RuntimeRequirement) -> Requirement {
     Requirement {
         canonical: value.canonical.clone(),
@@ -73,6 +74,8 @@ fn requirement(value: &RuntimeRequirement) -> Requirement {
     }
 }
 
+/// Convert a planning answer to its comparable corpus outcome, keeping a complete plan as postcard bytes and storing
+/// the retained continuation in `continuation` when the unit asks for runtime declarations.
 fn outcome(result: Result<UnitPlanning, String>, continuation: &mut Option<UnitContinuation>) -> Outcome {
     match result {
         Err(message) => Outcome::Refused(message),
@@ -87,6 +90,7 @@ fn outcome(result: Result<UnitPlanning, String>, continuation: &mut Option<UnitC
     }
 }
 
+/// Summarize an outcome for mismatch and describe lines: the refusal text, or the size of the request, plan or census.
 fn short(outcome: &Outcome) -> String {
     match outcome {
         Outcome::Refused(message) => format!("refused: {message}"),

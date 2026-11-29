@@ -43,6 +43,8 @@ pub fn validate_marker_traits(declaration: &NominalDeclaration) -> Result<(), St
     Ok(())
 }
 
+/// The TOML marker contract a trait identity names: `TomlSerialize` or `TomlDeserialize` declared in the standard
+/// library's `toml` module. Any other trait is not a marker.
 fn standard_marker(identity: &CanonicalSymbolId) -> Option<MarkerTrait> {
     if identity.kind != SemanticSourceTargetKind::Trait || identity.namespace != SymbolNamespace::OrdinaryLexical {
         return None;
@@ -60,6 +62,7 @@ fn standard_marker(identity: &CanonicalSymbolId) -> Option<MarkerTrait> {
     }
 }
 
+/// The serde derive a declaration must retain to adopt this marker.
 fn required_derive(marker: MarkerTrait) -> &'static str {
     match marker {
         MarkerTrait::TomlSerialize => "serde::Serialize",

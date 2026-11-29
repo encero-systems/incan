@@ -507,6 +507,7 @@ fn pointer_instantiation(ty: &IncanType, names: &[String], arguments: &[IncanTyp
     false
 }
 
+/// The locals not in `excluded`, compared by index, in their original order.
 fn without_locals(locals: &[LocalId], excluded: &[LocalId]) -> Vec<LocalId> {
     locals
         .iter()
@@ -515,6 +516,7 @@ fn without_locals(locals: &[LocalId], excluded: &[LocalId]) -> Vec<LocalId> {
         .collect()
 }
 
+/// Whether `locals` holds a local with the sought local's index.
 fn has_local(locals: &[LocalId], sought: &LocalId) -> bool {
     locals.iter().any(|local| local.index() == sought.index())
 }

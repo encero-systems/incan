@@ -64,6 +64,7 @@ pub fn type_component(ty: &IncanType) -> String {
     }
 }
 
+/// Append each type's component in order to `prefix`, which already spells the sequence's kind and length.
 fn type_sequence(prefix: String, types: &[IncanType]) -> String {
     let mut encoded = prefix;
     for ty in types {
@@ -92,6 +93,7 @@ fn primitive_component(primitive: &IncanPrimitiveType) -> String {
     }
 }
 
+/// Encode a runtime builtin type by its runtime path.
 fn builtin_component(builtin: &RuntimeBuiltinType) -> String {
     match builtin {
         RuntimeBuiltinType::ValidationError => symbol_component("runtime::ValidationError"),
@@ -131,6 +133,7 @@ fn parameter_component(parameter: &IncanCallableParam) -> String {
     )
 }
 
+/// Spell a parameter's input access as a fixed suffix, keeping inferred shared distinct from inferred and from shared.
 fn input_access_component(access: IncanInputAccess) -> &'static str {
     match access {
         IncanInputAccess::Inferred => "_access_inferred",
@@ -141,6 +144,7 @@ fn input_access_component(access: IncanInputAccess) -> &'static str {
     }
 }
 
+/// Spell a parameter's kind as a fixed suffix: normal, rest positional or rest keyword.
 fn parameter_kind_component(kind: IncanCallableParamKind) -> &'static str {
     match kind {
         IncanCallableParamKind::Normal => "_normal",
@@ -149,6 +153,7 @@ fn parameter_kind_component(kind: IncanCallableParamKind) -> &'static str {
     }
 }
 
+/// Spell a boolean field as `_1` or `_0`.
 fn flag_component(value: bool) -> &'static str {
     if value { "_1" } else { "_0" }
 }

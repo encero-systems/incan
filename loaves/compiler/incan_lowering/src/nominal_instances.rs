@@ -356,6 +356,8 @@ fn nongeneric_implementations(module: &BodyIrModule) -> Vec<TraitImplementation>
         .collect()
 }
 
+/// Whether the implementation's owner is a nominal this module declares with type parameters; an owner declared
+/// elsewhere counts as not generic.
 fn has_generic_implementation_owner(module: &BodyIrModule, implementation: &TraitImplementation) -> bool {
     for declaration in &module.nominal_declarations {
         if declaration.canonical == implementation.owner {

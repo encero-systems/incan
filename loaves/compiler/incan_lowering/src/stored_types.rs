@@ -16,6 +16,8 @@ pub fn stored_type(module: &BodyIrModule, constructors: &ConstructorIndex, ty: &
     type_selector(module, constructors, ty, &[])
 }
 
+/// Spell the selector of a checked primitive, decimal, tuple, union, collection or nominal type, or nothing for any
+/// other type; `unwrapping` holds the newtypes being unwrapped, so a recursive newtype has no selector.
 fn type_selector(
     module: &BodyIrModule,
     constructors: &ConstructorIndex,
@@ -74,6 +76,7 @@ fn primitive_selector(primitive: &IncanPrimitiveType) -> Option<String> {
     Some(name.to_owned())
 }
 
+/// Spell each argument's selector in order, or nothing when any argument has none.
 fn selectors(
     module: &BodyIrModule,
     constructors: &ConstructorIndex,
@@ -107,6 +110,7 @@ fn composite_selector(
     Some(format!("{kind}<{}>", names.join(",")))
 }
 
+/// The native carrier name of a nominal base closed over `arguments`, or the base itself when it takes none.
 fn selected_carrier(base: &str, arguments: &[IncanType]) -> String {
     if arguments.is_empty() {
         return base.to_owned();

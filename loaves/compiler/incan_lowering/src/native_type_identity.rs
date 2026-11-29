@@ -186,6 +186,7 @@ pub fn representation_arguments(
     representation_types(declarations, constructors, arguments)
 }
 
+/// Erase callable binding metadata from each type in order, as `representation_type` does for one.
 fn representation_types(
     declarations: &[NominalDeclaration],
     constructors: &ConstructorIndex,

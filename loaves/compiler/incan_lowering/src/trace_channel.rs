@@ -55,6 +55,7 @@ pub fn tracing_products() -> bool {
     !channel().is_empty()
 }
 
+/// The directory `INCAN_ENGINE_TRACE` names, or empty when the channel is off.
 fn channel() -> String {
     std::env::var(CHANNEL).unwrap_or_default()
 }

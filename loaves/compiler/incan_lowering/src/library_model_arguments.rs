@@ -64,6 +64,8 @@ pub fn library_model_arguments(
         .map_err(|reason| format!("{reason} in native instance arguments of {native_item}"))
 }
 
+/// Lay out a non-generic standard library model's declared native type arguments through the module's own nominal and
+/// enum tables.
 fn native_arguments(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,

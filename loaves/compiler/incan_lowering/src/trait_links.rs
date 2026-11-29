@@ -123,6 +123,7 @@ fn retains_owner(module: &BodyIrModule, owner: &CanonicalSymbolId) -> bool {
         })
 }
 
+/// Whether any of the modules declares, as its own trait, the trait whose span encloses the slot.
 fn declares_slot(modules: &[BodyIrModule], slot: &CanonicalSymbolId) -> bool {
     modules.iter().any(|module| module_declares_slot(module, slot))
 }
@@ -142,6 +143,8 @@ fn module_declares_slot(module: &BodyIrModule, slot: &CanonicalSymbolId) -> bool
     })
 }
 
+/// Whether the retained context holds a trait from the slot's origin whose span encloses the slot; a retained trait
+/// needs no declaration id of its own.
 fn retained_declares_slot(retained: &BodyIrModule, slot: &CanonicalSymbolId) -> bool {
     retained
         .trait_declarations
@@ -149,6 +152,7 @@ fn retained_declares_slot(retained: &BodyIrModule, slot: &CanonicalSymbolId) -> 
         .any(|declaration| declaration.origin == slot.origin && contains(declaration, slot))
 }
 
+/// Whether any of the modules retains a checked body or compiled Loaf declaration that implements the slot.
 fn retains_body(modules: &[BodyIrModule], identity: &CanonicalSymbolId) -> bool {
     modules.iter().any(|module| module_retains_body(module, identity))
 }
@@ -179,6 +183,8 @@ fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId) -> b
     false
 }
 
+/// Whether the retained context holds a body with this canonical identity, with or without a direct call id, or the
+/// compiled Loaf declaration that implements the slot.
 fn retained_body(retained: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
     retained
         .bodies

@@ -420,6 +420,7 @@ pub struct FunctionNames {
     pub indexed: usize,
 }
 
+/// An empty symbol index over a plan function list; the first lookup indexes every row.
 pub fn function_names() -> FunctionNames {
     FunctionNames::default()
 }
@@ -487,6 +488,7 @@ pub struct ExternalIndex {
     pub indexed: usize,
 }
 
+/// An empty index over an externals list; the first indexed merge indexes every retained signature.
 pub fn external_index() -> ExternalIndex {
     ExternalIndex::default()
 }

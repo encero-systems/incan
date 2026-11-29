@@ -145,6 +145,7 @@ pub(crate) fn admitted_plan_page(path: &Path) -> Result<Arc<PlanModuleValue>, St
 #[cfg(test)]
 static STAGED_READS: Mutex<Option<HashMap<PathBuf, u64>>> = Mutex::new(None);
 
+/// Count one read of the staged page at `path` for `staged_page_reads`, in test builds only.
 #[cfg(test)]
 fn count_staged_read(path: &Path) {
     if let Ok(mut guard) = STAGED_READS.lock() {
@@ -155,6 +156,7 @@ fn count_staged_read(path: &Path) {
     }
 }
 
+/// Count nothing outside test builds, where no contract reads the counts.
 #[cfg(not(test))]
 fn count_staged_read(_path: &Path) {}
 

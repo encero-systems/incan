@@ -1048,6 +1048,7 @@ pub fn source_file_index(modules: &[BodyIrModule], files: &[String]) -> Result<B
     Ok(indexed)
 }
 
+/// Trace one `lowering: STAGE` progress line when lowering tracing is enabled for this request.
 fn trace_lowering(enabled: bool, stage: &str) {
     if enabled {
         emit("lowering", "INCAN_TRACE_LOWERING", &format!("lowering: {stage}"));

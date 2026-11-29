@@ -231,11 +231,13 @@ struct ViewLifetimeCount {
 }
 
 impl ViewLifetimeCount {
+    /// Whether no cycle truncated the measurement and it found no view lifetime.
     fn is_complete_zero(self) -> bool {
         self.complete && self.count == 0
     }
 }
 
+/// Add two measured counts; the sum is complete only when both parts are.
 fn combined_view_lifetimes(left: ViewLifetimeCount, right: ViewLifetimeCount) -> ViewLifetimeCount {
     ViewLifetimeCount {
         count: left.count + right.count,
@@ -312,12 +314,15 @@ impl ViewLifetimeLayout {
         }
     }
 
+    /// Queue a layout that stores a borrow directly, once, as a starting point of the propagation.
     fn seed(&mut self, owner: &str) {
         if !self.pending.iter().any(|pending| pending == owner) {
             self.pending.push(owner.to_owned());
         }
     }
 
+    /// Record that `owner` stores `dependency`, so a borrow found in the dependency reaches its owner; each owner is
+    /// kept once.
     fn record_dependency(&mut self, dependency: &str, owner: &str) {
         let owners = self.dependents.entry(dependency.to_owned()).or_default();
         if !owners.iter().any(|known| known == owner) {
@@ -424,6 +429,7 @@ impl ViewLifetimeLayout {
         measured
     }
 
+    /// Sum the view lifetimes of a nominal declaration's field types.
     fn nominal_fields(
         &mut self,
         declaration: &NominalDeclaration,
@@ -437,6 +443,7 @@ impl ViewLifetimeLayout {
         measured
     }
 
+    /// Sum the view lifetimes of every field of every variant of an enum.
     fn enum_fields(
         &mut self,
         declaration: &EnumDeclaration,
@@ -491,6 +498,7 @@ impl ViewLifetimeLayout {
         }
     }
 
+    /// Sum the view lifetimes of tuple elements or generic arguments.
     fn element_lifetimes(
         &mut self,
         elements: &[IncanType],

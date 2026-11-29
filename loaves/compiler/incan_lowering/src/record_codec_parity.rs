@@ -36,6 +36,7 @@ fn product_event() -> native::LoweringEvent {
     }
 }
 
+/// Check a lowering event, with and without an entry role and demand, against every field it was encoded with.
 #[test]
 fn lowering_events_read_back_unchanged() {
     for event in [
@@ -93,6 +94,7 @@ fn lowering_events_read_back_unchanged() {
     }
 }
 
+/// Check a native interface and a list of admitted definitions against the records they were encoded from.
 #[test]
 fn interfaces_and_definitions_read_back_unchanged() {
     let interface = native::NativeInterface {

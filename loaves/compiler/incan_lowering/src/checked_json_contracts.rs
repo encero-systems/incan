@@ -100,6 +100,7 @@ pub fn selected_deserialize_hook(
     Ok((body.clone(), closed))
 }
 
+/// Check that the hook Body carries the hook identity's name and declaration span and the owner's type parameters.
 fn hook_declaration_agrees(body: &Body, hook: &CanonicalSymbolId, declaration: &NominalDeclaration) -> bool {
     body.name == hook.declaration_name
         && body.span == hook.declaration_span
