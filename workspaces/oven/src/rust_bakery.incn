@@ -8,7 +8,7 @@ yet views that unit's evidence first, keys the unit from it, and finds the unit 
 
 from std.fs import Path
 from std.primitives.locking import LockGuard
-from bakery import bakery, claim, find, lookup, prior_size, reached, seal, staging, view_directory
+from bakery import bakery, claim, fact_member, find, lookup, prior_size, reached, seal, staging, view, view_directory
 from bakery_records import Fact
 from bakery_roots import register_root
 from files import make_directory
@@ -32,23 +32,39 @@ pub def claim_rust(store: Path, name: str) -> Result[LockGuard, str]:
     return claim(store, rust_claim(name)?)
 
 
-pub def view_prior_evidence(store: Path, name: str, directory: Path, evidence: Path) -> Result[None, str]:
+pub def view_prior_evidence(
+    store: Path, name: str, directory: Path, evidence: Path, executable: Option[str] = None,
+) -> Result[None, str]:
     """
-    View the unit last baked under `name` into `directory` when it holds no dependency evidence of its own.
-
-    The viewed evidence only proposes inputs to key: a unit is reused only when that key's identity is baked.
+    Restore the last verified dependency evidence for an empty view. A binary reads only its scan into a private
+    location. A Rust library keeps its full view because an analysis-only graph refresh can reuse the native output.
+    The caller rederives the producer key before any binary can be reused.
     """
     if evidence.is_file():
         return Ok(None)
-    match lookup(store, name)?:
+    identity = match lookup(store, name)?:
         None => return Ok(None)
-        Some(identity) =>
-            match find(store, identity)?:
-                None => return Ok(None)
-                Some(fact) =>
-                    view_directory(store, fact, directory)?
-                    trace(f"bakery {identity[:12]}: viewed prior evidence of {name}")
-                    return Ok(None)
+        Some(selected) => selected
+    fact = match find(store, identity)?:
+        None => return Ok(None)
+        Some(selected) => selected
+    match executable:
+        Some(binary) =>
+            program = match fact_member(fact, binary):
+                Some(file) => file.program
+                None => false
+            scan_name = f"{binary}.d"
+            scan = match fact_member(fact, scan_name):
+                Some(file) => not file.program
+                None => false
+            if fact.identity != identity or fact.name != name or fact.kind != "rust binary" or len(fact.reaches) != 0:
+                return Err(f"bakery {identity[:12]}: invalid binary evidence identity for {name}")
+            if len(fact.files) != 2 or not program or not scan:
+                return Err(f"bakery {identity[:12]}: invalid binary evidence members for {name}")
+            view(store, fact, scan_name, evidence)?
+        None => view_directory(store, fact, directory)?
+    trace(f"bakery {identity[:12]}: viewed prior evidence of {name}")
+    return Ok(None)
 
 
 pub def baked_rust(store: Path, identity: str, directory: Path, project: str, name: str) -> Result[bool, str]:

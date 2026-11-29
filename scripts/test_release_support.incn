@@ -9,9 +9,14 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.directory_retention import (
+    read_retained_runtime_receipt,
+    remove_retained_runtime_receipt,
+    write_retained_runtime_receipt,
+)
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.process_lease import held
-from driver_evidence import driver_qualification, retain_driver_evidence
+from driver_evidence_fixture import assert_driver_evidence
 from native_build import (
     LOWERING_RESERVATION_BYTES,
     PROJECT_RESERVATION_BYTES,
@@ -25,6 +30,7 @@ from native_build import (
 from release_support import (
     FAMILIES,
     TOOLCHAIN_DIRECTORY,
+    TOOLCHAIN_VERSION,
     BaselineReport,
     Counts,
     ProcessIdentity,
@@ -61,8 +67,9 @@ from release_support import (
     verification_program,
 )
 from reference_cache import census_inputs
+from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
-from relocated_sysroot import shared_relocated_sysroot
+from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from verify_installation import (
     audit_relocation,
     census_arguments,
@@ -421,6 +428,9 @@ def test_release_arguments_keep_fixed_point_and_process_budgets_explicit() -> Re
     assert options.timeout_seconds == 900
     defaults = parse_release_options([SHA, "out"])?
     assert not defaults.keep_trees
+    assert not defaults.retain_verified_home
+    junction = parse_release_options([SHA, "out", "--retain-verified-home"])?
+    assert junction.retain_verified_home and not junction.keep_trees
     assert defaults.jobs == 4
     assert defaults.seed_source == ""
     assert not defaults.stamp_signer
@@ -437,6 +447,9 @@ def test_the_release_workflow_packs_and_verifies_in_two_invocations() -> Result[
     assert refused_release([SHA, "out", "--verify-installed"]) == "--verify-installed needs the directory of the signed bundle"
     both = refused_release([SHA, "out", "--stamp-signer", "--verify-installed", "signed"])
     assert both == "--stamp-signer packs a release to sign; --verify-installed verifies the signed one: pass one"
+    assert refused_release([SHA, "out", "--stamp-signer", "--retain-verified-home"]) == (
+        "--retain-verified-home requires installed verification"
+    )
     return Ok(None)
 
 
@@ -506,7 +519,12 @@ def test_seed_bridge_is_one_direct_child_with_only_the_authenticated_sources() -
 
 def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result[None, str]:
     """Missing operands, abbreviated SHAs, unknown options, and nonpositive budgets fail closed."""
-    assert refused_release([SHA]) == "usage: release.incn SHA OUT [--keep-trees] [--prove-fixed-point] [--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] [--stamp-signer | --verify-installed BUNDLE]"
+    usage = (
+        "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
+        + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
+        + "[--stamp-signer | --verify-installed BUNDLE]"
+    )
+    assert refused_release([SHA]) == usage
     assert refused_release([SHA, "out", "--reference-cache"]) == "--reference-cache needs the directory of reusable seed censuses"
     assert parse_release_options([SHA, "out", "--reference-cache", "/cache"])?.reference_cache == "/cache"
     assert parse_release_options([SHA, "out"])?.reference_cache == ""
@@ -630,71 +648,8 @@ def test_a_missing_file_is_refused_by_its_path() -> Result[None, str]:
 
 
 def test_driver_evidence_retains_qualified_unit_identities_and_dependency_scans() -> Result[None, str]:
-    """Compiler, sysroot and SDK bytes key complete driver library evidence while the binary remains refused."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    compiler = temporary.path().joinpath("compiler/rustc")
-    sysroot = temporary.path().joinpath("sysroot")
-    sdk = temporary.path().joinpath("sdk/SDKSettings.json")
-    compiler.parent().mkdir(true, true).map_err((error) => error.message())?
-    sysroot.joinpath("lib").mkdir(true, true).map_err((error) => error.message())?
-    sdk.parent().mkdir(true, true).map_err((error) => error.message())?
-    compiler.write_bytes(b"compiler-a").map_err((error) => error.message())?
-    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-a").map_err((error) => error.message())?
-    sdk.write_bytes(b"sdk-a").map_err((error) => error.message())?
-
-    original = driver_qualification(compiler, sysroot, sdk)?
-    compiler.write_bytes(b"compiler-b").map_err((error) => error.message())?
-    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
-    compiler.write_bytes(b"compiler-a").map_err((error) => error.message())?
-    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-b").map_err((error) => error.message())?
-    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
-    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-a").map_err((error) => error.message())?
-    sdk.write_bytes(b"sdk-b").map_err((error) => error.message())?
-    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
-    sdk.write_bytes(b"sdk-a").map_err((error) => error.message())?
-
-    target = temporary.path().joinpath("target")
-    unit = target.joinpath("incan_driver-unit")
-    unit.mkdir(true, true).map_err((error) => error.message())?
-    native = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-    unit
-        .joinpath("library.d")
-        .write_text("library: src/lib.rs\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    unit
-        .joinpath("library.portable-inputs")
-        .write_text(native + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    unit.joinpath("incan_driver.incngraph").write_bytes(b"graph").map_err((error) => error.message())?
-    publication = JsonValue.object({"unit": JsonValue.string(native)})
-    unit
-        .joinpath("libincan_driver.rlib.oven-unit")
-        .write_text(publication.to_json().map_err((error) => error.message())?, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    target.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
-    target
-        .joinpath("bin/incan-rustc-driver.d")
-        .write_text("driver: src/main.rs\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    retained = retain_driver_evidence(target, temporary.path().joinpath("release"), compiler, sysroot, sdk)?
-    assert retained.identity == original.identity
-    assert retained.units == 1
-    assert retained.bytes > 0
-    assert retained.directory.joinpath("incan_driver/library.d").is_file()
-    assert retained.directory.joinpath("incan_driver/library.portable-inputs").is_file()
-    assert retained.directory.joinpath("binary/incan-rustc-driver.d").is_file()
-    manifest = JsonValue
-        .parse(
-            retained.directory
-                .joinpath("manifest.json")
-                .read_text("utf-8", "strict")
-                .map_err((error) => error.message())?,
-        )
-        .map_err((error) => error.message())?
-    assert manifest.require("schema").and_then((value) => value.expect_str()).map_err((error) => error.message())? == "incan.release-driver-units/1"
-    binary = manifest.require("binary").map_err((error) => error.message())?
-    assert binary.require("unit_identity").map_err((error) => error.message())?.is_null()
-    return Ok(None)
+    """A qualified manifest carries the selected producer only when its records match both placed payloads."""
+    return assert_driver_evidence()
 
 
 def test_reference_timings_join_the_release_timings() -> Result[None, str]:
@@ -710,7 +665,7 @@ def test_reference_timings_join_the_release_timings() -> Result[None, str]:
 
 
 def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result[None, str]:
-    """Tree evidence measures bytes, hashes content, and reuses only a verified read-only relocated copy."""
+    """Measure and verify the relocated Rust tree, then hand that exact retained member to the installer."""
     temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
     rustup = temporary.path().joinpath("rustup")
     tree = rustup.joinpath("toolchains/tree")
@@ -730,18 +685,34 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
     assert timings.read_text("utf-8", "strict").map_err((error) => error.message())? == "bytes/build-home\t8\n"
 
     identity = tree_digest(tree)?
-    cache = temporary.path().joinpath("cache")
-    home = shared_relocated_sysroot(tree, cache)?
-    cached = home.joinpath("toolchains/tree/nested/two")
+    assert identity == "e0a7a9eec66e0c5875b6fb7fd5c7ef29c5108b2c55068000586634ccf1211fdc"
+    escape = tree.joinpath("outside")
+    escape.symlink_to(timings).map_err((error) => error.message())?
+    match tree_digest(tree):
+        Ok(_) => return Err("a symlink outside the source was accepted in the tree identity")
+        Err(message) => assert message.contains("outside the root"), message
+    escape.unlink().map_err((error) => error.message())?
+    cache = release_rust_cache_root(temporary.path())
+    interrupted = cache.joinpath(f".{identity}.incomplete")
+    interrupted.mkdir(true, true).map_err((error) => error.message())?
+    interrupted.joinpath("incomplete").write_bytes(b"partial").map_err((error) => error.message())?
+    interrupted.chmod(true).map_err((error) => error.message())?
+    retained = shared_relocated_sysroot(tree, cache)?
+    assert retained.member == "toolchains/tree"
+    assert retained.tree_digest == identity
+    home = retained.home
+    cached = home.joinpath(retained.member).joinpath("nested/two")
+    assert not interrupted.exists()
     assert home.name() == identity
     settings = home.joinpath("settings.toml").read_text("utf-8", "strict").map_err((error) => error.message())?
     assert settings == "version = \"12\"\n\n[overrides]\n"
+    assert_retained_runtime_handoff(temporary.path(), retained)?
     assert home.joinpath("update-hashes/tree").read_text("utf-8", "strict").map_err((error) => error.message())? == "pinned\n"
     assert cached.read_bytes().map_err((error) => error.message())? == b"two!!"
     match cached.write_bytes(b"changed"):
         Ok(_) => return Err("the shared relocated tree remained writable")
         Err(_) => pass
-    assert shared_relocated_sysroot(tree, cache)?.0 == home.0
+    assert shared_relocated_sysroot(tree, cache)?.home.0 == home.0
     # Reuse only reads the shared home: a permission write would change what a concurrent release admitted.
     cached.chmod(false).map_err((error) => error.message())?
     match shared_relocated_sysroot(tree, cache):
@@ -749,7 +720,7 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
         Err(message) =>
             assert message.contains("writable entry"), message
     cached.chmod(true).map_err((error) => error.message())?
-    assert shared_relocated_sysroot(tree, cache)?.0 == home.0
+    assert shared_relocated_sysroot(tree, cache)?.home.0 == home.0
     rustup
         .joinpath("update-hashes/tree")
         .write_text("changed\n", "utf-8", "strict", None)
@@ -762,6 +733,13 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
         .joinpath("update-hashes/tree")
         .write_text("pinned\n", "utf-8", "strict", None)
         .map_err((error) => error.message())?
+    tree.joinpath("one").write_bytes(b"next").map_err((error) => error.message())?
+    successor = shared_relocated_sysroot(tree, cache)?
+    assert successor.tree_digest != retained.tree_digest
+    assert successor.home.0 != home.0
+    assert successor.home.joinpath(successor.member).joinpath("one").read_bytes().map_err((error) => error.message())? == b"next"
+    assert home.joinpath("toolchains/tree/one").read_bytes().map_err((error) => error.message())? == b"one"
+    tree.joinpath("one").write_bytes(b"one").map_err((error) => error.message())?
     make_tree_writable(cache)?
     cached.write_bytes(b"changed").map_err((error) => error.message())?
     match shared_relocated_sysroot(tree, cache):
@@ -770,6 +748,35 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
             assert message.contains("cached relocated tree digest disagrees"), message
     make_tree_writable(cache)?
     return Ok(None)
+
+
+def assert_retained_runtime_handoff(root: Path, retained: RelocatedRust) -> Result[None, str]:
+    """Verify the selected generation and reject another install scope or Rust root on the same handoff."""
+    home = root.joinpath("verification-home")
+    home.mkdir(true, true).map_err((error) => error.message())?
+    physical_home = home.resolve().map_err((error) => error.message())?
+    install_scope = physical_home.joinpath(TOOLCHAIN_DIRECTORY).0
+    selected = retained.home.joinpath(retained.member).0
+    write_retained_runtime_receipt(physical_home.0, retained.home.0, retained.member, retained.tree_digest, install_scope)?
+    match read_retained_runtime_receipt(physical_home.0, selected, install_scope)?:
+        None => return Err("the release runtime handoff went missing")
+        Some(receipt) =>
+            assert receipt.digest == retained.tree_digest and receipt.root() == selected
+    match read_retained_runtime_receipt(physical_home.0, selected, install_scope + "-other"):
+        Ok(_) => return Err("the release runtime handoff accepted another installation")
+        Err(reason) => assert reason.contains("different installation"), reason
+    match read_retained_runtime_receipt(physical_home.0, root.0, install_scope):
+        Ok(_) => return Err("the release runtime handoff accepted another Rust root")
+        Err(reason) => assert reason.contains("selected Rust sysroot"), reason
+    oversized: bytes = list.repeat(90u8, 65537)
+    physical_home.joinpath("retained-runtime.json").write_bytes(oversized).map_err((error) => error.message())?
+    match read_retained_runtime_receipt(physical_home.0, selected, install_scope):
+        Ok(_) => return Err("the release runtime handoff exceeded its size limit")
+        Err(reason) => assert reason.contains("too large"), reason
+    remove_retained_runtime_receipt(physical_home.0)?
+    match read_retained_runtime_receipt(physical_home.0, selected, install_scope)?:
+        Some(_) => return Err("the completed install left a transient runtime handoff")
+        None => return Ok(None)
 
 
 def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Result[None, str]:
@@ -844,6 +851,9 @@ def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Res
     peak = int(root.joinpath("tree-peak.txt").read_text("utf-8", "strict").map_err((error) => error.message())?.strip())
     assert peak >= after
     assert evidence.read_text("utf-8", "strict").map_err((error) => error.message())?.contains("before\t")
+    assert_installed_verification_retention(temporary.path().joinpath("default-cleanup"), SHA, [])?
+    assert_installed_verification_retention(temporary.path().joinpath("keep-trees"), SHA, ["--keep-trees"])?
+    assert_installed_verification_retention(temporary.path().joinpath("verified-home"), SHA, ["--retain-verified-home"])?
     return Ok(None)
 
 
@@ -1064,7 +1074,8 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
     pins.write_text(pins_text, "utf-8", "strict", None).map_err((error) => error.message())?
     candidate = temporary.path().joinpath("candidate")
     candidate.mkdir(true, true).map_err((error) => error.message())?
-    manifest = "{\"name\": \"0.6.0-dev.9\", \"registry_units\": \"" + seed.joinpath("closure.json").0 + "\"}\n"
+    seed_closure = seed.joinpath("closure.json").0
+    manifest = "{\"name\": \"" + TOOLCHAIN_VERSION + "\", \"registry_units\": \"" + seed_closure + "\"}\n"
     candidate
         .joinpath("toolchain.json")
         .write_text(manifest, "utf-8", "strict", None)

@@ -1,15 +1,19 @@
 """Rust unit reuse contracts: a Rust unit key follows its crate manifest, how it is built and what it links."""
 
 from rust::std::process import Command, Output, Stdio
+from bakery import fact_member, find, lookup
 from codegen import native_arguments, rust_arguments
 from std.environ import get_or
 from std.fs import Path
-from files import read, remove
+from files import read, read_json, remove
+from json_fields import required_text
+from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
 from invocation_identity import invocation_facts
-from observation import load_ledger
+from observation import file_digest, load_ledger
 from scratch import scratch_directory
-from rust_freshness import reconciled_rust_key
+from rust_bakery import rust_unit_name
+from rust_freshness import dependency_inputs, reconciled_rust_key
 from rust_units import (
     compile_rust_library,
     library_compile_arguments,
@@ -27,6 +31,7 @@ from rust_build import (
     linking,
     native_artifacts,
     rust_library_compiler_identity,
+    rust_output,
 )
 from rust_binaries import refuse_absolute_runtime_path
 from rust_manifest import RustFacet, package_environment
@@ -34,8 +39,8 @@ from registry_units import RegistryUnits
 from loaf_local_graph import LocalEdge, LocalFacet
 from rust_activation import DependencyDomain
 from rust_target import decoded
-from toolchain import NativeCrate, Toolchain
-from unit_publication import admit_payload, record_path, record_payload
+from toolchain import NativeCrate, Toolchain, load_toolchain
+from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, fixture, make_executable, write
 
@@ -123,6 +128,7 @@ pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_i
     linked = rust_pass(setup, "another compiler", "alloc")?.key
     assert linked != compiler
     verify_absolute_binary_runpath_refusal()
+    verify_binary_reuse_with_a_sysroot_sibling(scratch.path())?
     verify_local_bakery_graph_refresh(scratch.path().joinpath("local-bakery"))?
     verify_installed_rust_producer(scratch.path().joinpath("installed"))?
     return Ok(None)
@@ -137,6 +143,224 @@ def verify_absolute_binary_runpath_refusal() -> None:
     assert refused.refusal == "unit identity refused: absolute runtime search path"
     assert native_arguments("release") == ["-Copt-level=3"]
     assert rust_arguments("release") == ["-C", "opt-level=3", "-C", "debuginfo=0"]
+
+
+def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, str]:
+    """An ordinary build reuses an independent companion, refreshes its selected producer, and preserves it on refusal."""
+    root = scratch.resolve().map_err((error) => error.message())?
+    project = root.joinpath("two-native-binaries")
+    store = root.joinpath("two-native-binaries-bakery")
+    driver = "split-driver"
+    companion = "split-companion"
+    mut manifest = "[project]\nname='split-native-binaries'\nversion='0.1.0'\n"
+    manifest += f"\n[[rust.bin]]\nname='{driver}'\npath='src/driver.rs'\n"
+    manifest += "unstable_features=['rustc_private']\ntoolchain_components=['rustc-dev']\nsysroot_dependencies=['rustc_driver']\n"
+    manifest += f"\n[[rust.bin]]\nname='{companion}'\npath='src/companion.rs'\n"
+    write(project.joinpath("loaf.toml"), manifest)?
+    fixtures = Path("../contracts/fixtures/project")
+    driver_source = fixtures.joinpath("refusals/unstable_facet/facet/main.rs")
+    seed_source = fixtures.joinpath("refusals/feature_request_of_an_unselected_dependency/rust_consumer/main.rs")
+    companion_source = project.joinpath("src/companion.rs")
+    driver_entry = Path("../../loaves/toolchain/incan-rustc-driver/src/main.rs")
+    imported = [line for line in read(driver_entry)?.split("\n") if line == "extern crate rustc_driver;"]
+    assert len(imported) == 1, "the pinned driver must import its compiler library"
+    source = read(driver_source)?.replace("fn main", f"{imported[0]}\n\nfn main")
+    write(project.joinpath("src/driver.rs"), source)?
+    write(companion_source, read(seed_source)?)?
+    directory = rust_output(project, "release").joinpath("bin")
+    compiled = sorted([f"compiled {driver}", f"compiled {companion}"])
+
+    first, initial_driver = build_binary_pair(project, store, directory, driver, companion)?
+    assert first == compiled, f"seeding both native binary emits: {first}"
+    seeded = lookup(store, rust_unit_name("binary", companion, ""))?
+    runtime = load_toolchain()?.installed_runtime
+    mut warm_driver = f"compiled {driver}"
+    mut driver_identity = ""
+    match runtime:
+        Some(admitted) =>
+            alias = initial_driver.parent().parent().joinpath("sysroot")
+            assert alias.is_symlink()
+            assert alias.resolve().map_err((error) => error.message())?.0 == admitted.root
+            driver_identity = binary_fact(store, initial_driver.parent(), driver, "src/driver.rs")?
+            launched = Command.new(initial_driver.0).env_remove("RUSTC_BOOTSTRAP").output().map_err(
+                (error) => error.to_string(),
+            )?
+            assert launched.status.success(), decoded(launched.stderr)
+            warm_driver = f"reused {driver}"
+        None =>
+            assert initial_driver.0 == directory.joinpath(driver).0
+            assert lookup(store, rust_unit_name("binary", driver, ""))? is None, "the absolute-runpath driver was baked"
+    warm, selected_driver = build_binary_pair(project, store, directory, driver, companion)?
+    assert warm == sorted([warm_driver, f"reused {companion}"]), f"unchanged native binaries emitted again: {warm}"
+    assert selected_driver.0 == initial_driver.0
+    if runtime is not None:
+        assert binary_fact(store, selected_driver.parent(), driver, "src/driver.rs")? == driver_identity
+    identity = binary_fact(store, directory, companion)?
+    assert seeded == Some(identity), "the warm view did not retain the seed binary fact"
+    verify_fresh_binary_pair(project, store, driver, companion, warm, driver_identity, identity)?
+
+    scan = directory.joinpath(f"{companion}.d")
+    seeded_scan = file_digest(scan)?
+    changed_source = fixtures.joinpath("cli/invalid_option_combinations/facet/main.rs")
+    write(companion_source, read(changed_source)?)?
+    edited, _ = build_binary_pair(project, store, directory, driver, companion)?
+    assert edited == sorted([warm_driver, f"compiled {companion}"]), f"changed companion must emit again: {edited}"
+    edited_identity = binary_fact(store, directory, companion)?
+    assert edited_identity != identity
+    assert file_digest(scan)? == seeded_scan, "the same scan bytes must name the newly selected unit"
+    repeated, _repeated_driver = build_binary_pair(project, store, directory, driver, companion)?
+    assert repeated == warm, f"changed companion should now reuse: {repeated}"
+    assert binary_fact(store, directory, companion)? == edited_identity
+
+    write(companion_source, read(seed_source)?)?
+    restored, _restored_driver = build_binary_pair(project, store, directory, driver, companion)?
+    assert restored == warm, f"restoring the original source must reuse its original unit: {restored}"
+    assert lookup(store, rust_unit_name("binary", companion, ""))? == Some(edited_identity)
+    assert binary_fact(store, directory, companion)? == identity
+
+    verify_failed_binary_emit_preserves_pair(project, store, directory, companion, fixtures, identity)?
+    write(companion_source, read(seed_source)?)?
+    # The source and unstable-feature switch stay fixed. A new unavailable component must refuse before reuse.
+    component = "incan-test-absent-component"
+    write(project.joinpath("loaf.toml"), manifest + f"toolchain_components=['{component}']\n")?
+    refused = run_binary_pair(project, store)?
+    diagnostic = decoded(refused.stdout) + decoded(refused.stderr)
+    assert not refused.status.success(), diagnostic
+    assert f"the pinned toolchain has no `{component}` component" in diagnostic, diagnostic
+    assert binary_fact(store, directory, companion)? == identity, "the refusal changed the retained fact"
+    return Ok(None)
+
+
+def verify_fresh_binary_pair(
+    original: Path, store: Path, driver: str, companion: str, expected: list[str], driver_identity: str, identity: str,
+) -> Result[None, str]:
+    """Reuse both portable units in a copied project with fresh output views and no native discovery."""
+    moved = original.parent().joinpath("moved-native-binaries")
+    copy_runtime_source(original, moved)?
+    directory = rust_output(moved, "release").joinpath("bin")
+    assert not directory.is_dir()
+    mut scan_free = [companion]
+    if driver_identity != "":
+        scan_free.append(driver)
+    reused, moved_driver = build_binary_pair(moved, store, directory, driver, companion, scan_free)?
+    assert reused == expected, f"fresh view selected different binary producers: {reused}"
+    assert binary_fact(store, directory, companion)? == identity
+    if driver_identity != "":
+        assert binary_fact(store, moved_driver.parent(), driver, "src/driver.rs")? == driver_identity
+        launched = Command.new(moved_driver.0).env_remove("RUSTC_BOOTSTRAP").output().map_err(
+            (error) => error.to_string(),
+        )?
+        assert launched.status.success(), decoded(launched.stderr)
+        verify_retained_binary_pair(store, moved_driver, directory.joinpath(companion), driver_identity, identity)?
+    return Ok(None)
+
+
+def verify_retained_binary_pair(
+    store: Path, driver: Path, companion: Path, driver_identity: str, companion_identity: str,
+) -> Result[None, str]:
+    """Retain both selected Facts atomically and reject a changed scan or an occupied report path."""
+    report = companion.parent().joinpath("retained-pair.json")
+    retain_binary_pair(store, driver, companion, report)?
+    document = read_json(report)?
+    assert required_text(document, "schema")? == "incan.release-driver-facts/1"
+    for role, identity in [("driver", driver_identity), ("companion", companion_identity)]:
+        captured = document.require(role).map_err((error) => error.message())?
+        fact = captured.require("fact").map_err((error) => error.message())?
+        assert required_text(fact, "identity")? == identity
+    original = read(report)?
+    match retain_binary_pair(store, driver, companion, report):
+        Ok(_) => return Err("a second native binary pair replaced an existing report")
+        Err(_) => pass
+    assert read(report)? == original
+
+    changed = Path(f"{companion.0}.d")
+    write(changed, read(changed)? + "\n# changed after publication\n")?
+    refused = companion.parent().joinpath("refused-pair.json")
+    match retain_binary_pair(store, driver, companion, refused):
+        Ok(_) => return Err("a changed dependency scan entered the retained native pair")
+        Err(reason) => assert "published payload changed" in reason, reason
+    assert not refused.exists()
+    return Ok(None)
+
+
+def verify_failed_binary_emit_preserves_pair(
+    project: Path, store: Path, directory: Path, companion: str, fixtures: Path, identity: str,
+) -> Result[None, str]:
+    """A source without main passes discovery, then final emit refuses and keeps the exact prior publications."""
+    scan = directory.joinpath(f"{companion}.d")
+    binary = directory.joinpath(companion)
+    prior_scan = scan.read_bytes().map_err((error) => error.message())?
+    binary_record = read(record_path(binary))?
+    scan_record = read(record_path(scan))?
+    library_source = fixtures.joinpath("dependencies/scoped_path_rust_loaf/leafy/src/lib.rs")
+    write(project.joinpath("src/companion.rs"), read(library_source)?)?
+    failed = run_binary_pair(project, store)?
+    diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
+    assert not failed.status.success(), diagnostic
+    assert f"rustc failed for {companion}" in diagnostic and "E0601" in diagnostic, diagnostic
+    assert scan.read_bytes().map_err((error) => error.message())? == prior_scan
+    assert read(record_path(binary))? == binary_record and read(record_path(scan))? == scan_record
+    assert binary_fact(store, directory, companion)? == identity
+    return Ok(None)
+
+
+def build_binary_pair(
+    project: Path, store: Path, directory: Path, driver: str, companion: str, scan_free: list[str] = [],
+) -> Result[tuple[list[str], Path], str]:
+    """Read the selected binary paths and check discovery only where an exact prior unit can be reused."""
+    result = run_binary_pair(project, store, len(scan_free) > 0)?
+    stdout = decoded(result.stdout)
+    diagnostic = decoded(result.stderr)
+    assert result.status.success(), stdout + diagnostic
+    for name in scan_free:
+        assert f"boundary=rust-binary.{name}.lookup" in diagnostic, diagnostic
+        assert f"boundary=rust-binary.{name}.reuse" in diagnostic, diagnostic
+        assert f"boundary=rust-binary.{name}.scan" not in diagnostic, diagnostic
+    lines = stdout.split("\n")
+    output = directory.joinpath(companion)
+    assert output.is_file() and f"binary: {output.0}" in lines, f"ordinary build did not place {output.0}"
+    placed = [Path(line[8:]) for line in lines if line.startswith("binary: ")]
+    drivers = [path for path in placed if path.name() == driver]
+    assert len(drivers) == 1 and drivers[0].is_file(), f"ordinary build did not report one {driver}"
+    outcomes = [f"compiled {driver}", f"compiled {companion}", f"reused {driver}", f"reused {companion}"]
+    return Ok((sorted([line for line in lines if line in outcomes]), drivers[0]))
+
+
+def run_binary_pair(project: Path, store: Path, trace_native: bool = false) -> Result[Output, str]:
+    """Use the ordinary release build with the fixture's own Bakery and optional timing observations."""
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new(binary)
+    command.args(["build", project.0, "--profile", "release"]).current_dir(project.0)
+    command.env("INCAN_BAKERY", store.0).stdin(Stdio.null())
+    if trace_native:
+        command.env("OVEN_TRACE", "-").env("INCAN_NATIVE_TIMING", "1")
+    return command.output().map_err((error) => f"cannot run {binary}: {error}")
+
+
+def binary_fact(
+    store: Path, directory: Path, name: str, source: str = "src/companion.rs",
+) -> Result[str, str]:
+    """Require the portable native record to bind the placed executable and its relocated dep-info."""
+    unit = rust_unit_name("binary", name, "")
+    identity = verified_payload(directory.joinpath(name))?.identity
+    fact = match find(store, identity)?:
+        Some(value) => value
+        None => return Err(f"no baked binary fact for {name}")
+    assert fact.kind == "rust binary" and fact.name == unit and fact.identity == identity
+    for member in fact.files:
+        placed = directory.joinpath(member.path)
+        assert file_digest(placed)? == member.digest, f"placed {member.path} differs from the baked binary fact"
+        publication = verified_payload(placed)?
+        assert publication.identity == identity and publication.payload == member.digest and publication.refusal == ""
+    assert len(fact.files) == 2 and fact_member(fact, f"{name}.d") is not None
+    match fact_member(fact, name):
+        Some(member) =>
+            assert member.program, f"{name} lost its executable mode in the bakery"
+        None => return Err(f"the baked binary fact did not contain {name}")
+    dep_info = read(directory.joinpath(f"{name}.d"))?
+    sources, _ = dependency_inputs(dep_info)?
+    assert sources == [source], dep_info
+    return Ok(identity)
 
 
 def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
@@ -190,8 +414,6 @@ def verify_local_bakery_graph_refresh(scratch: Path) -> Result[None, str]:
         binaries=[],
         package=crate_name,
         version="0.1.0",
-        unstable=false,
-        sysroot=false,
     )
     mut toolchain = Toolchain(
         driver=driver.0,
@@ -339,8 +561,6 @@ def verify_installed_rust_producer(scratch: Path) -> Result[None, str]:
         binaries=[],
         package="data",
         version="0.1.0",
-        unstable=false,
-        sysroot=false,
     )
     installed = scratch.joinpath("generation")
     artifact = installed.joinpath(f"libdata-{artifact_context(facet, declared, "release")?}.rlib")

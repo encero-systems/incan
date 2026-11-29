@@ -13,25 +13,10 @@ pub(super) fn rvalue(
         RvalueKind::UnitFunction(name) => unit_function_result(plan, function, name),
         RvalueKind::Use(value) => operand(plan, function, value),
         RvalueKind::NativeAlias(value, source, target) => {
-            require(
-                function,
-                operand(plan, function, value)?,
-                scalar(source),
-                "native alias input",
-            )?;
-            require(function, scalar(target), expected.clone(), "native alias destination")?;
-            Ok(expected)
+            native_alias_result(plan, function, value, source, target, expected)
         }
         RvalueKind::FrozenText(value) => frozen_text_result(plan, function, value),
-        RvalueKind::FrozenBytes(values) => {
-            if values.iter().any(|value| u8::try_from(*value).is_err()) {
-                return Err(invalid(
-                    function,
-                    "FrozenBytes construction requires unsigned literal bytes",
-                ));
-            }
-            Ok(Scalar::FrozenBytes)
-        }
+        RvalueKind::FrozenBytes(values) => frozen_bytes_result(function, values),
         RvalueKind::FrozenCollection(ty, values) => {
             validate_frozen_values(plan, function, ty, values)?;
             Ok(scalar(ty))
@@ -57,14 +42,7 @@ pub(super) fn rvalue(
             enum_aggregate_result(plan, function, *owner, *variant, elements, expected)
         }
         RvalueKind::FunctionItem(callee) => function_item_result(plan, function, callee),
-        RvalueKind::ClosureObject(value) => match place(plan, function, value)? {
-            Scalar::Closure(signature) => Ok(Scalar::ClosureRef(signature)),
-            Scalar::BorrowingClosure(signature) => Ok(Scalar::BorrowingClosureRef(signature)),
-            _ => Err(invalid(
-                function,
-                "callable-object borrow requires an owned closure payload",
-            )),
-        },
+        RvalueKind::ClosureObject(value) => closure_receiver(plan, function, value),
         RvalueKind::ReifyFunction(value) => {
             let Scalar::FunctionItem(_, signature) = operand(plan, function, value)? else {
                 return Err(invalid(function, "function-pointer coercion requires a function item"));
@@ -99,16 +77,7 @@ pub(super) fn rvalue(
             Ok(Scalar::RawPointer(*mutable, vec![place(plan, function, value)?]))
         }
         RvalueKind::PointerCast(value, target) => pointer_cast_result(plan, function, value, target),
-        RvalueKind::PointerOffset(pointer, offset) => {
-            let pointer = operand(plan, function, pointer)?;
-            if !matches!(pointer, Scalar::RawPointer(_, _)) || operand(plan, function, offset)? != Scalar::ISize {
-                return Err(invalid(
-                    function,
-                    "pointer offset requires a pointer and native signed offset",
-                ));
-            }
-            Ok(pointer)
-        }
+        RvalueKind::PointerOffset(pointer, offset) => pointer_offset_result(plan, function, pointer, offset),
         RvalueKind::PointerAddress(pointer) => pointer_address_result(plan, function, pointer),
         RvalueKind::MutBorrow(value) => borrow_result(plan, function, value, true),
         RvalueKind::Borrow(value) => borrow_result(plan, function, value, false),
@@ -124,6 +93,66 @@ pub(super) fn rvalue(
             )),
         },
     }
+}
+
+/// Select the receiver type for a reference to the callable object owned by the box.
+fn closure_receiver(plan: &Plan, function: &Function, value: &Place) -> Result<Scalar, PlanError> {
+    match place(plan, function, value)? {
+        Scalar::Closure(signature) => Ok(Scalar::ClosureRef(signature)),
+        Scalar::BorrowingClosure(signature) => Ok(Scalar::BorrowingClosureRef(signature)),
+        Scalar::ExclusiveClosure(signature) => Ok(Scalar::ExclusiveClosureRef(signature)),
+        _ => Err(invalid(
+            function,
+            "callable-object borrow requires an owned closure payload",
+        )),
+    }
+}
+
+/// A native alias reads its declared source type and writes exactly its declared target type.
+fn native_alias_result(
+    plan: &Plan,
+    function: &Function,
+    value: &Operand,
+    source: &PlanType,
+    target: &PlanType,
+    expected: Scalar,
+) -> Result<Scalar, PlanError> {
+    require(
+        function,
+        operand(plan, function, value)?,
+        scalar(source),
+        "native alias input",
+    )?;
+    require(function, scalar(target), expected.clone(), "native alias destination")?;
+    Ok(expected)
+}
+
+/// A frozen byte string is built only from literal values that fit an unsigned byte.
+fn frozen_bytes_result(function: &Function, values: &[i64]) -> Result<Scalar, PlanError> {
+    if values.iter().any(|value| u8::try_from(*value).is_err()) {
+        return Err(invalid(
+            function,
+            "FrozenBytes construction requires unsigned literal bytes",
+        ));
+    }
+    Ok(Scalar::FrozenBytes)
+}
+
+/// A pointer offset moves a raw pointer by a native signed offset and keeps the pointer's type.
+fn pointer_offset_result(
+    plan: &Plan,
+    function: &Function,
+    pointer: &Operand,
+    offset: &Operand,
+) -> Result<Scalar, PlanError> {
+    let pointer = operand(plan, function, pointer)?;
+    if !matches!(pointer, Scalar::RawPointer(_, _)) || operand(plan, function, offset)? != Scalar::ISize {
+        return Err(invalid(
+            function,
+            "pointer offset requires a pointer and native signed offset",
+        ));
+    }
+    Ok(pointer)
 }
 
 /// Require a static text literal before checking its string-reference carrier; dynamic text remains a refusal.
@@ -590,6 +619,7 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
                 | PlanType::ClosureOnce(_)
                 | PlanType::NativeClosure(..)
                 | PlanType::BorrowingClosure(_)
+                | PlanType::ExclusiveClosure(_)
         )
         || usize::try_from(count).ok() != Some(function.parameters.len())
     {
@@ -602,7 +632,16 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
     let TerminatorKind::Call(callee, ..) = &first.terminator.kind else {
         return Err(refused());
     };
-    if consumes_environment != matches!(callee.kind, CalleeKind::ClosureBodyOnce(..))
+    let has_exclusive_capture = function
+        .parameters
+        .iter()
+        .any(|parameter| crate::plan::exclusive_capture(&parameter.ty));
+    let exclusive = matches!(function.return_type, PlanType::ExclusiveClosure(_));
+    // A shared lending adapter implements Fn and can fill the call-only FnMut carrier.
+    let lends_shared_callable = matches!(function.parameters.as_slice(), [parameter]
+        if matches!(parameter.ty, PlanType::ClosureRef(_) | PlanType::BorrowingClosureRef(_)));
+    if (exclusive != has_exclusive_capture && !(exclusive && lends_shared_callable))
+        || consumes_environment != matches!(callee.kind, CalleeKind::ClosureBodyOnce(..))
         || (consumes_environment && function.parameters.is_empty())
     {
         return Err(refused());
@@ -615,10 +654,9 @@ pub(super) fn validate_closure_constructor(function: &Function) -> Result<(), Pl
             OperandKind::Move(place) => (true, place),
             _ => return false,
         };
-        let owned = function
-            .parameters
-            .get(index)
-            .is_some_and(|parameter| crate::plan::owned_capture(parameter.ty.clone()));
+        let owned = function.parameters.get(index).is_some_and(|parameter| {
+            crate::plan::owned_capture(parameter.ty.clone()) || crate::plan::exclusive_capture(&parameter.ty)
+        });
         moved == (owned || consumes_environment)
             && matches!(place.projection, Projection::Whole)
             && usize::try_from(place.local).ok() == Some(index + 1)

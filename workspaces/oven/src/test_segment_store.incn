@@ -29,6 +29,7 @@ from pub::incan_platform.store import (
     commit,
     commit_group,
     commit_pinned,
+    commit_strict,
     delete,
     get,
     first_stored_key,
@@ -947,6 +948,50 @@ def prove_crash_boundaries(base: Path) -> Result[None, str]:
             assert text(lookup(reopened, "b")) == "two"
             assert text(lookup(reopened, "c")) == "three"
     println(f"S1 process-exit matrix: {len(boundaries)} boundaries, 0 partial snapshots")
+    return prove_first_commit_boundaries(base, boundaries)
+
+
+def stop_first_commit(root: Path, boundary: str) -> Result[Snapshot, str]:
+    """Stop a fresh root's first commit at `boundary` in a real writer process, then reopen the root."""
+    mut command = proof_command("test_a_commit_interrupted_before_its_switch_leaves_the_last_generation_visible")?
+    command.env("INCAN_STORE_PROOF_CHILD", "crash").env("INCAN_STORE_PROOF_ROOT", root.0)
+    command.env("INCAN_STORE_CRASH_AFTER", boundary)
+    status = command.output().map_err((error) => str(error))?.status
+    stopped: i32 = 86
+    assert status.code() == Some(stopped), f"first-commit boundary {boundary} did not terminate the writer"
+    return snapshot(root).map_err((error) => f"first-commit boundary {boundary}: {error.message()}")
+
+
+def prove_first_commit_boundaries(base: Path, boundaries: list[str]) -> Result[None, str]:
+    """
+    A store's first commit stopped before its `CURRENT` is placed reads as the empty store, and stopped after as its
+    complete first generation, never as a damaged one; the next commit publishes normally. Once `CURRENT` has been
+    visible, losing it is refused, even when no later commit followed.
+    """
+    selected = ["current-replaced", "current-durable", "root-synced"]
+    for boundary in boundaries:
+        root = base.joinpath(f"first-{boundary}")
+        reopened = stop_first_commit(root, boundary)?
+        if boundary in selected:
+            assert reopened.generation == 1, f"first-commit boundary {boundary} selected {reopened.generation}"
+            assert text(lookup(reopened, "b")) == "two"
+            assert not root.joinpath("PENDING").is_file(), f"first-commit boundary {boundary} kept PENDING"
+        else:
+            assert reopened.generation == 0, f"first-commit boundary {boundary} selected {reopened.generation}"
+            assert text(lookup(reopened, "b")) == "<absent>"
+        following = write_one(root, "a", "one").map_err((error) => f"after first-commit {boundary}: {error.message()}")?
+        assert following.generation == reopened.generation + 1
+        assert not root.joinpath("PENDING").is_file(), f"the commit after first-commit {boundary} kept PENDING"
+    marked = base.joinpath("first-format-replaced")
+    assert stop_first_commit(marked, "format-replaced")?.generation == 0, "FORMAT without CURRENT was selected"
+    assert write_one(marked, "a", "one").map_err((error) => error.message())?.generation == 1
+    lost = base.joinpath("first-lost-at-current-replaced")
+    stop_first_commit(lost, "current-replaced")?
+    lost.joinpath("CURRENT").unlink().map_err((error) => error.message())?
+    assert error_kind(snapshot(lost)) == "integrity"
+    damaged = base.joinpath("first-current-written")
+    damaged.joinpath("CURRENT").unlink().map_err((error) => error.message())?
+    assert error_kind(snapshot(damaged)) == "integrity"
     return Ok(None)
 
 
@@ -1112,9 +1157,9 @@ def verify_work_observer(root: Path) -> Result[None, str]:
 
 pub def test_publishing_a_view_compares_the_revision_it_read() -> Result[None, str]:
     """
-    A compared publication commits only onto the view revision its transaction read: a second writer that read the
-    same revision and writes something else is refused, one whose writes are already there publishes nothing, a
-    fresh read publishes, and the source the view was forked from never sees the project's writes.
+    A stale compared transaction conflicts if it changes the view. An idempotent replay publishes nothing, while
+    a strict transaction conflicts even on equal bytes. A fresh strict transaction publishes, and the fork's
+    source never sees the project's writes.
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
@@ -1126,8 +1171,11 @@ pub def test_publishing_a_view_compares_the_revision_it_read() -> Result[None, s
     assert error_kind(commit(put(begin_compared(read), "head", b"two"))) == "conflict", "a stale revision published"
     already = commit(put(begin_compared(read), "head", b"one"))
     assert error_kind(already) == "ok", "an already published write was refused"
+    strict = commit_strict(put(begin_compared(read), "head", b"one"))
+    assert error_kind(strict) == "conflict", "a strict transaction accepted a stale base with equal bytes"
     fresh = snapshot(root, "project").map_err((error) => error.message())?
-    second = commit(put(begin_compared(fresh), "head", b"two")).map_err((error) => error.message())?
+    fresh_write = put(begin_compared(fresh), "head", b"two")
+    second = commit_strict(fresh_write).map_err((error) => error.message())?
     assert text(lookup(second, "head")) == "two"
     assert text(lookup(snapshot(root).map_err((error) => error.message())?, "head")) == "<absent>"
     assert text(lookup(second, "shared")) == "base"

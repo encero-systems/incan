@@ -1,10 +1,16 @@
 """Verify the Oven test step's options, invocation order, admission, log joining, id parsing and summary."""
 
+from rust::std::env import current_exe
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.environ import get_or
 from std.fs import Path
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from check_support import read, repository_root
 from check_test_support import write
 from pub::incan_platform.probes import process_table
+from release_support import ReleaseTrace
 from oven_tests import (
     CUSTODY_INTERVAL_MS,
     HEADROOM_BYTES,
@@ -137,11 +143,10 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
     assert traces["INCAN_ENGINE_TRACE"] == "/evidence/traces/census"
     assert traces["INCAN_NATIVE_TIMING"] == "1"
     assert len(traces) == 2
-    assert verification_phase_arguments("census", Path("/run"), Path("/runner"), 6, 900) == [
+    assert verification_phase_arguments("census", Path("/run"), 6, 900) == [
         "--phase",
         "census",
         "/run",
-        "/runner",
         "6",
         "900",
     ]
@@ -322,11 +327,18 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     assert oven_a.joinpath("tests/fixture.txt").is_file()
     assert oven_a.parent().parent().joinpath("workbench/app/loaf.toml").is_file()
     assert oven_a.parent().parent().joinpath("loaves").is_symlink()
+    for oven in [oven_a, oven_b]:
+        contracts_projects = oven.parent().joinpath("contracts/fixtures/project")
+        assert contracts_projects.is_symlink()
+        driver_fixture = contracts_projects.joinpath("refusals/unstable_facet/facet/main.rs")
+        assert read(driver_fixture)? == "shared binary fixture"
     assert planned[3].log.0 == logs.joinpath("003-test_record_scope.log").0
     # Every invocation has exited before the worker checkouts go; the Loaf projects they name are not theirs to remove.
     remove_worker_projects(planned)?
     assert not oven_a.parent().parent().exists() and not oven_b.parent().parent().exists()
     assert root.joinpath("loaves").is_dir() and loaf_a.joinpath("tests/test_one.incn").is_file()
+    driver_fixture = root.joinpath("workspaces/contracts/fixtures/project/refusals/unstable_facet/facet/main.rs")
+    assert read(driver_fixture)? == "shared binary fixture"
     return Ok(None)
 
 
@@ -341,6 +353,7 @@ def test_a_settled_source_compiles_beside_the_others() -> Result[None, str]:
     ahead = compile_ahead(planned)
     assert [item.arguments for item in ahead] == [["test", "src/test_engine_protocol.incn", "--list"]]
     assert [item.alone for item in ahead] == [false]
+    assert [item.observe_timing for item in ahead] == [true]
     assert ahead[0].workers == planned[2].workers
     assert ahead[0].reservation == planned[2].reservation
     assert ahead[0].log.0 == logs.joinpath("002-test_engine_protocol-compile.log").0
@@ -351,22 +364,28 @@ def test_a_settled_source_compiles_beside_the_others() -> Result[None, str]:
 
 def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_library() -> Result[None, str]:
     """
-    Every Oven source links the project library that the first of them to start builds, and no Loaf test does: the
-    pool admits the compile-ahead first, then every Loaf test, then the other Oven sources. Without a settled source
-    the first Oven source leads. Positions, and so the joined log, keep the planned order.
+    Start the shared Oven library beside one test from each ready Loaf before repeating a root.
+
+    Keep the per-root file order and let the first regular Oven source lead when there is no compile-ahead.
     """
     temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
     root = temporary.path()
     fixture(root)?
+    write(root, "loaves/compiler/internal_models/tests/test_another_record.incn", "")?
+    write(root, "loaves/compiler/internal_models/tests/test_z_record.incn", "")?
+    write(root, "loaves/compiler/lowering/tests/test_another_lowering.incn", "")?
     evidence = root.joinpath("evidence")
     logs = evidence.joinpath("oven-tests")
     planned = invocations(root, evidence, logs, 2)?
     early = compile_ahead(planned)
     pooled = early + [item for item in planned if not item.alone]
-    assert [len(item.workers) > 0 for item in pooled] == [true, true, true, false, false, false, false, false]
-    assert admission_order(pooled) == [0, 3, 4, 5, 6, 7, 1, 2]
+    order = admission_order(pooled)
+    assert order == [0, 3, 6, 8, 9, 4, 5, 7, 10, 1, 2]
+    reservations = [item.reservation for item in pooled]
+    assert admitted(reservations, order, [], 4, 0) == [0, 3, 6, 8]
+    assert admitted(reservations, order, [], 4, reservations[0]) == [0]
     without_ahead = [item for item in planned if not item.alone]
-    assert admission_order(without_ahead) == [0, 2, 3, 4, 5, 6, 1]
+    assert admission_order(without_ahead) == [0, 2, 5, 7, 8, 3, 4, 6, 9, 1]
     assert admission_order([]) == []
     remove_worker_projects(planned)?
     return Ok(None)
@@ -475,18 +494,137 @@ def test_joined_log_keeps_invocation_order_whatever_the_schedule() -> Result[Non
 
 
 def test_concurrent_invocations_have_distinct_compiler_worker_scopes() -> Result[None, str]:
-    """Each child receives its own compiler worker identity before the scheduler manages its lifetime."""
+    """Join opening and observed children to their own log identities, exit codes and signal outcomes."""
+    fixture_root = get_or("INCAN_OVEN_SCHEDULER_FIXTURE", "")
+    if fixture_root != "":
+        if get_or("INCAN_OVEN_SCHEDULER_SCENARIO", "") == "terminal":
+            return check_terminal_invocations(Path(fixture_root))
+        return check_opening_invocations(Path(fixture_root))
     temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
     root = temporary.path()
-    mut planned: list[Invocation] = []
-    for name in ["first", "second"]:
-        log = root.joinpath(name + ".log")
-        planned.append(Invocation(arguments=["INCAN_RELEASE_INVOCATION"], directory=root.0, reservation=GIB, log=log))
-    assert run_all("/usr/bin/printenv", planned, 2, 2 * GIB)?
-    for item in planned:
-        found = item.log.read_text("utf-8", "strict").map_err((error) => error.message())?
-        assert found == item.log.0 + "\n"
+    run_scheduler_trace_fixture(root, "opening")?
+    assert root.joinpath("029-test_engine_protocol-compile.log").is_file(), "the selected scheduler test did not run"
+    return run_scheduler_trace_fixture(root.joinpath("terminal"), "terminal")
+
+
+def run_scheduler_trace_fixture(root: Path, scenario: str) -> Result[None, str]:
+    """Give each scheduler scenario a separate process and linked trace."""
+    directory = root.joinpath("trace")
+    trace = ReleaseTrace.open(directory)?
+    parent = trace.begin("oven")?
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    mut command = Command.new(executable)
+    command.args(["--exact", "test_concurrent_invocations_have_distinct_compiler_worker_scopes", "--nocapture"])
+    command.env("INCAN_OVEN_SCHEDULER_FIXTURE", root.0).env("INCAN_OVEN_SCHEDULER_SCENARIO", scenario)
+    command.env("INCAN_RELEASE_TRACE_DIR", directory.0).env("INCAN_RELEASE_TRACE_PARENT", parent.id)
+    command.env_remove("INCAN_ENGINE_TRACE").env_remove("INCAN_NATIVE_TIMING")
+    result = command.output().map_err((error) => str(error))?
+    trace.finish(parent)?
+    assert result.status.success(), str(RustString.from_utf8_lossy(result.stdout)) + str(RustString.from_utf8_lossy(result.stderr))
     return Ok(None)
+
+
+def check_opening_invocations(root: Path) -> Result[None, str]:
+    """Use the existing scheduler, including the compile-ahead and its later settled invocation."""
+    protocol = root.joinpath("029-test_engine_protocol.log")
+    arguments = ["-c", "printf '%s\\n' \"$INCAN_RELEASE_INVOCATION\" \"$INCAN_ENGINE_TRACE\" \"$INCAN_NATIVE_TIMING\""]
+    mut planned = [
+        Invocation(arguments=arguments, directory=root.0, reservation=GIB, log=protocol, alone=true, workers=[root.0]),
+    ]
+    for name in ["100-test_artifact_call_fields", "101-test_canonical_comparison", "102-test_checked_namespace_crumb", "103-test_checked_types"]:
+        planned.append(Invocation(arguments=arguments, directory=root.0, reservation=GIB, log=root.joinpath(name + ".log")))
+    observed = root.joinpath("104-test_bakery.log")
+    planned.append(
+        Invocation(arguments=arguments, directory=root.0, reservation=GIB, log=observed, observe_timing=true),
+    )
+    assert run_planned("/bin/sh", planned, 4, 4 * GIB)?
+    opening = [compile_ahead(planned)[0].log] + [item.log for item in planned[1:4]]
+    for log in [item.log for item in planned if not item.observe_timing] + [opening[0]]:
+        assert read(log)? == log.0 + "\n\n\n"
+    selected = root.joinpath("104-test_bakery-trace")
+    assert selected.is_dir()
+    assert read(observed)? == observed.0 + "\n" + selected.0 + "\n1\n"
+    return check_opening_trace(root.joinpath("trace"), opening + [observed])
+
+
+def read_scheduler_trace(directory: Path) -> Result[list[JsonValue], str]:
+    """Read the records for one traced scheduler scenario."""
+    mut records: list[JsonValue] = []
+    for stream in directory.glob("*.jsonl").map_err((error) => error.message())?:
+        for line in file_lines(read(stream)?):
+            records.append(JsonValue.parse(line).map_err((error) => error.message())?)
+    return Ok(records)
+
+
+def check_opening_trace(directory: Path, expected: list[Path]) -> Result[None, str]:
+    """The scheduler's release trace pairs the opening and observed children with their terminal status."""
+    records = read_scheduler_trace(directory)?
+    starts = [record for record in records if trace_text(record, "function") == "oven-test-invocation"]
+    assert len(starts) == len(expected), f"Oven invocation spans: expected {len(expected)}, observed {len(starts)}"
+    mut invocations: list[str] = []
+    mut first_wait = 0
+    for start in starts:
+        fields = start.require("fields").map_err((error) => error.message())?
+        invocation = fields.require("invocation").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+        pid = fields.require("child_pid").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        assert pid > 0
+        waited = fields.require("admission_wait_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        if len(invocations) == 0:
+            first_wait = waited
+        if invocation == expected[len(expected) - 1].0:
+            assert waited > first_wait, "the observed invocation had to wait beyond the opening wave"
+        assert trace_text(start, "parent") == get_or("INCAN_RELEASE_TRACE_PARENT", "")
+        identifier = trace_text(start, "id")
+        ends = [record for record in records if trace_text(record, "id") == identifier and trace_text(record, "kind") == "end"]
+        assert len(ends) == 1, f"opening Oven invocation {invocation} must have one terminal"
+        exit_code = ends[0].require("fields").and_then((value) => value.require("exit_code")).and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        assert exit_code == 0
+        began = start.require("time_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        ended = ends[0].require("time_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        assert ended > began
+        invocations.append(invocation)
+    assert sorted(invocations) == sorted([log.0 for log in expected])
+    return Ok(None)
+
+
+def check_terminal_invocations(root: Path) -> Result[None, str]:
+    """An exit of 128 and a signal are both failures with distinct terminal records."""
+    exited = root.joinpath("exit-128.log")
+    signaled = root.joinpath("signal.log")
+    planned = [
+        Invocation(arguments=["-c", "exit 128"], directory=root.0, reservation=GIB, log=exited),
+        Invocation(arguments=["-c", "kill -KILL $$"], directory=root.0, reservation=GIB, log=signaled),
+    ]
+    outcome = planned_outcome("/bin/sh", planned, 1, GIB, true)?
+    assert not outcome.succeeded
+    assert [item.log.0 for item in outcome.started] == [exited.0, signaled.0]
+    records = read_scheduler_trace(root.joinpath("trace"))?
+    starts = [record for record in records if trace_text(record, "function") == "oven-test-invocation"]
+    assert len(starts) == 2, "both terminal controls must open a span"
+    mut observed: list[str] = []
+    for start in starts:
+        fields = start.require("fields").map_err((error) => error.message())?
+        invocation = trace_text(fields, "invocation")
+        identifier = trace_text(start, "id")
+        ends = [record for record in records if trace_text(record, "id") == identifier and trace_text(record, "kind") == "end"]
+        assert len(ends) == 1, f"terminal Oven invocation {invocation} must have one terminal"
+        terminal = ends[0].require("fields").map_err((error) => error.message())?
+        code = terminal.require("exit_code").map_err((error) => error.message())?
+        disposition = trace_text(terminal, "disposition")
+        if invocation == exited.0:
+            assert disposition == "exited"
+            assert code.expect_int().map_err((error) => error.message())? == 128
+        else:
+            assert invocation == signaled.0
+            assert disposition == "signaled" and code.is_null(), "a signal must have a distinct disposition and null exit code"
+        observed.append(invocation)
+    assert sorted(observed) == sorted([exited.0, signaled.0])
+    return Ok(None)
+
+
+def trace_text(record: JsonValue, name: str) -> str:
+    """Read an optional field used to select one kind of release event."""
+    return record.get(name).unwrap_or(JsonValue.null()).as_str().unwrap_or("")
 
 
 def test_a_running_invocation_is_probed_for_its_process_tree_at_most_once_a_second() -> Result[None, str]:
@@ -724,6 +862,7 @@ def fixture(root: Path) -> Result[None, str]:
     write(root, "workspaces/oven/src/test_engine_protocol.incn", "")?
     write(root, "workspaces/oven/src/main.incn", "")?
     write(root, "workspaces/oven/tests/fixture.txt", "fixture")?
+    write(root, "workspaces/contracts/fixtures/project/refusals/unstable_facet/facet/main.rs", "shared binary fixture")?
     write(root, "workbench/app/loaf.toml", "[project]\nname = \"workbench\"\nversion = \"0.1.0\"\n")?
     write(root, "workspaces/oven/src/test_note.md", "")?
     write(root, "loaves/group_b/loaf_a/tests/test_two.incn", "")?

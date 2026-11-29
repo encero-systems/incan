@@ -1,0 +1,117 @@
+"""Exercise verifier cleanup and the receipt handed to junction adoption."""
+
+from rust::std::time import Instant
+from std.fs import Path
+from check_support import git
+from reference_cache import CensusInputs
+from release import PreparedInstallation, installed_verification
+from release_helpers import manifest_string
+from release_run import ReleaseRun, release_paths
+from release_support import TOOLCHAIN_DIRECTORY, ReleaseTrace, digest, parse_release_options
+from release_verification import verified_installation
+
+
+pub def assert_installed_verification_retention(output: Path, starting_sha: str, flags: list[str]) -> Result[None, str]:
+    """
+    Check the paths and evidence available after each installed verifier policy.
+
+    1. Prepare the installed verifier and its completed census without a native build.
+    2. Run the real cleanup policy, then verify any requested adoption receipt.
+    """
+    # 1. The successful launcher exits immediately. The fixture supplies its normal output layout.
+    verification = output.joinpath("verification-source")
+    home = output.joinpath("verification-home")
+    evidence = output.joinpath("ci/run.fixture")
+    log = evidence.joinpath("contracts.log")
+    oven = home.joinpath("bin/incan")
+    oven.parent().mkdir(true, true).map_err((error) => error.message())?
+    _ = Path("/usr/bin/true").copy(oven, true, true).map_err((error) => error.message())?
+    runner = evidence.joinpath("runner/target/incan/debug/bin/contracts")
+    dependency = home.joinpath("bakery/runner-dependency")
+    verifier = verification.joinpath("scripts/verify_installation.incn")
+    scratch = evidence.joinpath("scratch")
+    for path in [verifier, runner, dependency, log, scratch.joinpath("consumed")]:
+        path.parent().mkdir(true, true).map_err((error) => error.message())?
+        write(path, "fixture\n")?
+    inputs = CensusInputs(
+        oven="", lsp="", manifest="", fixtures="", runner="", runner_manifest="", stdlib="", timeout_seconds=1,
+        families=[],
+    )
+    run = ReleaseRun(
+        root=verification,
+        options=parse_release_options([starting_sha, output.0] + flags)?,
+        paths=release_paths(output),
+        seed_home=home,
+        seed_oven=oven,
+        seed_lsp=home.joinpath("bin/incan-lsp"),
+        target="",
+        started=Instant.now(),
+        trace=ReleaseTrace.open(output.joinpath("trace"))?,
+    )
+
+    # 2. The verification checkout must survive long enough to bind the retained installation to its commit.
+    installation = PreparedInstallation(verification=verification, home=home, environment={}, inputs=inputs)
+    observed = installed_verification(run, installation)?
+    assert observed.0 == log.0 and log.is_file()
+    assert not scratch.exists(), "installed verification retained consumed census scratch"
+    keep_trees = "--keep-trees" in flags
+    retain_home = "--retain-verified-home" in flags
+    keep_home = keep_trees or retain_home
+    assert runner.is_file() == keep_trees
+    assert oven.is_file() == keep_home and dependency.is_file() == keep_home
+    assert verifier.is_file() == keep_home, "qualification still needs to bind the verification source"
+    if retain_home:
+        assert_verified_installation_receipt(home, verification, log, starting_sha)?
+    return Ok(None)
+
+
+def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wrong_sha: str) -> Result[None, str]:
+    """Pin the verified source and installed files, then challenge both with changed inputs."""
+    _ = git(source, ["init", "-q"])?
+    _ = git(source, ["add", "scripts/verify_installation.incn"])?
+    _ = git(source, [
+        "-c", "user.name=test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm",
+        "verification fixture",
+    ])?
+    sha = git(source, ["rev-parse", "HEAD"])?.strip()
+    tree = git(source, ["rev-parse", "HEAD^{tree}"])?.strip()
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    manifest = toolchain.joinpath("toolchain.json")
+    sysroot = home.parent().joinpath("relocated-rust")
+    lsp = home.joinpath("bin/incan-lsp")
+    sysroot.mkdir(true, true).map_err((error) => error.message())?
+    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    toolchain.joinpath("sysroot").symlink_to(sysroot).map_err((error) => error.message())?
+    write(manifest, "{\"sysroot\":\"sysroot\"}\n")?
+    write(lsp, "language server fixture\n")?
+    inputs = CensusInputs(
+        oven=digest(home.joinpath("bin/incan"))?, lsp=digest(lsp)?, manifest=digest(manifest)?, fixtures="", runner="",
+        runner_manifest="", stdlib="", timeout_seconds=1, families=[],
+    )
+    receipt = verified_installation(home, source, sha, log, inputs)?
+    assert manifest_string(receipt, "schema")? == "incan.verified-installation/1"
+    assert manifest_string(receipt, "source_sha")? == sha and manifest_string(receipt, "source_tree")? == tree
+    assert manifest_string(receipt, "home")? == "verification-home"
+    assert manifest_string(receipt, "manifest")? == f"verification-home/{TOOLCHAIN_DIRECTORY}/toolchain.json"
+    assert manifest_string(receipt, "manifest_sha256")? == inputs.manifest
+    assert manifest_string(receipt, "launcher_sha256")? == inputs.oven and manifest_string(receipt, "lsp_sha256")? == inputs.lsp
+    assert manifest_string(receipt, "contracts_log")? == "ci/run.fixture/contracts.log"
+    assert manifest_string(receipt, "contracts_log_sha256")? == digest(log)?
+    assert manifest_string(receipt, "sysroot")? == sysroot.resolve().map_err((error) => error.message())?.0
+
+    assert verified_installation(home, source, wrong_sha, log, inputs).is_err()
+    outside_log = source.parent().parent().joinpath("outside-census.log")
+    write(outside_log, "census outside the release output\n")?
+    assert verified_installation(home, source, sha, outside_log, inputs).is_err()
+    verifier = source.joinpath("scripts/verify_installation.incn")
+    write(verifier, "changed verifier\n")?
+    assert verified_installation(home, source, sha, log, inputs).is_err()
+    write(verifier, "fixture\n")?
+    write(lsp, "changed language server fixture\n")?
+    assert verified_installation(home, source, sha, log, inputs).is_err()
+    return Ok(None)
+
+
+def write(path: Path, text: str) -> Result[None, str]:
+    """Write a small UTF-8 fixture to an already prepared directory."""
+    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())

@@ -35,8 +35,12 @@ from lowering_record_fixtures import (
 from plan_admission_fixtures import verify_compact_module_admission_scope
 from borrowed_positioned_member_control import (
     observed_plan_reconciliations, ordinary_member_rows, verify_alpha_request_routes, verify_borrowed_gamma_members,
+    verify_gamma_helper_publication, verify_gamma_removal_and_parity, write_gamma_fixture,
 )
 from scratch import scratch_directory
+from rust_argument_borrow_return_fixture import (
+    require_probe_output, verify_rust_argument_borrow_return, verify_rust_source_edit_rebuild,
+)
 from rust_target import decoded
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, encode_module_note
@@ -253,7 +257,8 @@ pub def test_local_rust_source_edit_rebuilds_affected_unit() -> Result[None, str
     """A local Rust source edit rebuilds its native unit, while an unchanged request does no work."""
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
-    return verify_rust_source_edit_rebuild(binary, scratch.path())
+    verify_rust_source_edit_rebuild(binary, scratch.path())?
+    return verify_rust_argument_borrow_return(binary, scratch.path().joinpath("rust-borrow-return"))
 
 
 pub def test_one_module_edit_lowers_only_that_module() -> Result[None, str]:
@@ -267,12 +272,11 @@ pub def test_one_module_edit_lowers_only_that_module() -> Result[None, str]:
     observations.mkdir(true, true).map_err((error) => error.message())?
     for name in ["lone_alpha", "lone_beta"]:
         write(root.joinpath(name + ".incn"), lone_module(name, "1"))?
-    joined_result = 'value * 2 + len(" ".join(["a", "b", "c"][:value + 1]))'
-    write(root.joinpath("lone_gamma.incn"), lone_module("lone_gamma", "1", joined_result))?
+    write_gamma_fixture(root)?
     imports = "from lone_alpha import lone_alpha_one, lone_alpha_two\nfrom lone_beta import lone_beta_one, lone_beta_two\nfrom lone_gamma import lone_gamma_one, lone_gamma_two\n"
     calls = "lone_alpha_one(1) + lone_alpha_two(1) + lone_beta_one(1) + lone_beta_two(1) + lone_gamma_one(1) + lone_gamma_two(1)"
     write(source, imports + "\n\ndef main() -> None:\n    println(" + calls + ")\n")?
-    seed = traced_example_run(binary, source, store, observations, "15")?
+    seed = lowering_example_run(binary, source, store, "15", trace=observations)?
     seed_proof = capture_lowering_report(seed, store)?
     cold_reconciliations = observed_plan_reconciliations(observations)?
     cold = observed_module_work(observations)?
@@ -287,7 +291,7 @@ pub def test_one_module_edit_lowers_only_that_module() -> Result[None, str]:
     seed_requests = plan_report_requests(observations, root)?
     seed_event_rows = plan_report_event_rows(observations, root)?
     write(root.joinpath("lone_beta.incn"), lone_module("lone_beta", "5"))?
-    edited = traced_example_run(binary, source, store, observations, "19")?
+    edited = lowering_example_run(binary, source, store, "19", trace=observations)?
     beta_proof = capture_lowering_report(edited, store)?
     warm_reconciliations = observed_plan_reconciliations(observations)?
     verify_one_module_counts(beta_proof.report)?
@@ -295,24 +299,26 @@ pub def test_one_module_edit_lowers_only_that_module() -> Result[None, str]:
     verify_module_work(cold, warm, "lone_beta")?
     retained_members = verify_borrowed_gamma_members(store)
     before_member_rows = ordinary_member_rows(observations)
-    beta_event_rows = plan_report_event_rows(observations, root)
+    beta_event_rows = plan_report_event_rows(observations, root)?
     predecessor = mark_plan_report_predecessor(observations, root, seed_requests)?
     write(root.joinpath("lone_alpha.incn"), lone_module("lone_alpha", "7"))?
-    again = traced_example_run(binary, source, store, observations, "25")?
+    again = lowering_example_run(binary, source, store, "25", trace=observations)?
     alpha_proof = capture_lowering_report(again, store)?
     verify_one_module_counts(alpha_proof.report)?
     verify_module_work(warm, observed_module_work(observations)?, "lone_alpha")?
     preserved = predecessor.preserved(observations, root)
-    stop_example_engine(binary, store)?
     reconciliations = [cold_reconciliations, warm_reconciliations, observed_plan_reconciliations(observations)?]
     assert reconciliations == [1, 2, 3], f"expected one reconciliation per request, cumulative counts {reconciliations}"
-    retained_members?
-    verify_alpha_request_routes(before_member_rows?, ordinary_member_rows(observations)?)?
+    alpha_event_rows = plan_report_event_rows(observations, root)?
+    after_member_rows = ordinary_member_rows(observations)?
     preserved?
-    return require_two_edit_lowering(
-        [seed_event_rows, beta_event_rows?, plan_report_event_rows(observations, root)?],
-        [seed_proof, beta_proof, alpha_proof], predecessor,
-    )
+    verify_gamma_helper_publication(
+        retained_members?, root.joinpath("native.plan"), seed_event_rows, beta_event_rows, alpha_event_rows, edited, again,
+    )?
+    requests = [seed_event_rows, beta_event_rows, alpha_event_rows]
+    require_two_edit_lowering(requests, [seed_proof, beta_proof, alpha_proof], predecessor)?
+    verify_gamma_removal_and_parity(binary, source, store, observations, after_member_rows)?
+    return verify_alpha_request_routes(before_member_rows?, after_member_rows)
 
 
 pub def test_renaming_a_changed_default_keeps_the_current_omitted_argument() -> Result[None, str]:
@@ -1061,81 +1067,6 @@ def verify_signature_edit(binary: str, root: Path) -> Result[None, str]:
     assert executable == root.joinpath("target/incan/release/bin/hello").read_bytes().map_err((error) => error.message())?, "warm and cold executables differ"
     return stop_example_engine(binary, cold_store)
 
-
-def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None, str]:
-    """Build a three-layer local dependency and require exact work after editing only its Rust source."""
-    provider = root.joinpath("provider")
-    app = root.joinpath("app")
-    provider.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    provider.joinpath("rust/src").mkdir(true, true).map_err((error) => error.message())?
-    app.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    write(
-        provider.joinpath("loaf.toml"),
-        "[project]\nname = \"rust_edit_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"rust_edit_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",
-    )?
-    write(
-        provider.joinpath("src/lib.incn"),
-        "from rust::rust_edit_native import native_value\n\n\npub def value() -> int:\n    return native_value()\n",
-    )?
-    native = provider.joinpath("rust/src/lib.rs")
-    write(native, "pub fn native_value() -> i64 {\n    42\n}\n")?
-    write(
-        app.joinpath("loaf.toml"),
-        "[project]\nname = \"rust_edit_app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n\n[dependencies]\nrust_edit_provider = { path = \"../provider\" }\n",
-    )?
-    write(
-        app.joinpath("src/main.incn"),
-        "from pub::rust_edit_provider import value\n\n\ndef main() -> None:\n    println(value())\n",
-    )?
-    store = root.joinpath("store")
-    _ = rust_source_probe_build(binary, app, store)?
-    executable = app.joinpath("target/incan/debug/bin/rust_edit_app")
-    require_probe_output(executable, "42")?
-    write(native, "pub fn native_value() -> i64 {\n    43\n}\n")?
-    edited = rust_source_probe_build(binary, app, store)?
-    edited_diagnostic = edited.to_json().map_err((error) => error.message())?
-    require_probe_output(executable, "43")?
-    assert proof_count(edited, "source_reads")? == 1, edited_diagnostic
-    assert proof_count(edited, "source_listings")? == 0, edited_diagnostic
-    assert proof_count(edited, "body_evaluations")? == 0, edited_diagnostic
-    assert proof_count(edited, "unit_evaluations")? == 1, edited_diagnostic
-    assert proof_count(edited, "native_bakes")? == 1, edited_diagnostic
-    unchanged = rust_source_probe_build(binary, app, store)?
-    unchanged_diagnostic = unchanged.to_json().map_err((error) => error.message())?
-    assert proof_count(unchanged, "source_reads")? == 0, unchanged_diagnostic
-    assert proof_count(unchanged, "source_listings")? == 0, unchanged_diagnostic
-    assert proof_count(unchanged, "body_evaluations")? == 0, unchanged_diagnostic
-    assert proof_count(unchanged, "unit_evaluations")? == 0, unchanged_diagnostic
-    assert proof_count(unchanged, "native_bakes")? == 0, unchanged_diagnostic
-    return stop_example_engine(binary, store)
-
-
-def require_probe_output(executable: Path, expected: str) -> Result[None, str]:
-    """Run the linked probe and require its exact source-selected value."""
-    outcome = Command.new(executable.0).output().map_err((error) => str(error))?
-    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
-    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    if not outcome.status.success() or output != expected + "\n" or errors != "":
-        return Err(f"Rust source probe: status={outcome.status.code()} stdout={output} stderr={errors}")
-    return Ok(None)
-
-
-def rust_source_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, str]:
-    """Build one debug probe through records lowering and return its measured proof report."""
-    outcome = Command
-        .new(binary)
-        .arg("build")
-        .arg(app.0)
-        .args(["--profile", "debug", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
-        .env("INCAN_BAKERY", store.0)
-        .output()
-        .map_err((error) => str(error))?
-    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
-    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
-    if not outcome.status.success() or errors != "":
-        return Err(f"Rust source probe: status={outcome.status.code()} stdout={output} stderr={errors}")
-    return command_proof(outcome.stdout)
 
 
 def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result[None, str]:

@@ -1,0 +1,180 @@
+"""Bind the original Rust binary Facts to the files selected by one completed archive installation."""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import PermissionsExt
+from std.fs import Path
+from std.json import JsonValue
+from driver_evidence import DriverEvidence
+from release_helpers import manifest_string, read_json
+from release_support import digest
+from relink_driver import paired_driver_suffix
+
+pub model PortableBinaryFact:
+    """An exact Bakery Fact and the mode of its placed executable, as observed by the producer."""
+
+    pub fact: JsonValue
+    pub mode: int
+
+
+pub model PortableDriverPair:
+    """The two original Facts of the selected driver build, before its scratch files are reclaimed."""
+
+    pub driver: PortableBinaryFact
+    pub companion: PortableBinaryFact
+
+
+pub model DriverReceipts:
+    """Independent diagnostic and portable Fact evidence published by the same qualified release receipt."""
+
+    pub diagnostics: JsonValue = JsonValue.null()
+    pub portable_pair: JsonValue = JsonValue.null()
+
+    pub def attach(self, mut receipt: JsonValue) -> Result[None, str]:
+        """Attach the available evidence to the final receipt."""
+        if not self.diagnostics.is_null():
+            receipt.set("driver_diagnostics", self.diagnostics).map_err((error) => error.message())?
+        if not self.portable_pair.is_null():
+            receipt.set("portable_driver_pair", self.portable_pair).map_err((error) => error.message())?
+        return Ok(None)
+
+
+pub def driver_receipts(
+    evidence: Option[DriverEvidence], pair: Option[PortableDriverPair], installed: Option[Path],
+) -> Result[DriverReceipts, str]:
+    """Identify the retained scans, and bind a portable pair only when this release installed its own archive."""
+    if let Some(retained) = evidence:
+        diagnostics = retained.receipt_reference()
+        if let Some(captured) = pair:
+            if let Some(toolchain) = installed:
+                return Ok(DriverReceipts(
+                    diagnostics=diagnostics, portable_pair=bind_driver_pair(captured, retained, toolchain)?,
+                ))
+        return Ok(DriverReceipts(diagnostics=diagnostics))
+    if not pair.is_none():
+        return Err("driver Fact report lacks retained dependency scans")
+    return Ok(DriverReceipts())
+
+
+model PortableMember:
+    """The payload identity and size of one selected member of a Bakery Fact."""
+
+    digest: str
+    size: int
+
+
+pub def read_driver_pair(path: Path) -> Result[PortableDriverPair, str]:
+    """Read the selected producer's complete pair; a missing or partial transfer refuses the candidate."""
+    if path.is_symlink() or not path.is_file():
+        return Err(f"driver Fact report must be a regular file: {path.0}")
+    document = read_json(path)?
+    if manifest_string(document, "schema")? != "incan.release-driver-facts/1":
+        return Err(f"unsupported driver Fact report: {path.0}")
+    return Ok(PortableDriverPair(driver=read_binary_fact(document, "driver")?, companion=read_binary_fact(document, "companion")?))
+
+
+def read_binary_fact(document: JsonValue, role: str) -> Result[PortableBinaryFact, str]:
+    """Read one original Fact and the executable mode observed at its release build view."""
+    record = document.require(role).map_err((error) => error.message())?
+    fact = record.require("fact").map_err((error) => error.message())?
+    mode = record.require("mode").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+    return Ok(PortableBinaryFact(fact=fact, mode=mode))
+
+
+pub def bind_driver_pair(
+    pair: PortableDriverPair, evidence: DriverEvidence, installed: Path,
+) -> Result[JsonValue, str]:
+    """
+    Pin the driver and its companion from the already unpacked toolchain, using the ordinary installation.
+    The release receipt that carries this result also binds the archive's complete digest.
+    """
+    manifest = evidence.directory.joinpath("manifest.json")
+    if digest(manifest)? != evidence.manifest_sha256:
+        return Err("driver evidence manifest changed before archive binding")
+    diagnostics = read_json(manifest)?
+    binary = diagnostics.require("binary").map_err((error) => error.message())?
+    companion = diagnostics.require("companion").map_err((error) => error.message())?
+    driver_digest = manifest_string(binary, "executable_sha256")?
+    linker_digest = manifest_string(companion, "executable_sha256")?
+    suffix = paired_driver_suffix(driver_digest, linker_digest)
+    driver_path = f"bin/incan-rustc-driver-{suffix}"
+    linker_path = f"bin/incan-link-{suffix}"
+    if manifest_string(read_json(installed.joinpath("toolchain.json"))?, "driver")? != driver_path:
+        return Err("installed archive selects another driver and companion generation")
+
+    driver = bind_binary(pair.driver, binary, evidence, installed, "incan-rustc-driver", driver_path)?
+    linker = bind_binary(pair.companion, companion, evidence, installed, "incan-link", linker_path)?
+    return Ok(JsonValue.object(
+        {"schema": JsonValue.string("incan.release-portable-driver-pair/1"), "driver": driver, "companion": linker},
+    ))
+
+
+def bind_binary(
+    captured: PortableBinaryFact, diagnostic: JsonValue, evidence: DriverEvidence, installed: Path,
+    binary: str, archive_member: str,
+) -> Result[JsonValue, str]:
+    """Join each Fact to its retained scan and installed executable before writing either receipt member."""
+    if (
+        manifest_string(captured.fact, "schema")? != "incan.bakery.unit/1"
+        or manifest_string(captured.fact, "identity")? != manifest_string(diagnostic, "unit_identity")?
+        or manifest_string(captured.fact, "kind")? != "rust binary"
+        or manifest_string(captured.fact, "name")? != f"rust binary\t{binary}\t"
+        or len(required_array(captured.fact, "reaches")?) != 0
+        or len(required_array(captured.fact, "payload")?) != 2
+    ):
+        return Err(f"portable driver Fact does not name the selected {binary}")
+    scan_name = f"{binary}.d"
+    executable = fact_member(captured.fact, binary, true)?
+    scan = fact_member(captured.fact, scan_name, false)?
+    if (
+        executable.digest != manifest_string(diagnostic, "executable_sha256")?
+        or scan.digest != manifest_string(diagnostic, "dependency_sha256")?
+    ):
+        return Err(f"portable driver Fact disagrees with the produced {binary} and its dependency scan")
+
+    scan_relative = f"binary/{scan_name}"
+    if manifest_string(diagnostic, "dependency_scan")? != scan_relative:
+        return Err(f"unexpected retained scan for {binary}")
+    require_member(evidence.directory.joinpath(scan_relative), scan, None)?
+    require_member(installed.joinpath(archive_member), executable, Some(captured.mode))?
+    return Ok(JsonValue.object({
+        "fact": captured.fact,
+        "archive_member": JsonValue.string(archive_member),
+        "executable_mode": JsonValue.int(captured.mode),
+        "dependency_scan": JsonValue.string(Path(evidence.manifest_member).parent().joinpath(scan_relative).0),
+    }))
+
+
+def fact_member(fact: JsonValue, name: str, program: bool) -> Result[PortableMember, str]:
+    """Read exactly one payload member with the role the build selected for it."""
+    for member in required_array(fact, "payload")?:
+        if manifest_string(member, "path")? != name:
+            continue
+        observed = member.require("program").and_then((value) => value.expect_bool()).map_err((error) => error.message())?
+        if observed != program:
+            return Err(f"incorrect portable driver Fact mode for {name}")
+        size = member.require("size").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        return Ok(PortableMember(digest=manifest_string(member, "sha256")?, size=size))
+    return Err(f"portable driver Fact does not contain {name}")
+
+
+def required_array(document: JsonValue, name: str) -> Result[list[JsonValue], str]:
+    """Read a required JSON array from the producer's Fact representation."""
+    return document.require(name).and_then((value) => value.expect_array()).map_err((error) => error.message())
+
+
+def require_member(path: Path, member: PortableMember, executable_mode: Option[int]) -> Result[None, str]:
+    """Require the regular file's full digest, size and owner executable bit under the selected role."""
+    info = symlink_metadata(path.0).map_err((error) => f"{path.0}: {error}")?
+    if not info.is_file():
+        return Err(f"portable driver member must be a regular file: {path.0}")
+    mode = int(info.permissions().mode()) % 4096
+    match executable_mode:
+        Some(expected) =>
+            if mode != expected or mode // 64 % 2 != 1:
+                return Err(f"portable driver executable mode disagrees: {path.0}")
+        None =>
+            if mode // 64 % 2 != 0:
+                return Err(f"portable driver dependency scan is executable: {path.0}")
+    if int(info.len()) != member.size or digest(path)? != member.digest:
+        return Err(f"portable driver member size or digest disagrees: {path.0}")
+    return Ok(None)

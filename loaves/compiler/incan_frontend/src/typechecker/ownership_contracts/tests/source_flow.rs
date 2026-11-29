@@ -742,114 +742,117 @@ fn primitive_observers_keep_checked_reads() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
+/// Branch, loop and local-loan programs, each with whether its source flow has a conflict.
+const BRANCH_AND_LOOP_CASES: &[(&str, bool)] = &[
+    (
+        "def add(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return value + 1\n",
+        false,
+    ),
+    ("def transfer(value: Owned[str]) -> str:\n    return value\n", false),
+    (
+        "def copy(value: Borrowed[str], proof: Owned[int] = 0) -> str:\n    return value\n",
+        true,
+    ),
+    (
+        "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        taken = value\n    return value\n",
+        true,
+    ),
+    (
+        "def repeat(value: Owned[str]) -> None:\n    loop:\n        taken = value\n        continue\n",
+        true,
+    ),
+    (
+        "def restore(mut value: Owned[str]) -> str:\n    taken = value\n    value = \"new\"\n    return value\n",
+        false,
+    ),
+    (
+        "def local(mut value: Owned[int]) -> int:\n    mut view: BorrowedMut[int] = value\n    view = view + 1\n    return value\n",
+        false,
+    ),
+    (
+        "def local_only(proof: Owned[int] = 0) -> int:\n    mut value = 1\n    mut view: BorrowedMut[int] = value\n    view = 2\n    return value\n",
+        false,
+    ),
+    (
+        "def conflict(mut value: Owned[int]) -> int:\n    let view: Borrowed[int] = value\n    value = 2\n    return view\n",
+        true,
+    ),
+    (
+        "def readonly(mut value: Owned[int]) -> int:\n    mut view: Borrowed[int] = value\n    view = 2\n    return value\n",
+        true,
+    ),
+    (
+        "def reborrow(mut value: Owned[int]) -> int:\n    mut parent: BorrowedMut[int] = value\n    mut child: BorrowedMut[int] = parent\n    parent = 2\n    return child\n",
+        true,
+    ),
+    (
+        "def branch_release(mut value: Owned[int], flag: bool) -> int:\n    let view: Borrowed[int] = value\n    if flag:\n        return view\n    value = 2\n    return value\n",
+        false,
+    ),
+    (
+        "def shadow(mut value: Owned[int]) -> int:\n    let view: Borrowed[int] = value\n    Borrowed = 2\n    value = 3\n    return view\n",
+        true,
+    ),
+    (
+        "def nested(mut value: BorrowedMut[Customer], proof: Owned[int] = 0) -> int:\n    mut view: BorrowedMut[int] = value.address.count\n    view = 2\n    return value.address.count\nmodel Address:\n    count: int\nmodel Customer:\n    address: Address\n",
+        false,
+    ),
+    (
+        "def parent(value: Owned[Customer]) -> int:\n    let view: Borrowed[int] = value.address.count\n    let taken: Owned[Address] = value.address\n    return view\nmodel Address:\n    count: int\nmodel Customer:\n    address: Address\n",
+        true,
+    ),
+    (
+        "def sibling(mut value: BorrowedMut[Pair], proof: Owned[int] = 0) -> int:\n    let view: Borrowed[int] = value.left\n    value.right = 2\n    return view\nmodel Pair:\n    left: int\n    right: int\n",
+        false,
+    ),
+    (
+        "def overlapping(mut value: BorrowedMut[Pair], proof: Owned[int] = 0) -> int:\n    let view: Borrowed[int] = value.left\n    value.left = 2\n    return view\nmodel Pair:\n    left: int\n    right: int\n",
+        true,
+    ),
+    (
+        "def compound(mut value: BorrowedMut[int], proof: Owned[int] = 0) -> int:\n    value += 1\n    return value\n",
+        false,
+    ),
+    (
+        "def branch(flag: bool) -> None:\n    value = \"owned\"\n    if flag:\n        consume(value)\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
+        false,
+    ),
+    (
+        "def branch(flag: bool) -> None:\n    let value: Owned[str] = \"owned\"\n    if flag:\n        consume(value)\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
+        false,
+    ),
+    (
+        "def branch(value: Owned[str], flag: bool) -> None:\n    if flag:\n        consume(value)\n    else:\n        return\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
+        false,
+    ),
+    (
+        "def branch(flag: bool) -> None:\n    mut value = \"owned\"\n    if flag:\n        consume(value)\n    value = \"new\"\n    print(value)\ndef consume(value: Owned[str]) -> None:\n    pass\n",
+        false,
+    ),
+    (
+        "def branch(flag: bool) -> None:\n    value = \"owned\"\n    if flag:\n        consume(value)\n    print(value)\ndef consume(value: Owned[str]) -> None:\n    pass\n",
+        true,
+    ),
+    // A loop shares its stored iterable for every poll: items are read freely, the iterable is not edited
+    // until the loop ends.
+    (
+        "def total(values: Borrowed[list[int]], proof: Owned[int] = 0) -> int:\n    mut sum = 0\n    for value in values:\n        sum += value\n    return sum\n",
+        false,
+    ),
+    (
+        "def reset(mut values: BorrowedMut[list[int]], proof: Owned[int] = 0) -> None:\n    for value in values:\n        values = [value]\n",
+        true,
+    ),
+    (
+        "def after(mut values: BorrowedMut[list[int]], proof: Owned[int] = 0) -> None:\n    mut sum = 0\n    for value in values:\n        sum += value\n    values = [sum]\n",
+        false,
+    ),
+];
+
 /// Source branch and back-edge projections preserve consuming uses and distinguish Copy reads from transfers.
 #[test]
 fn source_flow_tracks_inputs_through_branches_and_loops() -> Result<(), Box<dyn std::error::Error>> {
-    for (source, conflict) in [
-        (
-            "def add(value: Borrowed[int], proof: Owned[int] = 0) -> int:\n    return value + 1\n",
-            false,
-        ),
-        ("def transfer(value: Owned[str]) -> str:\n    return value\n", false),
-        (
-            "def copy(value: Borrowed[str], proof: Owned[int] = 0) -> str:\n    return value\n",
-            true,
-        ),
-        (
-            "def branch(value: Owned[str], flag: bool) -> str:\n    if flag:\n        taken = value\n    return value\n",
-            true,
-        ),
-        (
-            "def repeat(value: Owned[str]) -> None:\n    loop:\n        taken = value\n        continue\n",
-            true,
-        ),
-        (
-            "def restore(mut value: Owned[str]) -> str:\n    taken = value\n    value = \"new\"\n    return value\n",
-            false,
-        ),
-        (
-            "def local(mut value: Owned[int]) -> int:\n    mut view: BorrowedMut[int] = value\n    view = view + 1\n    return value\n",
-            false,
-        ),
-        (
-            "def local_only(proof: Owned[int] = 0) -> int:\n    mut value = 1\n    mut view: BorrowedMut[int] = value\n    view = 2\n    return value\n",
-            false,
-        ),
-        (
-            "def conflict(mut value: Owned[int]) -> int:\n    let view: Borrowed[int] = value\n    value = 2\n    return view\n",
-            true,
-        ),
-        (
-            "def readonly(mut value: Owned[int]) -> int:\n    mut view: Borrowed[int] = value\n    view = 2\n    return value\n",
-            true,
-        ),
-        (
-            "def reborrow(mut value: Owned[int]) -> int:\n    mut parent: BorrowedMut[int] = value\n    mut child: BorrowedMut[int] = parent\n    parent = 2\n    return child\n",
-            true,
-        ),
-        (
-            "def branch_release(mut value: Owned[int], flag: bool) -> int:\n    let view: Borrowed[int] = value\n    if flag:\n        return view\n    value = 2\n    return value\n",
-            false,
-        ),
-        (
-            "def shadow(mut value: Owned[int]) -> int:\n    let view: Borrowed[int] = value\n    Borrowed = 2\n    value = 3\n    return view\n",
-            true,
-        ),
-        (
-            "def nested(mut value: BorrowedMut[Customer], proof: Owned[int] = 0) -> int:\n    mut view: BorrowedMut[int] = value.address.count\n    view = 2\n    return value.address.count\nmodel Address:\n    count: int\nmodel Customer:\n    address: Address\n",
-            false,
-        ),
-        (
-            "def parent(value: Owned[Customer]) -> int:\n    let view: Borrowed[int] = value.address.count\n    let taken: Owned[Address] = value.address\n    return view\nmodel Address:\n    count: int\nmodel Customer:\n    address: Address\n",
-            true,
-        ),
-        (
-            "def sibling(mut value: BorrowedMut[Pair], proof: Owned[int] = 0) -> int:\n    let view: Borrowed[int] = value.left\n    value.right = 2\n    return view\nmodel Pair:\n    left: int\n    right: int\n",
-            false,
-        ),
-        (
-            "def overlapping(mut value: BorrowedMut[Pair], proof: Owned[int] = 0) -> int:\n    let view: Borrowed[int] = value.left\n    value.left = 2\n    return view\nmodel Pair:\n    left: int\n    right: int\n",
-            true,
-        ),
-        (
-            "def compound(mut value: BorrowedMut[int], proof: Owned[int] = 0) -> int:\n    value += 1\n    return value\n",
-            false,
-        ),
-        (
-            "def branch(flag: bool) -> None:\n    value = \"owned\"\n    if flag:\n        consume(value)\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
-            false,
-        ),
-        (
-            "def branch(flag: bool) -> None:\n    let value: Owned[str] = \"owned\"\n    if flag:\n        consume(value)\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
-            false,
-        ),
-        (
-            "def branch(value: Owned[str], flag: bool) -> None:\n    if flag:\n        consume(value)\n    else:\n        return\n    print(\"after join\")\ndef consume(value: Owned[str]) -> None:\n    pass\n",
-            false,
-        ),
-        (
-            "def branch(flag: bool) -> None:\n    mut value = \"owned\"\n    if flag:\n        consume(value)\n    value = \"new\"\n    print(value)\ndef consume(value: Owned[str]) -> None:\n    pass\n",
-            false,
-        ),
-        (
-            "def branch(flag: bool) -> None:\n    value = \"owned\"\n    if flag:\n        consume(value)\n    print(value)\ndef consume(value: Owned[str]) -> None:\n    pass\n",
-            true,
-        ),
-        // A loop shares its stored iterable for every poll: items are read freely, the iterable is not edited
-        // until the loop ends.
-        (
-            "def total(values: Borrowed[list[int]], proof: Owned[int] = 0) -> int:\n    mut sum = 0\n    for value in values:\n        sum += value\n    return sum\n",
-            false,
-        ),
-        (
-            "def reset(mut values: BorrowedMut[list[int]], proof: Owned[int] = 0) -> None:\n    for value in values:\n        values = [value]\n",
-            true,
-        ),
-        (
-            "def after(mut values: BorrowedMut[list[int]], proof: Owned[int] = 0) -> None:\n    mut sum = 0\n    for value in values:\n        sum += value\n    values = [sum]\n",
-            false,
-        ),
-    ] {
+    for &(source, conflict) in BRANCH_AND_LOOP_CASES {
         let graph = source_graph(source)?.map_err(|error| format!("{source}\n{error:?}"))?;
         let analysis = flow::analyze(&graph).map_err(|error| format!("{source}\n{error:?}"))?;
         assert_eq!(
@@ -970,6 +973,128 @@ fn local_loan_destinations_keep_checked_sources() -> Result<(), Box<dyn std::err
     invalid.kind = incan_semantics_core::SemanticSourceTargetKind::Parameter;
     graph.local_loans.insert(invalid, child_loan);
     assert!(flow::analyze(&graph).is_err());
+
+    let source = r#"
+class Cart:
+    pub items: list[str]
+
+async def grow(mut cart: Cart, item: str) -> int:
+    cart.items.append(item)
+    return len(cart.items)
+
+async def overlap(mut cart: Cart) -> int:
+    items = cart.items
+    grown = await grow(cart, "plum")
+    return grown + len(items)
+"#;
+    let checker = checked(source)?;
+    assert!(
+        checker
+            .errors
+            .iter()
+            .any(|error| error.stable_code() == Some("INCAN-T0126")),
+        "the inferred field loan must remain live across the awaited write: {:?}",
+        checker.errors
+    );
+
+    let copied_capture = r#"
+def copy_reject() -> None:
+    mut items = ["apple"]
+    add: (str) -> None = (item) => items.append(item)
+    add("plum")
+"#;
+    let checker = checked(copied_capture)?;
+    assert!(
+        checker
+            .errors
+            .iter()
+            .any(|error| error.message.contains("Cannot change 'items' inside a closure")),
+        "a captured owned local must still refuse a write: {:?}",
+        checker.errors
+    );
+
+    let writable_capture = r#"
+class Cart:
+    pub items: list[str]
+
+def add_twice(mut cart: Cart) -> None:
+    mut items = cart.items
+    add: (str) -> None = (item) => items.append(item)
+    add("plum")
+    add("fig")
+    println(cart.items)
+"#;
+    let checker = checked(writable_capture)?;
+    assert!(
+        checker.errors.is_empty(),
+        "a direct caller-visible field loan must permit writes through the closure: {:?}",
+        checker.errors
+    );
+    assert_writable_async_field_effect()?;
+    Ok(())
+}
+
+/// A write through an admitted field loan publishes the owning parameter's mutation to known callers.
+fn assert_writable_async_field_effect() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+class Cart:
+    pub items: list[str]
+
+async def pause() -> None:
+    pass
+
+async def tally(mut cart: Cart) -> int:
+    mut items = cart.items
+    items.append("plum")
+    await pause()
+    items.append("fig")
+    return len(cart.items)
+
+async def accepted() -> int:
+    mut cart = Cart(items=["apple"])
+    return await tally(cart)
+"#;
+    let checker = checked(source)?;
+    assert!(checker.errors.is_empty(), "mutable caller: {:?}", checker.errors);
+    let graph = checker
+        .type_info
+        .protocols
+        .explicit_input_flow
+        .iter()
+        .find_map(|(owner, flow)| match flow {
+            InputFlow::Checked { graph, .. } if owner.declaration_name == "tally" => Some(graph),
+            _ => None,
+        })
+        .ok_or("missing checked tally ownership graph")?;
+    let loan = graph
+        .local_loans
+        .iter()
+        .find_map(|(identity, loan)| (identity.declaration_name == "items").then_some(*loan))
+        .ok_or("missing writable field loan")?;
+    assert_eq!(
+        graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.event, flow::Event::Access { access: flow::Access::Write, through: Some(id), .. } if id == loan))
+            .count(),
+        2
+    );
+
+    let immutable = format!(
+        "{source}\nasync def rejected() -> int:\n    let cart = Cart(items=[\"apple\"])\n    return await tally(cart)\n"
+    );
+    let checker = checked(&immutable)?;
+    assert!(
+        checker.errors.iter().any(|error| {
+            error.stable_code() == Some("INCAN-T0117")
+                && error
+                    .notes()
+                    .iter()
+                    .any(|note| note.contains("'tally' changes the parameter 'cart'"))
+        }),
+        "the known tally call must refuse an immutable cart: {:?}",
+        checker.errors
+    );
     Ok(())
 }
 

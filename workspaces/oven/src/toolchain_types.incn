@@ -18,6 +18,15 @@ pub model NativeCrate:
         return JsonValue.object({"name": JsonValue.string(self.name), "path": JsonValue.string(self.path)})
 
 
+pub model InstalledRuntime:
+    """The exact physical runtime selected for this installation and its portable tree identity."""
+
+    pub root: str
+    pub member: str
+    pub digest: str
+    pub install_scope: str
+
+
 pub model Toolchain:
     """The toolchain's compiler and the native closure every unit links."""
 
@@ -53,6 +62,7 @@ pub model Toolchain:
     # Content identities admitted with this installation, ordered as driver then Rust ABI caches.
     pub compiler_facts: list[str] = []
     pub driver_observation: str = ""
+    pub installed_runtime: Option[InstalledRuntime] = None
     # A unit-record activation cannot retain the bulk compiler's decoded caches while idle (#2481, S3).
     pub retire_worker: bool = false
     # This compiler accepts `--toolchain-root` and `--bakery-root` and anchors the native closures it publishes. A driver
@@ -71,6 +81,8 @@ pub model Toolchain:
     pub captured_source_directory: str = ""
     # Derived from the selected installation's bound driver document, never from the manifest.
     pub supports_plan_module_selection_digest: bool = false
+    pub supports_library_checked_local: bool = false
+    pub supports_provider_body_count: bool = false
 
     pub def installed(self) -> InstalledCompiler:
         """Project frozen compiler facts without retaining any request-local readers or console selection."""
@@ -104,6 +116,7 @@ pub model Toolchain:
             compiler_records=self.compiler_records,
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
+            installed_runtime=self.installed_runtime,
         )
 
 
@@ -140,8 +153,12 @@ pub model InstalledCompiler:
     # Content identities admitted with this installation, ordered as driver then Rust ABI caches.
     pub compiler_facts: list[str] = []
     pub driver_observation: str = ""
+    # The installed runtime is reconstructed from the bound document in the existing installation page.
+    pub installed_runtime: Option[InstalledRuntime] = None
     # Reconstructed from the bound driver document; this field has no separate wire representation.
     pub supports_plan_module_selection_digest: bool = false
+    pub supports_library_checked_local: bool = false
+    pub supports_provider_body_count: bool = false
 
     pub def select(self) -> Toolchain:
         """Create fresh request-local state around this admitted compiler description."""
@@ -178,5 +195,8 @@ pub model InstalledCompiler:
             compiler_records=self.compiler_records,
             compiler_facts=self.compiler_facts,
             driver_observation=self.driver_observation,
+            installed_runtime=self.installed_runtime,
             supports_plan_module_selection_digest=self.supports_plan_module_selection_digest,
+            supports_library_checked_local=self.supports_library_checked_local,
+            supports_provider_body_count=self.supports_provider_body_count,
         )

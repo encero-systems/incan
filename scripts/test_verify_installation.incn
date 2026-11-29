@@ -11,6 +11,7 @@ from verify_installation import (
     audit_relocation,
     builder_environment,
     census_jobs,
+    installed_verification_failure,
     oven_jobs,
     oven_test_arguments,
     require_lsp_contract,
@@ -110,12 +111,39 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
 
 def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Result[None, str]:
     """
-    The gates are independent, so the pool admits all of them together and only their memory reservations bound it;
-    each gate is passed the release's jobs and bounds its own children by them.
+    The gates are independent, so memory reservations bound their admission and each phase gets the release's jobs.
+    A failed Census runner reports its original cause beside the complete failed-phase list.
     """
     for jobs in [1, 2, 6]:
         assert verification_gate_width(jobs) == len(verification_phase_names(jobs))
-    assert verification_phase_arguments("census", Path("/run"), Path("/runner"), 2, 900)[4] == "2"
+    assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
+    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    run = temporary.path()
+    cause = run.joinpath("census-runner-failure.txt")
+    runner_log = run.joinpath("runner-build.log")
+    refusal = f"runner-build failed with status 7; log: {runner_log.0}"
+    aggregate = "installed verification phase failures: oven, census, memory"
+    failures = ["oven", "census", "memory"]
+    cause.write_text(refusal, "utf-8", "strict", None).map_err((error) => error.message())?
+    assert installed_verification_failure(run, failures) == aggregate + "\n" + refusal
+    mixed_endings = refusal + "\r\ncompiler detail\ra second detail"
+    cause.write_bytes(mixed_endings.encode("utf-8")).map_err((error) => error.message())?
+    assert installed_verification_failure(run, failures) == aggregate + "\n" + mixed_endings
+    assert installed_verification_failure(run, ["oven"]) == "installed verification phase failures: oven"
+    phase_log = run.joinpath("phase-census.log")
+    fallback = aggregate + f"\nCensus phase log: {phase_log.0}"
+    cause.write_bytes(b"\xff").map_err((error) => error.message())?
+    assert installed_verification_failure(run, failures) == fallback
+    byte_limit = "".join(list.repeat("x", 8190)) + "\r\n"
+    cause.write_bytes(byte_limit.encode("utf-8")).map_err((error) => error.message())?
+    assert installed_verification_failure(run, failures) == aggregate + "\n" + byte_limit
+    oversized = (byte_limit + "x").encode("utf-8")
+    assert len(oversized) == 8193
+    cause.write_bytes(oversized).map_err((error) => error.message())?
+    assert installed_verification_failure(run, failures) == fallback
+    empty = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    empty_log = empty.path().joinpath("phase-census.log")
+    assert installed_verification_failure(empty.path(), failures) == aggregate + f"\nCensus phase log: {empty_log.0}"
     return Ok(None)
 
 

@@ -29,6 +29,7 @@ used as written (a bootstrap home that has not been packed).
 """
 
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
@@ -53,7 +54,7 @@ from apple_sdk import selected_sdk
 from std.environ import get_or
 from jec import begin, record
 from installation_codec import Installation
-from installation_capability import DriverCapabilityIntake
+from installation_capability import DriverCapabilityIntake, DriverCapabilityProof
 from frozen_inputs import clear as clear_frozen_inputs
 from installation_page import (
     readmit as readmit_installation_page,
@@ -69,7 +70,8 @@ pub model InstallationAdmission:
 
     pub payloads: list[Tuple[str, PayloadAdmission]]
     pub facts: list[Tuple[str, FactAdmission]]
-    pub plan_selection_driver: Option[FactAdmission] = None
+    pub plan_selection_driver: Option[DriverCapabilityProof] = None
+    pub runtime: Option[RetainedRuntimeReceipt] = None
 
 
 pub def prepare_installation(directory: Path) -> Result[tuple[Toolchain, InstallationAdmission], str]:
@@ -94,7 +96,7 @@ pub def finish_installation(directory: Path, admission: InstallationAdmission) -
     # The machine-local sysroot exists only after installation has selected and bound it.
     admit_compiler_facts(toolchain)?
     intake = DriverCapabilityIntake.Staged(admission.plan_selection_driver)
-    readmit_installation_page(directory, read_toolchain, Some((toolchain, generation)), intake)?
+    readmit_installation_page(directory, read_toolchain, Some((toolchain, generation)), intake, admission.runtime)?
     retire_legacy_admission(directory)?
     return Ok(None)
 

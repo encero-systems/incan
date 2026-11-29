@@ -145,6 +145,8 @@ fn write_refusal_report(refusals: &[String]) -> Result<(), std::io::Error> {
 
 /// Checked owning modules and their source provenance, with one explicit native entry module.
 struct CheckedProgram {
+    /// The concrete callable bodies checked across this activation's actual attempts.
+    body_evaluations: usize,
     /// Invocation-local producer evidence for self-contained scalar native function products.
     cacheable_bodies: Vec<(incan_semantics_core::CompilerNodeId, String)>,
     /// Existing checker authority for selected generic methods, without source positions in their stable names.
@@ -201,12 +203,16 @@ pub(crate) struct Dependencies {
     rustc_args: Vec<String>,
     /// A development executable may link exact native carriers from this immutable store.
     shared_native: Option<PathBuf>,
+    /// The installation's carrier store, home, crates and search-path link tools, which Oven selects.
+    installed_native: crate::native_shared::InstalledNative,
     /// Separate graph-selected checker values supplied by the engine; these bytes never enter the unit description.
     graph_body_records: incan_frontend::checker_records::GraphBodyRecords,
     /// The same project namespaces used by the checker, available for layout publication after checking ends.
     namespace_pages: Option<Arc<namespace_pages::NamespacePages>>,
     /// Optional invocation output for freshly produced checker values; it is not a compilation input.
     graph_body_output: Option<PathBuf>,
+    /// The native library activation's private checked-body count companion.
+    compile_body_count_report: Option<PathBuf>,
     /// Request-local directory for actual plan-function producer evaluations and reuses.
     plan_record_report: Option<PathBuf>,
     /// Bakery-selected plan-function products; private target caches are never record authority.
@@ -241,33 +247,45 @@ impl Dependencies {
     pub(crate) fn graph_body_records(&self) -> incan_frontend::checker_records::GraphBodyRecords {
         self.graph_body_records.clone()
     }
+
+    /// Whether this activation must publish checker products as well as diagnostics.
+    pub(crate) fn requests_graph_body_output(&self) -> bool {
+        self.graph_body_output.is_some()
+    }
 }
 
 /// Read exact artifacts from Oven's unit description and parse compilation options. Native inputs cannot be
 /// overridden by command-line flags, so checking, facts extraction, and compilation share one source.
 pub(crate) fn dependencies(unit: &UnitDescription, arguments: &[String]) -> Result<Dependencies, String> {
-    let mut names = std::collections::BTreeSet::new();
-    let mut externs = Vec::new();
-    for native in &unit.externs {
-        if !names.insert(&native.name) {
-            return Err(format!("unit names more than one exact `{}` artifact", native.name));
-        }
-        if !native.path.is_file() {
-            return Err(format!(
-                "unit's `{}` artifact does not exist: {}",
-                native.name,
-                native.path.display()
-            ));
-        }
-        externs.push((native.name.clone(), native.path.clone()));
-    }
+    dependencies_with_check_products(unit, arguments, false)
+}
+
+/// Also retain authenticated namespaces when a check is publishing the graph products of a program.
+pub(crate) fn dependencies_with_check_products(
+    unit: &UnitDescription,
+    arguments: &[String],
+    checking: bool,
+) -> Result<Dependencies, String> {
+    parse_dependencies(unit, arguments, checking, false)
+}
+
+/// Read the same native options for an original compile and its checker-product readers.
+fn parse_dependencies(
+    unit: &UnitDescription,
+    arguments: &[String],
+    checking: bool,
+    allow_provider_body_count: bool,
+) -> Result<Dependencies, String> {
+    let externs = exact_unit_externs(unit)?;
     let mut library = false;
     let mut collect_codegraph = true;
     let mut inspection = false;
     let mut rustc_args = Vec::new();
     let mut shared_native = None;
+    let mut installed_native = crate::native_shared::InstalledNative::default();
     let mut graph_body_directory = None;
     let mut graph_body_output = None;
+    let mut compile_body_count_report = None;
     let mut plan_record_report = None;
     let mut plan_record_products = None;
     let mut plan_module_selection = None;
@@ -290,8 +308,23 @@ pub(crate) fn dependencies(unit: &UnitDescription, arguments: &[String]) -> Resu
         match option.as_str() {
             "--rustc-arg" => rustc_args.push(value.clone()),
             "--shared-native" => shared_native = Some(PathBuf::from(value)),
+            "--installed-native" => installed_native.store = Some(PathBuf::from(value)),
+            "--installed-home" => installed_native.home = Some(PathBuf::from(value)),
+            "--installed-extern" => {
+                installed_native.externs.insert(value.clone());
+            }
+            "--link-tool" => installed_native.tools.push(PathBuf::from(value)),
             "--graph-body-records" => graph_body_directory = Some(Path::new(value)),
             "--graph-body-output" => graph_body_output = Some(PathBuf::from(value)),
+            "--checked-body-counts" => {
+                if !allow_provider_body_count {
+                    return Err("the compilation count companion requires --unit".into());
+                }
+                if compile_body_count_report.is_some() {
+                    return Err("checked-body count report was supplied more than once".into());
+                }
+                compile_body_count_report = Some(PathBuf::from(value));
+            }
             "--plan-record-report" => plan_record_report = Some(PathBuf::from(value)),
             "--plan-record-products" => plan_record_products = Some(PathBuf::from(value)),
             "--plan-module-selection-digest" => {
@@ -327,7 +360,9 @@ pub(crate) fn dependencies(unit: &UnitDescription, arguments: &[String]) -> Resu
                 path,
                 anchors.bakery.clone(),
                 &unit.project_root,
-                graph_body_output.is_some() && plan_record_products.is_some() && unit.kind == UnitKind::Program,
+                graph_body_output.is_some()
+                    && unit.kind == UnitKind::Program
+                    && (checking || plan_record_products.is_some()),
             )?;
             if let Some(output) = graph_body_output.as_deref()
                 && pages.typed_executable != graph_body_output::typed_executable_output(output)
@@ -347,9 +382,11 @@ pub(crate) fn dependencies(unit: &UnitDescription, arguments: &[String]) -> Resu
         inspection,
         rustc_args,
         shared_native,
+        installed_native,
         graph_body_records,
         namespace_pages,
         graph_body_output,
+        compile_body_count_report,
         plan_record_report,
         plan_record_products: plan_record_products.map(|root| PlanRecordProducts {
             root,
@@ -358,6 +395,26 @@ pub(crate) fn dependencies(unit: &UnitDescription, arguments: &[String]) -> Resu
         }),
         anchors,
     })
+}
+
+/// Validate the exact externs in declaration order before reading compiler options.
+fn exact_unit_externs(unit: &UnitDescription) -> Result<Vec<(String, PathBuf)>, String> {
+    let mut names = std::collections::BTreeSet::new();
+    let mut externs = Vec::new();
+    for native in &unit.externs {
+        if !names.insert(&native.name) {
+            return Err(format!("unit names more than one exact `{}` artifact", native.name));
+        }
+        if !native.path.is_file() {
+            return Err(format!(
+                "unit's `{}` artifact does not exist: {}",
+                native.name,
+                native.path.display()
+            ));
+        }
+        externs.push((native.name.clone(), native.path.clone()));
+    }
+    Ok(externs)
 }
 
 #[cfg(test)]
@@ -430,6 +487,9 @@ mod plan_record_option_tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod provider_count_tests;
 
 /// Run one ordinary signature reader in the real compiler environment and publish only that owner's two Crumb values.
 pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
@@ -548,7 +608,7 @@ fn compile_unit(
     // its contents.
     unit.captured_sources = captured_sources.clone();
     let receipt = RefusalReceipt(certificate.map(Path::to_path_buf));
-    let mut dependencies = dependencies(&unit, options)?;
+    let mut dependencies = parse_dependencies(&unit, options, false, true)?;
     let selection = match &dependencies.plan_record_products {
         Some(products) => products.read_selection()?,
         None => None,
@@ -560,6 +620,9 @@ fn compile_unit(
         unit.kind = UnitKind::Library;
     }
     let kind = unit.kind;
+    if dependencies.compile_body_count_report.is_some() && kind != UnitKind::Library {
+        return Err("the compilation count companion requires a library unit".into());
+    }
     let project_root = unit.project_root.clone();
     let overflow_checks = unit.profile != "release";
     let loaves = unit.loaves.clone();
@@ -682,6 +745,7 @@ fn compile_unit(
     timing.mark("native_inputs_prepared");
     checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
     dependencies.graph_body_records.settle_namespace_retention();
+    let body_evaluations = program.body_evaluations;
     let captured_texts = checked_program::take_captured_texts(&mut program);
     drop(program);
     drop(dependencies.graph_body_records);
@@ -706,6 +770,7 @@ fn compile_unit(
         rustc_args,
         access,
         shared_store: dependencies.shared_native,
+        installed: dependencies.installed_native,
         kind,
         overflow_checks,
         library_facades,
@@ -720,11 +785,19 @@ fn compile_unit(
         captured_texts,
     };
     // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
-    if hands_off.is_some_and(|hands_off| hands_off()) {
-        return Ok(UnitCompiled::HandedOff(handoff.hand_off(&mut timing)?));
+    let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
+        UnitCompiled::HandedOff(handoff.hand_off(&mut timing)?)
+    } else {
+        handoff.compile(&identity)?;
+        UnitCompiled::InProcess
+    };
+    // The caller admits this observation only after the original native work succeeds, including when handed off.
+    if let Some(report) = dependencies.compile_body_count_report
+        && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
+    {
+        tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
     }
-    handoff.compile(&identity)?;
-    Ok(UnitCompiled::InProcess)
+    Ok(completed)
 }
 
 /// Check owned invocation inputs on the compiler stack and preserve the source refusal report on failure. The

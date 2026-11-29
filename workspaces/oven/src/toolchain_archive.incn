@@ -2,6 +2,7 @@
 
 from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from archive_decompression import plain_archive
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::os::unix::fs import symlink
@@ -44,6 +45,7 @@ from cli_help import render, unknown_option
 from jec import begin, record
 from installation_check import verify_installed_runtime
 from installation_capability import probe_driver_capability
+from installation_runtime import install_runtime_link, retain_install_runtime
 from installation_page import admitted_identity, restore_selection
 from surfaces import expose_entry_points
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
@@ -838,7 +840,7 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
         Some(proof) => println(f"verified release signature: {proof.identity}, log entry {proof.log_index}")
         None => println(f"installing {archive.0} unverified: this incan is a local build and carries no release signer")
     # 1. Reject missing Rust before allocating an installation stage or decompressing the archive.
-    sysroot = local_sysroot()?
+    sysroot = retain_install_runtime(local_sysroot()?, target)?
     make_directory(target.parent())?
     # 2. The archive is unpacked beside the installation so a refusal leaves the installed toolchain intact.
     stage = target.parent().joinpath(f".install-{TOOLCHAIN}")
@@ -859,7 +861,9 @@ pub def install_toolchain(archive: Path) -> Result[None, str]:
     return Ok(None)
 
 
-def install_staged(archive: Path, plain: Path, stage: Path, target: Path, sysroot: Path) -> Result[None, str]:
+def install_staged(
+    archive: Path, plain: Path, stage: Path, target: Path, sysroot: RetainedRuntimeReceipt,
+) -> Result[None, str]:
     """
     Unpack, bind the machine's pinned sysroot and prove driver identity before publishing any installation.
 
@@ -899,9 +903,11 @@ def install_staged(archive: Path, plain: Path, stage: Path, target: Path, sysroo
     verify_contents(toolchain)?
     # 5. Link the checked local sysroot and prove the driver was built against it.
     sysroot_link = stage.joinpath("sysroot")
-    symlink(sysroot.0, sysroot_link.0).map_err(
-        (error) => f"cannot link Rust sysroot {sysroot.0} at {sysroot_link.0}: {error}",
+    symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
+        (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",
     )?
+    if sysroot_link.resolve().map_err((error) => error.message())?.0 != sysroot.root():
+        return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
     pin = installed_records(toolchain.driver, stage, shipped_pin(document)?, toolchain.compiler_record_export_crumb)?
@@ -914,6 +920,7 @@ def install_staged(archive: Path, plain: Path, stage: Path, target: Path, sysroo
         payloads=completed_admission.payloads,
         facts=completed_admission.facts,
         plan_selection_driver=plan_selection_driver,
+        runtime=Some(sysroot),
     )
     record(Operation.ToolchainAdmission, stage.0, clock)
     publish_install(stage, target, admission)?

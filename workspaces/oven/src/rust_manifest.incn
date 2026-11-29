@@ -5,7 +5,7 @@ from std.fs import Path
 from json_fields import field
 from intake import library_source, read_project, ManifestReader
 from toml_fields import optional_string, required_string
-from toolchain_access import BINARY_SEPARATOR, read_access
+from toolchain_access import BINARY_SEPARATOR, ToolchainAccess, read_access
 
 
 pub model RustFacet:
@@ -18,22 +18,26 @@ pub model RustFacet:
     # The library crate's Rust or Incan root file, when there is one.
     pub library: str
     # The `[[rust.bin]]` crates: name and root file.
-    pub binaries: list[Tuple[str, str]]
+    pub binaries: list[RustBinary]
     # The package name and version the unit is compiled as.
     pub package: str
     pub version: str
-    # Whether a binary needs the toolchain's unstable features (`unstable_features`).
-    pub unstable: bool
-    # Whether a binary links the toolchain's own libraries (`sysroot_dependencies`) and finds them at run time.
-    pub sysroot: bool
 
 
-model RustBinaries:
-    """The `[[rust.bin]]` crates of a manifest, and what they ask of the toolchain."""
+pub model RustBinary:
+    """One declared Rust binary and the toolchain access granted to its own crate."""
 
-    crates: list[Tuple[str, str]]
-    unstable: bool
-    sysroot: bool
+    pub name: str
+    pub source: str
+    pub access: ToolchainAccess
+
+    pub def unstable(self) -> bool:
+        """Whether this crate asks the pinned compiler to enable unstable features."""
+        return len(self.access.unstable_features) > 0
+
+    pub def uses_sysroot(self) -> bool:
+        """Whether this crate links the pinned toolchain's own libraries."""
+        return len(self.access.sysroot_dependencies) > 0
 
 
 pub def rust_facet(
@@ -67,7 +71,7 @@ pub def rust_facet(
         if source.is_file():
             kind = "incan"
             library = source
-        elif len(binaries.crates) == 0:
+        elif len(binaries) == 0:
             return Err(f"{project} declares no Rust crate: no {library.0} and no [[rust.bin]]")
     version = required_string(document, "project.version")?
     mut library_path = ""
@@ -79,11 +83,9 @@ pub def rust_facet(
             kind=kind,
             edition=edition,
             library=library_path,
-            binaries=binaries.crates,
+            binaries=binaries,
             package=package,
             version=version,
-            unstable=binaries.unstable,
-            sysroot=binaries.sysroot,
         ),
     )
 
@@ -111,26 +113,20 @@ def library_type(document: TomlValue, library: Path) -> Result[str, str]:
         None => return Ok("lib")
 
 
-def read_binaries(document: TomlValue, root: Path) -> Result[RustBinaries, str]:
-    """The `[[rust.bin]]` crates, and whether any declares unstable features or links the toolchain's own libraries."""
+def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], str]:
+    """Read each binary and validate the access declared in that binary's manifest table."""
     manifest = root.joinpath("loaf.toml").0
-    mut crates: list[Tuple[str, str]] = []
-    mut unstable = false
-    mut sysroot = false
+    mut crates: list[RustBinary] = []
     binaries = declared_binaries(document)?
     for index in range(len(binaries)):
         binary = binaries[index]
         name = required_string(binary, "name")?
         path = required_string(binary, "path")?
-        crates.append((name, root.joinpath(path).0))
         values = binary.as_table().map_err((error) => error.message())?
         field = ["rust", "bin", str(index)]
         access = read_access(values, BINARY_SEPARATOR, manifest, field).map_err((error) => error.message())?
-        if len(access.unstable_features) > 0:
-            unstable = true
-        if len(access.sysroot_dependencies) > 0:
-            sysroot = true
-    return Ok(RustBinaries(crates=crates, unstable=unstable, sysroot=sysroot))
+        crates.append(RustBinary(name=name, source=root.joinpath(path).0, access=access))
+    return Ok(crates)
 
 
 def declared_binaries(document: TomlValue) -> Result[list[TomlValue], str]:

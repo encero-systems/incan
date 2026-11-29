@@ -44,7 +44,7 @@ const FIXTURE_REGISTRY: str = "/installed/registry/closure.json"
 
 
 pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[None, str]:
-    """The existing page framing can carry a capability only at its selected driver and observation."""
+    """The page carries capabilities and the runtime only with their selected locations and observations."""
     scratch = scratch_directory()?
     wire = scratch.path().joinpath("installation-page.bin")
     digest = fingerprint_page(b"driver")
@@ -56,11 +56,25 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     confirmed = decode_page_at(wire, baseline)?
     assert encode_installation(confirmed)? == baseline
     assert confirmed.toolchain.select().supports_plan_module_selection_digest
+    assert not confirmed.toolchain.select().supports_provider_body_count
     legacy = driver_capability_page(driver, digest, observation, [], FIXTURE_REGISTRY)
     legacy_bytes = encode_installation(legacy)?
     restored = decode_page_at(wire, legacy_bytes)?
     assert encode_installation(restored)? == legacy_bytes
     assert not restored.toolchain.select().supports_plan_module_selection_digest
+    assert not restored.toolchain.select().supports_provider_body_count
+    assert restored.toolchain.select().installed_runtime.is_none()
+    local = Document(path=driver, stamp=observation, value=library_local_capability(digest))
+    local_page = driver_capability_page(driver, digest, observation, [local], FIXTURE_REGISTRY)
+    local_bytes = encode_installation(local_page)?
+    admitted = decode_page_at(wire, local_bytes)?
+    assert encode_installation(admitted)? == local_bytes
+    assert admitted.toolchain.select().supports_plan_module_selection_digest
+    assert admitted.toolchain.select().supports_library_checked_local
+    assert not admitted.toolchain.select().supports_provider_body_count
+    assert not confirmed.toolchain.select().supports_library_checked_local
+    verify_provider_count_capability(wire, driver, digest, observation)?
+    verify_retained_runtime_document(wire, driver, digest, observation)?
     cases = [
         ("another driver SHA", Document(
             path=driver,
@@ -91,6 +105,21 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
                 )},
             ),
         )),
+        ("a library capability for another driver SHA", Document(
+            path=driver,
+            stamp=observation,
+            value=library_local_capability(fingerprint_page(b"foreign")),
+        )),
+        ("a library capability for another driver observation", Document(
+            path=driver,
+            stamp="foreign observation",
+            value=library_local_capability(digest),
+        )),
+        ("an unrecognized library row profile", Document(
+            path=driver,
+            stamp=observation,
+            value=library_local_capability(digest, "incan.library-local-compiled-body-rows/2"),
+        )),
         ("a mistyped driver SHA", Document(
             path=driver,
             stamp=observation,
@@ -107,6 +136,68 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     at_registry = Document(path=driver, stamp=observation, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
     aliased = driver_capability_page(driver, digest, observation, [at_registry], driver)
     return expect_capability_refusal(wire, aliased, "a registry-aliased driver document")
+
+
+def verify_retained_runtime_document(wire: Path, driver: str, digest: str, observation: str) -> Result[None, str]:
+    """Keep the installed runtime in the existing page framing and refuse a foreign alias or installation scope."""
+    runtime_digest = fingerprint_page(b"retained Rust tree")
+    expected = retained_runtime_document("/installed/sysroot", "/installed", runtime_digest)
+    page = driver_capability_page(driver, digest, observation, [expected], FIXTURE_REGISTRY)
+    encoded = encode_installation(page)?
+    confirmed = decode_page_at(wire, encoded)?
+    assert encode_installation(confirmed)? == encoded
+    match confirmed.toolchain.select().installed_runtime:
+        None => return Err("installation did not select its retained Rust runtime")
+        Some(runtime) =>
+            assert runtime.digest == runtime_digest
+            assert runtime.root == f"/retained/{runtime_digest}/sysroot"
+            assert runtime.member == "sysroot"
+            assert runtime.install_scope == "/installed"
+    for invalid in [
+        retained_runtime_document("/foreign/sysroot", "/installed", runtime_digest),
+        retained_runtime_document("/installed/sysroot", "/foreign", runtime_digest),
+    ]:
+        unbound = driver_capability_page(driver, digest, observation, [invalid], FIXTURE_REGISTRY)
+        match decode_page_at(wire, encode_installation(unbound)?):
+            Ok(_) => return Err("installation page accepted an unbound Rust runtime")
+            Err(reason) => assert "Rust runtime" in reason, reason
+    return Ok(None)
+
+
+def retained_runtime_document(alias: str, scope: str, digest: str) -> Document:
+    """Describe a synthetic already verified runtime without reopening its physical path."""
+    value = JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.installed-rust-runtime/1"),
+            "root": JsonValue.string(f"/retained/{digest}/sysroot"),
+            "member": JsonValue.string("sysroot"),
+            "digest": JsonValue.string(digest),
+            "install_scope": JsonValue.string(scope),
+        },
+    )
+    return Document(path=alias, stamp="root observation", value=value)
+
+
+def verify_provider_count_capability(wire: Path, driver: str, digest: str, observation: str) -> Result[None, str]:
+    """Admit the original provider compile tally through the existing installation page framing."""
+    mut capability = library_local_capability(digest)
+    capability.set("schema", JsonValue.string("incan.driver-capabilities/3")).map_err((error) => error.message())?
+    capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/2")).map_err(
+        (error) => error.message(),
+    )?
+    proof = Document(path=driver, stamp=observation, value=capability)
+    page = driver_capability_page(driver, digest, observation, [proof], FIXTURE_REGISTRY)
+    encoded = encode_installation(page)?
+    selected = decode_page_at(wire, encoded)?
+    assert selected.toolchain.select().supports_library_checked_local
+    assert selected.toolchain.select().supports_provider_body_count
+    assert encode_installation(selected)? == encoded
+    capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/1")).map_err(
+        (error) => error.message(),
+    )?
+    check_only = Document(path=driver, stamp=observation, value=capability)
+    invalid = driver_capability_page(driver, digest, observation, [check_only], FIXTURE_REGISTRY)
+    return expect_capability_refusal(wire, invalid, "a check-only body count profile")
 
 
 pub def test_installed_inputs_are_admitted_once() -> Result[None, str]:
@@ -143,6 +234,8 @@ pub def test_installed_readmission_refuses_a_loose_driver_capability() -> Result
     assert admitted_identity(directory)? == baseline
     assert load_toolchain_at(directory)?.driver == selected.driver
     verify_admitted_identity_reply(scratch.path(), original)?
+    verify_admitted_library_local_reply(scratch.path(), original)?
+    verify_admitted_provider_count_reply(scratch.path(), original)?
     return verify_legacy_identity_reader(scratch.path(), original)
 
 
@@ -153,7 +246,8 @@ def verify_admitted_identity_reply(scratch: Path, original: Path) -> Result[None
     driver = stage.joinpath("driver")
     require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/1 ] || exit 98\n"
     reply = "printf '%s\\n' 'incan.driver-capabilities/1' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1'\n"
-    write_identity_fixture(driver, require_envelope + reply)?
+    unsupported = "if [ \"$4\" = incan.driver-capabilities/2 ]; then printf '%s\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
+    write_identity_fixture(driver, unsupported_provider_count_reply() + unsupported + require_envelope + reply)?
     _staged, original_admission = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
     assert proof.is_some()
@@ -171,11 +265,68 @@ def verify_admitted_identity_reply(scratch: Path, original: Path) -> Result[None
         assert load_toolchain_at(target)?.supports_plan_module_selection_digest
     work = finish_counting()
     assert work.reads == 0 and work.hashes == 0 and work.stats == 0
-    assert read(target.joinpath("identity-requests"))? == "4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n"
     readmitted = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
     assert readmitted.toolchain.select().supports_plan_module_selection_digest
-    assert read(target.joinpath("identity-requests"))? == "4\n4\n"
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n4\n4\n"
     return Ok(None)
+
+
+def verify_admitted_library_local_reply(scratch: Path, original: Path) -> Result[None, str]:
+    """Bind the modern reply through staged publication and retain it with no extra identity call."""
+    stage = scratch.joinpath("local-capability-stage")
+    write_installation(stage, original, "temporary compiler", "Local capability fixture")?
+    driver = stage.joinpath("driver")
+    require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/2 ] || exit 98\n"
+    reply = "printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/21'\n"
+    write_identity_fixture(driver, unsupported_provider_count_reply() + require_envelope + reply)?
+    _, original_admission = prepare_installation(stage)?
+    proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
+    assert proof.is_some()
+    admission = InstallationAdmission(
+        payloads=original_admission.payloads,
+        facts=original_admission.facts,
+        plan_selection_driver=proof,
+    )
+    target = scratch.joinpath("local-capability-installation")
+    rename(stage.0, target.0).map_err((error) => str(error))?
+    finish_installation(target, admission)?
+    selected = load_toolchain_at(target)?
+    assert selected.supports_plan_module_selection_digest and selected.supports_library_checked_local
+    assert not selected.supports_provider_body_count
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n"
+    terminal = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
+    assert terminal.toolchain.select().supports_library_checked_local
+    assert not terminal.toolchain.select().supports_provider_body_count
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n4\n"
+    return Ok(None)
+
+
+def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Result[None, str]:
+    """Publish the selected driver's provider tally support from one authenticated identity query."""
+    stage = scratch.joinpath("provider-count-capability-stage")
+    write_installation(stage, original, "temporary compiler", "provider count capability fixture")?
+    driver = stage.joinpath("driver")
+    envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/3 ] || exit 98\n"
+    reply = "printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/21' 'incan.checked-body-counts/2'\n"
+    write_identity_fixture(driver, envelope + reply)?
+    _, prepared = prepare_installation(stage)?
+    proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
+    admission = InstallationAdmission(
+        payloads=prepared.payloads, facts=prepared.facts, plan_selection_driver=proof,
+    )
+    target = scratch.joinpath("provider-count-installation")
+    rename(stage.0, target.0).map_err((error) => str(error))?
+    finish_installation(target, admission)?
+    selected = load_toolchain_at(target)?
+    assert selected.supports_library_checked_local and selected.supports_provider_body_count
+    assert read(target.joinpath("identity-requests"))? == "4\n"
+    return Ok(None)
+
+
+def unsupported_provider_count_reply() -> str:
+    """Use the exact refusal a preceding driver gives for a newer identity version."""
+    return "if [ \"$4\" = incan.driver-capabilities/3 ]; then printf '%s\\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
 
 
 def verify_legacy_identity_reader(scratch: Path, original: Path) -> Result[None, str]:
@@ -190,8 +341,9 @@ def verify_legacy_identity_reader(scratch: Path, original: Path) -> Result[None,
     usage = "if [ \"$#\" = 4 ]; then printf '%s\\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
     write_identity_fixture(driver, usage + "printf '%s\\n' 'x86_64-unknown-linux-gnu'\n")?
     _ = readmit_page(target, read_toolchain, None, DriverCapabilityIntake.Selected)?
-    assert not load_toolchain_at(target)?.supports_plan_module_selection_digest
-    assert read(target.joinpath("identity-requests"))? == "4\n2\n"
+    selected = load_toolchain_at(target)?
+    assert not selected.supports_plan_module_selection_digest and not selected.supports_provider_body_count
+    assert read(target.joinpath("identity-requests"))? == "4\n4\n4\n2\n"
     baseline = admitted_identity(target)?
     write_identity_fixture(
         driver,
@@ -221,6 +373,21 @@ def driver_capability(digest: str, schema: str) -> JsonValue:
         {"schema": JsonValue.string(schema), "driver_sha256": JsonValue.string(digest), "plan_selection_profile": JsonValue.string(
             "incan.plan-module-selection-sha256/1",
         )},
+    )
+
+
+def library_local_capability(
+    digest: str, rows: str = "incan.library-local-compiled-body-rows/1",
+) -> JsonValue:
+    """Claim both supported profiles for the exact selected compiler binary."""
+    return JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.driver-capabilities/2"),
+            "driver_sha256": JsonValue.string(digest),
+            "plan_selection_profile": JsonValue.string("incan.plan-module-selection-sha256/1"),
+            "library_local_profile": JsonValue.string(rows),
+            "checker_profile": JsonValue.string("incan.checker-free-functions/21"),
+        },
     )
 
 
@@ -457,26 +624,30 @@ def verify_page_vectors(path: Path) -> Result[None, str]:
 
 
 def verify_installation_check(scratch: Path) -> Result[None, str]:
-    """Installation uses one ordinary run, validates its output and removes the temporary project on either outcome."""
+    """
+    Installation uses one ordinary run and then one ordinary test, validates their output and removes the temporary
+    project on either outcome.
+    """
     directory = scratch.joinpath("checked-installation")
     make_directory(directory)?
     oven = scratch.joinpath("installation-oven")
     calls = scratch.joinpath("installation-calls")
     mut script = "#!/bin/sh\n" + f"printf 'x' >> '{calls.0}'\n"
-    script += "[ \"$1\" = run ] && [ -f \"$2\" ] || exit 1\n"
     script += "[ -z \"${INCAN_STDLIB:-}\" ] || exit 1\n"
+    script += "[ \"$1\" = test ] && [ -f \"$2\" ] && printf '%s::test_greeting PASSED\\n' \"$2\" && exit 0\n"
+    script += "[ \"$1\" = run ] && [ -f \"$2\" ] || exit 1\n"
     script += "printf 'incan installation verified\\n'\n"
     write(oven, script)?
     make_executable(oven)?
     verify_runtime(oven.0, directory)?
-    assert read(calls)? == "x"
+    assert read(calls)? == "xx"
     write(oven, script + "exit 1\n")?
     make_executable(oven)?
     match verify_runtime(oven.0, directory):
         Ok(_) =>
             assert false, "installation accepted a failed runtime"
         Err(_) => pass
-    assert read(calls)? == "xx"
+    assert read(calls)? == "xxx"
     for path in scratch.iterdir().map_err((error) => error.message())?:
         assert not path.name().startswith(".installation-check-")
     return Ok(None)

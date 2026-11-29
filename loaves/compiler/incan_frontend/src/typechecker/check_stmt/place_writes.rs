@@ -43,7 +43,7 @@ impl TypeChecker {
     /// A closure reads each outer local it names as the value the local holds when the closure is constructed, so a
     /// change the closure makes through one would change the closure's own copy, which the local never sees. A
     /// caller-visible `mut` parameter, and a view into one, are refused as held by the closure instead (see
-    /// `note_param_change`).
+    /// `note_param_change`). A checked writable field alias may be reborrowed by a directly bound closure.
     pub(in crate::typechecker) fn refuse_change_through_closure_capture(
         &mut self,
         symbol_id: SymbolId,
@@ -51,6 +51,11 @@ impl TypeChecker {
         span: Span,
     ) -> bool {
         if !self.local_is_captured_by_closure(symbol_id) || self.reaches_caller_visible_param(name) {
+            return false;
+        }
+        if let Some(binding) = self.symbols.identity_of(symbol_id).cloned()
+            && self.note_inferred_field_capture_write(&binding, span)
+        {
             return false;
         }
         let error = errors::change_through_closure_capture(name, span);
@@ -78,9 +83,9 @@ impl TypeChecker {
     /// A binding is immutable unless declared `mut`, and that covers what it holds: a local declared by `let` or a
     /// first plain assignment, or a parameter not marked `mut`, gives no write access to its fields and elements. A
     /// local bound directly to a module static is an alias of the static's storage and writes through to it, and a
-    /// loop or pattern binding follows the place it binds, so neither is refused here. A change through a local a
-    /// closure captures is refused (see [`Self::refuse_change_through_closure_capture`]). `object` is the place whose
-    /// field or element is written.
+    /// loop or pattern binding follows the place it binds, so neither is refused here. A closure cannot change a
+    /// captured copy (see [`Self::refuse_change_through_closure_capture`]). `object` is the place whose field or
+    /// element is written.
     pub(in crate::typechecker) fn refuse_write_through_read_only_binding(
         &mut self,
         object: &Spanned<Expr>,
@@ -158,33 +163,13 @@ impl TypeChecker {
         match &obj_ty {
             ResolvedType::SelfType => {
                 if let Some(expected_ty) = self.trait_required_field_type(field, field_assign.target_span) {
-                    self.record_expr_type(field_assign.target_span, expected_ty.clone());
-                    let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-                    if !self.types_compatible(&value_ty, &expected_ty) {
-                        self.errors.push(errors::field_type_mismatch(
-                            field,
-                            &expected_ty.to_string(),
-                            &value_ty.to_string(),
-                            field_assign.value.span,
-                        ));
-                    }
-                    self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
+                    self.check_field_assignment_value(field_assign, expected_ty);
                 }
             }
             ResolvedType::Named(type_name) => {
                 match self.resolve_nominal_field_type(type_name, None, field, field_assign.target_span) {
                     Some(expected_ty) => {
-                        self.record_expr_type(field_assign.target_span, expected_ty.clone());
-                        let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-                        if !self.types_compatible(&value_ty, &expected_ty) {
-                            self.errors.push(errors::field_type_mismatch(
-                                field,
-                                &expected_ty.to_string(),
-                                &value_ty.to_string(),
-                                field_assign.value.span,
-                            ));
-                        }
-                        self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
+                        self.check_field_assignment_value(field_assign, expected_ty);
                     }
                     None => {
                         self.errors.push(errors::missing_field(type_name, field, span));
@@ -199,17 +184,7 @@ impl TypeChecker {
                     field_assign.target_span,
                 ) {
                     Some(expected_ty) => {
-                        self.record_expr_type(field_assign.target_span, expected_ty.clone());
-                        let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-                        if !self.types_compatible(&value_ty, &expected_ty) {
-                            self.errors.push(errors::field_type_mismatch(
-                                field,
-                                &expected_ty.to_string(),
-                                &value_ty.to_string(),
-                                field_assign.value.span,
-                            ));
-                        }
-                        self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
+                        self.check_field_assignment_value(field_assign, expected_ty);
                     }
                     None => {
                         self.errors.push(errors::missing_field(type_name, field, span));
@@ -222,17 +197,7 @@ impl TypeChecker {
             // would.
             ResolvedType::RustPath(path) => match self.rust_path_field_type(path, field, field_assign.target_span) {
                 Some(expected_ty) => {
-                    self.record_expr_type(field_assign.target_span, expected_ty.clone());
-                    let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
-                    if !self.types_compatible(&value_ty, &expected_ty) {
-                        self.errors.push(errors::field_type_mismatch(
-                            field,
-                            &expected_ty.to_string(),
-                            &value_ty.to_string(),
-                            field_assign.value.span,
-                        ));
-                    }
-                    self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
+                    self.check_field_assignment_value(field_assign, expected_ty);
                 }
                 None => {
                     self.errors
@@ -249,6 +214,22 @@ impl TypeChecker {
             }
         }
         self.note_iteration_field_replacement(&field_assign.object, field_assign.target_span);
+    }
+
+    /// Check an assigned field value against the field's checked type, recording the field's type at its target and
+    /// the value's destination type when they are compatible.
+    fn check_field_assignment_value(&mut self, field_assign: &FieldAssignmentStmt, expected_ty: ResolvedType) {
+        self.record_expr_type(field_assign.target_span, expected_ty.clone());
+        let value_ty = self.check_expr_with_expected(&field_assign.value, Some(&expected_ty));
+        if !self.types_compatible(&value_ty, &expected_ty) {
+            self.errors.push(errors::field_type_mismatch(
+                &field_assign.field,
+                &expected_ty.to_string(),
+                &value_ty.to_string(),
+                field_assign.value.span,
+            ));
+        }
+        self.record_value_destination_if_compatible(field_assign.value.span, &value_ty, &expected_ty);
     }
 
     /// Return the key and value types a list or dict index assignment writes through: `int` and the element type of a

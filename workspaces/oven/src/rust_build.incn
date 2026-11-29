@@ -3,19 +3,31 @@ The shared Rust build request: unit ordering, the externs and search directories
 toolchain's libraries, and rustc invocation.
 """
 
+from rust::std::env::consts import OS
 from rust::std::process import Command
+from std.environ import get_or
+from apple_sdk import sdk_paths, selected_sdk
+from compiler_facts import admit_fact, fact_identity
+from frozen_inputs import observation as admitted_observation
+from observation import file_metadata
 from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
+from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
 from intake import ManifestReader
 from loaf_local_graph import LocalFacet
+from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose
 from registry_units import RegistryUnits, is_dynamic_library
 from retained_readings import installed_digest
-from rust_target import compiler_sysroot, compiler_version, decoded, deployment_target, inherited_deployment_selection
+from rust_target import (
+    compiler_sysroot, compiler_version, decoded, deployment_target, host_triple,
+  inherited_deployment_selection, run_text,
+)
 from toolchain import NativeCrate, Toolchain, load_toolchain
+from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
 from rust_freshness import extern_paths
 from rust_manifest import RustFacet
@@ -40,6 +52,9 @@ pub model BuiltUnit:
     # other alias links the provider's Incan facade. Both empty for a provider without a Rust facet.
     pub native_crate: str = ""
     pub native_artifact: str = ""
+    # The shape member from the same immutable binding as this Incan facade's artifact.
+    pub provider_call_shapes: Option[FactFile] = None
+    pub provider_project: str = ""
 
 
 pub def facet_slot(facet: LocalFacet, profile: str) -> str:
@@ -110,7 +125,12 @@ pub model RustBuild:
     # Loaves to use in place of the Loaf of a package name, wherever the graph reaches it.
     pub substitutes: Dict[str, str] = {}
     # The Incan unit orchestrator supplies its compiler without a reverse module dependency.
-    pub incan_compiler: Option[(str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str, ManifestReader, bool) -> Result[i32, str]] = None
+    pub incan_compiler: Option[
+        (str, str, list[str], str, list[Tuple[str, str]], list[Tuple[str, str]], list[str], Toolchain, str,
+         ManifestReader, bool, Option[bool]) -> Result[PreparedUnitCompletion, str]
+    ] = None
+    # A requested Records proof collects successful provider work in this preparation only.
+    pub provider_body_work: Option[ProviderBodyWork] = None
     # The toolchain's own search directories. An Incan provider's native closure leaves them to the search index, so a
     # Rust facet, which rustc links directly, searches them beside the registry's.
     pub toolchain_search: list[str] = []
@@ -202,12 +222,148 @@ pub def rust_library_compiler_identity(kind: str, compiler: str, sdk: str) -> Re
     return linker_compiler_identity(compiler, sdk)
 
 
-pub def native_linker_fingerprint(rustc: str) -> Result[str, str]:
-    """Identify the compiler and SDK inputs of a final Rust executable or test link."""
-    compiler = Path(rustc).resolve().map_err((error) => f"cannot {error.message()}")?
-    native = native_compiler_fingerprint(compiler.0)?
-    return linker_compiler_identity(native, sdk_content_identity(compiler.parent().parent().0)?)
+pub model SelectedExecutableLink:
+    """Final-link arguments and the observed inputs that authorize executable reuse."""
 
+    pub environment: Dict[str, str]
+    pub identity: str
+    pub arguments: list[str] = []
+    pub inputs: list[str] = []
+    pub observations: Dict[str, str] = {}
+    pub refusal: str = ""
+
+    pub def require_current(self, name: str) -> Result[None, str]:
+        """Reject a changed link selection before viewing or publishing the binary."""
+        for path in self.observations.keys():
+            if link_input_stamp(Path(path))? != self.observations[path]:
+                return Err(f"Rust link input changed while building {name}: {path}")
+        return Ok(None)
+
+
+pub def select_executable_link(
+    request: RustBuild, environment: Dict[str, str], libraries: Option[ToolchainLibraries],
+) -> Result[SelectedExecutableLink, str]:
+    """
+    Bind the system Apple compiler driver and the linker it invokes to the existing rustc executable build.
+
+    Keep the ordinary invocation for an Apple link whose selected tools cannot be certified, without granting
+    permission to reuse that binary.
+    """
+    compiler = Path(request.rustc).resolve().map_err((error) => error.message())?
+    mut sysroot = compiler.parent().parent()
+    mut native = request.native_compiler
+    mut observed: Dict[str, str] = {}
+    if let Some(selected) = libraries:
+        sysroot = Path(selected.sysroot)
+        match selected.admitted_runtime:
+            Some(runtime) =>
+                native = fingerprint(["incan.admitted-rust-runtime/1", native, runtime.digest])?
+                observed[runtime.root] = selected.runtime_stamp
+            None =>
+                local_identity, stamps = selected.runtime_identity()?
+                native = fingerprint([native, local_identity])?
+                observed = stamps
+    mut link = select_platform_link(compiler.0, sysroot, environment, native)?
+    for path in observed.keys():
+        link.observations[path] = observed[path]
+    return Ok(link)
+
+
+def select_platform_link(
+    compiler: str, sysroot: Path, environment: Dict[str, str], native: str,
+) -> Result[SelectedExecutableLink, str]:
+    """Frame the effective platform link, including the SDK and tools chosen by the Apple system driver."""
+    if OS != "macos":
+        identity = linker_compiler_identity(native, sdk_content_identity(sysroot.0)?)?
+        return Ok(SelectedExecutableLink(environment=environment, identity=identity))
+    if host_triple(compiler)? != "aarch64-apple-darwin":
+        return Ok(unresolved_apple_link(environment, native, "the host linker is not admitted"))
+    return selected_apple_link(sysroot, environment, native)
+
+
+def selected_apple_link(
+    sysroot: Path, environment: Dict[str, str], native: str,
+) -> Result[SelectedExecutableLink, str]:
+    """Resolve the stock cc route with the same SDK rustc passes to the final link."""
+    for name in ["SDKROOT", "COMPILER_PATH", "LIBRARY_PATH", "GCC_EXEC_PREFIX", "CCC_OVERRIDE_OPTIONS"]:
+        if get_or(name, "") != "":
+            return Ok(unresolved_apple_link(environment, native, f"{name} requires a matched link selection"))
+    search = get_or("PATH", "").split(":")
+    if len([directory for directory in search if not directory.startswith("/")]) > 0:
+        return Ok(unresolved_apple_link(environment, native, "an absolute compiler search path is required"))
+    target_bin = sysroot.joinpath("lib/rustlib/aarch64-apple-darwin/bin").0
+    candidates = [Path(directory).joinpath("cc").0 for directory in [target_bin] + search]
+    mut observations = apple_link_observations(candidates + sdk_paths(sysroot.0)?)?
+    if first_executable(candidates)? != "/usr/bin/cc":
+        return Ok(unresolved_apple_link(environment, native, "cc does not select Apple's system driver"))
+    sdk = selected_sdk(sysroot.0)?
+    if sdk == "":
+        return Ok(unresolved_apple_link(environment, native, "the macOS SDK could not be selected"))
+    settings = [("SDKROOT", sdk)]
+    cc = run_text("/usr/bin/xcrun", ["--sdk", "macosx", "--find", "cc"], settings).unwrap_or("").strip()
+    if not cc.startswith("/") or first_executable([cc])? != cc:
+        return Ok(unresolved_apple_link(environment, native, "xcrun did not name an absolute compiler executable"))
+    observations[cc] = link_input_stamp(Path(cc))?
+    linker = run_text(cc, ["-print-prog-name=ld"], settings).unwrap_or("").strip()
+    if not linker.startswith("/") or first_executable([linker])? != linker:
+        return Ok(unresolved_apple_link(environment, native, "the compiler driver did not name its linker"))
+    sdk_settings = Path(sdk).joinpath("SDKSettings.json").0
+    inputs = [cc, linker, sdk_settings]
+    observations[linker] = link_input_stamp(Path(linker))?
+    identity = apple_link_identity(native, inputs)?
+    # rustc passes the selected SDK to its own linker child. Do not change what the Rust source sees.
+    link = SelectedExecutableLink(
+        environment=environment,
+        identity=identity,
+        arguments=["-C", f"linker={cc}", "-C", f"link-arg=--ld-path={linker}"],
+        inputs=inputs,
+        observations=observations,
+    )
+    link.require_current("Apple executable link")?
+    return Ok(link)
+
+
+def unresolved_apple_link(environment: Dict[str, str], native: str, reason: str) -> SelectedExecutableLink:
+    """Keep rustc's invocation for a local build when its downstream selection cannot be certified."""
+    return SelectedExecutableLink(
+        environment=environment, identity=native, refusal=f"unit identity refused: {reason}",
+    )
+
+
+def first_executable(paths: list[str]) -> Result[str, str]:
+    """Skip missing or non-executable cc entries when selecting the process Rust actually starts."""
+    for path in paths:
+        if let Some(info) = file_metadata(Path(path))?:
+            mode = info.mode
+            if mode // 4096 == 8 and ((mode // 64) % 2 == 1 or (mode // 8) % 2 == 1 or mode % 2 == 1):
+                return Ok(path)
+    return Ok("")
+
+
+def link_input_stamp(path: Path) -> Result[str, str]:
+    """Observe the generation of a path, including a candidate that is absent."""
+    if let Some(info) = file_metadata(path)?:
+        return Ok(info.stamp())
+    return Ok("absent")
+
+
+def apple_link_observations(paths: list[str]) -> Result[Dict[str, str], str]:
+    """Capture tool and SDK selectors before resolving the compiler driver and linker."""
+    mut observations: Dict[str, str] = {}
+    for path in paths:
+        if path not in observations:
+            observations[path] = link_input_stamp(Path(path))?
+    return Ok(observations)
+
+
+def apple_link_identity(native: str, paths: list[str]) -> Result[str, str]:
+    """Bind the ordered compiler, linker and SDK settings bytes independently of their paths."""
+    mut identities = ["incan.rust-final-link/1", native]
+    for path in paths:
+        input = Path(path)
+        admit_fact(input)?
+        identities.append(fact_identity(input)?)
+    return fingerprint(identities)
 
 pub def native_library_compiler_fingerprint(kind: str, rustc: str, compiler: str) -> Result[str, str]:
     """Read SDK identity only when a Rust library unit emits a linked dynamic library."""
@@ -418,27 +574,66 @@ pub model ToolchainLibraries:
     # The runpath directories, relative to a sysroot: `lib`, which holds `rustc_driver` beside the libraries it loads
     # itself, then `lib/rustlib/<host>/lib`, which holds the host's Rust standard libraries.
     pub directories: list[str]
-    # The building machine's sysroot: the link search root and the fallback for a binary without a `sysroot` link.
+    # The pinned sysroot supplies the link search root and the physical binding for an admitted view.
     pub sysroot: str
     # The loader's token for the binary's own directory, so `<origin>/../sysroot` is the `sysroot` link beside `bin`.
     pub origin: str
     # `INCAN_DRIVER_RUSTC_IDENTITY`, `_LIBRARY` (relative to the sysroot) and `_LIBRARY_DIGEST`: content, not location.
     pub environment: Dict[str, str]
 
+    pub admitted_runtime: Option[InstalledRuntime] = None
+    pub runtime_stamp: str = ""
 
-pub def toolchain_libraries(rustc: str) -> Result[ToolchainLibraries, str]:
+    pub def runtime_identity(self) -> Result[tuple[str, Dict[str, str]], str]:
+        """Bind the named libraries in both runtime search directories by content, keeping their stamps separate."""
+        # Directory stamps also detect additions, removals and replacements of the searched names.
+        mut observed: Dict[str, str] = {}
+        mut parts = ["incan.rust-runtime-libraries/1"]
+        for relative in self.directories:
+            directory = Path(self.sysroot).joinpath(relative)
+            observed[directory.0] = link_input_stamp(directory)?
+            entries = directory.iterdir().map_err((error) => f"{directory.0}: {error.message()}")?
+            for name in sorted([entry.name() for entry in entries if runtime_library(entry.name())]):
+                library = directory.joinpath(name)
+                stamp = link_input_stamp(library)?
+                if let Some(admitted) = admitted_observation(library):
+                    if stamp != admitted:
+                        return Err(f"Rust runtime library changed after toolchain admission: {library.0}")
+                observed[library.0] = stamp
+                parts.extend([f"{relative}/{name}", installed_digest(library)?])
+        return Ok((fingerprint(parts)?, observed))
+
+
+def runtime_library(name: str) -> bool:
+    """Recognize shared Rust libraries, including versioned ELF sonames."""
+    return is_dynamic_library(name) or (name.startswith("lib") and ".so." in name)
+
+
+def admitted_runtime_root(rustc: str, runtime: InstalledRuntime) -> Result[Tuple[str, str], str]:
+    """Verify the compiler's runtime and record the root generation used for library lookup."""
+    root = Path(runtime.root)
+    selected = Path(rustc).resolve().map_err((error) => error.message())?
+    if selected.0 != root.joinpath("bin/rustc").0:
+        return Err(f"Rust compiler {selected.0} differs from its admitted runtime root {runtime.root}")
+    stamp = link_input_stamp(root)?
+    return Ok((runtime.root, stamp))
+
+
+pub def toolchain_libraries(rustc: str, runtime: Option[InstalledRuntime] = None) -> Result[ToolchainLibraries, str]:
     """
     The pinned toolchain's one `rustc_driver` library (in `lib`) and its identity.
 
-    1. Ask the pinned rustc for its sysroot and host.
+    1. Use the admitted runtime root, or ask the bootstrap compiler for its own, and read the compiler host.
     2. The toolchain's `lib` holds exactly one `rustc_driver`. The rustc-dev component keeps a byte-identical copy in
        `lib/rustlib/<host>/lib`, but only the copy in `lib` finds the libraries it loads itself, such as a Linux
        toolchain's shared LLVM: an ELF loader resolves a library's dependencies through that library's own runpath.
     3. Its identity is the compiler's version output and the digest of the library's bytes, which the home hashes once
        per library generation (see `retained_readings`).
     """
-    # 1. The sysroot and host triple are the pinned compiler's own, so the library found is the one it was built with.
-    sysroot = compiler_sysroot(rustc)?
+    # 1. Check that the compiler belongs to the same runtime whose libraries the binary will load.
+    sysroot, runtime_stamp = match runtime:
+        None => (compiler_sysroot(rustc)?, "")
+        Some(admitted) => admitted_runtime_root(rustc, admitted)?
     compiler = compiler_version(rustc)?
     mut host = ""
     for line in compiler.split("\n"):
@@ -468,6 +663,8 @@ pub def toolchain_libraries(rustc: str) -> Result[ToolchainLibraries, str]:
             sysroot=sysroot,
             origin=origin,
             environment=environment,
+            admitted_runtime=runtime,
+            runtime_stamp=runtime_stamp,
         ),
     )
 

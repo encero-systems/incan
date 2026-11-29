@@ -34,22 +34,14 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
             vec![Scalar::Generator(Leaf::of(leaf), *depth)],
             Scalar::List(Leaf::of(leaf), depth + 1),
         )),
-        CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
-        CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
-        CalleeKind::CallBorrowingClosure(signature) => {
-            // The same call through the shared view of an environment that holds a borrowed reference.
-            let (mut inputs, result) = closure_call_signature(function, signature, false)?;
-            inputs[0] = Scalar::BorrowingClosureRef(signature.iter().map(scalar).collect());
-            Ok((inputs, result))
-        }
-        CalleeKind::CloneClosure(signature) => closure_clone_signature(function, signature),
-        CalleeKind::ClosureBody(name, count) | CalleeKind::ClosureBodyOnce(name, count) => {
-            lifted_closure_signature(plan, function, callee, name, *count)
-        }
-        CalleeKind::SharedCallableBody(signature) => Ok((
-            vec![Scalar::Closure(signature.iter().map(scalar).collect())],
-            Scalar::SharedCallable(signature.iter().map(scalar).collect()),
-        )),
+        CalleeKind::CallClosure(_)
+        | CalleeKind::CallClosureOnce(_)
+        | CalleeKind::CallBorrowingClosure(_)
+        | CalleeKind::CallExclusiveClosure(_)
+        | CalleeKind::CloneClosure(_)
+        | CalleeKind::ClosureBody(..)
+        | CalleeKind::ClosureBodyOnce(..)
+        | CalleeKind::SharedCallableBody(_) => callable_signature(plan, function, callee),
         CalleeKind::Value(value) => {
             let mut signature = match operand(plan, function, value)? {
                 Scalar::FunctionPointer(signature) | Scalar::FunctionItem(_, signature) => signature,
@@ -60,6 +52,42 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
                 .ok_or_else(|| invalid(function, "local callable has no result type"))?;
             Ok((signature, result))
         }
+        CalleeKind::FieldMetadata(owner, info) => {
+            Ok((Vec::new(), scalar(&crate::field_metadata::result(plan, *owner, *info)?)))
+        }
+        CalleeKind::StaticLoad(_)
+        | CalleeKind::StaticStore(_)
+        | CalleeKind::StaticForce(_)
+        | CalleeKind::ModuleInitialized(_)
+        | CalleeKind::ModuleComplete(_)
+        | CalleeKind::StaticMethod(..)
+        | CalleeKind::LinkedStaticMethod(..) => static_callee_signature(plan, function, callee),
+        CalleeKind::Planned(name) => planned_function_signature(plan, name),
+        CalleeKind::CloneEnum(index, name) => clone_enum_signature(plan, *index, name),
+        CalleeKind::CloneModel(index, name) => {
+            let declaration = model(plan, *index).ok_or_else(|| PlanError::UnknownCallee(name.clone()))?;
+            if declaration.name != *name {
+                return Err(PlanError::UnknownCallee(name.clone()));
+            }
+            Ok((vec![Scalar::ModelRef(*index)], Scalar::Model(*index)))
+        }
+        CalleeKind::FutureMethod(..) => Err(invalid(
+            function,
+            "unsupported SDK method future outside its boxing shim",
+        )),
+        CalleeKind::Foreign(declaration) => foreign_callee_signature(function, declaration),
+        CalleeKind::External(path) | CalleeKind::Instantiated(path, _) => external_callee_signature(plan, callee, path),
+    }
+}
+
+/// A static cell's load, store or forcing, its module's completion markers, and a computed or linked static's method:
+/// each takes the cell's or method's declared types, and a module marker requires the module's first computed cell.
+fn static_callee_signature(
+    plan: &Plan,
+    function: &Function,
+    callee: &Callee,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    match &callee.kind {
         CalleeKind::StaticLoad(slot) => Ok((Vec::new(), scalar(&crate::statics::cell(plan, *slot)?.ty))),
         CalleeKind::StaticStore(slot) => Ok((vec![scalar(&crate::statics::cell(plan, *slot)?.ty)], Scalar::Unit)),
         CalleeKind::StaticForce(slot) => {
@@ -76,9 +104,6 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
                 Scalar::Unit
             };
             Ok((Vec::new(), result))
-        }
-        CalleeKind::FieldMetadata(owner, info) => {
-            Ok((Vec::new(), scalar(&crate::field_metadata::result(plan, *owner, *info)?)))
         }
         CalleeKind::StaticMethod(slot, name) => {
             let method = crate::statics::method_target(plan, *slot, name)?;
@@ -104,35 +129,55 @@ pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Re
                 scalar(&method.return_type),
             ))
         }
-        CalleeKind::Planned(name) => planned_function_signature(plan, name),
-        CalleeKind::CloneEnum(index, name) => clone_enum_signature(plan, *index, name),
-        CalleeKind::CloneModel(index, name) => {
-            let declaration = model(plan, *index).ok_or_else(|| PlanError::UnknownCallee(name.clone()))?;
-            if declaration.name != *name {
-                return Err(PlanError::UnknownCallee(name.clone()));
-            }
-            Ok((vec![Scalar::ModelRef(*index)], Scalar::Model(*index)))
-        }
-        CalleeKind::FutureMethod(..) => Err(invalid(
-            function,
-            "unsupported SDK method future outside its boxing shim",
-        )),
-        CalleeKind::Foreign(declaration) => {
-            if !identifier(&declaration.name)
-                || declaration.symbol.is_empty()
-                || declaration.library.is_empty()
-                || declaration.symbol.contains('\0')
-                || declaration.library.contains('\0')
-            {
-                return Err(invalid(function, "invalid verified foreign declaration"));
-            }
-            Ok((
-                declaration.parameters.iter().map(scalar).collect(),
-                scalar(&declaration.return_type),
-            ))
-        }
-        CalleeKind::External(path) | CalleeKind::Instantiated(path, _) => external_callee_signature(plan, callee, path),
+        _ => Err(invalid(function, "callee is not a static cell operation")),
     }
+}
+
+/// Require the exact callable receiver and its packed argument tuple, or the constructor's capture parameters.
+fn callable_signature(plan: &Plan, function: &Function, callee: &Callee) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    match &callee.kind {
+        CalleeKind::CallClosure(signature) => closure_call_signature(function, signature, false),
+        CalleeKind::CallClosureOnce(signature) => closure_call_signature(function, signature, true),
+        CalleeKind::CallBorrowingClosure(signature) | CalleeKind::CallExclusiveClosure(signature) => {
+            let (mut inputs, result) = closure_call_signature(function, signature, false)?;
+            let receiver = signature.iter().map(scalar).collect();
+            inputs[0] = if matches!(&callee.kind, CalleeKind::CallExclusiveClosure(_)) {
+                Scalar::ExclusiveClosureRef(receiver)
+            } else {
+                Scalar::BorrowingClosureRef(receiver)
+            };
+            Ok((inputs, result))
+        }
+        CalleeKind::CloneClosure(signature) => closure_clone_signature(function, signature),
+        CalleeKind::ClosureBody(name, count) | CalleeKind::ClosureBodyOnce(name, count) => {
+            lifted_closure_signature(plan, function, callee, name, *count)
+        }
+        CalleeKind::SharedCallableBody(signature) => Ok((
+            vec![Scalar::Closure(signature.iter().map(scalar).collect())],
+            Scalar::SharedCallable(signature.iter().map(scalar).collect()),
+        )),
+        _ => Err(invalid(function, "expected a closure callee")),
+    }
+}
+
+/// A verified foreign declaration names an identifier, a nonempty symbol and library without interior NUL bytes, and
+/// takes its declared native types.
+fn foreign_callee_signature(
+    function: &Function,
+    declaration: &crate::plan::ForeignFunction,
+) -> Result<(Vec<Scalar>, Scalar), PlanError> {
+    if !identifier(&declaration.name)
+        || declaration.symbol.is_empty()
+        || declaration.library.is_empty()
+        || declaration.symbol.contains('\0')
+        || declaration.library.contains('\0')
+    {
+        return Err(invalid(function, "invalid verified foreign declaration"));
+    }
+    Ok((
+        declaration.parameters.iter().map(scalar).collect(),
+        scalar(&declaration.return_type),
+    ))
 }
 
 /// Require the exact enum declaration and its checked Clone derive before admitting the borrowed clone call.
@@ -283,6 +328,8 @@ pub(super) fn lifted_closure_signature(
         Scalar::NativeClosure(object, *send, *sync)
     } else if let PlanType::BorrowingClosure(_) = &function.return_type {
         Scalar::BorrowingClosure(object)
+    } else if matches!(&function.return_type, PlanType::ExclusiveClosure(_)) {
+        Scalar::ExclusiveClosure(object)
     } else {
         Scalar::Closure(object)
     };

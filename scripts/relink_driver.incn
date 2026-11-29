@@ -13,8 +13,9 @@ from rust::std::time import Instant
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
-from std.hash import file_digest
+from std.hash import sha256
 from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
 from check_support import write_stderr
 from native_build import (
     NativeContext,
@@ -27,9 +28,11 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
-from release_support import TOOLCHAIN_DIRECTORY
+from release_support import TOOLCHAIN_DIRECTORY, digest
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
+const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
+const RUST_SYSROOT: str = "sysroot"
 
 
 pub model Relink:
@@ -42,6 +45,8 @@ pub model Relink:
     pub stdlib: str
     pub profile: str
     pub log: Path
+    # A release directs the ordinary build child's native timings to its retained trace.
+    pub trace_directory: str = ""
     # Re-admit each home whose installation this relink rewrites. Release production re-admits through its own
     # helper, so only a standalone relink asks its builder.
     pub readmit: bool = false
@@ -51,6 +56,14 @@ pub model Relink:
     # The home that builds the support helper before the driver changes; a relinked home's own shipped standard Loaves
     # may come from another compiler, so a lane names the pristine bundle home it copied.
     pub helper_home: str = ""
+
+
+pub model DriverBuild:
+    """The executable and development companion selected by one ordinary driver build."""
+
+    pub executable: Path
+    pub companion: Path
+    pub compiler_home: Path
 
 
 def main() -> None:
@@ -101,8 +114,8 @@ def options() -> Result[Relink, str]:
     )
 
 
-pub def run(relink: Relink) -> Result[None, str]:
-    """Build the driver against a compiler home bound to the installation, then install it unless asked not to."""
+pub def run(relink: Relink) -> Result[DriverBuild, str]:
+    """Build and install one selected driver and linker pair, then return both producer views."""
     started = Instant.now()
     toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
     sysroot = absolute(manifest_text(read_manifest(toolchain)?, "sysroot")?, toolchain.0)
@@ -114,20 +127,17 @@ pub def run(relink: Relink) -> Result[None, str]:
     # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
     refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
     prepared = started.elapsed().as_secs_f64()
-    build_driver(relink, sysroot, compiler_home, relink.log)?
+    built = build_driver(relink, sysroot, compiler_home, relink.log)?
     compiled = started.elapsed().as_secs_f64()
-    built = relink.repo.joinpath(f"{DRIVER_LOAF}/target/incan/rust/{relink.profile}/bin/incan-rustc-driver")
-    if not built.is_file():
-        return Err(f"missing {relink.profile} driver: {built.0}")
-    println(f"{relink.profile} driver built: {built.0}")
+    println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
-        return Ok(None)
-    driver, removed = install_driver(toolchain, built, sysroot)?
+        return Ok(built)
+    driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi)?
     println(f"{relink.profile} driver installed: {driver.0}")
     if relink.readmit:
-        # Both homes select the new driver now, and the records of the files it replaced retire with them.
-        readmit(relink.builder, relink.toolchain_home, removed)?
-        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, removed, true)?
+        # The refreshed homes select the new generation. A retained reader can still use the prior pair.
+        readmit(relink.builder, relink.toolchain_home, [])?
+        refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], true)?
     if let Some(built_helper) = helper:
         rebuild_standard(standard_context(relink)?, built_helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
@@ -140,9 +150,10 @@ pub def run(relink: Relink) -> Result[None, str]:
         refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
     ended = started.elapsed().as_secs_f64()
     report_relink_timing(
+        relink.trace_directory,
         [("setup", prepared), ("compilation", compiled - prepared), ("install", ended - compiled), ("total", ended)],
     )
-    return Ok(None)
+    return Ok(built)
 
 
 pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
@@ -206,10 +217,12 @@ pub def withdraw_installed_providers(home: Path) -> Result[None, str]:
     return replace_text(toolchain.joinpath("toolchain.json"), text)
 
 
-pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Result[bool, str]:
+pub def prepare_compiler_home(
+    installed_home: Path, compiler_home: Path, track_readmission: bool = false,
+) -> Result[bool, str]:
     """
-    Bind a compiler home to the installation's exact native support generation, and report whether its manifest
-    changed.
+    Bind a compiler home to the installation's exact native support generation and report a placement or manifest
+    change. When the caller will re-admit it, leave a pending marker until admission succeeds.
 
     Installed producers are validated against current source by Oven. Removing a shared root would rebake a second code
     generation variant while the runtime and standard Loaves still require the installed producer's exact bytes.
@@ -226,12 +239,23 @@ pub def prepare_compiler_home(installed_home: Path, compiler_home: Path) -> Resu
     destination.mkdir(true, true).map_err((error) => error.message())?
     # Loaf facts name native artifacts under `native/` and the registry closure names units under `registry/`, both
     # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
+    nested = compiler.parent().0 == installed.0
     for tree in ["loaves", "native", "registry"]:
-        share_tree(selected, destination, tree)?
-    text = compiler_manifest(read_manifest(selected)?, selected.0)?
+        spelling = match nested:
+            true => Some(Path(f"../../../{TOOLCHAIN_DIRECTORY}/{tree}"))
+            false => None
+        _ = share_tree(selected.joinpath(tree), destination.joinpath(tree), spelling)?
+    manifest = read_manifest(selected)?
+    pending = match track_readmission:
+        true => Some(readmission_marker(compiler))
+        false => None
+    selected_sysroot = manifest_text(manifest, "sysroot")?
+    sysroot, runtime_changed = bind_runtime_sysroot(selected, destination, selected_sysroot, pending)?
+    text = compiler_manifest(manifest, selected.0, sysroot)?
     target = destination.joinpath("toolchain.json")
     if target.is_file() and read_text(target)? == text:
-        return Ok(false)
+        return Ok(runtime_changed)
+    request_readmission(pending)?
     replace_text(target, text)?
     return Ok(true)
 
@@ -243,31 +267,94 @@ pub def refresh_compiler_home(
     removed: list[str],
     admit: bool,
 ) -> Result[None, str]:
-    """Bind the compiler home to the installed manifest and re-admit it exactly when that manifest changed."""
-    if prepare_compiler_home(installed_home, compiler_home)? and admit:
+    """Bind the compiler home and complete any readmission its new placement or manifest requires."""
+    _ = prepare_compiler_home(installed_home, compiler_home, admit)?
+    pending = readmission_marker(compiler_home)
+    if admit and pending.is_file():
         readmit(builder, compiler_home, removed)?
+        pending.unlink().map_err((error) => error.message())?
     return Ok(None)
 
 
-def share_tree(selected: Path, destination: Path, tree: str) -> Result[None, str]:
-    """Link one installed tree into the compiler home, refusing a home that already selects another."""
-    source = selected.joinpath(tree)
+def readmission_marker(home: Path) -> Path:
+    """Name the compiler home's own record of a pending admission, outside the installation it selects."""
+    return home.joinpath(".compiler-readmission-pending")
+
+
+def request_readmission(pending: Option[Path]) -> Result[None, str]:
+    """Record pending admission before changing the live alias or manifest, so a failed command can be retried."""
+    if let Some(marker) = pending:
+        if not marker.is_file():
+            replace_text(marker, "compiler installation changed\n")?
+    return Ok(None)
+
+
+def share_tree(
+    source: Path, link: Path, spelling: Option[Path] = None, pending: Option[Path] = None,
+) -> Result[bool, str]:
+    """Report a newly shared installed tree and refuse a derived home that already selects another."""
     if not source.exists():
-        return Ok(None)
-    link = destination.joinpath(tree)
+        return Ok(false)
     if link.is_symlink() or link.exists():
         current = link.resolve().map_err((error) => error.message())?
         wanted = source.resolve().map_err((error) => error.message())?
         if not link.is_symlink() or current.0 != wanted.0:
-            return Err(f"compiler home already selects another {tree} tree: {link.0}")
-        return Ok(None)
-    return link.symlink_to(source).map_err((error) => error.message())
+            return Err(f"derived home already selects another {link.name()} tree: {link.0}")
+        return Ok(false)
+    request_readmission(pending)?
+    link.symlink_to(spelling.unwrap_or(source)).map_err((error) => error.message())?
+    return Ok(true)
 
 
-def compiler_manifest(manifest: JsonValue, base: str) -> Result[str, str]:
+def bind_runtime_sysroot(
+    source: Path, destination: Path, sysroot: str, pending: Option[Path],
+) -> Result[tuple[str, bool], str]:
     """
-    The installed manifest as the compiler home selects it: every artifact path absolute, except the registry of an
-    installed toolchain, which stays relative and so resolves through the compiler home's own `registry` link.
+    Keep a self-owned sysroot alias local to the destination installation so ordinary admission can bind its scope.
+    Explicitly configured absolute paths keep their original selection.
+    """
+    alias = source.joinpath(RUST_SYSROOT)
+    if sysroot != RUST_SYSROOT or not alias.is_symlink():
+        return Ok((absolute(sysroot, source.0), false))
+    root = alias.resolve().map_err((error) => error.message())?
+    source_home = source.parent().parent()
+    destination_home = destination.parent().parent()
+    local = source_home.joinpath(LOCAL_RUNTIME_CACHE)
+    mut cache_changed = false
+    # A local retained generation is recognized through the destination's installed-rust cache link. Release
+    # generations already carry a shared release-rust location and need only the sibling sysroot alias.
+    if local.is_dir() and root.parent().parent().0 == local.resolve().map_err((error) => error.message())?.0:
+        link = destination_home.joinpath(LOCAL_RUNTIME_CACHE)
+        link.parent().mkdir(true, true).map_err((error) => error.message())?
+        spelling = match destination_home.parent().0 == source_home.0:
+            true => Some(Path(f"../../{LOCAL_RUNTIME_CACHE}"))
+            false => None
+        cache_changed = share_tree(local, link, spelling, pending)?
+    changed = replace_runtime_alias(destination.joinpath(RUST_SYSROOT), root, pending)?
+    return Ok((RUST_SYSROOT, cache_changed or changed))
+
+
+def replace_runtime_alias(link: Path, root: Path, pending: Option[Path]) -> Result[bool, str]:
+    """Select one physical runtime with a same-filesystem rename while keeping all generation directories intact."""
+    if link.is_symlink():
+        if link.exists() and link.resolve().map_err((error) => error.message())?.0 == root.0:
+            return Ok(false)
+    elif link.exists():
+        return Err(f"runtime alias would replace a non-symlink: {link.0}")
+    request_readmission(pending)?
+    # The staging directory is a child of the link's directory, so move publishes the symlink by rename.
+    location = Some(link.parent())
+    temporary = TemporaryDirectory.try_new_with("sysroot-", "", location).map_err((error) => error.message())?
+    staged = temporary.path().joinpath(RUST_SYSROOT)
+    staged.symlink_to(root).map_err((error) => error.message())?
+    _ = staged.move(link).map_err((error) => error.message())?
+    return Ok(true)
+
+
+def compiler_manifest(manifest: JsonValue, base: str, sysroot: str) -> Result[str, str]:
+    """
+    Compiler home artifact paths are absolute except a locally bound sysroot and an installed toolchain's registry.
+    The latter stays relative so it resolves through the compiler home's own `registry` link.
 
     The compiler home admits each registry artifact where its manifest names the closure, and its builds must read it
     there:
@@ -276,9 +363,9 @@ def compiler_manifest(manifest: JsonValue, base: str) -> Result[str, str]:
       registry artifacts relative to the toolchain directory that selects them, so the compiler home's builds read them
       through its link, and the closure and selection are named there too.
     - A release's candidate home names another producer's selection outside `registry/`. Its Loaves are built in the
-      candidate home and name registry artifacts in the candidate's toolchain directory, so every path stays absolute.
+      candidate home and name registry artifacts in the candidate's toolchain directory, so these paths stay absolute.
     """
-    mut fields = absolute_fields(manifest, base)?
+    mut fields = absolute_fields(manifest, base, Some(sysroot))?
     units = registry_text(manifest, "registry_units")
     lock = registry_text(manifest, "registry_lock")
     if units.startswith("registry/") and (lock == "" or lock.startswith("registry/")):
@@ -319,16 +406,29 @@ def registry_text(manifest: JsonValue, key: str) -> str:
         None => return ""
 
 
-pub def absolute_manifest(manifest: JsonValue, base: str) -> Result[str, str]:
-    """The installed manifest with every artifact path absolute, so a compiler home reads the installed files."""
-    return JsonValue.object(absolute_fields(manifest, base)?).to_pretty_json().map_err((error) => error.message())
+pub def release_seed_manifest(manifest: JsonValue, seed: Path, candidate: Path) -> Result[str, str]:
+    """Bind the candidate's runtime selection before preparing the seed artifact paths for its manifest."""
+    sysroot, _ = bind_runtime_sysroot(seed, candidate, manifest_text(manifest, "sysroot")?, None)?
+    if sysroot != RUST_SYSROOT:
+        # Keep the release's convenience alias for a configured absolute seed path.
+        candidate.joinpath(RUST_SYSROOT).symlink_to(Path(sysroot)).map_err((error) => error.message())?
+    return absolute_manifest(manifest, seed.0, Some(sysroot))
 
 
-def absolute_fields(manifest: JsonValue, base: str) -> Result[Dict[str, JsonValue], str]:
-    """The installed manifest's fields with every artifact path absolute against `base`."""
+pub def absolute_manifest(manifest: JsonValue, base: str, sysroot: Option[str] = None) -> Result[str, str]:
+    """Make installed artifact paths absolute and keep an explicitly bound destination sysroot."""
+    fields = absolute_fields(manifest, base, sysroot)?
+    return JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())
+
+
+def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Result[Dict[str, JsonValue], str]:
+    """The installed manifest's fields made absolute against `base`, with any locally bound sysroot preserved."""
     mut fields = manifest.expect_object().map_err((error) => error.message())?
-    for key in ["driver", "sysroot"]:
-        fields[key] = JsonValue.string(absolute(manifest_text(manifest, key)?, base))
+    fields["driver"] = JsonValue.string(absolute(manifest_text(manifest, "driver")?, base))
+    selected_sysroot = match sysroot:
+        Some(bound) => bound
+        None => absolute(manifest_text(manifest, "sysroot")?, base)
+    fields["sysroot"] = JsonValue.string(selected_sysroot)
     for key in ["rust_abi", "search"]:
         paths = manifest_list(manifest, key)?
         fields[key] = JsonValue.array([JsonValue.string(absolute(path, base)) for path in paths])
@@ -355,19 +455,23 @@ def absolute_fields(manifest: JsonValue, base: str) -> Result[Dict[str, JsonValu
     return Ok(fields)
 
 
-def build_driver(relink: Relink, sysroot: str, compiler_home: Path, log: Path) -> Result[None, str]:
+def build_driver(relink: Relink, sysroot: str, compiler_home: Path, log: Path) -> Result[DriverBuild, str]:
     """Build the driver with Oven against the compiler home, keeping the full build output in `log`."""
     log.parent().mkdir(true, true).map_err((error) => error.message())?
     mut command = Command.new(relink.builder)
     command.current_dir(relink.repo.0).arg("build").arg(str(DRIVER_LOAF)).arg("--profile").arg(relink.profile)
     command.env("OVEN_TRACE", "-").env("RUSTC", f"{sysroot}/bin/rustc")
     command.env("INCAN_STDLIB", relink.stdlib).env("INCAN_HOME", compiler_home.0)
+    command.env("OVEN_ENGINE_BINARY", relink.builder)
+    if relink.trace_directory != "":
+        command.env("INCAN_ENGINE_TRACE", relink.trace_directory).env("INCAN_NATIVE_TIMING", "1")
+        command.env("INCAN_ENGINE_REQUEST", "release-driver-build")
     output = command.output().map_err((error) => f"cannot run {relink.builder}: {error.to_string()}")?
     stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
     replace_text(log, stdout + stderr)?
     if output.status.success():
-        return Ok(None)
+        return selected_driver_build(stdout, compiler_home).map_err((error) => f"{error}; log: {log.0}")
     lines = (stdout + stderr).split("\n")
     mut first = 0
     if len(lines) > 40:
@@ -376,33 +480,50 @@ def build_driver(relink: Relink, sysroot: str, compiler_home: Path, log: Path) -
     return Err(f"driver build failed; log: {log.0}")
 
 
-pub def install_driver(toolchain: Path, built: Path, sysroot: str) -> Result[tuple[Path, list[str]], str]:
-    """
-    Install the driver under its content digest with its standard Rust ABI cache, point the manifest at both, and
-    remove the driver and cache that the manifest named before when an earlier relink installed them. Returns the
-    installed driver and the files removed.
+pub def selected_driver_build(output: str, compiler_home: Path = Path("")) -> Result[DriverBuild, str]:
+    """Read the driver and linker paths the ordinary Rust build reports for this invocation."""
+    binaries = [Path(line[8:]) for line in output.split("\n") if line.startswith("binary: ")]
+    drivers = [path for path in binaries if path.name() == "incan-rustc-driver"]
+    linkers = [path for path in binaries if path.name() == "incan-link"]
+    if len(drivers) != 1 or len(linkers) != 1:
+        return Err("driver build must report one incan-rustc-driver and one incan-link")
+    for binary in [drivers[0], linkers[0]]:
+        if not binary.is_file():
+            return Err(f"driver build reported a missing binary: {binary.0}")
+    return Ok(DriverBuild(executable=drivers[0], companion=linkers[0], compiler_home=compiler_home))
 
-    The development linker built beside the driver is installed beside it under the driver's digest, where the driver
-    looks for it; the linker an earlier driver shipped goes with that driver.
+
+pub def install_driver(
+    toolchain: Path, built: Path, companion: Path, sysroot: str, extract_abi: (Path, str, Path) -> Result[None, str],
+) -> Result[Path, str]:
     """
+    Materialize one immutable driver generation before selecting it in the toolchain manifest.
+
+    A new development linker makes a new generation, including when the driver bytes agree. Select ABI bytes
+    extracted from the current sysroot before changing the manifest. Earlier selected outputs stay reachable.
+    """
+    manifest_path = toolchain.joinpath("toolchain.json")
+    original = read_text(manifest_path)?
+    manifest = JsonValue.parse(original).map_err((error) => f"{manifest_path.0}: {error.message()}")?
+    driver_digest = digest(built)?
+    if not companion.is_file():
+        return Err(f"driver and development linker generation needs a built companion: {companion.0}")
+    companion_digest = digest(companion)?
+    suffix = paired_driver_suffix(driver_digest, companion_digest)
+    driver = toolchain.joinpath(f"bin/incan-rustc-driver-{suffix}")
+    linker = toolchain.joinpath(f"bin/incan-link-{suffix}")
+    driver_present = installed_pair_member(driver, driver_digest)?
+    linker_present = installed_pair_member(linker, companion_digest)?
+    if driver_present and not linker_present:
+        return Err(f"driver and development linker generation is missing an installed companion: {linker.0}")
     toolchain.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("rust-abi").mkdir(true, true).map_err((error) => error.message())?
-    digest = hexlify(file_digest(built, "sha256").map_err((error) => error.message())?)
-    driver = toolchain.joinpath(f"bin/incan-rustc-driver-{digest[:12]}")
-    if not driver.is_file():
-        _ = built.copy(driver, true, true).map_err((error) => error.message())?
-    built_linker = built.parent().joinpath("incan-link")
-    linker = toolchain.joinpath(f"bin/incan-link-{digest[:12]}")
-    if built_linker.is_file() and not linker.is_file():
-        _ = built_linker.copy(linker, true, true).map_err((error) => error.message())?
-    abi = toolchain.joinpath(f"rust-abi/std-{driver.name()}.rustabi")
-    if not abi.is_file():
-        standard_abi(driver, sysroot, abi)?
-    manifest = read_manifest(toolchain)?
-    mut replaced = [manifest_text(manifest, "driver")?]
-    for cache in manifest_list(manifest, "rust_abi")?:
-        replaced.append(cache)
-    # Both are named from the toolchain, as an installed manifest names them, so a copied or moved home stays whole.
+    # Complete the companion first so an interrupted placement cannot leave a published driver without it.
+    if not linker_present:
+        place_pair_member(companion, linker, companion_digest)?
+    if not driver_present:
+        place_pair_member(built, driver, driver_digest)?
+    abi = publish_standard_abi(toolchain.joinpath("rust-abi"), driver, sysroot, extract_abi)?
+    # Manifest paths stay relative so a copied or moved home still selects both installed siblings.
     mut fields = manifest.expect_object().map_err((error) => error.message())?
     fields["driver"] = JsonValue.string(f"bin/{driver.name()}")
     fields["rust_abi"] = JsonValue.array([JsonValue.string(f"rust-abi/{abi.name()}")])
@@ -423,55 +544,73 @@ pub def install_driver(toolchain: Path, built: Path, sysroot: str) -> Result[tup
     for key in fields.keys():
         if key != "compiler_records":
             retained[key] = fields[key]
-    replace_text(
-        toolchain.joinpath("toolchain.json"),
-        JsonValue.object(retained).to_pretty_json().map_err((error) => error.message())?,
-    )?
-    mut removed: list[str] = []
-    for previous in replaced:
-        earlier = Path(absolute(previous, toolchain.0))
-        if remove_earlier_output(toolchain, earlier, [driver.0, abi.0])?:
-            removed.append(earlier.0)
-            remove_earlier_linker(toolchain, earlier, linker)?
-    return Ok((driver, removed))
+    selected = JsonValue.object(retained).to_pretty_json().map_err((error) => error.message())?
+    if selected != original:
+        replace_text(manifest_path, selected)?
+    return Ok(driver)
 
 
-def remove_earlier_linker(toolchain: Path, driver: Path, current: Path) -> Result[None, str]:
-    """Remove the development linker a removed relink driver shipped beside it, never the one just installed."""
-    prefix = "incan-rustc-driver-"
-    if driver.parent().0 != toolchain.joinpath("bin").0 or not driver.name().startswith(prefix):
-        return Ok(None)
-    earlier = driver.parent().joinpath("incan-link-" + driver.name()[len(prefix):])
-    if earlier.0 != current.0 and earlier.is_file():
-        earlier.unlink().map_err((error) => error.message())?
-    return Ok(None)
+pub def paired_driver_suffix(driver_digest: str, companion_digest: str) -> str:
+    """Name the selected driver and companion from their complete byte identities."""
+    return hexlify(sha256.digest(f"incan.relink-pair/1\n{driver_digest}\n{companion_digest}".encode("utf-8")))[:12]
+
+
+def installed_pair_member(path: Path, expected: str) -> Result[bool, str]:
+    """Recognize an existing generation member only when its full content identity matches."""
+    if not path.exists() and not path.is_symlink():
+        return Ok(false)
+    if path.is_symlink() or not path.is_file() or digest(path)? != expected:
+        return Err(f"driver and development linker generation conflicts with installed file: {path.0}")
+    return Ok(true)
+
+
+def place_pair_member(source: Path, destination: Path, expected: str) -> Result[None, str]:
+    """Copy and verify in private, then create the final name without replacing a reader's file."""
+    temporary = TemporaryDirectory.try_new_with(".relink-bin-", "", Some(destination.parent())).map_err((error) => error.message())?
+    staged = temporary.path().joinpath(destination.name())
+    _ = source.copy(staged, true, true).map_err((error) => error.message())?
+    if digest(staged)? != expected:
+        return Err(f"driver and development linker generation changed while copying: {source.0}")
+    return destination.hardlink_to(staged).map_err((error) => error.message())
+
+
+def publish_standard_abi(
+    directory: Path, driver: Path, sysroot: str, extract: (Path, str, Path) -> Result[None, str],
+) -> Result[Path, str]:
+    """
+    Extract one fresh standard ABI for the selected sysroot and publish it by its complete content digest.
+
+    A sysroot's location and the driver pair cannot certify the metadata read by the extractor.
+    """
+    selected = Path(sysroot).resolve().map_err((error) => error.message())?
+    directory.mkdir(true, true).map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new_with(".relink-abi-", "", Some(directory)).map_err((error) => error.message())?
+    staged = temporary.path().joinpath("std.rustabi")
+    extract(driver, selected.0, staged)?
+    expected = digest(staged)?
+    installed = directory.joinpath(f"std-{expected}.rustabi")
+    if installed.exists() or installed.is_symlink():
+        if installed.is_symlink() or not installed.is_file() or digest(installed)? != expected:
+            return Err(f"standard Rust ABI conflicts with an installed generation: {installed.0}")
+    else:
+        installed.hardlink_to(staged).map_err((error) => error.message())?
+    return Ok(installed)
 
 
 def standard_abi(driver: Path, sysroot: str, abi: Path) -> Result[None, str]:
-    """Extract the standard library's Rust ABI cache with the installed driver."""
+    """Verify the installed driver against its selected sysroot before extracting the standard Rust ABI."""
+    mut identity = Command.new(driver.0)
+    identity.arg("--identity").arg(sysroot).env_remove("RUSTC_BOOTSTRAP")
+    verified = identity.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
+    if not verified.status.success():
+        detail = RustString.from_utf8_lossy(verified.stderr).into_owned()
+        return Err(f"standard Rust ABI driver identity failed: {detail}")
     mut command = Command.new(driver.0)
     command.arg("--rust-abi").arg(sysroot).arg(abi.0).arg("std").arg("core").arg("alloc").env_remove("RUSTC_BOOTSTRAP")
     output = command.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
     if output.status.success():
         return Ok(None)
     return Err(f"standard Rust ABI extraction failed: {RustString.from_utf8_lossy(output.stderr).into_owned()}")
-
-
-def remove_earlier_output(toolchain: Path, previous: Path, current: list[str]) -> Result[bool, str]:
-    """
-    Remove a replaced relink driver or standard ABI cache that the manifest no longer names; anything else the
-    manifest named, such as a path outside this toolchain, stays. Returns whether it removed `previous`.
-    """
-    if previous.0 in current or not previous.is_file():
-        return Ok(false)
-    directory = previous.parent().0
-    name = previous.name()
-    driver = directory == toolchain.joinpath("bin").0 and name.startswith("incan-rustc-driver-")
-    cache = directory == toolchain.joinpath("rust-abi").0 and name.startswith("std-incan-rustc-driver-")
-    if driver or (cache and name.endswith(".rustabi")):
-        previous.unlink().map_err((error) => error.message())?
-        return Ok(true)
-    return Ok(false)
 
 
 def read_manifest(toolchain: Path) -> Result[JsonValue, str]:
@@ -540,13 +679,15 @@ pub def readmit(builder: str, home: Path, removed: list[str]) -> Result[None, st
     return Err(f"cannot re-admit {home.0} after the relink: {detail}")
 
 
-def report_relink_timing(timings: list[tuple[str, float]]) -> None:
+def report_relink_timing(trace_directory: str, timings: list[tuple[str, float]]) -> None:
     """
     Record the relink's phase timings as `relink` records in the tracing channel (`INCAN_ENGINE_TRACE`). For one more
     release `INCAN_RELINK_TRACE=1` prints them, after one notice naming the replacement. A record that cannot be
     written is dropped.
     """
-    directory = get_or("INCAN_ENGINE_TRACE", "")
+    mut directory = trace_directory
+    if directory == "":
+        directory = get_or("INCAN_ENGINE_TRACE", "")
     if directory != "":
         match Path(directory).joinpath(f"engine-relink-{id()}.jsonl").open("a"):
             Err(_) => pass

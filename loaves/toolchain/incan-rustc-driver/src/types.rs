@@ -82,28 +82,12 @@ pub(crate) fn native_trait_object<'tcx>(
 /// List references preserve source parameter borrowing; checked pairs and other shared references are body-internal.
 pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
     Ok(match ty {
-        PlanType::CChar => {
-            let alias = crate::callees::native_type_item(tcx, "core::ffi::c_char")?;
-            tcx.type_of(alias).instantiate_identity().skip_normalization()
-        }
+        PlanType::CChar => c_char_type(tcx)?,
         PlanType::RawPointer(mutable, elements) => raw_pointer_type(tcx, *mutable, elements)?,
-        PlanType::Boxed(elements) => match elements.as_slice() {
-            [referent] => Ty::new_box(tcx, native_type(tcx, referent)?),
-            _ => {
-                return Err(PlanError::Unsupported {
-                    function: "boxed field".into(),
-                    reason: "a box holds exactly one referent".into(),
-                });
-            }
-        },
+        PlanType::Boxed(elements) => boxed_type(tcx, elements)?,
         PlanType::NativeTraitObject(path, send, sync) => marked_trait_object_type(tcx, path, *send, *sync)?,
         PlanType::TypeToken(elements) => type_token_type(tcx, elements)?,
-        PlanType::Trait(_) => {
-            return Err(PlanError::Unsupported {
-                function: "source trait".into(),
-                reason: "a source trait identity has storage only inside TypeToken".into(),
-            });
-        }
+        PlanType::Trait(_) => return Err(source_trait_storage()),
         PlanType::ScalarRef(elements) => scalar_reference_type(tcx, elements, false)?,
         PlanType::ScalarMutRef(elements) => scalar_reference_type(tcx, elements, true)?,
         PlanType::Future(arguments) => future_alias_type(tcx, arguments)?,
@@ -158,23 +142,17 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         PlanType::ISize => tcx.types.isize,
         PlanType::USize => tcx.types.usize,
         PlanType::Bool => tcx.types.bool,
-        PlanType::FunctionPointer(signature) => function_pointer_type(tcx, signature)?,
-        PlanType::Closure(signature) => Ty::new_box(tcx, callable_object_type(tcx, signature)?),
-        PlanType::NativeClosure(signature, send, sync) => {
-            Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
-        }
-        PlanType::SharedCallable(signature) => model_type(tcx, &crate::shared_callables::name(signature))?,
-        PlanType::ClosureOnce(signature) => Ty::new_box(tcx, consuming_callable_object_type(tcx, signature)?),
-        PlanType::ClosureRef(signature) => {
-            Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, callable_object_type(tcx, signature)?)
-        }
-        PlanType::BorrowingClosure(signature) => Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature)?),
-        PlanType::BorrowingClosureRef(signature) => Ty::new_imm_ref(
-            tcx,
-            tcx.lifetimes.re_erased,
-            borrowing_callable_object_type(tcx, signature)?,
-        ),
-        PlanType::FunctionItem(name, _) => function_item_type(tcx, name)?,
+        PlanType::FunctionPointer(_)
+        | PlanType::FunctionItem(..)
+        | PlanType::Closure(_)
+        | PlanType::ClosureRef(_)
+        | PlanType::ClosureOnce(_)
+        | PlanType::NativeClosure(..)
+        | PlanType::SharedCallable(_)
+        | PlanType::BorrowingClosure(_)
+        | PlanType::BorrowingClosureRef(_)
+        | PlanType::ExclusiveClosure(_)
+        | PlanType::ExclusiveClosureRef(_) => native_callable_type(tcx, ty)?,
         PlanType::Unit => tcx.types.unit,
         PlanType::Never => tcx.types.never,
         PlanType::UnitFunction => unit_function_type(tcx),
@@ -208,6 +186,65 @@ pub fn native_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, P
         PlanType::StringSlice => Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, Ty::new_slice(tcx, string_type(tcx)?)),
         PlanType::StrSlice => native_reference(tcx, Ty::new_slice(tcx, native_type(tcx, &PlanType::StrRef)?), false),
     })
+}
+
+/// Form exactly the callable representation and receiver mode that Plan retains.
+fn native_callable_type<'tcx>(tcx: TyCtxt<'tcx>, ty: &PlanType) -> Result<Ty<'tcx>, PlanError> {
+    Ok(match ty {
+        PlanType::FunctionPointer(signature) => function_pointer_type(tcx, signature)?,
+        PlanType::Closure(signature) => Ty::new_box(tcx, callable_object_type(tcx, signature)?),
+        PlanType::NativeClosure(signature, send, sync) => {
+            Ty::new_box(tcx, native_callable_object_type(tcx, signature, *send, *sync)?)
+        }
+        PlanType::SharedCallable(signature) => model_type(tcx, &crate::shared_callables::name(signature))?,
+        PlanType::ClosureOnce(signature) => Ty::new_box(tcx, consuming_callable_object_type(tcx, signature)?),
+        PlanType::ClosureRef(signature) => {
+            Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, callable_object_type(tcx, signature)?)
+        }
+        PlanType::BorrowingClosure(signature) => {
+            Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature, false)?)
+        }
+        PlanType::BorrowingClosureRef(signature) => Ty::new_imm_ref(
+            tcx,
+            tcx.lifetimes.re_erased,
+            borrowing_callable_object_type(tcx, signature, false)?,
+        ),
+        PlanType::FunctionItem(name, _) => function_item_type(tcx, name)?,
+        PlanType::ExclusiveClosure(signature) => {
+            Ty::new_box(tcx, borrowing_callable_object_type(tcx, signature, true)?)
+        }
+        PlanType::ExclusiveClosureRef(signature) => Ty::new_mut_ref(
+            tcx,
+            tcx.lifetimes.re_erased,
+            borrowing_callable_object_type(tcx, signature, true)?,
+        ),
+        _ => return Err(PlanError::UnknownCallee("native callable representation".into())),
+    })
+}
+
+/// The target's `core::ffi::c_char` alias, resolved to the native integer type it names.
+fn c_char_type(tcx: TyCtxt<'_>) -> Result<Ty<'_>, PlanError> {
+    let alias = crate::callees::native_type_item(tcx, "core::ffi::c_char")?;
+    Ok(tcx.type_of(alias).instantiate_identity().skip_normalization())
+}
+
+/// A box of exactly one referent.
+fn boxed_type<'tcx>(tcx: TyCtxt<'tcx>, elements: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
+    match elements {
+        [referent] => Ok(Ty::new_box(tcx, native_type(tcx, referent)?)),
+        _ => Err(PlanError::Unsupported {
+            function: "boxed field".into(),
+            reason: "a box holds exactly one referent".into(),
+        }),
+    }
+}
+
+/// The refusal of a source trait identity outside a `TypeToken`, where it has no storage of its own.
+fn source_trait_storage() -> PlanError {
+    PlanError::Unsupported {
+        function: "source trait".into(),
+        reason: "a source trait identity has storage only inside TypeToken".into(),
+    }
 }
 
 /// Form the executor's exact safe Rust-ABI callback type with no inputs or bound lifetimes and a unit result.
@@ -505,13 +542,18 @@ fn callable_object_type_for_kind<'tcx>(
         consumes_environment,
         false,
         false,
+        false,
         tcx.lifetimes.re_static,
     )
 }
 
-/// Build the shared Fn object of an environment holding a borrowed reference; borrowck infers the region it lives for.
-pub fn borrowing_callable_object_type<'tcx>(tcx: TyCtxt<'tcx>, signature: &[PlanType]) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, false, false, tcx.lifetimes.re_erased)
+/// Build the shared or exclusive callable object whose environment retains a borrowed reference.
+pub fn borrowing_callable_object_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    signature: &[PlanType],
+    exclusive: bool,
+) -> Result<Ty<'tcx>, PlanError> {
+    bounded_callable_object_type(tcx, signature, false, exclusive, false, false, tcx.lifetimes.re_erased)
 }
 
 /// Retain the exact auto traits admitted by checking on a native owned callback object.
@@ -521,7 +563,7 @@ fn native_callable_object_type<'tcx>(
     send: bool,
     sync: bool,
 ) -> Result<Ty<'tcx>, PlanError> {
-    bounded_callable_object_type(tcx, signature, false, send, sync, tcx.lifetimes.re_static)
+    bounded_callable_object_type(tcx, signature, false, false, send, sync, tcx.lifetimes.re_static)
 }
 
 /// Construct one Fn-family object with structural inputs, output, and checked native auto traits, outliving `region`.
@@ -529,6 +571,7 @@ fn bounded_callable_object_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     signature: &[PlanType],
     consumes_environment: bool,
+    exclusive: bool,
     send: bool,
     sync: bool,
     region: rustc_middle::ty::Region<'tcx>,
@@ -540,6 +583,8 @@ fn bounded_callable_object_type<'tcx>(
     let missing = |item: &str| PlanError::UnknownCallee(item.into());
     let fn_trait = if consumes_environment {
         tcx.lang_items().fn_once_trait().ok_or_else(|| missing("FnOnce"))?
+    } else if exclusive {
+        tcx.lang_items().fn_mut_trait().ok_or_else(|| missing("FnMut"))?
     } else {
         tcx.lang_items().fn_trait().ok_or_else(|| missing("Fn"))?
     };
