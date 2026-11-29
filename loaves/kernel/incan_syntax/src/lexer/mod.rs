@@ -788,6 +788,8 @@ mod tests {
         assert!(errors[0].message.contains("Unmatched closing bracket"));
     }
 
+    /// Runs each `LEXER_CASES` row through `lex` and checks its tokens: keywords, operators, numeric suffixes, strings
+    /// and escapes, indentation and dedents, f-string offsets, brackets and ranges.
     #[test]
     fn lexer_cases() {
         run_source_rows(LEXER_CASES, |source| crate::lexer::lex(source));

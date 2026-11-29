@@ -4,6 +4,8 @@ use super::*;
 
 // -- Fields & aliases (RFC 021) ----------------------------------------------
 
+/// Report a field name the type does not declare: in an access, a constructor argument, a field pattern, or a field
+/// that an adopted trait requires.
 pub fn missing_field(type_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Type '{}' has no field '{}'", type_name, field), span)
 }
@@ -98,6 +100,7 @@ pub fn property_called_as_method(property: &str, span: Span) -> CompileError {
         .with_note("Computed properties are read with field-like syntax")
 }
 
+/// Report a method call on a receiver type that has no method of that name.
 pub fn missing_method(type_name: &str, method: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Type '{}' has no method '{}(...)'", type_name, method), span)
         .with_hint("Check the method name spelling and receiver type")
@@ -560,6 +563,7 @@ pub fn duplicate_alias(type_name: &str, alias: &str, first_span: Span, second_sp
     .with_note(format!("First alias occurrence at span: {:?}", first_span))
 }
 
+/// Report a field alias that equals a canonical field name of the same type, so the name could mean either field.
 pub fn alias_collides_with_canonical(type_name: &str, alias: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -571,6 +575,7 @@ pub fn alias_collides_with_canonical(type_name: &str, alias: &str, span: Span) -
     .with_hint("Choose a distinct alias or rename the canonical field")
 }
 
+/// Report a field alias that equals a method name on the type, including methods adopted through traits.
 pub fn alias_collides_with_method(type_name: &str, alias: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Alias '{}' collides with a method name on '{}'", alias, type_name),
@@ -579,6 +584,7 @@ pub fn alias_collides_with_method(type_name: &str, alias: &str, span: Span) -> C
     .with_hint("Choose a distinct alias to avoid ambiguous member access")
 }
 
+/// Report a field alias that equals a builtin member name: a magic method's canonical spelling or one of its aliases.
 pub fn alias_collides_with_builtin(type_name: &str, alias: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Alias '{}' collides with a builtin member on '{}'", alias, type_name),
@@ -587,6 +593,7 @@ pub fn alias_collides_with_builtin(type_name: &str, alias: &str, span: Span) -> 
     .with_hint("Choose a distinct alias to avoid builtin member collisions")
 }
 
+/// Report a field alias whose string is empty or only whitespace.
 pub fn empty_alias(span: Span) -> CompileError {
     CompileError::type_error(
         "Alias must be a non-empty, non-whitespace string literal".to_string(),

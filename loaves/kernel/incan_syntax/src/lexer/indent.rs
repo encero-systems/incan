@@ -8,6 +8,9 @@ use crate::ast::Span;
 use crate::diagnostics::errors;
 
 impl<'a> Lexer<'a> {
+    /// Measure a line's leading whitespace, a tab counting as four spaces, and emit `Indent` or `Dedent` against the
+    /// indent stack; further dedents wait in `pending_dedents`. A blank line emits `Newline` and a comment-only line
+    /// nothing, both staying at line start. A dedent to a level not on the stack is an indentation error.
     pub(super) fn handle_indentation(&mut self) {
         let start = self.current_pos;
         let mut indent = 0;

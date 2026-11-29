@@ -4,6 +4,7 @@ use super::*;
 
 // -- Symbol resolution -------------------------------------------------------
 
+/// Report a name that resolves to no declaration, import or builtin in scope.
 pub fn unknown_symbol(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Unknown symbol '{}'", name), span)
         .with_hint("Did you forget to import it or define it?")
@@ -103,6 +104,7 @@ pub fn unknown_type_parameter_candidate(
         ))
 }
 
+/// Report a second declaration of a name already defined in the same scope.
 pub fn duplicate_definition(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Duplicate definition of '{}'", name), span)
 }
@@ -349,6 +351,7 @@ pub fn rest_parameter_default_not_allowed(name: &str, span: Span) -> CompileErro
 
 // -- Decorators & namespaces -------------------------------------------------
 
+/// Report a decorator path that resolves to no known decorator; the caller may add a hint listing the known ones.
 pub fn unknown_decorator(path: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Unknown decorator '@{}'", path), span)
         .with_hint("Decorators must resolve to stdlib paths like @std.web.route")
@@ -652,6 +655,7 @@ pub fn newtype_coercion_cycle(newtype_name: &str, span: Span) -> CompileError {
     .with_hint("Break the newtype-underlying cycle before relying on implicit coercion")
 }
 
+/// Report a source name that takes a reserved root namespace (`std` or `rust`).
 pub fn reserved_root_namespace(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("'{}' is a reserved root namespace", name), span)
         .with_hint("Choose a different name (reserved: std, rust)")

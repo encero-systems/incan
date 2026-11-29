@@ -64,6 +64,7 @@ impl<'a> Parser<'a> {
             .collect()
     }
 
+    /// Shift a spanned expression's own span and every span inside it by `offset`.
     fn shift_spanned_expr(&self, expr: &mut Spanned<Expr>, offset: usize) {
         expr.span = Span::new(expr.span.start + offset, expr.span.end + offset);
         self.shift_expr_spans(&mut expr.node, offset);
@@ -368,6 +369,8 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Lex and parse the text of one f-string interpolation as an expression, with spans relative to that text. Text
+    /// that does not lex or parse falls back to an identifier holding it, so no error is reported here.
     fn parse_fstring_expr(&self, s: &str) -> Expr {
         // Properly parse the expression string by lexing and parsing it
         use crate::lexer;

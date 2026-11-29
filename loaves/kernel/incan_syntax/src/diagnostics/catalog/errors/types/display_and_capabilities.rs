@@ -231,6 +231,7 @@ pub fn value_has_no_debug_form(name: Option<&str>, value: UndebuggableValue<'_>,
         .with_note("An f-string {value:?} part renders the value's structure through Debug, and this value has none")
 }
 
+/// Report a write to a tuple element by field (`t.0 = x`) or by index (`t[0] = x`); tuples are immutable.
 pub fn tuple_field_assignment(span: Span) -> CompileError {
     CompileError::type_error("Cannot assign to tuple field - tuples are immutable".to_string(), span)
         .with_hint("Create a new tuple instead of modifying an existing one")
@@ -289,6 +290,7 @@ pub fn tuple_unpack_rust_shape_unverified(names: usize, value_ty: &str, span: Sp
     .with_hint("Bind the value to a single name, or return it from Rust as a tuple the compiler can read")
 }
 
+/// Report a statement or `for` loop pattern that binds `expected` names from a tuple of `found` elements.
 pub fn tuple_unpack_count_mismatch(expected: usize, found: usize, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot unpack {} values from tuple with {} elements", expected, found),

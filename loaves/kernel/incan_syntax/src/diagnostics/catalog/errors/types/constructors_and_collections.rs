@@ -4,6 +4,7 @@ use super::*;
 
 // -- Constructors & patterns -------------------------------------------------
 
+/// Report a Rust struct constructor call that supplies the same field twice, positionally or by name.
 pub fn duplicate_constructor_field(type_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -15,6 +16,8 @@ pub fn duplicate_constructor_field(type_name: &str, field: &str, span: Span) -> 
     .with_hint("Remove the duplicate argument so each field is provided at most once")
 }
 
+/// Report a model or class constructor call that binds one field twice; a field's alias and its canonical name count
+/// as the same field.
 pub fn duplicate_field_in_call(type_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -26,6 +29,7 @@ pub fn duplicate_field_in_call(type_name: &str, field: &str, span: Span) -> Comp
     .with_hint("Provide each field at most once (canonical name or alias)")
 }
 
+/// Report a constructor call that leaves out a field declared without a default.
 pub fn missing_required_constructor_field(type_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Missing required field '{}' when constructing '{}'", field, type_name),
@@ -35,6 +39,7 @@ pub fn missing_required_constructor_field(type_name: &str, field: &str, span: Sp
     .with_note("Fields without defaults must be provided during construction")
 }
 
+/// Report positional arguments in a model or class constructor call, whose fields are bound only by name.
 pub fn positional_constructor_args_not_supported(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -72,6 +77,7 @@ pub fn newtype_constructor_shape(type_name: &str, span: Span) -> CompileError {
     .with_hint(format!("Use {}(<underlying value>)", type_name))
 }
 
+/// Report a positional sub-pattern in a model or class pattern, which matches fields only by name.
 pub fn positional_pattern_not_supported(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -83,6 +89,8 @@ pub fn positional_pattern_not_supported(type_name: &str, span: Span) -> CompileE
     .with_hint(format!("Use named fields: {}(field=pattern, ...)", type_name))
 }
 
+/// Report a named sub-pattern in an enum variant or builtin constructor pattern, which matches its payload only by
+/// position.
 pub fn named_pattern_not_supported(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Named pattern fields are not supported for '{}'", name), span)
         .with_hint("Use positional patterns for enum variants and builtins")
@@ -123,6 +131,7 @@ pub fn pattern_alternation_binding_mutability_mismatch(name: &str, span: Span) -
     .with_hint(format!("Write `mut {name}` in every alternative, or in none"))
 }
 
+/// Report a constructor pattern that matches the same field more than once.
 pub fn duplicate_pattern_field(type_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -151,11 +160,14 @@ pub fn unknown_match_constructor_pattern(pattern: &str, subject_ty_display: &str
 
 // -- Indexing & collections --------------------------------------------------
 
+/// Report indexing into a value whose type has no element access; the hint names the builtin indexable types.
 pub fn not_indexable(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Type '{}' is not indexable", type_name), span)
         .with_hint("Only List, Dict, str, and Tuple types support indexing")
 }
 
+/// Report a tuple index that is not an integer literal, which the checker needs to pick the element type and check
+/// bounds.
 pub fn tuple_index_requires_int_literal(span: Span) -> CompileError {
     CompileError::type_error(
         "Tuple indices must be an integer literal (e.g. t[0], t[-1])".to_string(),
@@ -203,6 +215,8 @@ pub fn generic_literal_argument_leaves_type_param_open(callee: &str, type_param:
     ))
 }
 
+/// Report a literal tuple index outside the tuple once a negative index counts back from the end; `idx` is the index
+/// as written.
 pub fn tuple_index_out_of_bounds(idx: i64, len: usize, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Tuple index {} is out of bounds for tuple of length {}", idx, len),
@@ -211,6 +225,7 @@ pub fn tuple_index_out_of_bounds(idx: i64, len: usize, span: Span) -> CompileErr
     .with_hint("Tuple indices are checked at compile time")
 }
 
+/// Report an index whose type is not the one the collection is indexed by: `int`, or the dict's key type.
 pub fn index_type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Index type mismatch: expected '{}', found '{}'", expected, found),
@@ -225,6 +240,7 @@ pub fn json_value_index_type_mismatch(found: &str, span: Span) -> CompileError {
         .with_hint("Use a string key for JSON objects or an integer index for JSON arrays")
 }
 
+/// Report an element write (`xs[i] = value`) whose value type differs from the collection's element type.
 pub fn index_value_type_mismatch(expected: &str, found: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot assign '{}' to collection element of type '{}'", found, expected),
@@ -264,6 +280,8 @@ pub fn list_repeat_requires_clone(elem_type: &str, span: Span) -> CompileError {
     .with_hint("Add @derive(Clone) to the element type or repeat a Copy type")
 }
 
+/// Report `list + list` on an element type that is not `Clone`: both operands stay usable, so their elements are
+/// cloned into the result.
 pub fn list_concat_requires_clone(elem_type: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("List concatenation requires element type '{}' to be Clone", elem_type),
@@ -273,6 +291,8 @@ pub fn list_concat_requires_clone(elem_type: &str, span: Span) -> CompileError {
     .with_hint("Add @derive(Clone) to the element type or concatenate a list of Clone elements")
 }
 
+/// Report `list.extend(other)` on an element type that is not `Clone`: `other` stays usable, so its elements are
+/// cloned into the receiver.
 pub fn list_extend_requires_clone(elem_type: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("List.extend requires element type '{}' to be Clone", elem_type),
@@ -421,6 +441,7 @@ pub fn loop_cannot_take_items(iterable: UntakeableIterable<'_>, item_ty: &str, s
     .with_hint("Iterate a local list or a parameter not marked `mut` that holds the items, or take the items out one at a time with `pop()`")
 }
 
+/// Report an element write into a string (`s[i] = value`), which strings refuse because they are immutable.
 pub fn string_index_assignment_not_allowed(span: Span) -> CompileError {
     CompileError::type_error("Strings are immutable - cannot assign to index".to_string(), span)
 }

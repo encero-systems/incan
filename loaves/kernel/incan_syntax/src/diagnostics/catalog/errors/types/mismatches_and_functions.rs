@@ -241,6 +241,8 @@ fn rendered_decimal_shape(rendered: &str) -> Option<(&str, u8, u8)> {
     Some((constructor, precision.trim().parse().ok()?, scale.trim().parse().ok()?))
 }
 
+/// Report a value whose type differs from the declared type of the field it is assigned to, in a constructor argument
+/// or a field write.
 pub fn field_type_mismatch(field: &str, expected: &str, found: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot assign '{}' to field '{}' of type '{}'", found, field, expected),
@@ -254,6 +256,7 @@ pub fn field_type_mismatch(field: &str, expected: &str, found: &str, span: Span)
 
 // -- Derives -----------------------------------------------------------------
 
+/// Report `@derive(name)` naming no known derive; the hint lists every valid one.
 pub fn unknown_derive(name: &str, span: Span) -> CompileError {
     let valid_derives = derives::DERIVES
         .iter()
@@ -265,6 +268,7 @@ pub fn unknown_derive(name: &str, span: Span) -> CompileError {
         .with_hint("Hint: Use 'with TraitName' syntax for custom trait implementations")
 }
 
+/// Report `@derive(name)` naming a symbol that is not a trait; `kind` says what it is, and a hint suggests `with name`.
 pub fn derive_wrong_kind(name: &str, kind: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot derive '{}' - it is a {}, not a trait", name, kind),
@@ -341,11 +345,13 @@ pub fn duplicate_type_token_overload(name: &str, span: Span) -> CompileError {
     .with_hint("Use a newtype when two type tokens need distinct overload identity")
 }
 
+/// Report a function declaration without a `-> Type` return annotation.
 pub fn missing_return_type(span: Span) -> CompileError {
     CompileError::type_error("Function is missing a return type".to_string(), span)
         .with_hint("Add a return type annotation: def name(...) -> Type:")
 }
 
+/// Report `?` on a `Result` whose error type differs from the error type the enclosing function returns.
 pub fn incompatible_error_type(expected: &str, found: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -379,6 +385,8 @@ pub fn try_without_result_return(span: Span) -> CompileError {
     .with_hint("Change the enclosing function return type to Result[T, E], or handle the Result with match")
 }
 
+/// Report a call to an imported test marker decorator as an ordinary function; markers only annotate tests and
+/// fixtures, which `incan test` reads during discovery.
 pub fn testing_marker_runtime_call_not_supported(name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("'{}' is a test marker decorator and cannot be called at runtime", name),
@@ -454,6 +462,7 @@ pub fn generator_return_value_not_supported(span: Span) -> CompileError {
         .with_hint("Use bare `return` to terminate iteration early")
 }
 
+/// Report `?` on a value that is not a `Result`; for an `Option`, a note suggests converting it with `ok_or` first.
 pub fn try_on_non_result(found: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Cannot use '?' on type '{}' - expected Result[T, E]", found),

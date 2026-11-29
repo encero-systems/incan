@@ -160,6 +160,9 @@ impl<'a> Lexer<'a> {
 // ============================================================================
 
 impl<'a> Lexer<'a> {
+    /// Scan a one-line or triple-quoted string after its opening quote and push a `String` token of the decoded text.
+    /// Unknown escapes stay as written. An unclosed string, a newline in a one-line string, a malformed escape and a
+    /// bidirectional control are reported, and the token is still pushed.
     pub(super) fn scan_string(&mut self, start: usize, quote: char) {
         // Check for triple-quoted string
         let triple = if self.peek() == Some(quote) {
@@ -245,6 +248,9 @@ impl<'a> Lexer<'a> {
             .push(Token::new(TokenKind::String(value), Span::new(start, self.current_pos)));
     }
 
+    /// Scan a byte string after its opening quote and push a `Bytes` token of the decoded bytes, `\0` and `\xNN`
+    /// escapes included. A non-ASCII character, a bad hex escape, a newline and the end of input before the closing
+    /// quote are reported.
     pub(super) fn scan_byte_string(&mut self, start: usize, quote: char) {
         let mut value = Vec::new();
 
@@ -308,6 +314,9 @@ impl<'a> Lexer<'a> {
             .push(Token::new(TokenKind::Bytes(value), Span::new(start, self.current_pos)));
     }
 
+    /// Scan an f-string after its opening quote and push an `FString` token of literal and expression parts, each
+    /// expression part keeping the byte offset of its `{`. Doubled braces are literal braces; a lone `}`, a newline and
+    /// the end of input before the closing quote are reported.
     pub(super) fn scan_fstring(&mut self, start: usize, quote: char) {
         let mut parts = Vec::new();
         let mut literal = String::new();
@@ -402,6 +411,8 @@ impl<'a> Lexer<'a> {
         ));
     }
 
+    /// Collect the source text of one f-string interpolation after its `{`, counting nested braces, and return it
+    /// without the matching `}`. A bidirectional control in it is reported as one in code.
     pub(super) fn scan_fstring_expr(&mut self) -> String {
         let mut expr = String::new();
         let mut depth = 1; // We're already past the opening {

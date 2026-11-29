@@ -167,6 +167,7 @@ pub fn supertrait_method_ambiguity(
     ))
 }
 
+/// Report two adopted traits that supply the same method with incompatible signatures.
 pub fn trait_conflict(trait_a: &str, trait_b: &str, method: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -328,6 +329,7 @@ pub fn concrete_method_requires_body(method: &str, span: Span) -> CompileError {
     .with_hint("Use `:` followed by an indented method body")
 }
 
+/// Report an adopting type that does not define a method the trait declares without a default body.
 pub fn missing_trait_method(trait_name: &str, method: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Trait '{}' requires method '{}' to be implemented", trait_name, method),
@@ -395,6 +397,8 @@ pub fn trait_property_body_not_supported(trait_name: &str, property: &str, span:
     )
 }
 
+/// Report a type's method whose signature differs from the trait method it implements; the notes show both rendered
+/// signatures.
 pub fn trait_method_signature_mismatch(
     trait_name: &str,
     type_name: &str,
@@ -469,6 +473,7 @@ pub fn supertrait_property_ambiguity(
     ))
 }
 
+/// Report an adopting type whose field has a different type from the one the trait's `@requires` entry declares.
 pub fn trait_required_field_type_mismatch(
     trait_name: &str,
     type_name: &str,
@@ -488,12 +493,14 @@ pub fn trait_required_field_type_mismatch(
     .with_hint(format!("Change '{field}' to type '{expected}'"))
 }
 
+/// Report a trait whose `@requires(...)` names the same field more than once.
 pub fn duplicate_trait_requires_field(field: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Duplicate @requires entry for field '{}'", field), span).with_hint(format!(
         "Remove the duplicate or keep a single @requires({field}: Type) entry"
     ))
 }
 
+/// Report a trait default method reading a field that the trait's `@requires(...)` does not declare.
 pub fn trait_requires_missing_field(trait_name: &str, field: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!("Trait '{}' does not declare required field '{}'", trait_name, field),
@@ -706,6 +713,7 @@ pub fn no_overload_accepts_call(function_name: &str, candidates: &[(String, Stri
     ))
 }
 
+/// Report `==` or `!=` on values of a type that does not implement `Eq`.
 pub fn cannot_compare(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -718,6 +726,7 @@ pub fn cannot_compare(type_name: &str, span: Span) -> CompileError {
     .with_note("Comparison operators (==, !=) require the Eq trait")
 }
 
+/// Report `<`, `>`, `<=` or `>=` on values of a type that does not implement `Ord`.
 pub fn cannot_order(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -730,6 +739,7 @@ pub fn cannot_order(type_name: &str, span: Span) -> CompileError {
     .with_note("Ordering operators (<, >, <=, >=) require the Ord trait")
 }
 
+/// Report a set element or dict key type that does not implement `Hash`; the hint asks for both `Hash` and `Eq`.
 pub fn not_hashable(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -794,6 +804,7 @@ pub fn kept_dict_lookup_value_cannot_be_copied(value_type: &str, span: Span) -> 
 
 // -- Validate derive ---------------------------------------------------------
 
+/// Report a `@derive(Validate)` type that defines no `validate(self) -> Result[Self, E]` hook.
 pub fn validate_derive_missing_validate_method(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -806,6 +817,8 @@ pub fn validate_derive_missing_validate_method(type_name: &str, span: Span) -> C
     .with_note("Validated models must define a validation hook")
 }
 
+/// Report a `@derive(Validate)` type whose `validate` method has the wrong signature; the notes show the expected and
+/// found signatures.
 pub fn validate_derive_invalid_validate_signature(
     type_name: &str,
     expected: &str,
@@ -823,6 +836,7 @@ pub fn validate_derive_invalid_validate_signature(
     .with_note(format!("Found:    {found}"))
 }
 
+/// Report direct construction of a `@derive(Validate)` model, which must be built through `Type.new(...)` instead.
 pub fn validate_derive_disallows_raw_construction(type_name: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(

@@ -1,5 +1,6 @@
 /// `return`, `assert`, `break`, `if`, `while`, `loop`, `for` and `unsafe` statements, and `for` bindings.
 impl<'a> Parser<'a> {
+    /// Parse `return` with an optional value; a newline or dedent right after the keyword makes it a bare `return`.
     fn return_stmt(&mut self) -> Result<Statement, CompileError> {
         self.expect(&TokenKind::Keyword(KeywordId::Return), "Expected 'return'")?;
         let expr = if !self.check(&TokenKind::Newline) && !self.check(&TokenKind::Dedent) {

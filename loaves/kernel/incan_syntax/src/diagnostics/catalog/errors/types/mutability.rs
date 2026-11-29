@@ -4,6 +4,7 @@ use super::*;
 
 // -- Mutability --------------------------------------------------------------
 
+/// Report an assignment, compound assignment or in-place write to a variable declared without `mut`.
 pub fn mutation_without_mut(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot mutate '{}' - variable is immutable", name), span)
         .with_hint(format!("Declare with 'mut' to allow mutation: mut {} = ...", name))
@@ -443,6 +444,7 @@ pub fn mutable_c_borrow_requires_mut(name: &str, span: Span) -> CompileError {
     ))
 }
 
+/// Report a write through `self` in a method whose receiver is not `mut self`.
 pub fn self_mutation_without_mut(span: Span) -> CompileError {
     CompileError::type_error("Cannot mutate self - method takes immutable self".to_string(), span)
         .with_hint("Change the method signature to use 'mut self':")
@@ -450,6 +452,7 @@ pub fn self_mutation_without_mut(span: Span) -> CompileError {
         .with_note("Methods that modify self must explicitly declare 'mut self'")
 }
 
+/// Report a reassignment of a variable declared without `mut`.
 pub fn reassignment_without_mut(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot reassign '{}' - variable is immutable", name), span)
         .with_hint(format!("Declare with 'mut' to allow reassignment: mut {} = ...", name))
@@ -457,6 +460,7 @@ pub fn reassignment_without_mut(name: &str, span: Span) -> CompileError {
         .with_note("Reassignment requires the variable to be declared as mutable")
 }
 
+/// Report the initializer of static `current` reading `name`, a static declared later in the module.
 pub fn static_initializer_requires_earlier_static(name: &str, current: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -468,10 +472,12 @@ pub fn static_initializer_requires_earlier_static(name: &str, current: &str, spa
     .with_hint("Module statics may only reference earlier statics in declaration order")
 }
 
+/// Report statics whose initializers depend on each other in a cycle; `cycle` is the chain rendered as `a -> b -> a`.
 pub fn static_dependency_cycle(cycle: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Static dependency cycle detected: {}", cycle), span)
 }
 
+/// Report the initializer of static `current` assigning to static `target`; an initializer may only read statics.
 pub fn static_initializer_static_write_not_allowed(current: &str, target: &str, span: Span) -> CompileError {
     CompileError::type_error(
         format!(
@@ -483,11 +489,13 @@ pub fn static_initializer_static_write_not_allowed(current: &str, target: &str, 
     .with_hint("Static initializers may read earlier statics, but must not assign to any static")
 }
 
+/// Report a rebinding of a static imported from another module: its contents may change, but not the name.
 pub fn imported_static_reassignment_not_allowed(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot reassign imported static '{}'", name), span)
         .with_hint("Imported statics expose shared storage; mutate their contents instead of rebinding the name")
 }
 
+/// Report a reassignment of a `const`, with a hint to declare a `static` when the value needs mutable storage.
 pub fn const_reassignment_suggests_static(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot reassign const '{}'", name), span).with_hint(format!(
         "If this value needs module-owned mutable storage, declare it as `static {}: Type = ...`",
@@ -497,6 +505,7 @@ pub fn const_reassignment_suggests_static(name: &str, span: Span) -> CompileErro
 
 // -- Match exhaustiveness ----------------------------------------------------
 
+/// Report a `match` whose arms leave cases uncovered; `missing` lists the rendered patterns it lacks.
 pub fn non_exhaustive_match(missing: &[String], span: Span) -> CompileError {
     let missing_str = missing.join(", ");
     CompileError::type_error(
