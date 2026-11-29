@@ -1,0 +1,89 @@
+"""One content-addressed, read-only relocated Rust home shared by release runs: created once, verified on reuse."""
+
+from std.fs import Path
+from pub::incan_platform.directory_retention import retain_directory
+from release_support import same_bytes, tree_digest
+
+
+model RustupLayout:
+    """Inputs for the release verifier's Rustup layout around a physical compiler tree."""
+
+    source: Path
+    source_update: Path
+    identity: str
+
+
+pub model RelocatedRust:
+    """The verified Rustup generation and the compiler tree selected inside it."""
+
+    pub home: Path
+    pub member: str
+    pub tree_digest: str
+
+
+pub def shared_relocated_sysroot(source: Path, cache: Path) -> Result[RelocatedRust, str]:
+    """Create or verify one read-only Rustup home and return its selected compiler tree identity."""
+    identity = tree_digest(source)?
+    source_update = source.parent().parent().joinpath("update-hashes").joinpath(source.name())
+    if not source_update.is_file():
+        return Err(f"source Rust home has no update hash: {source_update.0}")
+    layout = RustupLayout(source=source, source_update=source_update, identity=identity)
+    retained = retain_directory[RustupLayout](
+        cache.0,
+        layout.identity,
+        layout,
+        stage_rustup_home,
+        verify_rustup_home,
+    )?
+    return Ok(RelocatedRust(home=Path(retained), member=f"toolchains/{source.name()}", tree_digest=identity))
+
+
+def stage_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[None, str]:
+    """Stage the release verifier's Rustup layout around the selected physical compiler tree."""
+    home = Path(directory)
+    name = layout.source.name()
+    toolchains = home.joinpath("toolchains")
+    toolchains.mkdir(true, true).map_err((error) => error.message())?
+    _ = layout.source.copy(toolchains.joinpath(name), true, true).map_err((error) => error.message())?
+    cached_update = home.joinpath("update-hashes").joinpath(name)
+    cached_update.parent().mkdir(true, true).map_err((error) => error.message())?
+    _ = layout.source_update.copy(cached_update, true, true).map_err((error) => error.message())?
+    return home.joinpath("settings.toml").write_text("version = \"12\"\n\n[overrides]\n", "utf-8", "strict", None)
+        .map_err((error) => error.message())
+
+
+def verify_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[None, str]:
+    """Verify the exact Rustup layout, compiler tree and update hash before publication or reuse."""
+    home = Path(directory)
+    name = layout.source.name()
+    if not valid_relocated_home(home, name):
+        return Err(f"cached relocated Rust home has unexpected entries: {home.0}")
+    destination = home.joinpath("toolchains").joinpath(name)
+    if tree_digest(destination)? != layout.identity:
+        return Err(f"cached relocated tree digest disagrees with {layout.identity}: {destination.0}")
+    cached_update = home.joinpath("update-hashes").joinpath(name)
+    if not same_bytes(layout.source_update, cached_update)?:
+        return Err(f"cached relocated Rust update hash disagrees: {cached_update.0}")
+    return Ok(None)
+
+
+def valid_relocated_home(home: Path, sysroot_name: str) -> bool:
+    """Recognize the minimal Rustup home that selects exactly one copied sysroot without requiring a write."""
+    settings = home.joinpath("settings.toml")
+    expected_settings = "version = \"12\"\n\n[overrides]\n"
+    match settings.read_text("utf-8", "strict"):
+        Err(_) => return false
+        Ok(found) =>
+            return (
+                found == expected_settings
+                and only_children(home, ["settings.toml", "toolchains", "update-hashes"])
+                and only_children(home.joinpath("toolchains"), [sysroot_name])
+                and only_children(home.joinpath("update-hashes"), [sysroot_name])
+            )
+
+
+def only_children(parent: Path, names: list[str]) -> bool:
+    """Whether `parent` contains exactly the expected direct children."""
+    match parent.iterdir():
+        Ok(children) => return sorted([child.name() for child in children]) == sorted(names)
+        Err(_) => return false

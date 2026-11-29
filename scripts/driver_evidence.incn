@@ -1,0 +1,268 @@
+"""Retain qualified driver-unit identities and dependency scans without admitting them for reuse."""
+
+from std.encoding.hex import hexlify
+from std.environ import get_or
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from release_helpers import manifest_string, read_json
+from release_support import append_bytes, digest, tree_bytes, tree_digest, write_json
+
+
+pub model DriverEvidence:
+    """One compiler-qualified evidence directory, its retained unit count and logical byte size."""
+
+    pub identity: str
+    pub directory: Path
+    pub units: int
+    pub bytes: int
+    pub manifest_member: str
+    pub manifest_sha256: str
+
+    pub def receipt_reference(self) -> JsonValue:
+        """Name the retained diagnostic manifest by its release-relative path and content digest."""
+        return JsonValue.object(
+            {"manifest": JsonValue.string(self.manifest_member), "sha256": JsonValue.string(self.manifest_sha256)},
+        )
+
+pub model DriverQualification:
+    """The exact compiler, complete sysroot and selected SDK identities that qualify driver evidence."""
+
+    pub identity: str
+    pub compiler: str
+    pub sysroot: str
+    pub sdk: str
+
+
+pub def driver_qualification(compiler: Path, sysroot: Path, sdk_settings: Path) -> Result[DriverQualification, str]:
+    """Identify the compiler executable, complete sysroot tree and selected SDK settings by content."""
+    compiler_identity = digest(compiler)?
+    sysroot_identity = tree_digest(sysroot)?
+    mut sdk_identity = "none"
+    if sdk_settings.0 != "":
+        sdk_identity = digest(sdk_settings)?
+    identity = qualified_identity(compiler_identity, sysroot_identity, sdk_identity)?
+    return Ok(
+        DriverQualification(identity=identity, compiler=compiler_identity, sysroot=sysroot_identity, sdk=sdk_identity),
+    )
+
+
+pub def retain_driver_build_evidence(
+    toolchain: Path, source: Path, output: Path, executable: Path, companion: Path,
+) -> Result[DriverEvidence, str]:
+    """Retain the selected build's diagnostics under its compiler and sysroot identities before cleanup."""
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    mut sysroot_text = manifest_string(manifest, "sysroot")?
+    if not sysroot_text.startswith("/"):
+        sysroot_text = toolchain.joinpath(sysroot_text).0
+    sysroot = Path(sysroot_text)
+    sdk = get_or("SDKROOT", "")
+    mut sdk_settings = Path("")
+    if sdk != "":
+        sdk_settings = Path(sdk).joinpath("SDKSettings.json")
+    target = source.joinpath("loaves/toolchain/incan-rustc-driver/target/incan/rust/release")
+    retained = retain_driver_evidence(target, executable, companion, output, sysroot.joinpath("bin/rustc"), sysroot, sdk_settings)?
+    append_bytes(output.joinpath("timings.tsv"), "driver-unit-evidence", retained.bytes)?
+    return Ok(retained)
+
+
+pub def retain_driver_evidence(
+    target: Path,
+    executable: Path,
+    companion: Path,
+    output: Path,
+    compiler: Path,
+    sysroot: Path,
+    sdk_settings: Path,
+) -> Result[DriverEvidence, str]:
+    """
+    Retain a successful driver build's local Rust-unit identities and dependency scans as qualification evidence.
+
+    1. Key the evidence by the exact compiler executable, complete sysroot and selected SDK settings.
+    2. Copy each library's dependency scan and portable native-input proof while recording its published identity.
+    3. Retain the placed driver and linker scans and their selected producer identities when recorded.
+    """
+    qualification = driver_qualification(compiler, sysroot, sdk_settings)?
+    manifest_member = f"driver-units/{qualification.identity}/manifest.json"
+    manifest = output.joinpath(manifest_member)
+    directory = manifest.parent()
+    directory.mkdir(true, true).map_err((error) => error.message())?
+
+    mut units: list[JsonValue] = []
+    for candidate in sorted([entry.0 for entry in target.iterdir().map_err((error) => error.message())?]):
+        source = Path(candidate)
+        if source.is_dir() and source.joinpath("library.d").is_file():
+            units.append(retain_library_unit(source, directory)?)
+    if len(units) == 0:
+        return Err(f"driver build retained no Rust library dependency scans: {target.0}")
+
+    binary = retain_binary_evidence(executable, directory)?
+    linker = retain_binary_evidence(companion, directory)?
+    write_json(
+        manifest,
+        JsonValue.object(
+            {"schema": JsonValue.string("incan.release-driver-units/1"), "qualification": qualification_json(
+                qualification,
+            ), "units": JsonValue.array(units), "binary": binary, "companion": linker},
+        ),
+    )?
+    bytes = tree_bytes(directory)?
+    return Ok(
+        DriverEvidence(
+            identity=qualification.identity, directory=directory, units=len(units), bytes=bytes,
+            manifest_member=manifest_member, manifest_sha256=digest(manifest)?,
+        ),
+    )
+
+
+def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
+    """Copy one complete library scan and native proof, and retain its published native producer identity."""
+    dependencies = source.joinpath("library.d")
+    portable = source.joinpath("library.portable-inputs")
+    if not portable.is_file():
+        return Err(f"driver unit has no portable native identity: {source.0}")
+    graphs = source.glob("*.incngraph").map_err((error) => error.message())?
+    publications = source.glob("*.rlib.oven-unit").map_err((error) => error.message())?
+    if len(graphs) != 1 or len(publications) != 1:
+        return Err(f"driver unit evidence is ambiguous: {source.0}")
+
+    native_identity = portable.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")[0]
+    require_identity(native_identity, source)?
+    publication = JsonValue
+        .parse(publications[0].read_text("utf-8", "strict").map_err((error) => error.message())?)
+        .map_err((error) => error.message())?
+    published_identity = publication
+        .require("unit")
+        .and_then((value) => value.expect_str())
+        .map_err((error) => error.message())?
+    require_identity(published_identity, source)?
+    if published_identity != native_identity:
+        return Err(f"driver unit's published identity disagrees with its portable proof: {source.0}")
+
+    name = graphs[0].stem()
+    destination = evidence.joinpath(name)
+    destination.mkdir(true, true).map_err((error) => error.message())?
+    _ = dependencies.copy(destination.joinpath("library.d"), true, true).map_err((error) => error.message())?
+    _ = portable.copy(destination.joinpath("library.portable-inputs"), true, true).map_err((error) => error.message())?
+    return Ok(
+        JsonValue.object(
+            {"unit": JsonValue.string(name), "native_identity": JsonValue.string(native_identity), "published_identity": JsonValue.string(
+                published_identity,
+            ), "dependency_scan": JsonValue.string(f"{name}/library.d"), "portable_proof": JsonValue.string(
+                f"{name}/library.portable-inputs",
+            ), "dependency_sha256": JsonValue.string(digest(dependencies)?), "portable_sha256": JsonValue.string(
+                digest(portable)?,
+            )},
+        ),
+    )
+
+
+pub def verify_driver_binary(binary: Path) -> Result[None, str]:
+    """Verify the selected executable and dep-info before taking a fixed-point snapshot."""
+    scan = dependency_scan(binary)
+    _ = driver_binary_unit(binary, scan, digest(binary)?, digest(scan)?)?
+    return Ok(None)
+
+
+def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, str]:
+    """Retain the selected executable's scan and verify both of its placed payloads."""
+    scan = dependency_scan(binary)
+    binary_digest = digest(binary)?
+    scan_bytes = scan.read_bytes().map_err((error) => error.message())?
+    scan_digest = hexlify(sha256.digest(scan_bytes))
+    mut identity = JsonValue.null()
+    mut refusal = JsonValue.string("builder did not record a binary unit identity")
+    if let Some(selected) = driver_binary_unit(binary, scan, binary_digest, scan_digest)?:
+        identity = JsonValue.string(selected)
+        refusal = JsonValue.null()
+    destination = evidence.joinpath("binary")
+    destination.mkdir(true, true).map_err((error) => error.message())?
+    scan_name = f"{binary.name()}.d"
+    destination.joinpath(scan_name).write_bytes(scan_bytes).map_err((error) => error.message())?
+    return Ok(
+        JsonValue.object(
+            {
+                "unit": JsonValue.string(binary.name()),
+                "unit_identity": identity,
+                "identity_refusal": refusal,
+                "executable_sha256": JsonValue.string(binary_digest),
+                "dependency_scan": JsonValue.string(f"binary/{scan_name}"),
+                "dependency_sha256": JsonValue.string(scan_digest),
+            },
+        ),
+    )
+
+
+def dependency_scan(binary: Path) -> Path:
+    """Name the dep-info member that Oven publishes alongside a Rust binary."""
+    return Path(f"{binary.0}.d")
+
+
+def driver_binary_unit(binary: Path, scan: Path, binary_digest: str, scan_digest: str) -> Result[Option[str], str]:
+    """Require matching publication records for both members when either member has a record."""
+    binary_record = Path(f"{binary.0}.oven-unit")
+    scan_record = Path(f"{scan.0}.oven-unit")
+    if not publication_exists(binary_record)? and not publication_exists(scan_record)?:
+        return Ok(None)
+    selected = recorded_binary_unit(binary_record, binary_digest)?
+    if recorded_binary_unit(scan_record, scan_digest)? != selected:
+        return Err(f"driver executable and dependency scan name different units: {binary.0}")
+    return Ok(Some(selected))
+
+
+def publication_exists(record: Path) -> Result[bool, str]:
+    """Detect a record even when a symbolic link is dangling, and keep host errors distinct from absence."""
+    if record.is_symlink():
+        return Ok(true)
+    return record.try_exists().map_err((error) => error.message())
+
+
+def recorded_binary_unit(record: Path, expected_digest: str) -> Result[str, str]:
+    """Read one ordinary Oven publication and require its exact payload digest."""
+    if record.is_symlink() or not record.is_file():
+        return Err(f"driver binary unit record must be a regular file: {record.0}")
+    text = record.read_text("utf-8", "strict").map_err((error) => error.message())?
+    document = JsonValue.parse(text).map_err((error) => error.message())?
+    schema = document.require("schema").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if schema != "incan.oven.unit-publication/1":
+        return Err(f"unsupported driver binary unit record: {record.0}")
+    payload = document.require("payload").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if payload != expected_digest:
+        return Err(f"driver binary unit payload digest disagrees: {record.0}")
+    refusal = document.require("refusal").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    if refusal != "":
+        return Err(f"driver binary unit record was refused: {record.0}")
+    identity = document.require("unit").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    require_identity(identity, record)?
+    return Ok(identity)
+
+
+def qualification_json(qualification: DriverQualification) -> JsonValue:
+    """Encode one path-independent driver evidence qualification."""
+    return JsonValue.object(
+        {"identity": JsonValue.string(qualification.identity), "compiler_sha256": JsonValue.string(
+            qualification.compiler,
+        ), "sysroot_tree_sha256": JsonValue.string(qualification.sysroot), "sdk_settings_sha256": JsonValue.string(
+            qualification.sdk,
+        )},
+    )
+
+
+def qualified_identity(compiler: str, sysroot: str, sdk: str) -> Result[str, str]:
+    """Hash tagged qualification fields so their boundaries and roles cannot alias."""
+    mut hasher = sha256.new()
+    for value in [f"compiler {compiler}", f"sysroot {sysroot}", f"sdk {sdk}"]:
+        encoded = value.encode("utf-8")
+        hasher.update(f"{len(encoded)}:".encode("utf-8"))
+        hasher.update(encoded)
+    return Ok(hexlify(hasher.finalize_bytes()))
+
+
+def require_identity(identity: str, source: Path) -> Result[None, str]:
+    """Require one complete lowercase SHA-256 unit identity."""
+    if not identity.startswith("sha256:") or len(identity) != 71:
+        return Err(f"driver unit has an invalid identity in {source.0}")
+    for character in identity[7:]:
+        if character not in "0123456789abcdef":
+            return Err(f"driver unit has an invalid identity in {source.0}")
+    return Ok(None)

@@ -1,0 +1,77 @@
+"""Bind the verified release installation to its results and dispose of reproducible work trees."""
+
+from std.fs import Path
+from std.json import JsonValue
+from reference_cache import CensusInputs
+from release_helpers import command_text, manifest_string, read_json
+from release_run import ReleasePaths
+from release_support import TOOLCHAIN_DIRECTORY, digest
+
+
+pub def verified_installation(
+    home: Path,
+    source: Path,
+    expected_source: str,
+    log: Path,
+    inputs: CensusInputs,
+) -> Result[JsonValue, str]:
+    """
+    Identify the completed verification installation for the junction owner.
+
+    1. Confirm the verifier used the exact committed source and fresh installation.
+    2. Bind the retained census and physical sysroot to that installation before cleanup.
+    """
+    # 1. Generated test files do not change the checkout's committed source identity.
+    revisions = command_text("git", ["-C", source.0, "rev-parse", "HEAD", "HEAD^{tree}"])?.strip().split("\n")
+    changes = command_text("git", ["-C", source.0, "status", "--porcelain", "--untracked-files=no"])?
+    if len(revisions) != 2 or revisions[0] != expected_source or changes.strip() != "":
+        return Err("installed verification source changed")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    manifest = toolchain.joinpath("toolchain.json")
+    installed_digests = (
+        digest(manifest)?, digest(home.joinpath("bin/incan"))?, digest(home.joinpath("bin/incan-lsp"))?,
+    )
+    if installed_digests != (inputs.manifest, inputs.oven, inputs.lsp):
+        return Err("verified installation changed during qualification")
+
+    # 2. The resolved sysroot may live outside this home and must survive promotion.
+    prefix = home.parent().0 + "/"
+    if not log.0.startswith(prefix):
+        return Err("installed census is outside the release output")
+    sysroot_path = manifest_string(read_json(manifest)?, "sysroot")?
+    sysroot = toolchain.joinpath(sysroot_path).resolve().map_err((error) => error.message())?
+    return Ok(
+        JsonValue.object(
+            {
+                "schema": JsonValue.string("incan.verified-installation/1"),
+                "home": JsonValue.string(home.name()),
+                "source_sha": JsonValue.string(expected_source),
+                "source_tree": JsonValue.string(revisions[1]),
+                "manifest": JsonValue.string(manifest.0[len(prefix):]),
+                "manifest_sha256": JsonValue.string(inputs.manifest),
+                "launcher_sha256": JsonValue.string(inputs.oven),
+                "lsp_sha256": JsonValue.string(inputs.lsp),
+                "contracts_log": JsonValue.string(log.0[len(prefix):]),
+                "contracts_log_sha256": JsonValue.string(digest(log)?),
+                "sysroot": JsonValue.string(sysroot.0),
+            },
+        ),
+    )
+
+
+pub def remove_passing_work_trees(paths: ReleasePaths, retain_verified_home: bool) -> Result[None, str]:
+    """Remove only reproducible work and scratch trees after every release gate has passed."""
+    mut disposable = [
+        paths.home,
+        paths.lane,
+        paths.source,
+        paths.output.joinpath("verification-source"),
+        paths.output.joinpath("baseline-contracts-scratch"),
+        paths.output.joinpath("reference-contracts-scratch"),
+    ]
+    if not retain_verified_home:
+        disposable.append(paths.output.joinpath("verification-home"))
+    for path in disposable:
+        if path.exists() or path.is_symlink():
+            path.remove_tree().map_err((error) => f"cannot remove passing work tree {path.0}: {error.message()}")?
+    return Ok(None)

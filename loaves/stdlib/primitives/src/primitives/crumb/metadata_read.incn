@@ -1,0 +1,15 @@
+"""Read complete D trees from bounded views, retaining all unknown properties as inert data."""
+
+from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.encoding_cursor import EncodingCursor
+from crate.primitives.crumb.encoding_errors import BinaryError
+from crate.primitives.crumb.values import Metadata
+from crate.primitives.views import MappedView
+
+
+pub def read_metadata(view: MappedView, origin: int, mut budget: Budget) -> Result[Metadata, BinaryError]:
+    """Require one complete metadata frame with no trailing bytes or alternative numeric spelling."""
+    mut cursor = EncodingCursor.create(view, origin)?
+    value = cursor.metadata(budget)?
+    cursor.finished()?
+    return Ok(value)

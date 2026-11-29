@@ -2,6 +2,7 @@
 
 use super::args::fixed_elements;
 use super::{BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir, parameter_types};
+use incan_lang::lang::traits::{self, TraitId};
 
 impl BodyBuilder<'_, '_> {
     /// Retain the checked item projection and the single post-exhaustion reconstruction before native planning.
@@ -20,12 +21,7 @@ impl BodyBuilder<'_, '_> {
         if name != "sum" || !arguments.is_empty() || !type_arguments.is_empty() {
             return None;
         }
-        let IncanType::Generic { base, args } = self.resolve_ty(receiver.span) else {
-            return None;
-        };
-        if base != "Iterator" || args.len() != 1 {
-            return None;
-        }
+        let (base, args) = self.single_item_iterator(receiver)?;
         let IncanType::Named(owner) = &args[0] else {
             return None;
         };
@@ -65,35 +61,31 @@ impl BodyBuilder<'_, '_> {
         if identity.kind != super::SemanticSourceTargetKind::Newtype {
             return None;
         }
+        let Some((primitive, zero)) = sum_primitive(&facts.underlying) else {
+            return Some(self.unsupported_typed_operand(
+                "numeric-newtype sum without a supported primitive payload".into(),
+                target,
+                scope,
+                source_span,
+                out,
+            ));
+        };
 
         // ---- Complete local layout and hook selection ----
-        let accepted = self.type_info.body_ir_iterator_sum_items.get(&(span.start, span.end));
+        let accepted = self.type_info.body_ir_iterator_sum_items.get(&span);
         let hook_matches = sum_hook_matches(
             identity,
             facts.checked_constructor.as_deref(),
             facts.checked_constructor_identity.as_ref(),
         );
-        let source_iterator = self
-            .type_info
-            .declarations
-            .named_type_identities
-            .get(&base)
-            .is_some_and(|identity| {
-                matches!(
-                    identity.kind,
-                    super::SemanticSourceTargetKind::Class
-                        | super::SemanticSourceTargetKind::Model
-                        | super::SemanticSourceTargetKind::Newtype
-                )
-            });
+        let source_iterator = self.names_source_nominal(&base);
         if source_iterator
             || !hook_matches
             || accepted.map(|item| self.checked_type(item)) != Some(target.clone())
             || self.method_call_result_type(span) != target
-            || facts.underlying != crate::symbols::ResolvedType::Int
             || !facts.type_params.is_empty()
             || declaration.fields != ["0"]
-            || declaration.field_types != [IncanType::Primitive(IncanPrimitiveType::Int)]
+            || declaration.field_types != [IncanType::Primitive(primitive.clone())]
             || declaration.field_identities != [identity.clone()]
             || incan_semantics_core::canonical_module_identity(identity).as_deref() != Some(self.module_identity)
         {
@@ -107,7 +99,16 @@ impl BodyBuilder<'_, '_> {
         }
 
         // ---- Owned consumption and final reconstruction ----
-        let (total, iterator) = self.newtype_sum_loop(receiver, &declaration, &target, scope, source_span, out);
+        let (total, iterator) = self.newtype_sum_loop(
+            receiver,
+            &declaration,
+            &target,
+            primitive,
+            zero,
+            scope,
+            source_span,
+            out,
+        );
         let result = self.finish_newtype_sum(
             owner,
             &declaration,
@@ -124,6 +125,30 @@ impl BodyBuilder<'_, '_> {
             span: source_span,
         });
         Some(result)
+    }
+
+    /// The base and item arguments of a receiver checked as the builtin `Iterator` over exactly one item type.
+    fn single_item_iterator(&self, receiver: &ast::Spanned<ast::Expr>) -> Option<(String, Vec<IncanType>)> {
+        let IncanType::Generic { base, args } = self.resolve_ty(receiver.span) else {
+            return None;
+        };
+        (base == traits::as_str(TraitId::Iterator) && args.len() == 1).then_some((base, args))
+    }
+
+    /// Whether `name` is bound to a source class, model or newtype declaration rather than the builtin iterator.
+    fn names_source_nominal(&self, name: &str) -> bool {
+        self.type_info
+            .declarations
+            .named_type_identities
+            .get(name)
+            .is_some_and(|identity| {
+                matches!(
+                    identity.kind,
+                    super::SemanticSourceTargetKind::Class
+                        | super::SemanticSourceTargetKind::Model
+                        | super::SemanticSourceTargetKind::Newtype
+                )
+            })
     }
 
     /// Select the checked source binding for construction metadata without interpreting a projected carrier key.
@@ -215,6 +240,8 @@ impl BodyBuilder<'_, '_> {
         receiver: &ast::Spanned<ast::Expr>,
         declaration: &bir::NominalDeclaration,
         target: &IncanType,
+        primitive: IncanPrimitiveType,
+        zero: bir::Constant,
         scope: bir::ScopeId,
         span: HirSourceSpan,
         out: &mut Vec<bir::Statement>,
@@ -229,12 +256,12 @@ impl BodyBuilder<'_, '_> {
             },
             span,
         });
-        let integer = IncanType::Primitive(IncanPrimitiveType::Int);
-        let accumulator = self.new_temp(integer.clone(), scope, span);
+        let primitive = IncanType::Primitive(primitive);
+        let accumulator = self.new_temp(primitive.clone(), scope, span);
         out.push(bir::Statement {
             kind: bir::StatementKind::Assign {
                 place: bir::Place::from_local(accumulator),
-                rvalue: bir::Rvalue::Use(bir::Operand::Constant(bir::Constant::Int(0))),
+                rvalue: bir::Rvalue::Use(bir::Operand::Constant(zero)),
             },
             span,
         });
@@ -285,7 +312,18 @@ impl BodyBuilder<'_, '_> {
             },
             span,
         });
-        (self.temp_operand(accumulator, &integer), iterator)
+        (self.temp_operand(accumulator, &primitive), iterator)
+    }
+}
+
+/// Select the primitive payload and additive identity supported by the RFC 088 newtype bridge.
+fn sum_primitive(underlying: &crate::symbols::ResolvedType) -> Option<(IncanPrimitiveType, bir::Constant)> {
+    match underlying {
+        crate::symbols::ResolvedType::Int => Some((IncanPrimitiveType::Int, bir::Constant::Int(0))),
+        crate::symbols::ResolvedType::Float => {
+            Some((IncanPrimitiveType::Float, bir::Constant::Float("0.0".to_owned())))
+        }
+        _ => None,
     }
 }
 

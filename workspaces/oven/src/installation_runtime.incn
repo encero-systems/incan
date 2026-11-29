@@ -1,0 +1,150 @@
+"""Admit the one immutable Rust runtime selected by the ordinary toolchain installer."""
+
+from pub::incan_platform.directory_retention import (
+    RetainedRuntimeReceipt,
+    portable_tree_digest,
+    read_retained_runtime_receipt,
+    retain_directory,
+    retained_runtime,
+    root_stamp,
+    verify_retained_runtime,
+)
+from std.fs import Path
+from std.json import JsonValue
+from frozen_inputs import Document
+from home_paths import home
+from json_fields import required_text
+from observation import observe
+from toolchain_types import InstalledCompiler, InstalledRuntime
+
+
+const LOCAL_CACHE: str = "cache/installed-rust"
+const LOCAL_MEMBER: str = "sysroot"
+const PROFILE: str = "incan.installed-rust-runtime/1"
+
+
+model RuntimeLayout:
+    """The source and expected portable contents of an ordinary machine-local runtime."""
+
+    source: Path
+    digest: str
+
+
+pub def retain_install_runtime(source: Path, directory: Path) -> Result[RetainedRuntimeReceipt, str]:
+    """Select an authenticated release handoff or retain the complete configured local distribution."""
+    carrier = home()?
+    if let Some(receipt) = read_retained_runtime_receipt(carrier.0, source.0, directory.0)?:
+        return Ok(receipt)
+    digest = portable_tree_digest(source.0)?
+    layout = RuntimeLayout(source=source, digest=digest)
+    generation = retain_directory[RuntimeLayout](
+        carrier.joinpath(LOCAL_CACHE).0,
+        digest,
+        layout,
+        copy_runtime,
+        verify_runtime,
+    )?
+    return retained_runtime(generation, LOCAL_MEMBER, digest, directory.0)
+
+
+def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
+    """Prepare the verified distribution under the ordinary retained member name."""
+    destination = Path(stage).joinpath(LOCAL_MEMBER)
+    _ = layout.source.copy(destination, true, true).map_err((error) => error.message())?
+    return Ok(None)
+
+
+def verify_runtime(generation: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
+    """Check the complete member from the shared generation before it can become live."""
+    selected = Path(generation).joinpath(LOCAL_MEMBER)
+    if portable_tree_digest(selected.0)? != layout.digest:
+        return Err(f"{selected.0}: retained Rust runtime differs from its configured source")
+    return Ok(None)
+
+
+pub def install_runtime_link(runtime: RetainedRuntimeReceipt) -> str:
+    """Use a same-home relative alias or the already retained external release root."""
+    if runtime.member == LOCAL_MEMBER:
+        return f"../../{LOCAL_CACHE}/{runtime.digest}/{LOCAL_MEMBER}"
+    return runtime.root()
+
+
+pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[RetainedRuntimeReceipt], str]:
+    """Authenticate a retained layout again when the owner explicitly adopts the installation at this location."""
+    if not alias.is_symlink():
+        return Ok(None)
+    root = alias.resolve().map_err((error) => error.message())?
+    parent = root.parent()
+    local = home()?.joinpath(LOCAL_CACHE)
+    if root.name() == LOCAL_MEMBER and local.is_dir():
+        physical_local = local.resolve().map_err((error) => error.message())?
+        if parent.parent().0 == physical_local.0:
+            return bind_existing(parent, LOCAL_MEMBER, directory)
+    generation = parent.parent()
+    cache = generation.parent()
+    if parent.name() == "toolchains" and cache.name() == "release-rust" and cache.parent().name() == "cache":
+        return bind_existing(generation, f"toolchains/{root.name()}", directory)
+    return Ok(None)
+
+
+def bind_existing(generation: Path, member: str, directory: Path) -> Result[Option[RetainedRuntimeReceipt], str]:
+    """Open the same publisher claim for an alias whose retained producer layout is known."""
+    receipt = retained_runtime(generation.0, member, generation.name(), directory.0)?
+    return Ok(Some(verify_retained_runtime(receipt)?))
+
+
+pub def runtime_document(directory: Path, alias: Path, runtime: RetainedRuntimeReceipt) -> Result[Document, str]:
+    """Bind a verified placement to the final installed alias and its observed metadata."""
+    root = alias.resolve().map_err((error) => error.message())?
+    if runtime.install_scope != directory.0 or root.0 != runtime.root() or root_stamp(root.0)? != runtime.root_stamp:
+        return Err(f"{alias.0}: the installed Rust runtime differs from the verified selection")
+    stamp = observe(alias)?.stamp
+    if alias.resolve().map_err((error) => error.message())?.0 != root.0 or root_stamp(root.0)? != runtime.root_stamp:
+        return Err(f"{alias.0}: the installed Rust runtime changed during observation")
+    value = JsonValue.object(
+        {
+            "schema": JsonValue.string(PROFILE),
+            "root": JsonValue.string(root.0),
+            "member": JsonValue.string(runtime.member),
+            "digest": JsonValue.string(runtime.digest),
+            "install_scope": JsonValue.string(directory.0),
+        },
+    )
+    return Ok(Document(path=alias.0, stamp=stamp, value=value))
+
+
+pub def installed_runtime(
+    toolchain: InstalledCompiler, documents: list[Document],
+) -> Result[Option[InstalledRuntime], str]:
+    """Select the one typed runtime document, refusing malformed, duplicate or misplaced declarations."""
+    mut selected: Option[InstalledRuntime] = None
+    for document in documents:
+        schema = match document.value.get("schema"):
+            None => ""
+            Some(value) => value.as_str().unwrap_or("")
+        if schema.startswith("incan.installed-rust-runtime/"):
+            if selected != None:
+                return Err(f"{document.path}: duplicate installed Rust runtime")
+            selected = Some(decode_runtime(toolchain, document, schema)?)
+    return Ok(selected)
+
+
+def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str) -> Result[InstalledRuntime, str]:
+    """Decode normalized placement fields without reopening the installation or its selected tree."""
+    root = required_text(document.value, "root")?
+    member = required_text(document.value, "member")?
+    digest = required_text(document.value, "digest")?
+    scope = required_text(document.value, "install_scope")?
+    if schema != PROFILE or len(document.value.keys()) != 5 or document.path != toolchain.sysroot or document.stamp == "":
+        return Err(f"{document.path}: invalid installed Rust runtime document")
+    if scope != Path(toolchain.sysroot).parent().0 or not root.startswith("/") or len(digest) != 64:
+        return Err(f"{document.path}: invalid retained Rust runtime scope or identity")
+    for character in digest:
+        if character not in "0123456789abcdef":
+            return Err(f"{document.path}: invalid retained Rust runtime digest")
+    for part in member.split("/"):
+        if part in ["", ".", ".."]:
+            return Err(f"{document.path}: invalid retained Rust runtime member")
+    if not root.endswith(f"/{digest}/{member}"):
+        return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")
+    return Ok(InstalledRuntime(root=root, member=member, digest=digest, install_scope=scope))

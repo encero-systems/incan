@@ -1,0 +1,366 @@
+"""Verify and publish content-named, read-only directory generations."""
+
+from rust::serde_json import Error as JsonError, from_str, to_string
+from rust::std::fs import symlink_metadata
+from rust::std::mem import drop
+from rust::std::os::unix::fs import MetadataExt
+from rust::std::path import Path as RustPath
+from std.primitives.fs import Path, open_read, read_chunk
+from std.primitives.hash import sha256
+from std.primitives.hex import hexlify
+from crate.durability import sync_ordered
+from crate.store import claim, sync_durable
+from crate.store.bytes import append_bytes
+from crate.store.disk import root as disk_root
+from crate.store.files import decode_text, file_digest, place_synced
+
+const RUNTIME_RECEIPT: str = "retained-runtime.json"
+const RUNTIME_SCHEMA: str = "incan.retained-rust-runtime/1"
+const RUNTIME_RECEIPT_LIMIT: int = 65536
+
+
+pub model RetainedRuntimeReceipt:
+    """One selected sysroot member and the local generation, observation and install scope that justify it."""
+
+    pub generation: str
+    pub member: str
+    pub digest: str
+    pub install_scope: str
+    pub root_stamp: str
+
+    pub def root(self) -> str:
+        """Resolve the selected member name within the already validated generation spelling."""
+        return Path(value=self.generation).join(self.member).value
+
+
+pub def write_retained_runtime_receipt(
+    home: str, generation: str, member: str, digest: str, install_scope: str,
+) -> Result[None, str]:
+    """Publish the release verifier's transient handoff after its shared retained generation has been selected."""
+    receipt_path = Path(value=home).join(RUNTIME_RECEIPT)
+    receipt = retained_runtime(generation, member, digest, install_scope)?
+    check_release_runtime(receipt)?
+    guard = claim(disk_root(Path(value=generation).parent().value), digest).map_err((error) => error.message())?
+    stamp = root_stamp(receipt.root())?
+    if stamp != receipt.root_stamp:
+        return Err("retained Rust root changed before the release handoff")
+    document = {
+        "schema": RUNTIME_SCHEMA,
+        "generation": generation,
+        "member": member,
+        "digest": digest,
+        "install_scope": install_scope,
+        "root_stamp": stamp,
+    }
+    encoded: Result[str, JsonError] = to_string(document)
+    data = encoded.map_err((error) => str(error))?.encode("utf-8")
+    place_synced(disk_root(receipt_path.value), data).map_err((error) => error.message())?
+    sync_durable(disk_root(home)).map_err((error) => error.message())?
+    drop(guard)
+    return Ok(None)
+
+
+pub def read_retained_runtime_receipt(
+    home: str, selected_root: str, install_scope: str,
+) -> Result[Option[RetainedRuntimeReceipt], str]:
+    """Accept the handoff only for the ordinarily selected sysroot, exact installation and verified retained tree."""
+    path = Path(value=home).join(RUNTIME_RECEIPT)
+    if not path.exists() and not path.is_symlink():
+        return Ok(None)
+    if path.is_symlink() or not path.is_file():
+        return Err(f"{path.value}: expected a regular retained runtime receipt")
+    data = match decode_text(read_runtime_receipt(path)?):
+        None => return Err(f"{path.value}: retained runtime receipt is not UTF-8")
+        Some(text) => text
+    parsed: Result[Dict[str, str], JsonError] = from_str(data)
+    document = parsed.map_err((error) => str(error))?
+    if len(document) != 6 or document.get("schema", "") != RUNTIME_SCHEMA:
+        return Err(f"{path.value}: invalid retained runtime receipt")
+    scope = document.get("install_scope", "")
+    if scope != install_scope:
+        return Err(f"{path.value}: retained runtime receipt names a different installation")
+    receipt = retained_runtime(
+        document.get("generation", ""), document.get("member", ""), document.get("digest", ""), scope,
+    )?
+    check_release_runtime(receipt)?
+    if receipt.root() != selected_root or receipt.root_stamp != document.get("root_stamp", ""):
+        return Err(f"{path.value}: retained runtime receipt differs from the selected Rust sysroot")
+    return Ok(Some(verify_retained_runtime(receipt)?))
+
+
+def read_runtime_receipt(path: Path) -> Result[bytes, str]:
+    """Read one owned file to EOF or one byte over the receipt limit, including after short reads."""
+    file = open_read(path)?
+    mut data: list[u8] = []
+    while len(data) <= RUNTIME_RECEIPT_LIMIT:
+        chunk = read_chunk(file, RUNTIME_RECEIPT_LIMIT + 1 - len(data))?
+        if len(chunk) == 0:
+            return Ok(data)
+        append_bytes(data, chunk)
+    return Err(f"{path.value}: retained runtime receipt is too large")
+
+
+pub def remove_retained_runtime_receipt(home: str) -> Result[None, str]:
+    """End the release verifier's transient handoff after the ordinary installer has returned."""
+    path = Path(value=home).join(RUNTIME_RECEIPT)
+    if path.exists() or path.is_symlink():
+        path.remove()?
+        sync_durable(disk_root(home)).map_err((error) => error.message())?
+    return Ok(None)
+
+
+pub def retained_runtime(
+    generation: str, member: str, digest: str, install_scope: str,
+) -> Result[RetainedRuntimeReceipt, str]:
+    """Describe an existing generation by its normalized member and local filesystem observation."""
+    check_identity(digest)?
+    path = Path(value=generation)
+    if path.name() != digest or physical(generation)?.value != generation:
+        return Err("retained Rust generation is not in its canonical content-named directory")
+    for part in member.split("/"):
+        if part in ["", ".", ".."]:
+            return Err("retained Rust member must be a normalized relative path")
+    root = path.join(member).value
+    if physical(root)?.value != root:
+        return Err("retained Rust member is not a physical directory within its generation")
+    stamp = root_stamp(root)?
+    return Ok(
+        RetainedRuntimeReceipt(
+            generation=generation, member=member, digest=digest, install_scope=install_scope, root_stamp=stamp,
+        ),
+    )
+
+
+pub def verify_retained_runtime(receipt: RetainedRuntimeReceipt) -> Result[RetainedRuntimeReceipt, str]:
+    """Hold the generation's publisher claim while checking the full selected tree and physical observation."""
+    generation = Path(value=receipt.generation)
+    cache = generation.parent()
+    if cache.name() != "installed-rust" or cache.parent().name() != "cache" or receipt.member != "sysroot":
+        check_release_runtime(receipt)?
+    observed = retained_runtime(receipt.generation, receipt.member, receipt.digest, receipt.install_scope)?
+    if observed.root_stamp != receipt.root_stamp:
+        return Err("retained Rust root changed before verification")
+    guard = claim(disk_root(cache.value), receipt.digest).map_err((error) => error.message())?
+    verify_existing[RetainedRuntimeReceipt](generation, receipt, verify_runtime_member)?
+    if root_stamp(receipt.root())? != receipt.root_stamp:
+        return Err("retained Rust root changed during verification")
+    drop(guard)
+    return Ok(receipt)
+
+
+def verify_runtime_member(generation: str, receipt: Borrowed[RetainedRuntimeReceipt]) -> Result[None, str]:
+    """Check the identity of the selected sysroot, excluding the release's enclosing Rustup metadata."""
+    root = Path(value=generation).join(receipt.member).value
+    if portable_tree_digest(root)? != receipt.digest:
+        return Err(f"{root}: retained Rust tree differs from its content identity")
+    return Ok(None)
+
+
+def check_release_runtime(receipt: Borrowed[RetainedRuntimeReceipt]) -> Result[None, str]:
+    """Admit only the existing release cache claim and its exact Rustup layout before acquiring the lock."""
+    cache = Path(value=receipt.generation).parent()
+    parts = receipt.member.split("/")
+    if cache.name() != "release-rust" or cache.parent().name() != "cache" or len(parts) != 2:
+        return Err("retained runtime receipt does not name the release cache layout")
+    if parts[0] != "toolchains":
+        return Err("retained runtime receipt does not name a Rustup toolchain member")
+    return Ok(None)
+
+
+pub def root_stamp(root: str) -> Result[str, str]:
+    """Observe the physical readonly root separately from its portable content identity."""
+    info = symlink_metadata(RustPath.new(root)).map_err((error) => f"{root}: {error}")?
+    if not info.is_dir() or not info.permissions().readonly():
+        return Err(f"{root}: retained Rust root is not a plain read-only directory")
+    return Ok(f"{info.dev()}:{info.ino()}:{info.size()}:{info.mode()}:{info.mtime()}:{info.mtime_nsec()}:{info.ctime()}:{info.ctime_nsec()}")
+
+
+model DirectoryMember:
+    """A tree entry's physical path and whether its identity covers directory membership."""
+
+    path: str
+    directory: bool
+
+
+pub def portable_tree_digest(source: str) -> Result[str, str]:
+    """
+    Hash the relative names and bytes of a regular directory tree in stable order.
+
+    A file symlink inside the root contributes its target bytes. Directory links and links outside the root
+    are refused before traversal. The root's physical location does not enter the digest.
+    """
+    if not Path(value=source).is_directory():
+        return Err(f"cannot digest missing tree: {source}")
+    root = physical(source)?
+    mut members: Dict[str, DirectoryMember] = {}
+    collect_members(root, root, "", members)?
+    mut hasher = sha256.new()
+    for name in sorted([name for name in members.keys()]):
+        encoded = name.encode("utf-8")
+        member = members[name]
+        kind = match member.directory:
+            true => "d"
+            false => "f"
+        hasher.update(f"{kind}{len(encoded)}:".encode("utf-8"))
+        hasher.update(encoded)
+        if not member.directory:
+            hasher.update(file_digest(disk_root(member.path), "sha256").map_err((error) => error.message())?)
+    return Ok(hexlify(hasher.finalize_bytes()))
+
+
+pub def retain_directory[Layout](
+    cache: str,
+    identity: str,
+    layout: Borrowed[Layout],
+    prepare: (str, Borrowed[Layout]) -> Result[None, str],
+    verify: (str, Borrowed[Layout]) -> Result[None, str],
+) -> Result[str, str]:
+    """
+    Return a verified physical directory named for an admitted content identity.
+
+    The named preparation and verification operations receive the same caller-owned layout. A per-identity
+    claim serializes publication, including retries after a partial stage. A completed generation is read-only
+    and retained by its name. The caller keeps the cache available for the lifetime of its installed or native views.
+    """
+    check_identity(identity)?
+    Path(value=cache).create_directory(true, true)?
+    root = physical(cache)?
+    guard = claim(disk_root(root.value), identity).map_err((error) => error.message())?
+    result = retain_claimed[Layout](root, identity, layout, prepare, verify)
+    drop(guard)
+    return result
+
+
+def check_identity(identity: str) -> Result[None, str]:
+    """Refuse malformed generation names before they can enter a path or a cache claim."""
+    if len(identity) != 64:
+        return Err("retained directory identity must be a SHA-256 digest in lowercase hexadecimal")
+    for character in identity:
+        if character not in "0123456789abcdef":
+            return Err("retained directory identity must be a SHA-256 digest in lowercase hexadecimal")
+    return Ok(None)
+
+
+def retain_claimed[Layout](
+    cache: Path,
+    identity: str,
+    layout: Borrowed[Layout],
+    prepare: (str, Borrowed[Layout]) -> Result[None, str],
+    verify: (str, Borrowed[Layout]) -> Result[None, str],
+) -> Result[str, str]:
+    """Reuse an intact generation or publish a newly completed sibling stage under its claim."""
+    stage = cache.join(f".{identity}.incomplete")
+    discard_stage(stage)?
+    destination = cache.join(identity)
+    if destination.exists() or destination.is_symlink():
+        verify_existing[Layout](destination, layout, verify)?
+        # The previous process may have exited immediately after publishing the name.
+        sync_durable(disk_root(cache.value)).map_err((error) => error.message())?
+        return Ok(destination.value)
+    stage.create_directory(false, false)?
+    match publish_stage[Layout](cache, stage, destination, layout, prepare, verify):
+        Ok(_) => return Ok(destination.value)
+        Err(error) =>
+            match discard_stage(stage):
+                Ok(_) => return Err(error)
+                Err(cleanup) => return Err(f"{error}. Could not remove incomplete stage: {cleanup}")
+
+
+def verify_existing[Layout](
+    destination: Path, layout: Borrowed[Layout], verify: (str, Borrowed[Layout]) -> Result[None, str],
+) -> Result[None, str]:
+    """Read a complete retained generation without changing metadata an existing reader may have observed."""
+    if destination.is_symlink() or not destination.is_directory():
+        return Err(f"retained generation is not a plain directory: {destination.value}")
+    mut paths: list[tuple[Path, bool]] = []
+    collect_plain_tree(destination, paths)?
+    verify(destination.value, layout)?
+    for path, readonly in paths:
+        if not readonly:
+            return Err(f"retained directory has a writable entry: {path.value}")
+    return Ok(None)
+
+
+def publish_stage[Layout](
+    cache: Path,
+    stage: Path,
+    destination: Path,
+    layout: Borrowed[Layout],
+    prepare: (str, Borrowed[Layout]) -> Result[None, str],
+    verify: (str, Borrowed[Layout]) -> Result[None, str],
+) -> Result[None, str]:
+    """Finish and order the complete immutable tree before publishing its content name."""
+    prepare(stage.value, layout)?
+    mut paths: list[tuple[Path, bool]] = []
+    collect_plain_tree(stage, paths)?
+    verify(stage.value, layout)?
+    # Children precede parents, so each directory is synced after the entries it names.
+    for path, readonly in paths:
+        if not readonly:
+            path.set_readonly(true)?
+        sync_ordered(path.value)?
+    stage.replace(destination)?
+    sync_durable(disk_root(cache.value)).map_err((error) => error.message())?
+    return Ok(None)
+
+
+def collect_plain_tree(root: Path, mut paths: list[tuple[Path, bool]]) -> Result[None, str]:
+    """Collect a staged or retained plain tree in child-before-parent order without following links."""
+    observed = symlink_metadata(RustPath.new(root.value)).map_err((error) => f"{root.value}: {error}")?
+    if observed.is_dir():
+        for child in root.children()?:
+            collect_plain_tree(child, paths)?
+    elif not observed.is_file():
+        return Err(f"retained directory contains an unsupported entry: {root.value}")
+    paths.append((root, observed.permissions().readonly()))
+    return Ok(None)
+
+
+def discard_stage(stage: Path) -> Result[None, str]:
+    """Remove only this claim's private incomplete directory, restoring writable directories as needed."""
+    if stage.is_symlink():
+        return Err(f"retained directory stage is a symbolic link: {stage.value}")
+    if stage.exists():
+        thaw_stage(stage)?
+        stage.remove_directory_tree()?
+    return Ok(None)
+
+
+def thaw_stage(path: Path) -> Result[None, str]:
+    """Thaw directory permissions only, leaving files and symlink targets untouched for removal."""
+    if path.is_symlink() or not path.is_directory():
+        return Ok(None)
+    path.set_readonly(false)?
+    for child in path.children()?:
+        thaw_stage(child)?
+    return Ok(None)
+
+
+def collect_members(
+    root: Path, directory: Path, prefix: str, mut members: Dict[str, DirectoryMember],
+) -> Result[None, str]:
+    """Collect portable relative names and the plain file paths they resolve to before hashing."""
+    for child in directory.children()?:
+        name = prefix + child.name()
+        if name in members:
+            return Err(f"tree contains a repeated relative name: {name}")
+        observed = symlink_metadata(RustPath.new(child.value)).map_err((error) => f"{child.value}: {error}")?
+        if observed.is_symlink():
+            resolved = physical(child.value)?
+            if not RustPath.new(resolved.value).starts_with(RustPath.new(root.value)) or not resolved.is_file():
+                return Err(f"tree contains a link outside the root or to a non-file: {child.value}")
+            members[name] = DirectoryMember(path=resolved.value, directory=false)
+        elif observed.is_dir():
+            members[name] = DirectoryMember(path=child.value, directory=true)
+            collect_members(root, child, name + "/", members)?
+        elif observed.is_file():
+            members[name] = DirectoryMember(path=child.value, directory=false)
+        else:
+            return Err(f"tree contains an unsupported entry: {child.value}")
+    return Ok(None)
+
+
+def physical(source: str) -> Result[Path, str]:
+    """Resolve a caller-selected path using the host's physical name."""
+    resolved = RustPath.new(source).canonicalize().map_err((error) => f"{source}: {error}")?
+    return Ok(Path(value=resolved.to_string_lossy().into_owned()))

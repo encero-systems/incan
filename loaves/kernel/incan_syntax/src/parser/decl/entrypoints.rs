@@ -57,7 +57,10 @@ impl<'a> Parser<'a> {
             PunctuationId::Colon,
             "Expected ':' after compile-time feature condition",
         )?;
-        self.expect(&TokenKind::Newline, "Expected newline after compile-time feature condition")?;
+        self.expect(
+            &TokenKind::Newline,
+            "Expected newline after compile-time feature condition",
+        )?;
         self.expect_suite_indent("Expected indented declaration block after compile-time feature condition")?;
 
         let outer_soft_keywords = self.active_soft_keywords.clone();
@@ -121,9 +124,7 @@ impl<'a> Parser<'a> {
 
         let decl = if self.check_keyword(KeywordId::From) {
             if visibility == Visibility::Public && self.module_path.is_some() && !self.is_src_module() {
-                return Err(errors::pub_reexport_only_allowed_in_src_modules(
-                    self.current_span(),
-                ));
+                return Err(errors::pub_reexport_only_allowed_in_src_modules(self.current_span()));
             }
             Declaration::Import(self.import_decl(visibility)?)
         } else if self.check_keyword(KeywordId::Import) {
@@ -159,28 +160,13 @@ impl<'a> Parser<'a> {
                     self.current_span(),
                 ));
             }
-            if !decorators.is_empty() {
-                return Err(CompileError::syntax(
-                    "`__derives__` cannot have decorators".to_string(),
-                    decorators[0].span,
-                ));
-            }
+            Self::refuse_decorators(&decorators, "`__derives__`")?;
             Declaration::Const(self.implicit_derives_decl()?)
         } else if self.starts_partial_decl() {
-            if !decorators.is_empty() {
-                return Err(CompileError::syntax(
-                    "Partial declarations cannot have decorators".to_string(),
-                    decorators[0].span,
-                ));
-            }
+            Self::refuse_decorators(&decorators, "Partial declarations")?;
             Declaration::Partial(self.partial_decl(visibility)?)
         } else if self.starts_alias_decl() {
-            if !decorators.is_empty() {
-                return Err(CompileError::syntax(
-                    "Alias declarations cannot have decorators".to_string(),
-                    decorators[0].span,
-                ));
-            }
+            Self::refuse_decorators(&decorators, "Alias declarations")?;
             Declaration::Alias(self.alias_decl(visibility)?)
         } else if self.is_module_tests_header() {
             if visibility == Visibility::Public {
@@ -189,12 +175,7 @@ impl<'a> Parser<'a> {
                     self.current_span(),
                 ));
             }
-            if !decorators.is_empty() {
-                return Err(CompileError::syntax(
-                    "`module tests:` cannot have decorators".to_string(),
-                    decorators[0].span,
-                ));
-            }
+            Self::refuse_decorators(&decorators, "`module tests:`")?;
             Declaration::TestModule(self.test_module_decl()?)
         } else if let Some(vocab_block) = self.try_vocab_block(decorators)? {
             if visibility == Visibility::Public {
@@ -206,6 +187,12 @@ impl<'a> Parser<'a> {
             }
             Declaration::VocabBlock(vocab_block)
         } else {
+            if matches!(
+                &self.peek().kind,
+                TokenKind::Keyword(KeywordId::Async | KeywordId::Await)
+            ) {
+                return Err(self.identifier_error());
+            }
             if let Some(err) = self.inactive_soft_keyword_error() {
                 return Err(err);
             }
@@ -217,6 +204,17 @@ impl<'a> Parser<'a> {
 
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(Spanned::new(decl, Span::new(start, end)))
+    }
+
+    /// Refuse decorators on a declaration form that takes none, at the first decorator.
+    fn refuse_decorators(decorators: &[Spanned<Decorator>], declaration: &str) -> Result<(), CompileError> {
+        match decorators.first() {
+            Some(decorator) => Err(CompileError::syntax(
+                format!("{declaration} cannot have decorators"),
+                decorator.span,
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Return whether the cursor is at an RFC 024 module-level `__derives__ = ...` declaration.

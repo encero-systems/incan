@@ -1,0 +1,227 @@
+"""Exercise retained driver and dep-info evidence through the release reader."""
+
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from driver_evidence import DriverEvidence, driver_qualification, retain_driver_evidence
+from portable_driver_pair import PortableBinaryFact, bind_driver_pair, read_driver_pair
+from release_helpers import manifest_string
+from release_support import digest, write_json
+from relink_driver import paired_driver_suffix
+
+
+pub def assert_driver_evidence() -> Result[None, str]:
+    """A qualified manifest carries the selected producer only when its records match both placed payloads."""
+    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    compiler = temporary.path().joinpath("compiler/rustc")
+    sysroot = temporary.path().joinpath("sysroot")
+    sdk = temporary.path().joinpath("sdk/SDKSettings.json")
+    compiler.parent().mkdir(true, true).map_err((error) => error.message())?
+    sysroot.joinpath("lib").mkdir(true, true).map_err((error) => error.message())?
+    sdk.parent().mkdir(true, true).map_err((error) => error.message())?
+    compiler.write_bytes(b"compiler-a").map_err((error) => error.message())?
+    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-a").map_err((error) => error.message())?
+    sdk.write_bytes(b"sdk-a").map_err((error) => error.message())?
+
+    original = driver_qualification(compiler, sysroot, sdk)?
+    compiler.write_bytes(b"compiler-b").map_err((error) => error.message())?
+    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
+    compiler.write_bytes(b"compiler-a").map_err((error) => error.message())?
+    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-b").map_err((error) => error.message())?
+    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
+    sysroot.joinpath("lib/libstd.rlib").write_bytes(b"sysroot-a").map_err((error) => error.message())?
+    sdk.write_bytes(b"sdk-b").map_err((error) => error.message())?
+    assert driver_qualification(compiler, sysroot, sdk)?.identity != original.identity
+    sdk.write_bytes(b"sdk-a").map_err((error) => error.message())?
+
+    target = temporary.path().joinpath("target")
+    unit = target.joinpath("incan_driver-unit")
+    unit.mkdir(true, true).map_err((error) => error.message())?
+    native = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+    unit
+        .joinpath("library.d")
+        .write_text("library: src/lib.rs\n", "utf-8", "strict", None)
+        .map_err((error) => error.message())?
+    unit
+        .joinpath("library.portable-inputs")
+        .write_text(native + "\n", "utf-8", "strict", None)
+        .map_err((error) => error.message())?
+    unit.joinpath("incan_driver.incngraph").write_bytes(b"graph").map_err((error) => error.message())?
+    publication = JsonValue.object({"unit": JsonValue.string(native)})
+    unit
+        .joinpath("libincan_driver.rlib.oven-unit")
+        .write_text(publication.to_json().map_err((error) => error.message())?, "utf-8", "strict", None)
+        .map_err((error) => error.message())?
+    view = target.joinpath("admitted-generation/bin")
+    view.mkdir(true, true).map_err((error) => error.message())?
+    executable = view.joinpath("incan-rustc-driver")
+    scan = view.joinpath("incan-rustc-driver.d")
+    executable.write_bytes(b"driver-a").map_err((error) => error.message())?
+    scan.write_bytes(b"driver: src/main.rs\n").map_err((error) => error.message())?
+    companion = view.joinpath("incan-link")
+    companion_scan = view.joinpath("incan-link.d")
+    companion.write_bytes(b"linker-a").map_err((error) => error.message())?
+    companion_scan.write_bytes(b"linker: src/link_main.rs\n").map_err((error) => error.message())?
+    linker_unit = "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+    record_driver_fixture(companion, linker_unit)?
+    record_driver_fixture(companion_scan, linker_unit)?
+    output = temporary.path().joinpath("release")
+    retained = retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk)?
+    assert retained.identity == original.identity
+    assert retained.units == 1
+    assert retained.bytes > 0
+    reference = retained.receipt_reference()
+    member = manifest_string(reference, "manifest")?
+    assert member == f"driver-units/{original.identity}/manifest.json"
+    assert manifest_string(reference, "sha256")? == digest(output.joinpath(member))?
+    assert retained.directory.joinpath("incan_driver/library.d").is_file()
+    assert retained.directory.joinpath("incan_driver/library.portable-inputs").is_file()
+    assert retained.directory.joinpath("binary/incan-rustc-driver.d").is_file()
+    linker = driver_binary_evidence(retained, "companion")?
+    assert manifest_string(linker, "unit")? == "incan-link"
+    assert manifest_string(linker, "unit_identity")? == linker_unit
+    assert manifest_string(linker, "executable_sha256")? == digest(companion)?
+    retained_linker_scan = retained.directory.joinpath("binary/incan-link.d")
+    assert manifest_string(linker, "dependency_sha256")? == digest(retained_linker_scan)?
+    assert digest(retained_linker_scan)? == digest(companion_scan)?
+    legacy = driver_binary_evidence(retained)?
+    assert legacy.require("unit_identity").map_err((error) => error.message())?.is_null()
+    assert manifest_string(legacy, "identity_refusal")? == "builder did not record a binary unit identity"
+
+    record_driver_fixture(executable, native)?
+    match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
+        Ok(_) => return Err("an executable record without its dependency record qualified")
+        Err(reason) => assert "incan-rustc-driver.d.oven-unit" in reason, reason
+    scan_record = Path(f"{scan.0}.oven-unit")
+    scan_record.symlink_to(Path(f"{executable.0}.oven-unit")).map_err((error) => error.message())?
+    match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
+        Ok(_) => return Err("a linked dependency record qualified")
+        Err(reason) => assert "record must be a regular file" in reason, reason
+    scan_record.unlink().map_err((error) => error.message())?
+    record_driver_fixture(scan, native)?
+    portable = retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk)?
+    selected = driver_binary_evidence(portable)?
+    assert_installed_driver_pair(temporary.path().joinpath("installed"), portable, executable, companion)?
+    assert manifest_string(selected, "unit_identity")? == native
+    assert selected.require("identity_refusal").map_err((error) => error.message())?.is_null()
+    assert manifest_string(selected, "executable_sha256")? == digest(executable)?
+    assert manifest_string(selected, "dependency_sha256")? == digest(scan)?
+
+    other = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    record_driver_fixture(scan, other)?
+    match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
+        Ok(_) => return Err("a dependency record from a different producer qualified")
+        Err(reason) => assert "name different units" in reason, reason
+    record_driver_fixture(scan, native)?
+    scan.write_bytes(b"driver: src/other.rs\n").map_err((error) => error.message())?
+    match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
+        Ok(_) => return Err("a dependency scan changed after publication qualified")
+        Err(reason) => assert "payload digest disagrees" in reason, reason
+    retained_scan = output.joinpath("driver-units").joinpath(original.identity).joinpath("binary/incan-rustc-driver.d")
+    assert digest(retained_scan)? == manifest_string(selected, "dependency_sha256")?
+    scan.write_bytes(b"driver: src/main.rs\n").map_err((error) => error.message())?
+    executable.write_bytes(b"driver-b").map_err((error) => error.message())?
+    match retain_driver_evidence(target, executable, companion, output, compiler, sysroot, sdk):
+        Ok(_) => return Err("an executable changed after publication qualified")
+        Err(reason) => assert "payload digest disagrees" in reason, reason
+    return Ok(None)
+
+
+def assert_installed_driver_pair(
+    installed: Path, evidence: DriverEvidence, driver: Path, linker: Path,
+) -> Result[None, str]:
+    """Accept both selected packed members and refuse a changed receipt input."""
+    primary = reported_binary_fact(driver, driver_binary_evidence(evidence)?)?
+    companion = reported_binary_fact(linker, driver_binary_evidence(evidence, "companion")?)?
+    report = installed.joinpath("driver-pair.json")
+    installed.mkdir(true, true).map_err((error) => error.message())?
+    mut document = JsonValue.object({
+        "schema": JsonValue.string("incan.release-driver-facts/1"),
+        "driver": JsonValue.object({"fact": primary.fact, "mode": JsonValue.int(primary.mode)}),
+    })
+    write_json(report, document)?
+    match read_driver_pair(report):
+        Ok(_) => return Err("a missing companion Fact qualified")
+        Err(reason) => assert "companion" in reason, reason
+    document.set("companion", JsonValue.object({"fact": companion.fact, "mode": JsonValue.int(companion.mode)})).map_err(
+        (error) => error.message(),
+    )?
+    write_json(report, document)?
+    pair = read_driver_pair(report)?
+    suffix = paired_driver_suffix(digest(driver)?, digest(linker)?)
+    driver_path = f"bin/incan-rustc-driver-{suffix}"
+    linker_path = f"bin/incan-link-{suffix}"
+    installed.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
+    write_json(installed.joinpath("toolchain.json"), JsonValue.object({"driver": JsonValue.string(driver_path)}))?
+    for source, relative in [(driver, driver_path), (linker, linker_path)]:
+        member = installed.joinpath(relative)
+        _ = source.copy(member, true, true).map_err((error) => error.message())?
+        set_permissions(member.0, Permissions.from_mode(493)).map_err((error) => f"{member.0}: {error}")?
+
+    bound = bind_driver_pair(pair, evidence, installed)?
+    assert manifest_string(bound, "schema")? == "incan.release-portable-driver-pair/1"
+    for field, relative in [("driver", driver_path), ("companion", linker_path)]:
+        member = bound.require(field).map_err((error) => error.message())?
+        assert manifest_string(member, "archive_member")? == relative
+    selected_linker = installed.joinpath(linker_path)
+    set_permissions(selected_linker.0, Permissions.from_mode(484)).map_err((error) => f"{selected_linker.0}: {error}")?
+    match bind_driver_pair(pair, evidence, installed):
+        Ok(_) => return Err("a linker with a changed executable mode bound to the release")
+        Err(reason) => assert "executable mode disagrees" in reason, reason
+    set_permissions(selected_linker.0, Permissions.from_mode(493)).map_err((error) => f"{selected_linker.0}: {error}")?
+    selected_linker.write_bytes(b"linker-b").map_err((error) => error.message())?
+    match bind_driver_pair(pair, evidence, installed):
+        Ok(_) => return Err("a different linker of the same size bound to the release")
+        Err(reason) => assert "size or digest disagrees" in reason, reason
+    return Ok(None)
+
+
+def reported_binary_fact(path: Path, evidence: JsonValue) -> Result[PortableBinaryFact, str]:
+    """Supply the complete fact in the ordinary Bakery layout format for one binary fixture."""
+    scan = Path(f"{path.0}.d")
+    fact = JsonValue.object({
+        "schema": JsonValue.string("incan.bakery.unit/1"),
+        "identity": JsonValue.string(manifest_string(evidence, "unit_identity")?),
+        "kind": JsonValue.string("rust binary"),
+        "name": JsonValue.string(f"rust binary\t{path.name()}\t"),
+        "reaches": JsonValue.array([]),
+        "provenance": JsonValue.string("rust binary"),
+        "payload": JsonValue.array([reported_fact_member(path, true)?, reported_fact_member(scan, false)?]),
+    })
+    return Ok(PortableBinaryFact(fact=fact, mode=493))
+
+
+def reported_fact_member(path: Path, program: bool) -> Result[JsonValue, str]:
+    """Represent one regular payload and its role in the fixture's native Fact."""
+    size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    return Ok(JsonValue.object({
+        "path": JsonValue.string(path.name()),
+        "sha256": JsonValue.string(digest(path)?),
+        "size": JsonValue.int(size),
+        "program": JsonValue.bool(program),
+    }))
+
+
+def driver_binary_evidence(retained: DriverEvidence, member: str = "binary") -> Result[JsonValue, str]:
+    """Read the binary section of a retained driver evidence manifest."""
+    path = retained.directory.joinpath("manifest.json")
+    manifest = JsonValue.parse(path.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err(
+        (error) => error.message(),
+    )?
+    assert manifest_string(manifest, "schema")? == "incan.release-driver-units/1"
+    return manifest.require(member).map_err((error) => error.message())
+
+
+def record_driver_fixture(path: Path, identity: str) -> Result[None, str]:
+    """Supply the ordinary selected producer record beside one fixture payload."""
+    return write_json(
+        Path(f"{path.0}.oven-unit"),
+        JsonValue.object({
+            "schema": JsonValue.string("incan.oven.unit-publication/1"),
+            "unit": JsonValue.string(identity),
+            "payload": JsonValue.string(digest(path)?),
+            "refusal": JsonValue.string(""),
+        }),
+    )
