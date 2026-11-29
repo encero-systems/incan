@@ -20,12 +20,15 @@ pub(super) fn collect_rust_origin_symbols(checker: &typechecker::TypeChecker) ->
         .collect()
 }
 
+/// The first Rust import symbol whose span contains `offset`.
 pub(super) fn rust_symbol_at_offset(symbols: &[RustOriginSymbol], offset: usize) -> Option<&RustOriginSymbol> {
     symbols
         .iter()
         .find(|sym| sym.span.start <= offset && offset < sym.span.end)
 }
 
+/// The first Rust import symbol whose span overlaps `span`, or contains its start when `span` is empty; diagnostics
+/// use it to add a Rust-origin note.
 pub(super) fn rust_symbol_for_span(symbols: &[RustOriginSymbol], span: Span) -> Option<&RustOriginSymbol> {
     symbols.iter().find(|sym| {
         let overlaps_start = sym.span.start <= span.start && span.start < sym.span.end;

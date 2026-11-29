@@ -281,6 +281,7 @@ pub(crate) fn release_extern_crates() {
     }
 }
 
+/// The bindings `bind_extern_crates` read for the running native compilation; `None` before it or after release.
 fn bound_extern_crates() -> Option<Arc<UnordSet<(String, CrateNum)>>> {
     EXTERN_CRATES.lock().ok()?.clone()
 }

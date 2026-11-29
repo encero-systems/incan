@@ -896,6 +896,8 @@ pub fn imported_module_dep_indexes_for(
     })
 }
 
+/// Walks `direct` edges from `index` and returns every module index it reaches, in ascending order, excluding
+/// `index` itself even through a cycle. An out-of-range `index` reaches nothing.
 fn reachable_imports<I: Iterator<Item = usize>>(
     module_count: usize,
     index: usize,

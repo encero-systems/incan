@@ -58,6 +58,7 @@ pub fn info_for(id: FrozenSetMethodId) -> &'static FrozenSetMethodInfo {
     super::info_for_impl(FROZEN_SET_METHODS, id, "frozen set method info missing")
 }
 
+/// Build one stable frozen set method registry entry, with no examples.
 const fn info(
     id: FrozenSetMethodId,
     canonical: &'static str,

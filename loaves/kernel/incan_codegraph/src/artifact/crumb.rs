@@ -75,6 +75,8 @@ fn encode_payload_row_native(
     })
 }
 
+/// Read one bounded synthetic Crumb row back as selector, model, kind, id and payload. Refuse oversized input, any
+/// dictionary or record count other than one, and any field other than the three the payload row writes.
 fn decode_payload_row_native(data: &[u8]) -> Option<(Vec<u8>, String, String, String, Vec<u8>)> {
     if data.len() > MAX_PAYLOAD_BYTES + 4096 {
         return None;
@@ -118,6 +120,7 @@ fn decode_payload_row_native(data: &[u8]) -> Option<(Vec<u8>, String, String, St
     Some((selector, model.clone(), kind?, id?, payload?))
 }
 
+/// Describe the payload record type, nominal by `selector` at path `model`, with its kind, id and payload fields.
 fn payload_description(selector: Vec<u8>, model: String) -> Meta {
     Meta::Map(vec![
         ("kind".to_string(), Meta::Text("Record".to_string())),
@@ -135,6 +138,7 @@ fn payload_description(selector: Vec<u8>, model: String) -> Meta {
     ])
 }
 
+/// Describe one required canonical field of the payload record by its identity, name and storage type.
 fn payload_field_description(identity: &[u8], name: &str, storage: &str) -> Meta {
     Meta::Map(vec![
         ("id".to_string(), Meta::Binary(identity.to_vec())),
@@ -154,6 +158,8 @@ pub(super) struct PayloadRow {
     pub(super) payload: Vec<u8>,
 }
 
+/// Write `payload` with its selector, model path, kind and id as one Crumb row; `None` when the payload exceeds
+/// 64 MiB or the row cannot be written.
 pub(super) fn encode_payload_row(
     selector: Vec<u8>,
     model: String,
@@ -164,6 +170,7 @@ pub(super) fn encode_payload_row(
     encode_payload_row_native(selector, model, kind, id, payload)
 }
 
+/// Read one codegraph payload row back into its named parts; `None` when the bytes are not exactly such a row.
 pub(super) fn decode_payload_row(data: &[u8]) -> Option<PayloadRow> {
     let (selector, model, kind, id, payload) = decode_payload_row_native(data)?;
     Some(PayloadRow {

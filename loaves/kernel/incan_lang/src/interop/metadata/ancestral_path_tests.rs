@@ -1,6 +1,8 @@
 use super::is_box_carrier_path;
 use super::{ancestral_rust_display, ancestral_rust_path};
 
+/// Every spelling of `Box`, bare, absolute or through a crate's `alloc` re-export, must name the Box carrier, while
+/// other carriers and lookalike names such as `demo::Box` must not.
 #[test]
 fn box_carrier_paths_are_recognized_through_every_reexport() {
     for spelling in [

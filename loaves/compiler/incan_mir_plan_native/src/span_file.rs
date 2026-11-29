@@ -102,6 +102,7 @@ impl Serialize for SpanFile {
 }
 
 impl<'de> Deserialize<'de> for SpanFile {
+    /// Reads the path text and returns this thread's shared handle for it, so repeated paths share one allocation.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         deserializer.deserialize_str(PathVisitor)
     }

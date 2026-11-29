@@ -59,6 +59,7 @@ pub fn info_for(id: FrozenBytesMethodId) -> &'static FrozenBytesMethodInfo {
     super::info_for_impl(FROZEN_BYTES_METHODS, id, "frozen bytes method info missing")
 }
 
+/// Build one stable frozen bytes method registry entry, with no examples.
 const fn info(
     id: FrozenBytesMethodId,
     canonical: &'static str,

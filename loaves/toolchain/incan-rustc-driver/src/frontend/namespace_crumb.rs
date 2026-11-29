@@ -18,10 +18,12 @@ pub(super) struct CheckedNamespaceCrumb;
 static NAMESPACE_READER: LazyLock<Result<internal_models::PreparedNamespaceReader, String>> =
     LazyLock::new(internal_models::prepare_namespace_reader);
 
+/// The process-wide prepared namespace reader, or the error its schema preparation failed with.
 fn namespace_reader() -> Result<&'static internal_models::PreparedNamespaceReader, String> {
     NAMESPACE_READER.as_ref().map_err(Clone::clone)
 }
 
+/// Encode a checked namespace interface as its full Crumb interface and its semantic projection.
 pub(super) fn publish(
     interface: &incan_frontend::typechecker::CheckedNamespaceInterface,
 ) -> Result<internal_models::NamespacePublication, String> {
@@ -80,6 +82,8 @@ const MAX_WIRE_BYTES: usize = 96 * 1024 * 1024;
 const MAX_INTERFACES: usize = 512;
 static PUBLISHED: LazyLock<Mutex<PublishedInterfaces>> = LazyLock::new(Mutex::default);
 
+/// Retain an interface under the digest of its `size` wire bytes, unless it alone exceeds the wire budget or is already
+/// held. A cache that would exceed its entry or byte limit is cleared first.
 fn insert(digest: [u8; 32], size: usize, interface: Arc<RetainedInterface>) {
     if size > MAX_WIRE_BYTES {
         return;
@@ -127,6 +131,7 @@ pub(super) fn resident_interface(digest: &[u8; 32]) -> Option<Arc<dyn GraphNames
     published(digest).map(|interface| interface as Arc<dyn GraphNamespaceInterface>)
 }
 
+/// The retained interface under `digest`, while the process-wide cache still holds it.
 fn published(digest: &[u8; 32]) -> Option<Arc<RetainedInterface>> {
     PUBLISHED.lock().ok()?.entries.get(digest).cloned()
 }
@@ -285,6 +290,7 @@ fn interface_digests() -> usize {
     INTERFACE_DIGESTS.with(std::cell::Cell::get)
 }
 
+/// The resident interface published or restored under `digest`, decoded and retained only on a cache miss.
 fn restore_digest(
     size: usize,
     digest: [u8; 32],
@@ -314,6 +320,7 @@ impl NamespaceCrumb for CheckedNamespaceCrumb {
     }
 }
 
+/// Restore an interface from its complete bytes, keyed by their SHA-256 digest, as an admitted page would.
 #[cfg(test)]
 fn restore(bytes: &[u8]) -> Result<Arc<RetainedInterface>, String> {
     restore_digest(bytes.len(), Sha256::digest(bytes).into(), || {

@@ -26,6 +26,7 @@ pub struct SelectedCapability {
 }
 
 impl SelectedCapability {
+    /// Renders the name and version as one backticked phrase, the form a capability refusal quotes.
     fn shown(&self) -> String {
         format!("`{} {}`", self.capability, self.version)
     }

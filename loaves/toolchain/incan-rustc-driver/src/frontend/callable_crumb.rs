@@ -38,6 +38,8 @@ impl CallableCheckerRows for CheckerRows {
     }
 }
 
+/// Encode the callable products of `module` from `source` as the inventory `decode` admits, with their checker rows
+/// written through Incan's record schema.
 pub(super) fn encode(
     products: &CallableBodyProducts,
     module: &CompilerNodeId,

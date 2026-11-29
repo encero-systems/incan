@@ -2,6 +2,8 @@ use super::GraphBodyRecordPages;
 use incan_frontend::checker_records::GraphBodyRecordSource;
 use sha2::{Digest, Sha256};
 
+/// A keyed page read opens only the requested owner's page: a missing page reads as none beside a malformed page of
+/// another owner, which fails only when that owner is read.
 #[test]
 fn keyed_body_pages_do_not_scan_unrequested_owners() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("incan-graph-body-pages-{}", std::process::id()));

@@ -70,6 +70,7 @@ pub(super) fn find_decorator_at_position(
     None
 }
 
+/// Append a completion item unless `label` was already offered, so each label appears once in the list.
 pub(super) fn push_completion(
     items: &mut Vec<CompletionItem>,
     seen: &mut HashSet<String>,
@@ -89,6 +90,7 @@ pub(super) fn push_completion(
     }
 }
 
+/// Map a Rust module child's kind hint to the LSP completion kind its item shows; `Other` shows as a reference.
 pub(super) fn completion_kind_for_module_child(kind: RustModuleChildKind) -> CompletionItemKind {
     match kind {
         RustModuleChildKind::Module => CompletionItemKind::MODULE,
@@ -100,6 +102,8 @@ pub(super) fn completion_kind_for_module_child(kind: RustModuleChildKind) -> Com
     }
 }
 
+/// Split a line that ends in `base.partial` into the identifier before the last dot and the partial member after it.
+/// Returns `None` when the partial holds a non-identifier character or no identifier precedes the dot.
 pub(super) fn rust_member_completion_context(line_prefix: &str) -> Option<(&str, &str)> {
     let trimmed = line_prefix.trim_end();
     let dot_idx = trimmed.rfind('.')?;
@@ -169,6 +173,8 @@ pub(super) fn builtin_list_member_completions(line_prefix: &str) -> Option<Vec<C
     if items.is_empty() { None } else { Some(items) }
 }
 
+/// Return the members of a Rust-imported name before the dot that start with the typed partial: a module's children,
+/// a type's associated functions without a receiver, or a trait's items. Returns `None` when nothing matches.
 pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustOriginSymbol]) -> Option<Vec<CompletionItem>> {
     let (base, partial) = rust_member_completion_context(line_prefix)?;
     let rust_symbol = symbols.iter().find(|sym| sym.local_name == base)?;

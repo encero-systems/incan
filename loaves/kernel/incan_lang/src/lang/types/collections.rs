@@ -209,6 +209,7 @@ pub fn info_for(id: CollectionTypeId) -> CollectionTypeInfo {
     }
 }
 
+/// Build one stable collection type registry entry whose descriptor is its canonical spelling, with no examples.
 const fn info(
     id: CollectionTypeId,
     canonical: &'static str,

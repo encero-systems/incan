@@ -38,6 +38,7 @@ struct NamespaceDigest {
 }
 
 impl NamespaceDigest {
+    /// Take the frame and value digests a selected store reference seals.
     fn from_reference(reference: &NamespaceReference) -> Self {
         Self {
             frame: Some(reference.frame_digest.clone()),
@@ -45,6 +46,8 @@ impl NamespaceDigest {
         }
     }
 
+    /// Whether `reference` names the same value and, when a frame sealed this digest, the same frame. A value the
+    /// compiler just published has no frame yet, so it matches any frame.
     fn matches(&self, reference: &NamespaceReference) -> bool {
         self.value == reference.value_digest && self.frame.as_ref().is_none_or(|frame| frame == &reference.frame_digest)
     }
@@ -391,6 +394,8 @@ impl NamespacePages {
         entry.selected.digest.matches(reference).then_some(entry)
     }
 
+    /// Record the selection made for `source` in this request, for `retain` or `settle` to keep later. Without a
+    /// resident scope nothing is recorded.
     fn note(&self, source: &str, selected: SelectedBody) {
         if self.scope.is_some()
             && let Ok(mut checked) = self.checked.lock()
@@ -461,6 +466,7 @@ impl NamespacePages {
         Ok(Arc::new(recorded))
     }
 
+    /// Whether this request has a resident scope and noted a selection for `source`, so its Body IR can be retained.
     pub(super) fn retains(&self, source: &str) -> bool {
         self.scope.is_some() && self.checked.lock().is_ok_and(|checked| checked.contains_key(source))
     }
@@ -500,6 +506,8 @@ impl NamespacePages {
         }
     }
 
+    /// Hold `source`'s body in the resident cache of this program scope unless that would pass the namespace or byte
+    /// bound; `body` is built only once it will be kept.
     fn keep(&self, source: String, selected: SelectedBody, body: impl FnOnce() -> ResidentBodyIr) {
         let Some(scope) = &self.scope else { return };
         let Ok(mut resident) = RESIDENT.lock() else { return };
@@ -551,6 +559,7 @@ fn namespace_codec_error(error: internal_models::CodecFault) -> RecordAdapterFau
     RecordAdapterFault::InvalidField(format!("graph namespace page refused: {error:?}"))
 }
 
+/// Decode a namespace's encoded Body IR module, reporting a refusal as an invalid graph namespace field.
 fn decode_namespace_body(bytes: &[u8]) -> Result<BodyIrModule, RecordAdapterFault> {
     incan_semantics_core::executable_representation::decode_namespace_module(bytes)
         .map_err(|error| RecordAdapterFault::InvalidField(format!("graph namespace Body IR refused: {error}")))

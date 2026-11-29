@@ -154,6 +154,7 @@ impl GraphBodyOutput {
         self.path.is_some()
     }
 
+    /// Whether Oven's output path asked for contract rows, so the checker keeps the settled input access for them.
     pub(super) fn requests_contracts(&self) -> bool {
         self.report_contracts
     }

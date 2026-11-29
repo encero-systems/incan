@@ -148,6 +148,7 @@ pub const fn changes_receiver(id: ListMethodId) -> bool {
     }
 }
 
+/// Build one stable list method registry entry, with no examples.
 const fn info(
     id: ListMethodId,
     canonical: &'static str,

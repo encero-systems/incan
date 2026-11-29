@@ -163,6 +163,7 @@ pub fn info_for(id: FloatMethodId) -> &'static FloatMethodInfo {
     super::info_for_impl(FLOAT_METHODS, id, "float method info missing")
 }
 
+/// Build one stable float method registry entry, with no examples.
 const fn info(
     id: FloatMethodId,
     canonical: &'static str,

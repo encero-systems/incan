@@ -77,18 +77,22 @@ pub const OPTION_METHODS: &[OptionMethodInfo] = &[
     ),
 ];
 
+/// Resolve an option method spelling, canonical first and then alias, to its stable id.
 pub fn from_str(name: &str) -> Option<OptionMethodId> {
     super::from_str_impl(OPTION_METHODS, name)
 }
 
+/// Return the canonical spelling for an option method.
 pub fn as_str(id: OptionMethodId) -> &'static str {
     info_for(id).canonical
 }
 
+/// Return the full metadata entry for an option method; panics if the registry has no entry for `id`.
 pub fn info_for(id: OptionMethodId) -> &'static OptionMethodInfo {
     super::info_for_impl(OPTION_METHODS, id, "option method info missing")
 }
 
+/// Build one stable option method registry entry, with no examples.
 const fn info(
     id: OptionMethodId,
     canonical: &'static str,

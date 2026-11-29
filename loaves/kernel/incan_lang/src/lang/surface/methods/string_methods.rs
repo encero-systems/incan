@@ -244,6 +244,7 @@ pub fn info_for(id: StringMethodId) -> &'static StringMethodInfo {
     }
 }
 
+/// Build one stable string method registry entry, with no examples.
 const fn info(
     id: StringMethodId,
     canonical: &'static str,

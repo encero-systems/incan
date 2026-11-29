@@ -20,10 +20,12 @@ pub(crate) struct DefinitionInput {
 }
 
 impl DefinitionInput {
+    /// The record identity the definition was admitted under, such as `pub::probe::run`; a layout's is its name.
     pub(crate) fn identity(&self) -> &str {
         &self.identity
     }
 
+    /// The bare hex digest of the definition's record input, which its tracked-input attribute carries to rustc.
     pub(crate) fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
@@ -88,6 +90,7 @@ impl PlanReader {
         Ok(reader)
     }
 
+    /// Index the plan's functions by name, the first position winning, beside the given function and layout inputs.
     fn with_inputs(
         plan: Arc<Plan>,
         function_inputs: HashMap<String, DefinitionInput>,
@@ -288,6 +291,7 @@ impl PlanReader {
         self.by_name.contains_key(name)
     }
 
+    /// Fingerprint every model and enum layout of the plan from its debug text, keyed and identified by its name.
     fn layout_inputs(plan: &Plan) -> Result<HashMap<String, DefinitionInput>, String> {
         let mut inputs = HashMap::new();
         for layout in &plan.models {
@@ -322,14 +326,18 @@ impl PlanReader {
         self.by_name.get(name).map(|position| &*self.plan.functions[*position])
     }
 
+    /// The authenticated record input of the active function `name`, when the report supplied one.
     pub(super) fn function_input(&self, name: &str) -> Option<&DefinitionInput> {
         self.function_inputs.get(name)
     }
 
+    /// The record input of the model or enum layout `name`, which its type alias carries as a tracked input.
     pub(super) fn alias_input(&self, name: &str) -> Option<&DefinitionInput> {
         self.alias_inputs.get(name)
     }
 
+    /// The codegen unit of function `name`: its record input's partition, or the same stable partition of `name`
+    /// itself when it has no record input.
     pub(super) fn function_partition(&self, name: &str) -> usize {
         self.function_inputs
             .get(name)

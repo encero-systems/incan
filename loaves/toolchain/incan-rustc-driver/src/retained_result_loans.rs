@@ -77,6 +77,7 @@ struct ErasedRegions;
 impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for ErasedRegions {
     type Result = ControlFlow<()>;
 
+    /// Walk into a type's parts, but skip a function pointer, whose regions its own binder owns.
     fn visit_ty(&mut self, value: Ty<'tcx>) -> Self::Result {
         if matches!(value.kind(), ty::FnPtr(..)) {
             return ControlFlow::Continue(());
@@ -84,6 +85,7 @@ impl<'tcx> TypeVisitor<TyCtxt<'tcx>> for ErasedRegions {
         rustc_middle::ty::TypeSuperVisitable::super_visit_with(&value, self)
     }
 
+    /// Break at an erased region; every other region lets the walk continue.
     fn visit_region(&mut self, region: ty::Region<'tcx>) -> Self::Result {
         if region.is_erased() {
             ControlFlow::Break(())

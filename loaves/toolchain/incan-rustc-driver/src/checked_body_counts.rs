@@ -5,6 +5,8 @@ use incan_driver::error::{CliError, CliResult};
 use std::io::Write;
 use std::path::Path;
 
+/// Encode the checked and reused body totals over every module, with `decoded` physical decodes, as the private
+/// body-count record; a total beyond `i64` is refused.
 pub(crate) fn encode(bodies: &CheckedBodies, decoded: usize) -> CliResult<Vec<u8>> {
     let count = |n| i64::try_from(n).map_err(|_| CliError::failure("checked body count exceeds i64"));
     let checked: usize = bodies.modules.iter().map(|module| module.checked.len()).sum();

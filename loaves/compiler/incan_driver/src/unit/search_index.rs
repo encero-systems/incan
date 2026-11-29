@@ -17,6 +17,8 @@ struct LegacyIndex {
     search: Vec<PathBuf>,
 }
 
+/// Reads a search index's directories after checking that its bytes hash to the digest its file is named by. A
+/// `.crumb` file is decoded as a Crumb and refused above 64 MiB; any other is read as the legacy JSON index.
 pub(super) fn read_search_index(path: &Path) -> CliResult<Vec<PathBuf>> {
     let current = path.extension().and_then(|e| e.to_str()) == Some("crumb");
     let bytes = if current {
@@ -52,6 +54,7 @@ pub(super) fn read_search_index(path: &Path) -> CliResult<Vec<PathBuf>> {
     Ok(index.search)
 }
 
+/// Builds the failure that names the unreadable search index and why it was refused.
 fn failed(path: &Path, reason: impl std::fmt::Display) -> CliError {
     CliError::failure(format!("cannot read the search index {}: {reason}", path.display()))
 }

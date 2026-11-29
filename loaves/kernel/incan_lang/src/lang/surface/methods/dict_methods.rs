@@ -89,6 +89,7 @@ pub const fn changes_receiver(id: DictMethodId) -> bool {
     }
 }
 
+/// Build one stable dict method registry entry, with no examples.
 const fn info(
     id: DictMethodId,
     canonical: &'static str,

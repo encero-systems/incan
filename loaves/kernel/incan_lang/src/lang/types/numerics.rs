@@ -488,6 +488,8 @@ impl NumericTypeInfo {
     }
 }
 
+/// Build one stable numeric type registry entry, introduced by RFC 009 in 0.3, whose descriptor is its canonical
+/// spelling, with no examples.
 const fn info(
     id: NumericTypeId,
     canonical: &'static str,

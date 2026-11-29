@@ -60,6 +60,7 @@ pub const fn changes_receiver(id: SetMethodId) -> bool {
     }
 }
 
+/// Build one stable set method registry entry, with no examples.
 const fn info(
     id: SetMethodId,
     canonical: &'static str,

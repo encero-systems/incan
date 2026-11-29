@@ -575,6 +575,9 @@ fn projected_body_digest(body: &crate::body_ir::Body) -> Result<String, DigestEr
     scoped_digest(body, &context, b"incan.checked-body/2", false)
 }
 
+/// Hash `value`'s meaning under `profile`, with nominals and type parameters bound through `context`, as
+/// `sha256:<hex>`. With `layout`, an unbound nominal carrier is refused and the fields a layout witness digests
+/// separately are skipped.
 fn scoped_digest<T: ?Sized + Serialize>(
     value: &T,
     context: &SourceSignatureContext<'_>,
@@ -592,6 +595,7 @@ fn scoped_digest<T: ?Sized + Serialize>(
     Ok(format!("sha256:{}", hex::encode(hasher.finalize())))
 }
 
+/// Digest a field-default or partial-default frame for a layout witness, in layout mode under the body's own bindings.
 fn layout_body_digest(body: &crate::body_ir::Body) -> Result<String, DigestError> {
     let context = SourceSignatureContext {
         nominals: &body.named_type_identities,

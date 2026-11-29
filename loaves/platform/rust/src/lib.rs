@@ -28,6 +28,8 @@ type MemoryReader = Option<
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
+    /// libmalloc: write the address and length of an allocator-owned array of `task`'s malloc zones; `reader` reads a
+    /// remote task's memory and is none for the current task.
     fn malloc_get_all_zones(
         task: libc::task_t,
         reader: MemoryReader,

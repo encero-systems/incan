@@ -158,6 +158,7 @@ impl StringLikeInfo {
     }
 }
 
+/// Build one stable string-like type registry entry whose descriptor is its canonical spelling, with no examples.
 const fn info(
     id: StringLikeId,
     canonical: &'static str,

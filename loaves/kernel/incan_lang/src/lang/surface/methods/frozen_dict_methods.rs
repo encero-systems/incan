@@ -58,6 +58,7 @@ pub fn info_for(id: FrozenDictMethodId) -> &'static FrozenDictMethodInfo {
     super::info_for_impl(FROZEN_DICT_METHODS, id, "frozen dict method info missing")
 }
 
+/// Build one stable frozen dict method registry entry, with no examples.
 const fn info(
     id: FrozenDictMethodId,
     canonical: &'static str,

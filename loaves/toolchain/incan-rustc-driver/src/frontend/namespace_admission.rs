@@ -58,6 +58,7 @@ pub(super) struct FrameAccess {
 }
 
 impl FrameAccess {
+    /// Share the request's frame reader, with no frame verified yet.
     pub(super) fn new(reader: incan_worker_host_native::NamespaceFrameReader) -> Self {
         Self {
             reader: Arc::new(Mutex::new(reader)),

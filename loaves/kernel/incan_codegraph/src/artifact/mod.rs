@@ -342,6 +342,8 @@ fn section(bytes: &[u8], at: usize) -> Result<(&[u8], usize), GraphArtifactError
     Ok((bytes.get(start..end).ok_or_else(malformed)?, end))
 }
 
+/// The Crumb selector and versioned model path that a graph record kind's rows are written under; `None` for a kind
+/// the wire format does not know.
 fn crumb_model(kind: &str) -> Option<(&'static [u8], &'static str)> {
     Some(match kind {
         "header" => (b"cghead\0", "incan.codegraph.header/2"),
