@@ -1028,6 +1028,7 @@ def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, str]
         "INCAN_HOME": home.0,
         "INCAN_STDLIB": stdlib,
         "INCAN_NO_BANNER": "1",
+        # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": oven.0,
         "RUSTUP_TOOLCHAIN": "1.98.0",

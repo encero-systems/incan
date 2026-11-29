@@ -129,7 +129,6 @@ pub def launch(
     # Every command starts with the case's `target/incan` in place, as cases that write below `target/` expect.
     trace_file(project).parent().mkdir(true, true).map_err((error) => error.message())?
     command.env("INCAN_ENGINE_TRACE", "")
-    command.env("OVEN_OWNER", "off")
     for setting in environment:
         name, value = environment_setting(setting)?
         command.env(name, value)

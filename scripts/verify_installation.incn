@@ -767,7 +767,6 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
         .env("INCAN_HOME", installation.home.0)
         .env("INCAN_STDLIB", "")
         .env("INCAN_NO_BANNER", "1")
-        .env("OVEN_OWNER", "off")
         .env("RUSTUP_TOOLCHAIN", "1.98.0")
         .env_remove("RUSTC_BOOTSTRAP")
         .arg("describe-unit")
@@ -944,7 +943,6 @@ def command_environment(installation: Installation) -> Dict[str, str]:
         "INCAN_HOME": installation.home.0,
         "INCAN_STDLIB": "",
         "INCAN_NO_BANNER": "1",
-        "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": installation.oven.0,
         "RUSTUP_TOOLCHAIN": "1.98.0",
     }

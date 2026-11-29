@@ -320,7 +320,6 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
             executable=oven.0,
             arguments=["run", outer.0],
             environment={
-                "INCAN_ENGINE": "records",
                 "INCAN_BAKERY": bakery.0,
                 "PROOF_OVEN": oven.0,
                 "PROOF_INNER": inner.0,
@@ -384,7 +383,7 @@ def start_warm_engine_control(installed: Path, root: Path, program: Path) -> Res
         name="warm-engine-control",
         executable=executable.0,
         arguments=["run", program.0],
-        environment={"INCAN_ENGINE": "records", "INCAN_BAKERY": root.joinpath("editor-bakery").0},
+        environment={"INCAN_BAKERY": root.joinpath("editor-bakery").0},
         remove_environment=[],
         directory=Some(program.parent()),
         log=root.joinpath("editor.log"),

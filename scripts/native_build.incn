@@ -714,6 +714,7 @@ def common_environment(context: NativeContext) -> Dict[str, str]:
         "INCAN_HOME": context.home.0,
         "INCAN_STDLIB": context.stdlib,
         "INCAN_NO_BANNER": "1",
+        # A seed of 0.6.0-dev.9 or earlier still starts resident owners unless told not to.
         "OVEN_OWNER": "off",
         "OVEN_ENGINE_BINARY": context.builder,
         "RUSTUP_TOOLCHAIN": "1.98.0",

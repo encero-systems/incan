@@ -64,6 +64,7 @@ runs:
           printf 'INCAN_SYSROOT=%s\n' "$(rustup run 1.98.0 rustc --print sysroot)"
           printf 'RUSTUP_TOOLCHAIN=1.98.0\n'
           printf 'INCAN_NO_BANNER=1\n'
+          # The pinned build toolchain predates 0.6.0-dev.10 and still starts resident owners unless told not to.
           printf 'OVEN_OWNER=off\n'
         } >> "$GITHUB_ENV"
         printf '%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin" >> "$GITHUB_PATH"
@@ -75,6 +76,7 @@ runs:
         INCAN_LSP: ${{ runner.temp }}/incan-build-toolchain/bin/incan-lsp
         INCAN_RELEASE_ARCHIVE: ${{ runner.temp }}/build-toolchain-bundle/toolchain.tar.zst
         RUSTUP_TOOLCHAIN: 1.98.0
+        # The pinned build toolchain still starts resident owners unless told not to.
         OVEN_OWNER: off
       run: >-
         "$INCAN_HOME/bin/incan" run scripts/verify_installation.incn --

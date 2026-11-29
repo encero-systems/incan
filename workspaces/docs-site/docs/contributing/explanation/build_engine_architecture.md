@@ -409,7 +409,7 @@ For base source S and edit E giving S′:
 - **Warm** runs records mode on S, applies E, and runs records mode on S′ in the same project view.
 - **Cold** runs records mode on S′ in a fresh project view with the same admitted frozen roots and no project results.
 - **Cold-before** runs cold on S as well, so the expected dirty set can be computed.
-- **Legacy** runs `INCAN_ENGINE=legacy` on S′.
+- **Legacy** ran the first engine on S′ while it existed; since 0.6.0-dev.10 it runs on an installed 0.6.0-dev.9 home.
 
 The comparisons:
 
@@ -636,7 +636,7 @@ Each ID (BE for "build engine") names one decision, the alternative it rejects a
 | BE-33 | A shared result is published once, then admitted and selected independently per caller | One caller's cancellation, rejection or superseded head must not fail another caller's valid selection. | §7.3 |
 | BE-34 | Comments, docs and positions are records outside semantic identity; diagnostics bind to node identities, native line tables to position maps | Comments and positions inside semantic identity make a comment or blank-line edit re-check the declaration and everything that reads it. | [Source positions, comments and docs](#source-positions-comments-and-docs) |
 
-Migration uses `INCAN_ENGINE=legacy|records`, where `legacy` selects the first engine. The selector is inherited by child tools and recorded in the run. In records mode an unsupported capability or defect is an explicit failure, never a fall-through to the first engine.
+Migration used `INCAN_ENGINE=legacy|records`, where `legacy` selected the first engine. 0.6.0-dev.10 removed the selector with the first engine: every command runs on records, and an unsupported capability or defect is an explicit failure.
 
 ## Stages and order
 
@@ -917,7 +917,7 @@ The platform is one Loaf, `incan_platform` in `loaves/platform`, between foundat
 | Run and test | Engine execution actions | Reused in part: `workspaces/oven/src/testing.incn` | Execution ticket, harness partitions, fresh cases | Runner and Oven both decide batching in the reused code; one home in E5 |
 | Readers | Engine query surface | Reused in part: `workspaces/oven/src/graph_context_index.incn`, `workspaces/contracts/src/graph.incn` (#2484) | `Query` / `Page`, typed cursors; graph reads through an RFC 166 `GraphRead` adapter over stored relationships | In-memory node and link structures duplicate the store; replaced by the `GraphRead` adapter in S3 |
 | Profiling and proofs | Engine over platform tracing | To be built | `oven inspect run <id> --proofs`, `--engine-report` | See tracing flag |
-| Engine selector | Engine entry in `workspaces/oven/src/main.incn` | To be built | `INCAN_ENGINE=legacy\|records` | Temporary by design; removed at E7 |
+| Engine selector | Engine entry in `workspaces/oven/src/main.incn` | Removed in 0.6.0-dev.10 | `INCAN_ENGINE=legacy\|records` while both engines existed | Temporary by design; removed at E7 |
 | Toolchain release | `oven bake` of the toolchain's Loaf graph | To be built; `scripts/release.incn` currently supplies a typed, hand-ordered native-build graph | Bake the driver, runtime and std as units in dependency order; pack the admitted set | E3 replaces the hand-ordered graph inside the Incan release program; no shell release authority remains |
 
 ## Language and platform boundary
@@ -1533,7 +1533,7 @@ The new engine must remove unnecessary work by counts first: hello loads only it
 
 ### 12. Migration and ownership boundaries
 
-Use a single development selector, `INCAN_ENGINE=legacy|records`, inherited by child tools and recorded in the run. It chooses the complete invocation before work starts. Default remains legacy until acceptance and approval. This keeps existing command arguments and CI scripts intact; the harness selects an engine by environment. The selector is temporary, not a second permanent backend product.
+Migration used a single development selector, `INCAN_ENGINE=legacy|records`, inherited by child tools and recorded in the run. It chose the complete invocation before work started and kept existing command arguments and CI scripts intact. The selector was temporary, not a second permanent backend product: 0.6.0-dev.10 removed it with the first engine.
 
 In records mode, unsupported capability or a store/compiler defect is an explicit failure. It never falls through to legacy. Existing valid fixtures remain frozen. A failure is fixed or blocks promotion; it is not removed from the census or hidden by routing that case through the old engine.
 
