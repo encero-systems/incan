@@ -192,6 +192,8 @@ pub(super) fn write_cache(path: &Path, kind: &str, guard: [u8; 32], digest: &str
     super::publish_private_record(path, &bytes, "pending")
 }
 
+/// Read the content digest retained for the artifact keyed `key`, accepted only from an identity record written under
+/// the same file generation. `None` when the record is missing, oversized or stale.
 fn retained_digest(path: &Path, key: &str, generation: Generation) -> Option<String> {
     let (digest, _) = read_cache(
         path,
@@ -202,6 +204,8 @@ fn retained_digest(path: &Path, key: &str, generation: Generation) -> Option<Str
     Some(digest)
 }
 
+/// Retain `digest` for the artifact keyed `key` under its current file generation, as an identity record with no
+/// payload.
 fn store(path: &Path, key: &str, generation: Generation, digest: &str) -> io::Result<()> {
     write_cache(path, "identity", generation.guard(key.as_bytes()), digest, Vec::new())
 }

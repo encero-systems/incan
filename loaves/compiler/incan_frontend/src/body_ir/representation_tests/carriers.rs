@@ -863,6 +863,8 @@ pub model LocalRecord:
     Ok(())
 }
 
+/// `iter()` on a named list borrows its receiver, while `iter()` on the fresh list returned by `values.clone()` takes
+/// ownership of it.
 #[test]
 fn list_iterator_takes_ownership_of_a_fresh_receiver() -> Result<(), Box<dyn std::error::Error>> {
     let source = "def probe(values: list[int]) -> int:\n    first = values.iter().sum()\n    second = values.clone().iter().sum()\n    return first + second\n";

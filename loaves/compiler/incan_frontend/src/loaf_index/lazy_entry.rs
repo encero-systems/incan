@@ -160,6 +160,7 @@ impl IndexedLoaf {
         }
     }
 
+    /// Start from a summary already read, taking the entry's name and global contributions from it.
     pub(super) fn known(key: String, namespace: LoafNamespace, dir: PathBuf, summary: Summary) -> Self {
         let globals = Contributions {
             vocabulary: summary.vocabulary,
@@ -175,6 +176,7 @@ impl IndexedLoaf {
         )
     }
 
+    /// Start a catalog contributor whose summary is read only on first demand and must agree with `globals`.
     pub fn contributor(
         key: String,
         namespace: LoafNamespace,
@@ -214,6 +216,7 @@ impl IndexedLoaf {
             .flat_map(|s| s.rust_paths.iter())
     }
 
+    /// Index an already admitted entry: its summary comes from the artifact, and its entry demand is settled up front.
     pub fn admitted(entry: LoafEntry) -> Self {
         let indexed = Self::known(
             entry.key.clone(),
@@ -708,6 +711,8 @@ impl IndexedLoaf {
         Ok(selected)
     }
 
+    /// Select `binding` for `path`. Refuses a binding for another path, one whose canonical target is not a function
+    /// this Loaf owns, or one that differs from a binding already selected.
     fn admit_runtime_binding(
         &self,
         path: &str,
@@ -882,6 +887,8 @@ mod tests {
     use super::*;
     use crate::library_manifest::LibraryManifest;
 
+    /// A path executable projection reads a stable manifest, but a manifest replaced while the projection decodes it is
+    /// refused as stale under the manifest's path.
     #[test]
     fn a_path_executable_projection_refuses_manifest_replacement_during_decode()
     -> Result<(), Box<dyn std::error::Error>> {

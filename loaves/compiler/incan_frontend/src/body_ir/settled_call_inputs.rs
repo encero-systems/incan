@@ -23,6 +23,9 @@ pub struct SettledCallInputs {
 }
 
 impl SettledCallInputs {
+    /// Index each canonical body of `modules` under its stable locator, with a digest of its parameters' access,
+    /// ownership and mutability. Bodies whose locators collide are keyed by their physical identity instead, and a key
+    /// left with two different digests is ambiguous.
     pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, String> {
         let mut entries = BTreeMap::new();
         for body in modules.iter().flat_map(|m| &m.bodies) {
@@ -73,6 +76,7 @@ impl SettledCallInputs {
         Some((target, self.contract(target)?))
     }
 
+    /// The parameter contract digest of `target`, or `None` when the target is unknown or ambiguous.
     pub fn contract(&self, target: &str) -> Option<&str> {
         if self.ambiguous.contains(target) {
             return None;
@@ -80,10 +84,13 @@ impl SettledCallInputs {
         self.contracts.get(target).map(String::as_str)
     }
 
+    /// Whether `read` still names an unambiguous target whose current contract digest equals the one it recorded.
     pub fn matches(&self, read: &SettledCallRead) -> bool {
         !self.ambiguous.contains(&read.target) && self.contracts.get(&read.target) == Some(&read.digest)
     }
 
+    /// The settled reads the bodies of `module` make: one per calling body and direct function or method target indexed
+    /// here, with that target's contract digest, deduplicated and sorted.
     pub fn reads(&self, module: &mut bir::BodyIrModule) -> Vec<SettledCallRead> {
         let mut result = BTreeSet::new();
         for body in &mut module.bodies {

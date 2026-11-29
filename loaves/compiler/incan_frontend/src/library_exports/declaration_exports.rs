@@ -85,6 +85,7 @@ pub(super) fn checked_function_type_params(info: &FunctionInfo) -> Vec<CheckedTy
         .collect()
 }
 
+/// Extract a checked type alias export, resolving its target type against the checker's symbols.
 pub(super) fn checked_type_alias_export(alias: &TypeAliasDecl, checker: &TypeChecker) -> CheckedTypeAliasExport {
     let target = resolve_type(&alias.target.node, &checker.symbols);
     CheckedTypeAliasExport {
@@ -301,6 +302,7 @@ pub(super) fn checked_newtype_export(
     })
 }
 
+/// Extract a checked const export with the type the checker gave it; `None` unless the name is a checked variable.
 pub(super) fn checked_const_export(const_name: &str, checker: &TypeChecker) -> Option<CheckedConstExport> {
     let symbol = checker.lookup_symbol(const_name)?;
     let SymbolKind::Variable(variable_info) = &symbol.kind else {
@@ -312,6 +314,7 @@ pub(super) fn checked_const_export(const_name: &str, checker: &TypeChecker) -> O
     })
 }
 
+/// Extract a checked static export with its checked type; `None` unless the name is a checked static.
 pub(super) fn checked_static_export(static_name: &str, checker: &TypeChecker) -> Option<CheckedStaticExport> {
     let symbol = checker.lookup_symbol(static_name)?;
     let SymbolKind::Static(static_info) = &symbol.kind else {
@@ -323,6 +326,7 @@ pub(super) fn checked_static_export(static_name: &str, checker: &TypeChecker) ->
     })
 }
 
+/// Convert source type parameters into export type parameters with their trait bounds resolved.
 pub(super) fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Vec<CheckedTypeParam> {
     type_params
         .iter()

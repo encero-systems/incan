@@ -86,6 +86,9 @@ impl Liveness<'_> {
         }
     }
 
+    /// Visit one statement backward. A `Return`, `Break` or `Continue` first resets `live` to the set its exit
+    /// continues with, and an `IterNext` adds what is read after the loop; then the statement's write, nested control
+    /// flow and own operands apply.
     fn statement(&mut self, statement: &mut bir::Statement, live: &mut Live) {
         match &statement.kind {
             bir::StatementKind::Return { .. } => *live = self.exit.clone(),
@@ -383,6 +386,7 @@ fn read_operand(operand: &bir::Operand, live: &mut Live) {
     }
 }
 
+/// Keep a place's root local and the operands of its projection live.
 fn read_place(place: &bir::Place, live: &mut Live) {
     if let Some(local) = place.local_id() {
         live.insert(local);
@@ -390,6 +394,8 @@ fn read_place(place: &bir::Place, live: &mut Live) {
     read_projection(place, live);
 }
 
+/// Keep live the operands a projection evaluates: index operands and slice bounds. Fields, members, payloads and
+/// dereferences read nothing.
 fn read_projection(place: &bir::Place, live: &mut Live) {
     for element in &place.projection {
         match element {
@@ -438,6 +444,7 @@ pub(in crate::body_ir) fn own_operands<'statement>(
     }
 }
 
+/// Collect the operands an rvalue evaluates, in evaluation order.
 fn rvalue_operands<'statement>(rvalue: &'statement mut bir::Rvalue, operands: &mut Vec<&'statement mut bir::Operand>) {
     match rvalue {
         bir::Rvalue::Use(value) | bir::Rvalue::UnaryOp(_, value) => operands.push(value),
@@ -474,6 +481,7 @@ fn rvalue_operands<'statement>(rvalue: &'statement mut bir::Rvalue, operands: &m
     }
 }
 
+/// Collect each argument's operand, or a spread's source, in written order.
 fn argument_operands<'statement>(
     arguments: &'statement mut [bir::ArgumentElement],
     operands: &mut Vec<&'statement mut bir::Operand>,

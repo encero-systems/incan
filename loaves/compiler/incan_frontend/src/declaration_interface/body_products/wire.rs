@@ -11,7 +11,9 @@ use incan_semantics_core::CompilerNodeId;
 
 /// The driver supplies the ordinary Incan checker row codec to the already checked frontend.
 pub trait CallableCheckerRows {
+    /// Encode the checked fields of one row family as a checker record.
     fn write(&self, family: CallableRowFamily, fields: &[Vec<String>]) -> Result<Vec<u8>, String>;
+    /// Decode the checker record of the callable `owner` back into its fields, refusing a record of another family.
     fn read(&self, family: CallableRowFamily, value: &[u8], owner: &str) -> Result<Vec<Vec<String>>, String>;
 }
 
@@ -23,6 +25,8 @@ pub enum CallableRowFamily {
 }
 
 impl CallableHeader {
+    /// Copy a checked callable header into its transport form, splitting its replay into package, version, source path,
+    /// replay identity and function. Refuses any schema but 1.
     fn from_header(header: &CheckedCallableInterface) -> Result<Self, String> {
         let CheckedCallableInterface {
             schema,
@@ -50,6 +54,7 @@ impl CallableHeader {
         })
     }
 
+    /// Rebuild the schema 1 checked callable header from its transport form and validate it.
     fn into_header(self) -> Result<CheckedCallableInterface, String> {
         let Self {
             identity,
@@ -79,6 +84,7 @@ impl CallableHeader {
 }
 
 impl CallableRead {
+    /// Copy a checked read guard into its transport form. Refuses a guard whose name differs from its lookup witness's.
     fn from_guard(guard: &ReadGuard) -> Result<Self, String> {
         let ReadGuard {
             name,
@@ -97,6 +103,7 @@ impl CallableRead {
         })
     }
 
+    /// Rebuild the read guard, with a lookup witness under the read's own name.
     fn into_guard(self) -> ReadGuard {
         let Self {
             name,
@@ -213,6 +220,8 @@ impl CallableOwner {
 }
 
 impl CallableBodyProducts {
+    /// Validate the module's callable products and project them into one namespace cell: each header with its
+    /// signature, and each owner encoded with its checker rows and inline executable frame.
     pub fn crumb_fields(
         &self,
         module: &CompilerNodeId,

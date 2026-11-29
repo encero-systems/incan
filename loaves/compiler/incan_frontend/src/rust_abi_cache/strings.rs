@@ -73,6 +73,7 @@ struct Interned<'v, 't, T: ?Sized> {
 }
 
 impl<T: Serialize + ?Sized> Serialize for Interned<'_, '_, T> {
+    /// Serialize the wrapped value through `Interning`, so its strings land in the shared table.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         self.value.serialize(Interning {
             inner: serializer,
@@ -145,6 +146,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         serialize_bytes(&[u8]),
     );
 
+    /// Write the string as its `u32` table index, interning it on first use. Fails once the table outgrows `u32`.
     fn serialize_str(self, value: &str) -> Result<S::Ok, S::Error> {
         let id = self
             .table
@@ -154,32 +156,39 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         self.inner.serialize_u32(id)
     }
 
+    /// Forward unchanged: an absent value holds no string.
     fn serialize_none(self) -> Result<S::Ok, S::Error> {
         self.inner.serialize_none()
     }
 
+    /// Forward the present value wrapped, so strings inside it are interned.
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<S::Ok, S::Error> {
         let nested = self.nested(value);
         self.inner.serialize_some(&nested)
     }
 
+    /// Forward unchanged: a unit holds no string.
     fn serialize_unit(self) -> Result<S::Ok, S::Error> {
         self.inner.serialize_unit()
     }
 
+    /// Forward unchanged: a unit struct holds no string, and its type name is not interned.
     fn serialize_unit_struct(self, name: &'static str) -> Result<S::Ok, S::Error> {
         self.inner.serialize_unit_struct(name)
     }
 
+    /// Forward unchanged: postcard writes only the variant index, so no name enters the table.
     fn serialize_unit_variant(self, name: &'static str, index: u32, variant: &'static str) -> Result<S::Ok, S::Error> {
         self.inner.serialize_unit_variant(name, index, variant)
     }
 
+    /// Forward the inner value wrapped, so its strings are interned.
     fn serialize_newtype_struct<T: Serialize + ?Sized>(self, name: &'static str, value: &T) -> Result<S::Ok, S::Error> {
         let nested = self.nested(value);
         self.inner.serialize_newtype_struct(name, &nested)
     }
 
+    /// Forward the payload wrapped, so its strings are interned; the variant name is not.
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
         self,
         name: &'static str,
@@ -191,6 +200,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         self.inner.serialize_newtype_variant(name, index, variant, &nested)
     }
 
+    /// Open the inner sequence and wrap it, so each element interns its strings.
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, S::Error> {
         let table = self.table;
         Ok(Compound {
@@ -199,6 +209,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner tuple and wrap it, so each element interns its strings.
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, S::Error> {
         let table = self.table;
         Ok(Compound {
@@ -207,6 +218,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner tuple struct and wrap it, so each field interns its strings.
     fn serialize_tuple_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeTupleStruct, S::Error> {
         let table = self.table;
         Ok(Compound {
@@ -215,6 +227,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner tuple variant and wrap it, so each field interns its strings.
     fn serialize_tuple_variant(
         self,
         name: &'static str,
@@ -229,6 +242,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner map and wrap it, so its keys and values intern their strings.
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, S::Error> {
         let table = self.table;
         Ok(Compound {
@@ -237,6 +251,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner struct and wrap it, so each field value interns its strings; field names are not interned.
     fn serialize_struct(self, name: &'static str, len: usize) -> Result<Self::SerializeStruct, S::Error> {
         let table = self.table;
         Ok(Compound {
@@ -245,6 +260,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Open the inner struct variant and wrap it, so each field value interns its strings; field names are not.
     fn serialize_struct_variant(
         self,
         name: &'static str,
@@ -259,6 +275,7 @@ impl<'t, S: Serializer> Serializer for Interning<'t, S> {
         })
     }
 
+    /// Answer as the inner serializer does (false for postcard), so every type picks the same compact form.
     fn is_human_readable(&self) -> bool {
         self.inner.is_human_readable()
     }
@@ -268,11 +285,13 @@ impl<C: ser::SerializeSeq> ser::SerializeSeq for Compound<'_, C> {
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one sequence element through the shared table.
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_element(&nested)
     }
 
+    /// Close the inner sequence.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -282,11 +301,13 @@ impl<C: ser::SerializeTuple> ser::SerializeTuple for Compound<'_, C> {
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one tuple element through the shared table.
     fn serialize_element<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_element(&nested)
     }
 
+    /// Close the inner tuple.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -296,11 +317,13 @@ impl<C: ser::SerializeTupleStruct> ser::SerializeTupleStruct for Compound<'_, C>
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one tuple-struct field through the shared table.
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_field(&nested)
     }
 
+    /// Close the inner tuple struct.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -310,11 +333,13 @@ impl<C: ser::SerializeTupleVariant> ser::SerializeTupleVariant for Compound<'_, 
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one tuple-variant field through the shared table.
     fn serialize_field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_field(&nested)
     }
 
+    /// Close the inner tuple variant.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -324,16 +349,19 @@ impl<C: ser::SerializeMap> ser::SerializeMap for Compound<'_, C> {
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one map key through the shared table.
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), C::Error> {
         let nested = self.nested(key);
         self.inner.serialize_key(&nested)
     }
 
+    /// Serialize one map value through the shared table.
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_value(&nested)
     }
 
+    /// Close the inner map.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -343,15 +371,18 @@ impl<C: ser::SerializeStruct> ser::SerializeStruct for Compound<'_, C> {
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one field value through the shared table; the field name passes through as it is.
     fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_field(key, &nested)
     }
 
+    /// Tell the inner struct serializer the field is skipped; nothing is interned.
     fn skip_field(&mut self, key: &'static str) -> Result<(), C::Error> {
         self.inner.skip_field(key)
     }
 
+    /// Close the inner struct.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -361,15 +392,18 @@ impl<C: ser::SerializeStructVariant> ser::SerializeStructVariant for Compound<'_
     type Ok = C::Ok;
     type Error = C::Error;
 
+    /// Serialize one struct-variant field value through the shared table; the field name passes through as it is.
     fn serialize_field<T: Serialize + ?Sized>(&mut self, key: &'static str, value: &T) -> Result<(), C::Error> {
         let nested = self.nested(value);
         self.inner.serialize_field(key, &nested)
     }
 
+    /// Tell the inner struct-variant serializer the field is skipped; nothing is interned.
     fn skip_field(&mut self, key: &'static str) -> Result<(), C::Error> {
         self.inner.skip_field(key)
     }
 
+    /// Close the inner struct variant.
     fn end(self) -> Result<C::Ok, C::Error> {
         self.inner.end()
     }
@@ -444,15 +478,18 @@ impl<'de, D: Deserializer<'de>> Deserializer<'de> for Restoring<'_, D> {
         deserialize_ignored_any(),
     );
 
+    /// Read a `u32` table index where the string was written, and hand `visitor` the string it names.
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
         let strings = self.strings;
         self.inner.deserialize_u32(StringIndex { visitor, strings })
     }
 
+    /// Read an owned string the same way as a borrowed one: as its table index.
     fn deserialize_string<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, D::Error> {
         self.deserialize_str(visitor)
     }
 
+    /// Answer as the inner deserializer does, so every type expects the compact form it was written in.
     fn is_human_readable(&self) -> bool {
         self.inner.is_human_readable()
     }
@@ -467,10 +504,12 @@ struct StringIndex<'s, V> {
 impl<'de, V: Visitor<'de>> Visitor<'de> for StringIndex<'_, V> {
     type Value = V::Value;
 
+    /// Name the expected input in errors: an ABI cache string index.
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         formatter.write_str("an ABI cache string index")
     }
 
+    /// Look up `id` in the table and pass its string to the wrapped visitor. An index past the table is an error.
     fn visit_u32<E: de::Error>(self, id: u32) -> Result<V::Value, E> {
         let text = usize::try_from(id)
             .ok()
@@ -483,6 +522,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for StringIndex<'_, V> {
 impl<'de, S: DeserializeSeed<'de>> DeserializeSeed<'de> for Restored<'_, S> {
     type Value = S::Value;
 
+    /// Run the wrapped seed against a `Restoring` deserializer, so the strings below it are restored.
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<S::Value, D::Error> {
         self.inner.deserialize(Restoring {
             inner: deserializer,
@@ -503,6 +543,7 @@ macro_rules! forward_visit {
 impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
     type Value = V::Value;
 
+    /// Describe the expected input as the wrapped visitor does.
     fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         self.inner.expecting(formatter)
     }
@@ -528,22 +569,27 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
         visit_byte_buf(Vec<u8>),
     );
 
+    /// Forward text the input lends directly; text read through `deserialize_str` comes through `StringIndex`.
     fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<V::Value, E> {
         self.inner.visit_borrowed_str(value)
     }
 
+    /// Forward bytes the input lends directly; bytes are never interned.
     fn visit_borrowed_bytes<E: de::Error>(self, value: &'de [u8]) -> Result<V::Value, E> {
         self.inner.visit_borrowed_bytes(value)
     }
 
+    /// Forward an absent value unchanged.
     fn visit_none<E: de::Error>(self) -> Result<V::Value, E> {
         self.inner.visit_none()
     }
 
+    /// Forward a unit unchanged.
     fn visit_unit<E: de::Error>(self) -> Result<V::Value, E> {
         self.inner.visit_unit()
     }
 
+    /// Hand the wrapped visitor the present value through `Restoring`, so its strings are restored.
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
         let strings = self.strings;
         self.inner.visit_some(Restoring {
@@ -552,6 +598,7 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
         })
     }
 
+    /// Hand the wrapped visitor the inner value through `Restoring`, so its strings are restored.
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<V::Value, D::Error> {
         let strings = self.strings;
         self.inner.visit_newtype_struct(Restoring {
@@ -560,16 +607,19 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
         })
     }
 
+    /// Hand the wrapped visitor a sequence whose elements restore their strings.
     fn visit_seq<A: SeqAccess<'de>>(self, sequence: A) -> Result<V::Value, A::Error> {
         let access = self.wrap(sequence);
         self.inner.visit_seq(access)
     }
 
+    /// Hand the wrapped visitor a map whose keys and values restore their strings.
     fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<V::Value, A::Error> {
         let access = self.wrap(map);
         self.inner.visit_map(access)
     }
 
+    /// Hand the wrapped visitor an enum access whose tag and payload restore their strings.
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<V::Value, A::Error> {
         let access = self.wrap(data);
         self.inner.visit_enum(access)
@@ -579,11 +629,13 @@ impl<'de, V: Visitor<'de>> Visitor<'de> for Restored<'_, V> {
 impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restored<'_, A> {
     type Error = A::Error;
 
+    /// Read the next element with the seed wrapped, so its strings are restored.
     fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, A::Error> {
         let seed = self.wrap(seed);
         self.inner.next_element_seed(seed)
     }
 
+    /// Report the inner sequence's hint of the elements left.
     fn size_hint(&self) -> Option<usize> {
         self.inner.size_hint()
     }
@@ -592,16 +644,19 @@ impl<'de, A: SeqAccess<'de>> SeqAccess<'de> for Restored<'_, A> {
 impl<'de, A: MapAccess<'de>> MapAccess<'de> for Restored<'_, A> {
     type Error = A::Error;
 
+    /// Read the next map key with the seed wrapped, so its strings are restored.
     fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, A::Error> {
         let seed = self.wrap(seed);
         self.inner.next_key_seed(seed)
     }
 
+    /// Read the next map value with the seed wrapped, so its strings are restored.
     fn next_value_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<T::Value, A::Error> {
         let seed = self.wrap(seed);
         self.inner.next_value_seed(seed)
     }
 
+    /// Report the inner map's hint of the entries left.
     fn size_hint(&self) -> Option<usize> {
         self.inner.size_hint()
     }
@@ -611,6 +666,8 @@ impl<'de, 's, A: EnumAccess<'de>> EnumAccess<'de> for Restored<'s, A> {
     type Error = A::Error;
     type Variant = Restored<'s, A::Variant>;
 
+    /// Read the variant tag with the seed wrapped, then wrap the variant access it returns so the payload restores
+    /// its strings.
     fn variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<(T::Value, Self::Variant), A::Error> {
         let strings = self.strings;
         let (value, variant) = self.inner.variant_seed(Restored { inner: seed, strings })?;
@@ -627,20 +684,24 @@ impl<'de, 's, A: EnumAccess<'de>> EnumAccess<'de> for Restored<'s, A> {
 impl<'de, A: VariantAccess<'de>> VariantAccess<'de> for Restored<'_, A> {
     type Error = A::Error;
 
+    /// Forward unchanged: a unit variant carries no payload.
     fn unit_variant(self) -> Result<(), A::Error> {
         self.inner.unit_variant()
     }
 
+    /// Read the newtype variant's payload with the seed wrapped, so its strings are restored.
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, A::Error> {
         let seed = self.wrap(seed);
         self.inner.newtype_variant_seed(seed)
     }
 
+    /// Read the tuple variant's fields with the visitor wrapped, so their strings are restored.
     fn tuple_variant<V: Visitor<'de>>(self, len: usize, visitor: V) -> Result<V::Value, A::Error> {
         let visitor = self.wrap(visitor);
         self.inner.tuple_variant(len, visitor)
     }
 
+    /// Read the struct variant's fields with the visitor wrapped, so their strings are restored.
     fn struct_variant<V: Visitor<'de>>(
         self,
         fields: &'static [&'static str],

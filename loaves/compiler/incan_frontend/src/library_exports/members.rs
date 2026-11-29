@@ -442,6 +442,7 @@ pub(super) fn method_signature_sort_key(method: &CheckedMethod) -> String {
     format!("({params})->{}", method.return_type)
 }
 
+/// Sort `values` and return them, so exported name lists are deterministic.
 pub(super) fn sorted_vec(mut values: Vec<String>) -> Vec<String> {
     values.sort();
     values

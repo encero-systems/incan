@@ -656,6 +656,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
     }
 
+    /// Lower an expression used where a place is needed: a method receiver, or the base of a field or index projection.
+    /// Names, fields and indexing lower to places; constants, property reads, enum variants and other values are
+    /// materialized into a fresh temporary.
     pub(super) fn lower_expr_to_place(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,

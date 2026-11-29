@@ -290,6 +290,7 @@ pub(super) fn param_default_call_signature_from_checked(
     }
 }
 
+/// Convert a checked type parameter and its bounds into the serialized manifest shape.
 pub(super) fn type_param_from_checked(type_param: &CheckedTypeParam) -> TypeParamExport {
     TypeParamExport {
         name: type_param.name.clone(),
@@ -488,6 +489,7 @@ pub(crate) fn function_export_from_checked(package_name: &str, export: &CheckedF
     projected
 }
 
+/// Convert a checked type alias export, with its type parameters and target, into the serialized manifest shape.
 pub(super) fn type_alias_export_from_checked(export: &CheckedTypeAliasExport) -> TypeAliasExport {
     TypeAliasExport {
         name: export.name.clone(),
@@ -652,6 +654,7 @@ pub(super) fn newtype_export_from_checked(package_name: &str, export: &CheckedNe
     }
 }
 
+/// Convert a checked const export into its serialized manifest name and type.
 pub(super) fn const_export_from_checked(export: &CheckedConstExport) -> ConstExport {
     ConstExport {
         name: export.name.clone(),
@@ -659,6 +662,7 @@ pub(super) fn const_export_from_checked(export: &CheckedConstExport) -> ConstExp
     }
 }
 
+/// Convert a checked static export into its serialized manifest name and type.
 pub(super) fn static_export_from_checked(export: &CheckedStaticExport) -> StaticExport {
     StaticExport {
         name: export.name.clone(),

@@ -235,6 +235,9 @@ impl BodyBuilder<'_, '_> {
         place
     }
 
+    /// Confirm `place` is the checked source place of an explicit input: a local whose identity is `root`, entered
+    /// through a whole borrow local's dereference when there is one, then exactly the checked `fields`, with an index
+    /// at each of the `elements` positions. Any other storage is an error.
     pub(super) fn authenticate_input_place(
         &self,
         place: &bir::Place,

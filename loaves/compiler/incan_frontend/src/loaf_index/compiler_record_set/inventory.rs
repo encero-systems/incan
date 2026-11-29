@@ -127,6 +127,8 @@ pub(in crate::loaf_index) fn admit_capabilities(
     load_capabilities(set, profile, names).map_err(|reason| unreadable(dir, profile, reason))
 }
 
+/// Read the contributors record for `profile` and the `names` roster once per record set, and keep what it admits. A
+/// missing record admits nothing; several matches, or a mismatched key or revision, are an error.
 fn load_capabilities(
     set: &RecordSet,
     profile: &str,

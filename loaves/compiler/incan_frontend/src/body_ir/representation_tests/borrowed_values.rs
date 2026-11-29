@@ -303,6 +303,8 @@ fn explicit_borrows_refuse_and_copy_as_their_reference_twins() -> Result<(), Box
     Ok(())
 }
 
+/// Borrowed text and Rust values are read through the borrow with no copy, owned uses of borrowed text clone it, and an
+/// `Owned[T]` parameter refuses an implicit clone: one row per case in `BORROWED_VALUES_RENDERED_CASES`.
 #[test]
 fn borrowed_values_rendered_cases() {
     run_source_rows(BORROWED_VALUES_RENDERED_CASES, rendered_bodies);

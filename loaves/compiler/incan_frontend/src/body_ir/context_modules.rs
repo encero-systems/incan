@@ -34,24 +34,28 @@ impl<'a> IntoIterator for ContextModules<'a> {
     type Item = &'a bir::BodyIrModule;
     type IntoIter = ContextModulesIter<'a>;
 
+    /// Iterate the loaded modules, then the borrowed ones, as `iter` does.
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
     }
 }
 
 impl<'a> From<&'a [bir::BodyIrModule]> for ContextModules<'a> {
+    /// View a run of loaded modules with nothing borrowed.
     fn from(loaded: &'a [bir::BodyIrModule]) -> Self {
         Self { loaded, borrowed: &[] }
     }
 }
 
 impl<'a> From<&'a Vec<bir::BodyIrModule>> for ContextModules<'a> {
+    /// View a vector's modules as the loaded run, with nothing borrowed.
     fn from(loaded: &'a Vec<bir::BodyIrModule>) -> Self {
         Self::from(loaded.as_slice())
     }
 }
 
 impl<'a, const N: usize> From<&'a [bir::BodyIrModule; N]> for ContextModules<'a> {
+    /// View an array's modules as the loaded run, with nothing borrowed.
     fn from(loaded: &'a [bir::BodyIrModule; N]) -> Self {
         Self::from(loaded.as_slice())
     }
