@@ -90,12 +90,14 @@ struct LayoutCell<T> {
 pub struct TransitiveLayout<T>(Arc<LayoutCell<T>>);
 
 impl<T> Clone for TransitiveLayout<T> {
+    /// Another handle on the same layout cell, so every clone sees the layout once any of them builds it.
     fn clone(&self) -> Self {
         Self(Arc::clone(&self.0))
     }
 }
 
 impl<T: std::fmt::Debug> std::fmt::Debug for TransitiveLayout<T> {
+    /// Prints the built layout's own `Debug` form, or `deferred layout` while it is still unbuilt.
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self.0.value.get() {
             Some(value) => value.fmt(formatter),

@@ -13,11 +13,13 @@ const PROVIDER: &str = concat!(
     "pub def pick(value: int, extra: int = 0) -> int:\n    return value + extra\n",
 );
 
+/// The parsed program of `source`, with lexer or parser errors rendered as the failure.
 fn program(source: &str) -> Result<Program, String> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
 }
 
+/// The single-segment logical path of the module `name`.
 fn path(name: &str) -> Vec<String> {
     vec![name.to_owned()]
 }

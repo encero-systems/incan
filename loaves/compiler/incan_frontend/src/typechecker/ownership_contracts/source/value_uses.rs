@@ -42,10 +42,13 @@ pub(super) struct ValueUsePlan {
 }
 
 impl Builder<'_> {
+    /// Compare two checked value types through the nominal scope this builder retained.
     fn same_source_value_type(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
         super::super::projection::same_checked_value_type_in(&self.nominal_scope, actual, expected)
     }
 
+    /// Resolve a nominal spelling to its one canonical identity in the builder's retained nominal scope; `None` when it
+    /// is unknown or ambiguous.
     fn source_nominal_identity(&self, name: &str) -> Option<&CanonicalSymbolId> {
         super::super::projection::checked_nominal_identity_in(&self.nominal_scope, name)
     }

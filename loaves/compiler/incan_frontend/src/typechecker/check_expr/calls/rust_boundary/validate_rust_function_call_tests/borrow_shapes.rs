@@ -3,6 +3,8 @@
 use super::*;
 use crate::test_rows::{MutRow, run_mut_rows};
 
+/// Identity metadata prewarming skips `Box`, `Arc` and `Option` wrapper displays, owner-relative or standard, but still
+/// probes a nominal dependency item.
 #[test]
 fn rust_identity_prewarm_skips_owner_relative_standard_wrappers() {
     assert!(
@@ -23,6 +25,8 @@ fn rust_identity_prewarm_skips_owner_relative_standard_wrappers() {
     );
 }
 
+/// An owned Rust value at a `&T` or `&mut T` parameter records a shared or mutable borrow coercion, while an argument
+/// that already is that reference matches exactly.
 #[test]
 fn rust_concrete_reference_parameters_record_the_required_borrow_shape() {
     let checker = TypeChecker::new();
@@ -161,6 +165,8 @@ fn verify_native_owner_is_import_independent() {
     }
 }
 
+/// #1229: a by-value `Arc<dyn Trait>` matches itself exactly even when the parameter display is spaced differently,
+/// since both routes compact to one form.
 #[test]
 fn by_value_trait_object_inside_a_generic_matches_itself_on_every_route() {
     // #1229: the argument side reaches `resolved_type_from_rust_display` with the raw display while the
@@ -183,6 +189,8 @@ fn by_value_trait_object_inside_a_generic_matches_itself_on_every_route() {
     );
 }
 
+/// `impl Trait` parameters, spaced or compacted to `implBuf`, are by-value generic boundaries named by their own
+/// display; a `dyn` display names no type variable.
 #[test]
 fn anonymous_impl_trait_parameters_keep_by_value_shape_in_both_spellings() {
     for display in ["impl demo::Buf", "implBuf", "impl Buf"] {
@@ -196,6 +204,7 @@ fn anonymous_impl_trait_parameters_keep_by_value_shape_in_both_spellings() {
     assert_eq!(TypeChecker::rust_display_type_var_name("T"), Some("T"));
 }
 
+/// A trait-object value at a `&dyn` or `&mut dyn` parameter records a shared or mutable trait-object borrow coercion.
 #[test]
 fn rust_trait_object_parameters_record_the_required_borrow_shape() {
     let checker = TypeChecker::new();
@@ -212,6 +221,8 @@ fn rust_trait_object_parameters_record_the_required_borrow_shape() {
     );
 }
 
+/// A `&mut` Rust parameter refuses an immutable binding with a mutable-borrow diagnostic, while a `mut` binding records
+/// a mutable borrow coercion.
 #[test]
 fn mutable_rust_reference_rejects_an_immutable_binding() {
     let span = Span::new(10, 16);
@@ -320,6 +331,8 @@ fn rust_method_mutable_reference_rejects_an_immutable_binding() {
     assert!(checker.type_info.rust.arg_coercions.is_empty());
 }
 
+/// Each row checks one Rust boundary in a fresh checker: nested borrowed returns of exact generic boundaries, direct
+/// native returns of unresolved calls, and a mutable trait-object borrow of an immutable binding.
 #[test]
 fn borrow_shapes_fresh_checker_cases() {
     run_mut_rows(BORROW_SHAPES_FRESH_CHECKER_CASES, TypeChecker::new);

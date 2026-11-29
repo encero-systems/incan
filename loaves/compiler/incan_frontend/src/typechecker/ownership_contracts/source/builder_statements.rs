@@ -640,6 +640,8 @@ impl Builder<'_> {
         Ok((header, poll))
     }
 
+    /// Register each canonical local a loop pattern binds as a fresh owner replaced on every poll, and return them in
+    /// pattern order.
     fn register_fresh_loop_pattern(
         &mut self,
         pattern: &Spanned<crate::ast::Pattern>,

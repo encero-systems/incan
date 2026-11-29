@@ -34,6 +34,7 @@ impl SourceAccesses<'_, '_> {
         Ok(locals)
     }
 
+    /// The canonical locals a loop pattern binds, in pattern order.
     fn fresh_loop_pattern_bindings(
         &self,
         pattern: &Spanned<crate::ast::Pattern>,
@@ -43,6 +44,8 @@ impl SourceAccesses<'_, '_> {
         bindings
     }
 
+    /// Append the resolved local identity of each binding in a loop pattern, through tuples and groups; a binding that
+    /// resolved to anything but a local adds nothing.
     fn collect_fresh_loop_pattern_bindings(
         &self,
         pattern: &Spanned<crate::ast::Pattern>,

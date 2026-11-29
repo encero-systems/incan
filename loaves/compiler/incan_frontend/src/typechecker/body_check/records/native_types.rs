@@ -14,6 +14,7 @@ pub(super) fn native_type_fields(
     native_type_fields_at(positions, ty, fields, 0)
 }
 
+/// Encode `ty` at nesting `depth`, refusing a type nested more than 32 levels deep.
 fn native_type_fields_at(
     positions: &Positions,
     ty: &IncanType,
@@ -83,6 +84,7 @@ fn native_type_fields_at(
     Ok(())
 }
 
+/// Encode a single-operand wrapper, such as a reference or a type token, as its tag followed by the operand.
 fn nested(
     positions: &Positions,
     tag: &str,
@@ -94,6 +96,7 @@ fn nested(
     native_type_fields_at(positions, value, fields, depth + 1)
 }
 
+/// Encode a primitive type as `primitive` and its tag; a numeric type also carries its canonical numeric name.
 fn primitive_fields(value: &IncanPrimitiveType, fields: &mut Vec<String>) {
     let tag = match value {
         IncanPrimitiveType::Int => "int",
@@ -116,6 +119,8 @@ fn primitive_fields(value: &IncanPrimitiveType, fields: &mut Vec<String>) {
     fields.extend(["primitive".into(), tag.into()]);
 }
 
+/// Encode a callable parameter: its optional name, kind, default, preset, mutability and ownership flags, input access,
+/// then its type.
 fn native_parameter_fields(
     positions: &Positions,
     param: &IncanCallableParam,
@@ -159,6 +164,7 @@ pub(super) fn read_native_type(
     read_native_type_at(positions, fields, 0)
 }
 
+/// Decode one native type at nesting `depth`, refusing an unknown tag or a type nested more than 32 levels deep.
 fn read_native_type_at(
     positions: &Positions,
     fields: &mut std::slice::Iter<'_, String>,
@@ -229,6 +235,7 @@ fn read_native_type_at(
     })
 }
 
+/// Decode `count` sibling types one level deeper, refusing a count larger than the remaining fields.
 fn read_native_types(
     positions: &Positions,
     fields: &mut std::slice::Iter<'_, String>,
@@ -243,6 +250,7 @@ fn read_native_types(
         .collect()
 }
 
+/// Decode a primitive tag; a numeric name must be the canonical spelling of its numeric type.
 fn read_primitive(fields: &mut std::slice::Iter<'_, String>) -> Result<IncanPrimitiveType, NodeBindingError> {
     Ok(match next(fields)? {
         "int" => IncanPrimitiveType::Int,
@@ -264,6 +272,8 @@ fn read_primitive(fields: &mut std::slice::Iter<'_, String>) -> Result<IncanPrim
     })
 }
 
+/// Decode a callable parameter in the field order `native_parameter_fields` writes, refusing an unknown kind or input
+/// access.
 fn read_native_parameter(
     positions: &Positions,
     fields: &mut std::slice::Iter<'_, String>,
@@ -304,6 +314,7 @@ fn read_native_parameter(
     })
 }
 
+/// Decode a canonical lowercase boolean.
 fn read_bool(fields: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
     match next(fields)? {
         "true" => Ok(true),
@@ -312,6 +323,7 @@ fn read_bool(fields: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBind
     }
 }
 
+/// Read the next field, refusing an empty string.
 fn nonempty<'a>(fields: &mut std::slice::Iter<'a, String>) -> Result<&'a str, NodeBindingError> {
     let value = next(fields)?;
     if value.is_empty() {
@@ -321,6 +333,7 @@ fn nonempty<'a>(fields: &mut std::slice::Iter<'a, String>) -> Result<&'a str, No
     }
 }
 
+/// Decode a `u8` written in canonical decimal form, so a sign or leading zeros are refused.
 fn read_u8(fields: &mut std::slice::Iter<'_, String>) -> Result<u8, NodeBindingError> {
     let value = next(fields)?;
     let number = value.parse::<u8>().map_err(|_| NodeBindingError::MissingNode)?;
@@ -329,6 +342,7 @@ fn read_u8(fields: &mut std::slice::Iter<'_, String>) -> Result<u8, NodeBindingE
         .ok_or(NodeBindingError::MissingNode)
 }
 
+/// Decode a `u64` written in canonical decimal form, so a sign or leading zeros are refused.
 fn read_u64(fields: &mut std::slice::Iter<'_, String>) -> Result<u64, NodeBindingError> {
     let value = next(fields)?;
     let number = value.parse::<u64>().map_err(|_| NodeBindingError::MissingNode)?;

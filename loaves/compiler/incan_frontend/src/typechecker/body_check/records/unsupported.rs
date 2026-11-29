@@ -35,6 +35,8 @@ pub(super) fn expression_artifacts(value: &ExpressionArtifacts) -> Result<(), No
     Ok(())
 }
 
+/// Append `ExpressionArtifacts.<field>` for each nonempty field the record cannot represent; the fields bound to `_`
+/// are represented.
 fn collect_expression_artifacts(value: &ExpressionArtifacts, refusals: &mut Vec<&'static str>) {
     let ExpressionArtifacts {
         body_ir_open_calls,
@@ -131,6 +133,8 @@ pub(super) fn protocol_artifacts(value: &ProtocolArtifacts) -> Result<(), NodeBi
     Ok(())
 }
 
+/// Append `ProtocolArtifacts.<field>` for each nonempty iteration field, the only protocol artifacts the record cannot
+/// represent.
 fn collect_protocol_artifacts(value: &ProtocolArtifacts, refusals: &mut Vec<&'static str>) {
     let ProtocolArtifacts {
         explicit_input_calls: _,
@@ -162,6 +166,8 @@ pub(super) fn rust_interop_artifacts(value: &RustInteropArtifacts) -> Result<(),
     Ok(())
 }
 
+/// Append `RustInteropArtifacts.<field>` for each nonempty field the record cannot represent; the fields bound to `_`
+/// are represented.
 fn collect_rust_interop_artifacts(value: &RustInteropArtifacts, refusals: &mut Vec<&'static str>) {
     let RustInteropArtifacts {
         storage_types,
@@ -212,6 +218,7 @@ pub(super) fn trait_artifacts(value: &TraitArtifacts) -> Result<(), NodeBindingE
     Ok(())
 }
 
+/// Append `TraitArtifacts.<field>` for each nonempty field; the record represents no trait artifact yet.
 fn collect_trait_artifacts(value: &TraitArtifacts, refusals: &mut Vec<&'static str>) {
     let TraitArtifacts {
         direct_supertraits,
@@ -239,6 +246,8 @@ pub(super) fn cabi_interop_artifacts(value: &CAbiInteropArtifacts) -> Result<(),
     Ok(())
 }
 
+/// Append `CAbiInteropArtifacts.<field>` for each nonempty field the record cannot represent; only the C function calls
+/// are represented.
 fn collect_cabi_interop_artifacts(value: &CAbiInteropArtifacts, refusals: &mut Vec<&'static str>) {
     let CAbiInteropArtifacts {
         verified_bindings,

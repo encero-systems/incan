@@ -149,8 +149,10 @@ const RUST_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "adb8ce32c9b63958b84f8326831f92147145b46d9449370ea66017cc9250cc7c";
+const GENERATOR_SHA256: &str = "f9a3b600f8b399ef519bf22a3c5123b92599fe764f48e1c0e2520aa7389e8dd2";
 
+/// Project the Rust-interop artifact collections this codec owns into their `artifact-rust` rows; checked calls and
+/// iteration hooks are encoded by `rust_artifact_admission`.
 pub(super) fn project(
     positions: &Positions,
     rust: &crate::typechecker::type_info::RustInteropArtifacts,
@@ -203,6 +205,8 @@ pub(super) fn project(
     Ok(())
 }
 
+/// Restore one `artifact-rust` row into the collection its selector names, refusing an unknown selector, a duplicate
+/// entry or trailing fields. Returns whether the row was a Rust artifact.
 pub(super) fn restore(
     positions: &Positions,
     rust: &mut crate::typechecker::type_info::RustInteropArtifacts,
@@ -274,6 +278,7 @@ pub(super) fn restore(
     Ok(true)
 }
 
+/// Read the next field as an owned string, refusing an empty one.
 fn nonempty(values: &mut std::slice::Iter<'_, String>) -> Result<String, NodeBindingError> {
     let text = next(values)?;
     if text.is_empty() {
@@ -282,6 +287,7 @@ fn nonempty(values: &mut std::slice::Iter<'_, String>) -> Result<String, NodeBin
     Ok(text.to_owned())
 }
 
+/// Spell an argument coercion kind as its stable artifact tag; `read_coercion_tag` is the inverse.
 fn coercion_tag(kind: &RustArgCoercionKind) -> &'static str {
     match kind {
         RustArgCoercionKind::Builtin(CoercionPolicy::Exact) => "exact",
@@ -298,6 +304,7 @@ fn coercion_tag(kind: &RustArgCoercionKind) -> &'static str {
     }
 }
 
+/// Decode an argument coercion tag, refusing any tag outside the closed set.
 fn read_coercion_tag(value: &str) -> Result<RustArgCoercionKind, NodeBindingError> {
     match value {
         "exact" => Ok(RustArgCoercionKind::Builtin(CoercionPolicy::Exact)),

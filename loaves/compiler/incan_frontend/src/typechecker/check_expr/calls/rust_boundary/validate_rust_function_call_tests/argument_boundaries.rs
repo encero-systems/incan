@@ -2,6 +2,7 @@
 
 use super::*;
 
+/// A `List[str]` argument structurally matches a `Vec<String>` boundary.
 #[test]
 fn rust_arg_boundary_accepts_structural_list_to_vec() {
     let checker = TypeChecker::new();
@@ -9,6 +10,7 @@ fn rust_arg_boundary_accepts_structural_list_to_vec() {
     assert!(checker.rust_arg_matches_boundary(&arg_ty, "Vec<String>"));
 }
 
+/// An `Option[int]` argument structurally matches an `Option<i64>` boundary.
 #[test]
 fn rust_arg_boundary_accepts_structural_option_int_to_option_i64() {
     let checker = TypeChecker::new();
@@ -16,6 +18,8 @@ fn rust_arg_boundary_accepts_structural_option_int_to_option_i64() {
     assert!(checker.rust_arg_matches_boundary(&arg_ty, "Option<i64>"));
 }
 
+/// A frozen `str`-to-`float` dict does not match a `HashMap<&str, f32>` boundary, where its `float` values would narrow
+/// to `f32`.
 #[test]
 fn rust_arg_boundary_rejects_structural_float_to_f32() {
     let checker = TypeChecker::new();
@@ -23,6 +27,7 @@ fn rust_arg_boundary_rejects_structural_float_to_f32() {
     assert!(!checker.rust_arg_matches_boundary(&arg_ty, "std::collections::HashMap<&str, f32>"));
 }
 
+/// An exact-width `i16` argument widens losslessly to an `i64` boundary.
 #[test]
 fn rust_arg_boundary_accepts_lossless_exact_width_numeric_widening() {
     let checker = TypeChecker::new();
@@ -30,6 +35,7 @@ fn rust_arg_boundary_accepts_lossless_exact_width_numeric_widening() {
     assert!(checker.rust_arg_matches_boundary(&arg_ty, "i64"));
 }
 
+/// `isize` and `usize` arguments match their own pointer-sized Rust boundaries.
 #[test]
 fn rust_arg_boundary_accepts_pointer_sized_numeric_identity() {
     let checker = TypeChecker::new();
@@ -37,6 +43,7 @@ fn rust_arg_boundary_accepts_pointer_sized_numeric_identity() {
     assert!(checker.rust_arg_matches_boundary(&ResolvedType::Numeric(NumericTypeId::USize), "usize"));
 }
 
+/// An `i16` argument does not match an `i8` boundary, which would narrow it.
 #[test]
 fn rust_arg_boundary_rejects_exact_width_numeric_narrowing() {
     let checker = TypeChecker::new();
@@ -44,6 +51,7 @@ fn rust_arg_boundary_rejects_exact_width_numeric_narrowing() {
     assert!(!checker.rust_arg_matches_boundary(&arg_ty, "i8"));
 }
 
+/// A `List[str]` argument does not match a `Vec<i64>` boundary: a structural match needs matching element types.
 #[test]
 fn rust_arg_boundary_rejects_structural_list_str_to_vec_i64() {
     let checker = TypeChecker::new();
@@ -416,6 +424,7 @@ fn rust_lookup_preserving_method_accepts_string_probe_for_generic_ref_param() {
     TypeChecker::verify_written_native_method_arguments();
 }
 
+/// A `str` argument matches a boundary naming a rusttype newtype whose interop edge and implicit coercion admit it.
 #[test]
 fn rust_arg_boundary_accepts_rusttype_from_interop_target() {
     let mut checker = TypeChecker::new();
@@ -665,6 +674,8 @@ fn validate_rust_function_call_records_interop_coercion_for_rusttype_target() {
     );
 }
 
+/// Owned Incan values match generic Rust parameters written bare, borrowed (`&T`, `&TValue`) or as `impl Buf` with or
+/// without the space.
 #[test]
 fn borrowed_generic_rust_function_param_accepts_owned_incan_value() {
     let checker = TypeChecker::new();

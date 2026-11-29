@@ -37,6 +37,7 @@ fn arguments(program: &Program) -> Result<&[CallArg], Box<dyn std::error::Error>
     Ok(arguments)
 }
 
+/// A Rust record field with its type display and shape.
 fn field(name: &str, display: &str, shape: RustTypeShape) -> RustFieldInfo {
     RustFieldInfo {
         name: name.into(),
@@ -78,6 +79,8 @@ fn request(methods: Vec<RustMethodSig>, implemented_traits: Vec<RustImplementedT
     }
 }
 
+/// Associated functions publishing defaults for `limit`, `retries` and, with the wrong type, `label`, plus a
+/// `default_name` that lacks the default-publishing prefix.
 fn published() -> Vec<RustMethodSig> {
     vec![
         associated("__incan_default_limit", "i64"),
@@ -87,6 +90,8 @@ fn published() -> Vec<RustMethodSig> {
     ]
 }
 
+/// Check the parsed constructor call against `info` in a fresh checker, asserting it constructs `OWNER` whenever no
+/// error was reported, and return the checker with the call span.
 fn check(source: &str, info: &RustTypeInfo) -> Result<(TypeChecker, Span), Box<dyn std::error::Error>> {
     let (program, span) = constructor_call(source)?;
     let mut checker = TypeChecker::new();

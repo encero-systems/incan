@@ -205,6 +205,8 @@ impl TypeChecker {
         }
     }
 
+    /// Map each declared trait to the names of its direct supertraits, without type arguments: the edge list that cycle
+    /// detection walks.
     pub(super) fn supertrait_name_adjacency(&self) -> HashMap<String, Vec<String>> {
         let mut map: HashMap<String, Vec<String>> = HashMap::new();
         for sym in self.symbols.all_symbols() {
@@ -344,6 +346,8 @@ pub(super) fn find_supertrait_cycle_path(edges: &HashMap<String, Vec<String>>) -
     None
 }
 
+/// Walks the supertrait graph depth-first from `n`, coloring nodes in progress (1) and finished (2). Returns the stack
+/// from the first revisited in-progress node, which is a cycle.
 pub(super) fn dfs_supertrait_cycle(
     n: &str,
     edges: &HashMap<String, Vec<String>>,

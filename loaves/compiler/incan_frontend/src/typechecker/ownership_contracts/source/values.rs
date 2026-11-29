@@ -45,6 +45,9 @@ impl Builder<'_> {
         )
     }
 
+    /// The field type each written constructor argument at `span` fills, in written order, with the owner's type
+    /// arguments substituted; a newtype yields its substituted underlying type. `None` without a checked nominal owner
+    /// or field binding.
     fn constructor_argument_types(&self, span: Span) -> Option<Vec<ResolvedType>> {
         let ty = self.checker.type_info.expr_type(span)?;
         let (owner, arguments) = match ty {
@@ -499,6 +502,8 @@ impl Builder<'_> {
         Ok(())
     }
 
+    /// Whether one builtin index clones a borrow-free element of type `expected` from a list held directly by a fresh
+    /// loop local; an overloaded index operator never qualifies.
     fn fresh_loop_index_field(&mut self, value: &Spanned<Expr>, expected: &ResolvedType) -> bool {
         let Expr::Index(base, _) = &value.node else {
             return false;

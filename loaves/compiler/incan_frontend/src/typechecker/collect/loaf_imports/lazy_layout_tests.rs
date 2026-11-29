@@ -763,6 +763,9 @@ fn layout_difference_paths(
     }
 }
 
+/// Each row runs in its own temporary directory: a named type builds only the layouts read through it, an installed
+/// Loaf checks and seals as one whole, type origins are collected once per module graph, and root and authored layouts
+/// match their named records.
 #[test]
 fn lazy_layout_tests_tempdir_cases() {
     run_rows(

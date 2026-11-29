@@ -51,6 +51,8 @@ impl TypeChecker {
             Done,
         }
 
+        /// Walk the static dependency graph depth-first from `name`, reporting a cycle, spelled `a -> b -> a`, at the
+        /// static a walk re-enters while it is still in progress.
         fn visit(
             name: &str,
             graph: &HashMap<String, Vec<String>>,

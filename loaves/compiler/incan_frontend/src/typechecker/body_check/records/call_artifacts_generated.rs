@@ -155,7 +155,7 @@ const CALL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "adb8ce32c9b63958b84f8326831f92147145b46d9449370ea66017cc9250cc7c";
+const GENERATOR_SHA256: &str = "f9a3b600f8b399ef519bf22a3c5123b92599fe764f48e1c0e2520aa7389e8dd2";
 
 /// Project every call-artifact collection, in schema order, into its record rows.
 pub(super) fn project(

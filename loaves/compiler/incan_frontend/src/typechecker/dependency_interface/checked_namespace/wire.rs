@@ -29,17 +29,23 @@ pub enum NamespaceCell {
 
 /// Codec supplied by the native driver, whose dependency on the Incan compiler-record Loaf owns actual wire I/O.
 pub trait NamespaceCrumb {
+    /// Encode a projected namespace root as Crumb wire bytes.
     fn write(&self, root: NamespaceCell) -> Result<Vec<u8>, String>;
+    /// Decode Crumb wire bytes into a namespace root cell.
     fn read(&self, encoded: &[u8]) -> Result<NamespaceCell, String>;
 }
 
 type Cell = NamespaceCell;
 pub(crate) trait Project: Sized {
+    /// Represent this value as a logical namespace cell for the Crumb writer.
     fn project(&self) -> Cell;
+    /// Rebuild a value from the cell `project` produced, refusing a cell of the wrong shape.
     fn restore(value: Cell) -> Result<Self, String>;
+    /// Represent a slice as a list cell of its projected items; bytes override this with one binary cell.
     fn project_list(values: &[Self]) -> Cell {
         Cell::List(values.iter().map(Self::project).collect())
     }
+    /// Rebuild a list from a list cell, refusing any other cell or an item of the wrong shape.
     fn restore_list(value: Cell) -> Result<Vec<Self>, String> {
         let Cell::List(items) = value else {
             return Err("expected namespace list".into());
@@ -144,26 +150,32 @@ impl Project for [u8; 32] {
     }
 }
 impl<T: Project> Project for Box<T> {
+    /// Project the boxed value itself; the box leaves no trace on the wire.
     fn project(&self) -> Cell {
         (**self).project()
     }
+    /// Restore the inner value and box it.
     fn restore(value: Cell) -> Result<Self, String> {
         T::restore(value).map(Box::new)
     }
 }
 impl<T: Project> Project for Vec<T> {
+    /// Project through the item type's `project_list`, so a byte vector becomes one binary cell.
     fn project(&self) -> Cell {
         T::project_list(self)
     }
+    /// Restore through the item type's `restore_list`, the inverse of its `project_list`.
     fn restore(value: Cell) -> Result<Self, String> {
         T::restore_list(value)
     }
 }
 impl<T: Project> Project for Option<T> {
+    /// Project `None` as the none cell and a present value as a some cell around its projection.
     fn project(&self) -> Cell {
         self.as_ref()
             .map_or(Cell::None, |value| Cell::Some(Box::new(value.project())))
     }
+    /// Restore an option from a none or some cell, refusing any other cell.
     fn restore(value: Cell) -> Result<Self, String> {
         match value {
             Cell::None => Ok(None),
@@ -185,9 +197,11 @@ impl<T: Project> Project for std::sync::Arc<T> {
     }
 }
 impl<A: Project, B: Project> Project for (A, B) {
+    /// Project a pair as a two-item tuple cell.
     fn project(&self) -> Cell {
         Cell::Tuple(vec![self.0.project(), self.1.project()])
     }
+    /// Restore a pair from a tuple cell, refusing any other cell or an item count other than two.
     fn restore(value: Cell) -> Result<Self, String> {
         let Cell::Tuple(items) = value else {
             return Err("expected namespace pair".into());
@@ -197,9 +211,11 @@ impl<A: Project, B: Project> Project for (A, B) {
     }
 }
 impl<T: Project + Ord> Project for BTreeSet<T> {
+    /// Project the set as a list cell in ascending order.
     fn project(&self) -> Cell {
         Cell::List(self.iter().map(T::project).collect())
     }
+    /// Restore a set from a list cell, refusing items that are not strictly ascending.
     fn restore(value: Cell) -> Result<Self, String> {
         let items = T::restore_list(value)?;
         if !items.windows(2).all(|pair| pair[0] < pair[1]) {
@@ -233,6 +249,8 @@ impl<K: Project + Ord, T: Project> Project for BTreeMap<K, T> {
     }
 }
 
+/// Arrange a record's fields in the order of the `expected` member identities and return their cells. Fields may arrive
+/// in any order; a field count other than `N` or a missing identity is refused.
 fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> Result<[Cell; N], String> {
     let mut fields: [(u64, Cell); N] = fields.try_into().map_err(|_| "incorrect namespace field count")?;
     for (index, id) in expected.into_iter().enumerate() {
@@ -249,11 +267,15 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
 }
 
 macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
+    /// Project the model as a record cell of its fields under their member identities.
     fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
+    /// Restore the model from a record cell carrying exactly its member identities, in any order.
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
 macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:literal),* ) )? $( { $($f:ident : $fid:literal),* } )? ),* $(,)? }) => {impl Project for $ty {
+    /// Project the alternative as a variant cell: its tag, and its payload fields under their member identities.
     fn project(&self)->Cell { match self {$(Self::$v $( ( $($p),* ) )? $( { $($f),* } )? => Cell::Variant($tag,vec![$($(( $pid, $p.project() )),*)? $($(( $fid, $f.project() )),*)?]),)*} }
+    /// Restore the alternative its variant tag names, refusing an unknown tag or a payload with the wrong fields.
     fn restore(value:Cell)->Result<Self,String>{let Cell::Variant(tag,fields)=value else{return Err(concat!("expected namespace sum ",stringify!($ty)).into())};match tag { $($tag=>{let [$($($p),*)? $($($f),*)?]=read_fields(fields,[$($($pid),*)? $($($fid),*)?])?;Ok(Self::$v $( ( $(Project::restore($p)?),* ) )? $( { $($f:Project::restore($f)?),* } )?)},)* _=>Err(concat!("unknown namespace alternative for ",stringify!($ty)).into())} }
 }}; }
 
@@ -269,9 +291,11 @@ pub use executable::{
     executable_body_value, executable_module_value, restore_executable_body_value, restore_executable_module_value,
 };
 
+/// Project a checked namespace interface into its root namespace cell.
 pub(super) fn project(value: &super::CheckedNamespaceInterface) -> NamespaceCell {
     value.project()
 }
+/// Restore a checked namespace interface from its root namespace cell.
 pub(super) fn restore(value: NamespaceCell) -> Result<super::CheckedNamespaceInterface, String> {
     super::CheckedNamespaceInterface::restore(value)
 }

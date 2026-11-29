@@ -13,6 +13,7 @@ const PROVIDER: &str = "from pub::facade.store import RecordKey, read_key\nfrom 
 /// A project module that reads the provider's sealed interface and the package-root re-export of the same items.
 const CONSUMER: &str = "from provider import fresh, total\nfrom pub::rootfacade import RecordKey, read_key\nimport pub::rootfacade as rf\n\ndef main() -> int:\n    first = fresh(3)\n    second = rf.RecordKey(value=6)\n    return read_key(first) + rf.read_key(second) + total()\n";
 
+/// The parsed program of one test source; lexer or parser errors fail the test.
 pub(super) fn parse(source: &str) -> TestResult<Program> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)

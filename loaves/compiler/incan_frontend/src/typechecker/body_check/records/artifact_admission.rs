@@ -9,6 +9,7 @@ use crate::typechecker::type_info::{
     ResolvedMethodCall, ResolvedMethodDispatch, ResolvedOperatorKind,
 };
 
+/// Spell a resolved operator kind as its stable artifact tag; `read_operator_kind` is the inverse.
 pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> &'static str {
     match kind {
         ResolvedOperatorKind::Binary => "binary",
@@ -23,6 +24,7 @@ pub(super) fn operator_kind(kind: ResolvedOperatorKind) -> &'static str {
     }
 }
 
+/// Decode an operator-kind tag, refusing any tag outside the closed set as a missing node.
 pub(super) fn read_operator_kind(value: &str) -> Result<ResolvedOperatorKind, NodeBindingError> {
     Ok(match value {
         "binary" => ResolvedOperatorKind::Binary,
@@ -38,6 +40,7 @@ pub(super) fn read_operator_kind(value: &str) -> Result<ResolvedOperatorKind, No
     })
 }
 
+/// Encode a fixed unpack plan as its kind and count, followed by the positional types or the keyword names.
 pub(super) fn project_fixed_unpack(value: &FixedUnpackPlan, row: &mut Vec<String>) -> Result<(), NodeBindingError> {
     match value {
         FixedUnpackPlan::Positional(types) => {
@@ -54,6 +57,7 @@ pub(super) fn project_fixed_unpack(value: &FixedUnpackPlan, row: &mut Vec<String
     Ok(())
 }
 
+/// Decode a fixed unpack plan, refusing an unknown kind or a count longer than the remaining fields.
 pub(super) fn read_fixed_unpack<'a>(
     values: &mut std::slice::Iter<'a, String>,
 ) -> Result<FixedUnpackPlan, NodeBindingError> {
@@ -75,6 +79,8 @@ pub(super) fn read_fixed_unpack<'a>(
     }
 }
 
+/// Project each call that reaches a public declaration through a source facade re-export as one row: the call anchor,
+/// the declaration's canonical identity and its parameters.
 pub(super) fn project_body_ir_reexport_calls(
     positions: &Positions,
     values: &HashMap<Span, BodyIrReexportCallInfo>,
@@ -93,6 +99,7 @@ pub(super) fn project_body_ir_reexport_calls(
     Ok(())
 }
 
+/// Restore one facade re-export call at `span`, refusing a second entry for the same call.
 pub(super) fn restore_body_ir_reexport_calls<'a>(
     positions: &Positions,
     target: &mut HashMap<Span, BodyIrReexportCallInfo>,
@@ -109,6 +116,8 @@ pub(super) fn restore_body_ir_reexport_calls<'a>(
     Ok(())
 }
 
+/// Project each constructor call's field binding under `selector` as one row: the call anchor, the owning type's
+/// identity and the encoded binding. Both constructor-binding codecs share it.
 fn project_constructor_bindings(
     positions: &Positions,
     values: &HashMap<Span, (CanonicalSymbolId, ConstructorFieldBinding)>,
@@ -128,6 +137,8 @@ fn project_constructor_bindings(
     Ok(())
 }
 
+/// Encode a field binding as its field count, then the argument slots and the defaulted slots, each list preceded by
+/// its length.
 fn project_constructor_binding(value: &ConstructorFieldBinding, row: &mut Vec<String>) {
     row.extend([value.field_count.to_string(), value.argument_slots.len().to_string()]);
     row.extend(value.argument_slots.iter().map(usize::to_string));
@@ -135,6 +146,8 @@ fn project_constructor_binding(value: &ConstructorFieldBinding, row: &mut Vec<St
     row.extend(value.defaulted_slots.iter().map(usize::to_string));
 }
 
+/// Decode a field binding, refusing one whose argument and defaulted slots do not cover every field exactly once or
+/// whose defaulted slots are not strictly ascending.
 fn read_constructor_binding<'a>(
     values: &mut std::slice::Iter<'a, String>,
 ) -> Result<ConstructorFieldBinding, NodeBindingError> {
@@ -197,6 +210,8 @@ constructor_binding_codec!(
     "body_ir_module_constructor_bindings"
 );
 
+/// Project each `isinstance` target as one row: the call anchor, the target expression's anchor, its optional canonical
+/// type identity and its resolved type.
 pub(super) fn project_isinstance_targets(
     positions: &Positions,
     values: &HashMap<Span, IsInstanceTargetInfo>,
@@ -219,6 +234,8 @@ pub(super) fn project_isinstance_targets(
     Ok(())
 }
 
+/// Restore one `isinstance` target at `span`, refusing an identity tag other than `some` or `none` or a second entry
+/// for the same call.
 pub(super) fn restore_isinstance_targets<'a>(
     positions: &Positions,
     target: &mut HashMap<Span, IsInstanceTargetInfo>,
@@ -425,6 +442,8 @@ pub(super) fn restore_resolved_method_calls<'a>(
     Ok(())
 }
 
+/// Project all compiler-generated member identities as a single owner row sorted by stable member identity; writes
+/// nothing when there is none.
 pub(super) fn project_compiler_generated_member_identities(
     positions: &Positions,
     values: &HashMap<CanonicalSymbolId, CanonicalSymbolId>,
@@ -458,6 +477,9 @@ pub(super) fn project_compiler_generated_member_identities(
     Ok(())
 }
 
+/// Restore compiler-generated member identities from the owner's row, refusing a row anchored elsewhere. Identities
+/// must be strictly ascending, name a field, method, property or variant, and rebuild exactly from owner, kind and
+/// name.
 pub(super) fn restore_compiler_generated_member_identities<'a>(
     positions: &Positions,
     target: &mut HashMap<CanonicalSymbolId, CanonicalSymbolId>,
@@ -498,6 +520,8 @@ pub(super) fn restore_compiler_generated_member_identities<'a>(
     Ok(())
 }
 
+/// Project the `message()` display each `Error` adopter renders through as a single owner row sorted by type name;
+/// writes nothing when there is none.
 pub(super) fn project_error_message_display_types(
     positions: &Positions,
     values: &HashMap<String, ErrorMessageDisplay>,
@@ -537,6 +561,8 @@ pub(super) fn project_error_message_display_types(
     Ok(())
 }
 
+/// Restore each type's `message()` display from the owner's row, refusing a row anchored elsewhere, unsorted or
+/// repeated type names, and repeated self-displaying adopters.
 pub(super) fn restore_error_message_display_types<'a>(
     positions: &Positions,
     target: &mut HashMap<String, ErrorMessageDisplay>,

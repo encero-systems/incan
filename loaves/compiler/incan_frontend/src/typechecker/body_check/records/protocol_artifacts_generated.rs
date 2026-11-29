@@ -63,8 +63,10 @@ const PROTOCOL_ARTIFACT_SCHEMA: &[ArtifactFieldSchema] = &[
     },
 ];
 
-const GENERATOR_SHA256: &str = "adb8ce32c9b63958b84f8326831f92147145b46d9449370ea66017cc9250cc7c";
+const GENERATOR_SHA256: &str = "f9a3b600f8b399ef519bf22a3c5123b92599fe764f48e1c0e2520aa7389e8dd2";
 
+/// Project the span-keyed protocol-artifact collections into their `artifact-protocol` rows; legacy, derived and
+/// refused fields are not part of this codec.
 pub(super) fn project(
     positions: &Positions,
     protocols: &crate::typechecker::type_info::ProtocolArtifacts,
@@ -103,6 +105,8 @@ pub(super) fn project(
     Ok(())
 }
 
+/// Restore one `artifact-protocol` row into the collection its selector names, refusing an unknown selector, a
+/// duplicate entry or trailing fields. Returns whether the row was a protocol artifact.
 pub(super) fn restore(
     positions: &Positions,
     protocols: &mut crate::typechecker::type_info::ProtocolArtifacts,

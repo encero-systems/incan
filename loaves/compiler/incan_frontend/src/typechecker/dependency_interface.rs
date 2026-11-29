@@ -1199,6 +1199,7 @@ trait MapEntries<K, V> {
 }
 
 impl<K, V> MapEntries<K, V> for HashMap<K, V> {
+    /// Iterates the hash map itself, in its arbitrary order.
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
     where
         K: 'a,
@@ -1209,6 +1210,7 @@ impl<K, V> MapEntries<K, V> for HashMap<K, V> {
 }
 
 impl<K, V> MapEntries<K, V> for std::collections::BTreeMap<K, V> {
+    /// Iterates the ordered map itself, in ascending key order.
     fn entries<'a>(&'a self) -> impl Iterator<Item = (&'a K, &'a V)>
     where
         K: 'a,

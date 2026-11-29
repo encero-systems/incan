@@ -224,9 +224,12 @@ pub(crate) fn produce_closed_declaration(
     use crate::ast::{Declaration, Expr, FunctionDecl, Literal, ParamKind, Statement, Type};
     use incan_lang::lang::types::{BuiltinTypeName, builtin_type_name};
 
+    /// Whether `ty` names a built-in numeric type.
     fn scalar(ty: &Type) -> bool {
         matches!(ty, Type::Simple(name) if matches!(builtin_type_name(name), Some(BuiltinTypeName::Numeric(_))))
     }
+    /// Whether `expr` reads nothing but the function's parameters and int, float or bool literals, through parentheses
+    /// and unary or binary operators.
     fn closed(expr: &Expr, function: &FunctionDecl) -> bool {
         match expr {
             Expr::Ident(name) => function.params.iter().any(|parameter| parameter.node.name == *name),

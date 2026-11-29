@@ -457,6 +457,8 @@ impl OwnerSyntax {
         )
     }
 
+    /// Run `declaration` through the syntax inventory: the root is the digest of the hashed stream, and every recorded
+    /// span is indexed by path, span, start and end, the first path winning on a repeat.
     fn inventory(declaration: &impl Serialize, mut inventory: SyntaxInventory<'_>) -> Result<Self, AnchorFault> {
         declaration
             .serialize(&mut inventory)

@@ -9,11 +9,13 @@ struct Module {
     source: &'static str,
 }
 
+/// The parsed program of `source`, with lexer or parser errors rendered as the failure.
 fn program(source: &str) -> Result<Program, String> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
 }
 
+/// The owned segments of a logical module path.
 fn segments(path: &[&str]) -> Vec<String> {
     path.iter().map(|segment| (*segment).to_owned()).collect()
 }
@@ -36,6 +38,8 @@ struct Providers {
 }
 
 impl Providers {
+    /// Parse and check each provider in order against those before it, and publish its namespace through a wire round
+    /// trip, as a warm consumer installs it.
     fn new(modules: &[Module]) -> Result<Self, String> {
         let mut sources: Vec<(&'static str, Program)> = Vec::new();
         let mut published = Vec::new();

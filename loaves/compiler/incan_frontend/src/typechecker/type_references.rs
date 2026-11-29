@@ -4,6 +4,8 @@ use super::*;
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {
+    /// Validate the stdlib-owned type names anywhere inside one written annotation, reporting each that no binding in
+    /// scope provides.
     pub(super) fn validate_stdlib_type_usage(&mut self, ty: &Spanned<Type>) {
         self.validate_stdlib_type_usage_inner(&ty.node, ty.span);
     }

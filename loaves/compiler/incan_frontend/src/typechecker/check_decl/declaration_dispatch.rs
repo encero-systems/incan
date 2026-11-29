@@ -31,6 +31,8 @@ impl TypeChecker {
         self.check_declaration_in_program(decl, None);
     }
 
+    /// Dispatch one declaration to the checker for its kind, recording the work for all but imports, aliases and
+    /// docstrings. `program`, when present, gives nominal declarations the whole program to consult.
     fn check_declaration_in_program(&mut self, decl: &Spanned<Declaration>, program: Option<&Program>) {
         if !matches!(
             decl.node,

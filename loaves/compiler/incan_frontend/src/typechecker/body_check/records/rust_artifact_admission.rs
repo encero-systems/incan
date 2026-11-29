@@ -112,6 +112,8 @@ pub(super) fn rust_call_fields(
     Ok(())
 }
 
+/// Encode a checked Rust storage signature: its native parameter types, return type, type arguments and named type
+/// identities, each list preceded by its length.
 fn signature_fields(
     positions: &Positions,
     signature: &RustCheckedSignature,
@@ -133,6 +135,7 @@ fn signature_fields(
     Ok(())
 }
 
+/// Encode a string list as its length followed by its items.
 fn string_list_fields(values: &[String], fields: &mut Vec<String>) {
     fields.push(values.len().to_string());
     fields.extend(values.iter().cloned());
@@ -190,6 +193,7 @@ pub(super) fn read_rust_call(
     })
 }
 
+/// Decode a checked Rust storage signature, refusing an empty or repeated identity name.
 fn read_signature(
     positions: &Positions,
     values: &mut std::slice::Iter<'_, String>,
@@ -223,6 +227,7 @@ fn read_signature(
     })
 }
 
+/// Decode a length-prefixed string list, refusing a length larger than the remaining fields.
 fn read_string_list(values: &mut std::slice::Iter<'_, String>) -> Result<Vec<String>, NodeBindingError> {
     let count = read_number(values)?;
     if count > values.len() {
@@ -231,6 +236,7 @@ fn read_string_list(values: &mut std::slice::Iter<'_, String>) -> Result<Vec<Str
     (0..count).map(|_| Ok(next(values)?.to_owned())).collect()
 }
 
+/// Decode a canonical lowercase boolean.
 fn read_bool(values: &mut std::slice::Iter<'_, String>) -> Result<bool, NodeBindingError> {
     match next(values)? {
         "true" => Ok(true),

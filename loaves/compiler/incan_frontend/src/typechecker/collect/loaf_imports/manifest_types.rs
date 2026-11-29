@@ -430,6 +430,8 @@ impl TypeChecker {
         }
     }
 
+    /// Convert manifest type-parameter bounds to their trait names per parameter, dropping generic trait arguments;
+    /// `type_param_bound_details_from_manifest` keeps them.
     pub(in crate::typechecker::collect) fn type_param_bounds_from_manifest(
         &self,
         type_params: &[TypeParamExport],

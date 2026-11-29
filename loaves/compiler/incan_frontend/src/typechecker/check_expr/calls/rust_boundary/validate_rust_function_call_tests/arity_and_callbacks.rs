@@ -149,6 +149,8 @@ fn rust_function_call_binds_keyword_args_by_inspected_param_name() -> Result<(),
     Ok(())
 }
 
+/// Each row checks one Rust call in a fresh checker: arity diagnostics for zero-parameter and short signatures, and
+/// which callbacks satisfy a borrowed `FnMut` bound.
 #[test]
 fn arity_and_callbacks_fresh_checker_cases() {
     run_mut_rows(ARITY_AND_CALLBACKS_FRESH_CHECKER_CASES, TypeChecker::new);

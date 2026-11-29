@@ -141,6 +141,8 @@ fn declares_members_of(info: &TypeInfo, owner: &CanonicalSymbolId) -> bool {
     }
 }
 
+/// Append the stable identity of each field, property, method and variant `nominal` declares for `owner`, skipping a
+/// member whose identity kind does not match its slot or whose identity cannot be formed.
 fn collect(owner: &CanonicalSymbolId, nominal: Nominal<'_>, identities: &mut Vec<(String, CanonicalSymbolId)>) {
     let mut record = |member: &CanonicalSymbolId, kind: SemanticSourceTargetKind| {
         if member.kind == kind

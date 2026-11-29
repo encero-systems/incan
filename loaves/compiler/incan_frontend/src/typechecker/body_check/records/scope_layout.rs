@@ -11,6 +11,8 @@ pub(in crate::typechecker) struct CallableScopeLayout {
 }
 
 impl CallableScopeLayout {
+    /// Capture the block and function scopes allocated since `first` as a tree relative to the current scope. Returns
+    /// `None` for any other scope kind, a parent outside the layout, or more than 2047 children.
     pub(in crate::typechecker) fn capture(symbols: &SymbolTable, first: usize) -> Option<Self> {
         let root = symbols.current_scope_index();
         let mut layout = Self {
@@ -28,6 +30,8 @@ impl CallableScopeLayout {
         Some(layout)
     }
 
+    /// Map a physical scope index to its owner-relative ordinal: 0 for the root, then children in allocation order from
+    /// 1. Returns `None` for a scope outside the layout.
     fn ordinal(&self, scope: usize) -> Option<usize> {
         if scope == self.root {
             return Some(0);
@@ -36,6 +40,7 @@ impl CallableScopeLayout {
         (index < self.children.len()).then_some(index + 1)
     }
 
+    /// Map an owner-relative ordinal back to its physical scope index, the inverse of `ordinal`.
     fn absolute(&self, ordinal: usize) -> Option<usize> {
         if ordinal == 0 {
             return Some(self.root);
@@ -43,12 +48,14 @@ impl CallableScopeLayout {
         (ordinal <= self.children.len()).then(|| self.first + ordinal - 1)
     }
 
+    /// Spell a lexical binding's scope as its owner-relative ordinal, refusing a scope outside this callable's layout.
     pub(super) fn binding_ordinal(&self, scope: usize) -> Result<String, NodeBindingError> {
         self.ordinal(scope)
             .map(|ordinal| ordinal.to_string())
             .ok_or(NodeBindingError::Unsupported("lexical binding outside callable layout"))
     }
 
+    /// Resolve a recorded scope ordinal to its physical scope index, refusing a malformed or undeclared ordinal.
     pub(super) fn binding_scope(&self, ordinal: &str) -> Result<usize, NodeBindingError> {
         ordinal
             .parse::<usize>()
@@ -57,6 +64,7 @@ impl CallableScopeLayout {
             .ok_or_else(|| NodeBindingError::InvalidField("undeclared callable scope".into()))
     }
 
+    /// Encode the layout as its one `scope` allocation row: the child count, then each child's parent ordinal and kind.
     pub(super) fn row(&self) -> Vec<String> {
         let mut row = vec![
             "scope".into(),
@@ -78,6 +86,9 @@ impl CallableScopeLayout {
         row
     }
 
+    /// Decode the single `scope` allocation row into a layout placed at the symbol table's next free scope index.
+    /// Returns `None` without a scope row, and refuses a repeated or malformed row or a parent not declared before its
+    /// child. Without `active`, the next scope becomes the root and the children follow it.
     pub(super) fn decode(
         symbols: &SymbolTable,
         fields: &Fields,

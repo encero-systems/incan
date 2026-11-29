@@ -27,10 +27,13 @@ pub(in crate::typechecker) struct ConstructorDefaults(
 );
 
 impl ConstructorDefaults {
+    /// Drop every owner's recorded constructor defaults.
     pub(in crate::typechecker) fn clear(&mut self) {
         self.0.clear();
     }
 
+    /// Whether every omitted slot of `owner`'s `count`-field constructor has a recorded closed default whose nested
+    /// constructors are proven in turn. An owner recorded with another field count proves nothing.
     pub(in crate::typechecker) fn proves(&self, owner: &CanonicalSymbolId, count: usize, omitted: &[usize]) -> bool {
         let Some(fields) = self.0.get(owner).filter(|fields| fields.len() == count) else {
             return false;
@@ -45,6 +48,8 @@ impl ConstructorDefaults {
         })
     }
 
+    /// Whether a default is closed: a literal always is, and a constructor default is when all of its owner's fields
+    /// have closed defaults. A constructor reached again while it is being proven is refused as a cycle.
     fn proves_value<'a>(
         &'a self,
         value: &'a DefaultValue,
@@ -108,6 +113,8 @@ fn fields<'a>(
 }
 
 impl TypeChecker {
+    /// Record the closed default of each active field of this module's plain models and classes, replacing the module's
+    /// earlier entries. An owner is kept when it has no fields or at least one closed default.
     pub(in crate::typechecker) fn collect_constructor_defaults(&mut self, program: &Program) {
         let origin = self
             .symbols
@@ -138,6 +145,9 @@ impl TypeChecker {
         }
     }
 
+    /// Classify a field default as closed: a literal of the field's own type, `None` for an option or unit, an empty
+    /// list or dict, a zero-argument constructor of the field's own model or class, or an `Rc` or `RefCell` `new`
+    /// around a closed value. Returns `None` for anything else.
     fn closed_default_value(
         &self,
         value: &Spanned<Expr>,
