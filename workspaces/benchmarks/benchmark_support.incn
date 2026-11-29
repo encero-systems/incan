@@ -12,7 +12,7 @@ from std.fs import Path
 from std.hash import file_digest
 from std.json import JsonValue
 
-pub const TOOLCHAIN_NAME: str = "0.6.0-dev.10"
+pub const TOOLCHAIN_NAME: str = "0.6.0-dev.11"
 
 
 pub model BenchmarkToolchain:
