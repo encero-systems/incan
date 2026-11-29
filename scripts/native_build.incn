@@ -47,6 +47,22 @@ pub model NativeContext:
     pub timeout_seconds: int
     pub trace: Option[ReleaseTrace] = None
 
+    pub def with_repo(self, repo: Path) -> NativeContext:
+        """This context reading its sources from `repo`, as the seed's tools read the seed's tool source."""
+        return NativeContext(
+            repo=repo,
+            lane=self.lane,
+            home=self.home,
+            builder=self.builder,
+            stdlib=self.stdlib,
+            evidence=self.evidence,
+            timings=self.timings,
+            jobs=self.jobs,
+            memory=self.memory,
+            timeout_seconds=self.timeout_seconds,
+            trace=self.trace,
+        )
+
 
 pub model NativeBuildPlan:
     """One native child plus the output and stable destination published only after it succeeds."""

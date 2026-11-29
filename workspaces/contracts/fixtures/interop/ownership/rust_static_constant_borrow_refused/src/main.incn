@@ -1,0 +1,27 @@
+# behavior: a `&'static` parameter borrows a Rust constant only as rustc promotes `&CONST`: a local bound to the constant does not live for the program, and a constant with interior mutability is not promoted, so rustc refuses both borrows (#3523)
+# expect-exit: 1
+# expect-stderr-contains:
+#   error[E0716]: temporary value dropped while borrowed
+#   reader = DEFAULT_OBJECT_READER
+#   return keep_counting(COUNTING_READER)
+
+"""Refuse two `'static` borrows that rustc cannot promote."""
+
+from rust::readers import COUNTING_READER, DEFAULT_OBJECT_READER, keep, keep_counting
+
+
+def aliased() -> bool:
+    """Lend a local copy of a promotable constant: refused."""
+    reader = DEFAULT_OBJECT_READER
+    return keep(reader)
+
+
+def counted() -> bool:
+    """Lend a constant whose type has interior mutability: refused."""
+    return keep_counting(COUNTING_READER)
+
+
+def main() -> None:
+    """Never runs: the program is refused."""
+    println(aliased())
+    println(counted())

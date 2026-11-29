@@ -1,5 +1,5 @@
 """Release helpers: the measured bytes of each release-owned tree, outcome differences, the host target, read-only
-command output and small JSON document reads and replacements."""
+command output, the seed generation's sources and small JSON document reads and replacements."""
 
 from rust::std::env::consts import ARCH, OS
 from rust::std::process import Command
@@ -7,6 +7,10 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from release_support import BaselineReport, append_bytes
+
+# Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
+# only into builds of the sources it was built from, so its tools take these from the seed's own commit.
+pub const SEED_GENERATION_SOURCES: FrozenList[str] = ["loaves/kernel/incan_lang"]
 
 
 pub model ReleaseTreeBytes:
@@ -85,6 +89,14 @@ pub def command_text(executable: str, arguments: list[str]) -> Result[str, str]:
         stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
         return Err(f"{executable} failed: {stderr}")
     return Ok(stdout)
+
+
+pub def require_commit(repository: Path, commit: str, option: str) -> Result[str, str]:
+    """Return `commit` when it is the full name of a commit in `repository`; refuse it under `option` otherwise."""
+    verify = ["-C", repository.0, "rev-parse", "--verify", f"{commit}^{{commit}}"]
+    if commit == "" or command_text("git", verify).unwrap_or("").strip() != commit:
+        return Err(f"{option} does not identify a commit in this repository: {commit}")
+    return Ok(commit)
 
 
 pub def read_json(path: Path) -> Result[JsonValue, str]:
