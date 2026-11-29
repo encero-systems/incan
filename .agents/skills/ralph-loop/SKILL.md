@@ -1,6 +1,6 @@
 ---
 name: ralph-loop
-description: Run a high-thoroughness end-to-end implementation loop using clean worker worktrees, per-slice planning, implementation, explicit review/fix iteration, orchestrator integration, and final commit/PR drafting. Use when the user explicitly wants a Ralph/Wiggum-style loop, autonomous multi-agent execution, a delegated feature/bugfix carried from confirmed scope through review-ready completion, or RFC-driven implementation that should be reviewed, bumped to In Progress, decomposed into phases, and executed through nested sub-loops. Supports Codex subagents by default and external CLI workers such as OpenCode when explicitly requested and available.
+description: Run a high-thoroughness end-to-end implementation loop using clean worker worktrees, per-slice planning, implementation, explicit review/fix iteration, orchestrator integration, and final commit/PR drafting. Use when the user explicitly wants a Ralph/Wiggum-style loop, autonomous multi-agent execution, a delegated feature/bugfix carried from confirmed scope through review-ready completion, or RFC-driven implementation that should be reviewed, bumped to In Progress, decomposed into phases, and executed through nested sub-loops, or a release's dev line (`dev.N`) that should run each issue of the line as its own loop and stacked PR. Supports Codex subagents by default and external CLI workers such as OpenCode when explicitly requested and available.
 ---
 
 # Ralph Loop
@@ -118,6 +118,41 @@ In RFC intake mode:
 8. Establish the docs/version baseline up front: verify the repo's actual dev version from the source-of-truth metadata, identify which user-facing docs must change if the feature lands, and do not assume an older release line from stale release notes or worker worktrees.
 
 Do not quietly force an RFC past open design questions. Stop and ask the user.
+
+### 0b. Dev-line mode
+
+A release may be finished as a stack of dev lines. Each line has one parent issue titled `chore - <version>-dev.N: <theme>`, and the line's work is that issue's sub-issues. If the user feeds the loop a line (`dev.N`, optionally with one issue number), enter dev-line mode.
+
+Resolve the line first:
+
+1. Find the open parent issue whose title contains `-dev.N:`. Stop and ask if there is not exactly one.
+2. List its sub-issues. Each open sub-issue is one unit of work. A sub-issue that has sub-issues of its own is still one unit: its children are part of its scope.
+3. Read each unit's brief from its issue body: Scope, Acceptance and Depends on. Where the body has a `0.6 plan` section, that section is the brief.
+4. If `.agents/state/dev-lines/` exists, read `github-map.json` there and the story file it names for the issue. Its `Working notes` list existing branches, patches and handoffs. This directory is local and private; work from the issue alone when it is absent.
+5. The line's branch is `<version>-dev.N`. If it does not exist, create it from the previous line's proven head, and push it.
+
+What the argument selects:
+
+- `dev.N` with an issue number runs that one issue.
+- `dev.N` alone runs every open sub-issue that has no PR yet, one after another, and then the boundary. Run two at the same time only when the user asked for it.
+
+Each issue is its own loop:
+
+- Give it its own `loop_id`, `<repo>-dev<N>-<issue>`, its own worktree and its own installed home. Its base is the line's branch.
+- It may edit only the files its Scope names. If it needs a file that another open issue of the line owns, stop and report it instead of editing.
+- Run focused tests only: the cases its Acceptance names, and the existing cases for the code it touches. Do not run the full suites or a release run for one issue. Acceptance items that start with "At the dev line's boundary" are not run here.
+- It ends in one PR with one commit, stacked on the line's branch: the first PR's base is the line's branch, and each later PR's base is the PR before it. The PR names its issue. This replaces the usual consolidation onto one orchestrator branch: the orchestrator does not fold the issues into one PR.
+- An issue that cannot finish is reported with what blocks it. Move it under the next line's parent issue with a note, and carry on with the others.
+
+The boundary, once every remaining sub-issue has a PR:
+
+1. Take the top of the stack as the line's tree.
+2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; and any check that the parent issue's `Done when` names.
+3. Record the timings of the fixed Oven edit and the hello edit.
+4. Open the line's PR, `<version>-dev.N` into `main`, with the proof's results and a closing keyword for every sub-issue it delivers.
+5. Stop there. The user reviews the line once, as that merge. Publish a release only after the user approves it.
+
+If the user set a usage limit for the run, check it before starting each issue, and stop at it.
 
 ### 1. Confirm the scope
 
