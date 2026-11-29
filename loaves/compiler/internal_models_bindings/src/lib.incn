@@ -90,6 +90,11 @@ pub def view_request(view: MappedView, sealed: bool, strict: bool) -> RowRequest
     return RowRequest.from_view(view.0, sealed, strict)
 
 
+pub def admitted_rows(native: RowAdmission, supplied: list[Description], backing: MappedView) -> RowSet:
+    """Retain one natively admitted envelope with its supplied descriptions, as the standard reader does."""
+    return RowSet.create(native, supplied, backing)
+
+
 pub def row_count(rows: RowSet) -> int:
     """Return the number of rows the reader already admitted."""
     return rows.len()

@@ -1,9 +1,11 @@
 //! Bounded public-Crumb row setup shared by the compiler's record models.
 use crate::encoded_descriptions::encoded_descriptions;
+use crate::encoded_rows::write_owned_rows;
 use internal_models_bindings::{
     AbsentPolicy, Budget, Description, DescriptionMode, KindRegistry, MappedView, Metadata, MetadataEntry, RowRecord,
-    RowSet, Value, ValueField, binary_message, complete_view, create_budget, crumb_message, empty_registry,
-    mapped_bytes, read_record_at, read_rows, row_count, view_len, write_encoded_rows,
+    RowSet, Value, ValueField, admitted_rows, binary_message, charge_bytes, charge_elements, codec_allowance, complete_view,
+    create_budget, crumb_message, depth_allowance, empty_registry, mapped_bytes, read_record_at, refusal, row_count,
+    view_len, view_request,
 };
 
 const OPERATION_BYTES: i64 = 67_108_864;
@@ -116,8 +118,7 @@ pub fn encode_rows_within(
 ) -> Result<Vec<u8>, String> {
     let registry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
     let descriptions = encoded_descriptions(std::slice::from_ref(description))?;
-    let encoded =
-        write_encoded_rows(&descriptions, &records, &registry, false, budget).map_err(|error| crumb_message(&error))?;
+    let encoded = write_owned_rows(&descriptions, records, &registry, budget)?;
     if encoded.len() as i64 > maximum {
         return Err(format!(
             "encoded Crumb rows need {} bytes, limit {maximum}",
@@ -174,6 +175,10 @@ pub fn admit_rows(
 }
 
 /// Admit a borrowed store range with the same envelope and budget checks as owned input.
+///
+/// This is the standard `read_rows` of one exact, unsealed envelope with no registered kinds, given the D encodings
+/// this process keeps for each description set: the standard reader encodes every supplied description again on
+/// each read, which cost more than the admission itself for the compiler's single-row records.
 pub fn admit_rows_view(
     view: &MappedView,
     descriptions: &Vec<Description>,
@@ -183,6 +188,33 @@ pub fn admit_rows_view(
     if view_len(view) > maximum {
         return Err("encoded Crumb rows exceed their byte boundary".into());
     }
-    let registry: KindRegistry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
-    read_rows(view, descriptions, &registry, false, budget).map_err(|error| binary_message(&error))
+    // Compiler records register no kinds; the empty registry charges nothing.
+    let _registry: KindRegistry = empty_registry(budget).map_err(|error| crumb_message(&error))?;
+    let encoded = encoded_descriptions(descriptions)?;
+    let mut request = view_request(view, false, true);
+    for (description, _) in encoded.iter() {
+        request.supply(description.clone());
+    }
+    let (bytes, elements) = codec_allowance(budget);
+    request.allow(bytes, elements, depth_allowance(budget));
+    let admission = request.admit();
+    // The native admission stays inside the allowance it was given, so neither charge refuses.
+    charge_bytes(budget, admission.bytes_charged).map_err(|error| crumb_message(&error))?;
+    charge_elements(budget, admission.elements_charged).map_err(|error| crumb_message(&error))?;
+    if !admission.admitted() {
+        let error = refusal(
+            admission.category.clone(),
+            admission.offset,
+            admission.field.clone(),
+            admission.variant.clone(),
+            admission.cause.clone(),
+        );
+        return Err(binary_message(&error));
+    }
+    let mut backing = view.clone();
+    backing.0 = view
+        .0
+        .slice(0, admission.consumed)
+        .ok_or_else(|| format!("Crumb binary truncated at byte {}", admission.consumed))?;
+    Ok(admitted_rows(admission, descriptions, backing))
 }
