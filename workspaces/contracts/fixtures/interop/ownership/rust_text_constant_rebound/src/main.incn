@@ -1,4 +1,4 @@
-# behavior: a mut local first bound to a Rust text constant owns its text, so an Incan text constant and an owned str rebind it; a tuple holds the Rust constant as owned text, alone and in a list beside tuples holding the Incan constant, as Oven's test_compiler_graph_slots lists its products (once refused in lowering with `expected String, found StrRef` and `tuple value with differing checked field carriers`)
+# behavior: a mut local first bound to a Rust text constant owns its text, so an Incan text constant and an owned str rebind it; a tuple holds the Rust constant as owned text, alone and in a list beside tuples holding the Incan constant, as Oven's test_compiler_graph_slots lists its products (once refused in lowering with `expected String, found StrRef` and `tuple value with differing checked field carriers`); a Rust constant passed where its `&'static` reference is expected is lent as rustc lends `&CONST`, as `ar_archive_writer`'s `DEFAULT_OBJECT_READER` is (once refused by rustc with E0716, #3523)
 # expect-stdout:
 #   checker/1
 #   lowering/2
@@ -7,8 +7,10 @@
 #   local checker/1
 #   final checker/1
 #   plan-function lowering/2
+#   member.o true 6
 
-from rust::profiles import CHECKER_PROFILE
+from rust::profiles import ArchiveMember, CHECKER_PROFILE, DEFAULT_OBJECT_READER
+from rust::std::string import String as RustString
 
 const LOWERING_PROFILE: str = "lowering/2"
 
@@ -35,3 +37,5 @@ def main() -> None:
     products = [("local", CHECKER_PROFILE), ("final", CHECKER_PROFILE), ("plan-function", LOWERING_PROFILE)]
     for family, profile in products:
         println(f"{family} {profile}")
+    member = ArchiveMember.new(b"object", DEFAULT_OBJECT_READER, RustString.from("member.o"))
+    println(member.describe())

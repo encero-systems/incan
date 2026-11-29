@@ -13,10 +13,10 @@ incan run src/main.incn
 Edit its source, then capture the changed invocation in a fresh directory:
 
 ```sh
-mkdir -p /tmp/incan-native-trace && OVEN_OWNER=off INCAN_ENGINE_TRACE=/tmp/incan-native-trace INCAN_NATIVE_TIMING=1 incan run src/main.incn
+mkdir -p /tmp/incan-native-trace && INCAN_ENGINE_TRACE=/tmp/incan-native-trace INCAN_NATIVE_TIMING=1 incan run src/main.incn
 ```
 
-For a test unit, replace `run src/main.incn` with `test tests/test_value.incn`. `OVEN_OWNER=off` keeps the capture in this invocation's environment; a project owner can retain the tracing settings it inherited at startup. Change the source before capturing: an unchanged executable can be reused and has no new compiler phases to report. Keep successful test payloads distinct between measurement batches too; an operating system may recognize a binary it has already validated even when it was just rebuilt.
+For a test unit, replace `run src/main.incn` with `test tests/test_value.incn`. Change the source before capturing: an unchanged executable can be reused and has no new compiler phases to report. Keep successful test payloads distinct between measurement batches too; an operating system may recognize a binary it has already validated even when it was just rebuilt.
 
 The channel holds the native driver's `invocation` records in `engine-compiler-<pid>.jsonl`. `INCAN_NATIVE_TIMING`, when set, additionally writes rustc phase timings as `native_timing` records; `time` is seconds. It enables timing diagnostics within the pinned driver without granting unstable command-line options. Oven relays a resident compiler's diagnostics through the ordinary request console.
 

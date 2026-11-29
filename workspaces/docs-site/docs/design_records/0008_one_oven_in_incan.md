@@ -29,7 +29,7 @@ Oven alone owns project manifests, dependency resolution and locks, feature sele
 
 Oven's decisions and actions share typed values in one Incan program rather than exchanging documents between competing implementations. External tools request the owning unit's description through that boundary.
 
-A resident owner may reuse prepared state, but must reconcile inputs and leave execution of the user's program to the requesting command. [DD-0013](0013_the_incan_build_engine.md) replaces this record's original per-project owner with one engine per physical bakery.
+The engine may reuse prepared state, but must reconcile inputs and leave execution of the user's program to the requesting command. [DD-0013](0013_the_incan_build_engine.md) replaced this record's original per-project owner with one engine per physical bakery, and 0.6.0-dev.10 removed the owner.
 
 Bootstrap is temporary and explicit, not a second production authority. [DD-0010](0010_released_toolchains_for_ci_and_development.md) replaces the frozen bootstrap builder with an installed released toolchain. The detailed unit and bootstrap contracts remain in the supporting design.
 

@@ -7,7 +7,7 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
-from owner_endpoint import prepare_directory
+from resident_endpoints import prepare_directory
 from home_views import home_view
 from pub::incan_platform.store import Snapshot, begin, commit, lease_token, put, snapshot as placed_snapshot
 from pub::incan_platform.store import store_identity

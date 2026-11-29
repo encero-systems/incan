@@ -480,7 +480,6 @@ def traced_example_run(binary: str, source: Path, store: Path, trace: Path, expe
         .arg("run")
         .arg(source.0)
         .arg("--engine-report")
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0)
         .output()
@@ -805,7 +804,6 @@ def refused_run(binary: str, source: Path, store: Path) -> Result[str, str]:
         .arg("run")
         .arg(source.0)
         .args(["--profile", "release"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?
@@ -1029,7 +1027,7 @@ def started_run(binary: str, source: Path, store: Path, trace: Path) -> Result[C
     """Start one records-engine run of `source` against `store`, collecting its report and output."""
     mut command = Command.new(binary)
     command.arg("run").arg(source.0).args(["--profile", "release", "--engine-report"])
-    command.env("INCAN_ENGINE", "records").env("INCAN_BAKERY", store.0)
+    command.env("INCAN_BAKERY", store.0)
     command.env("INCAN_ENGINE_TRACE", trace.0).env("INCAN_JOBS", "2")
     command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
     return command.spawn().map_err((error) => f"cannot start {binary}: {error}")
@@ -1137,7 +1135,6 @@ def debug_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, 
         .arg("build")
         .arg(app.0)
         .args(["--profile", "debug", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .env_remove("INCAN_RUST_INCREMENTAL")
         .output()
@@ -1180,7 +1177,6 @@ def lowering_example_run_with_fingerprints(
         .args(["--profile", "release", "--engine-report"])
         .env("INCAN_NATIVE_PLAN_REPORT", source.parent().joinpath("native.plan").0)
         .env("INCAN_NATIVE_FINGERPRINT_REPORT", source.parent().joinpath("native.fingerprints").0)
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?

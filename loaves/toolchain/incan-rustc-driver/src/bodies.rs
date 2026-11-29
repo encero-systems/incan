@@ -7,7 +7,9 @@ use crate::{terminators, types, values};
 use rustc_hir::def_id::LocalDefId;
 use rustc_index::IndexVec;
 use rustc_middle::mir;
+use rustc_middle::mir::visit::{PlaceContext, Visitor};
 use rustc_middle::ty::TyCtxt;
+use std::collections::HashMap;
 
 /// Translate a validated statement, expanding native variant tests into a private discriminant read and comparison.
 fn statement<'tcx>(
@@ -118,22 +120,10 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
         .locals
         .iter()
         .map(|local| {
-            let span = sources.span(&local.span)?;
-            let mut declaration = mir::LocalDecl::new(types::native_type(tcx, &local.ty)?, span);
-            // Owned nominal slots retain runtime storage identity. Treating them as anonymous constant temps lets
-            // PromoteTemps replace a later shared borrow with the initial value despite an intervening mutable call.
-            if matches!(local.ty, PlanType::Model(..)) {
-                declaration.local_info = mir::ClearCrossCrate::Set(Box::new(mir::LocalInfo::User(
-                    mir::BindingForm::Var(mir::VarBindingForm {
-                        binding_mode: rustc_hir::BindingMode(rustc_hir::ByRef::No, rustc_ast::Mutability::Mut),
-                        opt_ty_info: None,
-                        opt_match_place: None,
-                        pat_span: span,
-                        introductions: Vec::new(),
-                    }),
-                )));
-            }
-            Ok(declaration)
+            Ok(mir::LocalDecl::new(
+                types::native_type(tcx, &local.ty)?,
+                sources.span(&local.span)?,
+            ))
         })
         .collect::<Result<Vec<_>, PlanError>>()?;
     let mut locals = IndexVec::from_raw(locals);
@@ -159,7 +149,7 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
         inlined_parent_scope: None,
         local_data: mir::ClearCrossCrate::Clear,
     }]);
-    Ok(mir::Body::new(
+    let mut body = mir::Body::new(
         mir::MirSource::item(def.to_def_id()),
         IndexVec::from_raw(blocks),
         scopes,
@@ -170,5 +160,62 @@ pub fn body<'tcx>(tcx: TyCtxt<'tcx>, def: LocalDefId, function: &Function) -> Re
         span,
         None,
         None,
-    ))
+    );
+    mark_nominal_storage(function, &mut body);
+    Ok(body)
+}
+
+/// Give each owned nominal slot runtime storage identity, except a slot that only holds a constant.
+///
+/// Treating a nominal slot as an anonymous temp lets PromoteTemps replace a later shared borrow with the slot's initial
+/// value despite an intervening mutable call, so a slot is a user variable to rustc. A temp stored once from a constant
+/// and never mutated is the slot rustc itself builds for `&CONST`, so it stays anonymous: rustc then decides whether a
+/// `'static` borrow of it promotes, and refuses one that cannot.
+fn mark_nominal_storage(function: &Function, body: &mut mir::Body<'_>) {
+    let mut writes = NominalWrites::default();
+    writes.visit_body(body);
+    for (index, local) in function.locals.iter().enumerate() {
+        let slot = mir::Local::from_usize(index);
+        let constant_owner = body.local_kind(slot) == mir::LocalKind::Temp
+            && writes.constant_stores.get(&slot) == Some(&1)
+            && writes.mutations.get(&slot) == Some(&1);
+        if !matches!(local.ty, PlanType::Model(..)) || constant_owner {
+            continue;
+        }
+        let declaration = &mut body.local_decls[slot];
+        declaration.local_info = mir::ClearCrossCrate::Set(Box::new(mir::LocalInfo::User(mir::BindingForm::Var(
+            mir::VarBindingForm {
+                binding_mode: rustc_hir::BindingMode(rustc_hir::ByRef::No, rustc_ast::Mutability::Mut),
+                opt_ty_info: None,
+                opt_match_place: None,
+                pat_span: declaration.source_info.span,
+                introductions: Vec::new(),
+            },
+        ))));
+    }
+}
+
+/// Count each local's whole-value constant stores and every mutating use but a drop, the stores included.
+///
+/// Every owned slot is dropped where it goes out of scope. Promotion ignores drops too, and refuses a constant whose
+/// type needs one.
+#[derive(Default)]
+struct NominalWrites {
+    constant_stores: HashMap<mir::Local, usize>,
+    mutations: HashMap<mir::Local, usize>,
+}
+
+impl<'tcx> Visitor<'tcx> for NominalWrites {
+    fn visit_assign(&mut self, place: &mir::Place<'tcx>, rvalue: &mir::Rvalue<'tcx>, location: mir::Location) {
+        if place.projection.is_empty() && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Constant(_), _)) {
+            *self.constant_stores.entry(place.local).or_default() += 1;
+        }
+        self.super_assign(place, rvalue, location);
+    }
+
+    fn visit_local(&mut self, local: mir::Local, context: PlaceContext, _location: mir::Location) {
+        if context.is_mutating_use() && !context.is_drop() {
+            *self.mutations.entry(local).or_default() += 1;
+        }
+    }
 }

@@ -34,7 +34,7 @@ model Bench:
         archive = self.evidence.joinpath("source.tar")
         run_command("git", ["-C", self.repository.0, "archive", "--format=tar", "-o", archive.0, self.revision])?
         selected = run_command("git", ["-C", self.repository.0, "rev-parse", self.revision + "^{commit}"])?
-        toolchain = self.home.joinpath("toolchains/0.6.0-dev.9")
+        toolchain = self.home.joinpath("toolchains/0.6.0-dev.10")
         manifest = toolchain.joinpath("toolchain.json")
         installed = parse(manifest.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err((error) => error.message())?
         driver = Path(located(toolchain, text(installed, "driver")?))
@@ -138,10 +138,8 @@ model Bench:
             .args(["build", target.0, "--profile", "release", "--engine-report"])
             .current_dir(root.0)
             .env("INCAN_HOME", self.home.0)
-            .env("INCAN_ENGINE", "records")
             .env("INCAN_BAKERY", store.0)
             .env("INCAN_ENGINE_TRACE", trace.0)
-            .env("OVEN_OWNER", "off")
             .env("INCAN_JOBS", "2")
             .env("INCAN_RUST_INCREMENTAL", "off")
             .env_remove("INCAN_STDLIB")

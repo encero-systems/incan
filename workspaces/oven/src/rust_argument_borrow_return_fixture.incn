@@ -450,7 +450,7 @@ def run_fanout_probe(
     """Wait one Records run, keeping its report and exact request boundary."""
     mut command = Command.new(binary)
     command.arg("run").arg("--engine-report").current_dir(app.0)
-    command.env("INCAN_ENGINE", "records").env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
     command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
     command.env_remove("INCAN_DIRECT_REFUSAL_REPORT").env_remove("INCAN_DIRECT_SEMANTIC_REPORT")
     if semantic_report != "":
@@ -629,7 +629,6 @@ def rust_source_probe_build(binary: str, app: Path, store: Path, trace: Path) ->
         .arg("build")
         .arg(app.0)
         .args(["--profile", "debug", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0)
         .stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())

@@ -79,7 +79,6 @@ def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result
     child = Command.new(binary)
         .args(["run", source.0, "--profile", "debug", "--engine-report"])
         .current_dir(root.0)
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", bakery.0)
         .env("INCAN_ENGINE_TRACE", trace.0)
         .env("INCAN_NATIVE_PLAN_REPORT", plan.0)

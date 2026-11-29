@@ -213,7 +213,7 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 ### IN15 One fact, one home: the toolchain version
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
-- Search: `rg -n -F '0.6.0-dev.9' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
+- Search: `rg -n -F '0.6.0-dev.10' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
 - Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; one hit is a rustdoc example. Real: the seven spellings beside a home, in `scripts/release_support.incn` (`TOOLCHAIN_DIRECTORY`), `workspaces/benchmarks/dev_loop/report.incn`, `workspaces/benchmarks/dev_loop/run.incn`, `workspaces/oven/src/dependency_freshness_archive.incn`, `workspaces/oven/src/test_engine_capture.incn` and twice in `workspaces/oven/src/test_source_loaf.incn`.
 
 ### IN16 Failure messages that name no subject

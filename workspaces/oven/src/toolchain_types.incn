@@ -40,12 +40,12 @@ pub model Toolchain:
     # This compiler accepts `--no-codegraph`; ordinary native builds may leave inspection to an explicit request.
     pub codegraph_on_request: bool = false
     # When set, a path prefix: the compiler writes its standard output to `<prefix>.out` and its standard error to
-    # `<prefix>.err` instead of the caller's streams, so a resident owner can report them without owning a terminal.
+    # `<prefix>.err` instead of the caller's streams, so a caller can relay them without owning a terminal.
     pub console: str = ""
-    # A resident owner's worker selection, held only while it watches the compiler inputs and its inherited
-    # environment stays unchanged. Ordinary toolchain loading leaves this empty and derives the selection afresh.
+    # A worker selection the caller pins, such as a test that needs a fresh worker; empty derives the selection from
+    # the compiler fingerprint and the inherited environment for each request.
     pub worker_generation: str = ""
-    # Published linking fields are read once within this selection, never retained across owner requests blindly.
+    # Published linking fields are read once within this selection.
     pub native_closures: NativeClosureInput = NativeClosureInput()
     pub registry_lock: str = ""
     pub c_compiler: str = ""

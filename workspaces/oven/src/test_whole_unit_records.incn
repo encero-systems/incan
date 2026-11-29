@@ -76,7 +76,6 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
         .arg("build")
         .arg("src/main.incn")
         .args(["--program-entry", "src/second.incn", "--engine-report"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?
@@ -90,7 +89,7 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
 pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, str]:
     """
     A library built whole by the records engine with `--codegraph` has its checked graph exported beside its native
-    publication, where the first engine's build puts it.
+    publication.
     """
     scratch = scratch_directory()?
     project = scratch.path().joinpath("graphlib")
@@ -105,7 +104,6 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
         .new(binary)
         .current_dir(project.0)
         .args(["build", "src/lib.incn", "--codegraph"])
-        .env("INCAN_ENGINE", "records")
         .env("INCAN_BAKERY", store.0)
         .output()
         .map_err((error) => str(error))?

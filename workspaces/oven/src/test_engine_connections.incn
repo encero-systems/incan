@@ -101,7 +101,7 @@ def client_project(project: Path) -> Result[Path, str]:
 def run_client_project(binary: str, source: Path, store: Path, trace: Option[Path]) -> Result[None, str]:
     """Require the same real native stdout before counting the normal client's work."""
     mut command = Command.new(binary)
-    command.arg("run").arg(source.0).env("INCAN_ENGINE", "records").env("INCAN_BAKERY", store.0)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0)
     command.env_remove("INCAN_ENGINE_TRACE")
     if let Some(observation) = trace:
         command.env("INCAN_ENGINE_TRACE", observation.0)
@@ -112,7 +112,7 @@ def run_project_argument(binary: str, project: Path, store: Path, arguments: lis
     """Invoke one directory spelling through the normal Records command."""
     mut command = Command.new(binary)
     command.arg("run").args(arguments).current_dir(project.0)
-    command.env("INCAN_ENGINE", "records").env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
+    command.env("INCAN_BAKERY", store.0).env_remove("INCAN_ENGINE_TRACE")
     return check_client_output(command)
 
 

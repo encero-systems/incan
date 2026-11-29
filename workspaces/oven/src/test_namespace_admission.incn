@@ -409,7 +409,7 @@ def run(
     """Run the program through the records engine, keeping its optional proof separate from stdout."""
     mut invocation = Command.new(binary)
     invocation.arg("run").arg(main.0)
-    invocation.env("INCAN_ENGINE", "records").env("INCAN_BAKERY", store.0)
+    invocation.env("INCAN_BAKERY", store.0)
     invocation.env("INCAN_ENGINE_TRACE", observations.0).env("INCAN_NATIVE_TIMING", "handoff")
     invocation.env("INCAN_ENGINE_REQUEST", f"namespace-admission-{name}")
     if report:

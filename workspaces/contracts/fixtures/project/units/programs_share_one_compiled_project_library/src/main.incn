@@ -1,10 +1,8 @@
-# behavior: a project's program built and run, and its second program, compile its modules once, in its shared library
+# behavior: a project's two programs, built one after the other, compile its modules once, in its shared library
 # environment:
-#   INCAN_ENGINE=legacy
 #   INCAN_BAKERY=target/case-bakery
 # cli-commands:
 #   oven build src/main.incn
-#   oven run src/main.incn
 #   oven build src/second.incn
 # expect-exit: 0
 # expect-trace-contains:

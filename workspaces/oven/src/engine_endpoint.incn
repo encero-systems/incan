@@ -9,10 +9,10 @@ from std.fs import Path
 from pub::incan_platform.ipc import dial
 from core_process import executable as current_executable, spawn_detached, running, terminate
 from engine_channel import Channel, SendOutcome
-from engine_messages import Message
+from engine_messages import Message, Stop
 from engine_state import Identity
 from engine_wire import Refusal, RefusalKind, zero_id
-from owner_endpoint import bindable, prepare_directory, socket_prefix
+from resident_endpoints import bindable, prepare_directory, socket_prefix
 from unit_freshness import fingerprint
 from files import discard_file
 from publication import publish
@@ -20,15 +20,23 @@ from publication import publish
 const STARTUP_POLLS: int = 2500
 # A handshake that has not completed in five seconds is a stuck peer, not engine work to wait for.
 pub const HANDSHAKE_SECONDS: u64 = 5
+# Each running engine's identity record: `identity-` and its endpoint's short name.
+const IDENTITY_RECORD: str = "identity-"
+# A stopping engine first finishes the request it is serving; a stop waits as long as an engine may stay idle.
+const STOP_SECONDS: int = 600
 
 
 pub model ServiceEndpoint:
-    """Disposable endpoint plus its generation's scheduling and startup locks and the record of its socket."""
+    """
+    Disposable endpoint plus its generation's scheduling and startup locks, the record of its socket and the record of
+    the identity it serves, by which a stop reaches an engine of any generation.
+    """
 
     pub socket: str
     pub lock: str
     pub startup_lock: str
     pub record: str
+    pub identity_record: str
 
 
 pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refusal]:
@@ -51,6 +59,7 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
             lock=directory.joinpath(f"service-{short}.lock").0,
             startup_lock=directory.joinpath(f"startup-{short}.lock").0,
             record=directory.joinpath(f"endpoint-{short}").0,
+            identity_record=directory.joinpath(f"{IDENTITY_RECORD}{short}").0,
         ),
     )
 
@@ -134,7 +143,7 @@ def idle_memory_environment() -> dict[str, str]:
 
 pub def handshake(initial: Channel, identity: Identity, lifetime: str = "") -> Result[Channel, Refusal]:
     """
-    Require OS user, exact negotiated identities and limits; startup errors never select legacy compilation.
+    Require OS user, exact negotiated identities and limits.
 
     `lifetime` names the engine's lifetime lock. An engine answers Hello between requests, so a caller that connects
     while another caller's build runs is greeted when that build ends: it waits for its Welcome as long as the engine
@@ -225,3 +234,87 @@ pub def recorded_endpoint(record: str) -> Option[str]:
                 return Some(recorded)
             return None
         Err(_) => return None
+
+
+pub def record_identity(record: str, identity: Identity) -> Result[None, Refusal]:
+    """Record the identity this service answers, one field per line, so a stop can reach it whatever its generation."""
+    fields = [identity.store_id, identity.profile, identity.service_generation, identity.compiler_generation]
+    return publish(Path(record), "\n".join(fields) + "\n").map_err(transport)
+
+
+pub def stop_engines(root: Path) -> Result[int, Refusal]:
+    """
+    Stop every engine of this store, of any generation, and wait until each has exited. Returns how many stopped.
+
+    1. Every running engine recorded its identity; one whose lifetime lock is free has exited, and its record goes.
+    2. Ask each other engine, authenticated as it expects, to stop.
+    3. Wait until it releases its lifetime lock: the operating system releases that lock only when the process ends.
+    """
+    directory = root.joinpath("engine")
+    if not directory.is_dir():
+        return Ok(0)
+    mut stopped = 0
+    for record in directory.iterdir().map_err((error) => transport(error.message()))?:
+        if not record.name().startswith(IDENTITY_RECORD):
+            continue
+        # 1. An engine whose lifetime lock is free has exited; its identity record goes.
+        short = record.name()[len(IDENTITY_RECORD):]
+        lifetime = directory.joinpath(f"service-{short}.lock").0
+        if service_available(lifetime)?:
+            discard_file(record)
+            continue
+        # 2. The running engine is asked to stop, under the identity it recorded and the store's owner.
+        identity = recorded_identity(root, record)?
+        selected = endpoint(root, identity)?
+        if selected.lock != lifetime:
+            return Err(Refusal(kind=RefusalKind.Identity, detail=f"engine identity record {record.0} names another engine"))
+        ask_to_stop(selected, identity)?
+        # 3. It has stopped once its lifetime lock is free.
+        await_exit(lifetime)?
+        stopped += 1
+    return Ok(stopped)
+
+
+def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
+    """Read one engine's recorded identity; the store's owner is the only peer an engine admits."""
+    text = record.read_text("utf-8", "strict").map_err((error) => transport(error.message()))?
+    fields = text.strip().split("\n")
+    if len(fields) != 4:
+        return Err(Refusal(kind=RefusalKind.Schema, detail=f"engine identity record {record.0} is malformed"))
+    return Ok(
+        Identity(
+            store_id=fields[0],
+            profile=fields[1],
+            service_generation=fields[2],
+            compiler_generation=fields[3],
+            uid=owner_uid(root)?,
+        ),
+    )
+
+
+def ask_to_stop(selected: ServiceEndpoint, identity: Identity) -> Result[None, Refusal]:
+    """Greet the engine where it listens and ask it to stop; it answers `Stopping` and ends after its current work."""
+    mut socket = selected.socket
+    if let Some(recorded) = recorded_endpoint(selected.record):
+        socket = recorded
+    connected = dial(socket).map_err(transport)?
+    mut channel = handshake(Channel(transport=connected), identity, selected.lock)?
+    _ = channel.send(zero_id(), Message.Stop(Stop(reason="oven owner stop")))?
+    answered = channel.receive()?
+    _ = channel.transport.close()
+    match answered.message:
+        Message.Event(event) =>
+            if event.status == "Stopping":
+                return Ok(None)
+            return Err(transport(f"the engine answered stop with {event.status}"))
+        _ => return Err(transport("the engine did not answer stop"))
+
+
+def await_exit(lifetime: str) -> Result[None, Refusal]:
+    """Wait until the engine holding `lifetime` has exited, for as long as an engine may stay idle."""
+    started = Instant.now()
+    while not service_available(lifetime)?:
+        if int(started.elapsed().as_secs()) >= STOP_SECONDS:
+            return Err(transport(f"an engine asked to stop still holds {lifetime}"))
+        sleep(Duration.from_millis(20))
+    return Ok(None)

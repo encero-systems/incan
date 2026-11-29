@@ -30,7 +30,7 @@ pub def require_command_options(command: str, options: Options) -> Result[None, 
             return Err("--direct does not verify against a declared interop target; it describes no project")
         return Ok(None)
     if options.engine_report:
-        return Err("--engine-report requires INCAN_ENGINE=records run or build")
+        return Err("--engine-report requires run or build")
     if options.locked and command not in ["run", "build", "test"]:
         return Err("--locked requires run, build or test")
     if options.interop_target != "" and command not in ["run", "build", "test", "check"]:

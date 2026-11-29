@@ -27,12 +27,11 @@ pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
     if project.joinpath("deps").joinpath("words").is_dir():
         return check_vocabulary(incan, binary, project)
     # 1. Prepare declared Loaves on the ordinary installed command route.
-    selectors = ["INCAN_ENGINE", "INCAN_LSP_ENGINE"]
-    prepare(incan, project, selectors, profile="release")?
+    prepare(incan, project, profile="release")?
     source = read(source_path)?
     root = selected_editor_root(incan, project)?
     previous = editor_views(root)?
-    mut peer = start(binary, project, arguments=["--profile", "release"], remove_environment=selectors)?
+    mut peer = start(binary, project, arguments=["--profile", "release"])?
     observed = observe_editor(peer, project, source, root, previous)
     shutdown = peer.request(9, "shutdown", JsonValue.null())
     exited = peer.notify("exit", JsonValue.null())
@@ -62,7 +61,7 @@ pub def check_untrusted_vocabulary(incan: str, project: Path) -> Result[None, st
         return Err("unattended graph inspection prepared a vocabulary registration")
     root = selected_editor_root(incan, project)?
     previous = editor_views(root)?
-    mut peer = start(binary, project, remove_environment=["INCAN_ENGINE", "INCAN_LSP_ENGINE"])?
+    mut peer = start(binary, project)?
     observed = observe_vocabulary_trust(peer, project, path, source)
     shutdown = peer.request(2, "shutdown", JsonValue.null())
     exited = peer.notify("exit", JsonValue.null())
@@ -505,12 +504,9 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
     return peer.finish()
 
 
-def prepare(incan: str, project: Path, remove_environment: list[str] = [], profile: str = "debug") -> Result[None, str]:
+def prepare(incan: str, project: Path, profile: str = "debug") -> Result[None, str]:
     """Prepare the consumer's declared Loaves through Oven before a live session reads their compiled interfaces."""
     mut command = Command.new(incan)
-    command.env("OVEN_OWNER", "off")
-    for variable in remove_environment:
-        command.env_remove(variable)
     command.arg("build").arg("src/main.incn").arg("--profile").arg(profile).current_dir(project.0)
     output = command.output().map_err((error) => str(error))?
     if not output.status.success():
