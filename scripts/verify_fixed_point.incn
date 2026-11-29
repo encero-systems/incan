@@ -27,7 +27,7 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     """
     Build and compare the release in six steps.
 
-    1. Retain generation one's five named files.
+    1. Build generation one's release runner, which candidate production leaves out, and retain its five named files.
     2. Build generation two with generation one.
     3. Retain generation two's five named files.
     4. Build generation three with generation two.
@@ -36,7 +36,9 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     """
     evidence = context.evidence.joinpath("generations")
     evidence.mkdir(true, true).map_err((error) => error.message())?
-    # 1-2. Generation one was authenticated by candidate production. Its Oven builds generation two.
+    # 1-2. Generation one was authenticated by candidate production. Its Oven builds generation two. Candidate
+    # production builds no release runner, so generation one's is built here before its files are retained.
+    _ = build_tool(context, "contracts", false, "generation-one-runner")?
     first = snapshot_generation(evidence, named_artifacts(context, driver)?, "generation-one")?
     second_driver = rebuild_generation(context, evidence, first["oven"], "generation-two")?
 
