@@ -785,7 +785,12 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
 
 
 def tool_build_step(context: NativeContext, project: Path, environment: Dict[str, str], phase: str) -> Step:
-    """Build an ordinary tool directly, or sample the shipped Oven build the release already requires."""
+    """
+    Build an ordinary tool directly, or sample the shipped Oven build the release already requires.
+
+    The shipped Oven build runs beside the debug standard waves, so both it and the program observing it compile in the
+    release profile: a debug compile there could link a debug package beside one still behind its link to `release`.
+    """
     if phase != "oven-build":
         return step(
             context,
@@ -802,6 +807,8 @@ def tool_build_step(context: NativeContext, project: Path, environment: Dict[str
         context.builder,
         [
             "run",
+            "--profile",
+            "release",
             context.repo.joinpath("scripts/memory_budget.incn").0,
             "--",
             "--observe-oven",
