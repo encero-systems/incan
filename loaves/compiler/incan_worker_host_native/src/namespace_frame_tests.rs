@@ -17,6 +17,7 @@ impl Drop for Scratch {
     }
 }
 
+/// The key of the checked current-context namespace record for `src/domain.incn` that each case stores and reads.
 fn namespace_key() -> RecordKey {
     RecordKey {
         family: "namespace".into(),
@@ -54,6 +55,7 @@ fn stored_namespace(name: &str, payload: &[u8]) -> Result<(Scratch, NamespaceRef
     Ok((scratch, reference))
 }
 
+/// Spell bytes as lowercase hex, as a reference's value digest is written.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }

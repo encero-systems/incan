@@ -78,6 +78,7 @@ impl std::fmt::Display for SnapshotFault {
 
 impl std::error::Error for SnapshotFault {}
 
+/// Pair a closed fault kind with its detail text.
 fn fault(kind: SnapshotFaultKind, detail: impl Into<String>) -> SnapshotFault {
     SnapshotFault {
         kind,
@@ -259,6 +260,7 @@ pub fn portable_store_view(binding: &StoreView) -> Result<Vec<u8>, String> {
     Ok(format!("{}\n", encode_store_view(binding)?).into_bytes())
 }
 
+/// The `incan.store-view/2` Crumb row model of a binding: its home view, locator and store identity as text fields.
 fn binding_description() -> internal_models_bindings::Description {
     model_description(
         BINDING_ROW,
@@ -284,6 +286,7 @@ pub fn encode_store_binding(binding: &StoreView) -> Result<Vec<u8>, String> {
     )
 }
 
+/// Decode the typed Crumb projection of a home bakery binding and hold it to the same checks as the portable one.
 fn decode_store_binding(encoded: &[u8]) -> Result<StoreView, String> {
     let fields = decode_graph_row(encoded, BINDING_ROW, &binding_description(), 3)?;
     validate_store_view(StoreView {
@@ -510,6 +513,7 @@ fn decode_store_view(source: &str) -> Result<StoreView, String> {
     })
 }
 
+/// Refuse a binding without a store identity, an absolute locator or a home view; pass any other through unchanged.
 fn validate_store_view(binding: StoreView) -> Result<StoreView, String> {
     if binding.store_id.is_empty() || !binding.locator.starts_with('/') || binding.home_view.is_empty() {
         return Err("bakery view requires an absolute locator and a home view".to_owned());

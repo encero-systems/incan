@@ -15,10 +15,13 @@ const SNAPSHOT_RECORD: &str = "43524d420101009601010107636d70736e700079341e596a1
 const PORTABLE_VIEW: &str = "7b22686f6d655f76696577223a22686f6d65205c22765c2220c3a9222c226c6f6361746f72223a222f622f62616b657279222c22736368656d61223a22696e63616e2e73746f72652d766965772f31222c2273746f72655f6964223a2273746f72652d31227d0a";
 const SNAPSHOT_DIGEST: &str = "e96424936c2ec8c6c51662e1e46b88409701e4c99de046ee7c5f1a649c26d2c7";
 
+/// Spells bytes as lowercase hex, as the reference values are written.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Builds the reference snapshot descriptor of `generation` over these allowed roots, with a non-ASCII manifest and a
+/// quoted lease.
 fn handle(generation: i64, roots: &[&str]) -> SnapshotHandle {
     SnapshotHandle {
         store_id: "store-1".into(),
@@ -32,6 +35,8 @@ fn handle(generation: i64, roots: &[&str]) -> SnapshotHandle {
     }
 }
 
+/// Pins a store view's canonical JSON, its newline-terminated portable bytes and its Crumb binding row to the
+/// reference.
 #[test]
 fn store_views_keep_their_json_portable_and_crumb_bytes() -> Result<(), String> {
     let view = StoreView {
@@ -48,6 +53,8 @@ fn store_views_keep_their_json_portable_and_crumb_bytes() -> Result<(), String> 
     Ok(())
 }
 
+/// Pins a descriptor's JSON, Crumb record and digest; the refusal of a zero generation or unsorted roots; the digest
+/// check on reading a record or a truncated one; and that a first-generation JSON descriptor still reads.
 #[test]
 fn snapshot_descriptors_keep_their_json_crumb_and_digest() -> Result<(), String> {
     assert_eq!(
@@ -87,6 +94,8 @@ fn snapshot_descriptors_keep_their_json_crumb_and_digest() -> Result<(), String>
     Ok(())
 }
 
+/// Pins the snapshot and staged record key spellings, that only lowercase SHA-256 digests are valid, and that allowed
+/// roots are sorted and deduplicated, and refused when there are none or one is not a plain family name.
 #[test]
 fn keys_digests_and_roots_keep_their_spelling() {
     assert_eq!(snapshot_record_key(D2), format!("incan.compiler.snapshot\t{D2}"));
@@ -108,6 +117,8 @@ fn keys_digests_and_roots_keep_their_spelling() {
     assert_eq!(canonical_roots(&roots(&["z"])), Ok(roots(&["z"])));
 }
 
+/// Pins that a directory member key puts the member digest before its ordinal and appends the revision, and refuses
+/// an ordinal under eight digits or not numeric, an identity outside `loaf/` and a revision that is not a digest.
 #[test]
 fn directory_member_keys_keep_their_order_and_refusals() {
     let member = |key: String, revision: &str| directory_member_key("seal", &key, revision);

@@ -16,6 +16,8 @@ use crate::{
     snapshot_record_key, stage_checking_result, stage_local_result, start,
 };
 
+/// Pins the worker, record and snapshot format schemas the crate root exports; the import above fails to compile when
+/// a reference name is missing.
 #[test]
 fn the_crate_root_keeps_the_reference_surface() {
     assert_eq!(SCHEMA, "incan.compiler-worker/1");
@@ -32,6 +34,8 @@ use crate::{
     record_frame, reply_frame, select_store_view, staged_key, valid_digest,
 };
 
+/// Pins that `select_store_view` takes the binding's path as text and reports a missing file with the system's error,
+/// and the typed generation prefix and store-view schema the binding re-exports.
 #[test]
 fn a_binding_selects_a_store_view_by_its_path_text() {
     let missing = select_store_view("/nonexistent-runtime-home/bakery.view");

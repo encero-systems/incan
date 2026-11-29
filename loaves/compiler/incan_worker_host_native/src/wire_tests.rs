@@ -19,14 +19,17 @@ use crate::wire_golden::FRAMES;
 const JSON_GEN: &str = "0123abcd";
 const CW3_GEN: &str = "cw3-0123456789abcdef";
 
+/// Owned copies of string literals, as argument lists are passed.
 fn strings(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
+/// Bytes spelled as lowercase hex, as the reference frames are written.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// One reply of each kind, with both ends of the exit range and a quoted non-ASCII refusal, in the capture's order.
 fn replies() -> Vec<Reply> {
     vec![
         Reply::Completed(0),
@@ -38,6 +41,8 @@ fn replies() -> Vec<Reply> {
     ]
 }
 
+/// One record message of each of the seven variants, with the largest u32 rank and a non-ASCII fault root, in the
+/// capture's order.
 fn messages() -> Vec<RecordMessage> {
     vec![
         RecordMessage::Prepare(Prepare {
@@ -107,6 +112,7 @@ fn encoded_frames() -> Result<Vec<(String, String)>, String> {
     Ok(frames)
 }
 
+/// Pins every compile, reply, ready and record frame of both generations to the reference's bytes, labels and order.
 #[test]
 fn every_frame_is_byte_identical_to_the_reference() -> Result<(), String> {
     let frames = encoded_frames()?;
@@ -118,6 +124,8 @@ fn every_frame_is_byte_identical_to_the_reference() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins that record frames decode back to their message, that replies read back with their retirement flag, or in the
+/// JSON generation as their refusal or cleanup reason, and that readiness checks the PID.
 #[test]
 fn every_reference_frame_decodes_back_to_its_input() -> Result<(), String> {
     for generation in [JSON_GEN, CW3_GEN] {
@@ -149,6 +157,8 @@ fn every_reference_frame_decodes_back_to_its_input() -> Result<(), String> {
     Ok(())
 }
 
+/// A one-line spelling of an admission: an admitted request's lightness, arguments, sinks, directory and retirement;
+/// a refusal's reason; or `incompatible`.
 fn described(outcome: Admission) -> String {
     match outcome {
         Admission::Admitted(request) => {
@@ -170,10 +180,13 @@ fn described(outcome: Admission) -> String {
     }
 }
 
+/// The version-one schema and `generation` members that open each JSON compile request case.
 fn head(generation: &str) -> String {
     format!("\"schema\":\"incan.compiler-worker/1\",\"generation\":\"{generation}\"")
 }
 
+/// Pins the reference outcome of each JSON compile request case: frames that are not UTF-8 or JSON, foreign schemas
+/// or generations, missing or ill-typed members, unserved commands, relative paths and a non-Boolean `retire_after`.
 #[test]
 fn json_compile_requests_keep_their_admission_and_refusals() {
     let cases: Vec<(&str, Vec<u8>, &str)> = vec![
@@ -276,6 +289,8 @@ fn json_compile_requests_keep_their_admission_and_refusals() {
     }
 }
 
+/// Pins typed compile frame admission: truncated packets and relative paths are refused, another generation is
+/// incompatible, and compile and completion frames are not taken for each other, a record or a readiness packet.
 #[test]
 fn typed_compile_frames_keep_their_admission_and_refusals() -> Result<(), String> {
     assert_eq!(
@@ -334,6 +349,8 @@ fn typed_compile_frames_keep_their_admission_and_refusals() -> Result<(), String
     Ok(())
 }
 
+/// A one-line spelling of a record admission, naming an admitted prepare's stage and snapshot or an admitted
+/// evaluate's work root and cancellation generation.
 fn record_outcome(outcome: RecordAdmission) -> String {
     match outcome {
         RecordAdmission::Admitted(RecordMessage::Prepare(value)) => {
@@ -352,6 +369,9 @@ fn record_outcome(outcome: RecordAdmission) -> String {
     }
 }
 
+/// Pins record admission: other schemas are no record protocol, foreign generations are incompatible, and replies,
+/// unknown kinds and an oversized cancellation generation are protocol faults; a typed prepare admits only in its own
+/// generation.
 #[test]
 fn record_requests_keep_their_admission() -> Result<(), String> {
     let base = "{\"schema\":\"incan.compiler-worker/2\",\"generation\":\"0123abcd\"";
@@ -416,6 +436,8 @@ fn record_requests_keep_their_admission() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins the refusal text of each malformed record frame: bytes that are not JSON or UTF-8, missing or ill-typed
+/// members, an `earlier_rank` outside u32 and a truncated typed packet.
 #[test]
 fn record_decoding_keeps_its_refusal_texts() {
     let base = "{\"schema\":\"incan.compiler-worker/2\",\"generation\":\"0123abcd\"";
@@ -460,6 +482,8 @@ fn record_decoding_keeps_its_refusal_texts() {
     }
 }
 
+/// Pins what a completion and a readiness check each make of the same JSON documents, from missing or ill-typed
+/// members to a PID or status mismatch, and the parser's own error text.
 #[test]
 fn json_completions_and_readiness_keep_their_texts() -> Result<(), String> {
     let cases: Vec<(&str, &str, Result<i64, &str>, Result<(), &str>)> = vec![
@@ -538,6 +562,8 @@ fn json_completions_and_readiness_keep_their_texts() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins the JSON bytes of completed, refused, mismatch and ready replies and of compile request documents, the exit
+/// codes a completion accepts, and which commands are light.
 #[test]
 fn replies_keep_the_protocol_bytes() -> Result<(), String> {
     let generation = "0123456789abcdef";
@@ -590,6 +616,8 @@ fn replies_keep_the_protocol_bytes() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins that a prepare accepts only prepared, prerequisite, refusal and fault replies, an evaluate only produced,
+/// refusal and fault replies, and a reply taken as a request accepts none; a body under the engine schema is refused.
 #[test]
 fn record_request_reply_sets_are_closed() -> Result<(), String> {
     let all = messages();

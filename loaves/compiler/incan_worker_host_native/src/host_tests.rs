@@ -36,6 +36,7 @@ fn socket_path(name: &str) -> String {
     path
 }
 
+/// Removes a case's socket or file, whether or not it is there.
 fn discard(path: &str) {
     let _ = std::fs::remove_file(path);
 }
@@ -115,10 +116,12 @@ fn reply(connected: &mut Connection) -> Result<serde_json::Value, String> {
     parse_document(std::str::from_utf8(&payload).map_err(|_| "the reply is not UTF-8".to_owned())?)
 }
 
+/// The exit status in a reply document; -1 when it has none.
 fn exit_of(document: &serde_json::Value) -> i64 {
     document.get("exit").and_then(serde_json::Value::as_i64).unwrap_or(-1)
 }
 
+/// The reason in a reply document; empty when it has none.
 fn reason_of(document: &serde_json::Value) -> String {
     document
         .get("reason")
@@ -127,14 +130,17 @@ fn reason_of(document: &serde_json::Value) -> String {
         .to_owned()
 }
 
+/// Whether nothing is left at the socket path, as after the host withdraws its socket.
 fn withdrawn(socket: &str) -> bool {
     std::fs::metadata(socket).is_err()
 }
 
+/// The next compile request the host serves; an error when it retires instead.
 fn served(host: &mut WorkerHost) -> Result<CompileRequest, String> {
     next_request(host).ok_or_else(|| "the host retired instead of serving a request".to_owned())
 }
 
+/// The next record request the host serves; an error when it serves a compile request or retires instead.
 fn served_record(host: &mut WorkerHost) -> Result<RecordMessage, String> {
     match next_activation(host) {
         Some(WorkerActivation::Record(request)) => Ok(request),
@@ -143,19 +149,23 @@ fn served_record(host: &mut WorkerHost) -> Result<RecordMessage, String> {
     }
 }
 
+/// The record message a record caller received, decoded in the host's generation.
 fn record_reply(connected: &mut Connection) -> Result<RecordMessage, String> {
     decode_record_message(&receive_frame(connected)?, GENERATION)
 }
 
+/// Whether the host retires rather than serving another compile request, waiting until it does one or the other.
 fn ended(host: &mut WorkerHost) -> bool {
     next_request(host).is_none()
 }
 
+/// Whether the host retires rather than serving another request, and does so within `millis` milliseconds.
 fn ended_within(host: &mut WorkerHost, millis: u128) -> bool {
     let started = Instant::now();
     ended(host) && started.elapsed().as_millis() < millis
 }
 
+/// A failure naming both commands unless the served request is the expected command.
 fn check_is(request: &CompileRequest, command: WorkerCommand) -> Outcome {
     if request.command == command {
         return Ok(());
@@ -163,6 +173,9 @@ fn check_is(request: &CompileRequest, command: WorkerCommand) -> Outcome {
     Err(format!("expected {command:?}, served {:?}", request.command))
 }
 
+/// Prepare and evaluate requests reach the host, which reads snapshots from its independent authority, and their
+/// prepared and produced replies reach their callers; a reply outside the request's closed set hangs up on the caller
+/// and ends the worker.
 #[test]
 fn record_requests_cross_the_host_with_their_closed_replies() -> Outcome {
     let socket = socket_path("records");
@@ -214,6 +227,9 @@ fn record_requests_cross_the_host_with_their_closed_replies() -> Outcome {
     Ok(())
 }
 
+/// A non-numeric or oversized length, a payload that is not JSON, an unserved command and a non-Boolean `retire_after`
+/// are each refused without retiring, while the import discovery, format and source listing requests among them are
+/// served in order.
 #[test]
 fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
     let socket = socket_path("frames");
@@ -268,6 +284,8 @@ fn malformed_frames_are_refused_and_the_next_request_is_served() -> Outcome {
     Ok(())
 }
 
+/// A peer that is not the host's owner is closed without a reply, and the worker then retires idle and withdraws its
+/// socket.
 #[test]
 fn a_peer_of_another_user_is_closed_unanswered() -> Outcome {
     let socket = socket_path("peer");
@@ -280,6 +298,7 @@ fn a_peer_of_another_user_is_closed_unanswered() -> Outcome {
     Ok(())
 }
 
+/// A worker that gets no request retires no sooner than its idle period and removes its socket.
 #[test]
 fn an_idle_worker_retires_and_withdraws_its_socket() -> Outcome {
     let socket = socket_path("idle");
@@ -291,6 +310,8 @@ fn an_idle_worker_retires_and_withdraws_its_socket() -> Outcome {
     Ok(())
 }
 
+/// Editor checks that retain their checked modules keep the worker past its ordinary idle period, until the
+/// retained-work idle period after the last of them has also passed.
 #[test]
 fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     let socket = socket_path("editor-idle");
@@ -322,6 +343,8 @@ fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     Ok(())
 }
 
+/// Saved-build unit compiles, which write graph bodies and plan record products, keep the worker past its ordinary idle
+/// period, until the retained-work idle period after the last one has also passed.
 #[test]
 fn saved_build_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     let socket = socket_path("saved-build-idle");
@@ -350,6 +373,8 @@ fn saved_build_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     Ok(())
 }
 
+/// Growth is measured from the first successful retained editor check, so loading the project is not counted against
+/// the worker; two checks past the margin after it still retire the worker, and so does one over the ceiling.
 #[test]
 fn editor_checks_measure_growth_from_the_first_successful_project() {
     let bounds = Bounds::new(10000, 100, 5000);
@@ -396,6 +421,8 @@ fn editor_checks_measure_growth_from_the_first_successful_project() {
     );
 }
 
+/// A worker retires promptly once its socket file is removed or replaced by another listener, which it leaves in
+/// place, or once its home directory is removed.
 #[test]
 fn a_worker_retires_once_its_socket_or_home_is_gone() -> Outcome {
     let socket = socket_path("socketless");
@@ -424,6 +451,8 @@ fn a_worker_retires_once_its_socket_or_home_is_gone() -> Outcome {
     Ok(())
 }
 
+/// After an activation that runs far longer than the idle period, the worker answers it, then retires promptly once
+/// idle and withdraws its socket.
 #[test]
 fn a_worker_still_retires_when_idle_after_an_activation_longer_than_its_queue() -> Outcome {
     let socket = socket_path("long");
@@ -440,6 +469,8 @@ fn a_worker_still_retires_when_idle_after_an_activation_longer_than_its_queue() 
     Ok(())
 }
 
+/// Two checks that each leave more than the margin above the least retained retire the worker, a light format between
+/// them not breaking the run; the request already queued is still answered, marked retired.
 #[test]
 fn a_footprint_over_its_margin_for_two_activations_retires_the_worker() -> Outcome {
     let socket = socket_path("footprint");
@@ -470,6 +501,8 @@ fn a_footprint_over_its_margin_for_two_activations_retires_the_worker() -> Outco
     Ok(())
 }
 
+/// A compile back within the margin, or one whose footprint is unknown, ends a run of excess, so only two consecutive
+/// compiles over the margin retire the worker.
 #[test]
 fn a_footprint_back_within_its_margin_keeps_the_worker() {
     let mut policy = lifecycle(Bounds::new(10000, 100, FOOTPRINT_CEILING));
@@ -487,6 +520,8 @@ fn a_footprint_back_within_its_margin_keeps_the_worker() {
     );
 }
 
+/// When the live heap is known it decides growth, not the footprint the allocator holds on to: a steady live heap keeps
+/// the worker, live growth past the margin twice retires it, and a footprint over the ceiling retires it at once.
 #[test]
 fn freed_heap_an_allocator_keeps_does_not_retire_the_worker() {
     let mut policy = lifecycle(Bounds::new(10000, 100, 5000));
@@ -513,6 +548,8 @@ fn freed_heap_an_allocator_keeps_does_not_retire_the_worker() {
     );
 }
 
+/// Compiles that keep the same real-sized footprint and live heap leave the worker serving under the standard margin;
+/// live growth just past that margin retires it on the second such compile.
 #[test]
 fn the_heap_a_worker_keeps_from_one_compile_to_the_next_does_not_retire_it() {
     let mut policy = lifecycle(Bounds::new(10000, FOOTPRINT_MARGIN, FOOTPRINT_CEILING));
@@ -540,6 +577,8 @@ fn the_heap_a_worker_keeps_from_one_compile_to_the_next_does_not_retire_it() {
     );
 }
 
+/// Light activations, whatever their footprint, neither add to nor reset a run of excess, so the next compile over the
+/// margin still retires the worker; a light activation over the ceiling retires it at once.
 #[test]
 fn a_light_activation_neither_adds_to_nor_ends_a_run_of_excess() {
     let mut policy = lifecycle(Bounds::new(10000, 100, 5000));
@@ -570,6 +609,8 @@ fn a_light_activation_neither_adds_to_nor_ends_a_run_of_excess() {
     );
 }
 
+/// A footprint at the ceiling keeps the worker and one over it retires the worker at once, even after a panic; a
+/// request asking to retire after it is answered as retired and withdraws the socket.
 #[test]
 fn a_footprint_over_the_ceiling_retires_the_worker_at_once() -> Outcome {
     let mut policy = lifecycle(Bounds::new(10000, FOOTPRINT_MARGIN, 5000));
@@ -593,6 +634,8 @@ fn a_footprint_over_the_ceiling_retires_the_worker_at_once() -> Outcome {
     Ok(())
 }
 
+/// A compile over the ceiling hands rustc to its caller: the reply names the handoff file and is marked retired, and
+/// the worker withdraws its socket and ends.
 #[test]
 fn a_footprint_over_the_ceiling_hands_rustc_to_the_host_and_retires() -> Outcome {
     let mut policy = lifecycle(Bounds::new(10000, FOOTPRINT_MARGIN, 5000));
@@ -669,6 +712,8 @@ fn a_saved_build_handed_to_rustc_keeps_its_worker_within_the_ceiling() -> Outcom
     Ok(())
 }
 
+/// A compile at the ceiling, or of unknown footprint, runs rustc in the worker: the reply names no handoff and the
+/// worker keeps serving.
 #[test]
 fn a_footprint_within_the_ceiling_keeps_rustc_in_the_warm_worker() -> Outcome {
     let policy = lifecycle(Bounds::new(10000, FOOTPRINT_MARGIN, 5000));
@@ -687,6 +732,8 @@ fn a_footprint_within_the_ceiling_keeps_rustc_in_the_warm_worker() -> Outcome {
     Ok(())
 }
 
+/// A compiler panic is answered with the panic status and no reason, without retiring, and the request queued behind
+/// it is served and answered with its own exit status.
 #[test]
 fn a_compiler_panic_is_a_fault_and_the_next_request_is_served() -> Outcome {
     let socket = socket_path("panic");
@@ -705,6 +752,8 @@ fn a_compiler_panic_is_a_fault_and_the_next_request_is_served() -> Outcome {
     Ok(())
 }
 
+/// A request from another compiler generation is refused with the mismatch reason and marked retired, and the worker
+/// withdraws its socket and ends.
 #[test]
 fn a_request_of_another_generation_ends_the_worker() -> Outcome {
     let socket = socket_path("generation");
@@ -717,6 +766,8 @@ fn a_request_of_another_generation_ends_the_worker() -> Outcome {
     Ok(())
 }
 
+/// A failed console restore is answered as a fault with its reason and retires the worker at once; so does asking for
+/// the next request while an activation is still open, which answers that activation as retired.
 #[test]
 fn an_unrestored_process_serves_nothing_more() -> Outcome {
     let socket = socket_path("unsafe");
@@ -743,6 +794,8 @@ fn an_unrestored_process_serves_nothing_more() -> Outcome {
     Ok(())
 }
 
+/// In a `cw3-` generation, compile requests and their completions, and prepare requests and their prepared replies, all
+/// cross one socket as `CRMB` typed frames, which another generation or a truncated frame cannot decode.
 #[test]
 fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcome {
     let generation = "cw3-0123456789abcdef";

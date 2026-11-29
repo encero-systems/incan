@@ -6,6 +6,8 @@ use crate::record_protocol::{
     SemanticRefusal, decode_record_message, record_frame,
 };
 
+/// Round-trips each of the seven record variants through a frame of `generation`, keeping its family and fields, and
+/// checks that a body under the engine schema is refused.
 fn record_variants(generation: &str) -> Result<(), String> {
     let round_trip = |message: RecordMessage| -> Result<RecordMessage, String> {
         decode_record_message(&record_frame(&message, generation)?, generation)
@@ -80,6 +82,7 @@ fn record_variants(generation: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Pins the record round trip in both the JSON generation and the typed `cw3-` generation.
 #[test]
 fn record_activations_use_the_worker_version_two_protocol() -> Result<(), String> {
     record_variants("0123abcd")?;

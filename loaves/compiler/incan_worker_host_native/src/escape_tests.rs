@@ -25,10 +25,12 @@ const CORPUS: [&str; 14] = [
     "c2a0c2adcd8fe2808b",
 ];
 
+/// Spells bytes as lowercase hex, two digits each, as the reference frames are written.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
+/// Decodes hex text two digits at a time, refusing a non-hex pair or a dangling last digit with its offset.
 fn unhex(text: &str) -> Result<Vec<u8>, String> {
     (0..text.len())
         .step_by(2)
@@ -40,10 +42,12 @@ fn unhex(text: &str) -> Result<Vec<u8>, String> {
         .collect()
 }
 
+/// Decodes one hex corpus entry into the UTF-8 text it spells.
 fn corpus_text(encoded: &str) -> Result<String, String> {
     String::from_utf8(unhex(encoded)?).map_err(|error| error.to_string())
 }
 
+/// Builds a prepare message that carries `text` in every field.
 fn prepare(text: &str) -> RecordMessage {
     RecordMessage::Prepare(Prepare {
         stage: text.to_owned(),
@@ -53,12 +57,15 @@ fn prepare(text: &str) -> RecordMessage {
     })
 }
 
+/// Builds a compiler fault message whose fault root is `text`.
 fn fault(text: &str) -> RecordMessage {
     RecordMessage::CompilerFault(CompilerFault {
         fault_root: text.to_owned(),
     })
 }
 
+/// Encodes each corpus text as a compile request, a refused reply, a prepare and a fault in both wire generations, as
+/// hex labeled by corpus index, generation and kind, in the reference's order.
 fn encoded_frames() -> Result<Vec<(String, String)>, String> {
     let mut frames = Vec::new();
     for (index, encoded) in CORPUS.iter().enumerate() {
@@ -77,6 +84,7 @@ fn encoded_frames() -> Result<Vec<(String, String)>, String> {
     Ok(frames)
 }
 
+/// Pins every frame that carries the escape corpus to the reference worker host's bytes, labels and order.
 #[test]
 fn escaped_text_is_byte_identical_to_the_reference() -> Result<(), String> {
     let frames = encoded_frames()?;
@@ -88,6 +96,8 @@ fn escaped_text_is_byte_identical_to_the_reference() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins that the reference prepare and fault frames decode back to their corpus text, and that a JSON refused reply
+/// reads back as its text, or as the refused exit status when the text is empty.
 #[test]
 fn reference_frames_with_escaped_text_decode_back_unchanged() -> Result<(), String> {
     for (label, frame) in ESCAPE_FRAMES {

@@ -46,6 +46,7 @@ struct Shared {
 }
 
 impl Shared {
+    /// Start with nothing read for the `kind` activation family, whose name opens every refusal it reports.
     fn new(kind: &'static str) -> Self {
         Self {
             kind,

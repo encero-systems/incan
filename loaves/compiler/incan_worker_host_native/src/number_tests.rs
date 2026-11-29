@@ -12,14 +12,19 @@ const SCHEMA: &str = "\"schema\":\"incan.compiler-worker/1\"";
 const RECORD: &str = "\"generation\":\"0123abcd\",\"schema\":\"incan.compiler-worker/2\"";
 const NO_CODE: &str = "compiler worker returned no valid completion code";
 
+/// The standard library's `ValueError` text for a JSON integer that does not fit in an Incan int.
 fn too_large(number: &str) -> String {
     format!("ValueError: JSON integer `{number}` does not fit in Incan int")
 }
 
+/// The exit status read from a version-one completion made of these members, or the read's refusal.
 fn completion(fields: &str) -> Result<i64, String> {
     read_completion(format!("{{{fields},{SCHEMA}}}").as_bytes(), GEN).map(|found| found.status)
 }
 
+/// Pins how a completion reads out-of-range numbers: the first integer above int in key order is refused with its
+/// `ValueError`; wider, more negative and non-integer spellings such as `-0` and `3.0` are no valid code; and `1e400`
+/// fails to decode.
 #[test]
 fn completions_keep_the_standard_number_outcomes() {
     assert_eq!(
@@ -53,6 +58,8 @@ fn completions_keep_the_standard_number_outcomes() {
     assert_eq!(completion("\"exit\":3.0"), Err(NO_CODE.to_owned()));
 }
 
+/// Pins that record messages, compile requests, readiness documents and snapshot descriptors each refuse an integer
+/// above int with the standard `ValueError` text.
 #[test]
 fn records_requests_readiness_and_descriptors_refuse_integers_beyond_int() {
     let need =

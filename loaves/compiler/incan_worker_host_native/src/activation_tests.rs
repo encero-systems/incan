@@ -13,6 +13,7 @@ const D1: &str = "00000000000000000000000000000000000000000000000000000000000000
 const HOME: &str = "/nonexistent-runtime-home";
 const CHECKER: &str = "incan.checker-free-functions/21";
 
+/// Builds a current-context record key under `incan.identity/1` whose origin is non-ASCII, so key digests cover UTF-8.
 fn key(family: &str, identity: &str, facet: &str) -> RecordKey {
     RecordKey {
         family: family.into(),
@@ -24,6 +25,8 @@ fn key(family: &str, identity: &str, facet: &str) -> RecordKey {
     }
 }
 
+/// Prepares a `check-body` stage of `snapshot` for producer `profile` in the nonexistent home, returning the prepared
+/// root or the refusal.
 fn prepare(snapshot: &str, profile: &str) -> Result<String, String> {
     let request = Prepare {
         stage: "check-body".into(),
@@ -34,6 +37,8 @@ fn prepare(snapshot: &str, profile: &str) -> Result<String, String> {
     prepare_checking(HOME, &request).map(|prepared| prepared.prepared_root)
 }
 
+/// Resolves a checking activation in the nonexistent home with this reservation and cancellation generation, returning
+/// its refusal, if any.
 fn evaluate(reservation: &str, generation: i64) -> Option<String> {
     let evaluation = Evaluate {
         work_root: D1.into(),
@@ -45,6 +50,8 @@ fn evaluate(reservation: &str, generation: i64) -> Option<String> {
     resolve_checking_activation(HOME, &evaluation).err()
 }
 
+/// Reads the first four bytes of `segment` as the namespace frame of `key` from the nonexistent home, returning its
+/// refusal, if any.
 fn frame(key: RecordKey, segment: &str) -> Option<String> {
     let reference = NamespaceReference {
         key,
@@ -58,6 +65,8 @@ fn frame(key: RecordKey, segment: &str) -> Option<String> {
     read_namespace_frame(&mut reader, &reference).err()
 }
 
+/// Pins the completed-checking key of a local and a final record key, and the refusal of a key field that holds a
+/// store delimiter.
 #[test]
 fn completed_checker_keys_keep_their_spelling() -> Result<(), String> {
     // The key is named by its encoded record key, so no record-model type crosses into an Incan caller.
@@ -79,6 +88,8 @@ fn completed_checker_keys_keep_their_spelling() -> Result<(), String> {
     Ok(())
 }
 
+/// Pins that a projected owner source starts on its own line after the module header, adding a newline only when the
+/// header does not end with one, and stands alone under an empty header.
 #[test]
 fn owner_sources_keep_their_own_line_after_the_header() {
     let owner = "def f() -> None: pass";
@@ -90,6 +101,8 @@ fn owner_sources_keep_their_own_line_after_the_header() {
     assert_eq!(projected_owner_source("import a", owner), format!("import a\n{owner}"));
 }
 
+/// Pins the refusals preparation gives before any store read: another producer profile, a home with no bakery binding
+/// and a snapshot with no descriptor.
 #[test]
 fn checking_preparation_refuses_before_reading_the_store() {
     assert_eq!(
@@ -106,6 +119,8 @@ fn checking_preparation_refuses_before_reading_the_store() {
     );
 }
 
+/// Pins that evaluation refuses an empty reservation or a negative cancellation generation, and with both in place
+/// refuses a home with no bakery binding.
 #[test]
 fn checking_evaluation_requires_a_reservation_and_a_bound_snapshot() {
     let refusal = "checking evaluation requires a reservation and cancellation generation";
@@ -117,6 +132,8 @@ fn checking_evaluation_requires_a_reservation_and_a_bound_snapshot() {
     );
 }
 
+/// Pins the refusals of a namespace frame read: a segment name of the wrong length or with a non-hex digit, a key field
+/// holding a store delimiter, and a segment file the store does not have.
 #[test]
 fn namespace_frames_refuse_invalid_segments_and_missing_stores() {
     let page = || key("namespace", "m", "page");
@@ -142,6 +159,7 @@ fn namespace_frames_refuse_invalid_segments_and_missing_stores() {
     );
 }
 
+/// Pins the `Debug` text of a fresh namespace frame reader: its home directory and no mapped segments yet.
 #[test]
 fn namespace_frame_readers_describe_their_bakery_anchor() {
     let reader = namespace_frame_reader(HOME);

@@ -97,6 +97,7 @@ pub struct Lifecycle {
     pub live_kept: i64,
 }
 
+/// Milliseconds elapsed since `since`, saturating at `i64::MAX` so idle checks compare with the signed bounds.
 fn elapsed_millis(since: Instant) -> i64 {
     i64::try_from(since.elapsed().as_millis()).unwrap_or(i64::MAX)
 }

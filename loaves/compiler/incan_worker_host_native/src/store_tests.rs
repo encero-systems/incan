@@ -21,6 +21,8 @@ const NO_DESCRIPTOR: &str = "000000000000000000000000000000000000000000000000000
 struct Scratch(PathBuf);
 
 impl Scratch {
+    /// Create an empty directory for this process and `name` under the system temporary directory, clearing what an
+    /// earlier run left there.
     fn new(name: &str) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("iwhn-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
@@ -28,6 +30,7 @@ impl Scratch {
         Ok(Self(path))
     }
 
+    /// Create the named subdirectory if it is missing and return its path.
     fn dir(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.0.join(name);
         std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
@@ -48,18 +51,23 @@ struct Staged {
     _published: Snapshot,
 }
 
+/// Spell a path as the text the store and binding entries take, replacing any invalid UTF-8.
 fn text(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Turn a store failure into its error text, so store calls fit the cases' string errors.
 fn store_text(error: StoreError) -> String {
     store_error_text(&error)
 }
 
+/// Open the current snapshot of the named view in the disk store at `store`.
 fn open(store: &Path, view: &str) -> Result<Snapshot, String> {
     store_snapshot(disk_root(text(store)), view.to_owned()).map_err(store_text)
 }
 
+/// Put every entry over `view` in one transaction, with no expectation about each key's state, and return the
+/// committed snapshot.
 fn write(view: &Snapshot, entries: &[(&str, &[u8])]) -> Result<Snapshot, String> {
     let mut transaction = begin(view);
     for (key, value) in entries {
@@ -68,6 +76,7 @@ fn write(view: &Snapshot, entries: &[(&str, &[u8])]) -> Result<Snapshot, String>
     commit(transaction).map_err(store_text)
 }
 
+/// Read a found value as UTF-8 text, failing when the read selected a tombstone or nothing.
 fn found_text(found: Lookup) -> Result<String, String> {
     match found {
         Lookup::Found(value) => String::from_utf8(owned(&value)).map_err(|error| error.to_string()),
@@ -130,14 +139,18 @@ fn stage_snapshot(
     })
 }
 
+/// Keep only the kind of a snapshot fault; `None` when the call succeeded.
 fn fault_kind<T>(result: Result<T, crate::record_snapshot::SnapshotFault>) -> Option<SnapshotFaultKind> {
     result.err().map(|fault| fault.kind)
 }
 
+/// Select the store view that the home's `bakery.view` binds.
 fn bound(home: &Path) -> Result<StoreView, String> {
     Ok(select_store_view(&text(&home.join("bakery.view")))?.binding)
 }
 
+/// Pins that a staged descriptor resolves by its digest to the revision it leased even after the project head moves;
+/// refuses keys outside its roots, an unknown digest and another format profile; and stages compiler outputs.
 #[test]
 fn snapshot_descriptors_are_staged_resolved_and_scoped_by_digest() -> Result<(), String> {
     let scratch = Scratch::new("scoped")?;
@@ -217,6 +230,8 @@ fn snapshot_descriptors_are_staged_resolved_and_scoped_by_digest() -> Result<(),
     Ok(())
 }
 
+/// Pins that two homes over one bakery bind different home views and resolve only their own descriptors, and that
+/// staging again or copying the portable binding keeps the bound view.
 #[test]
 fn two_homes_over_one_bakery_keep_their_own_views() -> Result<(), String> {
     let scratch = Scratch::new("two-homes")?;
