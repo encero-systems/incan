@@ -389,7 +389,9 @@ def slot_connection(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority
 
 
 def generation_of(toolchain: Toolchain) -> Result[str, str]:
-    """The generation this invocation's compiler and environment select."""
+    """The worker generation the caller pinned, or the one this invocation's compiler and environment select."""
+    if toolchain.worker_generation != "":
+        return Ok(toolchain.worker_generation)
     return generation_for(toolchain, compiler_fingerprint(toolchain)?)
 
 
