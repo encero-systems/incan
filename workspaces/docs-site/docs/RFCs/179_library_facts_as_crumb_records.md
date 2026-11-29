@@ -6,7 +6,8 @@
 - **Related:**
     - RFC 031 (library system, phase 1: its type manifest is what this RFC replaces)
     - RFC 082 (checked API documentation generation)
-    - RFC 106 (declaration identity)
+    - RFC 106 (declaration identity, and one graph across Incan and Rust)
+    - RFC 119 (Oven-native Rust facets)
     - RFC 124 (the bakery: unit identity and shared artifacts)
     - RFC 125 (the Loaf registry and baked assets)
     - RFC 165 (typed embedded storage: Crumb's value rules)
@@ -18,7 +19,7 @@
 
 ## Summary
 
-A compiled Incan library carries its library facts as a set of Crumb records: one library record, one record for each declaration that consumers can reach, and separate documentation records. These records are exactly what a consumer's compiler reads. They replace RFC 031's JSON type manifest. A record names the other records it depends on by identity rather than embedding them, so a reader decodes the declaration it asked for and the records that declaration depends on, and nothing unrelated. Separate digests keep separate questions apart. RFC 124's payload digest verifies the stored bytes. A **record-content digest** verifies the records, their schemas and their full values. A **semantic facts digest** says whether compilation meaning changed, and it alone enters unit identity. Republishing unchanged code under a new version, or editing a docstring, therefore changes no consumer's build. Admitting a library to the store copies its records and converts nothing. COMIC, Crumb's text form, is how tools print library facts for people; a printed form is a view and never an input.
+A compiled library carries its library facts as a set of Crumb records: one library record, one record for each declaration that consumers can reach, and separate documentation records. A declaration written in Rust is a record of the same set and the same kinds as one written in Incan. These records are exactly what a consumer's compiler reads. They replace RFC 031's JSON type manifest. A record names the other records it depends on by identity rather than embedding them, so a reader decodes the declaration it asked for and the records that declaration depends on, and nothing unrelated. Separate digests keep separate questions apart. RFC 124's payload digest verifies the stored bytes. A **record-content digest** verifies the records, their schemas and their full values. A **semantic facts digest** says whether compilation meaning changed, and it alone enters unit identity. Republishing unchanged code under a new version, or editing a docstring, therefore changes no consumer's build. Admitting a library to the store copies its records and converts nothing. COMIC, Crumb's text form, is how tools print library facts for people; a printed form is a view and never an input.
 
 ## Motivation
 
@@ -39,6 +40,7 @@ Crumb, the typed encoding in `std.primitives.crumb` (RFC 165 and RFC 168), alrea
 - Byte verification (RFC 124's payload digest), record-content verification, and a semantic facts digest for compilation identity, each with its own job.
 - Deterministic bytes and digests: the same checked library produces the same records and the same digests.
 - A closed, versioned set of record kinds, and refusal of an unknown kind or schema with a diagnostic.
+- One record set and one set of record kinds for both source facets: a Rust declaration is recorded as the Incan declaration it corresponds to (RFC 106), and nothing is keyed, stored or looked up by language.
 - The standard library's Loaves ship the same records with the toolchain.
 - People read library facts as COMIC through Oven.
 
@@ -72,6 +74,16 @@ Some changes don't change what consumers compile against, and they don't rebuild
 
 Whether a body change rebuilds consumers depends on whether they can see the body while compiling. If consumers only call `price` through its signature, changing its body changes no declaration record and rebuilds no consumer. If they can see the body, because the compiler inlines `price` into them or evaluates it while compiling them, its body is part of its facts. Then changing `1999` to `2499` rebuilds those consumers. Generic bodies are always seen, because consumers instantiate them. Changing a signature always rebuilds the consumers that read it.
 
+A library's Rust code is part of the same record set. Suppose `mylib` also holds this function in its Rust facet:
+
+```rust
+pub fn checksum(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0, |sum, byte| sum.wrapping_add(u32::from(*byte)))
+}
+```
+
+A consumer that calls `checksum` reads its function record the way it reads `price`'s, and `oven inspect facts mylib checksum` prints it the same way. Changing the body of `checksum` changes no record and re-checks no caller. Changing its signature changes its record, and exactly the code that reads that record is checked again.
+
 To see what a library holds, ask Oven:
 
 ```text
@@ -85,13 +97,13 @@ The first prints the library record and every declaration record in COMIC. The s
 
 ### The record set
 
-- A compiled Incan library unit must carry its library facts as a Crumb record set: exactly one **library record**, one **declaration record** per reachable declaration, and zero or more **documentation records**.
+- A compiled library unit must carry its library facts as a Crumb record set: exactly one **library record**, one **declaration record** per reachable declaration, and zero or more **documentation records**.
 - A declaration is **reachable** when it is exported, or when an exported declaration's checking, lowering, layout or consumer-observable body depends on it. This includes private helpers that exported generic or inlinable bodies call, and private types in exported layouts. A reachable declaration that is not exported is marked so; consumers' name resolution never sees it.
 - Every record is keyed by the pair **(kind, identity)**: its record kind and the identity of the declaration it describes (RFC 106), or the library's identity for the library record. A declaration's declaration record and its documentation record share the identity and differ by kind, so their keys never collide.
 - Key order, used by both digests, sorts by the kind's registered name and then by the identity's bytes.
 - Each declaration record must carry everything a consumer's checker and lowering need for that declaration that isn't another record's.
 - A declaration record must include the body facts of every body a consumer can observe during compilation, following RFC 124's boundary. That covers bodies consumers instantiate, bodies the compiler inlines into consumers, including inlining it selects across libraries, and bodies consumers evaluate while compiling. The bodies those bodies reach are reachable declarations in their turn. A body no consumer can observe is excluded, so changing it changes no declaration record.
-- Record kinds are a closed set: library, alias, partial, model, class, function, trait, enum, type alias, newtype, const, static, made-private type, soft-keyword activation, vocabulary export, contract metadata, Rust ABI, and documentation. Adding a kind is a change to this contract.
+- Record kinds are a closed set: library, alias, partial, model, class, function, trait, enum, type alias, newtype, const, static, made-private type, soft-keyword activation, vocabulary export, contract metadata, macro, and documentation. Adding a kind is a change to this contract.
 - The record models are the compiler's, versioned with the compiler. `std.primitives.crumb` supplies their encoding.
 
 ### References between records
@@ -99,6 +111,16 @@ The first prints the library record and every declaration record in COMIC. The s
 - A record that depends on another declaration must refer to it by that declaration's identity, not embed a copy of its facts.
 - A record's references must be complete: they name every record a consumer needs to check or lower against that declaration.
 - A reader must be able to read one record by key, and then the records its references name, without decoding any record outside that closure.
+
+### Rust declarations
+
+- A library's Rust facet (RFC 119) contributes to the same record set as its Incan facet. Each reachable Rust declaration has one declaration record, keyed by (kind, identity) like any other, and reachability is decided by the same rule.
+- A Rust declaration uses the kind of the Incan declaration it corresponds to: a function is a function, a trait is a trait, an enum is an enum, a struct or a union is a class, a type alias is a type alias, a `const` is a const, a `static` is a static, and a re-export is an alias. A type's methods and associated items are recorded as an Incan class's are. A macro has no Incan counterpart, and `macro` is the one kind that only Rust declarations use.
+- Each kind has one record model for both languages. A fact that only one language has, such as a lifetime, an `unsafe` marker or a calling convention, is a field of that model that the other language leaves empty.
+- The language a declaration is written in is a field of its record (RFC 106). It must not be part of a record's kind or key, and a reader must not need it to find, decode or follow a record.
+- The body rule applies unchanged: a body that consumers can observe while compiling is part of its declaration's facts, and a body they cannot observe is excluded. Where a consumer's compilation takes the body from the unit's native payload, as `rustc` does for a generic or inlined Rust function, the record carries the body's digest.
+- A record names the library that defines its declaration. A re-export is an alias record that refers to the definition's record, in whichever library holds it, so a reader can tell a re-export from a definition.
+- Rust records are written from what `rustc` reports about the facet, by one extractor. The records are the same whether a registry bakes them for an adopted Loaf (RFC 125), the toolchain ships them, or a project's own Rust facet is built.
 
 ### Documentation
 
@@ -126,6 +148,7 @@ Three digests answer three questions. Two are defined here, and the third is RFC
 - A compiler must read library facts only through these records. A JSON type manifest is neither produced nor read.
 - Admitting a library to the store must copy its record set as it is, verified by its payload digest and its record-content digest. Admission must not re-encode, convert or merge records.
 - The standard library's Loaves must ship their record sets with the toolchain, admitted like any other library's.
+- The Rust standard libraries that the toolchain carries, `core`, `alloc` and `std`, must ship as record sets of the same kinds.
 
 ### Printing
 
@@ -142,6 +165,8 @@ Three digests answer three questions. Two are defined here, and the third is RFC
 - **RFC 124.** Unit identity covers the semantic facts digest, so a consumer is keyed on the meaning it compiled against, not on versions or documentation.
 - **RFC 125.** A baked asset carries its unit's record set, its payload digest and its record-content digest. The registry's index lines don't change.
 - **RFC 082.** Documentation generation reads declaration records and documentation records together.
+- **RFC 106.** A record's kind and key never depend on the language a declaration is written in. That is RFC 106's one graph across Incan and Rust, at the library boundary.
+- **RFC 119.** A Loaf's Rust facet writes its declarations into the Loaf's record set, and an adopted Rust Loaf carries a record set like any other Loaf.
 
 ### Compatibility
 
@@ -156,6 +181,7 @@ Libraries are rebuilt for each toolchain, because unit identity covers the toolc
 - **Object hashes as byte verification.** RFC 165 hashes typed values across encoding profiles, so equal object hashes don't prove equal bytes. RFC 124's payload digest already proves bytes.
 - **A schema format other than Crumb.** Protocol Buffers or FlatBuffers would give typed records, but as a second typed encoding beside Crumb, with two value rules to keep in step.
 - **Ship COMIC files.** Text is easier to read, but parsing it at every compile costs time, and a text copy beside binary records would be a second authority.
+- **A record kind for Rust facts.** One kind per language makes every reader handle two families and decide which to believe. RFC 106 withdrew that split from the graph, and library facts follow it.
 
 ## Drawbacks
 
@@ -163,10 +189,11 @@ Libraries are rebuilt for each toolchain, because unit identity covers the toolc
 - The compiler's readers need Crumb decoding at the native boundary until they are written in Incan.
 - The record kinds are a contract: changing a declaration kind's fields means a schema change and a refusal path, where the JSON manifest silently absorbed new fields.
 - Reachable private declarations become visible in a library's facts to anyone who inspects them, though never to name resolution.
+- A record model serves two languages, so it carries fields that one of them never fills.
 
 ## Layers affected
 
-- **Compiler:** the record models and their versions; writing records at bake time, with reachability, consumer-observable bodies, references, documentation records and the record-content and semantic facts digests; reading library facts by key and by reference; removing the type-manifest reader.
+- **Compiler:** the record models and their versions; writing records at bake time, with reachability, consumer-observable bodies, references, documentation records and the record-content and semantic facts digests; reading library facts by key and by reference; writing Rust declarations into the same records from what `rustc` reports, with no second resolver; removing the type-manifest reader.
 - **Oven:** admission by copy, verified by the payload and record-content digests; the standard Loaves' record sets in the toolchain; unit identity using the semantic facts digest; `oven inspect facts`.
 - **`std.primitives.crumb`:** encoding and the value rules the records use.
 - **Docs:** reference pages for library facts and `oven inspect facts`, and release notes.
@@ -178,3 +205,4 @@ Libraries are rebuilt for each toolchain, because unit identity covers the toolc
 - **Three digests, three jobs.** RFC 124's payload digest verifies bytes. The record-content digest verifies records, schemas and full values across encoding profiles. The semantic facts digest alone enters unit identity, and excludes publication fields and documentation.
 - **Consumer-visible bodies follow RFC 124.** A body is part of the facts when consumers can observe it while compiling, whether they instantiate, inline or evaluate it.
 - **Records are keyed by (kind, identity)**, so a declaration and its documentation never share a key.
+- **Incan and Rust declarations are the same records.** One set of kinds, one model per kind, and the language as a field. A reader never needs the language to find or follow a record.
