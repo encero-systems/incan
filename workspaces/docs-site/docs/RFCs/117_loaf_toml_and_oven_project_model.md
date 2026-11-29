@@ -264,6 +264,26 @@ allow = ["acme"]
 
 The registry alias is convenience, not the security identity. `oven.lock` records the canonical registry endpoint and protocol, exact package identity, immutable digest, and observed signature/trust result. Credentials never enter `loaf.toml` or the lock. A project cannot silently register, rebind, or trust a registry on a developer's machine.
 
+### A Loaf from a Git repository
+
+A Loaf that is not on a registry can be used straight from its Git repository:
+
+```toml
+[dependencies]
+helper = { git = "https://github.com/acme/helper", tag = "v1.2.0" }
+```
+
+The entry names the repository and exactly one of `rev`, `tag` or `branch`. Oven fetches that revision, reads the Loaf's `loaf.toml`, and resolves it like any other Loaf. `oven.lock` records the repository, the exact commit and a digest of the Loaf's sources, so a tag or branch that moves upstream changes nothing until `oven update` is asked to move it.
+
+When a repository holds more than one Loaf, `loaf` names the one that is meant:
+
+```toml
+[dependencies]
+parser = { loaf = "parser", git = "https://github.com/acme/tools", rev = "3f2a9c41d0c85e7a6b1f4d2c9e8a7b6c5d4e3f2a" }
+```
+
+A Git source holds a Loaf. A repository without a `loaf.toml` is refused. When it holds a Rust crate, the diagnostic names the two ways forward: depend on the Loaf a registry adopted from that crate, or convert the repository into a Loaf (RFC 119).
+
 ### Trusting compile-time code
 
 Building a project runs code from its dependencies before the program itself runs: procedural macros (RFC 119), and vocabulary registration and desugarers (RFC 160). That code runs governed under RFC 104, with a grant that allows no network and no view of the user's files or credentials. Vocabulary code has no exception. Procedural macros have one: the user or organization may relax containment explicitly, under RFC 119's rules. The editor and Oven also run this code without being asked. The editor expands macros while a file is edited, and Oven prepares dependencies as soon as `loaf.toml` changes. They do that only for code the user trusts.
@@ -276,9 +296,13 @@ Trust is kept in Oven-controlled user or organization configuration, never in a 
 publishers = ["acme"]                 # every Loaf that acme publishes
 loaves = ["crates-io/serde_derive"]   # one adopted Loaf
 projects = ["~/work/inventory"]       # this project's own sources
+repositories = ["https://github.com/acme/helper"]   # every commit a lock pins from this repository
+commits = [{ git = "https://github.com/acme/tools", rev = "3f2a9c41d0c85e7a6b1f4d2c9e8a7b6c5d4e3f2a" }]   # that commit alone
 ```
 
 Trusting a publisher covers every Loaf it publishes, so a new package or version from `acme` does not ask again. A scope that holds adopted packages, such as `crates-io`, cannot be trusted as a whole, because its packages come from many unrelated authors; its Loaves are trusted one at a time. Trusting a Loaf also trusts its own lock: the Loaves it was published with, at exactly the versions and digests that lock pins. Trusting `acme` therefore covers the `crates-io` Loaves that acme's packages were built with, but not another version of one that the project's own resolution selects, and not a Loaf the project adds itself. Loaves that ship inside the signed toolchain, such as the standard library, need no entry, and their locks count the same way. A toolchain release may carry default trusted publishers. They appear in the configuration like any other entry and can be removed.
+
+A Loaf from Git has no registry publisher, so it is trusted through its repository or through one commit. A repository entry covers every commit a lock pins from that repository. A commit entry covers that commit alone, so moving the lock to another commit asks again. Oven offers both when trust is missing.
 
 When trust is missing, Oven names the publishers and Loaves that lack it and offers to trust each publisher, so one answer covers all of that publisher's Loaves. Until then, the editor checks the project without expanding macros or running desugarers, and Oven stops preparing once dependencies are fetched and verified. An explicit `oven build`, `oven run` or `oven test` is the user's own request and runs the code in its usual execution mode. Trust and execution mode are separate settings: trust decides whether code runs without an explicit request, the mode decides how it runs, and neither one implies the other.
 
@@ -383,11 +407,23 @@ Every dependency requirement has a **unit kind** and an **origin**.
 
 There is no `crate` unit kind. A third-party Rust package is consumed as the Loaf a Loaf registry adopted it into (RFC 125): a Loaf with a Rust facet, its features, and its dependencies as Loaf dependencies, so its graph resolves like any other Loaf's. A manifest that names `crate` as a dependency key must be refused with a diagnostic that names the adopted Loaf form. Oven never reads a crates.io index, a crate's `Cargo.toml`, or a `Cargo.lock` to resolve or plan a Loaf.
 
-An entry may override its default origin through a registered Loaf registry, Git, path, or another supported source form. The resolved provider contract determines the legal source forms.
+An entry may override its default origin through a registered Loaf registry, Git, path, or another supported source form. The resolved provider contract determines the legal source forms. A Git origin follows "Git sources" below.
 
 Project features remain additive public Loaf features as defined by RFC 114. They may enable optional Loaf dependencies and request public features from Loaf dependencies, including the features of an adopted Rust package's Loaf. A requested dependency feature is not exposed as a public project feature unless the project explicitly maps it through its public feature definition. Generated crate names and backend module paths remain implementation details.
 
 Workspace inheritance remains explicit. A workspace may own a dependency identity and members may opt into it. A member may refine only the usage properties RFC 114 and the selected dependency kind allow; it may not silently replace the source, registry, package identity, or trust policy selected by the workspace.
+
+### Git sources
+
+1. A `loaf` dependency entry may name a Git source with `git`, the repository's URL, and exactly one of `rev` (a full commit id), `tag` or `branch`. An entry with `git` and none of the three, or more than one of them, must be refused. `git` excludes `registry` and `path`.
+2. The URL must use `https` or `ssh` and must not carry credentials. Oven authenticates with credentials held outside the project, and they never enter `loaf.toml` or the lock.
+3. The selected revision must hold a Loaf: a `loaf.toml` at the repository's root, or, when the entry gives `loaf`, the member of the repository's workspace with that project name. `loaf` is required when the repository holds more than one Loaf. A repository that holds no Loaf must be refused. When it holds a `Cargo.toml`, the diagnostic must name the adopted Loaf form and the conversion of RFC 119.
+4. The fetched Loaf resolves like any other. Its facets, features and dependencies come from its manifest, and its dependencies resolve in the consumer's graph. A path dependency inside the fetched repository must stay inside it. When the entry gives `version`, the fetched manifest's version must satisfy it.
+5. Two requirements on one Git-sourced Loaf, the same repository and project name, must select the same commit. Oven does not place two commits of one Loaf in a graph, and it must refuse with both requirements named.
+6. The lock records the canonical repository URL, the revision as written, the resolved commit id, the Loaf's location in the repository, and a content digest of the Loaf's source tree.
+7. A lock entry moves only on request: `oven update`, or an edit of the entry's revision. Resolution in locked or offline mode must use the recorded commit and digest and must not resolve a tag or branch again. A fetched tree whose digest differs from the lock must be refused.
+8. Compile-time code from a Git source is trusted through a repository entry or a commit entry (see "Compile-time code trust").
+9. A Loaf whose dependencies include a Git source must not be published to a registry (RFC 125), because a published Loaf's dependencies resolve from registries.
 
 ### Registry registration and trust
 
@@ -404,13 +440,14 @@ RFC 125 (superseding RFC 034) is the protocol and publication authority for `loa
 
 1. Compile-time code is code from a Loaf that runs while a project is checked, built or prepared: procedural macros (RFC 119), and vocabulary registration and desugarers (RFC 160). Its authority is an RFC 104 grant, run in governed mode. The grant is empty for a desugarer, and covers the declared inputs for vocabulary registration and procedural macros. Governed execution enforces the grant with capability checks for Incan code and the Rust code it calls, and with operating-system containment generated from the grant for native code that in-process checks cannot see. The one exception is a relaxed mode for procedural macros, which only user or organization policy may select, under RFC 119's rules for a compiler process; vocabulary code has no exception (RFC 160). Trust and execution mode are separate. Trust decides only whether the language server and eager preparation run the code without an explicit request. It never selects, widens or implies a relaxed mode, and a relaxed mode never implies trust.
 2. Trust entries live only in Oven-controlled user or organization configuration. A Loaf, a workspace or a lock must not add, widen or imply one.
-3. An entry names a publisher, a Loaf or a project root. A publisher entry is bound to the publisher's identity as its registry records the scope claim (RFC 125), not to the scope's name alone, so a scope later claimed by a different owner does not inherit it. A scope that holds adopted packages accepts only Loaf entries.
+3. An entry names a publisher, a Loaf, a project root, a Git repository, or one commit of a Git repository. A publisher entry is bound to the publisher's identity as its registry records the scope claim (RFC 125), not to the scope's name alone, so a scope later claimed by a different owner does not inherit it. A scope that holds adopted packages accepts only Loaf entries.
 4. A Loaf's compile-time code is trusted when an entry covers its publisher or the Loaf itself, when it is a Loaf that the installed signed toolchain ships, matched by digest, or when the published lock of such a Loaf pins it with the same identity, version and digest. A Loaf that only carries a reserved name, such as `std`, is not exempt. A published lock is the `oven.lock` a source Loaf carries (RFC 125); an adopted Loaf carries none. Coverage through a lock does not chain: a Loaf trusted through another Loaf's lock extends nothing through its own, because the first lock already pins that Loaf's whole closure. A Loaf that the project's own resolution adds, or resolves to another version or digest, needs its own entry.
 5. Default publisher entries that a toolchain release carries are ordinary entries. Oven lists them with the others, the user or organization can remove them, and they are bound to publisher identity in the same way.
 6. A project's compile-time code is trusted when its root is trusted and every Loaf in its locked closure that carries compile-time code is trusted. A lock change that brings in untrusted compile-time code leaves that code untrusted until an entry covers it.
 7. Without trust, the language server performs only the checks that need no compile-time code, and eager preparation stops after fetching and verifying. Neither runs compile-time code for an unsaved editor buffer.
 8. A stop for missing trust must name each publisher and Loaf that lacks it, and offer a publisher entry wherever one is allowed.
 9. Build evidence records which entry covered each Loaf's compile-time code, and for a Loaf covered through a lock, the Loaf whose lock pinned it, or that an explicit request ran it without one.
+10. A Loaf from a Git source has no registry publisher. Its compile-time code is trusted when a repository entry names its repository, when a commit entry names its repository and the commit the lock pins, or through a trusted Loaf's published lock as in rule 4. A repository entry covers every Loaf fetched from that repository, at whichever commit the lock pins. A commit entry covers that commit alone, so a lock that moves to another commit leaves the code untrusted until an entry covers it. The `oven.lock` committed at the pinned commit is that Loaf's published lock. A stop for missing trust must offer both entries.
 
 ### Targets, carriers, profiles, and delivery policy
 
@@ -603,6 +640,7 @@ This RFC is intentionally breaking.
 - Existing Draft RFCs that refer to `[tool.incan.*]` must be amended before their implementation is scheduled.
 - Existing project authors must explicitly adopt the Loaf contract; a raw rename is valid only when the resulting tables satisfy the new schema.
 - Cargo-only repositories become Loaf projects only through the explicit one-time conversion of RFC 119; Oven never runs Cargo on them.
+- Rust crates named by Git repository, which `[rust-dependencies]` allowed, are not carried over. A Git source holds a Loaf: the crate comes from a registry as an adopted Loaf, or its repository becomes a Loaf through the conversion of RFC 119.
 
 The tool should emit a targeted diagnostic when it finds `incan.toml` without `loaf.toml`, but it must not silently interpret the old file. This keeps the authority transition explicit and avoids supporting every interaction between old Incan configuration, Cargo configuration, and the new Oven model.
 
@@ -667,7 +705,7 @@ The following cases verify the manifest contract across project tooling and Oven
 | Manifest discovery | CLI operations, project templates, documentation and editor tooling discover `loaf.toml`. An obsolete `incan.toml` gives a migration diagnostic. A standalone project, rooted workspace and virtual workspace each have one manifest authority. |
 | Workspace selection | Rooted and virtual workspaces select explicit members. Nested `loaves/` groups do not introduce members implicitly. A structural parent contributes only a child selection or local requirements. |
 | Source roots and interop | Incan-only and Rust-only Loaves use conventional roots. Mixed Loaves can set non-overlapping `[incan.source]` and `[rust.source]` roots. Ambiguous co-located sources receive a diagnostic. C ABI integrations use RFC 116 through `[interop.c]`. |
-| Dependency resolution | The same resolver graph distinguishes Loaf packages and provider requirements from their origins. The default Loaf origin is `loaves.pub`. A registered private registry must satisfy workspace, integrity and trust policy. RFC 125 governs the registry and RFC 114 governs public features. A retired `crate` key receives a diagnostic identifying the adopted Loaf form. |
+| Dependency resolution | The same resolver graph distinguishes Loaf packages and provider requirements from their origins. The default Loaf origin is `loaves.pub`. A registered private registry must satisfy workspace, integrity and trust policy. RFC 125 governs the registry and RFC 114 governs public features. A retired `crate` key receives a diagnostic identifying the adopted Loaf form. A Git source resolves a Loaf at the revision its entry names, the lock pins its commit and content digest, a locked build ignores a tag or branch that moved, and a repository that holds no Loaf is refused. |
 | Target selection | Target, carrier, profile, workspace delivery policy and invocation precedence resolve to a recorded plan. The lock is `oven.lock`. Receipts bind the selected identity and all controlled effects. |
 | Providers and generators | Operations and outputs are visible in the plan under RFCs 076 and 104. A provider, action or generator cannot acquire an ambient effect from manifest discovery. |
 | Environments and actions | `loaf.toml` supplies RFC 073 environment and matrix configuration and RFC 078 typed action configuration. Fixtures cover `dev`, `test`, `lint` and `docs`, explicit inheritance, selection, dependency closure, conflicts and commented scaffold defaults. Materialization, dry-run and policy checks use the shared plan; an ordinary bake does not activate an environment implicitly. |
@@ -694,3 +732,4 @@ The following cases verify the manifest contract across project tooling and Oven
 - **Providers remain closed and toolchain-owned, not a third-party extension point:** unlike generators, providers (compiling Rust, verifying C headers, materializing an SDK component) are deep native toolchain integrations that Oven implements itself, not expressible as a typed function signature. A new provider kind lands only through an official RFC, the same governance already settled for carrier kinds.
 - **Authored and derived filenames are lowercase:** the manifest is `loaf.toml` and the lock is `oven.lock`. Uppercase in a filename is a portability hazard rather than a style preference. Windows and macOS use case-insensitive filesystems by default, so a case-only difference between two spellings is meaningless there and significant on Linux and in CI: a tree that ever contains both resolves to one file locally and two remotely, and a rename that changes only case is invisible to git on those hosts without deliberate handling. Incan already carries this cost elsewhere — the parser performs ASCII case-insensitive path-segment checks so that editor URIs which normalize path casing still resolve — and the toolchain should not add a new instance of it at the two filenames every project contains. `Cargo.toml` demonstrates the convention Incan is deliberately not copying; that cost lands on every contributor's checkout rather than on the toolchain. This RFC originally spelled the lock `Oven.lock`. That spelling is superseded here and no longer appears in the active RFC set; closed RFCs retain it as historical record.
 - **Carriers have a shape, and a terminal carrier's bake output is not a `*.loaf`:** found while working RFC 118's command-surface decisions and folded back here, since carrier semantics are this RFC's job, not RFC 118's. A `*.loaf`'s entire value proposition, as this RFC's own "Registry-supplied warm reuse" section describes it, is reuse by another Oven consumer. A terminal artifact such as an executable — for example a data pipeline's final ETL binary — is never depended on as a package by anything, so packaging it as a reusable `*.loaf` carries no meaning. Every carrier therefore has a fixed **shape**: loaf-shaped carriers (static library, framework, JNI shared library, Python wheel, Rust-host caller projection) bake to a `*.loaf` asset; the terminal carrier (`executable`) bakes to a plain build artifact with no `.loaf` packaging. Both shapes still go through the same plan, policy decision, and receipt; shape changes only downstream-reuse packaging, not plan rigor or audit requirements. See "Carrier shape and bake output."
+- **A Git source holds a Loaf, and the lock pins it (2026-11-29):** a dependency may name a Loaf by repository and one of `rev`, `tag` or `branch`. The lock pins the commit and a content digest, and only an explicit update moves it. Rust crates are not fetched from Git: a crate comes from a registry as an adopted Loaf, or its repository becomes a Loaf. Trust is by repository or by single commit, whichever the user or organization chooses. A repository is the nearest thing a Git source has to a publisher, and a commit entry serves whoever wants each move reviewed.
