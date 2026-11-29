@@ -860,6 +860,8 @@ pub(super) fn charged_selector_spelling(
     result
 }
 
+/// Spell one node inside the depth guard, charging the bytes each kind's spelling copies; records, enums and recursive
+/// nodes have no selector and are `invalid_cell`.
 fn charged_spelling_inner(node: &Node, budget: &mut super::columns::Budget) -> Result<String, super::columns::Refused> {
     match node {
         Node::Scalar(kind) => {
@@ -899,12 +901,14 @@ fn charged_spelling_inner(node: &Node, budget: &mut super::columns::Budget) -> R
     }
 }
 
+/// Spell a composed node in full and charge its spelling's bytes.
 fn charged_composed(node: &Node, budget: &mut super::columns::Budget) -> Result<String, super::columns::Refused> {
     let spelling = selector_spelling(node).ok_or("invalid_cell")?;
     budget.bytes(spelling.len() as u64)?;
     Ok(spelling)
 }
 
+/// Charge `value`'s bytes, then extend `output` with them.
 fn append_charged(
     output: &mut Vec<u8>,
     value: &[u8],
@@ -1173,6 +1177,7 @@ fn charge_emit(value: &Value, budget: &mut super::columns::Budget) -> Result<(),
     result
 }
 
+/// Charge the byte and element work an encoder reported.
 fn charge_encoded(
     encoded: crate::crumb::Encoded,
     budget: &mut super::columns::Budget,

@@ -48,10 +48,12 @@ impl Refusal {
 
 /// Attach an envelope offset to a category-only result, such as a budget charge or a selector check.
 pub(super) trait Place<T> {
+    /// Turn a bare refusal category into a refusal at envelope `offset`.
     fn place(self, offset: usize) -> Positioned<T>;
 }
 
 impl<T> Place<T> for Result<T, Refused> {
+    /// Map a category error to a refusal at `offset` with no field or variant, leaving a success untouched.
     fn place(self, offset: usize) -> Positioned<T> {
         self.map_err(|category| at(category, offset))
     }

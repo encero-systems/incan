@@ -92,6 +92,8 @@ pub fn encode_scalar_records(
     result
 }
 
+/// Return the cell width in bytes for a scalar kind code (0 and 1 boolean, 2 to 6 signed, 7 to 11 unsigned), or `None`
+/// for an unknown kind.
 fn scalar_width(kind: u8) -> Option<u8> {
     match kind {
         0 | 1 | 2 | 7 => Some(1),
@@ -103,6 +105,7 @@ fn scalar_width(kind: u8) -> Option<u8> {
     }
 }
 
+/// Check that a value fits its kind's width, reading `signed` for kinds 2 to 6 and `unsigned` for 7 to 11.
 fn valid_value(kind: u8, signed: i128, unsigned: u128) -> bool {
     match kind {
         0 | 1 => true,
@@ -120,6 +123,7 @@ fn valid_value(kind: u8, signed: i128, unsigned: u128) -> bool {
     }
 }
 
+/// Encode one scalar as its boolean byte, or as a little-endian two's-complement integer of its kind's width.
 fn encode_value(kind: u8, signed: i128, unsigned: u128) -> Vec<u8> {
     if kind == 0 || kind == 1 {
         return vec![kind];
@@ -134,6 +138,7 @@ fn encode_value(kind: u8, signed: i128, unsigned: u128) -> Vec<u8> {
     data
 }
 
+/// Pick the narrowest offset width, 1, 2, 4 or 8 bytes, that can hold `length`.
 fn offset_width(length: usize) -> u8 {
     match length {
         0..=255 => 1,
@@ -144,6 +149,8 @@ fn offset_width(length: usize) -> u8 {
 }
 
 impl ScalarRecordBatch {
+    /// Build an empty, uncharged batch with failure `kind` at field index `at`: 1 is invalid input, 2 an out-of-range
+    /// value and 3 the byte limit.
     fn failed(kind: u8, at: usize) -> Self {
         Self {
             kind,

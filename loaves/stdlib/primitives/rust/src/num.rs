@@ -65,6 +65,7 @@ pub fn require_finite_f32(value: f32) -> f32 {
     }
 }
 
+/// Take the float remainder with the divisor's sign, as Python's `%` does; callers refuse a zero divisor first.
 #[inline]
 fn py_mod_f64_impl(a: f64, b: f64) -> f64 {
     debug_assert!(b != 0.0);
@@ -76,6 +77,7 @@ fn py_mod_f64_impl(a: f64, b: f64) -> f64 {
     }
 }
 
+/// Compute the greatest common divisor with the binary (Stein) algorithm; a zero operand yields the other.
 #[inline]
 fn gcd_u64_impl(mut m: u64, mut n: u64) -> u64 {
     if m == 0 || n == 0 {
@@ -100,6 +102,7 @@ fn gcd_u64_impl(mut m: u64, mut n: u64) -> u64 {
     m << shift
 }
 
+/// Narrow an unsigned result to `i64`, raising `ValueError` that names `fn_name` when it overflows Incan's int.
 #[inline]
 fn non_negative_i64_or_overflow(value: u64, fn_name: &str) -> i64 {
     match i64::try_from(value) {
@@ -146,7 +149,9 @@ mod sealed {
     // --- Incan integer types ---
     /// Marker for Incan integer types (future-friendly: add i8/i16/i32/i64/etc.).
     pub trait IncanInt: Sealed {
+        /// Widen to `f64`, rounding integers beyond 53 bits to the nearest float.
         fn to_float(self) -> f64;
+        /// True for the integer 0, the divisor value Python-like division and modulo refuse.
         fn is_zero(&self) -> bool;
     }
 
@@ -164,7 +169,9 @@ mod sealed {
     // --- Incan float types ---
     /// Marker for Incan float types (future-friendly: add f32/f64/etc.).
     pub trait IncanFloat: Sealed {
+        /// Return the value in the `f64` carrier all float math uses.
         fn to_float(self) -> f64;
+        /// True for both positive and negative zero.
         fn is_zero(&self) -> bool;
     }
 
@@ -184,7 +191,9 @@ mod sealed {
     pub trait IncanNumeric: Sealed {
         /// Whether the carrier is float-family; a zero divisor's message names the operand family it met.
         const IS_FLOAT: bool;
+        /// Widen to the `f64` carrier `py_div` computes in, rounding integers beyond 53 bits.
         fn to_float(self) -> f64;
+        /// True for a zero of either family, negative float zero included.
         fn is_zero(&self) -> bool;
     }
 

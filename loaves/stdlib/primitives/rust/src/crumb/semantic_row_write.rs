@@ -78,6 +78,7 @@ pub(super) fn write_root_charged(
     result
 }
 
+/// Write a stored field count, then each field's position and framed metadata, charging every copy.
 fn encode_stored_fields_charged(
     fields: &[StoredField],
     output: &mut ChargedWriter,
@@ -92,6 +93,7 @@ fn encode_stored_fields_charged(
     Ok(())
 }
 
+/// Encode description metadata to bytes, charging the encoding and then one copy of its output.
 fn metadata_bytes_charged(value: &Meta, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let mut output = Vec::new();
     encode_metadata(value, &mut output, budget)?;
@@ -99,6 +101,8 @@ fn metadata_bytes_charged(value: &Meta, budget: &mut Budget) -> Result<Vec<u8>, 
     Ok(output)
 }
 
+/// Copy a metadata map without its `name` entry, charging four key copies per retained entry; a non-map is
+/// `invalid_description`.
 fn without_charged(value: &Meta, name: &str, budget: &mut Budget) -> Result<Meta, Refused> {
     let Meta::Map(entries) = value else {
         return Err("invalid_description");
@@ -115,6 +119,8 @@ fn without_charged(value: &Meta, name: &str, budget: &mut Budget) -> Result<Meta
     Ok(Meta::Map(retained))
 }
 
+/// Charge copying one metadata value as the Incan writer pays for it: text four times over, integers as 16 bytes, and
+/// nested values recursively inside the depth guard.
 fn charge_meta_copy(value: &Meta, budget: &mut Budget) -> Result<(), Refused> {
     budget.elements(1)?;
     budget.enter()?;
@@ -134,6 +140,8 @@ fn charge_meta_copy(value: &Meta, budget: &mut Budget) -> Result<(), Refused> {
     result
 }
 
+/// Encode record fields in stored order as the presence bitmap and indexed cells; fields that differ from `shape` in
+/// count, identity or mode are `invalid_cell`.
 fn write_fields_charged(
     shape: &[StoredField],
     fields: &[hash::Field],
@@ -187,6 +195,7 @@ fn write_fields_charged(
     output.finish(budget)
 }
 
+/// Whether the value is stored absent: `None` for a nullable field, an empty list, set or map for an empty-absent one.
 fn absent(field: &StoredField, value: &Value) -> bool {
     match (field.absent, &field.storage, value) {
         ('n', _, Value::Absent) => true,
@@ -196,6 +205,7 @@ fn absent(field: &StoredField, value: &Value) -> bool {
     }
 }
 
+/// Encode one present field's cell, unwrapping a nullable field's option so only its inner value is stored.
 fn write_field_cell(
     field: &StoredField,
     value: &Value,
@@ -214,6 +224,7 @@ fn write_field_cell(
     write_cell_charged(&field.storage, value, dictionary, budget)
 }
 
+/// Encode one value against its storage type inside the depth guard, recursing into containers and nominal entries.
 fn write_cell_charged(
     node: &Node,
     value: &Value,
@@ -241,6 +252,7 @@ fn write_cell_charged(
     result
 }
 
+/// Find the dictionary entry whose key is `key`, charging the comparison; no match is `invalid_cell`.
 fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, Refused> {
     budget.elements(1)?;
     budget.bytes(2 * key.len() as u64)?;
@@ -250,6 +262,8 @@ fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Re
         .ok_or("invalid_cell")
 }
 
+/// Encode one scalar cell by storage kind: fixed integers as key cells, floats, framed text and binary, a withheld
+/// secret as one zero byte, and a reference as two frames.
 fn write_scalar_charged(kind: &str, value: &Value, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     if let Some(key_type @ columns::KeyType::Integer(..)) = columns::key_type(kind) {
         let data = columns::key_cell(key_type, value).ok_or("invalid_cell")?;
@@ -282,6 +296,8 @@ fn write_scalar_charged(kind: &str, value: &Value, budget: &mut Budget) -> Resul
     }
 }
 
+/// Encode normalized big-endian `f64` bits as a little-endian fp64 or fp32 cell; NaN narrows to the canonical quiet
+/// NaN, and a value fp32 cannot hold exactly is `invalid_cell`.
 fn float_cell(bits: &[u8], target: i64, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     if bits.len() != 8 {
         return Err("invalid_cell");
@@ -309,6 +325,7 @@ fn float_cell(bits: &[u8], target: i64, budget: &mut Budget) -> Result<Vec<u8>, 
     output.finish(budget)
 }
 
+/// Encode a decimal as a Z coefficient at the column's `scale`; one beyond `precision` or `scale` is `invalid_cell`.
 fn write_decimal_charged(precision: i64, scale: i64, value: &Value, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let Value::Decimal(coefficient, original_scale) = value else {
         return Err("invalid_cell");
@@ -331,6 +348,7 @@ fn write_decimal_charged(precision: i64, scale: i64, value: &Value, budget: &mut
     Ok(encoded.data)
 }
 
+/// Strip trailing zeros from the coefficient, lowering the scale to match; a scale outside 0 to 38 is `invalid_cell`.
 fn normalize_decimal(mut coefficient: i128, mut scale: i64) -> Result<(i128, i64), Refused> {
     if scale < 0 || scale > 38 {
         return Err("invalid_cell");
@@ -342,6 +360,7 @@ fn normalize_decimal(mut coefficient: i128, mut scale: i64) -> Result<(i128, i64
     Ok((coefficient, scale))
 }
 
+/// Count the decimal digits of the coefficient's magnitude, zero for zero.
 fn decimal_digits(coefficient: i128) -> i64 {
     let mut value = coefficient.unsigned_abs();
     let mut digits = 0;
@@ -352,6 +371,8 @@ fn decimal_digits(coefficient: i128) -> i64 {
     digits
 }
 
+/// Encode an option, union, list, set, tuple or map cell; set items and map keys are written in stored order, and
+/// duplicates are `invalid_cell`.
 fn write_container_charged(
     kind: &str,
     arguments: &[Node],
@@ -425,6 +446,7 @@ fn write_container_charged(
     output.finish(budget)
 }
 
+/// Encode a union cell as the member's rank among the union's selector keys, followed by the member's own cell.
 fn write_union_charged(
     arguments: &[Node],
     value: &Value,
@@ -457,6 +479,7 @@ fn write_union_charged(
     output.finish(budget)
 }
 
+/// Return item indexes in write order: as given for a list, stored order for a set; set duplicates are `invalid_cell`.
 fn ordered_values(values: &[Value], sort: bool) -> Result<Vec<usize>, Refused> {
     let mut order: Vec<usize> = (0..values.len()).collect();
     if sort {
@@ -474,6 +497,7 @@ fn ordered_values(values: &[Value], sort: bool) -> Result<Vec<usize>, Refused> {
     Ok(order)
 }
 
+/// Return map entry indexes sorted by stored key comparison; equal keys are `invalid_cell`.
 fn ordered_entries(entries: &[(Value, Value)]) -> Result<Vec<usize>, Refused> {
     let mut order: Vec<usize> = (0..entries.len()).collect();
     order.sort_by(|left, right| {
@@ -489,6 +513,7 @@ fn ordered_entries(entries: &[(Value, Value)]) -> Result<Vec<usize>, Refused> {
     Ok(order)
 }
 
+/// Lay out cells as an indexed table, charging twice its bytes for the copies and one element per cell.
 fn indexed_charged(cells: Vec<Vec<u8>>, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let elements = u64::try_from(cells.len()).map_err(|_| "limit_exceeded")?;
     let data = columns::indexed(&cells);
@@ -501,12 +526,14 @@ fn indexed_charged(cells: Vec<Vec<u8>>, budget: &mut Budget) -> Result<Vec<u8>, 
     Ok(data)
 }
 
+/// Prefix bytes with their U length, charging the encoder's work.
 fn frame_charged(data: &[u8], budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let encoded = crate::crumb::frame(data.to_vec());
     charge_encoded(&encoded, budget)?;
     Ok(encoded.data)
 }
 
+/// Charge the byte and element work an encoder reported.
 fn charge_encoded(encoded: &crate::crumb::Encoded, budget: &mut Budget) -> Result<(), Refused> {
     budget.bytes(encoded.byte_charge)?;
     budget.elements(encoded.element_charge)
@@ -517,10 +544,12 @@ struct ChargedWriter {
 }
 
 impl ChargedWriter {
+    /// Start an empty output.
     fn new() -> Self {
         Self { data: Vec::new() }
     }
 
+    /// Append raw bytes and charge their length; a size overflow is `limit_exceeded`.
     fn append(&mut self, value: &[u8], budget: &mut Budget) -> Result<(), Refused> {
         self.data.len().checked_add(value.len()).ok_or("limit_exceeded")?;
         budget.bytes(value.len() as u64)?;
@@ -528,23 +557,27 @@ impl ChargedWriter {
         Ok(())
     }
 
+    /// Append one byte and charge it.
     fn octet(&mut self, value: u8, budget: &mut Budget) -> Result<(), Refused> {
         budget.bytes(1)?;
         self.data.push(value);
         Ok(())
     }
 
+    /// Append `value` as shortest U, charging both the encoder's work and the emitted bytes.
     fn count(&mut self, value: usize, budget: &mut Budget) -> Result<(), Refused> {
         let encoded = crate::crumb::encode_native_unsigned(value as u128);
         charge_encoded(&encoded, budget)?;
         self.append(&encoded.data, budget)
     }
 
+    /// Append `value` prefixed with its U length.
     fn frame(&mut self, value: &[u8], budget: &mut Budget) -> Result<(), Refused> {
         self.count(value.len(), budget)?;
         self.append(value, budget)
     }
 
+    /// Charge one copy of the assembled bytes and hand them over.
     fn finish(self, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
         budget.bytes(self.data.len() as u64)?;
         Ok(self.data)

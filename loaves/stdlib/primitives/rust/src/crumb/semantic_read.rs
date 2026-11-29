@@ -123,15 +123,18 @@ fn fail(kind: &'static str, token: &Token) -> Failure {
 }
 
 impl Tokens {
+    /// The token at the cursor; once input runs out, it is the terminal end token.
     fn peek(&self) -> &Token {
         &self.items[self.index]
     }
 
+    /// The token `distance` places from the cursor, clamped between the first token and the terminal end token.
     fn peek_at(&self, distance: isize) -> &Token {
         let selected = (self.index as isize + distance).max(0) as usize;
         &self.items[selected.min(self.items.len() - 1)]
     }
 
+    /// Consume and return the token at the cursor; the end token is returned again without advancing.
     fn take(&mut self) -> Token {
         let token = self.items[self.index].clone();
         if token.kind != Kind::End {
@@ -140,6 +143,7 @@ impl Tokens {
         token
     }
 
+    /// Consume the next token only when it is spelled `spelling`, reporting whether it was.
     fn accepts(&mut self, spelling: &str) -> bool {
         if self.peek().text != spelling {
             return false;
@@ -148,6 +152,7 @@ impl Tokens {
         true
     }
 
+    /// Consume the next token spelled `spelling`, or refuse at it as `unexpected_end` or `invalid_token`.
     fn require(&mut self, spelling: &str) -> Read<Token> {
         let token = self.peek();
         if token.text != spelling {

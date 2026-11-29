@@ -44,18 +44,22 @@ struct Scanner<'a> {
 }
 
 impl Scanner<'_> {
+    /// Whether every character has been consumed.
     fn at_end(&self) -> bool {
         self.index >= self.characters.len()
     }
 
+    /// The character at the cursor; callers check `at_end` first.
     fn current(&self) -> char {
         self.characters[self.index]
     }
 
+    /// The character `distance` places past the cursor, or `None` past the end.
     fn following(&self, distance: usize) -> Option<char> {
         self.characters.get(self.index + distance).copied()
     }
 
+    /// Consume and return the character at the cursor, moving the line and column past it.
     fn advance(&mut self) -> char {
         let character = self.characters[self.index];
         self.index += 1;
@@ -68,6 +72,7 @@ impl Scanner<'_> {
         character
     }
 
+    /// A token of `kind` at `start`, the line and column captured before it was scanned.
     fn token(&self, kind: Kind, text: String, data: Vec<u8>, start: (i64, i64)) -> Token {
         Token {
             kind,

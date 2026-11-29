@@ -55,6 +55,7 @@ struct RowWriteState {
 }
 
 impl RowWriteRequest {
+    /// Start an empty request that writes a logical seal when `sealed`; the allowance is zero until `allow` sets it.
     pub fn new(sealed: bool) -> Self {
         Self {
             state: Arc::new(Mutex::new(RowWriteState {
@@ -68,6 +69,7 @@ impl RowWriteRequest {
         }
     }
 
+    /// Lock the shared request state, taking it over even when an earlier holder panicked.
     fn locked(&self) -> MutexGuard<'_, RowWriteState> {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
@@ -154,6 +156,8 @@ impl RowWriteRequest {
 }
 
 impl RowWriteState {
+    /// Admit the descriptions, or charge a retained admission this allowance covers, then encode each record against
+    /// its dictionary entry, seal when asked and lay out the envelope.
     fn write_with(&self, budget: &mut Budget) -> Result<Vec<u8>, &'static str> {
         // A retained set this allowance covers charges what admitting it again would; the value stream is still parsed
         // between the two steps it charges, as on first admission. Any other write admits and refuses on its own.
@@ -219,6 +223,7 @@ impl RowWriteState {
     }
 }
 
+/// Find the dictionary entry whose key is `key`, charging the comparison; no match is `missing_description`.
 fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, &'static str> {
     budget.elements(1)?;
     budget.bytes(2 * key.len() as u64)?;
@@ -228,6 +233,7 @@ fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Re
         .ok_or("missing_description")
 }
 
+/// Digest the crumb1 seal preimage over every written value, or return empty bytes for an unsealed write.
 fn logical_seal(values: &[Value], sealed: bool, budget: &mut Budget) -> Result<Vec<u8>, &'static str> {
     if !sealed {
         return Ok(Vec::new());
@@ -244,6 +250,7 @@ fn logical_seal(values: &[Value], sealed: bool, budget: &mut Budget) -> Result<V
     Ok(Sha256::digest(preimage).to_vec())
 }
 
+/// Rebuild `count` root values from the flat pre-order node stream; leftover nodes are `invalid_value_stream`.
 fn parse_records(nodes: &[WriteNode], count: usize) -> Result<Vec<Value>, &'static str> {
     let mut cursor = NodeCursor { nodes, position: 0 };
     let mut values = Vec::with_capacity(count);
@@ -262,17 +269,20 @@ struct NodeCursor<'a> {
 }
 
 impl NodeCursor<'_> {
+    /// Take the next node; running out is `invalid_value_stream`.
     fn next(&mut self) -> Result<&WriteNode, &'static str> {
         let node = self.nodes.get(self.position).ok_or("invalid_value_stream")?;
         self.position += 1;
         Ok(node)
     }
 
+    /// Read `count` consecutive values, the items of a list, tuple or set.
     fn values(&mut self, count: i64) -> Result<Vec<Value>, &'static str> {
         let count = usize::try_from(count).map_err(|_| "invalid_value_stream")?;
         (0..count).map(|_| self.value()).collect()
     }
 
+    /// Rebuild one value and its children from the stream; an unknown node code is `invalid_value_stream`.
     fn value(&mut self) -> Result<Value, &'static str> {
         let node = self.next()?.clone();
         Ok(match node.code {
@@ -298,11 +308,13 @@ impl NodeCursor<'_> {
         })
     }
 
+    /// Read `count` key and value pairs.
     fn map(&mut self, count: i64) -> Result<Vec<(Value, Value)>, &'static str> {
         let count = usize::try_from(count).map_err(|_| "invalid_value_stream")?;
         (0..count).map(|_| Ok((self.value()?, self.value()?))).collect()
     }
 
+    /// Read `count` fields, each a code 18 node with identity, canonical flag and absence mode followed by its value.
     fn fields(&mut self, count: i64) -> Result<Vec<Field>, &'static str> {
         let count = usize::try_from(count).map_err(|_| "invalid_value_stream")?;
         let mut fields = Vec::with_capacity(count);
@@ -327,11 +339,13 @@ impl NodeCursor<'_> {
         Ok(fields)
     }
 
+    /// Read `count` consecutive selector types.
     fn selectors(&mut self, count: i64) -> Result<Vec<Node>, &'static str> {
         let count = usize::try_from(count).map_err(|_| "invalid_value_stream")?;
         (0..count).map(|_| self.selector()).collect()
     }
 
+    /// Rebuild one selector type from node codes 19 to 23; any other code is `invalid_value_stream`.
     fn selector(&mut self) -> Result<Node, &'static str> {
         let node = self.next()?.clone();
         Ok(match node.code {
@@ -345,6 +359,7 @@ impl NodeCursor<'_> {
     }
 }
 
+/// Normalize big-endian fp64 or fp32 bits to fp64, widening fp32 values and collapsing any NaN to the canonical one.
 fn float64_bits(width: i64, bits: &[u8]) -> Result<Vec<u8>, &'static str> {
     match width {
         64 if bits.len() == 8 => {

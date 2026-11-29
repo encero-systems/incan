@@ -51,6 +51,7 @@ impl Budget {
         self.depth += 1;
     }
 
+    /// Spend `count` bytes; overspending is `limit_exceeded` with cause `bytes`, leaving the allowance intact.
     pub(super) fn bytes(&mut self, count: u64) -> Result<(), Refused> {
         let Some(bytes) = self.bytes.checked_sub(count) else {
             self.cause = Some("bytes");
@@ -60,6 +61,7 @@ impl Budget {
         Ok(())
     }
 
+    /// Spend `count` elements; overspending is `limit_exceeded` with cause `elements`, leaving the allowance intact.
     pub(super) fn elements(&mut self, count: u64) -> Result<(), Refused> {
         let Some(elements) = self.elements.checked_sub(count) else {
             self.cause = Some("elements");
@@ -101,10 +103,12 @@ pub(super) struct Cursor<'a> {
 }
 
 impl<'a> Cursor<'a> {
+    /// A cursor at the start of `data`.
     pub(super) fn new(data: &'a [u8]) -> Self {
         Self { data, position: 0 }
     }
 
+    /// The bytes left in this frame after the cursor.
     pub(super) fn remaining(&self) -> usize {
         self.data.len() - self.position
     }
@@ -119,6 +123,7 @@ impl<'a> Cursor<'a> {
         self.position += count;
     }
 
+    /// Read one byte and charge it; the end of the frame is `truncated`.
     pub(super) fn byte(&mut self, budget: &mut Budget) -> Result<u8, Refused> {
         let value = *self.data.get(self.position).ok_or("truncated")?;
         budget.bytes(1)?;
@@ -126,6 +131,7 @@ impl<'a> Cursor<'a> {
         Ok(value)
     }
 
+    /// Borrow the next `size` bytes and charge them; fewer remaining is `truncated`, refused before any charge.
     pub(super) fn take(&mut self, size: usize, budget: &mut Budget) -> Result<&'a [u8], Refused> {
         if size > self.remaining() {
             return Err("truncated");
@@ -160,6 +166,7 @@ impl<'a> Cursor<'a> {
         Err("integer_overflow")
     }
 
+    /// Read a length-prefixed frame and borrow its bytes.
     pub(super) fn frame(&mut self, budget: &mut Budget) -> Result<&'a [u8], Refused> {
         let size = self.length(budget)?;
         self.take(size, budget)
@@ -183,6 +190,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// Refuse with `trailing_bytes` unless the whole frame has been read.
     pub(super) fn finished(&self) -> Result<(), Refused> {
         if self.remaining() != 0 {
             return Err("trailing_bytes");

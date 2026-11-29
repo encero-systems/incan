@@ -100,6 +100,7 @@ pub fn column_envelope(
     finish_envelope(body, b"CRMB\x02\x01", sealed)
 }
 
+/// Wrap a finished body as magic, seal flag and framed payload, summing both writers' charges; overflow is kind 2.
 fn finish_envelope(mut body: ChargedWriter, magic: &[u8], sealed: bool) -> EnvelopeLayout {
     let Some(payload) = body.finish() else {
         return EnvelopeLayout::failed(2);
@@ -125,6 +126,7 @@ fn finish_envelope(mut body: ChargedWriter, magic: &[u8], sealed: bool) -> Envel
     }
 }
 
+/// Pick the narrowest offset width, 1, 2, 4 or 8 bytes, that can hold `length`.
 fn offset_width(length: usize) -> u8 {
     match length {
         0..=255 => 1,
@@ -135,6 +137,7 @@ fn offset_width(length: usize) -> u8 {
 }
 
 impl EnvelopeLayout {
+    /// Build an empty, uncharged layout with failure `kind`: 1 for invalid input, 2 for a size or charge overflow.
     fn failed(kind: u8) -> Self {
         Self {
             kind,
@@ -152,6 +155,7 @@ struct ChargedWriter {
 }
 
 impl ChargedWriter {
+    /// Start an empty writer with nothing charged.
     fn new() -> Self {
         Self {
             data: Vec::new(),
@@ -160,6 +164,7 @@ impl ChargedWriter {
         }
     }
 
+    /// Add logical work to both charges; false, with nothing charged, when either sum overflows `i64`.
     fn charge(&mut self, bytes: i64, elements: i64) -> bool {
         let Some(byte_charge) = self.byte_charge.checked_add(bytes) else {
             return false;
@@ -172,6 +177,7 @@ impl ChargedWriter {
         true
     }
 
+    /// Append raw bytes and charge their length; false when the size or the charge overflows.
     fn append(&mut self, value: &[u8]) -> bool {
         let Ok(charge) = i64::try_from(value.len()) else {
             return false;
@@ -183,6 +189,7 @@ impl ChargedWriter {
         true
     }
 
+    /// Append one octet and charge one byte.
     fn push(&mut self, value: u8) -> bool {
         if !self.charge(1, 0) {
             return false;
@@ -191,11 +198,13 @@ impl ChargedWriter {
         true
     }
 
+    /// Append `value` as shortest U, charging both the encoder's work and the emitted bytes.
     fn count(&mut self, value: usize) -> bool {
         let encoded = encode_native_unsigned(value as u128);
         self.encoded(&encoded) && self.append(&encoded.data)
     }
 
+    /// Charge the work an encoder reported; false when it does not fit `i64`.
     fn encoded(&mut self, value: &Encoded) -> bool {
         let Ok(bytes) = i64::try_from(value.byte_charge) else {
             return false;
@@ -206,10 +215,12 @@ impl ChargedWriter {
         self.charge(bytes, elements)
     }
 
+    /// Append `value` prefixed with its U length.
     fn frame(&mut self, value: &[u8]) -> bool {
         self.count(value.len()) && self.append(value)
     }
 
+    /// Append `value` as a `width`-byte little-endian offset; false when it does not fit in that width.
     fn offset(&mut self, mut value: usize, width: u8) -> bool {
         for _ in 0..width {
             if !self.push((value & 0xff) as u8) {
@@ -220,6 +231,7 @@ impl ChargedWriter {
         value == 0
     }
 
+    /// Charge one byte per assembled byte and return a copy; `None` when that charge overflows.
     fn finish(&mut self) -> Option<Vec<u8>> {
         let charge = i64::try_from(self.data.len()).ok()?;
         if !self.charge(charge, 0) {

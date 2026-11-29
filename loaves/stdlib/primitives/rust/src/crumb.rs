@@ -122,36 +122,44 @@ pub struct TextBuilder {
 }
 
 impl TextBuilder {
+    /// Start an empty text assembly.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Append one owned text piece.
     pub fn push(&mut self, value: String) {
         self.text.push_str(&value);
     }
 
+    /// Return a copy of the assembled text; the builder keeps its contents and can grow further.
     pub fn finish(&self) -> String {
         self.text.clone()
     }
 }
 
 impl Buffer {
+    /// Start an empty byte assembly.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Return how many bytes have been assembled so far.
     pub fn len(&self) -> i64 {
         self.data.len() as i64
     }
 
+    /// Append a whole byte run in one call, instead of one boundary crossing per octet.
     pub fn append(&mut self, value: Vec<u8>) {
         self.data.extend(value);
     }
 
+    /// Append one octet.
     pub fn push(&mut self, value: u8) {
         self.data.push(value);
     }
 
+    /// Return a copy of the assembled bytes; the buffer keeps its contents and can grow further.
     pub fn finish(&self) -> Vec<u8> {
         self.data.clone()
     }
@@ -206,6 +214,8 @@ pub fn spaces(count: i64) -> String {
     }
 }
 
+/// Append `\u{...}` with the fewest lowercase hex digits for `value`, at most four, which covers the control and
+/// bidirectional scalars `quote_text` escapes.
 fn push_unicode_escape(output: &mut String, value: u32) {
     output.push_str("\\u{");
     let mut shift = if value >= 0x1000 {
@@ -227,6 +237,7 @@ fn push_unicode_escape(output: &mut String, value: u32) {
     output.push('}');
 }
 
+/// Map a nibble from 0 to 15 to its lowercase hex digit.
 fn hex_digit(value: u8) -> char {
     char::from(if value < 10 { b'0' + value } else { b'a' + value - 10 })
 }
@@ -343,26 +354,32 @@ fn source_position(prefix: &[u8]) -> (i64, i64) {
 }
 
 impl Reader {
+    /// Take ownership of the input with the cursor at its first byte.
     pub fn new(data: Vec<u8>) -> Self {
         Self { data, offset: 0 }
     }
 
+    /// Return the offset of the next unread byte.
     pub fn position(&self) -> i64 {
         self.offset as i64
     }
 
+    /// Return how many bytes follow the cursor.
     pub fn remaining(&self) -> i64 {
         (self.data.len() - self.offset) as i64
     }
 
+    /// Scan one U value at the cursor without moving it; the caller takes its bytes with `take_to(scan.end)`.
     pub fn scan_unsigned(&self, byte_limit: i64, element_limit: i64) -> Scan {
         self.scan(byte_limit, element_limit, false)
     }
 
+    /// Scan one L value at the cursor without moving it, decoding it into `scan.value` and refusing more than 64 bits.
     pub fn scan_length(&self, byte_limit: i64, element_limit: i64) -> Scan {
         self.scan(byte_limit, element_limit, true)
     }
 
+    /// Return an owned copy of the bytes from the cursor to `end` and move the cursor there.
     pub fn take_to(&mut self, end: i64) -> Vec<u8> {
         let end = end as usize;
         let result = self.data[self.offset..end].to_vec();
@@ -370,10 +387,12 @@ impl Reader {
         result
     }
 
+    /// Move the cursor to `end`, the end of a scan whose bytes the caller does not keep.
     pub fn commit(&mut self, end: i64) {
         self.offset = end as usize;
     }
 
+    /// Copy out `size` bytes from `start` and move the cursor past them; the caller has already checked they fit.
     pub fn take_frame(&mut self, start: i64, size: i64) -> Vec<u8> {
         let start = start as usize;
         let end = start + size as usize;
@@ -382,6 +401,8 @@ impl Reader {
         result
     }
 
+    /// Walk base-128 groups from the cursor to the first byte below 128, charging one byte and one element per group.
+    /// Kinds: 1 truncated, 2 nonminimal, 4 byte limit, 5 element limit; `read_length` adds 3 for overflow.
     fn scan(&self, byte_limit: i64, element_limit: i64, length: bool) -> Scan {
         let mut scan = Scan::at(self.offset);
         loop {
@@ -411,6 +432,7 @@ impl Reader {
         }
     }
 
+    /// Decode the scanned little-endian groups into `scan.value`, failing with kind 3 when they exceed 64 bits.
     fn read_length(&self, mut scan: Scan) -> Scan {
         let count = scan.end as usize - self.offset;
         if count > 10 || (count == 10 && self.data[scan.end as usize - 1] > 1) {
@@ -426,6 +448,7 @@ impl Reader {
 }
 
 impl Scan {
+    /// Start a successful, uncharged scan that ends at `offset`.
     fn at(offset: usize) -> Self {
         Self {
             kind: 0,
@@ -437,6 +460,7 @@ impl Scan {
         }
     }
 
+    /// Mark the scan failed with a numeric kind and detail, keeping the work charged so far.
     fn failed(mut self, kind: u8, detail: i64) -> Self {
         self.kind = kind;
         self.detail = detail;

@@ -48,6 +48,8 @@ pub fn frame(data: Vec<u8>) -> Encoded {
     }
 }
 
+/// Encode the zigzag value, `2 * magnitude` or `2 * magnitude - 1` when negative, as shortest U groups. The receipt
+/// follows the Incan contract: magnitude bytes, the doubled bytes of a negative value, top-byte bits and groups.
 fn encode_zigzag(magnitude: u128, negative: bool) -> Encoded {
     let magnitude_len = magnitude_bytes(magnitude);
     let mut groups = zigzag_groups(magnitude, negative);
@@ -70,6 +72,8 @@ fn encode_zigzag(magnitude: u128, negative: bool) -> Encoded {
     }
 }
 
+/// Split `value` into shortest little-endian 7-bit groups with continuation bits on all but the last; `continued` marks
+/// the last as well.
 fn encode_base128(mut value: u128, continued: bool) -> Vec<u8> {
     let mut result = Vec::new();
     loop {
@@ -85,6 +89,8 @@ fn encode_base128(mut value: u128, continued: bool) -> Vec<u8> {
     }
 }
 
+/// Split the zigzag value, up to 129 bits held as the low 128 bits plus the high bit, into at most 19 seven-bit groups,
+/// trimmed to the shortest form and marked with continuation bits.
 fn zigzag_groups(magnitude: u128, negative: bool) -> Vec<u8> {
     let doubled = magnitude.wrapping_mul(2);
     let low = if negative { doubled.wrapping_sub(1) } else { doubled };
@@ -108,6 +114,7 @@ fn zigzag_groups(magnitude: u128, negative: bool) -> Vec<u8> {
     groups
 }
 
+/// Count the bytes in the shortest unsigned spelling of `value`, zero for zero.
 fn magnitude_bytes(value: u128) -> u64 {
     if value == 0 {
         0
@@ -116,11 +123,13 @@ fn magnitude_bytes(value: u128) -> u64 {
     }
 }
 
+/// Count the bytes needed to hold the zigzag value, zero for zero.
 fn zigzag_bytes(magnitude: u128, negative: bool) -> u64 {
     let bits = zigzag_bit_length(magnitude, negative);
     if bits == 0 { 0 } else { bits.div_ceil(8) }
 }
 
+/// Return the zigzag value's bit length: 0 for zero, and 129 when doubling carries out of 128 bits.
 fn zigzag_bit_length(magnitude: u128, negative: bool) -> u64 {
     if magnitude == 0 {
         return 0;
@@ -137,6 +146,7 @@ fn zigzag_bit_length(magnitude: u128, negative: bool) -> u64 {
     }
 }
 
+/// Return bit 128 of the zigzag value: the magnitude's top bit, unless a negative value's minus one borrows it away.
 fn zigzag_high(magnitude: u128, doubled: u128, negative: bool) -> u128 {
     let high = magnitude >> 127;
     if negative && doubled == 0 && high != 0 {
@@ -146,11 +156,13 @@ fn zigzag_high(magnitude: u128, doubled: u128, negative: bool) -> u128 {
     }
 }
 
+/// Count the significant bits in the zigzag value's most significant byte, zero for zero.
 fn zigzag_top_bits(magnitude: u128, negative: bool) -> u64 {
     let bits = zigzag_bit_length(magnitude, negative);
     if bits == 0 { 0 } else { (bits - 1) % 8 + 1 }
 }
 
+/// Count the significant bits in `value`'s most significant byte, zero for zero.
 fn top_bits(value: u128) -> u64 {
     if value == 0 {
         0
