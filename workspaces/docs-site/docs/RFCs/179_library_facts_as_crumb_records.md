@@ -103,7 +103,7 @@ The first prints the library record and every declaration record in COMIC. The s
 - Key order, used by both digests, sorts by the kind's registered name and then by the identity's bytes.
 - Each declaration record must carry everything a consumer's checker and lowering need for that declaration that isn't another record's.
 - A declaration record must include the body facts of every body a consumer can observe during compilation, following RFC 124's boundary. That covers bodies consumers instantiate, bodies the compiler inlines into consumers, including inlining it selects across libraries, and bodies consumers evaluate while compiling. The bodies those bodies reach are reachable declarations in their turn. A body no consumer can observe is excluded, so changing it changes no declaration record.
-- Record kinds are a closed set: library, alias, partial, model, class, function, trait, enum, type alias, newtype, const, static, made-private type, soft-keyword activation, vocabulary export, contract metadata, macro, and documentation. Adding a kind is a change to this contract.
+- Record kinds are a closed set: library, alias, partial, model, class, function, trait, enum, type alias, newtype, const, static, made-private type, soft-keyword activation, vocabulary export, contract metadata, and documentation. Adding a kind is a change to this contract.
 - The record models are the compiler's, versioned with the compiler. `std.primitives.crumb` supplies their encoding.
 
 ### References between records
@@ -115,7 +115,9 @@ The first prints the library record and every declaration record in COMIC. The s
 ### Rust declarations
 
 - A library's Rust facet (RFC 119) contributes to the same record set as its Incan facet. Each reachable Rust declaration has one declaration record, keyed by (kind, identity) like any other, and reachability is decided by the same rule.
-- A Rust declaration uses the kind of the Incan declaration it corresponds to: a function is a function, a trait is a trait, an enum is an enum, a struct or a union is a class, a type alias is a type alias, a `const` is a const, a `static` is a static, and a re-export is an alias. A type's methods and associated items are recorded as an Incan class's are. A macro has no Incan counterpart, and `macro` is the one kind that only Rust declarations use.
+- A Rust declaration uses the kind of the Incan declaration it corresponds to: a function is a function, a trait is a trait, an enum is an enum, a struct or a union is a class, a type alias is a type alias, a `const` is a const, a `static` is a static, and a re-export is an alias. A type's methods and associated items are recorded as an Incan class's are. No kind is used by one language only.
+- A Rust macro is recorded as what Incan code uses it as. A derive macro is a derive: each trait it implements is a trait record marked as a derive, and the macro's own name is recorded as a derive list that names those traits, as a module's `__derives__` list is. An attribute macro is a decorator, recorded as a function, as an Incan decorator is. A function-like macro has no record: Incan code cannot name it, and Rust code that expands it compiles against the unit's native payload, which RFC 119's unit identity covers.
+- A derive macro and an attribute macro run while consumers compile. Their records say so, and RFC 117's compile-time code trust applies to them as it does to vocabulary code.
 - Each kind has one record model for both languages. A fact that only one language has, such as a lifetime, an `unsafe` marker or a calling convention, is a field of that model that the other language leaves empty.
 - The language a declaration is written in is a field of its record (RFC 106). It must not be part of a record's kind or key, and a reader must not need it to find, decode or follow a record.
 - The body rule applies unchanged: a body that consumers can observe while compiling is part of its declaration's facts, and a body they cannot observe is excluded. Where a consumer's compilation takes the body from the unit's native payload, as `rustc` does for a generic or inlined Rust function, the record carries the body's digest.
@@ -182,6 +184,7 @@ Libraries are rebuilt for each toolchain, because unit identity covers the toolc
 - **A schema format other than Crumb.** Protocol Buffers or FlatBuffers would give typed records, but as a second typed encoding beside Crumb, with two value rules to keep in step.
 - **Ship COMIC files.** Text is easier to read, but parsing it at every compile costs time, and a text copy beside binary records would be a second authority.
 - **A record kind for Rust facts.** One kind per language makes every reader handle two families and decide which to believe. RFC 106 withdrew that split from the graph, and library facts follow it.
+- **A record kind for Rust macros.** Incan code uses a derive macro as a derive and an attribute macro as a decorator. Recording them as a derive and a function keeps every kind shared by both languages.
 
 ## Drawbacks
 
