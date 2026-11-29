@@ -174,10 +174,10 @@ builds a report from trace files recorded by any supported Oven or compiler vers
 
 - Hypotheses come from a named, versioned rule set. The report must name the rule set and its version. The first rule set, `incan.time-rules/1`, contains these rules, with these thresholds as fractions of the wall time:
     - **Solo phase:** a non-waiting span name whose self time with no other lane busy is at least 0.2.
-    - **Serial stretch:** stretches with one traced-busy lane, each at least 0.5 s and 0.05, totalling at least 0.1.
-    - **Untraced time:** stretches with nothing traced, totalling at least 0.05.
-    - **Repeated work:** one span name on one input at least three times, totalling at least 0.02, or at least twenty times totalling at least 0.005.
-    - **Many small calls:** a span name with at least 500 calls totalling at least 0.05.
+    - **Serial stretch:** stretches with one traced-busy lane, each at least 0.5 s and 0.05, totaling at least 0.1.
+    - **Untraced time:** stretches with nothing traced, totaling at least 0.05.
+    - **Repeated work:** one span name on one input at least three times, totaling at least 0.02, or at least twenty times totaling at least 0.005.
+    - **Many small calls:** a span name with at least 500 calls totaling at least 0.05.
     - **Redo beyond the change:** a phase that redid more than ten items in an invocation whose recorded change touched one definition.
     - **Unexplained rebuild:** any unit rebuilt without a recorded reason.
     - **Native step share:** one native step at least 0.4 of all native time.
