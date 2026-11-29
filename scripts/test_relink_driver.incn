@@ -1,6 +1,7 @@
 """A relink re-admits every home whose installation it rewrites, so relinking into one home works any number of times."""
 
 from rust::std::process import Command
+from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
@@ -8,14 +9,16 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.unit_admission import decode_unit_admission
-from native_build import NativeContext, build_support_tool, runtime_root, share_seed_generations
+from native_build import runtime_root, share_seed_generations
 from relink_driver import (
+    Relink,
     install_driver,
     paired_driver_suffix,
     prepare_compiler_home,
     readmit,
     refresh_compiler_home,
     release_seed_manifest,
+    run,
     selected_driver_build,
     withdraw_installed_providers,
 )
@@ -542,46 +545,113 @@ def test_a_standard_relink_withdraws_the_installed_providers_before_it_builds_su
     return Ok(None)
 
 
+# Records each child a standard relink runs: the helper build reads its project's linked Loaves, the driver build the
+# candidate's own. The driver arm writes no driver, so the relink stops before it installs one.
+const RELINK_OBSERVER: str = """#!/usr/bin/ruby
+require "fileutils"
+
+action, entry, flag, profile = ARGV
+unless action == "build" && flag == "--profile" && profile == "release"
+  abort "unexpected relink invocation: #{ARGV.inspect}"
+end
+
+if entry.end_with?("/src/toolchain_native.incn")
+  language = File.binread("../../loaves/kernel/incan_lang/relink-marker")
+  FileUtils.mkdir_p("target/incan/release/bin")
+  File.binwrite("target/incan/release/bin/oven", language)
+  observation = ["helper", language]
+elsif entry == "loaves/toolchain/incan-rustc-driver"
+  language = File.binread("loaves/kernel/incan_lang/relink-marker")
+  driver = File.binread(File.join(entry, "relink-marker"))
+  observation = ["driver", language, driver]
+else
+  abort "unexpected relink entry: #{entry}"
+end
+
+File.open(File.join(__dir__, "requests"), "ab") do |record|
+  record.puts(observation.join(":"))
+end
+"""
+
+
 def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[None, str]:
     """
-    A lane relinks into one home many times, and each standard relink builds the support helper first, so preparing
-    the helper's private project again over the previous one must succeed.
+    Both standard relinks into one lane build the helper with the seed's native sources and the driver with the
+    candidate's, and a seed that names no commit is refused before any child runs.
     """
     temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    repo = temporary.path().joinpath("repo")
-    sources = repo.joinpath("workspaces/oven/src")
+    root = temporary.path()
+    repo = root.joinpath("repo")
+    oven = repo.joinpath("workspaces/oven")
+    sources = oven.joinpath("src")
     sources.mkdir(true, true).map_err((error) => error.message())?
-    repo.joinpath("loaves").mkdir(true, true).map_err((error) => error.message())?
-    repo
-        .joinpath("workspaces/oven/loaf.toml")
-        .write_text("[project]\nname = \"oven\"\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    sources
-        .joinpath("toolchain_native.incn")
-        .write_text("def main() -> None:\n    pass\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    # The stub builder writes the helper where a release build of the private project puts it.
-    builder = temporary.path().joinpath("builder")
-    executable(builder, "#!/bin/sh\nmkdir -p target/incan/release/bin\necho helper > target/incan/release/bin/oven\n")?
-    lane = temporary.path().joinpath("lane")
-    evidence = lane.joinpath("evidence")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
-    context = NativeContext(
+    oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n").map_err((error) => error.message())?
+    sources.joinpath("toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n").map_err((error) => error.message())?
+    _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
+    for generation in ["seed", "candidate"]:
+        for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
+            package = repo.joinpath(loaf)
+            package.mkdir(true, true).map_err((error) => error.message())?
+            package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")).map_err((error) => error.message())?
+        _ = fixture_git(repo, ["add", "."])?
+        _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", generation])?
+    seed = fixture_git(repo, ["rev-parse", "HEAD^"])?.strip()
+    assert len(seed) == 40, seed
+    builder = root.joinpath("builder")
+    executable(builder, RELINK_OBSERVER)?
+    home = root.joinpath("home")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    write_manifest(toolchain, MANIFEST_HEAD + "\"search\":[]}")?
+    lane = root.joinpath("lane")
+
+    match run(observed_relink(repo, lane, home, builder, "0000000000000000000000000000000000000000")):
+        Ok(_) => assert false, "relinked with a seed that names no commit"
+        Err(reason) => assert "SELFBUILD_SEED_SOURCE does not identify a commit" in reason, reason
+    assert not root.joinpath("requests").exists(), "a refused seed reached a relink child"
+
+    for _ in [1, 2]:
+        match run(observed_relink(repo, lane, home, builder, seed)):
+            Ok(_) => assert false, "the fixture supplies no installable driver"
+            Err(reason) => assert reason.startswith("driver build must report one incan-rustc-driver"), reason
+    actual = root.joinpath("requests").read_text("utf-8", "strict").map_err((error) => error.message())?
+    expected = "helper:seed\ndriver:candidate:candidate\n" + "helper:seed\ndriver:candidate:candidate\n"
+    assert actual == expected, f"source generations observed by relink children:\n{actual}"
+    helper = lane.joinpath("out/native-builds/toolchain-native")
+    assert helper.read_bytes().map_err((error) => error.message())? == b"seed", "the helper published other source bytes"
+    return Ok(None)
+
+
+def observed_relink(repo: Path, lane: Path, home: Path, builder: Path, seed: str) -> Relink:
+    """A standard release relink of the fixture repository that runs every child through the observer."""
+    return Relink(
         repo=repo,
-        lane=lane,
-        home=temporary.path().joinpath("home"),
+        bootstrap=lane.joinpath("bootstrap"),
+        toolchain_home=home,
         builder=builder.0,
         stdlib="",
-        evidence=evidence,
-        timings=evidence.joinpath("timings.tsv"),
-        jobs=1,
-        memory=4294967296,
-        timeout_seconds=60,
+        profile="release",
+        log=lane.joinpath("evidence/driver.log"),
+        standard=true,
+        helper_home=home.0,
+        seed_source=seed,
     )
-    first = build_support_tool(context, context.home)?
-    second = build_support_tool(context, context.home)?
-    assert first.0 == second.0, f"{first.0} != {second.0}"
-    return Ok(None)
+
+
+def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:
+    """Prepare and read the temporary repository's two source generations."""
+    mut command = Command.new("git")
+    command.current_dir(repo.0).arg("-c").arg("core.hooksPath=/dev/null")
+    command.arg("-c").arg("user.name=Incan relink fixture").arg("-c").arg("user.email=relink@localhost")
+    for variable in ["GIT_DIR", "GIT_COMMON_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"]:
+        command.env_remove(variable)
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => error.to_string())?
+    if not output.status.success():
+        error = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"relink fixture Git command failed: {' '.join(arguments)}: {error}")
+    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())
 
 
 def executable(path: Path, text: str) -> Result[None, str]:

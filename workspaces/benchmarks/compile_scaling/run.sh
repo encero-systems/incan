@@ -46,7 +46,7 @@ cp -c "$support" "$output/lane/out/native-builds/toolchain-native"
 export DEV8_LANE=$output/lane SELFBUILD_HOME=$experiment_home SELFBUILD_OVEN=$oven
 export INCAN_HOME=$SELFBUILD_HOME INCAN_STDLIB=$output/source/loaves/stdlib
 export SELFBUILD_STDLIB=$INCAN_STDLIB
-export TMPDIR=$output/tmp OVEN_OWNER=off OVEN_TRACE=- INCAN_NATIVE_TIMING=1 RAYON_NUM_THREADS=2
+export TMPDIR=$output/tmp OVEN_TRACE=- INCAN_NATIVE_TIMING=1 RAYON_NUM_THREADS=2
 unset INCAN_TRACE_DIR RUSTC_BOOTSTRAP
 printf 'trial\twall_seconds\tstatus\n' > "$output/times.tsv"
 

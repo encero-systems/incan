@@ -407,7 +407,6 @@ def sample_command(
     command.env("INCAN_BAKERY", bakery.0)
     command.env("INCAN_MEMORY_RUN", f"{planned.name}-{run}-{epoch_millis()}")
     command.env("INCAN_NO_BANNER", "1")
-    command.env("OVEN_OWNER", "off")
     command.env("RUSTUP_TOOLCHAIN", "1.98.0")
     for key in ["INCAN", "INCAN_STDLIB", "INCAN_SOURCE_ROOT", "RUSTC_BOOTSTRAP", "INCAN_LSP"]:
         command.env_remove(key)

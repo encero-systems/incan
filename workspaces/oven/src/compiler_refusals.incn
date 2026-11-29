@@ -25,7 +25,7 @@ from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch
 from files import json_text, open_stream
 from observation import trace
-from owner_client import status_code
+from core_process import status_code
 from publication import publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
@@ -162,7 +162,7 @@ pub def check_for_warnings(
 def retain_warning_outcome(
     store: Path, identity: str, unit: UnitDescription, relative: Completion, held: LockGuard, defer_publication: bool,
 ) -> Result[Option[PreparedWarnings], str]:
-    """Publish immediately for legacy callers or transfer the portable outcome and claim to settlement."""
+    """Publish immediately for a caller without settlement, or transfer the portable outcome and claim to settlement."""
     name = f"{unit_name(unit)}\tchecked warnings"
     if not defer_publication:
         seal_outcome(store, identity, "check", name, relative)?

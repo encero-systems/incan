@@ -48,7 +48,7 @@ def run_report(binary: str, project: Path, store: Path, expected: str) -> Result
     """Collect the engine report and require the new program's exact stdout."""
     mut command = Command.new(binary)
     command.arg("run").arg("main.incn").arg("--engine-report").current_dir(project.0)
-    command.env("INCAN_ENGINE", "records").env("OVEN_ENGINE_BINARY", binary)
+    command.env("OVEN_ENGINE_BINARY", binary)
     command.env("INCAN_BAKERY", store.0)
     command.env_remove("INCAN_ENGINE_TRACE").env_remove("OVEN_TRACE").env_remove("INCAN_NATIVE_TIMING")
     result = command.output().map_err((error) => str(error))?

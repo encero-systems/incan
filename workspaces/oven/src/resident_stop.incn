@@ -1,0 +1,26 @@
+"""Stop the selected home's resident processes, for `oven owner stop` and for re-admission after a relink."""
+
+from bakery import bakery
+from engine_endpoint import stop_engines
+from resident_endpoints import withdraw_worker_sockets
+
+
+pub model Stopped:
+    """What a stop ended: the engines that exited and the compiler-worker sockets it withdrew."""
+
+    pub engines: int
+    pub workers: int
+
+
+pub def stop_residents() -> Result[Stopped, str]:
+    """
+    Stop the resident processes of the selected home.
+
+    1. Stop every engine serving the home's bakery, of any generation, and wait until each has exited.
+    2. Withdraw the socket of every compiler worker of the home. A worker that nothing can reach retires after the
+       requests it already holds, and no later request reaches it.
+    """
+    # 1. The engines exit before this returns.
+    engines = stop_engines(bakery()?).map_err((refusal) => refusal.detail)?
+    # 2. The compiler workers can no longer be reached.
+    return Ok(Stopped(engines=engines, workers=withdraw_worker_sockets()?))

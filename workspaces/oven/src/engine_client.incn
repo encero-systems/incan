@@ -355,7 +355,7 @@ pub def execute(
     from_directory: bool = false,
 ) -> Result[i32, str]:
     """
-    Build or run one file through the selected engine, without a legacy fallback.
+    Build or run one file through the engine.
 
     1. Discover the physical store's compatible engine and submit the program root with its unit options.
     2. Wait for accepted capture and caller-specific completion, relaying diagnostic bytes separately.

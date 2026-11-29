@@ -89,18 +89,6 @@ def check_warning_publication(binary: str, root: Path) -> Result[None, str]:
     warning = from_utf8(cold.stderr).map_err((error) => str(error))?
     assert "INCAN-T0125" in warning and warm.stderr == cold.stderr, "warm warning bytes differ from the fresh check"
     assert second.digest == first.digest, "warning replay published another generation"
-    legacy_store = root.joinpath("legacy-warning-bakery")
-    mut legacy = source_command(binary, project, legacy_store, trace)
-    legacy.env("INCAN_ENGINE", "legacy")
-    legacy_cold = legacy.output().map_err((error) => str(error))?
-    legacy_first = snapshot(legacy_store).map_err((error) => error.message())?
-    legacy_warm = legacy.output().map_err((error) => str(error))?
-    legacy_second = snapshot(legacy_store).map_err((error) => error.message())?
-    assert legacy_cold.status.success() and legacy_warm.status.success()
-    assert legacy_cold.stdout == cold.stdout and legacy_warm.stdout == cold.stdout
-    legacy_warning = from_utf8(legacy_cold.stderr).map_err((error) => str(error))?
-    assert "INCAN-T0125" in legacy_warning and legacy_warm.stderr == legacy_cold.stderr
-    assert legacy_second.digest == legacy_first.digest, "legacy warning replay published another generation"
     return Ok(None)
 
 
@@ -116,7 +104,7 @@ def source_command(binary: str, project: Path, store: Path, trace: Path) -> Comm
     """Select the fixture's private Bakery and trace on the ordinary Records command."""
     mut command = Command.new(binary)
     command.arg("run").arg("hello.incn").current_dir(project.0)
-    command.env("INCAN_ENGINE", "records").env("OVEN_ENGINE_BINARY", binary)
+    command.env("OVEN_ENGINE_BINARY", binary)
     command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
     command.env_remove("OVEN_TRACE").env_remove("INCAN_NATIVE_TIMING")
     return command

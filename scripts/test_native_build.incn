@@ -58,8 +58,10 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
     """
     Oven is the longest shipped build: with two children it runs beside the debug waves and the language server, which
     take turns in the other; with three every one runs beside the others; with one, or without memory for a second
-    project child beside a standard one, they run in turn. Each worker inherits the launcher's own build home.
-    The candidate Release wave also starts Data and Codecs together, publishes in declared order, and admits once.
+    project child beside a standard one, they run in turn. Each worker inherits the launcher's own build home, and
+    each compiles in the release profile, the observed Oven build's observer program included, so none reads a debug
+    provider while a debug wave replaces it (#3570). The candidate Release wave also starts Data and Codecs together,
+    publishes in declared order, and admits once.
     """
     assert shipped_tool_overlap(1, 64 * GIB) == ShippedToolOverlap.Serial
     assert shipped_tool_overlap(2, 64 * GIB) == ShippedToolOverlap.OvenBeside
@@ -91,7 +93,18 @@ def test_oven_starts_first_and_never_waits_for_the_debug_providers_it_does_not_r
         assert plan.child.environment["INCAN_HOME"] == home, phase
         assert "OVEN_ENGINE_BINARY" in plan.child.environment, f"{phase}: worker launcher is inherited"
         assert plan.child.environment["OVEN_ENGINE_BINARY"] == builder, phase
+        assert release_profile(plan.child.arguments), f"{phase} compiles outside the release profile: {plan.child.arguments}"
     return verify_candidate_release_wave()
+
+
+def release_profile(arguments: list[str]) -> bool:
+    """Whether a tool command, up to the arguments it passes on after `--`, selects the release profile."""
+    for index in range(len(arguments) - 1):
+        if arguments[index] == "--":
+            return false
+        if arguments[index] == "--profile":
+            return arguments[index + 1] == "release"
+    return false
 
 
 def verify_candidate_release_wave() -> Result[None, str]:

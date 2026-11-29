@@ -354,7 +354,7 @@ def require_old_bakery(oven: Path, store: Path, variants: bool) -> Result[None, 
     for operation in ["verify", "gc"]:
         mut command = Command.new(oven.0)
         command.args(["bakery", operation]).env("INCAN_HOME", home.0)
-        command.env("INCAN_BAKERY", store.0).env("OVEN_OWNER", "off")
+        command.env("INCAN_BAKERY", store.0)
         result = command.output().map_err(
             (error) => f"cannot run old Bakery {operation}: {error}",
         )?

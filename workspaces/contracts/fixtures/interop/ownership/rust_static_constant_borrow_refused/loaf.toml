@@ -1,0 +1,9 @@
+[project]
+name = "rust_static_constant_borrow_refused"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+readers = { loaf = "readers", path = "rust/readers" }
