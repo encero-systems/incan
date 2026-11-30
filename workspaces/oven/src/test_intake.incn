@@ -3,11 +3,12 @@
 from intake import entry_source, intake, read_project, ManifestReader
 from manifest_intent import parse_intent, parse_document
 from manifest_errors import IntakeError, IntakeErrorKind
+from manifest_tolerance import tolerated_warnings
 from std.fs import Path
 from std.testing import fail
 from scratch import scratch_directory
 from toml_fields import read_manifest
-from files import make_directory, write
+from files import make_directory, read, write
 from dependency_plans import listed_dependencies
 from features import FeatureRequest
 from rust_activation import ActivationPurpose
@@ -230,8 +231,11 @@ pub def test_cycle_refuses() -> None:
             assert error.kind == IntakeErrorKind.Cycle
 
 
-pub def test_conventional_library_script_is_ignored() -> None:
-    """Accept a script that names the conventional library, as 0.5.1 did, and ignore it: the library stays a library."""
+pub def test_conventional_library_script_is_ignored() -> Result[None, str]:
+    """
+    Accept a script that names the conventional library, as 0.5.1 did, and ignore it: the library stays a library. A
+    `Cargo.toml` beside the `loaf.toml` is ignored as well, and the warning names it.
+    """
     match intake(Path("tests/fixtures/collision")):
         Err(error) => fail(f"a script naming the conventional library was refused: {error.message()}")
         Ok(found) =>
@@ -239,6 +243,15 @@ pub def test_conventional_library_script_is_ignored() -> None:
             assert "main" not in project.intent.scripts
             assert "main" in project.library_scripts
             assert project.library_scripts["main"] == "src/lib.incn"
+    scratch = scratch_directory()?
+    manifest = scratch.path().joinpath("loaf.toml")
+    write(manifest, project_manifest(""))?
+    assert tolerated_warnings(manifest.0, read(manifest)?, {}) == [], "a project without Cargo.toml was warned of one"
+    write(scratch.path().joinpath("Cargo.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\n")?
+    warnings = tolerated_warnings(manifest.0, read(manifest)?, {})
+    assert len(warnings) == 1, f"{warnings}"
+    assert "loaf.toml is authoritative" in warnings[0] and scratch.path().joinpath("Cargo.toml").0 in warnings[0]
+    return Ok(None)
 
 
 pub def test_missing_root_refuses() -> None:

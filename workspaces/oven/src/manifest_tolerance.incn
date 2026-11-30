@@ -5,6 +5,7 @@ that selects the project, never silently:
 1. `[tool.incan]` keys this toolchain does not read (`manifest_tool`).
 2. A `[project.scripts]` entry that names the conventional library, as hees.ai's `library = "src/lib.incn"`. Intake
    ignores it: the library is built as a library, never as an executable.
+3. A `Cargo.toml` beside the `loaf.toml`. The `loaf.toml` is authoritative: Oven reads nothing from the Cargo manifest.
 """
 
 from std import toml
@@ -49,12 +50,19 @@ pub def without_scripts(scripts: Dict[str, str], ignored: Dict[str, str]) -> Dic
 
 
 pub def tolerated_warnings(manifest: str, source: str, ignored: Dict[str, str]) -> list[str]:
-    """The warnings for a manifest's tolerated entries: unknown `[tool.incan]` keys, then ignored library scripts."""
+    """
+    The warnings for a manifest's tolerated entries: unknown `[tool.incan]` keys, then ignored library scripts, then a
+    `Cargo.toml` beside the manifest, named by its path.
+    """
     mut warnings: list[str] = []
     for key in unknown_tool_keys(source):
         warnings.append(f"{manifest}: [tool.incan] key `{key}` is not read by this toolchain and is ignored")
     for name in sorted([name for name in ignored.keys()]):
         warnings.append(library_script_warning(manifest, source, name, ignored[name]))
+    cargo = Path(manifest).parent().joinpath("Cargo.toml")
+    if cargo.is_file():
+        ignored_file = f"the Cargo configuration in {cargo.0} was ignored"
+        warnings.append(f"{manifest}: found loaf.toml and Cargo.toml; loaf.toml is authoritative, and {ignored_file}")
     return warnings
 
 
