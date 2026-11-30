@@ -15,6 +15,7 @@ from bakery import bakery, library_directory
 from observation import file_digest
 from vocabulary import published_workers, stage_vocabulary
 from native_closure_input import NativeClosureInput, native_bindings
+from rust_units import closure_search
 from standalone_rust import published_bindings
 from scratch import scratch_directory
 from rust_target import decoded
@@ -1162,6 +1163,13 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
         Ok(_) =>
             assert false, "a deleted native closure cannot reuse earlier linking fields"
         Err(_) => pass
+    # A search entry that names no directory is refused at that entry.
+    write(path, "{\"search\":[\"first\",1]}")?
+    match closure_search(path, readings.read(path)?):
+        Ok(_) =>
+            assert false, "a search entry that names no directory was accepted"
+        Err(reason) =>
+            assert "at `search.1`" in reason, reason
     write(path, "{\"search\":[\"first\"],\"externs\":[[\"serde\",\"libserde.rlib\"]],\"unused_receipt\":true}")?
     assert json_text(readings.read(path)?)? == json_text(first)?
     return Ok(None)

@@ -110,6 +110,7 @@ def manifest_crates(project: Path) -> Result[list[str], str]:
     if "project" not in root:
         return Ok([])
     intent = match intent_from_snapshot(snapshot):
+        # A manifest intake refuses, such as a refusal fixture's in the checkout, is no admitted project to prune by.
         Err(_) => return Ok([])
         Ok(admitted) => admitted
 

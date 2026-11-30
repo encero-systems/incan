@@ -83,7 +83,10 @@ pub def batch_of(batches: list[list[int]], position: int) -> Option[list[int]]:
 
 
 pub def module_of(test_case: TestCase, members: list[Path], project_root: Path) -> Option[Path]:
-    """The batch member a batch case's module names, below the project root, by its resolved path."""
+    """
+    The batch member a batch case's module names, below the project root, by its resolved path. A path that does not
+    resolve names no file, so it is no member; the caller refuses a case of an unknown module by its name.
+    """
     match project_root.joinpath(test_case.module).resolve():
         Err(_) => return None
         Ok(reported) =>

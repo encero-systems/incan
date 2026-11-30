@@ -97,6 +97,7 @@ pub def record_payload(path: Path, identity: str, provenance: list[str] = [], re
     before = observe(path)?.stamp
     if record_path(path).is_file():
         match read_json(record_path(path)):
+            # A previous record that does not read is replaced by the one this publication digests below.
             Err(_) => pass
             Ok(previous) =>
                 if (

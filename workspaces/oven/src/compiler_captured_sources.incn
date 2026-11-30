@@ -186,7 +186,7 @@ def stage_source_input(
         return Err(f"captured source {path.0}: file bytes differ from their input digest")
     raw = match content.decode("utf-8", "strict"):
         Ok(source) => source
-        Err(_) => return Err(f"captured source {path.0}: invalid UTF-8")
+        Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
     semantic = _decode_text(path, content, "utf-8", "strict").map_err((error) => error.message())?
     stage_source_witnesses(transaction, identity, raw, source_comments(raw))?
     return Ok(semantic)
@@ -282,10 +282,11 @@ def captured_source_identity(
     project_member: bool,
     mut roots: CapturedDependencyRoots,
 ) -> Result[Option[Tuple[str, str]], str]:
-    """Compare physical paths and keep a linked program's own entry and excluded files under its own authority."""
-    normalized = match Path(path).resolve():
-        Err(_) => return Ok(None)
-        Ok(resolved) => resolved.0
+    """
+    Compare physical paths and keep a linked program's own entry and excluded files under its own authority. A
+    captured source that no longer resolves is refused with its cause.
+    """
+    normalized = Path(path).resolve().map_err((error) => f"captured source: cannot {error.message()}")?.0
 
     if not roots.derived:
         clock = begin_work()

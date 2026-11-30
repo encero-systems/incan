@@ -784,6 +784,7 @@ pub def group_case(printed: str, entry: str, native: str) -> GroupCase:
             if len(parts) > 1:
                 match count("duration", parts[1]):
                     Ok(milliseconds) => found.duration_ms = milliseconds
+                    # A duration not printed as a count leaves the case unmeasured; its verdict still stands.
                     Err(_) => pass
             if len(parts) > 2:
                 found.message = " ".join(parts[2:])

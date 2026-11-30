@@ -45,6 +45,7 @@ pub model IntakeError with Error:
         match toml.locate(source, self.field):
             Ok(found) =>
                 location = found
+            # Text that cannot be located against keeps the refusal's own location; the refusal is still reported.
             Err(_) =>
                 location = self.location.clone()
         return IntakeError(

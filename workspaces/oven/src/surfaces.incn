@@ -176,11 +176,11 @@ pub def expose_entry_points() -> Result[Path, str]:
             .map_err(
                 (error) => f"entry point {installed.0}: cannot {error.message()}",
             )?
-    elif not same_program(installed, executable):
+    elif not same_program(installed, executable, INCAN)?:
         return Err(f"{installed.0} exists and is not this Oven; remove it to expose the `{INCAN}` entry point")
     entry = directory.joinpath(OVEN)
     if entry.exists() or entry.is_symlink():
-        if not same_program(entry, installed):
+        if not same_program(entry, installed, OVEN)?:
             return Err(f"{entry.0} exists and is not this Oven; remove it to expose the `{OVEN}` entry point")
     else:
         match symlink(INCAN, entry.0):
@@ -189,15 +189,19 @@ pub def expose_entry_points() -> Result[Path, str]:
     return Ok(directory)
 
 
-def same_program(entry: Path, executable: Path) -> bool:
-    """Whether an entry names the executable itself or an equal installed copy of it."""
+def same_program(entry: Path, executable: Path, name: str) -> Result[bool, str]:
+    """
+    Whether the entry point `name` names the executable itself or an equal installed copy of it. An entry that cannot
+    be read is refused with its cause, since whether it is this Oven cannot be told.
+    """
     match entry.samefile(executable.0):
-        Ok(true) => return true
+        Ok(true) => return Ok(true)
         Ok(false) => pass
-        Err(_) => return false
-    match entry.read_bytes():
-        Err(_) => return false
-        Ok(installed) =>
-            match executable.read_bytes():
-                Err(_) => return false
-                Ok(running) => return installed == running
+        # A dangling link or an unreadable entry cannot be compared by identity; reading it below names the cause.
+        Err(_) => pass
+    advice = f"remove it to expose the `{name}` entry point"
+    installed = entry
+        .read_bytes()
+        .map_err((error) => f"{entry.0} exists and cannot be read: {error.message()}; {advice}")?
+    running = executable.read_bytes().map_err((error) => f"cannot read the running Oven: {error.message()}")?
+    return Ok(installed == running)

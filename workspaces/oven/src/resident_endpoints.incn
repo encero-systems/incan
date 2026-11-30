@@ -172,6 +172,7 @@ def prepare_endpoints(directory: str, uid: u32) -> Result[None, str]:
         Ok(found) =>
             if found.file_type().is_symlink():
                 return Err(f"{directory} is a link")
+        # Nothing is there yet: step 2 creates it, and reports any other reason it cannot.
         Err(_) => pass
     # 2. Creation, the mode and the refusal of a directory others can enter are those of every resident directory.
     prepare_directory(directory)?

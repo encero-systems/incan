@@ -236,12 +236,15 @@ def reported(report: Completion) -> bool:
 
 
 def check_reason(store: Path, name: str) -> str:
-    """Why a check runs: no report was stored for the unit yet, or the stored one is for other inputs."""
+    """
+    Why a check runs: no report was stored for the unit yet, the stored one is for other inputs, or the stored name
+    cannot be read, with the cause.
+    """
     match lookup(store, name):
         Ok(found) =>
             if found is not None:
                 return "inputs changed"
-        Err(_) => pass
+        Err(reason) => return f"the stored report cannot be read: {reason}"
     return "no stored report"
 
 
@@ -402,6 +405,7 @@ def relocatable_root(root: str) -> bool:
         return false
     match json_text(JsonValue.string(root)):
         Ok(text) => return text == f"\"{root}\""
+        # One string always encodes; failing closed keeps a root that would not out of relocation.
         Err(_) => return false
 
 

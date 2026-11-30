@@ -40,6 +40,7 @@ pub def bind_home_view(home: Path, location: BakeryLocation) -> Result[Option[st
     mut identity = ""
     match read_store_identity(root):
         Ok(found) => identity = found
+        # A store without an identity yet is provisioned; `store_identity` reports one that exists and cannot be read.
         Err(_) => identity = store_identity(root).map_err((error) => error.message())?
     return Ok(Some(home_view(home, store, identity)?))
 

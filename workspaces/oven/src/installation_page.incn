@@ -322,7 +322,10 @@ def admit_generation(
 
 
 pub def current(page: Installation) -> bool:
-    """Reconcile recorded metadata without reading or hashing any original installed input."""
+    """
+    Reconcile recorded metadata without reading or hashing any original installed input. An input that cannot be
+    observed, most often one removed meanwhile, no longer holds its recorded generation, so the page is not current.
+    """
     for index in range(len(page.paths)):
         path = Path(page.paths[index])
         match observe(path):

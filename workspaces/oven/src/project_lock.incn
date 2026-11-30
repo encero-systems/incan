@@ -222,6 +222,8 @@ def remember_settled(root: Path, question: str, reader: ManifestReader, lock: st
     """
     Retain a no-change reconciliation of the lock with identity `lock` when it read one manifest, the root's, and that
     manifest and the lock still hold the bytes it read. A project with path dependencies is reconciled every time.
+    Retention only saves the next command work, so a path or file that cannot be read retains nothing: the next
+    reconciliation reads it again and reports why it cannot.
     """
     # 1. Every manifest the reader parsed must be the root's, however its path was spelled, with one set of bytes.
     digests = read_digests(reader)

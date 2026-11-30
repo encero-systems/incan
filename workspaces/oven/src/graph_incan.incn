@@ -263,7 +263,10 @@ def export_digest(ready: UnitDescription, project: Path, toolchain: Toolchain) -
 
 
 def portable_description(ready: UnitDescription, project: Path) -> bool:
-    """Retain only inputs whose source bindings can be transported under the requesting project's root."""
+    """
+    Retain only inputs whose source bindings can be transported under the requesting project's root. An input that
+    does not resolve cannot be shown to lie under it, so the export is made fresh instead of taken from the cache.
+    """
     mut paths = [ready.source, ready.source_root] + ready.program_entries + ready.test_batch + ready.contract_models + ready.c_headers
     if let Some(entry) = ready.vocab_entry:
         paths.append(entry)

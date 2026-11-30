@@ -9,26 +9,34 @@ that selects the project, never silently:
 
 from std import toml
 from std.fs import Path
+from manifest_errors import IntakeError, IntakeErrorKind
+from manifest_fields import refusal
 from manifest_tool import unknown_tool_keys
 
 
-pub def library_scripts(root: Path, scripts: Dict[str, str], library: Path) -> Dict[str, str]:
-    """The scripts whose source resolves to the conventional library `library`, by name, with their authored paths."""
+pub def library_scripts(root: Path, scripts: Dict[str, str], library: Path) -> Result[Dict[str, str], IntakeError]:
+    """
+    The scripts whose source resolves to the conventional library `library`, by name, with their authored paths. A
+    script file or library that exists but cannot be resolved is refused by its entry.
+    """
     mut named: Dict[str, str] = {}
     if not library.is_file():
-        return named
-    match library.resolve():
-        Err(_) => return named
-        Ok(canonical) =>
-            for name in sorted([name for name in scripts.keys()]):
-                path = root.joinpath(scripts[name])
-                if path.is_file():
-                    match path.resolve():
-                        Ok(resolved) =>
-                            if resolved.0 == canonical.0:
-                                named[name] = scripts[name]
-                        Err(_) => pass
-    return named
+        return Ok(named)
+    manifest = root.joinpath("loaf.toml").0
+    scripts_field = ["project", "scripts"]
+    canonical = library
+        .resolve()
+        .map_err((error) => refusal(manifest, scripts_field, IntakeErrorKind.Missing, f"cannot {error.message()}"))?
+    for name in sorted([name for name in scripts.keys()]):
+        path = root.joinpath(scripts[name])
+        if path.is_file():
+            field = scripts_field + [name]
+            resolved = path
+                .resolve()
+                .map_err((error) => refusal(manifest, field, IntakeErrorKind.Missing, f"cannot {error.message()}"))?
+            if resolved.0 == canonical.0:
+                named[name] = scripts[name]
+    return Ok(named)
 
 
 pub def without_scripts(scripts: Dict[str, str], ignored: Dict[str, str]) -> Dict[str, str]:

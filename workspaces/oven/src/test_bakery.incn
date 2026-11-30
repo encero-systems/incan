@@ -104,11 +104,12 @@ def counted_toolchain(scratch: Path) -> Result[Toolchain, str]:
     return Ok(Toolchain(driver=driver.0, sysroot="/rust/1.98.0", rust_abi=[], externs=[], search=[], registry_units=""))
 
 
-def attempts(scratch: Path) -> str:
-    """The compilations the counted compiler ran so far, one `x` each."""
-    match read(scratch.joinpath("attempts")):
-        Ok(text) => return text
-        Err(_) => return ""
+def attempts(scratch: Path) -> Result[str, str]:
+    """The compilations the counted compiler ran so far, one `x` each; none before its first run."""
+    counted = scratch.joinpath("attempts")
+    if not counted.exists():
+        return Ok("")
+    return read(counted)
 
 
 pub def test_two_projects_with_the_same_unit_compile_it_once_and_target_holds_only_views() -> Result[None, str]:
@@ -143,7 +144,7 @@ pub def test_two_projects_with_the_same_unit_compile_it_once_and_target_holds_on
     # 1. One compilation serves both projects.
     assert compile_executable(first, toolchain, first_output, key, false, Some(store))? == 0
     assert compile_executable(second, toolchain, second_output, key, false, Some(store))? == 0
-    assert attempts(root) == "x"
+    assert attempts(root)? == "x"
     assert read(second_output)? == "compiled program"
     # 2. A view is the user's to change; the unit is not, and the changed view is what starts.
     write_file(first_output, "stripped by the user")?
@@ -152,7 +153,7 @@ pub def test_two_projects_with_the_same_unit_compile_it_once_and_target_holds_on
     root.joinpath("two").joinpath("target").remove_tree().map_err((error) => error.message())?
     assert compile_executable(second, toolchain, second_output, key, false, Some(store))? == 0
     assert read(second_output)? == "compiled program"
-    assert attempts(root) == "x"
+    assert attempts(root)? == "x"
     # Development linkage must also start the requested view, so the host reports it as the executable image.
     made = obtain_executable(second, toolchain, second_output, key, true, Some(store))?
     assert made.launch.0 == second_output.0, "a development run replaced the view with its bakery payload"
@@ -370,7 +371,10 @@ pub def test_collection_preserves_published_units_for_cold_and_warm_readers() ->
     match get(published, key).map_err((error) => error.message())?:
         Some(row) =>
             assert row[:4] == b"CRMB"
-            assert decode_fact(row[:len(row) - 1]) is None
+            match decode_fact(row[:len(row) - 1]):
+                Ok(_) => return Err("a truncated unit record was decoded")
+                Err(reason) =>
+                    assert reason.startswith("unit record: "), reason
         None => return Err("published bakery unit has no record")
     original = baked(store, library)?
     legacy = layout_fact_text(original, "previous installation")?.encode("utf-8")

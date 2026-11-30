@@ -262,6 +262,8 @@ pub def compilation_observations(
     mut paths = authored_files(project, set())?
     paths.extend([toolchain.driver] + toolchain.rust_abi + [native.path for native in toolchain.externs])
     paths.extend(linked + extern_paths(arguments))
+    # The previous compilation's list only adds early observations: one that cannot be read or parsed adds none, and
+    # `inputs_unchanged` then refuses proof for any dependency the new list names that was not observed here.
     if dependencies.is_file():
         match dependencies.read_text("utf-8", "strict"):
             Err(_) => pass
@@ -439,6 +441,7 @@ def project_prefixes(project: Path) -> list[str]:
         Ok(canonical) =>
             if canonical.0 + "/" not in prefixes:
                 prefixes.append(canonical.0 + "/")
+        # A project that does not resolve has only the spelling it was given.
         Err(_) => pass
     return prefixes
 

@@ -64,7 +64,8 @@ pub def overlay_hover(
                     Ok(Some(value)) =>
                         match source_value(signature, value)?.decode():
                             Ok(signature_text) => return Ok(Some(signature_text.strip()))
-                            Err(_) => return Err(f"invalid declaration signature text: {path}:{facet}")
+                            Err(error) =>
+                                return Err(f"invalid declaration signature text: {path}:{facet}: {str(error)}")
                     Ok(None) => pass
                     Err(error) => return Err(error.message())
             return Ok(None)

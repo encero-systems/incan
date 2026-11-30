@@ -226,9 +226,8 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
 
 pub def output_text(content: bytes) -> Result[str, str]:
     """Graph query output is a UTF-8 protocol; invalid bytes refuse instead of silently replacing characters."""
-    match RustString.from_utf8(content):
-        Ok(value) => return Ok(str(value))
-        Err(_) => return Err("graph reader returned non-UTF-8 output")
+    value = RustString.from_utf8(content).map_err((error) => f"graph reader returned non-UTF-8 output: {error}")?
+    return Ok(str(value))
 
 
 pub def tree_inputs(root: Path) -> Result[list[str], str]:
@@ -414,9 +413,10 @@ pub def relationship_candidates(location: Path, keys: list[str]) -> Result[list[
             Ok(_) => pass
             Err(error) => return Err(str(error))
         position = offset + length
-        match RustString.from_utf8(buffer):
-            Ok(value) => lines.append(str(value))
-            Err(_) => return Err("prepared relationship is not UTF-8")
+        value = RustString
+            .from_utf8(buffer)
+            .map_err((error) => f"prepared relationship at {offset} in {location.0}.records is not UTF-8: {error}")?
+        lines.append(str(value))
     return Ok(lines)
 
 

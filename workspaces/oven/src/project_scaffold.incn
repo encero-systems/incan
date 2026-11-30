@@ -192,7 +192,7 @@ pub def scaffold(request: ScaffoldRequest) -> Result[str, str]:
         Ok(_) => pass
     # 2. Without `--force`, `new` needs an empty directory and `init` a directory without a manifest.
     manifest = directory.joinpath("loaf.toml")
-    if request.command == ScaffoldCommand.New and not request.force and nonempty(directory):
+    if request.command == ScaffoldCommand.New and not request.force and nonempty(directory)?:
         return Err(f"project directory '{shown}' already exists and is not empty (use --force to reuse it)")
     if request.command == ScaffoldCommand.Init and not request.force and manifest.exists():
         return Err(f"manifest already exists at '{manifest.0}'")
@@ -210,13 +210,17 @@ pub def scaffold(request: ScaffoldRequest) -> Result[str, str]:
     return Ok(report(name, shown))
 
 
-def nonempty(directory: Path) -> bool:
-    """Whether `directory` exists with at least one entry, or exists as something other than a directory."""
+def nonempty(directory: Path) -> Result[bool, str]:
+    """
+    Whether `directory` exists with at least one entry, or exists as something other than a directory; a directory
+    that cannot be listed is refused with its cause.
+    """
     if not directory.exists():
-        return false
-    match directory.iterdir():
-        Ok(entries) => return len(entries) > 0
-        Err(_) => return true
+        return Ok(false)
+    if not directory.is_dir():
+        return Ok(true)
+    entries = directory.iterdir().map_err((error) => f"project directory: cannot {error.message()}")?
+    return Ok(len(entries) > 0)
 
 
 def toolchain_requirement() -> str:

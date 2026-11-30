@@ -299,9 +299,10 @@ pub class ContextIndex:
             Err(error) => return Err(str(error))
         self.parsed += 1
         self.read_bytes += size
-        match RustString.from_utf8(buffer):
-            Ok(value) => return self.authored(decode(str(value))?, position.path)
-            Err(_) => return Err("context index record is not UTF-8")
+        value = RustString
+            .from_utf8(buffer)
+            .map_err((error) => f"context index record in {position.path} is not UTF-8: {error}")?
+        return self.authored(decode(str(value))?, position.path)
 
 
 pub def with_author(record: JsonValue, author: JsonValue) -> Result[JsonValue, str]:

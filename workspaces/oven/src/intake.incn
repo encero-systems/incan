@@ -117,7 +117,7 @@ model ManifestStore:
         mut intent = intent_from_snapshot(snapshot, issued)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
         library = Path(source_root_for(root, intent)).joinpath("lib.incn")
-        ignored = library_scripts(root, intent.scripts, library)
+        ignored = library_scripts(root, intent.scripts, library)?
         intent.scripts = without_scripts(intent.scripts, ignored)
         project = LocalProject(
             root=root.0,

@@ -59,6 +59,7 @@ pub def verify(curve: Curve, public_key: bytes, digest: bytes, r: bytes, s: byte
     """
     match domain(curve):
         Ok(found) => return verify_in(found, found.octets, public_key, digest, r, s)
+        # Each curve's published constants always build, and `test_ecdsa` pins them; failing closed guards that.
         Err(_) => return false
 
 

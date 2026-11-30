@@ -100,6 +100,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
     held = Path(selected.startup_lock).lock_exclusive().map_err((error) => transport(error.message()))?
     match dial(selected.socket):
         Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+        # No engine answers there yet: the steps below reach the one that holds the lock or start one.
         Err(_) => pass
     # The service holds this lock for its entire lifetime, including its final drain.
     if not service_available(selected.lock)?:
@@ -109,6 +110,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
             if recorded != selected.socket:
                 match dial(recorded):
                     Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+                    # Its recorded socket does not answer either, which the refusal below states.
                     Err(_) => pass
         return Err(
             Refusal(kind=RefusalKind.Identity, detail="this generation's engine holds its lock but answers no socket; drain it first"),
@@ -126,6 +128,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
     for _poll in range(STARTUP_POLLS):
         match dial(selected.socket):
             Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+            # The engine is still starting; the poll ends when it exits or the startup bound passes.
             Err(_) => pass
         if not running(child).map_err(transport)?:
             return Err(transport("engine exited before Welcome"))

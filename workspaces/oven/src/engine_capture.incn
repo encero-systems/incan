@@ -908,6 +908,7 @@ def absolute(path: str) -> str:
     """A path made absolute against the working directory, without resolving links."""
     match Path(path).absolute():
         Ok(found) => return found.0
+        # Only an unreadable working directory fails here; the relative spelling is kept, and reading it reports that.
         Err(_) => return path
 
 

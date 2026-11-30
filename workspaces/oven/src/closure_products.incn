@@ -31,9 +31,9 @@ pub def native_products(
     if library.parent().0 != directory.0 or built.crate_name == "" or library.stem() != f"lib{qualified_name}":
         return Err(f"{library.0}: native result did not select its own library layout")
     marker = selected_layout(directory, store)?
-    fact = match decode_fact(marker.snapshot):
-        Some(value) => value
-        None => return Err(f"{directory.0}: invalid native library membership")
+    fact = decode_fact(marker.snapshot).map_err(
+        (reason) => f"{directory.0}: invalid native library membership: {reason}",
+    )?
     if fact.kind != "rust" or fact.identity != marker.identity or layout_identity(fact, marker.legacy)? != marker.layout:
         return Err(f"{directory.0}: native library names another payload set")
     graph = directory.joinpath(built.crate_name + ".incngraph")

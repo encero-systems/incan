@@ -202,6 +202,7 @@ pub model Ledger:
         mut code = content
         match raw.decode("utf-8", "strict"):
             Ok(text) => code = source_reading(text, content).positioned_digest
+            # Bytes that are not text have no positioned reading; their content digest names them instead.
             Err(_) => pass
         self.hashed += 1
         self.changed = true
@@ -606,7 +607,7 @@ pub def relay(lines: list[str]) -> None:
 
 
 pub def now_seconds() -> int:
-    """The current time in whole seconds since the Unix epoch."""
+    """The current time in whole seconds since the Unix epoch; a clock set before the epoch reads as the epoch."""
     match SystemTime.now().duration_since(UNIX_EPOCH):
         Ok(now) => return int(now.as_secs())
         Err(_) => return 0

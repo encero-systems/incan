@@ -73,13 +73,12 @@ def error_kind(result: Result[Snapshot, StoreError]) -> str:
         Err(error) => return error.kind
 
 
-def count_files(directory: Path) -> int:
+def count_files(directory: Path) -> Result[int, str]:
     """How many entries a directory holds; zero when it does not exist."""
     if not directory.is_dir():
-        return 0
-    match directory.iterdir():
-        Ok(entries) => return len(entries)
-        Err(_) => return 0
+        return Ok(0)
+    entries = directory.iterdir().map_err((error) => f"cannot {error.message()}")?
+    return Ok(len(entries))
 
 
 def placement_trace(root: StorePath) -> Result[list[str], str]:
@@ -119,9 +118,9 @@ pub def test_disk_and_memory_placements_share_one_transaction_engine() -> Result
     layout and durability operations behind the same `StorePath` seam.
     """
     scratch = scratch_directory()?
-    before = count_files(scratch.path())
+    before = count_files(scratch.path())?
     memory = placement_trace(memory_root())?
-    assert count_files(scratch.path()) == before, "the memory placement touched the scratch directory"
+    assert count_files(scratch.path())? == before, "the memory placement touched the scratch directory"
     disk = placement_trace(store_path(scratch.path().joinpath("disk")))?
     assert memory == disk
     return Ok(None)
@@ -190,14 +189,14 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
     landed = commit(right).map_err((error) => error.message())?
     assert text(lookup(landed, "a")) == "one" and text(lookup(landed, "b")) == "two"
     assert error_kind(commit(rival)) == "conflict"
-    segment_files = count_files(root.joinpath("segments"))
+    segment_files = count_files(root.joinpath("segments"))?
     retained = retained_inventory(root)?
     size_before = retained_bytes(root)?
     decoded_before = read_counts().decoded
     unchanged = commit(same).map_err((error) => error.message())?
     assert read_counts().decoded == decoded_before, "equal writes must compare the existing mapped value in place"
     assert unchanged.generation == landed.generation
-    assert count_files(root.joinpath("segments")) == segment_files
+    assert count_files(root.joinpath("segments"))? == segment_files
     assert retained_inventory(root)? == retained
     assert retained_bytes(root)? == size_before
     println("S1 unchanged commit: 0 added files, 0 changed bytes, 0 manifest writes")
@@ -212,7 +211,7 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
     # The graph needs only ordering before CURRENT names it; the acknowledgment is the request's one drive flush.
     assert durable_syncs() - barriers == 1, "a request flushed the drive more than once"
     assert graph_barriers() - ordered == 1, "a request did not order its graph ahead of its selection"
-    assert count_files(page_store.joinpath("indexes")) == 1, "publication retained intermediate index pages"
+    assert count_files(page_store.joinpath("indexes"))? == 1, "publication retained intermediate index pages"
     # One request updates independent views under one CURRENT switch; a conflict changes neither view.
     other = snapshot(root, "project").map_err((error) => error.message())?
     group = [put(begin(landed), "group", b"home"), put(begin(other), "group", b"project")]
@@ -248,7 +247,7 @@ pub def test_damage_is_an_error_never_absence_or_an_older_value() -> Result[None
     assert text(lookup(damaged, "a")) == "<integrity>"
     assert error_kind(write_one(root, "a", "plain")) == "integrity"
     quarantine_record(damaged, "a").map_err((error) => error.message())?
-    assert count_files(root.joinpath("quarantine")) == 1
+    assert count_files(root.joinpath("quarantine"))? == 1
     repaired = write_one(root, "a", "repaired", EXPECT_ABSENT_OR_DAMAGED).map_err((error) => error.message())?
     assert text(lookup(repaired, "a")) == "repaired"
     root.joinpath("CURRENT").write_text("garbage", "utf-8", "strict", None).map_err((error) => error.message())?
@@ -490,10 +489,10 @@ pub def test_a_commit_installs_one_index_file_however_large_the_store() -> Resul
         mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
         for item in range(keys_per_commit):
             transaction = put(transaction, scattered_key(generation, item), b"value")
-        files = count_files(root.joinpath("indexes"))
+        files = count_files(root.joinpath("indexes"))?
         placed = pages_written()
         published = commit(transaction).map_err((error) => error.message())?
-        installed = count_files(root.joinpath("indexes")) - files
+        installed = count_files(root.joinpath("indexes"))? - files
         assert installed == 1, f"the commit of generation {published.generation} installed {installed} index files"
         pages = pages_written() - placed
         levels = index_levels(published).map_err((error) => error.message())?
@@ -769,8 +768,8 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
     source.write_bytes(b"shared native bytes").map_err((error) => error.message())?
     put_payload(root, source).map_err((error) => error.message())?
     payloads = retained_inventory(root.joinpath("payloads"))?
-    segment_files = count_files(root.joinpath("segments"))
-    pages = count_files(root.joinpath("indexes"))
+    segment_files = count_files(root.joinpath("segments"))?
+    pages = count_files(root.joinpath("indexes"))?
     bytes_before = retained_bytes(root)?
     before_invalid = retained_inventory(root)?
     for invalid in ["", "two words", "line\nbreak"]:
@@ -783,15 +782,15 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
         assert retained_inventory(root)? == before_invalid, "an invalid fork changed the committed store"
     test_view = fork(home, "test").map_err((error) => error.message())?
     assert test_view.index == home.index
-    assert count_files(root.joinpath("segments")) == segment_files
-    assert count_files(root.joinpath("indexes")) == pages
+    assert count_files(root.joinpath("segments"))? == segment_files
+    assert count_files(root.joinpath("indexes"))? == pages
     assert retained_inventory(root.joinpath("payloads"))? == payloads
     println(
         f"S2 fork: root_delta_bytes={retained_bytes(root)? - bytes_before} new_pages=0 new_segments=0 payload_copies=0",
     )
     assert text(lookup(test_view, "shared")) == "base"
     in_test = commit(put(begin(test_view), "only-test", b"t")).map_err((error) => error.message())?
-    assert count_files(root.joinpath("indexes")) == pages + 1
+    assert count_files(root.joinpath("indexes"))? == pages + 1
     assert retained_inventory(root.joinpath("payloads"))? == payloads
     println("S2 first fork write: new_pages=1 new_segments=1 payload_copies=0")
     in_home = write_one(root, "only-home", "h").map_err((error) => error.message())?

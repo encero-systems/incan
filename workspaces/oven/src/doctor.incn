@@ -66,7 +66,9 @@ pub def doctor(format: str) -> Result[i32, str]:
         Err(reason) => home_text = f"(unavailable: {reason})"
         Ok(directory) =>
             home_text = directory.0
-            installed = toolchains(directory)
+            match toolchains(directory):
+                Ok(found) => installed = found
+                Err(reason) => home_text = f"{directory.0} (toolchains unavailable: {reason})"
             for program in PROGRAMS:
                 bin[program] = entry(directory.joinpath("bin").joinpath(program).0)
     mut resolved: Dict[str, Option[Entry]] = {}
@@ -103,16 +105,19 @@ def state(installed: list[str]) -> str:
     return "not installed; run `incan toolchain install ARCHIVE`"
 
 
-def toolchains(directory: Path) -> list[str]:
-    """The toolchain versions installed in the home."""
+def toolchains(directory: Path) -> Result[list[str], str]:
+    """
+    The toolchain versions installed in the home; none when it has no `toolchains` directory yet, and the listing
+    failure when that directory cannot be listed.
+    """
+    installed = directory.joinpath("toolchains")
+    if not installed.is_dir():
+        return Ok([])
     mut names: list[str] = []
-    match directory.joinpath("toolchains").iterdir():
-        Err(_) => return names
-        Ok(entries) =>
-            for item in entries:
-                if item.is_dir() and not item.name().startswith("."):
-                    names.append(item.name())
-    return sorted(names)
+    for item in installed.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if item.is_dir() and not item.name().startswith("."):
+            names.append(item.name())
+    return Ok(sorted(names))
 
 
 def entry(path: str) -> Entry:

@@ -964,9 +964,7 @@ def validate_paths(document: JsonValue) -> Result[None, str]:
     for path in manifest_paths(document)?:
         if path == "":
             return Err(f"toolchain manifest path is not portable: {path}")
-        match admit_archive_member(path):
-            Ok(_) => pass
-            Err(_) => return Err(f"toolchain manifest path is not portable: {path}")
+        admit_archive_member(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
     if required_text(document, "sysroot")? != "sysroot":
         return Err("packed toolchain sysroot must name its local `sysroot` link")
     return Ok(None)

@@ -115,6 +115,7 @@ pub def graph_location(project_root: str, profile: str, kind: str, entry: str) -
     mut resolved = entry
     match Path(entry).resolve():
         Ok(found) => resolved = found.0
+        # An entry that does not resolve, such as one not written yet, is located by its spelling.
         Err(_) => pass
     name = hexlify(sha256.digest(f"{profile}\n{kind}\n{resolved}".encode("utf-8")))[:24]
     return Path(project_root).joinpath("target/incan/units/source-graphs").joinpath(f"{name}.crumb")
@@ -300,14 +301,19 @@ def published_description(unit: UnitDescription, toolchain: Toolchain, location:
 
 
 def compiler_report(toolchain: Toolchain, arguments: list[str], label: str) -> Option[bytes]:
-    """What the resident compiler, or one compiler process, prints for `arguments`; `None` when neither answers."""
+    """
+    What the resident compiler, or one compiler process, prints for `arguments`; `None` when neither answers. Without
+    a report the unit stays on its full listing, so a failed request costs only work, and the trace names its cause.
+    """
     match captured_resident(toolchain, arguments):
         Ok(Some(completed)) =>
             if completed.code != 0:
                 return None
             return Some(completed.output)
         Ok(None) => return cold_report(toolchain, arguments, label)
-        Err(_) => return None
+        Err(reason) =>
+            trace(f"{label}: the resident compiler did not report: {reason}")
+            return None
 
 
 def discovered(unit: UnitDescription, toolchain: Toolchain, location: Path) -> Result[Option[SourceGraph], str]:
@@ -379,16 +385,23 @@ def retain(location: Path, scope: str, graph: SourceGraph, mut project: Ledger) 
 
 
 def cold_report(toolchain: Toolchain, arguments: list[str], label: str) -> Option[bytes]:
-    """One compiler process's report when no worker serves it; a compiler that cannot report one gives `None`."""
+    """
+    One compiler process's report when no worker serves it; a compiler that cannot report one gives `None`, and the
+    trace names why it could not start.
+    """
     match driver_command(toolchain):
-        Err(_) => return None
+        Err(reason) =>
+            trace(f"{label}: no compiler process can report: {reason}")
+            return None
         Ok(found) =>
             mut command = found
             for argument in arguments:
                 command.arg(argument)
             clock = begin()
             match command.output():
-                Err(_) => return None
+                Err(error) =>
+                    trace(f"{label}: the compiler process did not start: {error}")
+                    return None
                 Ok(finished) =>
                     record(Operation.DriverSpawn, label, clock)
                     if not finished.status.success():

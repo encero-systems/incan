@@ -106,22 +106,25 @@ pub model Resolved:
         return JsonValue.object(fields)
 
     def requirement_document(self) -> JsonValue:
-        """The active toolchain, the effective requirement (null when nothing constrains it), its layers and the verdict."""
+        """
+        The active toolchain, the effective requirement (null when nothing constrains it), its layers and the verdict;
+        a requirement that does not parse is not satisfied, and its `error` says why, as the text form's `invalid` does.
+        """
         layers = [JsonValue.object(
             {"source": JsonValue.string(layer.source), "requirement": JsonValue.string(layer.requirement)},
         ) for layer in self.requirements]
         mut effective = JsonValue.null()
         if len(self.requirements) > 0:
             effective = JsonValue.string(self.requirement_text())
-        mut holds = false
-        match satisfied(self.requirements):
-            Ok(verdict) => holds = verdict
-            Err(_) => pass
         mut fields: Dict[str, JsonValue] = {}
         fields["active_version"] = JsonValue.string(TOOLCHAIN)
         fields["effective"] = effective
         fields["layers"] = JsonValue.array(layers)
-        fields["satisfied"] = JsonValue.bool(holds)
+        match satisfied(self.requirements):
+            Ok(verdict) => fields["satisfied"] = JsonValue.bool(verdict)
+            Err(reason) =>
+                fields["satisfied"] = JsonValue.bool(false)
+                fields["error"] = JsonValue.string(reason)
         return JsonValue.object(fields)
 
 
@@ -197,7 +200,7 @@ pub def env_command(request: EnvRequest) -> Result[i32, str]:
     # The manifest is validated as every project command validates it, so an invalid requirement is refused here too.
     read_project(root).map_err((error) => error.message())?
     document = manifest(root)?
-    declared = with_workspace_fragments(declared_environments(document)?, root)
+    declared = with_workspace_fragments(declared_environments(document)?, root)?
     if request.action == "list":
         names = environment_names(declared)
         if request.format == "json":
@@ -254,7 +257,7 @@ def declared_environments(document: TomlValue) -> Result[Dict[str, TomlValue], s
     return root["envs"].as_table().map_err((error) => f"[envs]: {error.message()}")
 
 
-def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Dict[str, TomlValue]:
+def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Result[Dict[str, TomlValue], str]:
     """
     The project's environments and, as `workspace:NAME`, its workspace root's `[workspace.envs.NAME]` fragments, which
     an environment reaches only through `extends`, as in 0.5.1.
@@ -262,10 +265,12 @@ def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Dict
     mut available: Dict[str, TomlValue] = {}
     for name in sorted([name for name in declared.keys()]):
         available[name] = declared[name]
-    fragments = workspace_envs(root.joinpath("loaf.toml").0)
+    fragments = workspace_envs(root.joinpath("loaf.toml").0).map_err(
+        (error) => f"workspace environment fragments: {error.message()}",
+    )?
     for name in sorted([name for name in fragments.keys()]):
         available[f"{WORKSPACE_FRAGMENT}{name}"] = fragments[name]
-    return available
+    return Ok(available)
 
 
 pub def environment_names(declared: Dict[str, TomlValue]) -> list[str]:

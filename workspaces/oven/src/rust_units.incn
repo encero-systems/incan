@@ -278,9 +278,7 @@ def start_scheduled_unit(
     publish(inputs, json_text(receipt_document(built, true))?)?
     output = File.create(log.0).map_err((error) => f"{log.0}: {error}")?
     errors = output.try_clone().map_err((error) => str(error))?
-    executable = match scheduler_executable():
-        Some(found) => found
-        None => return Err("the Rust unit scheduler has no Oven executable")
+    executable = scheduler_executable()?
 
     mut command = Command.new(executable)
     command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(request.project)
@@ -299,14 +297,16 @@ def start_scheduled_unit(
     return Ok(RunningUnit(position=position, child=Rc.new(RefCell.new(child)), result=result, log=log))
 
 
-def scheduler_executable() -> Option[str]:
-    """Select an explicit worker or the active executable after the caller authorizes process delegation."""
+def scheduler_executable() -> Result[str, str]:
+    """
+    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
+    program that cannot be located is refused with the cause.
+    """
     configured = get_or("OVEN_ENGINE_BINARY", "")
     if configured != "":
-        return Some(configured)
-    match current_exe():
-        Err(_) => return None
-        Ok(found) => return Some(str(found.to_string_lossy().into_owned()))
+        return Ok(configured)
+    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+    return Ok(str(found.to_string_lossy().into_owned()))
 
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, result: Path) -> Result[i32, str]:
@@ -1280,7 +1280,8 @@ pub def native_search(closure: Path, readings: NativeClosureInput = NativeClosur
 pub def closure_search(closure: Path, document: JsonValue) -> Result[list[str], str]:
     """The search directories of the native closure `document` read from `closure`, resolved in the current home."""
     match strings(field(document, "search", []).map_err((_) => f"{closure.0}: missing search")?, ["search"]):
-        Err(_) => return Err(f"{closure.0}: search is not a list of directories")
+        Err(field_path) =>
+            return Err(f"{closure.0}: search is not a list of directories at `{".".join(field_path)}`")
         Ok(directories) =>
             anchors = native_anchors()?
             return Ok([closure_reference(closure.parent(), directory, anchors)? for directory in directories])

@@ -11,6 +11,7 @@ from graph_cache import (
     GraphUnit,
     origin_reads,
     origins_arguments,
+    output_text,
     parse_origins,
     relationship_candidates,
     save_observations,
@@ -55,6 +56,16 @@ pub def test_a_term_reads_only_the_relationships_it_can_select() -> Result[None,
     others = relationship_candidates(location, selection_keys(nodes, "other"))?
     assert others == [accented, to_other], "\n".join(others)
     assert relationship_candidates(location, selection_keys(nodes, "absent"))? == []
+    return Ok(None)
+
+
+pub def test_graph_output_that_is_not_text_is_refused_with_the_decoder_s_cause() -> Result[None, str]:
+    """A graph reader's output is UTF-8; bytes that are not say where the decoding failed."""
+    match output_text(b"origin\xff"):
+        Ok(_) => return Err("graph reader output that is not UTF-8 was read as text")
+        Err(reason) =>
+            assert reason.startswith("graph reader returned non-UTF-8 output: "), reason
+            assert "index 6" in reason, reason
     return Ok(None)
 
 

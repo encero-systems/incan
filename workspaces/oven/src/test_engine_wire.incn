@@ -28,6 +28,7 @@ from engine_messages import (
     Refused,
 )
 from engine_wire import Header, Refusal, RefusalKind, zero_id, decode_header, encode_header, joined, scalar
+from engine_settlement import Settlement
 from scratch import scratch_directory
 
 
@@ -216,4 +217,31 @@ def check_short_transport() -> Result[None, str]:
         Err(reason) =>
             assert reason.kind == RefusalKind.ShortRead
     assert receiver.retired
+    return Ok(None)
+
+
+pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, str]:
+    """
+    A settlement worker ends quietly when its coordinator closes the private stream, and returns any other refusal:
+
+    1. A stream closed before any frame ends the worker without an error.
+    2. A frame with a malformed header is returned as its refusal, never taken as the end of the stream.
+    """
+    scratch = scratch_directory()?
+    path = scratch.path().joinpath("settlement.sock").0
+    mut listener = listen(path, true)?
+    # 1. The coordinator closes the stream.
+    mut closing = dial(path)?
+    closing.close()?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => pass
+        Err(refusal) => return Err(f"a closed settlement stream was refused: {refusal.detail}")
+    # 2. A malformed header.
+    mut garbled = dial(path)?
+    header = joined(["BADMAGIC".encode()] + [scalar(0, 8) for _index in range(7)])
+    garbled.write_part(header, "malformed header")?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => return Err("a malformed settlement frame ended the worker as a closed stream")
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.BadMagic, refusal.detail
     return Ok(None)

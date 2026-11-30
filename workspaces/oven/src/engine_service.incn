@@ -123,7 +123,11 @@ def event_loop(mut listener: Listener, state: ServiceState, idle: int) -> Result
 
 
 def greet_ready(greetings: list[Greeting], mut clients: list[Client], state: ServiceState, now: int) -> list[Greeting]:
-    """Admit every ready Hello while silent peers wait independently until their bounded handshake expires."""
+    """
+    Admit every ready Hello while silent peers wait independently until their bounded handshake expires. A peer whose
+    Hello is refused, or whose connection fails, is dropped: `greet` sends it the refusal where the protocol has one,
+    and the service keeps serving every other peer.
+    """
     mut waiting: list[Greeting] = []
     for index in range(len(greetings)):
         mut greeting = greetings[index]

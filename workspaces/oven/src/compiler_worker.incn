@@ -428,6 +428,7 @@ pub def pool_size() -> int:
     mut size = 1
     match available_parallelism():
         Ok(count) => size = int(count.get())
+        # A host that does not report its CPUs runs one worker unless `INCAN_JOBS` says otherwise.
         Err(_) => pass
     configured = get_or("INCAN_JOBS", "")
     if configured != "" and digits_only(configured):

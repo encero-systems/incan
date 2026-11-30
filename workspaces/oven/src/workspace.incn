@@ -18,6 +18,7 @@ from cli_help import render
 from files import read
 from intake import read_project, source_root_of
 from lock_format import LOCK_NAME, read_lock
+from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
@@ -170,7 +171,9 @@ pub model Workspace:
         """The versioned JSON form of `oven workspace inspect`."""
         mut declared: list[JsonValue] = []
         for member in self.members:
-            # Each member's effective dependencies and workspace environment fragments, in 0.5.1's shape.
+            # Each member's effective dependencies and workspace environment fragments, in 0.5.1's shape, read from a
+            # manifest intake admits, as every project command admits it.
+            read_project(member.root).map_err((refusal) => f"workspace member {member.name}: {refusal.message()}")?
             mut entry = member_tables(self.root, member.root)?
             entry["name"] = JsonValue.string(member.name)
             entry["path"] = JsonValue.string(member.relative)
@@ -258,12 +261,17 @@ pub def find_workspace(start: Path) -> Result[Workspace, str]:
 
 
 def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Workspace, str]:
-    """A workspace root's members: the root project when it has one, then each declared member directory."""
-    listed = strings(document, "workspace.members", manifest)
+    """
+    A workspace root's members: the root project when it has one, then each declared member directory. The
+    `[workspace]` table is validated as intake validates it.
+    """
+    root_table = document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
+    validate_workspace(root_table, manifest.0).map_err((refusal) => f"invalid workspace: {refusal.message()}")?
+    listed = strings(document, "workspace.members", manifest)?
     mut members: list[Member] = []
     if let Some(name) = document.get_optional[str]("project.name").map_err((error) => error.message())?:
         members.append(Member(name=name, relative=".", root=root, is_root_member=true))
-    excluded = [normalized(item) for item in strings(document, "workspace.exclude", manifest)]
+    excluded = [normalized(item) for item in strings(document, "workspace.exclude", manifest)?]
     mut directories: list[str] = []
     mut unmatched: list[str] = []
     for item in listed:
@@ -292,7 +300,7 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
         members.append(Member(name=name, relative=relative, root=root.joinpath(relative)))
     if len(members) == 0:
         return Err(f"{manifest.0}: a virtual workspace must declare at least one member")
-    defaults = [normalized(item) for item in strings(document, "workspace.default-members", manifest)]
+    defaults = [normalized(item) for item in strings(document, "workspace.default-members", manifest)?]
     return Ok(
         Workspace(
             root=root,
@@ -305,12 +313,11 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
     )
 
 
-def strings(document: TomlValue, key: str, manifest: Path) -> list[str]:
-    """A list of strings at `key`, empty when absent or malformed (intake reports a malformed one)."""
-    match document.get_optional[list[str]](key):
-        Ok(Some(values)) => return values
-        Ok(None) => return []
-        Err(_) => return []
+def strings(document: TomlValue, key: str, manifest: Path) -> Result[list[str], str]:
+    """A list of strings at `key`, empty when absent; one that is not a list of strings is refused by its key."""
+    match document.get_optional[list[str]](key).map_err((error) => f"{manifest.0}: `{key}`: {error.message()}")?:
+        Some(values) => return Ok(values)
+        None => return Ok([])
 
 
 def has_glob(pattern: str) -> bool:

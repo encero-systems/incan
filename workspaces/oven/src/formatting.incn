@@ -238,7 +238,10 @@ def show_changes(files: list[str], toolchain: Toolchain) -> Result[i32, str]:
 
 
 def displayed(file: str) -> str:
-    """A file as `--diff` names it: relative to the working directory when it is below it."""
+    """
+    A file as `--diff` names it: relative to the working directory when it is below it, and as given when the working
+    directory cannot be read.
+    """
     match Path.cwd():
         Ok(here) =>
             prefix = here.0 + "/"

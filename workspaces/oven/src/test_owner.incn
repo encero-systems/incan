@@ -75,11 +75,10 @@ def owner_stop(binary: str, scratch: Path, store: Path) -> Result[str, str]:
     return Ok(str(RustString.from_utf8(stopped.stdout).map_err((error) => str(error))?))
 
 
-def absent(found: Result[Option[Connection], str]) -> bool:
-    """Whether an attempt to connect found no resident."""
-    match found:
-        Err(_) => return false
-        Ok(connected) => return connected is None
+def absent(found: Result[Option[Connection], str]) -> Result[bool, str]:
+    """Whether an attempt to connect found no resident; an attempt that failed fails the test with its cause."""
+    connected = found?
+    return Ok(connected is None)
 
 
 pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
@@ -113,7 +112,7 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
         mailbox=deep.joinpath("o.trace").0,
     )
     mut listener = listen(resident.socket, true)?
-    assert not absent(resident.attach())
+    assert not absent(resident.attach())?
     remove(Path(resident.socket))?
     hello_through_parent(scratch.path())?
     return Ok(None)

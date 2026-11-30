@@ -536,11 +536,11 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
         return Err(f"initial records run: status={outcome.status.code()} stderr={error}")
     if inject_failure:
         return Err("injected worker-residency failure")
-    initial_manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")
-    initial_record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")
+    initial_manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")?
+    initial_record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")?
     initial_records = compiler_records_read(observations)?
     initial_digests = link_input_digests(observations)?
-    initial_abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")
+    initial_abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")?
     if initial_abi_opens == 0:
         return Err("the initial build recorded no open of the Rust ABI index")
     write(source, "def main() -> None:\n    println(\"hullo\")\n")?
@@ -561,17 +561,17 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
     if not edited.status.success() or edited.stdout != b"hullo\x0a" or edited.stderr != b"":
         error = RustString.from_utf8(edited.stderr).map_err((decode_error) => str(decode_error))?
         return Err(f"edited records run: status={edited.status.code()} stderr={error}")
-    manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest") - initial_manifest_reads
+    manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")? - initial_manifest_reads
     if manifest_reads != 0:
         return Err(f"one-body edit reopened {manifest_reads} whole Loaf manifests")
-    record_reads = invocation_count(observations, "incan_frontend::read_compiler_records") - initial_record_reads
+    record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")? - initial_record_reads
     if record_reads > 6:
         return Err(f"one-body edit reconstructed {record_reads} compiler-record groups")
     records = compiler_records_read(observations)? - initial_records
     if records > 86:
         return Err(f"one-body edit opened {records} compiler records")
     # The resident compiler keeps the unchanged Rust ABI index it opened, so the edit opens none.
-    abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index") - initial_abi_opens
+    abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")? - initial_abi_opens
     if abi_opens != 0:
         return Err(f"one-body edit opened the unchanged Rust ABI index {abi_opens} times")
     processes = invocation_processes(observations, "incan_rustc_driver::compile_unit")?
@@ -593,8 +593,8 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
         if not Path(linker).name().startswith("incan-link"):
             return Err(f"a development link ran {linker} instead of the dedicated linker")
     # A trace splits each of the two links into preparing its inputs and running ld.
-    prepared = invocation_count(observations, "incan_rustc_driver::link_inputs")
-    ran = invocation_count(observations, "incan_rustc_driver::run_linker")
+    prepared = invocation_count(observations, "incan_rustc_driver::link_inputs")?
+    ran = invocation_count(observations, "incan_rustc_driver::run_linker")?
     if prepared < 2 or ran < 2:
         return Err(f"the two development links recorded {prepared} input preparations and {ran} linker runs")
     return Ok(None)
@@ -623,30 +623,23 @@ def engine_trace(directory: Path) -> Result[Path, str]:
     return Err("no trace file of the resident engine")
 
 
-def invocation_count(directory: Path, function: str) -> int:
-    """Count completed compiler invocation-span starts with the exact instrumented function name."""
+def invocation_count(directory: Path, function: str) -> Result[int, str]:
+    """
+    Count completed compiler invocation-span starts with the exact instrumented function name; a trace that cannot be
+    listed, read or parsed fails the count, as `compiler_records_read` fails it.
+    """
     mut count = 0
-    match directory.iterdir():
-        Err(_) => return count
-        Ok(entries) =>
-            for entry in entries:
-                if not entry.is_file():
-                    continue
-                match entry.read_text("utf-8", "strict"):
-                    Err(_) => continue
-                    Ok(text) =>
-                        for line in text.split("\n"):
-                            if line == "":
-                                continue
-                            match parse(line):
-                                Err(_) => continue
-                                Ok(document) =>
-                                    if (
-                                        json_text_is(document, "kind", "begin")
-                                        and json_text_is(document, "function", function)
-                                    ):
-                                        count += 1
-    return count
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if not entry.is_file():
+            continue
+        text = entry.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+        for line in text.split("\n"):
+            if line == "":
+                continue
+            document = parse(line).map_err((error) => f"trace {entry.0}: {error.message()}")?
+            if json_text_is(document, "kind", "begin") and json_text_is(document, "function", function):
+                count += 1
+    return Ok(count)
 
 
 def compiler_records_read(directory: Path) -> Result[int, str]:

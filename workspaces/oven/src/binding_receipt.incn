@@ -62,7 +62,7 @@ pub def binding_receipt(export: str, root: str, triple: str) -> Result[JsonValue
         elif kind == "declaration":
             owners[required_text(record, "id")?] = Owner(
                 name=required_text(record, "name")?,
-                visibility=text_or(record, "visibility", "private"),
+                visibility=text_or(record, "visibility", "private")?,
             )
         elif kind == "c_binding":
             bindings.append(record)
@@ -174,7 +174,7 @@ def receipt_calls(records: list[JsonValue], owners: Dict[str, Owner]) -> Result[
             owner = owner_of(string_value(declaration)?, owners).name
             fields["owner"] = JsonValue.object(
                 {"name": JsonValue.string(owner), "visibility": JsonValue.string(
-                    text_or(record, "owner_visibility", "private"),
+                    text_or(record, "owner_visibility", "private")?,
                 )},
             )
         keyed[f"{identity}\t{symbol}\t{owner}"] = JsonValue.object(fields)
@@ -223,11 +223,8 @@ def texts(record: JsonValue, key: str) -> Result[list[str], str]:
     return Ok(found)
 
 
-def text_or(record: JsonValue, key: str, fallback: str) -> str:
-    """A string field, or `fallback` when the record has none."""
+def text_or(record: JsonValue, key: str, fallback: str) -> Result[str, str]:
+    """A string field, or `fallback` when the record has none; a field that is not a string is refused by its key."""
     match record.get(key):
-        Some(value) =>
-            match value.expect_str():
-                Ok(text) => return text
-                Err(_) => return fallback
-        None => return fallback
+        Some(value) => return string_value(value).map_err((reason) => f"codegraph record `{key}`: {reason}")
+        None => return Ok(fallback)

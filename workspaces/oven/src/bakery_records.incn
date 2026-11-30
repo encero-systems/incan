@@ -118,22 +118,14 @@ pub def layout_fact_text(fact: Fact, provenance: str) -> Result[str, str]:
     return json_text(document)
 
 
-pub def decode_fact(value: bytes) -> Option[Fact]:
-    """A unit record, when `value` is one."""
+pub def decode_fact(value: bytes) -> Result[Fact, str]:
+    """A unit record, or why `value` is not one."""
     if value[:4] == b"CRMB":
-        match read_unit(value):
-            Ok(fact) => return Some(fact)
-            Err(_) => return None
+        return read_unit(value).map_err((reason) => f"unit record: {reason}")
     # Previously baked units and immutable library layouts retain their original snapshot.
-    match RustString.from_utf8(value):
-        Err(_) => return None
-        Ok(text) =>
-            match JsonValue.parse(str(text)):
-                Err(_) => return None
-                Ok(document) =>
-                    match fact_document(document):
-                        Ok(fact) => return Some(fact)
-                        Err(_) => return None
+    text = RustString.from_utf8(value).map_err((error) => f"unit record is not UTF-8: {error}")?
+    document = JsonValue.parse(str(text)).map_err((error) => f"unit record: {error.message()}")?
+    return fact_document(document).map_err((reason) => f"unit record: {reason}")
 
 
 def variants_description() -> Description:
@@ -168,10 +160,16 @@ pub def encode_unit_variants(variants: list[UnitVariant]) -> Result[bytes, str]:
 
 
 pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
-    """Read either an old unit fact or a canonical set of independently digest-pinned unit facts."""
-    if let Some(single) = decode_fact(value):
-        return Ok([UnitVariant(fact=single, encoded=value)])
-    fields = decode_graph_row(value, VARIANTS_ROW, variants_description(), 1).map_err((_) => "invalid unit record")?
+    """
+    Read either an old unit fact or a canonical set of independently digest-pinned unit facts; a value that is
+    neither names why it is not each.
+    """
+    single = match decode_fact(value):
+        Ok(fact) => return Ok([UnitVariant(fact=fact, encoded=value)])
+        Err(reason) => reason
+    fields = decode_graph_row(value, VARIANTS_ROW, variants_description(), 1).map_err(
+        (reason) => f"invalid unit record: {single}; as unit variants: {reason}",
+    )?
     records = items(fields[0].value)?
     if len(records) < 2:
         return Err("a unit variants record must contain at least two executable payloads")
@@ -183,9 +181,7 @@ pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
             Value.Binary(row) => row
             _ => return Err("invalid unit variant row")
 
-        fact = match decode_fact(encoded):
-            Some(found) => found
-            None => return Err("invalid unit variant fact")
+        fact = decode_fact(encoded).map_err((reason) => f"invalid unit variant fact: {reason}")?
 
         executable = match executable_member(fact):
             Some(found) => found

@@ -209,6 +209,7 @@ def dispatch(command: str, rest: list[str]) -> None:
                 if options.direct:
                     run(rest)
                     return
+            # Options that do not parse are reported by the records route below, which parses them again.
             Err(_) => pass
     if command == "trust":
         match trust_command(rest):
@@ -705,7 +706,8 @@ def prepared_lock_with_admission(command: str, options: Options, mut admission: 
 def warn_tolerated_entries(command: str, path: Path) -> None:
     """
     Warn once for each entry of the selected project's manifest that 0.5.1 accepted and this toolchain tolerates
-    without reading (`manifest_tolerance`): so does 0.6, but never silently.
+    without reading (`manifest_tolerance`): so does 0.6, but never silently. A manifest that cannot be read or that
+    intake refuses gets no warnings here: the command itself reads it next and reports why.
     """
     mut root = project_root_of(path)
     if path.is_dir() and path.joinpath("loaf.toml").is_file():
@@ -835,6 +837,7 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
     mut here = root
     match Path.cwd():
         Ok(directory) => here = directory
+        # Only how reports name modules depends on it: without a readable working directory they name them from `root`.
         Err(_) => pass
     mut collected = Collected()
     mut found: list[list[TestCase]] = []

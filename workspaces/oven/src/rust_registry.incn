@@ -143,6 +143,7 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
             match resolved_lock_text(reader, lock_path(root).0):
                 Some(text) => return Ok(Some(read_lock_text(text, path.0)?))
                 None => pass
+        # A root that does not resolve was never reconciled in memory; its lock file, if any, is read below.
         Err(_) => pass
     if not path.is_file():
         return Ok(None)
