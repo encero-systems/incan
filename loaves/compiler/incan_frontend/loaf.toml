@@ -36,3 +36,4 @@ type = "lib"
 [envs.test.dependencies]
 tempfile = { loaf = "crates-io/tempfile", version = "3" }
 incan_lowering = { loaf = "incan_lowering", path = "../incan_lowering" }
+incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../incan_mir_plan_native" }

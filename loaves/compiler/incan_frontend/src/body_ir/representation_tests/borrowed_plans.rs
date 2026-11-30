@@ -64,6 +64,11 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
 
 /// Check, build and lower one library module, returning each named function's rendered locals and plan.
 fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    Ok(rendered(&lowered(source)?))
+}
+
+/// Check, build and lower one library module into its unit plan.
+fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let module = body_ir_module(source)?;
     let inputs = incan_lowering::SourceInputs {
         sources: vec![source.to_owned()],
@@ -85,8 +90,12 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
             return Err(format!("needs runtime {requirements:?}").into());
         }
     };
-    Ok(plan
-        .functions
+    Ok(plan)
+}
+
+/// Each function's rendered locals and plan, by name.
+fn rendered(plan: &incan_lowering::Plan) -> BTreeMap<String, String> {
+    plan.functions
         .iter()
         .map(|function| {
             (
@@ -94,7 +103,7 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
                 format!("{:?} {:?}", function.locals, function.blocks),
             )
         })
-        .collect())
+        .collect()
 }
 
 /// The rendered plan of the function named `name`.
@@ -593,7 +602,8 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
         total += failed.map_err((error) => marked(error, fields[at].shape.identity))?
     return Ok(total)
 "#;
-    let plans = planned(source)?;
+    let unit = lowered(source)?;
+    let plans = rendered(&unit);
     let copied = [
         "concat", "prefixed", "nested", "largest", "smallest", "pairs", "zipped", "ordered", "total",
     ];
@@ -611,5 +621,11 @@ def described(fields: list[Field], code: int) -> Result[int, int]:
         .iter()
         .find(|(name, _)| name.starts_with("__incan_closure_described"))
         .ok_or("missing the closure that captures the slice")?;
+    // Every frame keeps its plan product, so an edit elsewhere restores it instead of lowering it again; the slice
+    // routes' `[]::len` and `[]::to_vec` are recorded under Rust's own identity.
+    for function in &unit.functions {
+        incan_mir_plan_native::product_nominals(function, &[], &[])
+            .map_err(|error| format!("{}: {error}", function.name))?;
+    }
     Ok(())
 }

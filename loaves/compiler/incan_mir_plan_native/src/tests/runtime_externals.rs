@@ -17,7 +17,7 @@ use crate::records::codec::{encode_record_plan, restore_record_plan};
 use crate::records::function::{
     decode_product, decode_runtime, encode_product, encode_runtime, place_product_record, product_nominals,
 };
-use crate::types::{PlanType, source_span};
+use crate::types::{ListLeaf, PlanType, source_span};
 
 /// Round-trip runtime, package function and method calls, and refuse uncertified external identities.
 #[test]
@@ -270,8 +270,10 @@ fn product_keeps_a_rust_constant() -> Result<(), String> {
     Ok(())
 }
 
-/// A primitive receiver's method, such as `f64::powf` or `i64::pow`, is Rust's own item and not a crate named `f64`:
-/// a product calling one restores in a unit that links no crate for it, and a unit's runtime inventory keeps it.
+/// A primitive receiver's method, such as `f64::powf`, `i64::pow` or a slice's `[]::len`, is Rust's own item and not a
+/// crate named `f64`: a product calling one restores in a unit that links no crate for it, and a unit's runtime
+/// inventory keeps it. A read-only list input lent as a slice reads its length and copies through `[]::len` and
+/// `[]::to_vec`, so without an identity for them no such frame could keep its product.
 #[test]
 fn a_primitive_method_is_rusts_own_item() -> Result<(), String> {
     let span = source_span("numbers.incn", 3, 5);
@@ -316,6 +318,18 @@ fn a_primitive_method_is_rusts_own_item() -> Result<(), String> {
             path: "i64::pow".to_owned(),
             parameters: vec![PlanType::Int, PlanType::U32],
             return_type: PlanType::Int,
+            ..powf.clone()
+        },
+        ExternalFunction {
+            path: "[]::len".to_owned(),
+            parameters: vec![PlanType::SliceRef(vec![PlanType::Int])],
+            return_type: PlanType::Int,
+            ..powf.clone()
+        },
+        ExternalFunction {
+            path: "[]::to_vec".to_owned(),
+            parameters: vec![PlanType::SliceRef(vec![PlanType::Int])],
+            return_type: PlanType::List(ListLeaf::Int, 1),
             ..powf
         },
     ];
