@@ -13,6 +13,7 @@ use crate::lists::{is_list, list_element, list_shape};
 use crate::model_lists::structural_prefix;
 use crate::models::field_step_type;
 use crate::plan_indices::table_position;
+use crate::slice_inputs::{slice_element, slice_list_type};
 
 /// Whether a local place selects a collection element or text slice rather than storage a native place can name.
 ///
@@ -28,6 +29,7 @@ pub fn is_element_place(builder: &Builder, source: &SourcePlace) -> Result<bool,
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
     if is_list(root)
         || is_collection(root)
+        || slice_element(root).is_some()
         || matches!(
             root,
             PlanType::String
@@ -105,6 +107,9 @@ fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Re
                 }
                 _ => {}
             }
+            if let Some(element) = slice_element(&source) {
+                return Ok(element);
+            }
             if let Some((leaf, depth)) = list_shape(&source) {
                 return Ok(list_element(&leaf, depth));
             }
@@ -118,6 +123,9 @@ fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Re
             }
             if source == PlanType::FrozenBytes {
                 return Ok(PlanType::List(ListLeaf::U8, 1));
+            }
+            if let Some(element) = slice_element(&source) {
+                return slice_list_type(&element);
             }
             return match list_shape(&source) {
                 Some((leaf, depth)) => Ok(PlanType::List(leaf, depth)),

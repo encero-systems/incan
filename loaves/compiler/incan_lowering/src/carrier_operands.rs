@@ -38,6 +38,7 @@ use crate::options::{assign_carrier, clone_tuple_operand, variant_condition};
 use crate::patterns::{carrier_pattern_slot, carrier_payload_types, pattern_binds};
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{frozen_operand, typed_carrier_operand};
+use crate::slice_inputs::vector_input_item;
 use crate::static_storage::snapshot_owns;
 use crate::text_plan::{clone_text_reference, owned_slice_text};
 use crate::tuples::{tuple_fields, tuple_has_owners};
@@ -143,6 +144,8 @@ pub fn boundary_plan_operand(
     match target {
         PlanType::Closure(signature) => return owned_callable_value(builder, value, signature, span),
         PlanType::FunctionPointer(_) => {
+            // An item whose frame lends slices reaches a vector-lending pointer through its forwarder.
+            let value = vector_input_item(builder, value, target, span)?;
             let source = value_type(builder, &value)?;
             let context = format!("value boundary in {}", builder.name);
             let (ty, operation) = function_assignment(target, &source, value, true, &context)?;

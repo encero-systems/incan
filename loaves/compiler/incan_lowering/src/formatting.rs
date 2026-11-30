@@ -22,6 +22,7 @@ use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
 use crate::plan_indices::{plan_index, table_position};
+use crate::slice_inputs::slice_element;
 use crate::text_plan::{
     clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
 };
@@ -184,7 +185,8 @@ fn display_value_operand(
         }
         let place = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &place);
-        if is_list(&ty) || is_collection(&ty) {
+        // A lent slice displays a copy of its elements, as a lent vector does.
+        if is_list(&ty) || is_collection(&ty) || slice_element(&ty).is_some() {
             let operand = value_operand(builder, value, span)?;
             return display_plan_value(builder, operand, span, type_parameter);
         }

@@ -37,6 +37,7 @@ use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape,
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
+use crate::slice_inputs::vector_input_item;
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable, lower_statement, return_operand};
 use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
@@ -45,7 +46,8 @@ use crate::type_parameters::merge_instance_requests;
 
 /// Store a Copy callable with its retained item type or the source-required function-pointer coercion.
 ///
-/// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment.
+/// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment. A pointer
+/// binding receives an item whose frame lends slices through that item's vector-input forwarder.
 pub fn assign_callable(
     builder: &mut Builder,
     target: Place,
@@ -56,8 +58,13 @@ pub fn assign_callable(
     if target.projection != Projection::Whole {
         return Err("unsupported Body IR projected callable assignment".into());
     }
-    let source = value_type(builder, &value)?;
     let declared = place_type(&builder.locals, &target);
+    let value = if pointer_storage {
+        vector_input_item(builder, value, &declared, span)?
+    } else {
+        value
+    };
+    let source = value_type(builder, &value)?;
     if let PlanType::Closure(signature) = &declared {
         // A closure holding borrowed captures keeps its borrowing object in the binding.
         if matches!(&source, PlanType::BorrowingClosure(held) | PlanType::ExclusiveClosure(held) if held == signature) {

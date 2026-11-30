@@ -353,13 +353,14 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     }
 }
 
-/// Select a shared reference to borrowed text, a collection, a model, an enum, a tuple or a scalar.
+/// Select a shared reference to borrowed text, a collection, a lent slice, a model, an enum, a tuple or a scalar.
 pub fn reference_capture(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::StringRef
             | PlanType::StrRef
             | PlanType::ListRef(..)
+            | PlanType::SliceRef(_)
             | PlanType::SetRef(_)
             | PlanType::DictRef(..)
             | PlanType::ModelRef(..)

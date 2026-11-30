@@ -43,6 +43,7 @@ use crate::sequence_builtins::{
     argument_type, lower_join_helper, lower_list_concat, lower_list_repeat, lower_sequence_builtin, lower_split_helper,
     lower_truth_builtin, source_operand_type, text_argument,
 };
+use crate::slice_inputs::require_viewed_list_shape;
 use crate::strings::text_helper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::text_plan::{format_parts, owned_literal};
@@ -576,7 +577,7 @@ fn lower_extrema_builtin(
         return Err("unsupported Body IR extrema builtin arity".into());
     }
     let source_type = argument_type(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_list_shape(&source_type, "unsupported Body IR extrema builtin type")?;
+    let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR extrema builtin type")?;
     if depth != 1 {
         return Err("unsupported Body IR nested extrema list".into());
     }
@@ -768,7 +769,8 @@ fn lower_enumerate_builtin(
     } else if byte_source {
         PlanType::Int
     } else {
-        let (leaf, depth) = require_list_shape(&source_type, "unsupported Body IR enumerate non-list or text source")?;
+        let (leaf, depth) =
+            require_viewed_list_shape(&source_type, "unsupported Body IR enumerate non-list or text source")?;
         list_element(&leaf, depth)
     };
     let element = enumerated_element(&element_type)?;
@@ -803,7 +805,7 @@ fn lower_enumerate_builtin(
         return Ok(());
     }
     let receiver = shared_receiver_place(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_list_shape(&source_type, "unsupported Body IR enumerate source layout")?;
+    let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR enumerate source layout")?;
     let reference = list_borrow(builder, receiver, false, span)?;
     let parameters = vec![PlanType::ListRef(leaf, depth)];
     list_call(

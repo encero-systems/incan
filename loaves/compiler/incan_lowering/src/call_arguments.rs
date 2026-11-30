@@ -1,11 +1,11 @@
 //! Call argument storage: the parameter representation each frame slot holds and each call materializes.
 
 use incan_mir_plan_native::{Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
-use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, Constant as SourceConstant,
-    Operand as SourceOperand, OwnershipFact, PlaceElem, PlaceOperand,
+    ArgumentBinding, ArgumentElement, Body, BoundArgument, CallableParam, CallableParamDefault,
+    Constant as SourceConstant, Operand as SourceOperand, OwnershipFact, PlaceElem, PlaceOperand,
 };
+use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess, IncanType};
 
 use crate::builtin_calls::coerce_numeric_operand;
 use crate::callable_values::callable_argument;
@@ -34,6 +34,7 @@ use crate::lists::{is_list, is_mutable_list_reference};
 use crate::mutable_parameters::mutable_argument;
 use crate::numerics::numeric_carrier;
 use crate::operand_borrows::{borrow_scalar_operand, borrow_slice_operand, borrow_str_operand, borrow_text_operand};
+use crate::slice_inputs::{read_only_list_slot, slice_element, vector_input_item};
 use crate::statements::is_nominal_type;
 use crate::text_plan::owned_literal;
 use crate::validation_errors::validation_error_reference;
@@ -44,8 +45,58 @@ use crate::validation_errors::validation_error_reference;
 /// generator never captures a borrow of a caller's list snapshot. Explicit inputs select their checked access first;
 /// deferred producers still refuse that contract until retained dependencies are represented. Inferred shared access
 /// arrives at a type with a shared executable form for a private callable, and at any read-only type for a published
-/// callable, as on the base; lowering lends both through the same carriers.
+/// callable, as on the base; lowering lends both through the same carriers. An immutable list input of a synchronous
+/// frame is then lent as a slice of the caller's list (`read_only_list_slot`).
 pub fn stored_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
+    let stored = lent_parameter_type(body, parameter, ty)?;
+    if lends_list_slice(body, parameter) {
+        return Ok(read_only_list_slot(stored));
+    }
+    Ok(stored)
+}
+
+/// Whether an immutable list in this slot is lent as a slice: a required, ordinary input of a synchronous frame
+/// whose source names no exclusive or owned access and that the result cannot borrow from. A future keeps the vector
+/// reference its captured frame holds, a default keeps the vector it materializes for the call, and an input the result
+/// may borrow keeps the caller's vector, since a construct without a slice route reads a copy the result cannot
+/// outlive.
+pub fn lends_list_slice(body: &Body, parameter: &CallableParam) -> bool {
+    !body.is_async
+        && !body.is_generator()
+        && !parameter.mutable
+        && !parameter.native_owned
+        && parameter.kind == IncanCallableParamKind::Normal
+        && matches!(parameter.default, CallableParamDefault::Required)
+        && matches!(
+            parameter.input_access,
+            IncanInputAccess::Inferred | IncanInputAccess::InferredShared | IncanInputAccess::Shared
+        )
+        && !result_may_borrow(body, parameter)
+}
+
+/// Whether the body's result may borrow from `parameter`: a returned view names its source, and a result that holds a
+/// reference borrows from the frame's reference inputs, as Rust's lifetime elision ties it to them.
+fn result_may_borrow(body: &Body, parameter: &CallableParam) -> bool {
+    let viewed = body
+        .returned_view
+        .as_ref()
+        .and_then(|view| body.params.get(view.slot))
+        .is_some_and(|source| source.local == parameter.local);
+    viewed || holds_reference(&body.return_type)
+}
+
+/// Whether `ty` holds a shared or exclusive reference, directly or inside a type argument or tuple element.
+fn holds_reference(ty: &IncanType) -> bool {
+    match ty {
+        IncanType::Ref(_) | IncanType::RefMut(_) => true,
+        IncanType::Generic { args, .. } => args.iter().any(holds_reference),
+        IncanType::Tuple(elements) => elements.iter().any(holds_reference),
+        _ => false,
+    }
+}
+
+/// The slot's storage before slice lending: a deferred producer's owned value, or the checked input access.
+fn lent_parameter_type(body: &Body, parameter: &CallableParam, ty: PlanType) -> Result<PlanType, String> {
     if parameter.input_access != IncanInputAccess::Inferred {
         if body.is_generator() {
             return Err("unsupported Body IR explicit input access in a deferred producer".into());
@@ -317,7 +368,8 @@ pub fn call_argument_operand(
     function_argument(builder, ty, coerced, span)
 }
 
-/// Reify an item passed into a function-pointer signature without changing its inferred binding type.
+/// Reify an item passed into a function-pointer signature without changing its inferred binding type. An item whose
+/// frame lends slices where the pointer lends vectors is reified through its vector-input forwarder.
 pub fn function_argument(
     builder: &mut Builder,
     ty: &PlanType,
@@ -327,6 +379,7 @@ pub fn function_argument(
     let PlanType::FunctionPointer(_) = ty else {
         return Ok(value);
     };
+    let value = vector_input_item(builder, value, ty, span)?;
     let source = value_type(builder, &value)?;
     let context = format!("call argument in {}", builder.name);
     let (_, operation) = function_assignment(ty, &source, value.clone(), true, &context)?;
@@ -401,6 +454,17 @@ fn explicit_argument_operand(
 ) -> Result<Operand, String> {
     if access == IncanInputAccess::InferredShared {
         return inferred_shared_argument(builder, value, ty, span);
+    }
+    // A shared list input is lent as a slice of the borrowed list, which reborrows the same elements.
+    if let Some(element) = slice_element(ty)
+        && access == IncanInputAccess::Shared
+    {
+        if let SourceOperand::Place(read) = value
+            && read.fact != OwnershipFact::Borrow
+        {
+            return Err("unsupported Body IR explicit argument without its checked borrow fact".into());
+        }
+        return borrow_slice_operand(builder, value, std::slice::from_ref(&element), false, span);
     }
     match value {
         SourceOperand::Place(read) => {

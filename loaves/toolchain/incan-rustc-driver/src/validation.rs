@@ -562,3 +562,7 @@ fn span(source: &SourceSpan) -> Result<(), PlanError> {
 #[cfg(test)]
 #[path = "validation/scalar_inputs_tests.rs"]
 mod scalar_inputs_tests;
+
+#[cfg(test)]
+#[path = "validation/slice_inputs_tests.rs"]
+mod slice_inputs_tests;

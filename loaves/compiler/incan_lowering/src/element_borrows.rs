@@ -27,6 +27,7 @@ use crate::model_lists::{prefix_place, structural_prefix};
 use crate::models::field_steps;
 use crate::operand_borrows::list_slice_view;
 use crate::plan_indices::{plan_index, table_position};
+use crate::slice_inputs::{slice_element, slice_element_place, slice_view};
 use crate::tuples::is_tuple_type;
 
 /// Reach a checked shared list element loan without copying its owner or requiring Clone.
@@ -67,10 +68,11 @@ fn is_shared_list_path(builder: &Builder, source: &SourcePlace) -> Result<bool, 
         match projection {
             PlaceElem::Index(_) => {
                 let ty = element_prefix_type(builder, source, position)?;
-                if !is_list(&ty) && !is_tuple_type(&ty) {
+                let listed = is_list(&ty) || slice_element(&ty).is_some();
+                if !listed && !is_tuple_type(&ty) {
                     return Ok(false);
                 }
-                indexed = indexed || is_list(&ty);
+                indexed = indexed || listed;
             }
             PlaceElem::Slice { .. } => return Ok(false),
             _ => {}
@@ -86,6 +88,10 @@ pub fn shared_list_element(
     index: Operand,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    // A lent slice is already the view the accessor reads.
+    if let Some((view, element)) = slice_view(builder, &container, span) {
+        return slice_element_place(builder, view, &element, index, span);
+    }
     let (leaf, depth) = require_list_shape(&place_type(&builder.locals, &container), "invalid shared list loan")?;
     let element = list_element(&leaf, depth);
     let reference = shared_receiver_type(element.clone())?;
@@ -338,7 +344,7 @@ fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, Strin
         return Err("unsupported Body IR mutable borrow of a static element".into());
     };
     let root = &builder.locals[table_position(builder.plan_local(local))].ty;
-    if is_list(root) || is_collection(root) {
+    if is_list(root) || is_collection(root) || slice_element(root).is_some() {
         return Ok(0);
     }
     // RFC 164: what an exclusive borrow local borrows is reborrowed through its dereference, as a structural step.

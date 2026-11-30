@@ -157,6 +157,7 @@ mod sdk_generic_callables;
 mod sequence_builtins;
 mod shared_callables;
 mod signature_lifetimes;
+mod slice_inputs;
 mod statements;
 mod static_guards;
 mod static_link_exports;

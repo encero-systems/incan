@@ -96,12 +96,14 @@ use crate::body_ir::{
 /// their typed operation, so older owners with by-value parameter frames cannot be reused under this ABI.
 /// Version 57 lends the eligible immutable parameters of published callables by the same inference, so a published
 /// signature built under version 56 may pass by value what this one lends.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 57;
+/// Version 58 lends an immutable list parameter of a synchronous frame as a slice of the caller's list, so a published
+/// signature built under version 57 takes a reference to a vector where this one takes a slice.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 58;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
 /// views, conditional profiles or the component carrying a view.
-const OLDEST_SUPPORTED_VERSION: u32 = 57;
+const OLDEST_SUPPORTED_VERSION: u32 = 58;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]

@@ -796,11 +796,16 @@ pub fn clone_tuple_operand(builder: &mut Builder, value: Place, span: &SourceSpa
             operands.push(carrier_payload_value(builder, field, span)?);
         }
     }
-    let result = temporary(builder, ty.clone(), span);
+    // A tuple read through a shared or exclusive reference clones into the owned tuple it names.
+    let owned_type = match ty {
+        PlanType::TupleRef(elements) | PlanType::TupleMutRef(elements) => PlanType::Tuple(elements),
+        other => other,
+    };
+    let result = temporary(builder, owned_type.clone(), span);
     let operation = RvalueKind::Tuple(operands);
     track_rvalue_moves(builder, &operation);
     builder.emit(plan_assign(result.clone(), operation, span));
-    let owned = tuple_has_owners(&ty);
+    let owned = tuple_has_owners(&owned_type);
     if owned {
         builder.owned.push(result.local);
     }

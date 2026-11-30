@@ -37,6 +37,7 @@ use crate::options::carrier_layout;
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
+use crate::slice_inputs::{slice_equality, slice_view};
 use crate::statements::is_text_or_nominal;
 use crate::strings::emit_text_helper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -645,6 +646,10 @@ fn collection_equality(
     }
     let left_place = comparison_collection_place(builder, left, span)?;
     let right_place = comparison_collection_place(builder, right, span)?;
+    // A lent slice compares its elements in place, and a vector beside it compares through its slice view.
+    if slice_view(builder, &left_place, span).is_some() || slice_view(builder, &right_place, span).is_some() {
+        return Ok(Some(slice_equality(builder, left_place, right_place, unequal, span)?));
+    }
     let references = vec![
         list_borrow(builder, left_place, false, span)?,
         list_borrow(builder, right_place, false, span)?,

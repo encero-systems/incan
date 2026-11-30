@@ -29,6 +29,7 @@ use crate::numerics::{numeric_carrier, numeric_constant};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
 use crate::plan_indices::{plan_index, table_position};
 use crate::scalar_reads::scalar_storage_place;
+use crate::slice_inputs::{slice_snapshot, slice_view};
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::text_plan::{clone_text, owned_literal};
@@ -372,6 +373,9 @@ fn owned_target_read(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
+    if let Some((view, element)) = slice_view(builder, &target, span) {
+        return slice_read(builder, view, &element, fact, span);
+    }
     let selected = place_type(&builder.locals, &target);
     let holder = builder.locals[table_position(target.local)].ty.clone();
     match fact {
@@ -431,6 +435,27 @@ fn owned_target_read(
         OwnershipFact::Borrow => borrowed_target_read(builder, target, selected, &holder, span),
         OwnershipFact::MutBorrow => Err("unsupported Body IR ownership MutBorrow".into()),
         OwnershipFact::Unknown => Err("unsupported Body IR ownership Unknown".into()),
+    }
+}
+
+/// Read a lent slice: a borrow or a copy of the loan reads the view itself, as either read of a lent vector reads its
+/// reference, and an owned use, a move of the input or a clone, reads a copy of its elements, the value a by-value
+/// list input carries.
+fn slice_read(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    fact: OwnershipFact,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    match fact {
+        OwnershipFact::Borrow | OwnershipFact::Copy => Ok(view),
+        OwnershipFact::Move | OwnershipFact::Clone => {
+            Ok(read_place(slice_snapshot(builder, view, element, span)?, true, span))
+        }
+        _ => Err(format!(
+            "unsupported Body IR shared list parameter read with ownership {fact:?}"
+        )),
     }
 }
 

@@ -211,7 +211,8 @@ fn borrowed_results_reached_from_their_source_plan_as_native_results() -> Result
     Ok(())
 }
 
-/// An owned `mut` local is lent to an exclusive parameter, and a local borrow takes a reference to its value.
+/// An owned `mut` local is lent to an exclusive parameter, and a local borrow takes a reference to its value. A local
+/// borrow of an element of a read-only list parameter is the reference the slice's element accessor returns.
 #[test]
 fn owned_values_are_lent_to_borrows() -> Result<(), Box<dyn std::error::Error>> {
     let template = "model Counter:\n    value: int\n\ndef bump(mut c: {borrow_mut:Counter}) -> None:\n    c.value = c.value + 1\n\ndef lend() -> int:\n    mut c = Counter(value=1)\n    bump(c)\n    return c.value\n\ndef first(items: list[int]) -> int:\n    head: {borrow:int} = items[0]\n    return head + 1\n\ndef alias(mut value: int) -> int:\n    mut view: {borrow_mut:int} = value\n    view = 7\n    return value\n";
@@ -223,7 +224,7 @@ fn owned_values_are_lent_to_borrows() -> Result<(), Box<dyn std::error::Error>> 
             function(&plans, "lend")?
         );
         assert!(
-            function(&plans, "first")?.contains("Borrow("),
+            function(&plans, "first")?.contains("collections::list_get"),
             "{}",
             function(&plans, "first")?
         );
@@ -409,5 +410,204 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
         let plan = function(&plans, "prefixed")?;
         assert!(!plan.contains("nsupported"), "{plan}");
     }
+    Ok(())
+}
+
+/// A read-only list parameter, inferred or `Borrowed`, is lent as a slice of its caller's list. Length, indexing, a
+/// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, and lending the
+/// slice on to another slice input read it in place; returning, storing or cloning it copies its elements. A caller
+/// lends an owned list, a list field and a stored list element through their slice views. A `mut` list and a byte
+/// string keep their vector reference.
+#[test]
+fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+model Point:
+    x: int
+
+model Bag:
+    items: list[int]
+
+def size(values: list[int]) -> int:
+    return len(values)
+
+def at(values: list[int], index: int) -> int:
+    return values[index]
+
+def first_x(points: list[Point]) -> int:
+    return points[0].x
+
+def total(values: list[int]) -> int:
+    mut sum = 0
+    for value in values:
+        sum += value
+    return sum
+
+def doubled(values: list[int]) -> list[int]:
+    return [value * 2 for value in values]
+
+def has(values: list[int]) -> bool:
+    return 3 in values
+
+def counted(values: list[int]) -> int:
+    return values.count(3) + values.index(3)
+
+def same(values: list[int], others: list[int]) -> bool:
+    return values == others
+
+def joined(names: list[str]) -> str:
+    return ", ".join(names)
+
+def peek(values: Borrowed[list[int]]) -> int:
+    return len(values)
+
+def forward(values: list[int]) -> int:
+    return size(values) + peek(values)
+
+def keep(values: list[int]) -> list[int]:
+    return values
+
+def copied(values: list[int]) -> list[int]:
+    return values.clone()
+
+def packed(values: list[int]) -> Bag:
+    return Bag(items=values)
+
+def lend(bag: Bag, rows: list[list[int]]) -> int:
+    items = [1, 2, 3]
+    return size(items) + size(bag.items) + size(rows[0])
+
+def grow(mut values: list[int]) -> None:
+    values.append(1)
+
+def measure(data: bytes) -> int:
+    return len(data)
+"#;
+    let plans = planned(source)?;
+    let in_place = [
+        "size", "at", "first_x", "total", "doubled", "has", "counted", "same", "joined", "peek", "forward",
+    ];
+    for name in in_place {
+        let plan = function(&plans, name)?;
+        assert!(plan.contains("Local(ty=SliceRef(["), "{name}: {plan}");
+        assert!(
+            !plan.contains("[]::to_vec") && !plan.contains("nsupported"),
+            "{name}: {plan}"
+        );
+    }
+    assert!(!function(&plans, "forward")?.contains("AsRef"));
+    for name in ["keep", "copied", "packed"] {
+        let plan = function(&plans, name)?;
+        assert!(
+            plan.contains("Local(ty=SliceRef([Int])") && plan.contains("[]::to_vec"),
+            "{name}: {plan}"
+        );
+    }
+    let lend = function(&plans, "lend")?;
+    assert_eq!(lend.matches("core::convert::AsRef::as_ref").count(), 3, "{lend}");
+    assert!(!lend.contains("[]::to_vec") && !lend.contains("clone_list"), "{lend}");
+    let grow = function(&plans, "grow")?;
+    assert!(
+        grow.contains("ListMutRef(Int, 1)") && !grow.contains("SliceRef"),
+        "{grow}"
+    );
+    let measure = function(&plans, "measure")?;
+    assert!(
+        measure.contains("ListRef(U8, 1)") && !measure.contains("SliceRef"),
+        "{measure}"
+    );
+    Ok(())
+}
+
+/// A callable value keeps its vector inputs: a decorator receives a function whose frame lends a slice through a
+/// forwarder that lends each vector's slice view, and the decorated frame itself still lends a slice.
+#[test]
+fn slice_lending_items_reach_vector_pointers_through_forwarders() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def logged(f: (list[int]) -> int) -> (list[int]) -> int:\n    return f\n\n@logged\ndef size(values: list[int]) -> int:\n    return len(values)\n";
+    let plans = planned(source)?;
+    let (_, forwarder) = plans
+        .iter()
+        .find(|(name, _)| name.starts_with("__incan_vector_inputs_"))
+        .ok_or("missing vector-input forwarder")?;
+    assert!(forwarder.contains("Local(ty=ListRef(Int, 1)"), "{forwarder}");
+    assert!(forwarder.contains("core::convert::AsRef::as_ref"), "{forwarder}");
+    assert!(forwarder.contains("Planned(\"size__incan_original\")"), "{forwarder}");
+    let original = function(&plans, "size__incan_original")?;
+    assert!(original.contains("Local(ty=SliceRef([Int])"), "{original}");
+    Ok(())
+}
+
+/// A list construct without a slice route reads a lent slice through a copy taken at that construct: concatenation,
+/// `min` and `max`, `enumerate`, `zip`, `sum` and `sorted`. `bool` measures the slice in place, and a closure captures
+/// the slice it reads.
+#[test]
+fn slice_inputs_reach_list_constructs_without_a_slice_route() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+def concat(values: list[int], others: list[int]) -> list[int]:
+    return values + others
+
+def prefixed(values: list[int]) -> list[int]:
+    return [1] + values
+
+def nested(rows: list[list[int]], values: list[int]) -> list[int]:
+    return rows[0] + values
+
+def largest(values: list[int]) -> int:
+    return max(values)
+
+def smallest(values: list[int]) -> int:
+    return min(values)
+
+def pairs(values: list[int]) -> int:
+    return len(enumerate(values))
+
+def zipped(values: list[int], others: list[int]) -> int:
+    mut total = 0
+    for pair in zip(values, others):
+        total += pair[0]
+    return total
+
+def ordered(values: list[int]) -> list[int]:
+    return sorted(values)
+
+def total(values: list[int]) -> int:
+    return sum(values)
+
+def truth(values: list[int]) -> bool:
+    return bool(values)
+
+model Shape:
+    identity: bytes
+
+model Field:
+    shape: Shape
+
+def marked(error: int, member: bytes) -> int:
+    return error + len(member)
+
+def described(fields: list[Field], code: int) -> Result[int, int]:
+    mut total = 0
+    for at in range(len(fields)):
+        failed: Result[int, int] = Err(code)
+        total += failed.map_err((error) => marked(error, fields[at].shape.identity))?
+    return Ok(total)
+"#;
+    let plans = planned(source)?;
+    let copied = [
+        "concat", "prefixed", "nested", "largest", "smallest", "pairs", "zipped", "ordered", "total",
+    ];
+    for name in copied {
+        let plan = function(&plans, name)?;
+        assert!(
+            plan.contains("Local(ty=SliceRef([") && plan.contains("[]::to_vec"),
+            "{name}: {plan}"
+        );
+    }
+    let truth = function(&plans, "truth")?;
+    assert!(truth.contains("[]::len") && !truth.contains("[]::to_vec"), "{truth}");
+    // A closure in a loop borrows a field of the slice's element, as a capture of a lent vector did.
+    plans
+        .iter()
+        .find(|(name, _)| name.starts_with("__incan_closure_described"))
+        .ok_or("missing the closure that captures the slice")?;
     Ok(())
 }
