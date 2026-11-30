@@ -293,7 +293,8 @@ mod tests {
 
     #[test]
     fn referenced_dictionaries_preserve_budgets_refusals_and_row_validation() -> Result<(), String> {
-        let notation = serde_json::from_str(EMPTY_DESCRIPTION).map_err(|error| error.to_string())?;
+        let notation = serde_json::from_str(EMPTY_DESCRIPTION)
+            .map_err(|error| format!("cannot parse the empty description fixture: {error}"))?;
         let description = rows::notation(&notation).ok_or("description")?;
         let mut encoded = Vec::new();
         let mut budget = Budget::new(u64::MAX, u64::MAX, u64::MAX);

@@ -87,10 +87,11 @@ def read_unit(encoded: bytes) -> Result[Fact, str]:
     mut files: list[FactFile] = []
     for entry in items(fields[0].value)?:
         parts = tuple_items(entry, 4)?
+        member_path = text(parts[0])?
         program = match parts[3]:
             Value.Boolean(flag) => flag
-            _ => return Err("invalid bakery member mode")
-        files.append(FactFile(path=text(parts[0])?, digest=text(parts[1])?, size=number(parts[2])?, program=program))
+            _ => return Err(f"invalid bakery member mode for {member_path}")
+        files.append(FactFile(path=member_path, digest=text(parts[1])?, size=number(parts[2])?, program=program))
     mut reaches: list[str] = []
     for member in items(fields[5].value)?:
         reaches.append(text(member)?)
@@ -179,9 +180,9 @@ pub def decode_unit_variants(value: bytes) -> Result[list[UnitVariant], str]:
     for item in records:
         encoded = match item:
             Value.Binary(row) => row
-            _ => return Err("invalid unit variant row")
+            _ => return Err(f"invalid unit variant row {len(variants)}")
 
-        fact = decode_fact(encoded).map_err((reason) => f"invalid unit variant fact: {reason}")?
+        fact = decode_fact(encoded).map_err((reason) => f"invalid unit variant fact {len(variants)}: {reason}")?
 
         executable = match executable_member(fact):
             Some(found) => found

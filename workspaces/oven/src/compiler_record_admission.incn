@@ -106,10 +106,10 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
         revision = required_text(item, "revision")?
         object = required_text(item, "object")?
         if key == "" or key in seen or len(revision) != 64 or object != f"objects/{revision}":
-            return Err("invalid legacy compiler record export membership")
+            return Err(f"invalid legacy compiler record export membership {key} in {directory.0}")
         for digit in revision:
             if digit not in "0123456789abcdef":
-                return Err("invalid legacy compiler record export revision")
+                return Err(f"invalid legacy compiler record export revision {revision} for {key}")
         members.append(CompilerExportMember(key=key, revision=revision))
         seen.add(key)
     return Ok(members)
@@ -167,7 +167,7 @@ pub def installed_records(
                 _ = admit(store, transport, pin.digest, compiler_record_profile()).map_err((error) => error.message())?
             return Ok(pin)
         if pin.directory != "":
-            return Err("missing sealed manifest for the shipped compiler directory")
+            return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")
     return convert(driver, installation, installation, typed)
 
 

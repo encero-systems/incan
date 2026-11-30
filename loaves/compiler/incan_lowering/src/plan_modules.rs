@@ -18,6 +18,7 @@ use incan_mir_plan_native::{
 
 use sha2::{Digest, Sha256};
 
+use crate::file_access;
 use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
 
@@ -544,7 +545,7 @@ pub(crate) fn report_admitted(
             let path = private.join(format!("{basename}{suffix}"));
             for stale in [placement_path(&path), path, root.join(format!("{basename}{suffix}"))] {
                 if stale.is_file() {
-                    std::fs::remove_file(&stale).map_err(|error| error.to_string())?;
+                    file_access::remove_file(&stale)?;
                 }
             }
         }
@@ -673,15 +674,15 @@ fn write_admitted_note(path: &Path, diagnostic: &Path, note: &AdmittedModule) ->
 /// Ensure the request-private admission directory exists before emitting either note shape.
 fn prepare_note_directory(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        file_access::create_dir(parent)?;
     }
     Ok(())
 }
 
 /// Preserve the exact request-private bytes in the public diagnostic copy.
 fn write_note_bytes(path: &Path, diagnostic: &Path, encoded: &[u8]) -> Result<(), String> {
-    std::fs::write(path, encoded).map_err(|error| error.to_string())?;
-    std::fs::write(diagnostic, encoded).map_err(|error| error.to_string())
+    file_access::write_file(path, encoded)?;
+    file_access::write_file(diagnostic, encoded)
 }
 
 /// The coordinates beside the note Oven reads.
@@ -701,10 +702,7 @@ fn read_admitted(directory: &Path) -> Result<Vec<AdmittedModule>, String> {
     if !directory.is_dir() {
         return Ok(notes);
     }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(directory)
-        .map_err(|error| error.to_string())?
-        .map(|entry| entry.map(|entry| entry.path()).map_err(|error| error.to_string()))
-        .collect::<Result<_, _>>()?;
+    let mut paths = file_access::read_dir(directory)?;
     paths.sort_by_key(|path| path.to_string_lossy().into_owned());
     for path in paths {
         let text = path.to_string_lossy();

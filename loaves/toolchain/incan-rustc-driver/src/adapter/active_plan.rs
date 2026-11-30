@@ -143,7 +143,11 @@ impl PlanReader {
     ) -> Result<HashMap<String, DefinitionInput>, String> {
         let mut paths = std::fs::read_dir(report)
             .map_err(|error| format!("cannot read native plan report: {error}"))?
-            .map(|entry| entry.map(|value| value.path()).map_err(|error| error.to_string()))
+            .map(|entry| {
+                entry
+                    .map(|value| value.path())
+                    .map_err(|error| format!("cannot list {}: {error}", report.display()))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         paths.sort();
         let mut inputs = HashMap::new();

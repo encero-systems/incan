@@ -150,7 +150,9 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
             top,
             seal,
             prefix,
-            i64::try_from(maximum).map_err(|e| e.to_string())?,
+            i64::try_from(maximum).map_err(|error| {
+                format!("directory read limit {maximum} does not fit a signed 64-bit count: {error}")
+            })?,
         )?;
         Ok((
             answer
@@ -158,7 +160,12 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .map(|member| (member.key, member.revision))
                 .collect(),
-            usize::try_from(answer.checked_bytes).map_err(|e| e.to_string())?,
+            usize::try_from(answer.checked_bytes).map_err(|error| {
+                format!(
+                    "checked directory byte count {} does not fit a size: {error}",
+                    answer.checked_bytes
+                )
+            })?,
         ))
     });
     incan_driver::invocation_trace::initialize()?;

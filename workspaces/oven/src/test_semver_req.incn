@@ -124,6 +124,12 @@ def check_refusals() -> Result[None, str]:
             Err(_) => pass
             Ok(_) =>
                 assert false
+    match parse_requirement("1.2.3;"):
+        Err(error) => assert "comparator 1.2.3;" in error, f"the comparator is named: {error}"
+        Ok(_) => return Err("a comparator with a stray character was accepted")
+    match parse_requirement("1-a.*"):
+        Err(error) => assert "wildcard comparator 1-a.*" in error, f"the comparator is named: {error}"
+        Ok(_) => return Err("a pre-release before a wildcard was accepted")
     return Ok(None)
 
 

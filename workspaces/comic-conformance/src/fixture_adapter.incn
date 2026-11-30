@@ -231,7 +231,7 @@ def property_value(description: JsonValue, name: str) -> Result[JsonValue, str]:
     for item in array(description, "entries")?:
         pair = item.expect_array().map_err((error) => error.message())?
         if len(pair) != 2:
-            return Err("invalid writer metadata pair")
+            return Err(f"invalid writer metadata pair with {len(pair)} members for {name}")
         if text(pair[0], "value")? == name:
             return Ok(pair[1])
     return Err("missing writer metadata property: " + name)
@@ -242,7 +242,7 @@ def find_description(key: str, descriptions: list[JsonValue]) -> Result[JsonValu
     for description in descriptions:
         if text(property_value(description, "nominal")?, "hex")? == key:
             return Ok(description)
-    return Err("missing writer input description")
+    return Err(f"missing writer input description for selector {key}")
 
 
 pub def record_value(record: JsonValue, descriptions: list[JsonValue]) -> Result[Value, str]:
@@ -253,7 +253,7 @@ pub def record_value(record: JsonValue, descriptions: list[JsonValue]) -> Result
         for variant in array(property_value(description, "variants")?, "items")?:
             if text(property_value(variant, "id")?, "hex")? == identity:
                 return Ok(Value.Enum(hex_bytes(identity)?, record_fields(record, variant, descriptions)?))
-        return Err("missing writer input variant")
+        return Err(f"missing writer input variant {identity}")
     return Ok(Value.Record(record_fields(record, description, descriptions)?))
 
 
@@ -284,7 +284,7 @@ def record_fields(
                 )
                 found = true
         if not found:
-            return Err("missing writer input field")
+            return Err(f"missing writer input field {identity}")
     return Ok(output)
 
 

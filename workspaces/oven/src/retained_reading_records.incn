@@ -75,11 +75,11 @@ pub enum ReadingKind:
         match self:
             ReadingKind.ProjectLock =>
                 if sorted(value.keys()) != ["digest", "manifest"]:
-                    return Err("unexpected retained project lock fields")
+                    return Err("unexpected retained project lock fields: " + ", ".join(sorted(value.keys())))
                 return Ok(Value.Tuple([Value.Text(required_text(value, "manifest")?), Value.Text(required_text(value, "digest")?)]))
             ReadingKind.Vocabulary =>
                 if sorted(value.keys()) != ["digest", "fields"]:
-                    return Err("unexpected retained vocabulary fields")
+                    return Err("unexpected retained vocabulary fields: " + ", ".join(sorted(value.keys())))
                 fields = value.require("fields").map_err((error) => error.message())?
                 _ = fields.expect_object().map_err((error) => error.message())?
                 for key in fields.keys():

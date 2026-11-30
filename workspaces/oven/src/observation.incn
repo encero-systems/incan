@@ -391,8 +391,9 @@ def read_digest(value: Value, optional: bool) -> Result[str, str]:
         Value.Binary(raw) =>
             if len(raw) == 32 or (optional and len(raw) == 0):
                 return Ok(hexlify(raw))
+            return Err(f"invalid digest in observation ledger: {len(raw)} bytes")
         _ => pass
-    return Err("invalid digest in observation ledger")
+    return Err("observation ledger digest is not binary")
 
 
 pub def file_digest(path: Path) -> Result[str, str]:

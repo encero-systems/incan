@@ -42,4 +42,7 @@ pub def test_construct_refusals() -> Result[None, str]:
                 assert error != ""
             Ok(_) =>
                 assert false
+    match parse_selector("aarch64 apple darwin"):
+        Err(error) => assert error == "malformed target triple aarch64 apple darwin", f"the triple is named: {error}"
+        Ok(_) => return Err("a target triple with spaces was accepted")
     return Ok(None)

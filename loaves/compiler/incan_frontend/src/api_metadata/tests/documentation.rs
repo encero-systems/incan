@@ -45,7 +45,7 @@ fn documentation_splits_from_api_compile_facts_and_restores_by_anchor() -> Resul
         3,
         "the function, the model and its method are documented: {anchors:?}"
     );
-    let encoded = serde_json::to_string(&facts).map_err(|error| error.to_string())?;
+    let encoded = serde_json::to_string(&facts).map_err(|error| format!("cannot encode the compile facts: {error}"))?;
     for docstring in ["The list price.", "An amount in cents.", "Twice the amount."] {
         assert!(
             !encoded.contains(docstring),

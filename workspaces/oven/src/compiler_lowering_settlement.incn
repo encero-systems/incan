@@ -91,7 +91,7 @@ model LoweringOutcomes:
     def record(mut self, key: str, kind: LoweringKind, verdict: LoweringDisposition, owner: str) -> Result[None, str]:
         """Keep the unique scalar key and, for ordinary products, unique selected Body owner."""
         if not canonical_digest(key) or key in self.rows:
-            return Err("invalid or duplicate lowering product key")
+            return Err(f"invalid or duplicate lowering product key {key}")
         if kind == LoweringKind.Ordinary:
             if owner == "" or owner in self.owner_keys:
                 return Err("ordinary lowering outcome has no unique selected owner")

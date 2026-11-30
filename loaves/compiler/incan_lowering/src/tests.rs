@@ -12,6 +12,7 @@ mod enum_layouts;
 mod explicit_arguments;
 mod explicit_input_storage;
 mod fallible_factories;
+mod file_access;
 mod indexed_field_reads;
 mod input_access;
 mod instance_products;

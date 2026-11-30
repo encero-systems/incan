@@ -44,7 +44,7 @@ def test_an_existing_oven_observation_replaces_only_the_duplicate_oven_build() -
         "/usr/bin/true", root.0, root.0, root.joinpath("oven.log").0, root.joinpath("memory-oven-1").0,
     ])?
     assert "exit_status\t0\n" in sample
-    assert "shipped_oven_native\tmissing compilation" in sample, "the observer omitted the native capture result"
+    assert "shipped_oven_native\tmissing native compilation record in" in sample, "the observer omitted the native capture result"
     verify_native_capture(temporary.path())?
     return Ok(None)
 

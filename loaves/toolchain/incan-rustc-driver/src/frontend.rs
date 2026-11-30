@@ -528,7 +528,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     if !path.is_file() || path.metadata()?.len() > 65536 {
         return Err("ranked reader requires a bounded work page".into());
     }
-    let demand = internal_models::decode_demand_page(&std::fs::read(path)?).map_err(|error| error.to_string())?;
+    let demand = internal_models::decode_demand_page(&std::fs::read(path)?)?;
     let [owner, triggers @ ..] = demand.keys.as_slice() else {
         return Err("empty ranked reader work".into());
     };

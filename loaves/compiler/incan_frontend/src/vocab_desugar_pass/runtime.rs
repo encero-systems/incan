@@ -667,7 +667,8 @@ impl Worker {
         if let Value::Object(fields) = &mut tagged {
             fields.insert("batch".into(), Value::from(batch));
         }
-        let mut bytes = serde_json::to_vec(&tagged).map_err(|error| error.to_string())?;
+        let mut bytes = serde_json::to_vec(&tagged)
+            .map_err(|error| format!("cannot encode vocab desugar request batch {batch}: {error}"))?;
         bytes.push(b'\n');
         self.input
             .send(bytes)

@@ -21,6 +21,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use serde::{Deserialize, Serialize};
 
+use crate::file_access;
 use crate::plan_indices::plan_index;
 
 /// The serde-skipped facts of one Body.
@@ -237,12 +238,11 @@ impl Corpus {
     /// Restore a captured directory snapshot into `directory`.
     /// Make a directory's files exactly the captured ones; subdirectories, which a capture does not record, stay.
     pub fn reset(&self, files: &[(String, String)], directory: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
+        file_access::create_dir(directory)?;
+        for path in file_access::read_dir(directory)? {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
             if path.is_file() && !files.iter().any(|(file, _)| Some(file) == name.as_ref()) {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+                file_access::remove_file(&path)?;
             }
         }
         self.restore(files, directory)
@@ -272,12 +272,11 @@ impl Corpus {
         directory: &Path,
         names: &BTreeMap<i64, String>,
     ) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
+        file_access::create_dir(directory)?;
+        for path in file_access::read_dir(directory)? {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
             if path.is_file() && !files.iter().any(|(file, _)| Some(file) == name.as_ref()) {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+                file_access::remove_file(&path)?;
             }
         }
         self.restore_renamed(files, directory, names)
@@ -291,7 +290,7 @@ impl Corpus {
         directory: &Path,
         names: &BTreeMap<i64, String>,
     ) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+        file_access::create_dir(directory)?;
         for (name, digest) in files {
             let mut bytes = self.blob(digest)?;
             if name.ends_with(".incnfunction")
@@ -299,7 +298,7 @@ impl Corpus {
             {
                 bytes = renamed;
             }
-            std::fs::write(directory.join(name), bytes).map_err(|error| error.to_string())?;
+            file_access::write_file(directory.join(name), bytes)?;
         }
         Ok(())
     }

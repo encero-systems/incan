@@ -156,13 +156,13 @@ pub def public_key(data: bytes, at: int, limit: int) -> Result[PublicKey, str]:
     info = expect(data, at, limit, SEQUENCE)?
     parts = children(data, info)?
     if len(parts) != 2 or parts[0].tag != SEQUENCE or parts[1].tag != BIT_STRING:
-        return Err("malformed public key")
+        return Err(f"malformed public key at offset {at}")
     algorithm = children(data, parts[0])?
     if len(algorithm) != 2 or identifier(data, algorithm[0]) != EC_PUBLIC_KEY:
         return Err("the public key is not an elliptic-curve key")
     named = identifier(data, algorithm[1])
     if parts[1].end - parts[1].content < 2 or int(data[parts[1].content]) != 0:
-        return Err("malformed public key bits")
+        return Err(f"malformed public key bits at offset {parts[1].start}")
     point = data[parts[1].content + 1:parts[1].end]
     if named == CURVE_P256:
         return Ok(PublicKey(curve=Curve.P256, point=point))
@@ -185,10 +185,10 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
         return Err("octets follow the certificate")
     parts = children(data, outer)?
     if len(parts) != 3 or parts[0].tag != SEQUENCE or parts[1].tag != SEQUENCE or parts[2].tag != BIT_STRING:
-        return Err("malformed certificate")
+        return Err(f"malformed certificate: {len(parts)} parts, expected 3")
     hash = signature_hash(data, parts[1])?
     if parts[2].end - parts[2].content < 2 or int(data[parts[2].content]) != 0:
-        return Err("malformed certificate signature")
+        return Err(f"malformed certificate signature at offset {parts[2].start}")
     signed_by = signature(data[parts[2].content + 1:parts[2].end])?
     # 2. The signed fields, in their fixed order.
     fields = children(data, parts[0])?
@@ -198,7 +198,7 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
         return Err("the certificate names two signature algorithms")
     window = children(data, fields[4])?
     if len(window) != 2:
-        return Err("malformed certificate validity")
+        return Err(f"malformed certificate validity: {len(window)} members, expected 2")
     mut found = Certificate(
         signed=data[parts[0].start:parts[0].end],
         hash=hash,
@@ -218,7 +218,7 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
     for extension in children(data, listed)?:
         inner = children(data, extension)?
         if len(inner) < 2 or inner[0].tag != OBJECT_IDENTIFIER or inner[len(inner) - 1].tag != OCTET_STRING:
-            return Err("malformed certificate extension")
+            return Err(f"malformed certificate extension at offset {extension.start}")
         value = inner[len(inner) - 1]
         name = identifier(data, inner[0])
         if name == BASIC_CONSTRAINTS:
@@ -246,7 +246,7 @@ def signature_hash(data: bytes, algorithm: Element) -> Result[SignatureHash, str
     """Read an ECDSA signature algorithm's hash."""
     parts = children(data, algorithm)?
     if len(parts) == 0:
-        return Err("malformed signature algorithm")
+        return Err(f"malformed signature algorithm at offset {algorithm.start}")
     name = identifier(data, parts[0])
     if name == ECDSA_SHA256:
         return Ok(SignatureHash.Sha256)
@@ -294,7 +294,7 @@ def instant(data: bytes, part: Element) -> Result[int, str]:
     for index in range(part.content, part.end - 1):
         digit = int(data[index]) - 48
         if digit < 0 or digit > 9:
-            return Err("malformed certificate time")
+            return Err(f"malformed certificate time at offset {part.start}")
         digits.append(digit)
     if part.end == part.content or int(data[part.end - 1]) != 90:
         return Err("a certificate time is not in UTC")
@@ -311,14 +311,14 @@ def instant(data: bytes, part: Element) -> Result[int, str]:
         year = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3]
         rest = 4
     else:
-        return Err("malformed certificate time")
+        return Err(f"malformed certificate time at offset {part.start}")
     month = digits[rest] * 10 + digits[rest + 1]
     day = digits[rest + 2] * 10 + digits[rest + 3]
     hour = digits[rest + 4] * 10 + digits[rest + 5]
     minute = digits[rest + 6] * 10 + digits[rest + 7]
     second = digits[rest + 8] * 10 + digits[rest + 9]
     if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60:
-        return Err("malformed certificate time")
+        return Err(f"malformed certificate time at offset {part.start}")
     return Ok(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
 
 

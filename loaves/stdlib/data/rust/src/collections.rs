@@ -30,7 +30,7 @@ pub mod __private {
     /// Decode a UTF-8 string `OrdinalKey` payload.
     #[inline]
     pub fn ordinal_key_string_from_bytes(data: Vec<u8>) -> Result<String, String> {
-        String::from_utf8(data).map_err(|err| err.to_string())
+        String::from_utf8(data).map_err(|err| format!("OrdinalMap string key bytes are not UTF-8: {err}"))
     }
 
     /// Encode a decimal `OrdinalKey` into its canonical coefficient/scale payload.

@@ -54,7 +54,7 @@ pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[byte
     origin = text(fields[2].value)?
     view = text(fields[3].value)?
     if generation < 1 or not complete_scope_digest(manifest) or origin == "" or view == "":
-        return Err("invalid pinned graph for reopened peers")
+        return Err(f"invalid pinned graph for reopened peers: generation {generation}, origin {origin}, view {view}")
     graph = read_manifest(disk_root(bakery), generation, manifest, view).map_err((error) => error.message())?
     return Ok(ExecutableSnapshot(graph=graph, origin=origin))
 

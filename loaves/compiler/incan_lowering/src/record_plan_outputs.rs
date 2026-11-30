@@ -17,6 +17,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 
+use crate::file_access;
 use crate::plan_indices::plan_index;
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, SettledModule, admitted_plan_page, module_page, publish_settled_module_note,
@@ -125,7 +126,7 @@ pub fn publish_plan_records(
         entry: key,
         plan: encoded,
     };
-    write(
+    file_access::write_file(
         &report_path.join(INTERFACE_REPORT),
         &encode_native_interface(&interface)?,
     )?;
@@ -141,8 +142,7 @@ fn publish_entry_record(
     main: &str,
     selected: &LoweringEvent,
 ) -> Result<String, String> {
-    let generation =
-        std::fs::read_to_string(Path::new(products).join("producer-profile")).map_err(|error| error.to_string())?;
+    let generation = file_access::read_text(Path::new(products).join("producer-profile"))?;
     let selection = if plan.programs.is_empty() {
         "implicit-main"
     } else {
@@ -158,14 +158,14 @@ fn publish_entry_record(
     let path = Path::new(products).join(format!("{key}.incnentry"));
     let reused = path.is_file();
     let value = if reused {
-        let value = std::fs::read(&path).map_err(|error| error.to_string())?;
+        let value = file_access::read_file(&path)?;
         verify_entry_record(&value, main, &inputs)?;
         value
     } else {
         let entry_attempt = enter_producer("compiler", "plan-function", &selected.identity, "entry");
         let value = encode_entry_record(main, &inputs)?;
         finish_producer(entry_attempt, "produced");
-        std::fs::write(&path, &value).map_err(|error| error.to_string())?;
+        file_access::write_file(&path, &value)?;
         value
     };
     let entry = LoweringEvent {
@@ -179,7 +179,7 @@ fn publish_entry_record(
         reused,
         ..LoweringEvent::default()
     };
-    write(
+    file_access::write_file(
         &report_path.join(format!("{key}.event")),
         &encode_lowering_event(&entry)?,
     )?;
@@ -253,9 +253,9 @@ fn publish_native_definitions<'a>(
     }
     let listed = report.join(NATIVE_DEFINITIONS);
     if !definitions.is_empty() {
-        write(&listed, &encode_admitted_definitions(&definitions)?)?;
+        file_access::write_file(&listed, &encode_admitted_definitions(&definitions)?)?;
     } else if listed.is_file() {
-        std::fs::remove_file(&listed).map_err(|error| error.to_string())?;
+        file_access::remove_file(&listed)?;
     }
     Ok(())
 }
@@ -403,7 +403,7 @@ fn keyed_plan_products<'a>(
         finish_producer(attempt, "produced");
         if last != event.product {
             event.product = last;
-            write(
+            file_access::write_file(
                 &report.join(format!("{}.event", event.key)),
                 &encode_lowering_event(&event)?,
             )?;
@@ -416,10 +416,9 @@ fn keyed_plan_products<'a>(
 
 /// Require incomplete native-interface publication to carry an explicit scalar-record refusal.
 fn has_scalar_refusal(report: &Path) -> Result<bool, String> {
-    for entry in std::fs::read_dir(report).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(report)? {
         if path.is_file() && path.to_string_lossy().ends_with(".refusal") {
-            decode_lowering_refusal(&std::fs::read(&path).map_err(|error| error.to_string())?)?;
+            decode_lowering_refusal(&file_access::read_file(&path)?)?;
             return Ok(true);
         }
     }
@@ -442,25 +441,15 @@ fn ordinary_entry(plan: &Plan) -> Result<String, String> {
 
 /// Read each actual scalar producer output in deterministic key order.
 fn scalar_events(report: &Path) -> Result<Vec<LoweringEvent>, String> {
-    let mut paths = Vec::new();
-    for entry in std::fs::read_dir(report).map_err(|error| error.to_string())? {
-        paths.push(entry.map_err(|error| error.to_string())?.path());
-    }
+    let mut paths = file_access::read_dir(report)?;
     paths.sort_by_key(|path| path.to_string_lossy().into_owned());
     let mut events = Vec::new();
     for path in paths {
         if path.to_string_lossy().ends_with(".event") {
-            events.push(decode_lowering_event(
-                &std::fs::read(&path).map_err(|error| error.to_string())?,
-            )?);
+            events.push(decode_lowering_event(&file_access::read_file(&path)?)?);
         }
     }
     Ok(events)
-}
-
-/// Persist the producer's complete typed record without a character encoding step.
-fn write(path: &Path, value: &[u8]) -> Result<(), String> {
-    std::fs::write(path, value).map_err(|error| error.to_string())
 }
 
 /// The helper frame names of each scalar product publication read, by event key, beside the exact product bytes they
@@ -710,9 +699,9 @@ fn append_admitted_events<'a>(
     }
     let listed = report.join(ADMITTED_DEFINITIONS);
     if !definitions.is_empty() {
-        write(&listed, &encode_admitted_definitions(&definitions)?)?;
+        file_access::write_file(&listed, &encode_admitted_definitions(&definitions)?)?;
     } else if listed.is_file() {
-        std::fs::remove_file(&listed).map_err(|error| error.to_string())?;
+        file_access::remove_file(&listed)?;
     }
     if crate::trace_channel::tracing_products() {
         let counts = serde_json::json!({

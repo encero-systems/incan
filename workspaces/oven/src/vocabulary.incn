@@ -198,7 +198,7 @@ def worker_main(entry: str) -> str:
 def entry_module(unit: UnitDescription) -> Result[str, str]:
     """Require an existing Incan module inside the Loaf, including after symlink resolution."""
     match unit.vocab_entry:
-        None => return Err("missing [vocab] entry")
+        None => return Err(f"missing [vocab] entry in {unit.project_root}")
         Some(declared) =>
             root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
             entry = root.joinpath(declared).resolve().map_err((error) => f"cannot {error.message()}")?

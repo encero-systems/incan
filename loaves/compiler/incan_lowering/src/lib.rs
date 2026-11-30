@@ -13,6 +13,7 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 
 pub mod corpus;
 pub mod corpus_recording;
+pub mod file_access;
 pub mod reuse_proof;
 
 mod array_views;

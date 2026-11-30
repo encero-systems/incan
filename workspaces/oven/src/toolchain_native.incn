@@ -43,7 +43,7 @@ def main() -> Result[None, str]:
     if len(arguments) >= 2 and arguments[1] == "--readmit":
         retain_pair = len(arguments) == 7 and arguments[2] == "--retain-driver-facts"
         if len(arguments) != 2 and not retain_pair:
-            return Err("invalid toolchain readmission operands")
+            return Err(f"invalid toolchain readmission operands: {len(arguments) - 2} after --readmit")
         _ = readmit_selected_installation()?
         if retain_pair:
             return retain_release_driver_facts(

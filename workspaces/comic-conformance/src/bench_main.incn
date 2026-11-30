@@ -25,10 +25,10 @@ def run(arguments: list[str]) -> Result[None, str]:
     if codec not in ["row", "column", "text", "json", "components"] or workload not in ["flat", "wide", "nested", "strings"]:
         return Err("unknown codec or workload")
     if raw_count == "" or len(raw_count) > 6:
-        return Err("invalid row count")
+        return Err(f"invalid row count {raw_count}")
     for character in raw_count:
         if character not in "0123456789":
-            return Err("invalid row count")
+            return Err(f"invalid row count {raw_count}")
     count = int(raw_count)
     if count < 1 or count > 100000:
         return Err("row count must be between1 and100000")

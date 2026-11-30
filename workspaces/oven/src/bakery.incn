@@ -460,7 +460,7 @@ def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: 
         Some(file) => file
         None =>
             if len(previous) > 1:
-                return Err("cannot replace retained executable variants without an executable")
+                return Err(f"cannot replace retained executable variants of {fact.identity} without an executable")
             return Ok(encoded)
 
     if len(previous) == 0:
@@ -841,7 +841,7 @@ def library_fact(store: Path, marker: ViewSelection) -> Result[Fact, str]:
     """Read a layout's exact payload snapshot or a project's current unit, verifying its physical payloads."""
     if marker.recorded_layout() is not None:
         match decode_fact(marker.snapshot):
-            Err(reason) => return Err(f"invalid library layout fact: {reason}")
+            Err(reason) => return Err(f"invalid library layout fact {marker.layout}: {reason}")
             Ok(fact) =>
                 if (
                     marker.identity != fact.identity

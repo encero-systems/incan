@@ -269,7 +269,8 @@ mod tests {
             macro_externs: Vec::new(),
         };
         let published = closure.published(directory, &first)?;
-        let text = serde_json::to_string(&published).map_err(|error| error.to_string())?;
+        let text = serde_json::to_string(&published)
+            .map_err(|error| format!("cannot encode the published native closure: {error}"))?;
         assert!(!text.contains("/homes/a"), "{text}");
         assert_eq!(published.schema.as_deref(), Some(NATIVE_CLOSURE_SCHEMA));
         assert_eq!(published.externs[0].1, "toolchain:native/d/libruntime.rlib");

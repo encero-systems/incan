@@ -184,7 +184,7 @@ def content_key(digest: str) -> str:
 def content(selected: Snapshot, digest: str) -> Result[bytes, str]:
     """Verify the page bytes against the immutable root named by the manifest."""
     if len(digest) != 64:
-        return Err("invalid engine proof content identity")
+        return Err(f"invalid engine proof content identity {digest}")
     match get(selected, content_key(digest)).map_err((error) => error.message())?:
         None => return Err("engine proof content missing: " + digest)
         Some(encoded) =>

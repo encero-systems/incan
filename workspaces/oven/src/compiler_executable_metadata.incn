@@ -90,7 +90,7 @@ def metadata_text(cell: NamespaceAtom) -> Result[str, str]:
     """Read a schema-bound text member."""
     if let NamespaceAtom.Text(value) = cell:
         return Ok(value)
-    return Err("invalid executable metadata text field")
+    return Err(f"invalid executable metadata text field {cell:?}")
 
 
 def scope_digest(cell: NamespaceAtom) -> Result[Option[str], str]:
@@ -103,4 +103,4 @@ def scope_digest(cell: NamespaceAtom) -> Result[Option[str], str]:
                 if complete_scope_digest(digest):
                     return Ok(Some(digest))
         _ => pass
-    return Err("invalid executable scope digest")
+    return Err(f"invalid executable scope digest {cell:?}")

@@ -470,10 +470,12 @@ impl Sections {
         let [index, strings, directory] = sections else {
             return Err(malformed_cache());
         };
-        let index: Vec<(String, Location)> = postcard::from_bytes(index).map_err(|error| error.to_string())?;
+        let index: Vec<(String, Location)> =
+            postcard::from_bytes(index).map_err(|error| format!("Rust ABI cache index does not decode: {error}"))?;
         let strings: Vec<String> = postcard::from_bytes(strings)
             .map_err(|error| format!("Rust ABI cache string table does not decode: {error}"))?;
-        let directory: Vec<Block> = postcard::from_bytes(directory).map_err(|error| error.to_string())?;
+        let directory: Vec<Block> = postcard::from_bytes(directory)
+            .map_err(|error| format!("Rust ABI cache block directory does not decode: {error}"))?;
         for block in &directory {
             let end = (payload_start as u64)
                 .checked_add(block.offset)
@@ -789,9 +791,15 @@ mod tests {
             name: "a_file_backed_cache_reads_records_on_demand",
             check: |items| {
                 let directory = std::env::temp_dir().join(format!("incan-abi-cache-test-{}", std::process::id()));
-                std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&directory).map_err(|error| {
+                    format!(
+                        "cannot create test ABI cache directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
                 let path = directory.join("demo.rustabi");
-                std::fs::write(&path, encode_rust_abi_cache(&items)?).map_err(|error| error.to_string())?;
+                std::fs::write(&path, encode_rust_abi_cache(&items)?)
+                    .map_err(|error| format!("cannot write test ABI cache {}: {error}", path.display()))?;
                 let cache = RustAbiCache::open(&path)?;
                 for probe in ["demo::module_0000", "demo::module_2999", "demo::module_0001"] {
                     assert_eq!(cache.get(probe)?, items.get(probe).cloned());
@@ -806,7 +814,12 @@ mod tests {
                 if !changed.contains("read") || !changed.contains(&path.display().to_string()) {
                     return Err(format!("changed ABI cache error lacks operation or path: {changed}"));
                 }
-                std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+                std::fs::remove_dir_all(&directory).map_err(|error| {
+                    format!(
+                        "cannot remove test ABI cache directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
                 Ok(())
             },
         },

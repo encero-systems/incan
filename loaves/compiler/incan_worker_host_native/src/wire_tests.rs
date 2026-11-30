@@ -544,13 +544,9 @@ fn json_completions_and_readiness_keep_their_texts() -> Result<(), String> {
     ];
     for (label, text, code, readiness) in cases {
         let document = parse_document(text)?;
+        assert_eq!(completion(&document), code.map_err(str::to_owned), "{label}");
         assert_eq!(
-            completion(&document).map_err(|error| error.to_string()),
-            code.map_err(str::to_owned),
-            "{label}"
-        );
-        assert_eq!(
-            ready(&document, JSON_GEN, 42).map_err(|error| error.to_string()),
+            ready(&document, JSON_GEN, 42),
             readiness.map_err(str::to_owned),
             "{label}"
         );

@@ -85,15 +85,17 @@ pub(super) fn decode(bytes: &[u8]) -> Result<LibraryManifest, String> {
 
 /// Encode one named serde value through the same self-describing compact transport as retained manifest facts.
 pub(super) fn encode_value<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let value = serde_json::to_value(value).map_err(|error| error.to_string())?;
+    let value =
+        serde_json::to_value(value).map_err(|error| format!("cannot encode a retained manifest value: {error}"))?;
     let value = RetainedValue::from_json(value)?;
-    postcard::to_allocvec(&value).map_err(|error| error.to_string())
+    postcard::to_allocvec(&value).map_err(|error| format!("cannot encode a retained manifest value: {error}"))
 }
 
 /// Decode one complete compact value into its selected compiler-record family type.
 pub(super) fn decode_value<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
     let mut reader = FactsReader { remaining: bytes };
-    let value = T::deserialize(&mut reader).map_err(|error| error.to_string())?;
+    let value =
+        T::deserialize(&mut reader).map_err(|error| format!("cannot decode retained manifest facts: {error}"))?;
     if !reader.remaining.is_empty() {
         return Err("trailing retained value facts".into());
     }
@@ -284,5 +286,20 @@ impl<'de> serde::Deserializer<'de> for &mut FactsReader<'de> {
     serde::forward_to_deserialize_any! {
         bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
         unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_value;
+
+    /// A truncated value is refused with the operation that failed, since the serde text alone names none.
+    #[test]
+    fn a_truncated_value_names_the_decode() -> Result<(), String> {
+        let refusal = decode_value::<String>(&[]).err().ok_or("an empty value was decoded")?;
+        if !refusal.starts_with("cannot decode retained manifest facts: ") {
+            return Err(format!("the refusal does not name the decode: {refusal}"));
+        }
+        Ok(())
     }
 }

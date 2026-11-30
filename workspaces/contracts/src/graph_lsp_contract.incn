@@ -435,8 +435,9 @@ def selected_editor_root(incan: str, project: Path) -> Result[Path, str]:
     if status.code != Some(0):
         return Err(f"cannot read the selected Bakery: {status.stderr}")
     report = parse_json(status.stdout)?
-    if required_text(report, "schema")? != "incan.oven.store-status/1":
-        return Err("cannot identify the selected Bakery status")
+    schema = required_text(report, "schema")?
+    if schema != "incan.oven.store-status/1":
+        return Err(f"cannot identify the selected Bakery status schema {schema}")
     bakery = Path(required_text(report, "store")?).resolve().map_err((error) => error.message())?
     return Ok(bakery.parent().joinpath("editor"))
 

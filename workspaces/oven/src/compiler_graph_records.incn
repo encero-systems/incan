@@ -638,7 +638,7 @@ pub def family_outputs(
     mut carried: Dict[str, list[str]] = {}
     if let Some(scope) = slots:
         if "\t" in scope.origin or "\t" in scope.identity_profile:
-            return Err("invalid compiler output range")
+            return Err(f"invalid compiler output range for origin {scope.origin} and profile {scope.identity_profile}")
         if let Some(reach) = scope.plan_reach:
             reach.validate(selected, scope.origin)?
         excluded = set(scope.excluded)
@@ -653,7 +653,7 @@ pub def family_outputs(
                 ranges = []
                 for name in sorted([name for name in names]):
                     if "\t" in name:
-                        return Err("invalid compiler output owner")
+                        return Err(f"invalid compiler output owner {name}")
                     ranges.append(base + name + "\t")
         for output in scope.excluded_outputs:
             if let Ok(indexed) = output_index_key(profile, output):
@@ -718,7 +718,7 @@ pub def family_slots(selected: Snapshot, family: str, profile: str, slots: Outpu
     pointer, evaluation or value is read. They are the slots `family_outputs` reads the pointers of.
     """
     if "\t" in slots.origin or "\t" in slots.identity_profile or slots.identity_profile == "":
-        return Err("invalid compiler output range")
+        return Err(f"invalid compiler output range for family {family} origin {slots.origin}")
     prefix = family_range(family, profile)? + slots.identity_profile + "\t" + slots.origin + "\t"
     excluded = set(slots.excluded)
     mut listed: list[OutputSlot] = []
@@ -771,7 +771,7 @@ pub def family_listing(
     if identity_profile == "":
         return revisions_with_prefix(selected, prefix).map_err((error) => error.message())
     if "\t" in identity_profile or "\t" in origin:
-        return Err("invalid compiler output range")
+        return Err(f"invalid compiler output range for family {family} origin {origin}")
     return revisions_with_prefix(selected, prefix + identity_profile + "\t" + origin + "\t").map_err((error) => error.message())
 
 
@@ -865,7 +865,7 @@ def index_components(selected: Snapshot, prefix: str) -> Result[list[str], str]:
             break
         fields = key[len(prefix):].split("\t")
         if len(fields) < 2 or fields[0] == "":
-            return Err("invalid compiler output index component")
+            return Err(f"invalid compiler output index component under {prefix}")
         components.append(fields[0])
         lower = prefix + fields[0] + "\n"
     return Ok(components)
@@ -881,7 +881,7 @@ pub def retire_compiler_versions(selected: Snapshot, mut transaction: Transactio
         return Ok(None)
     parts = current.split("/")
     if len(parts) != 2 or parts[0] == "" or parts[1] == "" or "\t" in current or "\t" in origin:
-        return Err("invalid compiler version or source origin")
+        return Err(f"invalid compiler version {current} or source origin {origin}")
     versions = "incan.engine.output/2\t" + parts[0] + "/"
     for version in index_components(selected, versions)?:
         if version == parts[1]:

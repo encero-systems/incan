@@ -374,13 +374,14 @@ def require_plan_event_windows(issue: JsonValue, rows: list[JsonValue], edited: 
     for row in rows:
         if not plan_events_same_owner(issue, row)?:
             return Err("the edited Plan event trace spans another request owner")
-        match required_text(row, "operation")?:
+        operation = required_text(row, "operation")?
+        match operation:
             "engine_sidecar_authentication" => reports.append(row)
             "engine_graph_staging" => lowering.append(row)
             "file_read" =>
                 if required_text(row, "key")?.endswith(".event"):
                     reads.append(row)
-            _ => return Err("unexpected Plan event operation")
+            _ => return Err(f"unexpected Plan event operation {operation}")
     if len(reports) != 1 or len(lowering) != 1:
         return Err("the edited request has no unique Plan census and publication windows")
     report = reports[0]

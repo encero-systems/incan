@@ -154,7 +154,7 @@ def called_members(report: Path) -> Result[list[str], str]:
             continue
         fields = line.split("\t")
         if len(fields) < 3:
-            return Err("invalid ordinary Plan function census row")
+            return Err(f"invalid ordinary Plan function census row in {report.0}")
         source = fields[len(fields) - 2]
         if source == "shelf.incn" or source.endswith("/shelf.incn"):
             names.append(fields[len(fields) - 1])

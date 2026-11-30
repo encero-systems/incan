@@ -98,7 +98,8 @@ pub fn read_origins(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
     use std::io::Write;
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     for path in arguments {
-        let origins = incan_codegraph::artifact::read_origins(Path::new(path)).map_err(|error| error.to_string())?;
+        let origins = incan_codegraph::artifact::read_origins(Path::new(path))
+            .map_err(|error| format!("cannot read codegraph origins of {path}: {error}"))?;
         serde_json::to_writer(&mut output, &serde_json::json!({ "graph": path, "origins": origins }))?;
         writeln!(output)?;
     }
@@ -127,7 +128,7 @@ pub fn read(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         incan_codegraph::artifact::GraphArtifact::decode(&bytes)
             .and_then(|graph| graph.projected_records(Path::new(root), group, &fields))
     }
-    .map_err(|error| error.to_string())?;
+    .map_err(|error| format!("cannot read codegraph {path}: {error}"))?;
     use std::io::Write;
     let mut output = std::io::BufWriter::new(std::io::stdout().lock());
     for record in records {

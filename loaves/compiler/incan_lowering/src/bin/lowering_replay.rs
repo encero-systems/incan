@@ -19,6 +19,7 @@ use incan_lowering::corpus::{
     renamed_initializers, report_differs_only_by_initializers,
 };
 use incan_lowering::corpus_recording::{Recording, recordable};
+use incan_lowering::file_access;
 use incan_lowering::reuse_proof::{FrameOutcomes, FrameTrace, changed_bodies, check_records_keys};
 use incan_lowering::{
     Plan, PlanAdmissions, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitContinuation, UnitPlanning,
@@ -168,7 +169,7 @@ struct StepDirectories {
 fn case_directories(scratch: &Path) -> Result<StepDirectories, String> {
     let root = scratch.join("case");
     if root.exists() {
-        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        file_access::remove_dir(&root)?;
     }
     let directories = StepDirectories {
         products: root.join("products"),
@@ -177,8 +178,8 @@ fn case_directories(scratch: &Path) -> Result<StepDirectories, String> {
         names: BTreeMap::new(),
         chained: false,
     };
-    std::fs::create_dir_all(&directories.products).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&directories.report).map_err(|error| error.to_string())?;
+    file_access::create_dir(&directories.products)?;
+    file_access::create_dir(&directories.report)?;
     Ok(directories)
 }
 
@@ -503,7 +504,8 @@ fn compare_publication(
         return Ok(());
     };
     tally.publications += 1;
-    let plan: Plan = postcard::from_bytes(produced).map_err(|error| error.to_string())?;
+    let plan: Plan = postcard::from_bytes(produced)
+        .map_err(|error| format!("cannot decode the produced plan of {name}: {error}"))?;
     if let Err(refusal) = publish_plan_records(
         &plan,
         &directories.products.to_string_lossy(),
@@ -514,10 +516,9 @@ fn compare_publication(
         return Ok(());
     }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in std::fs::read_dir(&directories.report).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(&directories.report)? {
         if path.is_file() {
-            let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+            let bytes = file_access::read_file(&path)?;
             files.push((
                 path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 bytes,
@@ -589,7 +590,7 @@ fn check_case_records_keys(corpus: &Corpus, name: &str, case: &Case, scratch: &P
         }
         let directory = scratch.join(format!("records-keys-{index}"));
         if directory.exists() {
-            std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+            file_access::remove_dir(&directory)?;
         }
         corpus.restore(&step.products_after, &directory)?;
         let modules = corpus.modules(&step.modules)?;
@@ -716,8 +717,10 @@ fn write_difference(name: &str, index: usize, expected: &[u8], produced: &[u8]) 
     let directory = Path::new(&directory);
     for (label, bytes) in [("expected", expected), ("produced", produced)] {
         let text = postcard::from_bytes::<Plan>(bytes)
-            .map_err(|error| error.to_string())
-            .and_then(|plan| serde_json::to_string_pretty(&plan).map_err(|error| error.to_string()))
+            .map_err(|error| format!("cannot decode the {label} plan: {error}"))
+            .and_then(|plan| {
+                serde_json::to_string_pretty(&plan).map_err(|error| format!("cannot render the {label} plan: {error}"))
+            })
             .unwrap_or_else(|error| error);
         let file = directory.join(format!("{}-step-{index}-{label}.json", &name[..12.min(name.len())]));
         if let Err(error) = std::fs::write(&file, text) {
@@ -772,18 +775,19 @@ fn describe_case(corpus: &Corpus, name: &str, case: &Case) {
 
 /// Write one case's reference plans and input modules as JSON files into `directory`, for reading by hand.
 fn dump_case(corpus: &Corpus, case: &Case, directory: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    file_access::create_dir(directory)?;
     for (index, step) in case.steps.iter().enumerate() {
         if let Outcome::Complete(Some(bytes)) = &step.outcome {
-            let plan: Plan = postcard::from_bytes(bytes).map_err(|error| error.to_string())?;
-            let text = serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?;
-            std::fs::write(directory.join(format!("step-{index}-plan.json")), text)
-                .map_err(|error| error.to_string())?;
+            let plan: Plan = postcard::from_bytes(bytes)
+                .map_err(|error| format!("cannot decode the reference plan of step {index}: {error}"))?;
+            let text = serde_json::to_string_pretty(&plan)
+                .map_err(|error| format!("cannot render the reference plan of step {index}: {error}"))?;
+            file_access::write_file(directory.join(format!("step-{index}-plan.json")), text)?;
         }
         for (position, module) in corpus.modules(&step.modules)?.iter().enumerate() {
-            let text = serde_json::to_string_pretty(module).map_err(|error| error.to_string())?;
-            std::fs::write(directory.join(format!("step-{index}-module-{position}.json")), text)
-                .map_err(|error| error.to_string())?;
+            let text = serde_json::to_string_pretty(module)
+                .map_err(|error| format!("cannot render module {position} of step {index}: {error}"))?;
+            file_access::write_file(directory.join(format!("step-{index}-module-{position}.json")), text)?;
         }
     }
     Ok(())

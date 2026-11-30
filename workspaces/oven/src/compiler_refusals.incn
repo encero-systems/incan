@@ -522,8 +522,8 @@ def read_outcome(path: Path, identity: str) -> Result[Option[Completion], str]:
 def decimal(text: str) -> Result[int, str]:
     """Accept only bounded decimal numbers before converting an untrusted record header."""
     if len(text) == 0 or len(text) > 9:
-        return Err("invalid outcome record number")
+        return Err(f"invalid outcome record number of {len(text)} characters")
     for character in text:
         if character not in "0123456789":
-            return Err("invalid outcome record number")
+            return Err(f"invalid outcome record number {text}")
     return Ok(int(text))

@@ -282,13 +282,13 @@ pub def read_head(data: bytes) -> Result[tuple[str, str], str]:
     else:
         fields = str(from_utf8(data).map_err((error) => str(error))?).split(" ")
     if len(fields) not in [1, 2]:
-        return Err("malformed capture head")
+        return Err(f"malformed capture head: {len(fields)} fields, expected 1 or 2")
     for field in fields:
         if len(field) != 64:
-            return Err("malformed capture identity")
+            return Err(f"malformed capture identity {field}")
         for character in field:
             if character not in "0123456789abcdef":
-                return Err("malformed capture identity")
+                return Err(f"malformed capture identity {field}")
     if not current_identity:
         # The prior epoch remains readable. Recompute its JSON-derived identity once under the Crumb schema.
         return Ok((fields[0], ""))

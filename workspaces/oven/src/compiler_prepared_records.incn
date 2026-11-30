@@ -203,7 +203,7 @@ pub class PreparedBodyRecordSource with RecordSource:
                 return Err("namespace member proofs require a checked namespace interface")
             return Ok(None)
         if len(namespace.semantic_interface) != 32:
-            return Err("invalid checked namespace interface digest")
+            return Err(f"invalid checked namespace interface digest for {origin} {namespace.module}")
         # Every projection uses the same source discovery. Sign it once and let each projection name that small value.
         basis = body_key("namespace-inputs", origin, namespace.module, "checked", "semantic/1")
         discovery = self.receipt(scope, basis, reads, certificate)?
@@ -218,7 +218,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         mut events: set[str] = set()
         for pair in namespace.member_witnesses:
             if len(pair) != 3 or "" in pair or pair[1] in seen or pair[0] in events:
-                return Err("invalid or duplicate checked namespace member identity")
+                return Err(f"invalid or duplicate checked namespace member identity in {origin} {namespace.module}")
             seen.add(pair[1])
             events.add(pair[0])
             member = member_key(origin, pair[1])

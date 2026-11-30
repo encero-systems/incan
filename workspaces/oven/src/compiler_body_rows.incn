@@ -63,7 +63,7 @@ pub def compiled_method_reads(path: Path) -> Result[MethodReads, str]:
         return Ok(MethodReads(groups={}, retained=set()))
     size = page.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
     if not page.is_file() or size <= 0 or size > MAX_COMPILED_BODY_ROW_BYTES:
-        return Err("invalid method lookup inventory length")
+        return Err(f"invalid method lookup inventory length {size} in {page.0}")
     return read_method_lookups(page.read_bytes().map_err((error) => error.message())?)
 
 

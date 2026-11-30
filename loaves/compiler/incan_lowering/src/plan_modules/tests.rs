@@ -11,6 +11,7 @@ use super::{
     AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, admitted_page, admitted_plan_page, read_admitted,
     report_admitted, staged_page, staged_page_reads,
 };
+use crate::file_access;
 use crate::record_positions::{indexed_product, placed_record};
 use crate::resident_products::RestoreInputs;
 use crate::scalar_store::AdmittedPayload;
@@ -36,7 +37,7 @@ fn list_frame(path: &Path, segment: &Path, offset: usize, length: usize, digest:
         segment.display(),
         hex::encode(digest)
     ));
-    std::fs::write(&list, lines.join("\n") + "\n").map_err(|error| error.to_string())
+    file_access::write_file(&list, lines.join("\n") + "\n")
 }
 
 /// A fresh directory for one test.
@@ -101,8 +102,7 @@ fn only_a_profiled_page_of_the_same_module_admits() -> Result<(), String> {
     };
     let encoded = encode_plan_module(&page)?;
     let basename = hex::encode("lone_alpha");
-    std::fs::write(root.join(format!("{basename}.incnmodule.reposition")), &encoded)
-        .map_err(|error| error.to_string())?;
+    file_access::write_file(root.join(format!("{basename}.incnmodule.reposition")), &encoded)?;
     assert!(admitted_page(Some(&products), "lone_alpha", None).events.is_empty());
     let admitted = admitted_page(Some(&products), "lone_alpha", Some("profile"));
     assert!(admitted.inspect_placement);
@@ -110,11 +110,10 @@ fn only_a_profiled_page_of_the_same_module_admits() -> Result<(), String> {
         admitted.event("a").map(|event| event.key.clone()),
         Some("ef".repeat(32))
     );
-    std::fs::write(root.join(format!("{basename}.incnmodule.positioned")), &encoded)
-        .map_err(|error| error.to_string())?;
+    file_access::write_file(root.join(format!("{basename}.incnmodule.positioned")), &encoded)?;
     assert!(!admitted_page(Some(&products), "lone_alpha", Some("profile")).inspect_placement);
     let other = hex::encode("lone_beta");
-    std::fs::write(root.join(format!("{other}.incnmodule.positioned")), &encoded).map_err(|error| error.to_string())?;
+    file_access::write_file(root.join(format!("{other}.incnmodule.positioned")), &encoded)?;
     assert!(
         admitted_page(Some(&products), "lone_beta", Some("profile"))
             .events
@@ -170,7 +169,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
         source: "notes",
         check: |_source, root| {
             let (report, products) = (root.join("report"), root.join("products"));
-            std::fs::create_dir_all(&report).map_err(|error| error.to_string())?;
+            file_access::create_dir(&report)?;
             let module = "lone_alpha";
             let basename = hex::encode(module);
             let mut request = PlanAdmissions::default();
@@ -257,7 +256,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
         source: "renamed",
         check: |_source, root| {
             let (report, products) = (root.join("report"), root.join("products"));
-            std::fs::create_dir_all(&report).map_err(|error| error.to_string())?;
+            file_access::create_dir(&report)?;
             let mut request = PlanAdmissions::default();
             let report_text = report.to_string_lossy();
             let products_text = products.to_string_lossy();
@@ -275,7 +274,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let admissions = products.join("admissions");
             let from = admissions.join(format!("{}.admitted", hex::encode("lone_alpha")));
             let to = admissions.join(format!("{}.admitted", hex::encode("lone_beta")));
-            std::fs::rename(&from, &to).map_err(|error| error.to_string())?;
+            file_access::rename_file(&from, &to)?;
             // A note without changed placements and without inspection has no placement companion.
             assert!(!PathBuf::from(format!("{}.placement", from.display())).exists());
             assert!(read_admitted(&admissions).is_err());
@@ -302,7 +301,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let encoded = encode_plan_module(&page)?;
             let basename = hex::encode("resident_gamma");
             let reposition = root.join(format!("{basename}.incnmodule.reposition"));
-            std::fs::write(&reposition, &encoded).map_err(|error| error.to_string())?;
+            file_access::write_file(&reposition, &encoded)?;
             let first = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             let again = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             assert!(
@@ -315,14 +314,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert_eq!(again.event_bytes("a"), Some([2_u8].as_slice()));
             // The same bytes under another module name stay refused, and placed bytes are another page.
             let other = root.join(format!("{}.incnmodule.positioned", hex::encode("resident_delta")));
-            std::fs::write(&other, &encoded).map_err(|error| error.to_string())?;
+            file_access::write_file(&other, &encoded)?;
             assert!(
                 admitted_page(Some(&products), "resident_delta", Some("profile"))
                     .events
                     .is_empty()
             );
             let positioned = root.join(format!("{basename}.incnmodule.positioned"));
-            std::fs::write(&positioned, &encoded).map_err(|error| error.to_string())?;
+            file_access::write_file(&positioned, &encoded)?;
             let placed = admitted_page(Some(&products), "resident_gamma", Some("profile"));
             assert!(!Arc::ptr_eq(first.resident(), placed.resident()) && !placed.inspect_placement);
             let inputs = RestoreInputs {
@@ -383,13 +382,12 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let encoded = encode_plan_module(&page)?;
             let path = root.join(format!("{}.incnmodule.reposition", hex::encode("named_epsilon")));
             let named = PathBuf::from(format!("{}.digest", path.display()));
-            let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|error| error.to_string());
-            write(&path, &encoded)?;
-            write(&named, hex::encode(Sha256::digest(&encoded)).as_bytes())?;
+            file_access::write_file(&path, &encoded)?;
+            file_access::write_file(&named, hex::encode(Sha256::digest(&encoded)).as_bytes())?;
             let first = admitted_page(Some(&products), "named_epsilon", Some("profile"));
             assert!(first.event("a").is_some());
             // Bytes that no longer match the name are not read while the name is unchanged, and refused when they are.
-            write(&path, b"not a page")?;
+            file_access::write_file(&path, b"not a page")?;
             let again = admitted_page(Some(&products), "named_epsilon", Some("profile"));
             assert!(
                 Arc::ptr_eq(first.resident(), again.resident()),
@@ -398,14 +396,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             assert_eq!(again.event_bytes("a"), None);
             // A name that does not match the bytes on a first read admits nothing.
             let other = root.join(format!("{}.incnmodule.reposition", hex::encode("named_zeta")));
-            write(
+            file_access::write_file(
                 &other,
                 &encode_plan_module(&PlanModuleValue {
                     module: "named_zeta".into(),
                     ..page.clone()
                 })?,
             )?;
-            write(
+            file_access::write_file(
                 &PathBuf::from(format!("{}.digest", other.display())),
                 "cd".repeat(32).as_bytes(),
             )?;
@@ -425,7 +423,6 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
         name: "a_worker_reads_and_hashes_one_page_for_one_changed_page",
         source: "resident-full-pages",
         check: |_source, root| {
-            let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|error| error.to_string());
             let page = |module: &str, event: u8| PlanModuleValue {
                 module: module.into(),
                 functions: vec![PlanModuleFunction {
@@ -441,7 +438,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 let mut stored = b"key prefix".to_vec();
                 let offset = stored.len();
                 stored.extend_from_slice(encoded);
-                write(&segment, &stored)?;
+                file_access::write_file(&segment, &stored)?;
                 let path = root.join(format!("{}.incnmodule.positioned", hex::encode(name)));
                 list_frame(&path, &segment, offset, encoded.len(), &Sha256::digest(encoded))?;
                 Ok(path)
@@ -475,18 +472,18 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             let path = root.join(PLAN_MODULE_SELECTION_PAGE);
             let companion = root.join(format!("{PLAN_MODULE_SELECTION_PAGE}.digest"));
             let expected = [0x55; 32];
-            let write = |path: &Path, value: &[u8]| std::fs::write(path, value).map_err(|error| error.to_string());
-            write(&companion, hex::encode(expected).as_bytes())?;
-            let descriptor = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+            file_access::write_file(&companion, hex::encode(expected).as_bytes())?;
+            let descriptor =
+                std::fs::File::create(&path).map_err(|error| format!("cannot create {}: {error}", path.display()))?;
             descriptor
                 .set_len(MAX_PLAN_MODULE_SELECTION_BYTES + 1)
-                .map_err(|error| error.to_string())?;
+                .map_err(|error| format!("cannot resize {}: {error}", path.display()))?;
             assert!(matches!(
                 PlanModuleSelection::read(&root, expected),
                 Err(reason) if reason.contains(&format!("limit of {MAX_PLAN_MODULE_SELECTION_BYTES} bytes"))
             ));
-            write(&path, b"incomplete descriptor")?;
-            write(&companion, &[b'5'; 65])?;
+            file_access::write_file(&path, b"incomplete descriptor")?;
+            file_access::write_file(&companion, &[b'5'; 65])?;
             assert!(matches!(
                 PlanModuleSelection::read(&root, expected),
                 Err(reason) if reason.contains("limit of 64 bytes")
@@ -502,14 +499,13 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
         name: "every_reader_of_a_staged_page_reads_a_frame_offered_page_checked_by_its_digest",
         source: "frame-reader",
         check: |_source, root| {
-            let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|error| error.to_string());
             let segment = root.join("one.seg");
-            write(&segment, b"prefix page bytes suffix")?;
+            file_access::write_file(&segment, b"prefix page bytes suffix")?;
             let framed = root.join("framed.incnmodule.positioned");
             list_frame(&framed, &segment, 7, 10, &Sha256::digest(b"page bytes"))?;
             assert_eq!(staged_page(&framed)?, b"page bytes".to_vec());
             let copied = root.join("copied.incnmodule.positioned");
-            write(&copied, b"copied page")?;
+            file_access::write_file(&copied, b"copied page")?;
             assert_eq!(staged_page(&copied)?, b"copied page".to_vec());
             let unnamed = root.join("unnamed.incnmodule.positioned");
             assert!(
@@ -523,7 +519,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
             );
             // A copy that exists but cannot be read is refused with the reason, not as a page that is not there.
             let unreadable = root.join("unreadable.incnmodule.positioned");
-            std::fs::create_dir_all(&unreadable).map_err(|error| error.to_string())?;
+            file_access::create_dir(&unreadable)?;
             let prefix = format!("cannot read staged page {}: ", unreadable.display());
             match staged_page(&unreadable) {
                 Ok(_) => return Err("a directory was read as a staged page".into()),
@@ -540,7 +536,6 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
         source: "framed",
         check: |_source, root| {
             let products = root.to_string_lossy().into_owned();
-            let write = |path: &Path, bytes: &[u8]| std::fs::write(path, bytes).map_err(|error| error.to_string());
             let offer = |module: &str, encoded: &[u8], named: &[u8]| -> Result<PathBuf, String> {
                 // The page sits inside a store segment between other frames, as a value does.
                 let segment = root.join(format!("{module}.seg"));
@@ -548,7 +543,7 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 let offset = stored.len();
                 stored.extend_from_slice(encoded);
                 stored.extend_from_slice(b"the next frame");
-                write(&segment, &stored)?;
+                file_access::write_file(&segment, &stored)?;
                 let path = root.join(format!("{}.incnmodule.reposition", hex::encode(module)));
                 list_frame(&path, &segment, offset, encoded.len(), &Sha256::digest(named))?;
                 Ok(path)

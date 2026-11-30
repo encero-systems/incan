@@ -437,7 +437,9 @@ impl NamespacePages {
         let Some(layouts) = &self.layouts else {
             return Ok(Arc::default());
         };
-        let project = project.canonicalize().map_err(|error| error.to_string())?;
+        let project = project
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
         let checked = self
             .checked
             .lock()

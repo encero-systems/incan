@@ -44,8 +44,9 @@ pub(super) fn encode<T: Serialize + ?Sized>(value: &T, table: &RefCell<StringTab
             inner: &mut serializer,
             table,
         })
-        .map_err(|error| error.to_string())?;
-    postcard::ser_flavors::Flavor::finalize(serializer.output).map_err(|error| error.to_string())
+        .map_err(|error| format!("cannot encode a Rust ABI cache record: {error}"))?;
+    postcard::ser_flavors::Flavor::finalize(serializer.output)
+        .map_err(|error| format!("cannot encode a Rust ABI cache record: {error}"))
 }
 
 /// Decode one record whose strings index `strings`.
@@ -55,7 +56,7 @@ pub(super) fn decode<'de, T: de::Deserialize<'de>>(bytes: &'de [u8], strings: &[
         inner: &mut deserializer,
         strings,
     })
-    .map_err(|error| error.to_string())
+    .map_err(|error| format!("cannot decode a Rust ABI cache record: {error}"))
 }
 
 // ---- Encoding ----

@@ -252,15 +252,15 @@ def read_capture(path: Path, limit: int) -> Result[str, str]:
 def native_stamp(target: Path, misses: list[str]) -> Result[str, str]:
     """Read the five native input dimensions from the one stamp matching the observed native key."""
     if len(misses) == 0:
-        return Err("missing compilation")
+        return Err(f"missing native compilation record in {target.0}")
     if len(misses) > 1:
         return Err("ambiguous compilation")
     key = misses[0]
     if not key.startswith("sha256:") or not sha256_hex(key[7:]):
-        return Err("invalid native key")
+        return Err(f"invalid native key {key}")
     directory = target.joinpath("rust/release")
     if not directory.is_dir():
-        return Err("missing native stamp")
+        return Err(f"missing native stamp directory {directory.0}")
     mut stamp: list[str] = []
     for unit in directory.glob("internal_models_native-*").map_err((error) => error.message())?:
         proof = unit.joinpath("library.portable-inputs")
@@ -272,12 +272,12 @@ def native_stamp(target: Path, misses: list[str]) -> Result[str, str]:
                 return Err("ambiguous native stamp")
             stamp = records
     if len(stamp) <= len(NATIVE_DIMENSIONS):
-        return Err("missing native stamp dimensions")
+        return Err(f"missing native stamp dimensions for {key}")
     mut fields = [key]
     for index in range(len(NATIVE_DIMENSIONS)):
         columns = stamp[index + 1].split(" ")
         if len(columns) != 2 or columns[0] != NATIVE_DIMENSIONS[index] or not sha256_hex(columns[1]):
-            return Err("invalid native stamp dimensions")
+            return Err(f"invalid native stamp dimensions for {key}")
         fields.append(f"{columns[0]}={columns[1]}")
     return Ok("\t".join(fields))
 
@@ -285,14 +285,14 @@ def native_stamp(target: Path, misses: list[str]) -> Result[str, str]:
 def upstream_publication(target: Path, producers: list[str]) -> Result[str, str]:
     """Read the recorded digest beside the selected bindings rlib, without re-admitting the artifact."""
     if len(producers) == 0:
-        return Err("missing producer key")
+        return Err(f"missing producer key in {target.0}")
     if len(producers) > 1:
         return Err("ambiguous producer key")
     key = producers[0]
     artifact = target.joinpath("loaves/internal_models_bindings/release/libinternal_models_bindings.rlib")
     publication = Path(artifact.0 + ".oven-unit")
     if not artifact.is_file() or not publication.is_file():
-        return Err("missing producer publication")
+        return Err(f"missing producer publication {publication.0}")
     record = JsonValue.parse(read_capture(publication, MAX_NATIVE_RECORD_BYTES)?).map_err((error) => error.message())?
     schema = publication_text(record, "schema")?
     refusal = publication_text(record, "refusal")?
@@ -603,7 +603,7 @@ def clone_source(root: Path, destination: Path, commit: str) -> Result[None, str
         .status()
         .map_err((error) => f"cannot clone measured source: {error}")?
     if not checkout_status.success():
-        return Err("cannot clone measured source")
+        return Err(f"cannot clone measured source from {root.0}")
     status = Command
         .new("git")
         .args(["-C", destination.0, "checkout", "--detach", commit])
@@ -612,7 +612,7 @@ def clone_source(root: Path, destination: Path, commit: str) -> Result[None, str
         .status()
         .map_err((error) => f"cannot select measured source: {error}")?
     if not status.success():
-        return Err("cannot select measured source")
+        return Err(f"cannot select measured source {commit} in {destination.0}")
     return Ok(None)
 
 
@@ -624,7 +624,7 @@ def committed_source(root: Path) -> Result[str, str]:
         .output()
         .map_err((error) => f"cannot resolve measured source: {error}")?
     if not output.status.success():
-        return Err("cannot resolve measured source")
+        return Err(f"cannot resolve measured source in {root.0}")
     return Ok(str(RustString.from_utf8(output.stdout).map_err((error) => str(error))?).strip())
 
 

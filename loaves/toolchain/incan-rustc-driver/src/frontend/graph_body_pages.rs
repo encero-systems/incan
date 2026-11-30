@@ -151,12 +151,12 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
 
     fn reopen_namespace_peers(&self, source: &str, changed: &std::collections::BTreeSet<String>) -> Result<(), String> {
         let Some(bakery) = &self.bakery else { return Ok(()) };
-        if !self
-            .root
-            .join("reopen-snapshot.crumb")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
+        if !self.root.join("reopen-snapshot.crumb").try_exists().map_err(|error| {
+            format!(
+                "cannot inspect {}: {error}",
+                self.root.join("reopen-snapshot.crumb").display()
+            )
+        })? {
             return Ok(());
         }
         let Some(oven) = std::env::var_os("INCAN_GRAPH_PEER_READER") else {
@@ -168,7 +168,7 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
                 tempfile::Builder::new()
                     .prefix("incan-reopened-peers-")
                     .tempdir()
-                    .map_err(|e| e.to_string())
+                    .map_err(|error| format!("cannot create the reopened peers directory: {error}"))
             })
             .as_ref()
             .map_err(Clone::clone)?;
@@ -296,11 +296,12 @@ pub(super) fn read_graph_body_records(
             bakery,
             reopened: std::sync::OnceLock::new(),
         }));
-    if path
-        .join("ranked-source-edit.crumb")
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
+    if path.join("ranked-source-edit.crumb").try_exists().map_err(|error| {
+        format!(
+            "cannot inspect {}: {error}",
+            path.join("ranked-source-edit.crumb").display()
+        )
+    })? {
         return bind_contextual_rank(path, records).map(|records| (records, namespaces));
     }
     Ok((records, namespaces))
@@ -316,17 +317,16 @@ fn bind_contextual_rank(
         const LIMIT: u64 = 65_536;
         let mut bytes = Vec::new();
         std::fs::File::open(directory.join(name))
-            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("cannot open contextual ranked page {name}: {error}"))?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("cannot read contextual ranked page {name}: {error}"))?;
         if bytes.len() as u64 > LIMIT {
             return Err(format!("contextual ranked page {name} exceeds its bound"));
         }
         Ok(bytes)
     };
-    let demand = internal_models::decode_demand_page(&bounded("ranked-source-edit.crumb")?)
-        .map_err(|error| error.to_string())?;
+    let demand = internal_models::decode_demand_page(&bounded("ranked-source-edit.crumb")?)?;
     let [owner, source]: [_; 2] = demand
         .keys
         .try_into()
@@ -351,8 +351,7 @@ fn bind_contextual_rank(
     {
         return Err("contextual ranked edit does not bind a project source owner".into());
     }
-    let order = internal_models::decode_namespace_order(&bounded("ranked-source-order.crumb")?, &owner.origin)
-        .map_err(|error| error.to_string())?;
+    let order = internal_models::decode_namespace_order(&bounded("ranked-source-order.crumb")?, &owner.origin)?;
     if order.evidence != owner.context || order.members.as_slice() != [owner.facet.as_str()] {
         return Err("contextual ranked edit does not match its namespace certificate".into());
     }

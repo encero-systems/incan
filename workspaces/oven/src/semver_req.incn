@@ -167,7 +167,7 @@ def parse_comparator(value: str) -> Result[Comparator, str]:
     """Parse one operator and up to three components; wildcard positions must form a trailing suffix."""
     for character in value:
         if character not in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .-+*^~<>=":
-            return Err("invalid character or non-space whitespace in comparator")
+            return Err(f"invalid character or non-space whitespace in comparator {value}")
     mut source = value.strip()
     mut operator = Operator.Caret
     mut explicit = false
@@ -204,7 +204,7 @@ def parse_comparator(value: str) -> Result[Comparator, str]:
             parts.append(part)
     if wildcard:
         if len(raw) > 3 or "+" in source or "-" in source:
-            return Err("invalid wildcard comparator")
+            return Err(f"invalid wildcard comparator {value}")
         if len(parts) == 0 and (explicit or len(raw) != 1):
             return Err("operator on major wildcard")
         for part in parts:

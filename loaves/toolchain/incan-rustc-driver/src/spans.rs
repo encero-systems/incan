@@ -217,7 +217,9 @@ mod tests {
 
         retain_checked_sources(&carried)?;
         let copy = checked_copy(name).ok_or("the carried text restored no copy")?;
-        assert_eq!(std::fs::read_to_string(copy).map_err(|error| error.to_string())?, text);
+        let restored =
+            std::fs::read_to_string(&copy).map_err(|error| format!("cannot read {}: {error}", copy.display()))?;
+        assert_eq!(restored, text);
         retain_checked_sources(&[])
     }
 }

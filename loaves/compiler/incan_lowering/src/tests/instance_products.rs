@@ -13,6 +13,7 @@ use incan_mir_plan_native::{
     encode_instance_request, encode_plan_function_record, source_span, unit_nominals,
 };
 
+use crate::file_access;
 use crate::scalar_store::{retain_scalar, retained_scalar, scalar_inputs};
 
 /// A unit function whose block and return sit on the owner's first body line.
@@ -37,14 +38,13 @@ fn entry_function(name: &str, owner: &SourceSpan) -> Function {
 fn products(test: &str) -> Result<PathBuf, String> {
     let directory = std::env::temp_dir().join(format!("incan-lowering-instance-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    file_access::create_dir(&directory)?;
     Ok(directory)
 }
 
 /// The single retained product record.
 fn only_product(products: &Path) -> Result<PathBuf, String> {
-    for entry in std::fs::read_dir(products).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(products)? {
         if path.to_string_lossy().ends_with(".incnfunction") {
             return Ok(path);
         }
@@ -105,7 +105,7 @@ fn a_retained_product_is_a_crumb_row() -> Result<(), String> {
     let function = entry_function("main", &owner);
     let inputs = scalar_inputs("sha256:checked", &function.name, &owner, false, "reads");
     retain_scalar(&text(&directory), &inputs, &function, &[], &[], &[], &[], &[])?;
-    let encoded = std::fs::read(only_product(&directory)?).map_err(|error| error.to_string())?;
+    let encoded = file_access::read_file(only_product(&directory)?)?;
     assert_eq!(&decode_plan_function_record(&encoded)?.function[..4], b"CRMB");
     assert_eq!(
         &encoded[..4],
@@ -126,9 +126,9 @@ fn an_altered_instance_request_makes_the_product_a_miss() -> Result<(), String> 
     let requests = vec![instance_row(CheckedType::Primitive(CheckedPrimitiveType::Int))?];
     retain_scalar(&text(&directory), &inputs, &function, &[], &[], &[], &[], &requests)?;
     let path = only_product(&directory)?;
-    let mut record = decode_plan_function_record(&std::fs::read(&path).map_err(|error| error.to_string())?)?;
+    let mut record = decode_plan_function_record(&file_access::read_file(&path)?)?;
     record.requests = vec![instance_row(CheckedType::Primitive(CheckedPrimitiveType::Str))?];
-    std::fs::write(&path, encode_plan_function_record(&record)?).map_err(|error| error.to_string())?;
+    file_access::write_file(&path, encode_plan_function_record(&record)?)?;
     let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let restored = retained_scalar(
         &text(&directory),

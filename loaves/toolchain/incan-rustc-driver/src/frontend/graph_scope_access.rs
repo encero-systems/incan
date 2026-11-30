@@ -168,7 +168,7 @@ impl GraphScopeAccess {
         let mut bytes = Vec::new();
         file.take(FORMAT.len() as u64 + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("cannot read executable graph format {}: {error}", path.display()))?;
         if bytes != FORMAT {
             return Err("unsupported selected executable graph format".into());
         }
@@ -263,14 +263,17 @@ fn open_snapshot(request: &Path, bakery: Option<&Path>) -> Result<ExecutableSnap
     let path = request.join("reopen-snapshot.crumb");
     let input = std::fs::File::open(&path)
         .map_err(|error| format!("cannot open executable scope snapshot {}: {error}", path.display()))?;
-    if !input.metadata().map_err(|error| error.to_string())?.is_file() {
+    let described = input
+        .metadata()
+        .map_err(|error| format!("cannot inspect executable scope snapshot {}: {error}", path.display()))?;
+    if !described.is_file() {
         return Err("executable scope snapshot is not a regular file".into());
     }
     let mut encoded = Vec::new();
     input
         .take(MAX_DESCRIPTOR + 1)
         .read_to_end(&mut encoded)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| format!("cannot read executable scope snapshot {}: {error}", path.display()))?;
     if encoded.len() as u64 > MAX_DESCRIPTOR {
         return Err("executable scope snapshot exceeds its byte limit".into());
     }

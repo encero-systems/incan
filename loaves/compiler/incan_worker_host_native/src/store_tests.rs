@@ -26,14 +26,14 @@ impl Scratch {
     fn new(name: &str) -> Result<Self, String> {
         let path = std::env::temp_dir().join(format!("iwhn-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&path).map_err(|error| format!("cannot create {}: {error}", path.display()))?;
         Ok(Self(path))
     }
 
     /// Create the named subdirectory if it is missing and return its path.
     fn dir(&self, name: &str) -> Result<PathBuf, String> {
         let path = self.0.join(name);
-        std::fs::create_dir_all(&path).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(&path).map_err(|error| format!("cannot create {}: {error}", path.display()))?;
         Ok(path)
     }
 }
@@ -79,7 +79,9 @@ fn write(view: &Snapshot, entries: &[(&str, &[u8])]) -> Result<Snapshot, String>
 /// Read a found value as UTF-8 text, failing when the read selected a tombstone or nothing.
 fn found_text(found: Lookup) -> Result<String, String> {
     match found {
-        Lookup::Found(value) => String::from_utf8(owned(&value)).map_err(|error| error.to_string()),
+        Lookup::Found(value) => {
+            String::from_utf8(owned(&value)).map_err(|error| format!("the found value is not UTF-8 text: {error}"))
+        }
         Lookup::Deleted => Err("snapshot read selected a tombstone".to_owned()),
         Lookup::Absent => Err("snapshot read selected absence".to_owned()),
     }
@@ -102,9 +104,11 @@ fn home_view(home: &Path, store: &Path, identity: &str) -> Result<String, String
         locator: text(store),
         home_view: view.clone(),
     };
-    std::fs::write(home.join("bakery.view.crumb"), encode_store_binding(&binding)?)
-        .map_err(|error| error.to_string())?;
-    std::fs::write(&descriptor, portable_store_view(&binding)?).map_err(|error| error.to_string())?;
+    let crumb = home.join("bakery.view.crumb");
+    std::fs::write(&crumb, encode_store_binding(&binding)?)
+        .map_err(|error| format!("cannot write {}: {error}", crumb.display()))?;
+    std::fs::write(&descriptor, portable_store_view(&binding)?)
+        .map_err(|error| format!("cannot write {}: {error}", descriptor.display()))?;
     Ok(view)
 }
 
@@ -270,7 +274,8 @@ fn two_homes_over_one_bakery_keep_their_own_views() -> Result<(), String> {
     // Staging again keeps a home's view, and a copied portable descriptor names the same view.
     assert_eq!(bound(&first)?.home_view, first_binding.home_view);
     let copy = scratch.dir("copy")?;
-    std::fs::copy(first.join("bakery.view"), copy.join("bakery.view")).map_err(|error| error.to_string())?;
+    std::fs::copy(first.join("bakery.view"), copy.join("bakery.view"))
+        .map_err(|error| format!("cannot copy the bakery view descriptor: {error}"))?;
     let copied = stage_snapshot(&copy, &store, &project, &["compiler.input"], SNAPSHOT_FORMAT_PROFILE)?;
     assert_eq!(bound(&copy)?.home_view, first_binding.home_view);
     let reopened = resolve_snapshot(&text(&copy), &copied.digest).map_err(|fault| fault.message())?;

@@ -138,8 +138,8 @@ pub def selected_program_handle(selected: Borrowed[Snapshot]) -> Result[Option[s
 pub def program_view(handle: str) -> Result[str, str]:
     """Decode only the bounded view locator of an opaque handle."""
     if len(handle) < 74 or not handle.startswith("program:") or handle[72:73] != ":":
-        return Err("invalid native program handle")
+        return Err(f"invalid native program handle {handle}")
     for character in handle[8:72]:
         if character not in "0123456789abcdef":
-            return Err("invalid native program identity")
+            return Err(f"invalid native program identity in handle {handle}")
     return Ok(handle[73:])

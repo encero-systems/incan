@@ -221,7 +221,7 @@ def read_census_runner_failure(run: Path) -> Result[str, str]:
     path = run.joinpath(CENSUS_RUNNER_FAILURE)
     size = path.stat().and_then((metadata) => metadata.size()).map_err((error) => error.message())?
     if size == 0 or size > CENSUS_RUNNER_FAILURE_LIMIT:
-        return Err("invalid Census runner failure size")
+        return Err(f"invalid Census runner failure size {size} in {path.0}")
     file = path.open("rb").map_err((error) => error.message())?
     raw = file.read_exact(size).map_err((error) => error.message())?
     return raw.decode("utf-8", "strict").map_err((_) => "Census runner failure is not UTF-8")

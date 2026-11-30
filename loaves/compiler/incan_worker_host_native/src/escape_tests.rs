@@ -44,7 +44,7 @@ fn unhex(text: &str) -> Result<Vec<u8>, String> {
 
 /// Decodes one hex corpus entry into the UTF-8 text it spells.
 fn corpus_text(encoded: &str) -> Result<String, String> {
-    String::from_utf8(unhex(encoded)?).map_err(|error| error.to_string())
+    String::from_utf8(unhex(encoded)?).map_err(|error| format!("corpus entry is not UTF-8 text: {error}"))
 }
 
 /// Builds a prepare message that carries `text` in every field.

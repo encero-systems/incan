@@ -225,7 +225,7 @@ def merged_requests(requests: list[JsonValue]) -> Result[dict[str, RegistrySelec
             continue
         requirement = match version.as_str():
             Some(text) => text
-            None => return Err("invalid Rust import version")
+            None => return Err(f"invalid Rust import version for {name}")
 
         if name in versions and versions[name] != requirement:
             return Err(f"Rust crate `{name}` has conflicting inline versions: {versions[name]} and {requirement}")

@@ -92,7 +92,7 @@ pub class Connection:
                 Some(open) =>
                     mut limited = Read.by_ref(open).take(remaining)
                     match limited.read_to_end(payload):
-                        Ok(0) => return Err("cannot read frame: failed to fill whole buffer")
+                        Ok(0) => return Err(f"cannot read frame: failed to fill whole buffer ({len(payload)} of {count} bytes)")
                         Ok(_) => pass
                         Err(error) =>
                             if error.kind() == ErrorKind.Interrupted:

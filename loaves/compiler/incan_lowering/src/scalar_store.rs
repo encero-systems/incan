@@ -18,6 +18,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
+use crate::file_access;
 use crate::plan_indices::plan_index;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
@@ -199,7 +200,7 @@ pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Resul
     // produced before its final native function existed. Keep that first production verdict while recording the
     // current nominal ordinals and positions. Other products still require exact equality.
     if event.reused && path.is_file() {
-        let prior = decode_lowering_event(&std::fs::read(&path).map_err(|error| error.to_string())?)?;
+        let prior = decode_lowering_event(&file_access::read_file(&path)?)?;
         if prior.key == key
             && prior.module == event.module
             && prior.identity == event.identity
@@ -279,9 +280,9 @@ fn write_scalar_refusal(
 /// Write one report record, creating the report directory when it is missing.
 fn write_report(path: &Path, encoded: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        file_access::create_dir(parent)?;
     }
-    std::fs::write(path, encoded).map_err(|error| error.to_string())
+    file_access::write_file(path, encoded)
 }
 
 /// Keep one resolved declaration position in an event or a module note.

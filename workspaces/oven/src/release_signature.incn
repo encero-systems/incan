@@ -213,7 +213,7 @@ def entry(value: JsonValue) -> Result[Entry, str]:
     for item in member_items(proof, "hashes")?:
         match item.as_str():
             Some(encoded) => hashes.append(octets(encoded)?)
-            None => return Err("malformed inclusion proof")
+            None => return Err("malformed inclusion proof: a hash is not a string")
     body_text = member_text(value, "canonicalizedBody")?
     return Ok(
         Entry(
@@ -299,7 +299,7 @@ def included(found: Entry, log: Log) -> Result[None, str]:
     # 2. The checkpoint's note: an origin line, the tree size, the root hash, then a blank line and signatures.
     halves = found.checkpoint.split("\n\n")
     if len(halves) != 2:
-        return Err("malformed transparency-log checkpoint")
+        return Err(f"malformed transparency-log checkpoint: {len(halves)} sections, expected 2")
     note = halves[0] + "\n"
     lines = halves[0].split("\n")
     if len(lines) < 3 or count(lines[1])? != found.tree_size or octets(lines[2])? != found.root:
@@ -372,11 +372,11 @@ def text_of(value: bytes) -> Result[str, str]:
 def count(text: str) -> Result[int, str]:
     """Read a non-negative decimal of at most 18 digits."""
     if len(text) == 0 or len(text) > 18:
-        return Err("malformed signature document: expected a number")
+        return Err(f"malformed signature document: expected a number of 1 to 18 digits, found {len(text)}")
     mut value = 0
     for digit in text.encode("utf-8"):
         if int(digit) < 48 or int(digit) > 57:
-            return Err("malformed signature document: expected a number")
+            return Err(f"malformed signature document: expected a number, found {text}")
         value = value * 10 + int(digit) - 48
     return Ok(value)
 

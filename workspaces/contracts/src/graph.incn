@@ -664,7 +664,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
         remove(graph)?
     legacy = invoke(incan, arguments, project, environment)?
     if library_artifacts(project)? != bodies:
-        return Err("missing graph-view repair changed an unaffected compiled body")
+        return Err(f"missing graph-view repair changed an unaffected compiled body in {project.0}")
     repeated = invoke(incan, arguments, project, environment)?
     stable = legacy.stdout == repeated.stdout and legacy.code == repeated.code
     if legacy.code != Some(0) or legacy.stdout != original.stdout or not stable:

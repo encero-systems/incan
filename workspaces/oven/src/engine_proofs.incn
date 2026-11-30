@@ -114,7 +114,7 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
         return Err("a proof run id must contain 32 hexadecimal digits")
     for character in run:
         if character not in "0123456789abcdef":
-            return Err("invalid proof run id")
+            return Err(f"invalid proof run id {run}")
     selected = snapshot(store).map_err((error) => error.message())?
     match get(selected, report_key(run)).map_err((error) => error.message())?:
         None => return Err("no retained proof report for this run")

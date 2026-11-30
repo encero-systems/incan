@@ -64,10 +64,10 @@ pub def indexed_surface(row: JsonValue, directory: Path) -> Result[Surface, str]
         return Err(f"sidecar differs from the legacy package: {path.0}")
     encoded = match header.slice(version + 8, length):
         Some(part) => part.to_bytes()
-        None => return Err("invalid executable index range")
+        None => return Err(f"invalid executable index range: {path.0}")
     payload = match view.slice(prefix, view.len() - prefix):
         Some(part) => part
-        None => return Err("invalid executable payload offset")
+        None => return Err(f"invalid executable payload offset: {path.0}")
     size: u64 = payload.len().wrapping_resize()
     index = SurfaceIndex.decode(encoded, size).map_err((error) => str(error))?
     if index.library != required_text(row, "loaf")?:

@@ -24,18 +24,24 @@ pub(crate) fn write(plan: &Plan, tcx: TyCtxt<'_>) -> Result<(), String> {
     };
     let mut report = String::from("incan-native-plan-report\t2\n");
     let (bytes, sha256) = whole_plan_digest(plan)?;
-    writeln!(report, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256))
-        .map_err(|error| error.to_string())?;
+    writeln!(report, "plan-postcard\tbytes\t{bytes}\tsha256\t{}", hex::encode(sha256)).map_err(format_error)?;
     write_plan(plan, &mut report)?;
     write_monomorphization(tcx, &mut report)?;
     std::fs::write(&path, report).map_err(|error| format!("cannot write native plan report: {error}"))
 }
 
+/// The refusal for a report row that cannot be formatted, naming the report it belonged to.
+fn format_error(error: std::fmt::Error) -> String {
+    format!("cannot format the native plan report: {error}")
+}
+
 /// Hash every ordered input to the adapter without allocating a second encoded native plan.
 fn whole_plan_digest(plan: &Plan) -> Result<(usize, [u8; 32]), String> {
     let writer = postcard::to_io(plan, BufWriter::with_capacity(64 * 1024, PlanDigest::new(io::sink())))
-        .map_err(|error| error.to_string())?;
-    let digest = writer.into_inner().map_err(|error| error.to_string())?;
+        .map_err(|error| format!("cannot encode the native plan for its digest: {error}"))?;
+    let digest = writer
+        .into_inner()
+        .map_err(|error| format!("cannot flush the native plan digest: {error}"))?;
     Ok(digest.finish())
 }
 
@@ -88,7 +94,7 @@ mod digest_tests {
         let span = incan_mir_plan_native::source_span("fixture.incn", 1, 1);
         let mut plan = Plan::new(Vec::new(), Vec::new(), Vec::new(), Vec::new(), span);
         plan.programs = vec!["first".repeat(14_000), String::from("second")];
-        let bytes = postcard::to_allocvec(&plan).map_err(|error| error.to_string())?;
+        let bytes = postcard::to_allocvec(&plan).map_err(|error| format!("cannot encode the test plan: {error}"))?;
         let expected: [u8; 32] = Sha256::digest(&bytes).into();
         assert_eq!(whole_plan_digest(&plan)?, (bytes.len(), expected));
         plan.programs.swap(0, 1);
@@ -201,7 +207,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
         "plan\tfunctions\t{}\tlocals\t{total_locals}\tblocks\t{total_blocks}\tstatements\t{total_statements}\tcalls\t{total_calls}\tdrops\t{total_drops}\tcleanup-blocks\t{total_cleanup_blocks}\tcleanup-drops\t{total_cleanup_drops}\tcleanup-roots\t{total_cleanup_roots}\tunique-cleanup-roots\t{total_unique_cleanup_roots}\tcleanup-chain-steps\t{total_cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{total_model_clones}\tenum-clones\t{total_enum_clones}\tclosure-clones\t{total_closure_clones}",
         plan.functions.len(),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(format_error)?;
     for (
         nodes,
         statements,
@@ -226,7 +232,7 @@ fn write_plan(plan: &Plan, report: &mut String) -> Result<(), String> {
             report,
             "plan-function\t{nodes}\tstatements\t{statements}\tblocks\t{blocks}\tlocals\t{locals}\tcalls\t{calls}\tdrops\t{drops}\tcleanup-blocks\t{cleanup_blocks}\tcleanup-drops\t{cleanup_drops}\tcleanup-roots\t{cleanup_roots}\tunique-cleanup-roots\t{unique_cleanup_roots}\tcleanup-chain-steps\t{cleanup_chain_steps}\tmaximum-cleanup-chain\t{maximum_cleanup_chain}\tmodel-clones\t{model_clones}\tenum-clones\t{enum_clones}\tclosure-clones\t{closure_clones}\t{file}\t{name}",
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(format_error)?;
     }
     Ok(())
 }
@@ -327,7 +333,7 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
             unit.items().len(),
             unit.size_estimate(),
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(format_error)?;
         for (item, data) in unit.items() {
             placements += 1;
             let symbol = item.symbol_name(tcx).to_string();
@@ -350,7 +356,7 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
         records.len(),
         partitions.codegen_units.len(),
     )
-    .map_err(|error| error.to_string())?;
+    .map_err(format_error)?;
     let mut ranked = records.into_iter().collect::<Vec<_>>();
     ranked.sort_by(|left, right| {
         right
@@ -370,7 +376,7 @@ fn write_monomorphization(tcx: TyCtxt<'_>, report: &mut String) -> Result<(), St
             record.definition,
             symbol,
         )
-        .map_err(|error| error.to_string())?;
+        .map_err(format_error)?;
     }
     Ok(())
 }

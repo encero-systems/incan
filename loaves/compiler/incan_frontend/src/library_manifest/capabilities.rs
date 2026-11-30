@@ -42,7 +42,8 @@ impl CapabilityCatalog {
             vocabulary: bool,
             provider_operations: bool,
         }
-        let published: Metadata = LibraryManifest::decode_compiler_record_value(bytes).map_err(|e| e.to_string())?;
+        let published: Metadata = LibraryManifest::decode_compiler_record_value(bytes)
+            .map_err(|error| format!("cannot decode the capability metadata of {name}: {error}"))?;
         if published.name != name {
             return Err(format!(
                 "global compiler facts name {} instead of {name}",

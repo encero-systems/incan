@@ -180,7 +180,7 @@ pub def evaluate_reader(
     status = directory.joinpath("unavailable")
     if status.is_file():
         if status.read_bytes().map_err((error) => error.message())? != b"missing-settled-peer":
-            return Err("invalid ranked reader admission disposition")
+            return Err(f"invalid ranked reader admission disposition for {demand.identity} in {status.0}")
         finish_producer(attempt, "unavailable")
         return Ok(None)
     declaration = directory.joinpath("declaration.crumb").read_bytes().map_err((error) => error.message())?

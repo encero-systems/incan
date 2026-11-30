@@ -156,7 +156,7 @@ def checked_path(root: Path, entry: JsonValue, mut seen: set[str]) -> Result[Pat
     """Keep manifest members relative to the corpus root and disallow repeated members."""
     relative = text(entry, "path")?
     if relative == "" or relative in seen or "\\" in relative or ":" in relative:
-        return Err("invalid or duplicate corpus path")
+        return Err(f"invalid or duplicate corpus path {relative}")
     for segment in relative.split("/"):
         if segment in ["", ".", ".."]:
             return Err("corpus path escapes its declared root")

@@ -24,7 +24,7 @@ def body_description() -> Description:
 pub def encode_body_frame(key: RecordKey, profile: str, frame: bytes) -> Result[bytes, str]:
     """Keep every byte of the kernel representation and bind it to the issuing profile and owner."""
     if key.family != "body-ir" or profile == "" or len(frame) == 0:
-        return Err("invalid executable owner frame")
+        return Err(f"invalid executable owner frame for {key.origin} {key.identity}")
     return encode_graph_row(BODY_FRAME, body_description(), [
         required_value(b"digest", Value.Binary(sha256.digest(frame))), required_value(b"frame_", Value.Binary(frame)),
         required_value(b"key___", key_value(key)), required_value(b"profil", Value.Text(profile)),
@@ -73,4 +73,4 @@ pub def read_eligibility(key: RecordKey, encoded: bytes) -> Result[Option[str], 
             if len(values) == 1:
                 return Ok(Some(text(values[0])?))
         _ => pass
-    return Err("invalid checking eligibility")
+    return Err(f"invalid checking eligibility for {key.origin} {key.identity}")

@@ -209,10 +209,10 @@ def named_digests(value: Value) -> Result[Dict[str, str], str]:
         owner = text(pair[0])?
         digest = text(pair[1])?
         if owner in named or len(digest) != 64:
-            return Err("invalid checked-page owner binding")
+            return Err(f"invalid checked-page owner binding {owner}")
         for digit in digest:
             if digit not in "0123456789abcdef":
-                return Err("invalid checked-page digest")
+                return Err(f"invalid checked-page digest for owner {owner}")
         named[owner] = digest
     return Ok(named)
 

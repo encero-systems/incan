@@ -669,7 +669,12 @@ fn checked_codegraph(
     let records =
         incan_driver::inspect::codegraph::collect_checked_unit_codegraph(unit, session, modules, analysis, own_bodies);
     session.loaves().validate_demands().map_err(|error| error.to_string())?;
-    incan_codegraph::artifact::encode_graph(&records, &unit.project_root).map_err(|error| error.to_string())
+    incan_codegraph::artifact::encode_graph(&records, &unit.project_root).map_err(|error| {
+        format!(
+            "cannot encode the codegraph of {}: {error}",
+            unit.project_root.display()
+        )
+    })
 }
 
 /// What a complete attempt produced besides its Body IR modules.

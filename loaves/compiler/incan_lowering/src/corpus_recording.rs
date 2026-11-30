@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use sha2::{Digest, Sha256};
 
 use crate::corpus::Case;
+use crate::file_access;
 
 /// A corpus being recorded into `root`: `blobs/`, `cases/` and `publications/`, as [`crate::corpus::Corpus`] reads
 /// them.
@@ -25,7 +26,7 @@ impl Recording {
             return Err(format!("recording destination {} already exists", root.display()));
         }
         for part in ["blobs", "cases", "publications"] {
-            std::fs::create_dir_all(root.join(part)).map_err(|error| error.to_string())?;
+            file_access::create_dir(root.join(part))?;
         }
         // Inputs and every publication the replay does not reach stay as the source has them.
         for part in ["blobs", "publications"] {
@@ -33,9 +34,11 @@ impl Recording {
                 continue;
             };
             for entry in entries {
-                let path = entry.map_err(|error| error.to_string())?.path();
+                let path = entry
+                    .map_err(|error| format!("cannot list {}: {error}", source.join(part).display()))?
+                    .path();
                 if let Some(name) = path.file_name() {
-                    std::fs::copy(&path, root.join(part).join(name)).map_err(|error| error.to_string())?;
+                    file_access::copy_file(&path, root.join(part).join(name))?;
                 }
             }
         }
@@ -49,7 +52,7 @@ impl Recording {
         let digest = hex::encode(Sha256::digest(bytes));
         let path = self.root.join("blobs").join(&digest);
         if !path.exists() {
-            std::fs::write(&path, bytes).map_err(|error| error.to_string())?;
+            file_access::write_file(&path, bytes)?;
         }
         Ok(digest)
     }
@@ -57,10 +60,9 @@ impl Recording {
     /// Every file directly in `directory`, by name in name order, each stored as a blob.
     pub fn files(&self, directory: &Path) -> Result<Vec<(String, String)>, String> {
         let mut files = Vec::new();
-        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
+        for path in file_access::read_dir(directory)? {
             if path.is_file() {
-                let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+                let bytes = file_access::read_file(&path)?;
                 let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
                 files.push((name, self.store(&bytes)?));
             }
@@ -71,20 +73,21 @@ impl Recording {
 
     /// Write one recorded case under its corpus file name.
     pub fn write_case(&self, file_name: &str, case: &Case) -> Result<(), String> {
-        let bytes = postcard::to_allocvec(case).map_err(|error| error.to_string())?;
-        std::fs::write(self.root.join("cases").join(file_name), bytes).map_err(|error| error.to_string())
+        let bytes =
+            postcard::to_allocvec(case).map_err(|error| format!("cannot encode corpus case {file_name}: {error}"))?;
+        file_access::write_file(self.root.join("cases").join(file_name), bytes)
     }
 
     /// Write the report a plan publishes, under the digest of the reference plan it is compared for.
     pub fn write_publication(&self, plan_digest: &str, files: &[(String, Vec<u8>)]) -> Result<(), String> {
-        let bytes = postcard::to_allocvec(&files.to_vec()).map_err(|error| error.to_string())?;
-        std::fs::write(
+        let bytes = postcard::to_allocvec(&files.to_vec())
+            .map_err(|error| format!("cannot encode the publication of plan {plan_digest}: {error}"))?;
+        file_access::write_file(
             self.root
                 .join("publications")
                 .join(format!("{plan_digest}.publication")),
             bytes,
         )
-        .map_err(|error| error.to_string())
     }
 }
 

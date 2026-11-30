@@ -124,7 +124,7 @@ impl Project for DeclarationSignature {
         let spelling = String::restore(value)?;
         crate::library_manifest::validate_source_signature(&spelling)?;
         // The kernel exposes its scalar as a one-field tuple struct through its existing typed Serde contract.
-        Self::deserialize(SeqDeserializer::<_, Error>::new(std::iter::once(spelling)))
-            .map_err(|error| error.to_string())
+        Self::deserialize(SeqDeserializer::<_, Error>::new(std::iter::once(spelling.clone())))
+            .map_err(|error| format!("cannot restore the callable field scalar `{spelling}`: {error}"))
     }
 }

@@ -60,7 +60,7 @@ pub model Reader:
                 return Err("page vector count differs from its contents")
             return Ok(values)
         if tag != 1 or count > (self.view.len() - self.offset) // 8:
-            return Err("invalid page vector encoding")
+            return Err(f"invalid page vector encoding: tag {tag}, count {count}")
         mut values: list[str] = []
         for _index in range(count):
             values.append(self.text()?)

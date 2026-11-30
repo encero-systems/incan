@@ -118,7 +118,7 @@ def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMembe
             node = text(parts[0])?
             selector = text(parts[1])?
             if node == "" or selector not in ["checked_calls", "arg_coercions"]:
-                return Err("invalid library call shape field")
+                return Err(f"invalid library call shape field {node} for {owner}")
             fields.append(CallShapeField(node=node, selector=selector, values=[text(item)? for item in items(parts[2])?]))
         owners.append(OwnerCallShapes(module=module, identity=identity, fields=fields))
     mut covered: list[str] = []

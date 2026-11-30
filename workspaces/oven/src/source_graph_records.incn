@@ -65,15 +65,16 @@ def read_requests(value: Value) -> Result[list[JsonValue], str]:
     mut result: list[JsonValue] = []
     for item in items(value)?:
         row = tuple_items(item, 4)?
+        crate_name = text(row[0])?
         mut version = JsonValue.null()
         match row[1]:
             Value.NoneValue => pass
             Value.Some(values) =>
                 if len(values) != 1:
-                    return Err("invalid Rust import version")
+                    return Err(f"invalid Rust import version for {crate_name}")
                 version = JsonValue.string(text(values[0])?)
-            _ => return Err("invalid Rust import version")
-        result.append(JsonValue.object({"crate": JsonValue.string(text(row[0])?), "version": version,
+            _ => return Err(f"invalid Rust import version for {crate_name}")
+        result.append(JsonValue.object({"crate": JsonValue.string(crate_name), "version": version,
             "features": read_text_list(row[2])?, "source": JsonValue.string(text(row[3])?)}))
     return Ok(result)
 
@@ -144,9 +145,9 @@ pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[Json
                 Value.NoneValue => pass
                 Value.Some(values) =>
                     if len(values) != 1:
-                        return Err("invalid source graph imports")
+                        return Err(f"invalid source graph imports for scope {index}")
                     graph["imports"] = JsonValue.array(read_requests(values[0])?)
-                _ => return Err("invalid source graph imports")
+                _ => return Err(f"invalid source graph imports for scope {index}")
             mut surfaced: list[JsonValue] = []
             for item in items(surfaces[index])?:
                 pair = tuple_items(item, 2)?

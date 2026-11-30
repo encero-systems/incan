@@ -107,10 +107,10 @@ def select_witness_frames(
     """Recover the exact typed request and independently resolve its selected frame or page."""
     fields = selection.split("\t")
     if len(fields) < 3 or len(fields[0]) != 64:
-        return Err("invalid graph witness identity")
+        return Err(f"invalid graph witness identity {selection}")
     ordinal_text = fields[1]
     if ordinal_text == "" or len(ordinal_text) > 9 or not digits_only(ordinal_text):
-        return Err("invalid graph witness ordinal")
+        return Err(f"invalid graph witness ordinal {ordinal_text}")
     ordinal = int(ordinal_text)
     # Only the first two delimiters belong to the event. The canonical key can end in an empty field.
     key = selection[len(fields[0]) + len(ordinal_text) + 2:]
@@ -124,7 +124,7 @@ def select_witness_frames(
     if let RecordSelection.Members(page) = request.selection:
         if request.key.family != OVERLOAD_MEMBERS:
             if page.order != "canonical" or request.byte_limit <= 0:
-                return Err("invalid membership request in graph witness")
+                return Err(f"invalid membership request in graph witness {ordinal} of receipt {fields[0]}")
             members = lookup_members(
                 selected, key, page.lower, page.upper, page.continuation, request.byte_limit,
             ).map_err((error) => error.message())?
@@ -162,7 +162,7 @@ class ReceiptViews:
     pub def read(mut self, selected: Snapshot, key: str) -> Result[Rc[ReadReceipt], str]:
         """Authenticate the selected content root once, sharing the immutable receipt across its witnesses."""
         if not key.startswith(RECEIPT_KEY_PREFIX) or len(key) != len(RECEIPT_KEY_PREFIX) + 64:
-            return Err("invalid graph receipt key")
+            return Err(f"invalid graph receipt key {key}")
         # The view length keeps arbitrary view text separate from the canonical receipt key.
         identity = f"{selected.generation}:{selected.digest}:{len(selected.view)}:{selected.view}{key}"
         if let Some(prior) = self.by_view.get(identity):

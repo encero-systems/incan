@@ -254,7 +254,7 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
 def page(graph: Snapshot, kind: str, root: str) -> Result[bytes, str]:
     """Authenticate every produced page against the exact root returned by the compiler worker."""
     if not valid_digest(root):
-        return Err("invalid ranked compiler output root")
+        return Err(f"invalid ranked compiler output root {root} for {kind}")
     value = required(graph, staged_key(kind, root))?
     if digest(value) != root:
         return Err("ranked compiler output differs from its root")

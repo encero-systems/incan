@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use crate::corpus::{Case, Corpus};
 use crate::corpus_recording::{Recording, recordable};
+use crate::file_access;
 
 /// A fresh scratch directory for one test.
 fn scratch(name: &str) -> PathBuf {
@@ -26,8 +27,8 @@ fn a_recording_is_refused_when_any_answer_differs() {
 #[test]
 fn a_recording_reads_back_as_a_corpus() -> Result<(), String> {
     let source = scratch("source");
-    std::fs::create_dir_all(source.join("blobs")).map_err(|error| error.to_string())?;
-    std::fs::write(source.join("blobs").join("input"), b"module bytes").map_err(|error| error.to_string())?;
+    file_access::create_dir(source.join("blobs"))?;
+    file_access::write_file(source.join("blobs").join("input"), b"module bytes")?;
     let root = scratch("recorded");
     let recording = Recording::create(&source, &root)?;
     assert!(
@@ -35,9 +36,9 @@ fn a_recording_reads_back_as_a_corpus() -> Result<(), String> {
         "a recording overwrote an existing destination"
     );
     let outputs = scratch("outputs");
-    std::fs::create_dir_all(outputs.join("nested")).map_err(|error| error.to_string())?;
-    std::fs::write(outputs.join("b.incnfunction"), b"second").map_err(|error| error.to_string())?;
-    std::fs::write(outputs.join("a.event"), b"first").map_err(|error| error.to_string())?;
+    file_access::create_dir(outputs.join("nested"))?;
+    file_access::write_file(outputs.join("b.incnfunction"), b"second")?;
+    file_access::write_file(outputs.join("a.event"), b"first")?;
     let files = recording.files(&outputs)?;
     assert!(
         files

@@ -79,15 +79,15 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
         fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
         legacy = match fields[2].value:
             Value.Boolean(flag) => flag
-            _ => return Err("invalid layout version flag")
+            _ => return Err(f"invalid layout version flag in {path.0}")
 
         snapshot = match fields[3].value:
             Value.Binary(value) => value
-            _ => return Err("invalid library snapshot bytes")
+            _ => return Err(f"invalid library snapshot bytes in {path.0}")
 
         layout = text(fields[1].value)?
         if (layout == "") != (len(snapshot) == 0) or (layout != "" and snapshot[:4] != b"CRMB"):
-            return Err("invalid bakery view selection")
+            return Err(f"invalid bakery view selection in {path.0}")
         return Ok(Some(ViewSelection(identity=text(fields[0].value)?, layout=layout, snapshot=snapshot, legacy=legacy)))
     previous = directory.joinpath(LEGACY_VIEW)
     if not previous.is_file():
@@ -98,7 +98,7 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
         return Ok(Some(ViewSelection(identity=identity, legacy=true)))
     layout = required_text(document, "layout")?
     if layout == "":
-        return Err("invalid library layout")
+        return Err(f"invalid library layout in {previous.0}")
     snapshot = required_text(document, "fact")?.encode("utf-8")
     return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=true)))
 

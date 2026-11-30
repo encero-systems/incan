@@ -7,7 +7,8 @@ pub(super) fn parse_emit_contract_model_command_args(
     mut args: Vec<serde_json::Value>,
 ) -> std::result::Result<EmitContractModelCommandArgs, String> {
     if args.len() == 1 && args[0].is_object() {
-        return serde_json::from_value(args.remove(0)).map_err(|error| error.to_string());
+        return serde_json::from_value(args.remove(0))
+            .map_err(|error| format!("invalid {EMIT_CONTRACT_MODEL_COMMAND} arguments: {error}"));
     }
     if args.len() < 2 {
         return Err(format!(
@@ -70,7 +71,7 @@ pub(super) fn collect_lsp_contract_model_bundles(
             .is_some_and(|extension| extension == LIBRARY_MANIFEST_EXTENSION)
     {
         let manifest = incan_frontend::library_manifest::LibraryManifest::read_from_path(&absolute)
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| format!("cannot read model metadata from {}: {error}", absolute.display()))?;
         let bundles = manifest.contract_metadata.models.model_bundles;
         if bundles.is_empty() {
             return Err(format!(
@@ -134,5 +135,22 @@ pub(super) fn emit_contract_model_command_payload(
             "stableModelId": bundle.stable_model_id,
             "bundle": bundle
         })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An object argument that is not a model-emit request is refused with the command it was meant for.
+    #[test]
+    fn a_malformed_object_argument_names_the_command() -> std::result::Result<(), String> {
+        let refusal = parse_emit_contract_model_command_args(vec![json!({ "format": 3 })])
+            .err()
+            .ok_or("a malformed object argument was accepted")?;
+        if !refusal.starts_with(&format!("invalid {EMIT_CONTRACT_MODEL_COMMAND} arguments: ")) {
+            return Err(format!("the refusal does not name the command: {refusal}"));
+        }
+        Ok(())
     }
 }

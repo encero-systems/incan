@@ -45,7 +45,7 @@ pub def key_values(source: JsonValue, name: str, hexadecimal: str, values: str) 
             Some(ScalarKind.String) =>
                 valid, decoded = decode_utf8(raw, false)
                 if not valid:
-                    return Err("invalid independent key UTF-8")
+                    return Err(f"invalid independent key UTF-8 in {hexadecimal}")
                 output.append(Value.Text(decoded))
             _ => return Err("nonbinary independent dictionary keys")
     return Ok(output)

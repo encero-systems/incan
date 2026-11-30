@@ -117,14 +117,14 @@ def check_gnu_name(name: bytes, names_size: int) -> Result[None, str]:
 def decimal_field(raw: bytes) -> Result[int, str]:
     """Read only unsigned writer fields with at most fifteen digits and optional right spaces."""
     if len(raw) == 0 or len(raw) > 15 or raw[0] < 48u8 or raw[0] > 57u8:
-        return Err("invalid decimal field in indexed archive header")
+        return Err(f"invalid decimal field of {len(raw)} bytes in indexed archive header")
     mut value = 0
     mut padded = false
     for octet in raw:
         if octet == 32u8:
             padded = true
         elif padded or octet < 48u8 or octet > 57u8:
-            return Err("invalid decimal field in indexed archive header")
+            return Err(f"invalid decimal field of {len(raw)} bytes in indexed archive header")
         else:
             value = value * 10 + int(octet) - 48
     return Ok(value)

@@ -251,7 +251,7 @@ pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[
         parts = tuple_items(row, 12)?
         bound = match parts[8]:
             Value.Boolean(flag) => flag
-            _ => return Err("invalid recorded plan-module selection")
+            _ => return Err(f"invalid recorded plan-module selection for origin {origin}")
         mut functions: list[SelectedPlanFunction] = []
         for item in items(parts[9])?:
             named = tuple_items(item, 4)?
