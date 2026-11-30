@@ -146,7 +146,7 @@ impl Formatter {
 
     /// Format one match arm.
     pub(super) fn format_match_arm(&mut self, arm: &Spanned<MatchArm>) {
-        self.writer.blank_lines(arm.leading_blank_lines as usize);
+        self.writer.blank_lines(usize::from(arm.leading_blank_lines));
         let arm = &arm.node;
 
         self.format_spanned_pattern(&arm.pattern);

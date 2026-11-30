@@ -90,7 +90,9 @@ fn const_float(value: &ConstValue) -> Option<f64> {
 /// Return whether a non-negative integer literal can initialize a sized numeric type.
 fn unsigned_int_literal_fits_numeric_target(lit: &IntLiteral, id: NumericTypeId) -> bool {
     match integer_bounds(id) {
-        Some(IntegerBounds::Signed { maximum, .. }) => lit.magnitude <= maximum as u128,
+        Some(IntegerBounds::Signed { maximum, .. }) => {
+            u128::try_from(maximum).is_ok_and(|maximum| lit.magnitude <= maximum)
+        }
         Some(IntegerBounds::Unsigned { maximum }) => lit.magnitude <= maximum,
         None => false,
     }

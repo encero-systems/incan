@@ -13,6 +13,7 @@ use internal_models_bindings::{
     MappedView, RowAdmission, RowRead, RowRequest, RowWriteRequest, binary_list_field_views,
     binary_message as view_error, codec_allowance, create_budget, crumb_message, view_len, view_request,
 };
+use internal_models_native::record_lengths::record_length;
 
 /// The largest encoded plan or graph record, in bytes.
 pub(crate) const MAX_RECORD_BYTES: i64 = 67_108_864;
@@ -261,7 +262,7 @@ fn framed(data: &[u8], output: &mut Vec<u8>) {
 fn unsigned(count: usize, output: &mut Vec<u8>) {
     let mut value = count;
     loop {
-        let group = (value & 0x7f) as u8;
+        let group = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value == 0 {
             output.push(group);
@@ -397,8 +398,12 @@ pub(crate) fn boolean_value(value: &Wire) -> Result<bool, String> {
 /// A signed integer admitted under the i64 field contract.
 pub(crate) fn number(value: &Wire) -> Result<i64, String> {
     match value {
-        // The i64 field contract admits only values in range; the reference resizes with wrapping.
-        Wire::Signed(item) => Ok(*item as i64),
+        // The i64 field contract admits only values in range; the reference resizes with wrapping, keeping the low 64
+        // bits.
+        Wire::Signed(item) => {
+            let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = item.to_le_bytes();
+            Ok(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+        }
         _ => Err("expected signed compiler graph integer".to_owned()),
     }
 }
@@ -718,7 +723,7 @@ pub(crate) struct Dictionary {
 
 /// Admit one complete envelope against `schema`, as `crumb_rows.admit_rows` does, and copy its dictionary modes.
 pub(crate) fn admit_row(encoded: &[u8], schema: &Schema, maximum: i64) -> Result<(AdmittedRow, Dictionary), String> {
-    if encoded.len() as u64 > maximum as u64 {
+    if record_length(encoded.len()) > maximum {
         return Err("encoded Crumb rows exceed their byte boundary".to_owned());
     }
     let mut budget = Budget::graph();
@@ -778,7 +783,7 @@ pub(crate) fn admit_root(
     schema: &Schema,
     name: &str,
 ) -> Result<(AdmittedRow, Vec<i64>), String> {
-    if encoded.len() as u64 > MAX_RECORD_BYTES as u64 {
+    if record_length(encoded.len()) > MAX_RECORD_BYTES {
         return Err(format!("{name} exceeds its byte limit"));
     }
     admit_root_request(RowRequest::new(encoded.to_vec(), false, true), root, schema, name)
@@ -1017,7 +1022,7 @@ fn build_fields(read: &mut RowRead, count: usize) -> Result<Vec<WireField>, Stri
 /// Write one plan-profile row under its root selector, refusing a row past the record byte limit.
 pub(crate) fn write_wire(key: &[u8], schema: &Schema, value: Wire) -> Result<Vec<u8>, String> {
     let encoded = write_row(schema, key, value)?;
-    if encoded.len() as u64 > MAX_RECORD_BYTES as u64 {
+    if record_length(encoded.len()) > MAX_RECORD_BYTES {
         return Err("native plan wire exceeds its byte limit".to_owned());
     }
     Ok(encoded)
@@ -1042,7 +1047,7 @@ pub(crate) fn read_wire(encoded: &[u8], key: &[u8], schema: &Schema) -> Result<W
 /// Serialize exactly one typed compiler graph record, as `graph_crumb_fields.encode_graph_row` does.
 pub(crate) fn encode_graph_row(key: &[u8], schema: &Schema, fields: Vec<WireField>) -> Result<Vec<u8>, String> {
     let encoded = write_row(schema, key, Wire::Record(fields))?;
-    if encoded.len() as u64 > MAX_RECORD_BYTES as u64 {
+    if record_length(encoded.len()) > MAX_RECORD_BYTES {
         return Err(format!(
             "encoded Crumb rows need {} bytes, limit {MAX_RECORD_BYTES}",
             encoded.len()

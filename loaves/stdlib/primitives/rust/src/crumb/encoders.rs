@@ -3,6 +3,22 @@
 //! This file depends on nothing else, so a crate that compiles Crumb's row sources by path includes it as its own
 //! `crumb` module and those sources name the encoders the same way in both crates.
 
+/// The `u64` of an in-memory length or position, as Crumb's receipts, keys and fixed-width offsets record it.
+///
+/// A `usize` is at most 64 bits wide on every target Rust supports, so the value is always kept; `u64::MAX` stands in
+/// only for a wider target, where it still exceeds every allowance.
+pub(crate) fn recorded_length(length: usize) -> u64 {
+    u64::try_from(length).unwrap_or(u64::MAX)
+}
+
+/// The 128-bit value a Crumb count records for an in-memory length, position or index.
+///
+/// A `usize` is at most 64 bits wide on every target Rust supports, so the value is always kept; `u128::MAX` stands in
+/// only for a wider target.
+pub(crate) fn wide_count(length: usize) -> u128 {
+    u128::try_from(length).unwrap_or(u128::MAX)
+}
+
 /// Encoded bytes and the exact logical work charged by the Incan codec contract.
 pub struct Encoded {
     pub data: Vec<u8>,
@@ -13,7 +29,7 @@ pub struct Encoded {
 /// Encode one native unsigned value with shortest little-endian base-128 groups.
 pub fn encode_native_unsigned(value: u128) -> Encoded {
     let data = encode_base128(value, false);
-    let groups = data.len() as u64;
+    let groups = recorded_length(data.len());
     Encoded {
         data,
         byte_charge: groups,
@@ -35,9 +51,9 @@ pub fn encode_integer_unsigned(value: u128) -> Encoded {
 
 /// Prefix owned bytes with their shortest native length.
 pub fn frame(data: Vec<u8>) -> Encoded {
-    let prefix = encode_native_unsigned(data.len() as u128);
-    let data_len = data.len() as u64;
-    let prefix_len = prefix.data.len() as u64;
+    let prefix = encode_native_unsigned(wide_count(data.len()));
+    let data_len = recorded_length(data.len());
+    let prefix_len = recorded_length(prefix.data.len());
     let mut output = Vec::with_capacity(prefix.data.len() + data.len());
     output.extend_from_slice(&prefix.data);
     output.extend(data);
@@ -62,7 +78,7 @@ fn encode_zigzag(magnitude: u128, negative: bool) -> Encoded {
         }
     }
     let doubled_len = zigzag_bytes(magnitude, negative);
-    let group_count = groups.len() as u64;
+    let group_count = recorded_length(groups.len());
     let bit_charge = zigzag_top_bits(magnitude, negative);
     let negative_bytes = if negative { doubled_len } else { 0 };
     Encoded {
@@ -77,7 +93,7 @@ fn encode_zigzag(magnitude: u128, negative: bool) -> Encoded {
 fn encode_base128(mut value: u128, continued: bool) -> Vec<u8> {
     let mut result = Vec::new();
     loop {
-        let mut group = (value & 0x7f) as u8;
+        let mut group = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value != 0 || continued {
             group |= 0x80;
@@ -98,9 +114,9 @@ fn zigzag_groups(magnitude: u128, negative: bool) -> Vec<u8> {
     let mut groups = Vec::with_capacity(19);
     for index in 0..19 {
         let group = if index < 18 {
-            ((low >> (index * 7)) & 0x7f) as u8
+            (low >> (index * 7)).to_le_bytes()[0] & 0x7f
         } else {
-            ((low >> 126) as u8 & 0x03) | ((high as u8) << 2)
+            ((low >> 126).to_le_bytes()[0] & 0x03) | (high.to_le_bytes()[0] << 2)
         };
         groups.push(group);
     }

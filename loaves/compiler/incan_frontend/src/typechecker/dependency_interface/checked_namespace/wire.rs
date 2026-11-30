@@ -4,6 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::SharedIdentities;
 
+use crate::numeric_conversions::recorded_length;
+
 /// Logical cells passed across the checked frontend to graph-adapter boundary. A field selector is a six-byte
 /// Crumb member identity, represented as a u64 only while the native adapter carries the logical value.
 #[derive(Clone, Debug, PartialEq)]
@@ -121,35 +123,32 @@ impl Project for u128 {
         }
     }
 }
-/// Implement [`Project`] for an unsigned integer narrower than `u64`, carried as `Cell::Unsigned` and refused on
-/// restore when the stored value does not fit.
-///
-/// `unsigned!(u32)` expands to:
-///
-/// ```ignore
-/// impl Project for u32 {
-///     fn project(&self) -> Cell { Cell::Unsigned(*self as u64) }
-///     fn restore(value: Cell) -> Result<Self, String> {
-///         u64::restore(value)?.try_into().map_err(|_| "namespace integer exceeds u32".into())
-///     }
-/// }
-/// ```
-macro_rules! unsigned {
-    ($ty:ty) => {
-        impl Project for $ty {
-            fn project(&self) -> Cell {
-                Cell::Unsigned(*self as u64)
-            }
-            fn restore(value: Cell) -> Result<Self, String> {
-                u64::restore(value)?
-                    .try_into()
-                    .map_err(|_| concat!("namespace integer exceeds ", stringify!($ty)).into())
-            }
-        }
-    };
+impl Project for u32 {
+    /// Carry the value in Crumb's 64-bit unsigned cell, which holds every `u32`.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(u64::from(*self))
+    }
+
+    /// Restore a `u32`, refusing a cell past its range.
+    fn restore(value: Cell) -> Result<Self, String> {
+        u64::restore(value)?
+            .try_into()
+            .map_err(|_| "namespace integer exceeds u32".into())
+    }
 }
-unsigned!(u32);
-unsigned!(usize);
+impl Project for usize {
+    /// Carry a position or count in Crumb's 64-bit unsigned cell, which holds it as a recorded length.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(recorded_length(*self))
+    }
+
+    /// Restore a `usize`, refusing a cell past this target's range.
+    fn restore(value: Cell) -> Result<Self, String> {
+        u64::restore(value)?
+            .try_into()
+            .map_err(|_| "namespace integer exceeds usize".into())
+    }
+}
 impl Project for u8 {
     fn project(&self) -> Cell {
         Cell::Unsigned(u64::from(*self))

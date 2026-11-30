@@ -241,8 +241,8 @@ impl TypeChecker {
                     .find(|declaration| {
                         matches!(declaration, ApiDeclaration::Function(function)
                             if function.name == identity.declaration_name
-                                && function.anchor.span.start as u64 == identity.declaration_span.start as u64
-                                && function.anchor.span.end as u64 == identity.declaration_span.end as u64)
+                                && function.anchor.span.start == identity.declaration_span.start
+                                && function.anchor.span.end == identity.declaration_span.end)
                     })
             });
             let Some(mut overload) =

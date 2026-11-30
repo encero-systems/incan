@@ -17,7 +17,7 @@ impl<'a> Parser<'a> {
             incan_vocab::ScopedSurfaceSyntax::LeadingDotPath {
                 min_segments,
                 max_segments,
-            } => (*min_segments as usize, max_segments.map(usize::from)),
+            } => (usize::from(*min_segments), max_segments.map(usize::from)),
             _ => return Ok(None),
         };
 

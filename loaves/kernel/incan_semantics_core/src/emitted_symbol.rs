@@ -306,7 +306,7 @@ fn decode_kind(reader: &mut PayloadReader<'_>) -> Result<SemanticSourceTargetKin
 
 /// Append a length-prefixed sequence of UTF-8 strings.
 fn write_strings(out: &mut Vec<u8>, values: &[String]) {
-    write_u64(out, values.len() as u64);
+    write_usize(out, values.len());
     for value in values {
         write_string(out, value);
     }
@@ -314,7 +314,7 @@ fn write_strings(out: &mut Vec<u8>, values: &[String]) {
 
 /// Append one length-prefixed UTF-8 string.
 fn write_string(out: &mut Vec<u8>, value: &str) {
-    write_u64(out, value.len() as u64);
+    write_usize(out, value.len());
     out.extend_from_slice(value.as_bytes());
 }
 
@@ -324,8 +324,11 @@ fn write_u64(out: &mut Vec<u8>, value: u64) {
 }
 
 /// Append one platform-sized value using the payload's fixed-width integer representation.
+///
+/// A `usize` is at most 64 bits wide on every target Rust supports, so the value keeps it; `u64::MAX` stands in only
+/// for a wider target, where no length or position reaches it.
 fn write_usize(out: &mut Vec<u8>, value: usize) {
-    out.extend_from_slice(&(value as u64).to_be_bytes());
+    write_u64(out, u64::try_from(value).unwrap_or(u64::MAX));
 }
 
 /// Decode one lowercase hexadecimal byte used by a Rust-safe symbol spelling.

@@ -7,6 +7,7 @@ use crate::checker_record_models::{
 };
 use crate::checker_records::{CHECKER_PROFILE, decode_owned_record, validate_package_roots};
 use crate::crumb_rows::{ModelField, decode_rows, encode_rows, model_description, required_value};
+use crate::record_lengths::record_length;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
 use CodecFault::{Limit, LimitExceeded, Malformed};
 use internal_models_bindings::{Description, RowRecord, Value, ValueField};
@@ -45,8 +46,8 @@ pub fn encode_compiled_body_rows(outputs: &CompiledBodyOutputs) -> Result<Vec<Ve
     if output_count > MAX_FIELDS {
         return Err(LimitExceeded(
             "compiled-output-row-count".into(),
-            output_count as i64,
-            MAX_FIELDS as i64,
+            record_length(output_count),
+            record_length(MAX_FIELDS),
         ));
     }
     let mut rows = Vec::with_capacity(output_count);
@@ -90,7 +91,7 @@ pub fn encode_compiled_body_rows(outputs: &CompiledBodyOutputs) -> Result<Vec<Ve
 
 /// Decode one complete Crumb row without consulting or buffering any peer row.
 pub fn decode_compiled_body_row(encoded: &[u8]) -> Result<CompiledBodyOutput, CodecFault> {
-    if encoded.is_empty() || encoded.len() as i64 > MAX_ROW_BYTES {
+    if encoded.is_empty() || record_length(encoded.len()) > MAX_ROW_BYTES {
         return Err(Limit);
     }
     let descriptions = vec![
@@ -254,7 +255,7 @@ fn published_namespace_description() -> Description {
 fn encode_published_namespace(value: &CompiledNamespaceValue) -> Result<Vec<u8>, CodecFault> {
     if value.module.is_empty()
         || value.semantic_interface.len() != 32
-        || value.published_record.len() as i64 > MAX_ROW_BYTES
+        || record_length(value.published_record.len()) > MAX_ROW_BYTES
     {
         return Err(Malformed);
     }
@@ -665,10 +666,10 @@ fn decode_compiled_body_fallback(value: &Value) -> Result<CompiledBodyFallback, 
 /// Encode one Crumb row whose file boundary lets a reader bound allocation before decoding it.
 fn encoded_row(description: &Description, row: RowRecord) -> Result<Vec<u8>, CodecFault> {
     let encoded = encode_rows(description, vec![row], MAX_ROW_BYTES * 2).map_err(|_| Limit)?;
-    if encoded.len() as i64 > MAX_ROW_BYTES {
+    if record_length(encoded.len()) > MAX_ROW_BYTES {
         return Err(LimitExceeded(
             "compiled-output-row-bytes".into(),
-            encoded.len() as i64,
+            record_length(encoded.len()),
             MAX_ROW_BYTES,
         ));
     }
@@ -677,10 +678,10 @@ fn encoded_row(description: &Description, row: RowRecord) -> Result<Vec<u8>, Cod
 
 /// Refuse raw fields that already exceed the row before Crumb adds its model and row structure.
 fn require_row_room(raw_bytes: usize) -> Result<(), CodecFault> {
-    if raw_bytes as i64 > MAX_ROW_BYTES {
+    if record_length(raw_bytes) > MAX_ROW_BYTES {
         return Err(LimitExceeded(
             "compiled-output-row-bytes".into(),
-            raw_bytes as i64,
+            record_length(raw_bytes),
             MAX_ROW_BYTES,
         ));
     }

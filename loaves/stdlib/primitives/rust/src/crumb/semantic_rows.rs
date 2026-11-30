@@ -12,6 +12,7 @@ use super::columns::{self, Budget, Cursor, Refused};
 use super::hash::{self, Node, Projection, RowView, Value};
 use super::row_cells::read_root;
 use super::row_cursor::{Place, Positioned, Refusal, Span, at, bounded_count, read_text};
+use crate::crumb::wide_count;
 
 /// One complete D metadata tree.
 #[derive(Clone)]
@@ -125,7 +126,7 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
             Ok(rows) => {
                 output.push(0);
                 output.push(u8::from(rows.sealed));
-                hash::unsigned(&mut output, rows.records.len() as u128);
+                hash::unsigned(&mut output, wide_count(rows.records.len()));
                 for record in &rows.records {
                     hash::frame(&mut output, &rows.dictionary[record.slot].key);
                     hash::frame(&mut output, &hash::value_preimage(&record.value, Projection::Object)?);
@@ -143,7 +144,7 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
 /// A refusal's comparison bytes: its category, envelope offset, and stored field and variant when known.
 fn refusal_bytes(refusal: &Refusal, output: &mut Vec<u8>) {
     hash::frame(output, refusal.category.as_bytes());
-    hash::unsigned(output, refusal.offset as u128);
+    hash::unsigned(output, wide_count(refusal.offset));
     for member in [&refusal.field, &refusal.variant] {
         match member {
             Some(identity) => {
@@ -385,12 +386,12 @@ fn read_records(
 ) -> Positioned<Vec<Record>> {
     let count_offset = cursor.absolute();
     let count = cursor.length(budget)?;
-    budget.elements(count as u64).place(count_offset)?;
+    budget.elements(count).place(count_offset)?;
     if count > cursor.remaining() {
         return Err(at("truncated", cursor.absolute() + cursor.remaining()));
     }
     let mut seal = b"crumb1\x00\x04".to_vec();
-    hash::unsigned(&mut seal, count as u128);
+    hash::unsigned(&mut seal, wide_count(count));
     if sealed {
         hash::charge_seal_start(count, budget).place(count_offset)?;
     }
@@ -485,7 +486,7 @@ fn read_entries(
             .map_err(|kind| invalid_as(kind, "invalid_description"))
             .place(offset)?;
         checked.supplied = resolved;
-        budget.bytes(2 * checked.key.len() as u64).place(offset)?;
+        budget.bytes(checked.key.len().saturating_mul(2)).place(offset)?;
         if entries.iter().any(|entry| entry.key == checked.key) {
             return Err(at("duplicate_selector", offset));
         }
@@ -505,7 +506,7 @@ fn settle_dictionary(entries: &[Stored], kinds: &[(String, bool)], budget: &mut 
         budget.bytes(16)?;
         admit(entry.metadata.clone(), entry.inline, kinds, budget)?;
         budget.elements(1)?;
-        budget.bytes(2 * entry.key.len() as u64)?;
+        budget.bytes(entry.key.len().saturating_mul(2))?;
     }
     for entry in entries {
         charge_copy(&entry.metadata, budget)?;
@@ -525,7 +526,7 @@ pub(super) fn admit_written(
         budget.bytes(16)?;
         let entry = admit(metadata, inline, kinds, budget)?;
         budget.elements(1)?;
-        budget.bytes(2 * entry.key.len() as u64)?;
+        budget.bytes(entry.key.len().saturating_mul(2))?;
         if entries.iter().any(|known: &Stored| known.key == entry.key) {
             return Err("duplicate_selector");
         }
@@ -571,7 +572,7 @@ fn check_references(node: &Node, entries: &[Stored], budget: &mut Budget) -> Res
             let key =
                 hash::closed_selector_charged(node, budget).map_err(|kind| invalid_as(kind, "invalid_selector"))?;
             budget.elements(1)?;
-            budget.bytes(2 * key.len() as u64)?;
+            budget.bytes(key.len().saturating_mul(2))?;
             let entry = entries
                 .iter()
                 .find(|entry| entry.key == key)
@@ -758,13 +759,13 @@ fn get_charged<'a>(value: &'a Meta, name: &str, budget: &mut Budget) -> Result<O
 
 /// Copy retained bytes under the same allowance as `encoding_cursor.copied`.
 fn copied(view: &[u8], budget: &mut Budget) -> Result<Vec<u8>, Refused> {
-    budget.bytes(view.len() as u64)?;
+    budget.bytes(view.len())?;
     Ok(view.to_vec())
 }
 
 /// Reserve a UTF-8 upper bound for one retained metadata name or text value.
 fn charge_text(text: &str, budget: &mut Budget) -> Result<(), Refused> {
-    (0..4).try_for_each(|_| budget.bytes(text.len() as u64))
+    (0..4).try_for_each(|_| budget.bytes(text.len()))
 }
 
 /// Bound one complete retained metadata subtree before copying it.
@@ -775,7 +776,7 @@ fn charge_copy(value: &Meta, budget: &mut Budget) -> Result<(), Refused> {
         Meta::Null | Meta::Boolean(_) => budget.bytes(1),
         Meta::Integer(_) => budget.bytes(16),
         Meta::Text(text) | Meta::Symbol(text) => charge_text(text, budget),
-        Meta::Binary(data) => budget.bytes(data.len() as u64),
+        Meta::Binary(data) => budget.bytes(data.len()),
         Meta::List(children) => children.iter().try_for_each(|child| charge_copy(child, budget)),
         Meta::Map(entries) => entries.iter().try_for_each(|(key, child)| {
             budget.elements(1)?;
@@ -955,7 +956,7 @@ pub(super) fn parse_key(key: &[u8], record: bool, budget: &mut Budget) -> Result
     if key.len() < 7 {
         return Err("invalid_cell");
     }
-    budget.bytes(key.len() as u64)?;
+    budget.bytes(key.len())?;
     let mut cursor = Cursor::new(&key[6..]);
     let count = cursor.length(budget).map_err(|kind| invalid_as(kind, "invalid_cell"))?;
     if count > cursor.remaining() {
@@ -981,7 +982,7 @@ pub(super) fn parse_key(key: &[u8], record: bool, budget: &mut Budget) -> Result
 
 /// Parse one complete canonical selector spelling N.
 fn parse_type(text: &str, budget: &mut Budget) -> Result<Node, Refused> {
-    budget.bytes(4 * text.len() as u64)?;
+    budget.bytes(text.len().saturating_mul(4))?;
     let mut position = 0;
     let node = type_node(text.as_bytes(), &mut position, budget)?;
     if position != text.len() || hash::charged_selector_spelling(&node, budget)?.as_str() != text {
@@ -1012,7 +1013,7 @@ fn type_node_inner(text: &[u8], position: &mut usize, budget: &mut Budget) -> Re
     let name = std::str::from_utf8(&text[start..*position])
         .map_err(|_| "invalid_cell")?
         .to_string();
-    budget.bytes(4 * name.len() as u64)?;
+    budget.bytes(name.len().saturating_mul(4))?;
     if name == "decimal" {
         let mut parts = Vec::new();
         for delimiter in *b"<,>" {
@@ -1027,8 +1028,8 @@ fn type_node_inner(text: &[u8], position: &mut usize, budget: &mut Budget) -> Re
                     *position += 1;
                 }
                 let digits = std::str::from_utf8(&text[begin..*position]).map_err(|_| "invalid_cell")?;
-                budget.bytes(4 * digits.len() as u64)?;
-                budget.elements(digits.len() as u64)?;
+                budget.bytes(digits.len().saturating_mul(4))?;
+                budget.elements(digits.len())?;
                 parts.push(digits.parse::<i64>().map_err(|_| "invalid_cell")?);
             }
         }
@@ -1130,7 +1131,7 @@ fn read_map(cursor: &mut Span, budget: &mut Budget) -> Positioned<Meta> {
     for _ in 0..count {
         let offset = cursor.absolute();
         let key = read_text(cursor, budget)?;
-        budget.bytes(8 * key.len() as u64).place(offset)?;
+        budget.bytes(key.len().saturating_mul(8)).place(offset)?;
         if entries
             .last()
             .is_some_and(|(previous, _)| key.as_bytes() <= previous.as_bytes())
@@ -1185,7 +1186,7 @@ fn encode_metadata_inner(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget
             for (key, _) in entries {
                 budget.elements(1)?;
                 budget.bytes(16)?;
-                budget.bytes(12 * key.len() as u64)?;
+                budget.bytes(key.len().saturating_mul(12))?;
             }
             keyed.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
             if keyed.windows(2).any(|pair| pair[0].0 == pair[1].0) || !keyed.iter().all(|(key, _)| property_name(key)) {
@@ -1204,14 +1205,14 @@ fn encode_metadata_inner(value: &Meta, output: &mut Vec<u8>, budget: &mut Budget
 
 /// Charge bytes before feeding them to one metadata hash output.
 fn hash_write(output: &mut Vec<u8>, data: &[u8], budget: &mut Budget) -> Result<(), Refused> {
-    budget.bytes(data.len() as u64)?;
+    budget.bytes(data.len())?;
     output.extend_from_slice(data);
     Ok(())
 }
 
 /// Encode a shortest unsigned value, charging its codec work and its output write.
 fn hash_unsigned(output: &mut Vec<u8>, value: usize, budget: &mut Budget) -> Result<(), Refused> {
-    let encoded = crate::crumb::encode_native_unsigned(value as u128);
+    let encoded = crate::crumb::encode_native_unsigned(wide_count(value));
     budget.elements(encoded.element_charge)?;
     budget.bytes(encoded.byte_charge)?;
     hash_write(output, &encoded.data, budget)
@@ -1225,7 +1226,7 @@ fn hash_frame(output: &mut Vec<u8>, data: &[u8], budget: &mut Budget) -> Result<
 
 /// Charge a UTF-8 upper bound before framing one metadata text value or map key.
 fn hash_text(output: &mut Vec<u8>, text: &str, budget: &mut Budget) -> Result<(), Refused> {
-    budget.bytes(4 * text.len() as u64)?;
+    budget.bytes(text.len().saturating_mul(4))?;
     hash_frame(output, text.as_bytes(), budget)
 }
 
@@ -1233,8 +1234,8 @@ fn hash_text(output: &mut Vec<u8>, text: &str, budget: &mut Budget) -> Result<()
 fn hash_zigzag(output: &mut Vec<u8>, magnitude: u128, negative: bool, budget: &mut Budget) -> Result<(), Refused> {
     let mut encoded = Vec::new();
     hash::zigzag(&mut encoded, magnitude, negative);
-    budget.elements(encoded.len() as u64)?;
-    budget.bytes(encoded.len() as u64)?;
+    budget.elements(encoded.len())?;
+    budget.bytes(encoded.len())?;
     hash_write(output, &encoded, budget)
 }
 

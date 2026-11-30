@@ -126,7 +126,7 @@ impl Formatter {
 
     /// Format one statement nested inside an expression-position braced vocab block.
     fn format_braced_vocab_statement(&mut self, stmt: &Spanned<Statement>) {
-        self.writer.blank_lines(stmt.leading_blank_lines as usize);
+        self.writer.blank_lines(usize::from(stmt.leading_blank_lines));
         match &stmt.node {
             Statement::VocabBlock(block) => self.format_braced_vocab_child(block),
             Statement::VocabExpressionItem(item) => {

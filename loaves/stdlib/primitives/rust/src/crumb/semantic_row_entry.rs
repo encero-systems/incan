@@ -258,14 +258,14 @@ mod tests {
         let exact = request(data.clone(), true).admit();
         assert_eq!(
             (exact.category.as_str(), exact.offset),
-            ("trailing_bytes", length as i64)
+            ("trailing_bytes", crate::positions::int_length(length))
         );
         let prefix = request(data, false).admit();
         assert!(prefix.admitted(), "prefix read refused: {}", prefix.category);
         assert_eq!(prefix.reference_index(0), -1);
         assert_eq!(
             (prefix.consumed, prefix.records, prefix.sealed),
-            (length as i64, 1, false)
+            (crate::positions::int_length(length), 1, false)
         );
         Ok(())
     }

@@ -404,7 +404,7 @@ fn restored_declarations(signatures: &[Value], defaults: &[Value]) -> Option<Vec
         if entries
             .iter()
             .any(|entry| entry.get(OVERLOAD_FIELD).and_then(Value::as_u64) != Some(overload))
-            || overload >= signatures.len() as u64
+            || !usize::try_from(overload).is_ok_and(|overload| overload < signatures.len())
             || by_overload.insert(overload, record).is_some()
         {
             return None;

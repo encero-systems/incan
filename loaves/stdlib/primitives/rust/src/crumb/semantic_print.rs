@@ -7,6 +7,7 @@ use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
 use super::super::{binary_literal, quote_text, spaces};
+use crate::positions::int_length;
 
 /// One admitted text type; nominal names stay paths, exactly as the text grammar resolves them.
 #[derive(Clone, PartialEq)]
@@ -851,11 +852,11 @@ fn render_list(items: &[Item], slot: &Type, indent: usize, descriptions: &[Descr
     for item in items {
         lines.push(format!(
             "{}{},",
-            spaces(indent as i64 + 4),
+            spaces(int_length(indent + 4)),
             render_value(item, slot, true, indent + 4, descriptions)?
         ));
     }
-    Some(format!("[\n{}\n{}]", lines.join("\n"), spaces(indent as i64)))
+    Some(format!("[\n{}\n{}]", lines.join("\n"), spaces(int_length(indent))))
 }
 
 /// Whether a direct list element participates in record-row layout.
@@ -871,15 +872,16 @@ fn row_shaped(item: &Item) -> bool {
 /// Keep a cell list inline unless a nested break or the 120-column limit requires one per line.
 fn cell_list(cells: &[String], indent: usize) -> String {
     let inline = format!("({})", cells.join(", "));
-    let multiline = spaces(indent as i64).len() + inline.len() > 120 || cells.iter().any(|cell| cell.contains('\n'));
+    let multiline =
+        spaces(int_length(indent)).len() + inline.len() > 120 || cells.iter().any(|cell| cell.contains('\n'));
     if !multiline {
         return inline;
     }
     let lines: Vec<String> = cells
         .iter()
-        .map(|cell| format!("{}{cell},", spaces(indent as i64 + 4)))
+        .map(|cell| format!("{}{cell},", spaces(int_length(indent + 4))))
         .collect();
-    format!("(\n{}\n{})", lines.join("\n"), spaces(indent as i64))
+    format!("(\n{}\n{})", lines.join("\n"), spaces(int_length(indent)))
 }
 
 /// Find the single stored field with a declared identity.

@@ -14,7 +14,8 @@ pub mod __private {
     #[inline]
     #[must_use]
     pub fn ordinal_key_hash_bytes(data: &[u8]) -> i64 {
-        (::xxhash_rust::xxh3::xxh3_64(data) % 9_223_372_036_854_775_807u64) as i64
+        // The remainder is below `i64::MAX`, so its bits read the same as an `i64`.
+        (::xxhash_rust::xxh3::xxh3_64(data) % 9_223_372_036_854_775_807u64).cast_signed()
     }
 
     /// Decode an exact-width little-endian `OrdinalKey` payload.

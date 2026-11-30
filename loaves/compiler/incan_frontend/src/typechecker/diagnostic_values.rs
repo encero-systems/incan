@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ast::{Declaration, MethodDecl, Program, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind};
+use crate::numeric_conversions::recorded_length;
 use incan_semantics_core::SymbolOrigin;
 
 /// A stored diagnostic: the catalog recipe it was built from, without coordinates, and one anchor per source range
@@ -565,7 +566,7 @@ impl SyntaxInventory<'_> {
     /// Hash a tagged, length-delimited value.
     fn scalar(&mut self, tag: u8, bytes: &[u8]) -> InventoryResult {
         self.hasher.update([tag]);
-        self.hasher.update((bytes.len() as u64).to_le_bytes());
+        self.hasher.update(recorded_length(bytes.len()).to_le_bytes());
         self.hasher.update(bytes);
         Ok(())
     }
@@ -579,14 +580,18 @@ impl SyntaxInventory<'_> {
         match span.field {
             "start" => span.start = value,
             "end" => span.end = value,
-            _ => span.expansion.get_or_insert_with(Vec::new).push(value as u8),
+            _ => {
+                let byte = u8::try_from(value)
+                    .map_err(|_| InventoryError(format!("span expansion element {value} does not fit a byte")))?;
+                span.expansion.get_or_insert_with(Vec::new).push(byte);
+            }
         }
         Ok(())
     }
 
     /// Enter a named role of the structural path and hash the role name.
     fn enter(&mut self, role: &str) {
-        self.hasher.update((role.len() as u64).to_le_bytes());
+        self.hasher.update(recorded_length(role.len()).to_le_bytes());
         self.hasher.update(role.as_bytes());
         self.path.push(role.to_owned());
     }
@@ -611,7 +616,8 @@ impl SyntaxInventory<'_> {
     fn open(&mut self, tag: u8, length: Option<usize>) {
         if self.span.is_none() {
             self.hasher.update([tag]);
-            self.hasher.update((length.unwrap_or_default() as u64).to_le_bytes());
+            self.hasher
+                .update(recorded_length(length.unwrap_or_default()).to_le_bytes());
             self.indices.push(0);
         }
     }

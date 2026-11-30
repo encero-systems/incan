@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::loaf_index::LoafIdentity;
+use crate::numeric_conversions::table_position;
 
 mod wire;
 pub use wire::executable_frames;
@@ -271,7 +272,7 @@ impl CheckedNamespaceInterface {
                     .selected_provider
                     .map(|ordinal| {
                         self.compiled_providers
-                            .get(ordinal as usize)
+                            .get(table_position(ordinal))
                             .cloned()
                             .ok_or("checked namespace has no selected compiled provider")
                     })
@@ -656,7 +657,7 @@ impl CheckedNamespaceInterface {
                 binding.scope_binding && (binding.canonical.is_some() || !self.nominal_scope.contains_key(name))
                     || binding
                         .selected_provider
-                        .is_some_and(|ordinal| ordinal as usize >= self.compiled_providers.len())
+                        .is_some_and(|ordinal| table_position(ordinal) >= self.compiled_providers.len())
             })
         {
             return Err("checked namespace has invalid compiled type bindings".into());

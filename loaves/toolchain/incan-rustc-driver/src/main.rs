@@ -22,6 +22,7 @@ extern crate thin_vec;
 mod adapter;
 mod ast_build;
 mod bodies;
+mod byte_lengths;
 mod callable_bridges;
 mod callees;
 mod captured_generators;

@@ -108,7 +108,7 @@ impl TypeChecker {
                     ));
                     return Some(false);
                 }
-                IntegerBounds::Unsigned { maximum } if value < 0 || value as u128 > maximum => {
+                IntegerBounds::Unsigned { maximum } if !u128::try_from(value).is_ok_and(|value| value <= maximum) => {
                     self.errors.push(CompileError::type_error(
                         format!("Integer literal {value} does not fit in {expected}; valid range is 0..={maximum}"),
                         span,

@@ -10,6 +10,7 @@ use std::cmp::Ordering;
 use serde_json::Value as Json;
 
 use super::hash::{self, Projection, Value};
+use crate::crumb::{recorded_length, wide_count};
 
 /// One typed refusal category, spelled as the corpus and the Incan reader spell it.
 pub(super) type Refused = &'static str;
@@ -52,8 +53,11 @@ impl Budget {
     }
 
     /// Spend `count` bytes; overspending is `limit_exceeded` with cause `bytes`, leaving the allowance intact.
-    pub(super) fn bytes(&mut self, count: u64) -> Result<(), Refused> {
-        let Some(bytes) = self.bytes.checked_sub(count) else {
+    ///
+    /// `count` is a charge in `u64` or the length of an in-memory value; a count no `u64` holds overspends every
+    /// allowance.
+    pub(super) fn bytes(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
+        let Some(bytes) = count.try_into().ok().and_then(|count| self.bytes.checked_sub(count)) else {
             self.cause = Some("bytes");
             return Err("limit_exceeded");
         };
@@ -62,8 +66,11 @@ impl Budget {
     }
 
     /// Spend `count` elements; overspending is `limit_exceeded` with cause `elements`, leaving the allowance intact.
-    pub(super) fn elements(&mut self, count: u64) -> Result<(), Refused> {
-        let Some(elements) = self.elements.checked_sub(count) else {
+    ///
+    /// `count` is a charge in `u64` or the length of an in-memory value; a count no `u64` holds overspends every
+    /// allowance.
+    pub(super) fn elements(&mut self, count: impl TryInto<u64>) -> Result<(), Refused> {
+        let Some(elements) = count.try_into().ok().and_then(|count| self.elements.checked_sub(count)) else {
             self.cause = Some("elements");
             return Err("limit_exceeded");
         };
@@ -136,7 +143,7 @@ impl<'a> Cursor<'a> {
         if size > self.remaining() {
             return Err("truncated");
         }
-        budget.bytes(size as u64)?;
+        budget.bytes(size)?;
         let taken = &self.data[self.position..self.position + size];
         self.position += size;
         Ok(taken)
@@ -159,7 +166,7 @@ impl<'a> Cursor<'a> {
                 }
                 return usize::try_from(value)
                     .ok()
-                    .filter(|count| *count <= i64::MAX as usize)
+                    .filter(|count| i64::try_from(*count).is_ok())
                     .ok_or("limit_exceeded");
             }
         }
@@ -317,7 +324,7 @@ pub(super) fn read_keys(node: Option<KeyType>, data: &[u8], budget: &mut Budget)
     if count == 0 {
         return Err("dictionary_membership");
     }
-    budget.elements(count as u64)?;
+    budget.elements(count)?;
     let encoded = cursor.frame(budget)?;
     cursor.finished()?;
     let mut inner = Cursor::new(encoded);
@@ -356,7 +363,7 @@ pub(super) fn read_index<'a>(
         .checked_add(1)
         .and_then(|entries| entries.checked_mul(width))
         .ok_or("limit_exceeded")?;
-    budget.elements(count as u64)?;
+    budget.elements(count)?;
     let table = cursor.take(size, budget)?;
     let data = cursor.take(cursor.remaining(), budget)?;
     let mut previous = 0;
@@ -380,7 +387,7 @@ pub(super) fn read_index<'a>(
 pub(super) fn offset_at(table: &[u8], index: usize, width: usize, budget: &mut Budget) -> Result<usize, Refused> {
     let start = index.checked_mul(width).ok_or("invalid_offsets")?;
     let bytes = table.get(start..start + width).ok_or("invalid_offsets")?;
-    budget.bytes(width as u64)?;
+    budget.bytes(width)?;
     budget.elements(1)?;
     let value = bytes
         .iter()
@@ -433,7 +440,7 @@ fn next_key(
         return Err("invalid_prefix");
     }
     let suffix = cursor.frame(budget)?;
-    budget.bytes((prefix + suffix.len()) as u64)?;
+    budget.bytes(prefix + suffix.len())?;
     let mut raw = before[..prefix].to_vec();
     raw.extend_from_slice(suffix);
     if !index.is_multiple_of(16) {
@@ -459,7 +466,7 @@ fn numeric_cell(node: KeyType, raw: &[u8], budget: &mut Budget) -> Result<Value,
             if raw.len() != width {
                 return Err("invalid_cell");
             }
-            budget.bytes(width as u64)?;
+            budget.bytes(width)?;
             let mut value = raw
                 .iter()
                 .rev()
@@ -491,7 +498,7 @@ fn numeric_cell(node: KeyType, raw: &[u8], budget: &mut Budget) -> Result<Value,
 pub(super) fn unzigzag(groups: &[u8]) -> Option<i128> {
     let mut value = 0u128;
     for (index, group) in groups.iter().enumerate() {
-        let shifted = u128::from(*group).checked_shl(7 * index as u32)?;
+        let shifted = u128::from(*group).checked_shl(u32::try_from(7 * index).ok()?)?;
         if index > 0 && shifted >> (7 * index) != u128::from(*group) {
             return None;
         }
@@ -521,8 +528,8 @@ fn positive_difference(raw: &[u8], budget: &mut Budget) -> Result<Option<u128>, 
     if raw.last().is_none_or(|last| *last == 0) {
         return Err("nonminimal_delta");
     }
-    budget.elements(raw.len() as u64)?;
-    budget.bytes(raw.len() as u64)?;
+    budget.elements(raw.len())?;
+    budget.bytes(raw.len())?;
     if raw.len() > 16 {
         return Ok(None);
     }
@@ -615,13 +622,13 @@ pub(super) fn encode_keys(node: KeyType, values: Vec<Value>) -> Option<Vec<u8>> 
                         .take_while(|(left, right)| left == right)
                         .count()
                 });
-                hash::unsigned(chunk, prefix as u128);
+                hash::unsigned(chunk, wide_count(prefix));
                 hash::frame(chunk, &raw[prefix..]);
             }
         }
     }
     let mut output = Vec::new();
-    hash::unsigned(&mut output, distinct.len() as u128);
+    hash::unsigned(&mut output, wide_count(distinct.len()));
     hash::frame(&mut output, &indexed(&chunks));
     Some(output)
 }
@@ -630,12 +637,13 @@ pub(super) fn encode_keys(node: KeyType, values: Vec<Value>) -> Option<Vec<u8>> 
 pub(super) fn indexed(cells: &[Vec<u8>]) -> Vec<u8> {
     let total: usize = cells.iter().map(Vec::len).sum();
     let width = offset_width(total);
-    let mut output = vec![width as u8];
+    // The width is 1, 2, 4 or 8 bytes, so its low byte is its whole value.
+    let mut output = vec![width.to_le_bytes()[0]];
     let mut position = 0usize;
-    output.extend_from_slice(&(position as u64).to_le_bytes()[..width]);
+    output.extend_from_slice(&recorded_length(position).to_le_bytes()[..width]);
     for cell in cells {
         position += cell.len();
-        output.extend_from_slice(&(position as u64).to_le_bytes()[..width]);
+        output.extend_from_slice(&recorded_length(position).to_le_bytes()[..width]);
     }
     for cell in cells {
         output.extend_from_slice(cell);
@@ -703,7 +711,8 @@ fn difference_bytes(before: &Value, value: &Value) -> Option<Vec<u8>> {
         return None;
     }
     let bytes = difference.to_le_bytes();
-    let used = 16 - (difference.leading_zeros() as usize / 8);
+    // The little-endian bytes through the most significant nonzero one.
+    let used = bytes.iter().rposition(|byte| *byte != 0).map_or(0, |last| last + 1);
     Some(bytes[..used].to_vec())
 }
 

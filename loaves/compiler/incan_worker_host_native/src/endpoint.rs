@@ -21,5 +21,6 @@ pub struct CallerWatch {
 /// with the status a panicked command reports.
 pub fn abandon(watch: &CallerWatch) {
     withdraw(&watch.socket);
-    std::process::exit(PANIC_STATUS as i32);
+    // The status is a small exit code; one past `i32` would still exit as a failure.
+    std::process::exit(i32::try_from(PANIC_STATUS).unwrap_or(1));
 }

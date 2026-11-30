@@ -80,7 +80,7 @@ pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option
         .take(MAX_SOURCE_SIZE + 1)
         .read_to_string(&mut source)
         .map_err(|error| CliError::failure(format!("cannot read captured source {logical}: {error}")))?;
-    if bytes as u64 > MAX_SOURCE_SIZE {
+    if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= MAX_SOURCE_SIZE) {
         return Err(CliError::failure(format!(
             "captured source {logical} exceeds {MAX_SOURCE_SIZE} bytes"
         )));

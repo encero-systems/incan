@@ -11,6 +11,8 @@ use std::sync::Arc;
 use serde_json::Value as Json;
 use sha2::{Digest, Sha256};
 
+use crate::crumb::{recorded_length, wide_count};
+
 /// The codec borrows immutable bytes independently of the native mapping implementation used by its caller.
 trait RowBacking: AsRef<[u8]> + Debug + Send + Sync {}
 impl<T: AsRef<[u8]> + Debug + Send + Sync> RowBacking for T {}
@@ -199,7 +201,7 @@ fn seal_preimage(values: &[Value]) -> Option<Vec<u8>> {
         validate(value)?;
     }
     let mut output = b"crumb1\x00\x04".to_vec();
-    unsigned(&mut output, values.len() as u128);
+    unsigned(&mut output, wide_count(values.len()));
     for value in values {
         let mut contribution = Vec::new();
         emit(value, Projection::Object, &mut contribution)?;
@@ -527,7 +529,7 @@ fn emit(value: &Value, projection: Projection, output: &mut Vec<u8>) -> Option<(
         Value::Absent | Value::Some(_) => match absence_depth(value) {
             Some(depth) => {
                 output.push(0);
-                unsigned(output, depth as u128);
+                unsigned(output, u128::from(depth));
             }
             None => {
                 let Value::Some(item) = value else { return None };
@@ -547,7 +549,7 @@ fn emit(value: &Value, projection: Projection, output: &mut Vec<u8>) -> Option<(
             let (coefficient, scale) = normalize_decimal(*coefficient, *scale)?;
             output.push(4);
             zigzag(output, coefficient.unsigned_abs(), coefficient < 0);
-            zigzag(output, scale.unsigned_abs() as u128, scale < 0);
+            zigzag(output, u128::from(scale.unsigned_abs()), scale < 0);
         }
         Value::Text(text) => {
             output.push(5);
@@ -562,14 +564,14 @@ fn emit(value: &Value, projection: Projection, output: &mut Vec<u8>) -> Option<(
         Value::Tuple(items) => sequence(9, items, projection, output)?,
         Value::Set(items) => {
             output.push(10);
-            unsigned(output, items.len() as u128);
+            unsigned(output, wide_count(items.len()));
             for index in order_values(items, projection)? {
                 emit(&items[index], projection, output)?;
             }
         }
         Value::Map(entries) => {
             output.push(11);
-            unsigned(output, entries.len() as u128);
+            unsigned(output, wide_count(entries.len()));
             for index in order_entries(entries, projection)? {
                 emit(&entries[index].0, projection, output)?;
                 emit(&entries[index].1, projection, output)?;
@@ -598,7 +600,7 @@ fn emit(value: &Value, projection: Projection, output: &mut Vec<u8>) -> Option<(
 /// Emit an ordered sequence's tag, element count and elements.
 fn sequence(tag: u8, items: &[Value], projection: Projection, output: &mut Vec<u8>) -> Option<()> {
     output.push(tag);
-    unsigned(output, items.len() as u128);
+    unsigned(output, wide_count(items.len()));
     items.iter().try_for_each(|item| emit(item, projection, output))
 }
 
@@ -606,7 +608,7 @@ fn sequence(tag: u8, items: &[Value], projection: Projection, output: &mut Vec<u
 fn emit_record(fields: &[Field], projection: Projection, output: &mut Vec<u8>) -> Option<()> {
     let indices = fields_in_order(fields, projection);
     output.push(12);
-    unsigned(output, indices.len() as u128);
+    unsigned(output, wide_count(indices.len()));
     for index in indices {
         output.extend_from_slice(&fields[index].identity);
         emit(&fields[index].value, projection, output)?;
@@ -816,7 +818,7 @@ pub(super) fn closed_selector(node: &Node) -> Option<Vec<u8>> {
         return None;
     }
     let mut output = identity.clone();
-    unsigned(&mut output, arguments.len() as u128);
+    unsigned(&mut output, wide_count(arguments.len()));
     for argument in arguments {
         frame(&mut output, selector_spelling(argument)?.as_bytes());
     }
@@ -834,7 +836,7 @@ pub(super) fn closed_selector_charged(
     };
     let mut output = Vec::new();
     append_charged(&mut output, identity, budget)?;
-    let count = crate::crumb::encode_native_unsigned(arguments.len() as u128);
+    let count = crate::crumb::encode_native_unsigned(wide_count(arguments.len()));
     budget.bytes(count.byte_charge)?;
     budget.elements(count.element_charge)?;
     append_charged(&mut output, &count.data, budget)?;
@@ -865,7 +867,7 @@ pub(super) fn charged_selector_spelling(
 fn charged_spelling_inner(node: &Node, budget: &mut super::columns::Budget) -> Result<String, super::columns::Refused> {
     match node {
         Node::Scalar(kind) => {
-            budget.bytes(kind.len() as u64)?;
+            budget.bytes(kind.len())?;
             Ok(kind.clone())
         }
         Node::Decimal(..) => charged_composed(node, budget),
@@ -876,14 +878,14 @@ fn charged_spelling_inner(node: &Node, budget: &mut super::columns::Budget) -> R
             }
             if kind == "union" {
                 for part in &parts {
-                    budget.bytes(part.len() as u64)?;
+                    budget.bytes(part.len())?;
                     budget.elements(1)?;
                 }
             }
             charged_composed(node, budget)
         }
         Node::Nominal(kind, identity, arguments) => {
-            budget.bytes((kind.len() + 1 + 2 * identity.len()) as u64)?;
+            budget.bytes(kind.len() + 1 + 2 * identity.len())?;
             for argument in arguments {
                 charged_selector_spelling(argument, budget)?;
             }
@@ -904,7 +906,7 @@ fn charged_spelling_inner(node: &Node, budget: &mut super::columns::Budget) -> R
 /// Spell a composed node in full and charge its spelling's bytes.
 fn charged_composed(node: &Node, budget: &mut super::columns::Budget) -> Result<String, super::columns::Refused> {
     let spelling = selector_spelling(node).ok_or("invalid_cell")?;
-    budget.bytes(spelling.len() as u64)?;
+    budget.bytes(spelling.len())?;
     Ok(spelling)
 }
 
@@ -914,7 +916,7 @@ fn append_charged(
     value: &[u8],
     budget: &mut super::columns::Budget,
 ) -> Result<(), super::columns::Refused> {
-    budget.bytes(value.len() as u64)?;
+    budget.bytes(value.len())?;
     output.extend_from_slice(value);
     Ok(())
 }
@@ -953,14 +955,15 @@ fn compare_decimals(left: i128, left_scale: i64, right: i128, right_scale: i64) 
         return Some(if a < 0 { Ordering::Less } else { Ordering::Greater });
     }
     let common = a_scale.max(b_scale);
-    let digits = |value: i128, scale: i64| {
+    // The common scale is at least each scale, so the padding is never negative.
+    let digits = |value: i128, scale: i64| -> Option<String> {
         let mut text = value.unsigned_abs().to_string();
         if value != 0 {
-            text.push_str(&"0".repeat((common - scale) as usize));
+            text.push_str(&"0".repeat(usize::try_from(common - scale).ok()?));
         }
-        text
+        Some(text)
     };
-    let (a_digits, b_digits) = (digits(a, a_scale), digits(b, b_scale));
+    let (a_digits, b_digits) = (digits(a, a_scale)?, digits(b, b_scale)?);
     let magnitude = a_digits
         .len()
         .cmp(&b_digits.len())
@@ -995,7 +998,7 @@ fn metadata(value: &Json, output: &mut Vec<u8>) -> Option<()> {
         "list" => {
             let items = value.get("items")?.as_array()?;
             output.push(5);
-            unsigned(output, items.len() as u128);
+            unsigned(output, wide_count(items.len()));
             items.iter().try_for_each(|item| metadata(item, output))?;
         }
         "map" => metadata_map(value.get("entries")?.as_array()?, output)?,
@@ -1020,7 +1023,7 @@ fn metadata_map(entries: &[Json], output: &mut Vec<u8>) -> Option<()> {
     }
     keyed.sort_by(|left, right| left.0.as_bytes().cmp(right.0.as_bytes()));
     output.push(6);
-    unsigned(output, keyed.len() as u128);
+    unsigned(output, wide_count(keyed.len()));
     for (key, item) in keyed {
         frame(output, key.as_bytes());
         metadata(item, output)?;
@@ -1040,7 +1043,7 @@ fn property_name(value: &str) -> bool {
 /// Append one shortest base-128 unsigned count.
 pub(super) fn unsigned(output: &mut Vec<u8>, mut value: u128) {
     loop {
-        let mut group = (value & 0x7f) as u8;
+        let mut group = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value != 0 {
             group |= 0x80;
@@ -1065,7 +1068,7 @@ pub(super) fn zigzag(output: &mut Vec<u8>, magnitude: u128, negative: bool) {
         }
     }
     loop {
-        let mut group = (low & 0x7f) as u8;
+        let mut group = low.to_le_bytes()[0] & 0x7f;
         low = (low >> 7) | (high << 121);
         high = 0;
         if low != 0 {
@@ -1080,7 +1083,7 @@ pub(super) fn zigzag(output: &mut Vec<u8>, magnitude: u128, negative: bool) {
 
 /// Append one shortest length and the bytes it frames.
 pub(super) fn frame(output: &mut Vec<u8>, data: &[u8]) {
-    unsigned(output, data.len() as u128);
+    unsigned(output, wide_count(data.len()));
     output.extend_from_slice(data);
 }
 
@@ -1110,10 +1113,10 @@ pub(super) fn emit_object_charged(
     emit_object(value, output).ok_or("invalid_cell")?;
     let length = output.len() - start;
     charge_emit(value, budget)?;
-    budget.bytes(length as u64)?;
+    budget.bytes(length)?;
     charge_unsigned(length, budget)?;
     charge_emit(value, budget)?;
-    budget.bytes(length as u64)
+    budget.bytes(length)
 }
 
 /// Charge the seal domain and record count written by `start_seal`.
@@ -1132,9 +1135,9 @@ pub(super) fn charge_seal_digest(budget: &mut super::columns::Budget) -> Result<
 
 /// Charge a shortest unsigned value once to encode it and once to write it.
 fn charge_unsigned(value: usize, budget: &mut super::columns::Budget) -> Result<(), super::columns::Refused> {
-    let encoded = crate::crumb::encode_native_unsigned(value as u128);
+    let encoded = crate::crumb::encode_native_unsigned(wide_count(value));
     budget.elements(encoded.element_charge)?;
-    budget.bytes(encoded.byte_charge + encoded.data.len() as u64)
+    budget.bytes(encoded.byte_charge + recorded_length(encoded.data.len()))
 }
 
 /// Replay one value traversal's depth, work and retained ordering keys without rebuilding its bytes.
@@ -1164,7 +1167,7 @@ fn charge_emit(value: &Value, budget: &mut super::columns::Budget) -> Result<(),
             charge_encoded(encoded, budget)
         }
         Value::Record(fields) | Value::Enum(_, fields) => {
-            charge_encoded(crate::crumb::encode_native_unsigned(fields.len() as u128), budget)?;
+            charge_encoded(crate::crumb::encode_native_unsigned(wide_count(fields.len())), budget)?;
             fields.iter().try_for_each(|field| {
                 budget.elements(1)?;
                 budget.bytes(28)?;

@@ -1,6 +1,7 @@
 //! Batched fixed-scalar record cells for the common real-shape row path.
 
 use super::indexed;
+use crate::positions::int_length;
 
 /// Encoded record cells and staged exact budget receipts.
 pub struct ScalarRecordBatch {
@@ -26,7 +27,7 @@ pub fn encode_scalar_records(
         || field_counts.iter().any(|count| *count < 0)
         || field_counts
             .iter()
-            .try_fold(0usize, |total, count| total.checked_add(*count as usize))
+            .try_fold(0usize, |total, count| total.checked_add(usize::try_from(*count).ok()?))
             != Some(kinds.len())
     {
         return ScalarRecordBatch::failed(1, 0);
@@ -54,7 +55,7 @@ pub fn encode_scalar_records(
     let mut layout_bytes = 0i64;
     let mut layout_elements = 0i64;
     for count in field_counts {
-        let mut cells = Vec::with_capacity(count as usize);
+        let mut cells = Vec::with_capacity(usize::try_from(count).unwrap_or_default());
         for _ in 0..count {
             cells.push(encode_value(kinds[position], signed[position], unsigned[position]));
             position += 1;
@@ -129,10 +130,10 @@ fn encode_value(kind: u8, signed: i128, unsigned: u128) -> Vec<u8> {
         return vec![kind];
     }
     let width = usize::from(scalar_width(kind).unwrap_or(0));
-    let mut value = if kind <= 6 { signed as u128 } else { unsigned };
+    let mut value = if kind <= 6 { signed.cast_unsigned() } else { unsigned };
     let mut data = Vec::with_capacity(width);
     for _ in 0..width {
-        data.push((value & 0xff) as u8);
+        data.push(value.to_le_bytes()[0]);
         value >>= 8;
     }
     data
@@ -154,7 +155,7 @@ impl ScalarRecordBatch {
     fn failed(kind: u8, at: usize) -> Self {
         Self {
             kind,
-            at: at as i64,
+            at: int_length(at),
             rows: Vec::new(),
             scalar_byte_charge: 0,
             layout_byte_charge: 0,

@@ -35,7 +35,7 @@ impl Placement {
             if current.expansion.is_some() {
                 return None;
             }
-            let previous = Span::new(start as usize, end as usize);
+            let previous = Span::new(usize::try_from(start).ok()?, usize::try_from(end).ok()?);
             if result
                 .current
                 .insert(previous, current)

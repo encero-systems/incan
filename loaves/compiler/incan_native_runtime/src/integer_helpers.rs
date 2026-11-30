@@ -1,4 +1,5 @@
-//! Shared integer power semantics and the explicit u8 overflow policies at the native runtime boundary.
+//! Shared integer power semantics, the `int` of a length, and the explicit u8 overflow policies at the native runtime
+//! boundary.
 
 /// The exponent bits an integer power honors: only the low 32 bits of the signed exponent.
 const MAXIMUM_POWER_EXPONENT: i64 = 4_294_967_295;
@@ -51,6 +52,14 @@ pub(crate) fn integer_power<T: WrappingFactor>(left: T, right: i64, identity: T)
         base = base.wrapping_factor(base);
     }
     accumulator.wrapping_factor(base)
+}
+
+/// The language `int` of a collection's length, a count of drained items, or a zero-based position.
+///
+/// A collection holds at most `isize::MAX` entries, which fits an `i64` on every supported target, so the value is
+/// kept; a larger value, which no collection reaches, saturates to `i64::MAX` instead of wrapping to a negative length.
+pub(crate) fn int_length(length: usize) -> i64 {
+    i64::try_from(length).unwrap_or(i64::MAX)
 }
 
 /// Native u8 checked addition.

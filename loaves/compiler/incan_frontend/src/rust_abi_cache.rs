@@ -151,9 +151,9 @@ pub fn encode_rust_abi_entries<'a>(
     for raw in &raw_blocks {
         let packed = pack(raw)?;
         directory.push(Block {
-            offset: payload.len() as u64,
-            length: packed.len() as u64,
-            raw_length: raw.len() as u64,
+            offset: widen(payload.len())?,
+            length: widen(packed.len())?,
+            raw_length: widen(raw.len())?,
         });
         payload.extend_from_slice(&packed);
     }
@@ -166,8 +166,8 @@ pub fn encode_rust_abi_entries<'a>(
     let packed: Vec<Vec<u8>> = sections.iter().map(|section| pack(section)).collect::<Result<_, _>>()?;
     let mut bytes = RUST_ABI_CACHE_VERSION.to_le_bytes().to_vec();
     for (section, stored) in sections.iter().zip(&packed) {
-        bytes.extend_from_slice(&(stored.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&(section.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&widen(stored.len())?.to_le_bytes());
+        bytes.extend_from_slice(&widen(section.len())?.to_le_bytes());
     }
     for stored in &packed {
         bytes.extend_from_slice(stored);
@@ -179,6 +179,17 @@ pub fn encode_rust_abi_entries<'a>(
 /// A position or length that the layout stores in 32 bits.
 fn narrow(value: usize) -> Result<u32, String> {
     u32::try_from(value).map_err(|_| "a Rust ABI cache section exceeds its 32-bit range".to_owned())
+}
+
+/// A position or length that the layout stores in 64 bits, which every target's `usize` fits.
+fn widen(value: usize) -> Result<u64, String> {
+    u64::try_from(value).map_err(|_| "a Rust ABI cache section exceeds its 64-bit range".to_owned())
+}
+
+/// The in-memory position or length that a stored 32-bit or 64-bit value names; a value past this target's `usize`
+/// is a malformed cache, never a truncated position.
+fn position(value: impl TryInto<usize>) -> Result<usize, String> {
+    value.try_into().map_err(|_| malformed_cache())
 }
 
 /// Split one version-11 record into its alias prefix and full item payload.
@@ -229,7 +240,8 @@ struct Sections {
     index: BTreeMap<String, Location>,
     strings: Vec<String>,
     directory: Vec<Block>,
-    payload_start: usize,
+    /// The cache offset of the first block, in the 64-bit form the block directory records offsets in.
+    payload_start: u64,
 }
 
 impl RustAbiCache {
@@ -331,7 +343,7 @@ impl RustAbiCache {
                 .directory
                 .into_iter()
                 .map(|block| Block {
-                    offset: block.offset + sections.payload_start as u64,
+                    offset: block.offset + sections.payload_start,
                     ..block
                 })
                 .collect(),
@@ -407,9 +419,9 @@ impl RustAbiCache {
     /// Retain a record's block while returning the validated range of that record within it.
     fn record_bytes(&self, location: Location) -> Result<(Arc<Vec<u8>>, std::ops::Range<usize>), String> {
         let block = self.block(location.block)?;
-        let start = location.offset as usize;
+        let start = position(location.offset)?;
         let end = start
-            .checked_add(location.length as usize)
+            .checked_add(position(location.length)?)
             .filter(|&end| end <= block.len())
             .ok_or_else(malformed_cache)?;
         Ok((block, start..end))
@@ -427,9 +439,9 @@ impl RustAbiCache {
             retained.insert(0, entry);
             return Ok(bytes);
         }
-        let block = self.directory.get(id as usize).ok_or_else(malformed_cache)?;
-        let stored = self.payload.range(block.offset as usize, block.length as usize)?;
-        let bytes = Arc::new(unpack(&stored, block.raw_length as usize)?);
+        let block = self.directory.get(position(id)?).ok_or_else(malformed_cache)?;
+        let stored = self.payload.range(position(block.offset)?, position(block.length)?)?;
+        let bytes = Arc::new(unpack(&stored, position(block.raw_length)?)?);
         retained.truncate(RETAINED_BLOCKS - 1);
         retained.insert(0, (id, Arc::clone(&bytes)));
         Ok(bytes)
@@ -476,18 +488,20 @@ impl Sections {
             .map_err(|error| format!("Rust ABI cache string table does not decode: {error}"))?;
         let directory: Vec<Block> = postcard::from_bytes(directory)
             .map_err(|error| format!("Rust ABI cache block directory does not decode: {error}"))?;
+        let payload_start = widen(payload_start)?;
+        let total = widen(total)?;
         for block in &directory {
-            let end = (payload_start as u64)
+            let end = payload_start
                 .checked_add(block.offset)
                 .and_then(|start| start.checked_add(block.length))
                 .ok_or_else(malformed_cache)?;
             // Record offsets within a block are 32-bit, so no valid block decompresses to more.
-            if end > total as u64 || block.raw_length > u64::from(u32::MAX) {
+            if end > total || block.raw_length > u64::from(u32::MAX) {
                 return Err(malformed_cache());
             }
         }
         for (_, location) in &index {
-            let block = directory.get(location.block as usize).ok_or_else(malformed_cache)?;
+            let block = directory.get(position(location.block)?).ok_or_else(malformed_cache)?;
             if u64::from(location.offset) + u64::from(location.length) > block.raw_length {
                 return Err(malformed_cache());
             }

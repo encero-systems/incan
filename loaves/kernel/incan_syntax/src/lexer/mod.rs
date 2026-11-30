@@ -780,6 +780,19 @@ mod tests {
         Ok(())
     }
 
+    /// An unknown escape keeps its backslash and ASCII character, and a non-ASCII character after a backslash in a
+    /// byte string is refused like any other non-ASCII character instead of being truncated to its low byte.
+    #[test]
+    fn test_byte_string_unknown_escapes() -> Result<(), String> {
+        let tokens = lex_ok("b\"\\q\"")?;
+        assert!(matches!(&tokens[0].kind, TokenKind::Bytes(bytes) if bytes == b"\\q"));
+
+        let errors = lex_err("b\"\\\u{e9}\"")?;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("Non-ASCII character in byte string"));
+        Ok(())
+    }
+
     #[test]
     fn test_unmatched_closing_bracket() -> Result<(), String> {
         // Closing bracket without matching open should produce an error

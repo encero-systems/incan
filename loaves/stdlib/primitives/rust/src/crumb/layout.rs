@@ -1,6 +1,6 @@
 //! Batched row and column envelope layout with exact logical budget receipts.
 
-use super::{Encoded, encode_native_unsigned, indexed};
+use super::{Encoded, encode_native_unsigned, indexed, wide_count};
 
 /// One complete envelope and the exact logical work charged by its Incan contract.
 pub struct EnvelopeLayout {
@@ -35,7 +35,7 @@ pub fn row_envelope(
         return EnvelopeLayout::failed(2);
     }
     for (slot, cell) in slots.into_iter().zip(cells) {
-        if !body.count(slot as usize) || !body.frame(&cell) {
+        if !usize::try_from(slot).is_ok_and(|slot| body.count(slot)) || !body.frame(&cell) {
             return EnvelopeLayout::failed(2);
         }
     }
@@ -63,6 +63,10 @@ pub fn column_envelope(
     {
         return EnvelopeLayout::failed(1);
     }
+    // The checks above make the record count and every group end non-negative.
+    let Ok(record_count) = usize::try_from(records) else {
+        return EnvelopeLayout::failed(1);
+    };
     let mut body = ChargedWriter::new();
     if !body.count(descriptions.len()) {
         return EnvelopeLayout::failed(2);
@@ -72,15 +76,15 @@ pub fn column_envelope(
             return EnvelopeLayout::failed(2);
         }
     }
-    if !body.count(records as usize) || !body.count(groups.len()) {
+    if !body.count(record_count) || !body.count(groups.len()) {
         return EnvelopeLayout::failed(2);
     }
-    let width = offset_width(records as usize);
+    let width = offset_width(record_count);
     if !body.push(width) || !body.offset(0, width) {
         return EnvelopeLayout::failed(2);
     }
     for end in group_ends {
-        if !body.offset(end as usize, width) {
+        if !usize::try_from(end).is_ok_and(|end| body.offset(end, width)) {
             return EnvelopeLayout::failed(2);
         }
     }
@@ -94,7 +98,7 @@ pub fn column_envelope(
     if !body.charge(layout.byte_charge, layout.element_charge) || !body.append(&layout.data) {
         return EnvelopeLayout::failed(2);
     }
-    if sealed && (!body.count(records as usize) || !body.append(&seal)) {
+    if sealed && (!body.count(record_count) || !body.append(&seal)) {
         return EnvelopeLayout::failed(2);
     }
     finish_envelope(body, b"CRMB\x02\x01", sealed)
@@ -200,7 +204,7 @@ impl ChargedWriter {
 
     /// Append `value` as shortest U, charging both the encoder's work and the emitted bytes.
     fn count(&mut self, value: usize) -> bool {
-        let encoded = encode_native_unsigned(value as u128);
+        let encoded = encode_native_unsigned(wide_count(value));
         self.encoded(&encoded) && self.append(&encoded.data)
     }
 
@@ -223,7 +227,7 @@ impl ChargedWriter {
     /// Append `value` as a `width`-byte little-endian offset; false when it does not fit in that width.
     fn offset(&mut self, mut value: usize, width: u8) -> bool {
         for _ in 0..width {
-            if !self.push((value & 0xff) as u8) {
+            if !self.push(value.to_le_bytes()[0]) {
                 return false;
             }
             value >>= 8;

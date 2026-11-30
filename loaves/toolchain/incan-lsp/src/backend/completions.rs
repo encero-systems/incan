@@ -1,6 +1,7 @@
 //! Decorator, member, builtin, contextual and document completions.
 
 use super::*;
+use crate::diagnostics::source_index;
 
 /// Find a decorator at `offset` and resolve it to its registry info.
 ///
@@ -576,12 +577,12 @@ pub(super) fn push_rust_binding_completions(
 /// Extract the text of the current line up to (but not including) the cursor position.
 pub(super) fn line_text_before_cursor(source: &str, position: Position) -> String {
     let lines: Vec<&str> = source.lines().collect();
-    let line_idx = position.line as usize;
+    let line_idx = source_index(position.line);
     if line_idx >= lines.len() {
         return String::new();
     }
     let line = lines[line_idx];
-    let col = (position.character as usize).min(line.len());
+    let col = source_index(position.character).min(line.len());
     line[..col].to_string()
 }
 

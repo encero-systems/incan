@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 
 use internal_models_bindings::{MappedView, view_len};
+use internal_models_native::record_lengths::record_length;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -27,7 +28,7 @@ pub const PARTIAL_MODULE_NOTE: &str = ".partially-admitted";
 /// The request-private authority page for modules selected by the current Oven activation.
 pub const PLAN_MODULE_SELECTION_PAGE: &str = "plan-module-selection.crumb";
 /// The existing wire limit, enforced before the compiler allocates a staged module selection.
-pub const MAX_PLAN_MODULE_SELECTION_BYTES: u64 = MAX_RECORD_BYTES as u64;
+pub const MAX_PLAN_MODULE_SELECTION_BYTES: u64 = MAX_RECORD_BYTES.unsigned_abs();
 
 const PLAN_MODULE_SELECTOR: &[u8] = b"plnmod\x00";
 const MAX_PLAN_MODULE_FUNCTIONS: usize = 65_536;
@@ -252,7 +253,11 @@ pub fn read_positioned_plan_members(
         .iter()
         .map(borrowed_text)
         .collect::<Result<Vec<_>, _>>()?;
-    if fields.len() != selected.count as usize * FUNCTION_FIELDS {
+    if usize::try_from(selected.count)
+        .ok()
+        .and_then(|count| count.checked_mul(FUNCTION_FIELDS))
+        != Some(fields.len())
+    {
         return Err("positioned Plan declarations differ from the selected count".into());
     }
     let events = page.binary_list_views(b"events", selected.count)?;
@@ -303,7 +308,7 @@ fn validate_selected_modules(modules: &[PlanSelectedModule]) -> Result<(), Strin
         if module.module.as_str() <= previous
             || module.output.is_empty()
             || !canonical_digest(&module.digest)
-            || !(1..=MAX_PLAN_MODULE_FUNCTIONS as i64).contains(&module.count)
+            || !(1..=record_length(MAX_PLAN_MODULE_FUNCTIONS)).contains(&module.count)
             || module.rank < 0
         {
             return Err("malformed or unordered selected plan module".into());
@@ -387,7 +392,7 @@ impl WholeModuleAdmission {
             || self.output.is_empty()
             || !canonical_digest(&self.digest)
             || !canonical_digest(&self.selection)
-            || !(1..=MAX_PLAN_MODULE_FUNCTIONS as i64).contains(&self.count)
+            || !(1..=record_length(MAX_PLAN_MODULE_FUNCTIONS)).contains(&self.count)
         {
             return Err("malformed whole-module Plan admission".into());
         }
@@ -452,7 +457,9 @@ pub fn compact_admission_pin<'a>(
         if module <= previous {
             return Err("compact admissions repeat a module or differ from canonical name order".into());
         }
-        hash.update((module.len() as u64).to_be_bytes());
+        let length =
+            u64::try_from(module.len()).map_err(|_| "a compact admission module name exceeds 64 bits".to_owned())?;
+        hash.update(length.to_be_bytes());
         hash.update(module.as_bytes());
         hash.update(note_digest);
         count += 1;
@@ -741,7 +748,7 @@ mod tests {
                 ..note.clone()
             },
             WholeModuleAdmission {
-                count: MAX_PLAN_MODULE_FUNCTIONS as i64 + 1,
+                count: record_length(MAX_PLAN_MODULE_FUNCTIONS) + 1,
                 ..note.clone()
             },
             WholeModuleAdmission {
@@ -775,8 +782,8 @@ mod tests {
     /// The compact-set fingerprint uses UTF-8 byte lengths, exact note hashes, canonical order and final count.
     #[test]
     fn the_set_pin_keeps_compact_notes_in_exact_name_order() -> Result<(), String> {
-        let first = ("a", std::array::from_fn(|index| index as u8));
-        let second = ("ä", std::array::from_fn(|index| (index + 32) as u8));
+        let first = ("a", std::array::from_fn(|index| index.to_le_bytes()[0]));
+        let second = ("ä", std::array::from_fn(|index| (index + 32).to_le_bytes()[0]));
         let expected = CompactAdmissionPin {
             count: 2,
             digest: [

@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use sha2::{Digest, Sha256};
 
 use super::{decoded_pages, namespace_pages};
+use crate::byte_lengths::recorded_length;
 
 /// Filesystem-backed source of independently bounded graph body pages.
 #[derive(Debug)]
@@ -251,12 +252,13 @@ fn read_checker_page(
     if !metadata.is_file() || metadata.len() > limit || FileGeneration::observe(&metadata) != generation {
         return Err(changed());
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    // The size only reserves capacity; a size past this host's range reserves none and the bounded read still runs.
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or_default());
     file.by_ref()
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(read_failed)?;
-    if bytes.len() as u64 != metadata.len()
+    if recorded_length(bytes.len()) != metadata.len()
         || FileGeneration::observe(&file.metadata().map_err(read_failed)?) != generation
     {
         return Err(changed());
@@ -321,7 +323,7 @@ fn bind_contextual_rank(
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
             .map_err(|error| format!("cannot read contextual ranked page {name}: {error}"))?;
-        if bytes.len() as u64 > LIMIT {
+        if recorded_length(bytes.len()) > LIMIT {
             return Err(format!("contextual ranked page {name} exceeds its bound"));
         }
         Ok(bytes)

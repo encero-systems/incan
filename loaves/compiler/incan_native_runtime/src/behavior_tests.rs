@@ -178,6 +178,12 @@ mod numbers {
     fn exact_widths_cast_like_the_language() {
         assert_eq!(int_u64(u64::MAX), -1);
         assert_eq!(int_i128(i128::MAX), -1);
+        assert_eq!(int_i128(i128::MIN), 0);
+        assert_eq!(int_i128(-5), -5);
+        assert_eq!(int_u128(u128::MAX), -1);
+        assert_eq!(int_u128((1 << 64) | 5), 5);
+        assert_eq!(int_i16(-300), -300);
+        assert_eq!(int_usize(7), 7);
         assert_eq!(int_f64(1e30), i64::MAX);
         assert_eq!(int_f64(f64::NAN), 0);
         assert_eq!(int_f32(-2.75), -2);
@@ -619,7 +625,7 @@ mod statics_and_names {
         fn publish() {
             write_static_int_in_unit(TEST_UNIT, 9100, read_static_int_in_unit(TEST_UNIT, 9100, 0) + 1);
         }
-        let address = publish as fn() as usize;
+        let address = (publish as fn() as *const ()).addr();
         initialize_binding(text("m"), text("inst"), publish, address, 1, text("decorated"));
         initialize_binding(text("m"), text("inst"), publish, address, 1, text("decorated"));
         assert_eq!(read_static_int_in_unit(TEST_UNIT, 9100, 0), 1);
@@ -636,7 +642,7 @@ mod statics_and_names {
                 text("m2"),
                 text("loop"),
                 reenter,
-                reenter as fn() as usize,
+                (reenter as fn() as *const ()).addr(),
                 2,
                 text("loop"),
             );
@@ -647,7 +653,7 @@ mod statics_and_names {
                     text("m2"),
                     text("loop"),
                     reenter,
-                    reenter as fn() as usize,
+                    (reenter as fn() as *const ()).addr(),
                     2,
                     text("loop"),
                 )

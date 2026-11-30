@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::library_manifest::{LibraryManifest, PackageInternalExports};
+use crate::numeric_conversions::table_position;
 
 impl TypeChecker {
     /// Mark the parameters a unit of the library's own package may omit, when this unit is one. The public family left
@@ -64,7 +65,7 @@ fn bind_member_partials(
             continue;
         };
         for preset in &partial.presets {
-            if let Some(param) = projected.params.get_mut(*preset as usize) {
+            if let Some(param) = projected.params.get_mut(table_position(*preset)) {
                 param.has_default = true;
             }
         }

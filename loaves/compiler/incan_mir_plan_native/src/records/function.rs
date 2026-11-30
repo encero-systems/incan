@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use internal_models_native::record_lengths::record_length;
 
 use crate::body::{
     BasicBlock, Callee, CalleeKind, Local, Operand, Parameter, Place, Terminator, TerminatorKind, Unwind,
@@ -305,7 +306,7 @@ pub fn valid_ordinal_product(encoded: &[u8]) -> bool {
         .nominals
         .iter()
         .enumerate()
-        .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, ordinal as i64))
+        .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, record_length(ordinal)))
         .collect();
     restore_product(&stored, &ordinals).is_ok()
 }
@@ -494,7 +495,7 @@ impl PlacedRecord {
             .nominals
             .iter()
             .enumerate()
-            .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, ordinal as i64))
+            .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, record_length(ordinal)))
             .collect();
         restore_product(&self.stored, &ordinals).is_ok()
     }

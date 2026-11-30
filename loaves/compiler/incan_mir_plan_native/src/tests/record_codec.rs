@@ -106,7 +106,7 @@ fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
 fn a_decoded_list_holds_exactly_its_items() -> Result<(), String> {
     use crate::wire::{Wire, read_list};
     for count in [0_usize, 1, 5, 17, 1000] {
-        let list = Wire::List((0..count).map(|value| Wire::Signed(value as i128)).collect());
+        let list = Wire::List((0_i128..).take(count).map(Wire::Signed).collect());
         let read = read_list(&list, |item| match item {
             Wire::Signed(value) => Ok(*value),
             _ => Err("not a signed value".to_owned()),

@@ -10,6 +10,7 @@ use serde_json::Value as Json;
 use super::columns::{self, Budget, Cursor, KeyType, Refused};
 use super::hash::{self, Node, Projection, Value};
 use super::rows::Stored;
+use crate::crumb::wide_count;
 
 /// One stored cell type.
 #[derive(Clone)]
@@ -173,10 +174,9 @@ fn read_block(
     let Some(stored) = stored_type(node, absent) else {
         return Ok(None);
     };
-    if !(1..=256).contains(&rows) {
+    let Some(rows) = usize::try_from(rows).ok().filter(|rows| (1..=256).contains(rows)) else {
         return Err("block_count");
-    }
-    let rows = rows as usize;
+    };
     let mut cursor = Cursor::new(data);
     let bitmap = if absent == 'r' {
         &[][..]
@@ -193,11 +193,10 @@ fn read_block(
         }
         present = (0..rows).filter(|row| bit(bitmap, *row)).count();
     }
-    let encoding = cursor.length(budget)?;
-    if encoding > 5 {
-        return Err("unsupported_encoding");
-    }
-    let encoding = encoding as u8;
+    let encoding = u8::try_from(cursor.length(budget)?)
+        .ok()
+        .filter(|encoding| *encoding <= 5)
+        .ok_or("unsupported_encoding")?;
     let stored_values = match stored_values(&stored, encoding, present, &mut cursor, keys, dictionary, budget)? {
         Some(values) => values,
         None => return Ok(None),
@@ -269,7 +268,7 @@ fn stored_values(
         _ => {
             let keys = keys.ok_or("missing_dictionary")?;
             let width = cursor.length(budget)?;
-            if width != bit_length((keys.len() - 1) as u128) {
+            if width != bit_length(wide_count(keys.len() - 1)) {
                 return Err("nonminimal_bits");
             }
             let payload = cursor.take(cursor.remaining(), budget)?;
@@ -396,7 +395,7 @@ fn read_runs(
                 .ok_or("dictionary_code")?
                 .clone()
         };
-        budget.elements(length as u64)?;
+        budget.elements(length)?;
         for _ in 0..length {
             budget.bytes(16)?;
             result.push(value.clone());
@@ -412,12 +411,12 @@ fn read_runs(
 
 /// Check the exact packed length and zero final padding before any packed value is read.
 fn validate_pack(payload: &[u8], width: usize, count: usize, budget: &mut Budget) -> Result<(), Refused> {
-    budget.elements(width as u64)?;
+    budget.elements(width)?;
     let bits = width.checked_mul(count).ok_or("limit_exceeded")?;
     if bits.div_ceil(8) != payload.len() {
         return Err("truncated");
     }
-    budget.elements(count as u64)?;
+    budget.elements(count)?;
     if bits % 8 != 0 {
         budget.bytes(1)?;
         if payload[payload.len() - 1] >> (bits % 8) != 0 {
@@ -443,22 +442,24 @@ fn packed_value(payload: &[u8], width: usize, position: usize) -> Option<u128> {
 
 /// Exact magnitude width; zero needs no bits.
 fn bit_length(value: u128) -> usize {
-    128 - value.leading_zeros() as usize
+    // The width is at most 128, which every target's `usize` holds.
+    usize::try_from(u128::BITS - value.leading_zeros()).unwrap_or(128)
 }
 
 /// Recover a signed delta from its zigzag magnitude.
 fn unzigzag(value: u128) -> i128 {
     if value & 1 == 0 {
-        (value >> 1) as i128
+        // Halving clears the top bit, so the magnitude reads the same as an `i128`.
+        (value >> 1).cast_signed()
     } else {
-        -((value >> 1) as i128) - 1
+        -(value >> 1).cast_signed() - 1
     }
 }
 
 /// Map a signed delta to its zigzag magnitude.
 fn zigzag(value: i128) -> u128 {
     if value >= 0 {
-        (value as u128) << 1
+        value.unsigned_abs() << 1
     } else {
         ((value.unsigned_abs() - 1) << 1) + 1
     }
@@ -511,7 +512,7 @@ fn cell(node: &CellType, raw: &[u8], dictionary: &[Stored], budget: &mut Budget)
             if raw.len() != *width {
                 return Err("invalid_cell");
             }
-            budget.bytes(*width as u64)?;
+            budget.bytes(*width)?;
             return Ok(fixed_integer(raw, *signed));
         }
         CellType::Boolean => {
@@ -541,7 +542,7 @@ fn cell(node: &CellType, raw: &[u8], dictionary: &[Stored], budget: &mut Budget)
         },
         CellType::List(inner) => {
             let count = cursor.length(budget)?;
-            budget.elements(count as u64)?;
+            budget.elements(count)?;
             let (table, width, data) = columns::read_index(&mut cursor, count, budget)?;
             let mut items = Vec::with_capacity(count);
             for position in 0..count {
@@ -677,14 +678,14 @@ fn payload(
             let mut codes = Vec::with_capacity(values.len());
             for value in values {
                 let cell = columns::key_cell(key_type, value)?;
-                codes.push(key_cells.iter().position(|key| *key == cell)? as u128);
+                codes.push(wide_count(key_cells.iter().position(|key| *key == cell)?));
             }
             if encoding == 5 {
                 return Some(runs(codes.iter().map(|code| (Vec::new(), Some(*code))).collect()));
             }
-            let width = bit_length((keys.len() - 1) as u128);
+            let width = bit_length(wide_count(keys.len() - 1));
             let mut output = Vec::new();
-            hash::unsigned(&mut output, width as u128);
+            hash::unsigned(&mut output, wide_count(width));
             output.extend(pack(width, &codes)?);
             Some(output)
         }
@@ -722,7 +723,7 @@ fn numeric_payload(values: &[Value], cells: &[Vec<u8>], delta: bool) -> Option<V
         .unwrap_or(0);
     let mut output = Vec::new();
     hash::frame(&mut output, &cells[base]);
-    hash::unsigned(&mut output, width as u128);
+    hash::unsigned(&mut output, wide_count(width));
     output.extend(pack(width, &residuals)?);
     Some(output)
 }
@@ -737,10 +738,10 @@ fn runs(items: Vec<(Vec<u8>, Option<u128>)>) -> Vec<u8> {
     }
     ends.push(items.len());
     let mut output = Vec::new();
-    hash::unsigned(&mut output, ends.len() as u128);
+    hash::unsigned(&mut output, wide_count(ends.len()));
     let mut start = 0;
     for end in ends {
-        hash::unsigned(&mut output, (end - start) as u128);
+        hash::unsigned(&mut output, wide_count(end - start));
         match &items[start] {
             (_, Some(code)) => hash::unsigned(&mut output, *code),
             (cell, None) => hash::frame(&mut output, cell),
@@ -787,7 +788,7 @@ fn write_cell(node: &CellType, value: &Value, dictionary: &[Stored]) -> Option<V
                 .map(|item| write_cell(inner, item, dictionary))
                 .collect::<Option<_>>()?;
             let mut output = Vec::new();
-            hash::unsigned(&mut output, cells.len() as u128);
+            hash::unsigned(&mut output, wide_count(cells.len()));
             output.extend(columns::indexed(&cells));
             Some(output)
         }
@@ -807,7 +808,7 @@ pub(super) fn decode_column(document: &Json) -> Option<Vec<u8>> {
     match read_column(&node, absent, rows, &data, &[], &mut budget) {
         Ok(Some((encodings, values))) => {
             output.push(0);
-            hash::unsigned(&mut output, encodings.len() as u128);
+            hash::unsigned(&mut output, wide_count(encodings.len()));
             for encoding in encodings {
                 hash::unsigned(&mut output, u128::from(encoding));
             }
@@ -933,7 +934,8 @@ pub(super) fn read_column(
         if raw.is_empty() {
             return Err("invalid_offsets");
         }
-        let length = (rows - index * 256).min(256) as i64;
+        // A block holds at most 256 rows, which every `i64` holds.
+        let length = i64::try_from((rows - index * 256).min(256)).map_err(|_| "block_count")?;
         let Some((encoding, block)) = read_block(node, absent, length, raw, keys.as_deref(), dictionary, budget)?
         else {
             return Ok(None);

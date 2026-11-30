@@ -3,6 +3,8 @@
 use incan_std_primitives::iter::{Generator, nonnegative_count};
 use incan_std_primitives::strings::{str_len, str_split};
 
+use crate::integer_helpers::int_length;
+
 /// Independently clonable zip cursors with the legacy polling order: left before right.
 #[derive(Clone, Debug)]
 pub struct ZipLists<T, U> {
@@ -54,7 +56,7 @@ pub fn enumerate_list<T: Clone>(values: &Vec<T>) -> Vec<(i64, T)> {
         .iter()
         .cloned()
         .enumerate()
-        .map(|(index, item)| (index as i64, item))
+        .map(|(index, item)| (int_length(index), item))
         .collect()
 }
 
@@ -63,7 +65,7 @@ pub fn enumerate_bytes(values: &Vec<u8>) -> Vec<(i64, i64)> {
     values
         .iter()
         .enumerate()
-        .map(|(index, byte)| (index as i64, i64::from(*byte)))
+        .map(|(index, byte)| (int_length(index), i64::from(*byte)))
         .collect()
 }
 
@@ -72,7 +74,7 @@ pub fn enumerate_text(values: &String) -> Vec<(i64, String)> {
     text_items(values)
         .into_iter()
         .enumerate()
-        .map(|(index, item)| (index as i64, item))
+        .map(|(index, item)| (int_length(index), item))
         .collect()
 }
 

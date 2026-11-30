@@ -35,8 +35,8 @@ pub enum EscapeResult {
 pub enum ByteEscapeResult {
     /// Successfully parsed escape byte
     Byte(u8),
-    /// Unknown escape - preserve as-is (backslash + char)
-    Unknown(u8),
+    /// Unknown escape - preserve as-is (backslash + char); a non-ASCII char is reported as in the rest of a byte string
+    Unknown(char),
     /// Hex escape (\xNN)
     Hex(u8),
     /// Error parsing hex escape
@@ -148,8 +148,10 @@ impl<'a> Lexer<'a> {
                     Err(_) => ByteEscapeResult::HexError(hex),
                 }
             }
-            Some(q) if q == quote => ByteEscapeResult::Byte(q as u8),
-            Some(c) => ByteEscapeResult::Unknown(c as u8),
+            Some(c) => match ascii_byte(c) {
+                Some(byte) if c == quote => ByteEscapeResult::Byte(byte),
+                _ => ByteEscapeResult::Unknown(c),
+            },
             None => ByteEscapeResult::Eof,
         }
     }
@@ -276,10 +278,15 @@ impl<'a> Lexer<'a> {
                     self.advance();
                     match self.scan_byte_escape(quote) {
                         ByteEscapeResult::Byte(b) | ByteEscapeResult::Hex(b) => value.push(b),
-                        ByteEscapeResult::Unknown(c) => {
-                            value.push(b'\\');
-                            value.push(c);
-                        }
+                        ByteEscapeResult::Unknown(c) => match ascii_byte(c) {
+                            Some(byte) => {
+                                value.push(b'\\');
+                                value.push(byte);
+                            }
+                            None => self
+                                .errors
+                                .push(errors::non_ascii_in_byte_string(c, Span::new(start, self.current_pos))),
+                        },
                         ByteEscapeResult::HexError(hex) => {
                             self.errors
                                 .push(errors::invalid_hex_escape(&hex, Span::new(start, self.current_pos)));
@@ -298,9 +305,9 @@ impl<'a> Lexer<'a> {
                             BidirectionalControlContext::String,
                             Span::new(self.current_pos, self.current_pos + c.len_utf8()),
                         ));
-                    } else if c.is_ascii() {
+                    } else if let Some(byte) = ascii_byte(c) {
                         // Byte strings should only contain ASCII.
-                        value.push(c as u8);
+                        value.push(byte);
                     } else {
                         self.errors
                             .push(errors::non_ascii_in_byte_string(c, Span::new(start, self.current_pos)));
@@ -448,4 +455,9 @@ impl<'a> Lexer<'a> {
 
         expr
     }
+}
+
+/// The byte that spells `c` in a byte string: `Some` only for an ASCII character, whose code point is its byte.
+fn ascii_byte(c: char) -> Option<u8> {
+    u8::try_from(c).ok().filter(u8::is_ascii)
 }

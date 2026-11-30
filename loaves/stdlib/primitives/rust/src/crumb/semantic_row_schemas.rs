@@ -13,6 +13,7 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use super::columns::Budget;
 use super::rows::Stored;
+use crate::crumb::recorded_length;
 
 /// Distinct description sets one process retains; a writer past the bound starts again from none.
 const RETAINED_SETS: usize = 64;
@@ -129,10 +130,10 @@ pub(super) fn retain(
 /// A cheap bucket key; equal inputs always share it, and the exact comparison settles every match.
 fn fingerprint(descriptions: &[(Vec<u8>, bool)], kinds: &[(String, bool)]) -> Vec<u8> {
     let mut key = Vec::with_capacity(16 + descriptions.len() * (2 * FINGERPRINT_BYTES + 9));
-    key.extend_from_slice(&(descriptions.len() as u64).to_le_bytes());
-    key.extend_from_slice(&(kinds.len() as u64).to_le_bytes());
+    key.extend_from_slice(&recorded_length(descriptions.len()).to_le_bytes());
+    key.extend_from_slice(&recorded_length(kinds.len()).to_le_bytes());
     for (encoded, inline) in descriptions {
-        key.extend_from_slice(&(encoded.len() as u64).to_le_bytes());
+        key.extend_from_slice(&recorded_length(encoded.len()).to_le_bytes());
         key.push(u8::from(*inline));
         key.extend_from_slice(&encoded[..encoded.len().min(FINGERPRINT_BYTES)]);
         key.extend_from_slice(&encoded[encoded.len().saturating_sub(FINGERPRINT_BYTES)..]);

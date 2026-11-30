@@ -142,6 +142,25 @@ fn test_integer_resize_helpers() {
     assert_eq!(saturating_resize::<_, i8>(255_u16), i8::MAX);
 }
 
+/// Every saturating resize keeps a value the target holds and clamps any other one to the nearer target bound.
+#[test]
+fn saturating_resizes_keep_or_clamp_in_every_direction() {
+    assert_eq!(saturating_resize::<_, i8>(-100_i32), -100_i8);
+    assert_eq!(saturating_resize::<_, i8>(-300_i16), i8::MIN);
+    assert_eq!(saturating_resize::<_, i64>(i128::MIN), i64::MIN);
+    assert_eq!(saturating_resize::<_, i64>(i128::MAX), i64::MAX);
+    assert_eq!(saturating_resize::<_, i128>(i64::MIN), i128::from(i64::MIN));
+    assert_eq!(saturating_resize::<_, u8>(0_i64), 0_u8);
+    assert_eq!(saturating_resize::<_, u8>(200_i64), 200_u8);
+    assert_eq!(saturating_resize::<_, u8>(300_i64), u8::MAX);
+    assert_eq!(saturating_resize::<_, u64>(i64::MIN), 0_u64);
+    assert_eq!(saturating_resize::<_, i64>(u64::MAX), i64::MAX);
+    assert_eq!(saturating_resize::<_, i32>(7_u8), 7_i32);
+    assert_eq!(saturating_resize::<_, u8>(300_u16), u8::MAX);
+    assert_eq!(saturating_resize::<_, u16>(300_u64), 300_u16);
+    assert_eq!(saturating_resize::<_, u32>(u128::MAX), u32::MAX);
+}
+
 #[test]
 fn exact_float_guards_preserve_finite_values_and_lossless_widening() {
     assert_eq!(require_finite_f32(1.25_f32), 1.25_f32);

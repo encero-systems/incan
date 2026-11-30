@@ -2,6 +2,7 @@
 
 use super::PrivateOutput;
 use super::stable_link::{COMPLETED_ARGUMENT, LinkedObjects, PreviousObject, content_object_digest, file_identity};
+use crate::byte_lengths::recorded_length;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -179,7 +180,7 @@ fn read_regular(path: &Path, limit: u64) -> Option<Vec<u8>> {
     let original = file_identity(&before);
     let mut bytes = Vec::new();
     (&mut file).take(limit + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 == before.len()
+    (recorded_length(bytes.len()) == before.len()
         && file_identity(&file.metadata().ok()?) == original
         && file_identity(&fs::symlink_metadata(path).ok()?) == original)
         .then_some(bytes)

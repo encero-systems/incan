@@ -34,6 +34,7 @@ pub mod loaf_index;
 pub mod module;
 mod nominal_inventory;
 pub mod numeric_adapters;
+mod numeric_conversions;
 pub mod ownership_metadata;
 pub mod parsed_module;
 pub mod partial_projection;

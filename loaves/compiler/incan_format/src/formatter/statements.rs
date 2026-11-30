@@ -10,7 +10,7 @@ use crate::writer::WriterCheckpoint;
 impl Formatter {
     /// Format one statement and preserve its leading blank-line intent.
     pub(super) fn format_statement(&mut self, stmt: &Spanned<Statement>) {
-        self.writer.blank_lines(stmt.leading_blank_lines as usize);
+        self.writer.blank_lines(usize::from(stmt.leading_blank_lines));
         match &stmt.node {
             Statement::Expr(expr) => {
                 self.format_statement_value(expr);

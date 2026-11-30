@@ -1,27 +1,30 @@
 // Quicksort Benchmark
 // Sort 1,000,000 random integers in-place
 
-fn quicksort(arr: &mut [i64], low: isize, high: isize) {
-    if low < high {
-        let pivot_idx = partition(arr, low as usize, high as usize);
-        quicksort(arr, low, pivot_idx as isize - 1);
-        quicksort(arr, pivot_idx as isize + 1, high);
+/// Sort the half-open range `low..high` in place around each partition's pivot.
+fn quicksort(arr: &mut [i64], low: usize, high: usize) {
+    if low + 1 < high {
+        let pivot_idx = partition(arr, low, high);
+        quicksort(arr, low, pivot_idx);
+        quicksort(arr, pivot_idx + 1, high);
     }
 }
 
+/// Use the range's last item as the pivot and return its final index.
 fn partition(arr: &mut [i64], low: usize, high: usize) -> usize {
-    let pivot = arr[high];
-    let mut i = low as isize - 1;
-    
-    for j in low..high {
+    let last = high - 1;
+    let pivot = arr[last];
+    let mut i = low;
+
+    for j in low..last {
         if arr[j] <= pivot {
+            arr.swap(i, j);
             i += 1;
-            arr.swap(i as usize, j);
         }
     }
-    
-    arr.swap((i + 1) as usize, high);
-    (i + 1) as usize
+
+    arr.swap(i, last);
+    i
 }
 
 fn generate_random_array(size: usize, seed: i64) -> Vec<i64> {
@@ -38,7 +41,7 @@ fn generate_random_array(size: usize, seed: i64) -> Vec<i64> {
 fn main() {
     let size = 1_000_000;
     let mut arr = generate_random_array(size, 42);
-    quicksort(&mut arr, 0, (size - 1) as isize);
+    quicksort(&mut arr, 0, size);
     println!("Sorted {} elements", size);
     println!("First 5: {}, {}, {}, {}, {}", arr[0], arr[1], arr[2], arr[3], arr[4]);
 }
