@@ -1,0 +1,35 @@
+"""Join a native link object's selected arguments and actual generated reads."""
+
+from std.fs import Path
+from rust_fact_out import OutSource, PreparedOut, resolve_link_out
+from rust_fact_values import OutFile
+from rust_link_records import LinkInput, LinkObject, LinkRecord, used_sources
+
+
+pub def generated_link_path(prepared: PreparedOut, source: LinkInput) -> Result[Path, str]:
+    """Bind an existing typed link input to its verified restored location before argv framing."""
+    if source.kind != "out":
+        return Err(f"{source.name}: expected a generated link source")
+    mut members: Option[list[OutFile]] = None
+    if len(source.members) > 0:
+        members = Some(source.members)
+    return resolve_link_out(prepared, OutSource(name=source.name, path=source.path, digest=source.digest, members=members))
+
+
+pub def declared_out_reads(record: LinkRecord, object: LinkObject) -> Result[set[str], str]:
+    """Project the exact declared file and tree members of one object's argument and implicit reads."""
+    names = set([source.name for source in record.sources])
+    used = used_sources(object.name, object.arguments, object.reads, names)?
+    mut reads: set[str] = set()
+    for source in record.sources:
+        if source.kind != "out" or source.name not in used:
+            continue
+        if len(source.members) == 0:
+            reads.add(source.path)
+        else:
+            mut prefix = ""
+            if source.path != ".":
+                prefix = source.path + "/"
+            for member in source.members:
+                reads.add(prefix + member.path)
+    return Ok(reads)

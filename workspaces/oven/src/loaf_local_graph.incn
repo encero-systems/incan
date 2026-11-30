@@ -42,6 +42,32 @@ pub model LocalDemand:
     pub purpose: ActivationPurpose = ActivationPurpose.Normal
 
 
+pub model IssuedSourceCandidate:
+    """A physical manifest supplied by the admitted registry source provider."""
+
+    pub loaf: str
+    pub version: str
+    pub root: Path
+
+
+pub model IssuedSourceSelection:
+    """The fixed source intake and ordering for one project graph."""
+
+    pub project: str
+    pub mode: str
+    pub candidates: list[IssuedSourceCandidate]
+    pub edges: Dict[str, Path] = {}
+    # The staged release identifies a compiled target edge by its admitted physical parent and alias.
+    pub installed_target_edges: Dict[str, list[str]] = {}
+
+
+pub model IssuedSourceResolver:
+    """One admitted source selection bound to this activation session's issuer and request graph."""
+
+    pub selection: IssuedSourceSelection
+    pub select: (IssuedSourceSelection, LocalDemand, RustDependencyDeclaration, list[str], bool) -> Result[Path, str]
+
+
 pub def unique(values: list[str]) -> list[str]:
     """
     Canonicalize feature requests and native paths into sorted distinct strings.
@@ -171,6 +197,14 @@ def child(
     mut located = Path(parent.project).joinpath(relative)
     if declaration.package in substitutes:
         located = Path(substitutes[declaration.package])
+    return selected_child(parent, declaration, features, defaults, located, reader)
+
+
+def selected_child(
+    parent: LocalDemand, declaration: RustDependencyDeclaration, features: list[str], defaults: bool,
+    located: Path, reader: ManifestReader,
+) -> Result[LocalDemand, str]:
+    """Check the selected manifest's exact package, compatible version and native domain for either source intake."""
     path = located
         .resolve()
         .map_err((error) => f"{parent.project}: dependency `{declaration.alias}` at {located.0}: {error.message()}")?
@@ -291,6 +325,7 @@ pub class LocalFacetSession:
     configuration: TargetConfiguration
     substitutes: Dict[str, str]
     reader: ManifestReader = ManifestReader()
+    issued: Option[IssuedSourceResolver] = None
     selections: list[FacetSelection] = []
     by_owner: Dict[str, int] = {}
 
@@ -299,12 +334,13 @@ pub class LocalFacetSession:
         configuration: TargetConfiguration,
         substitutes: Dict[str, str] = {},
         reader: ManifestReader = ManifestReader(),
+        issued: Option[IssuedSourceResolver] = None,
     ) -> LocalFacetSession:
         """Own one reconciled context while constructing the mutable activation registries inside the session."""
         mut owned_substitutes: Dict[str, str] = {}
         for name in sorted([name for name in substitutes.keys()]):
             owned_substitutes[name] = substitutes[name]
-        return LocalFacetSession(configuration=configuration, substitutes=owned_substitutes, reader=reader)
+        return LocalFacetSession(configuration=configuration, substitutes=owned_substitutes, reader=reader, issued=issued)
 
     pub def facets(
         mut self,
@@ -356,7 +392,7 @@ pub class LocalFacetSession:
             if known.demand == demand:
                 return Ok(position)
             current = known.previous
-        facet, children = facet_of(demand, self.configuration, self.substitutes, self.reader)?
+        facet, children = facet_of(demand, self.configuration, self.substitutes, self.reader, self.issued)?
         trace(f"local facet activation {owner} features={demand.features} defaults={demand.defaults}")
         position = len(self.selections)
         self.selections.append(FacetSelection(demand=demand, facet=facet, children=children, previous=first))
@@ -370,11 +406,12 @@ pub def local_facets(
     substitutes: Dict[str, str] = {},
     reader: ManifestReader = ManifestReader(),
     additional_roots: list[LocalDemand] = [],
+    issued: Option[IssuedSourceResolver] = None,
 ) -> Result[list[LocalFacet], str]:
     """Select explicit roots in one shared feature graph, retaining the caller's reconciled manifest reader."""
     clock = begin()
     selected = compiled_domain(root, reader)?
-    mut session = local_facet_session(configuration, substitutes, reader)
+    mut session = local_facet_session(configuration, substitutes, reader, issued)
     facets = session.facets(selected, additional_roots)?
     mut domain = "target"
     if selected.domain == DependencyDomain.Host:
@@ -404,9 +441,10 @@ pub def local_facet_session(
     configuration: TargetConfiguration,
     substitutes: Dict[str, str] = {},
     reader: ManifestReader = ManifestReader(),
+    issued: Option[IssuedSourceResolver] = None,
 ) -> LocalFacetSession:
     """Own a fixed reconciled context whose exact activations may be shared across independent root closures."""
-    return LocalFacetSession.start(configuration, substitutes, reader)
+    return LocalFacetSession.start(configuration, substitutes, reader, issued)
 
 
 def canonical_demand(demand: LocalDemand) -> LocalDemand:
@@ -482,6 +520,7 @@ def facet_of(
     configuration: TargetConfiguration,
     substitutes: Dict[str, str],
     reader: ManifestReader,
+    issued: Option[IssuedSourceResolver],
 ) -> Result[Tuple[LocalFacet, list[LocalDemand]], str]:
     """
     One demand's facet, with its effective features and active edges, and the local demands its path edges make.
@@ -509,8 +548,23 @@ def facet_of(
                 )
                 children.append(selected)
             RustDependencySource.Registry(_) =>
-                registry.append(request(edge, edge_features, defaults, edge.alias)?)
-                aliases.append(edge.alias)
+                match issued:
+                    Some(provider) =>
+                        if (
+                            demand.domain == DependencyDomain.Target and demand.project in provider.selection.installed_target_edges
+                            and edge.alias in provider.selection.installed_target_edges[demand.project]
+                        ):
+                            registry.append(request(edge, edge_features, defaults, edge.alias)?)
+                            aliases.append(edge.alias)
+                        else:
+                            select = provider.select
+                            located = select(provider.selection, demand, edge, edge_features, defaults)?
+                            selected = selected_child(demand, edge, edge_features, defaults, located, reader)?
+                            local.append(LocalEdge(alias=edge.alias, project=selected.project, domain=selected.domain))
+                            children.append(selected)
+                    None =>
+                        registry.append(request(edge, edge_features, defaults, edge.alias)?)
+                        aliases.append(edge.alias)
             _ => return Err(f"unsupported native local source for {edge.alias}")
     facet = LocalFacet(
         project=demand.project,

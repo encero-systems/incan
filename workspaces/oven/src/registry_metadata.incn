@@ -142,6 +142,11 @@ def metadata(artifact: str, rustc: str) -> Result[str, str]:
     return Ok(printed)
 
 
+pub def published_crate_identity(artifact: str, rustc: str) -> Result[Tuple[str, str], str]:
+    """Read one finished source publisher crate with the same pinned metadata query as registry admission."""
+    return crate_identity(metadata(artifact, rustc)?)
+
+
 def crate_identity(printed: str) -> Result[Tuple[str, str], str]:
     """Read pinned rustc's root name and crate hash, refusing an unfamiliar metadata format."""
     mut name = ""

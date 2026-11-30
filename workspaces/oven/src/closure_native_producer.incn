@@ -1,0 +1,112 @@
+"""Compile admitted source facets through Oven's ordinary Rust library producer."""
+
+from std.fs import Path
+from closure_compile import NativeClosureContext, PreparedUnit, RealizedUnit
+from closure_installed import resolve_bootstrap_installed, verify_bootstrap_payload
+from closure_realization import CompiledRustFacet, realize_compiled_units
+from compile_time_trust import decide
+from files import make_directory
+from registry_metadata import published_crate_identity
+from registry_units import RegistryUnits
+from rust_activation import TargetConfiguration
+from rust_bakery import rust_store
+from rust_build import BuiltUnit, RustBuild, artifact_context, ordered, prepared_build, rust_output
+from rust_fact_inputs import PreparedRustInputs, prepare_rust_inputs
+from rust_fact_out import PreparedOut, verify_restored_out
+from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
+from rust_units import compile_rust_library
+from source_security import validate_native_sources
+from toolchain import rust_compiler
+
+
+model PreparedNativeFacet:
+    """A unit's declared Rust facet, its prepared inputs and its work directory, ready to compile."""
+
+    unit: PreparedUnit
+    declared: RustFacet
+    inputs: PreparedRustInputs
+    work: Path
+
+
+pub def compile_native_units(
+    context: NativeClosureContext, units: list[PreparedUnit],
+    prepare_archives: (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str],
+) -> Result[list[RealizedUnit], str]:
+    """Prepare all admitted Rust inputs before using the selected publisher or ordinary Rust compiler."""
+    if len(units) == 0:
+        return Ok([])
+    facets = ordered([unit.activation.facet for unit in units])?
+    validate_native_sources(facets)?
+    reader = units[0].activation.reader
+    trust = decide(facets, context.work.0, false, reader)?
+    if len(trust.missing) > 0:
+        return Err(trust.stop())
+    mut registry = RegistryUnits(units=[], search=[])
+    if let Some(boundary) = context.borrowed:
+        verify_bootstrap_payload(boundary)?
+        registry = resolve_bootstrap_installed(boundary, facets)?
+    rustc = rust_compiler(context.toolchain)
+    request = prepared_build(
+        RustBuild(
+            project=context.work.0, profile=context.profile, rustc=rustc, registry=registry,
+            manifests=reader, toolchain=Some(context.toolchain), toolchain_search=context.toolchain.search,
+            rust_facet_dependencies=true, covered_by=trust.covered_by,
+        ),
+    )?
+    mut by_facet: Dict[str, PreparedNativeFacet] = {}
+    make_directory(context.work)?
+    for position in range(len(units)):
+        work = context.work.joinpath(str(position))
+        selected = prepare_facet(units[position], work)?
+        by_facet[selected.unit.activation.facet.key()] = selected
+    output = rust_output(context.work, context.profile)
+    mut built: Dict[str, BuiltUnit] = {}
+    mut results: Dict[str, CompiledRustFacet] = {}
+    for facet in facets:
+        selected = by_facet[facet.key()]
+        result = compile_facet(selected, output, request, built, context.configuration, prepare_archives)?
+        built[facet.key()] = result.library
+        results[facet.key()] = result
+    if let Some(boundary) = context.borrowed:
+        verify_bootstrap_payload(boundary)?
+    return realize_compiled_units(units, results, rust_store()?, rustc, published_crate_identity, context.borrowed)
+
+
+def prepare_facet(unit: PreparedUnit, work: Path) -> Result[PreparedNativeFacet, str]:
+    """Keep the selected staged declaration and digest-checked out files together for the compiler."""
+    active = unit.activation
+    declared = rust_facet(active.source_root.0, true, active.reader)?
+    if declared.kind not in ["lib", "proc-macro"] or declared.library == "":
+        return Err(f"{active.source_root.0}: the selected source has no supported Rust library")
+    make_directory(work)?
+    environment = package_environment(active.source_root.0, declared, declared.crate_name)
+    mut inputs = PreparedRustInputs(cfg=[], environment=environment, out=None)
+    if let Some(fact) = unit.fact:
+        inputs = prepare_rust_inputs(active.source, fact, environment)?
+    return Ok(PreparedNativeFacet(unit=unit, declared=declared, inputs=inputs, work=work))
+
+
+def compile_facet(
+    selected: PreparedNativeFacet, output: Path, base: RustBuild, built: Dict[str, BuiltUnit], configuration: TargetConfiguration,
+    prepare_archives: (PreparedUnit, Option[PreparedOut], Path, TargetConfiguration) -> Result[list[PublisherArchive], str],
+) -> Result[CompiledRustFacet, str]:
+    """Bind verified published archives and return exactly the direct externs the producer received."""
+    inputs = selected.inputs
+    archives = prepare_archives(selected.unit, inputs.out, selected.work, configuration)?
+    if let Some(out) = inputs.out:
+        verify_restored_out(out)?
+    mut request = base
+    request.publisher = Some(
+        PublisherRustInputs(cfg=inputs.cfg, environment=inputs.environment, archives=archives, out=inputs.out),
+    )
+    facet = selected.unit.activation.facet
+    declared = selected.declared
+    context = artifact_context(facet, declared, request.profile)?
+    unit = compile_rust_library(facet, declared, output, request, built, [])?
+    return Ok(
+        CompiledRustFacet(
+            library=unit, kind=declared.kind, qualified_name=f"{declared.crate_name}-{context}",
+            externs=unit.publisher_externs,
+        ),
+    )

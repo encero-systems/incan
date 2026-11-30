@@ -1,0 +1,595 @@
+"""Options and selected-graph verification for the registry publisher's ordinary compile-closure command."""
+
+from std.fs import Path
+from closure_sources import (
+    ClosureLock, LockedSource, SourceIndex, StagedSource, archive_digest, coordinates, installed_lock_entry, locked_source, source_entry,
+)
+from closure_installed import BootstrapInstalled, InstalledClosureEdge
+from closure_legacy_selection import legacy_demand
+from intake import ManifestReader
+from loaf_local_graph import LocalFacet
+from lock_format import LockDependency, LockLoaf, OvenLock
+from registry_units import RegistryUnits
+from rust_fact_selection import RecordedRustFact
+from rust_activation import TargetConfiguration
+from rust_source import crate_identifier
+from toolchain_types import Toolchain
+
+pub const CLOSURE_DOCUMENT: str = "incan.oven.closure/1"
+
+
+pub model ClosureOptions:
+    """The unchanged registry bake command arguments."""
+
+    pub locks: list[str]
+    pub profile: str
+    pub sources: str
+    pub index: str
+    pub out: str
+
+
+pub def closure_options(arguments: list[str]) -> Result[ClosureOptions, str]:
+    """Read `LOCK... --profile P --sources DIR --index DIR --out RESULT`."""
+    options: list[str] = ["--profile", "--sources", "--index", "--out"]
+    mut locks: list[str] = []
+    mut values: Dict[str, str] = {}
+    mut pending = ""
+    for argument in arguments:
+        if pending != "":
+            if argument == "" or argument.startswith("--"):
+                return Err(f"`{pending}` needs a value")
+            values[pending] = argument
+            pending = ""
+        elif argument in options:
+            if argument in values:
+                return Err(f"`{argument}` was provided more than once")
+            pending = argument
+        elif argument.startswith("-"):
+            return Err(f"unknown option `{argument}`")
+        else:
+            locks.append(argument)
+    if pending != "":
+        return Err(f"`{pending}` needs a value")
+    if len(locks) == 0:
+        return Err("name at least one LOCK")
+    for option in options:
+        if option not in values:
+            return Err(f"`{option}` is required")
+    profile = values["--profile"]
+    if profile not in ["debug", "release"]:
+        return Err(f"`--profile` takes debug or release, got `{profile}`")
+    return Ok(
+        ClosureOptions(
+            locks=locks, profile=profile, sources=values["--sources"], index=values["--index"], out=values["--out"],
+        ),
+    )
+
+
+pub model ClosureInputs:
+    """Read-only plan for one result. No output exists when this plan is returned."""
+
+    pub options: ClosureOptions
+    pub index: SourceIndex
+    pub locks: list[ClosureLock]
+    pub sources: Dict[str, LockedSource]
+
+
+pub def verify_closure_paths(options: ClosureOptions, index: SourceIndex) -> Result[None, str]:
+    """Bind the named index to existing operator admission and require a new output directory."""
+    output = Path(options.out)
+    if output.exists() or output.is_symlink():
+        return Err(f"{output.0} exists; compile-closure writes a new directory")
+    requested = Path(options.index).resolve().map_err((error) => f"{options.index}: {error.message()}")?
+    if requested.0 != index.root.0 or index.issuer == "":
+        return Err(f"{options.index}: no matching admitted issuer index")
+    return Ok(None)
+
+
+@derive(Clone, Eq)
+pub model Binding:
+    """A selected old lock entry and its domain, independent of the new compiled Unit identity."""
+
+    pub source: LockedSource
+    pub entry: str
+    pub domain: str
+    pub target: str
+    pub features: list[str]
+
+    pub def key(self) -> str:
+        """The binding's coordinates: its source, lock entry, domain and target."""
+        return coordinates([self.source.key(), self.entry, self.domain, self.target])
+
+
+@derive(Clone, Eq)
+pub model SelectedEdge:
+    """An exact alias and the selected binding it reaches."""
+
+    pub alias: str
+    pub binding: Binding
+
+    pub def key(self) -> str:
+        """The edge's coordinates: its alias and the binding it reaches."""
+        return coordinates([self.alias, self.binding.key()])
+
+
+pub model LockedUnit:
+    """One lock's binding, its verified physical source and its exact native dependency edges."""
+
+    pub binding: Binding
+    pub source: StagedSource
+    pub edges: list[SelectedEdge]
+    pub installed_edges: list[InstalledClosureEdge] = []
+    pub requested: list[str]
+
+
+pub model RealizedEdge:
+    """The selected exact binding and current child Unit the ordinary producer actually linked."""
+
+    pub selected: SelectedEdge
+    pub unit: str
+
+
+pub model ActivatedUnit:
+    """The ordinary producer's selected facet and edges, before classifying build facts."""
+
+    pub binding: Binding
+    pub source_root: Path
+    pub edges: list[SelectedEdge]
+    pub installed_edges: list[InstalledClosureEdge] = []
+    pub facet: LocalFacet
+    pub source: StagedSource
+    pub reader: ManifestReader
+    pub build_script: bool
+    pub facts: list[RecordedRustFact]
+
+
+pub model ProductFile:
+    """One physical output bound to the current native publisher's receipt."""
+
+    pub path: Path
+    pub digest: str
+
+
+pub model RealizedUnit:
+    """
+    Observation from the selected native producer path and its authenticated publication/companion.
+
+    The producer supplies the binding, physical stage and edges actually selected at activation. Current identity
+    comes from the completed native publication, which independently authenticates the portable graph and archive.
+    """
+
+    pub binding: Binding
+    pub source_root: Path
+    pub edges: list[RealizedEdge]
+    pub installed_edges: list[InstalledClosureEdge] = []
+    pub unit: str
+    pub kind: str
+    pub crate_name: str
+    pub metadata_name: str
+    pub crate_hash: str
+    pub library: ProductFile
+    pub graph: ProductFile
+    pub portable: ProductFile
+
+
+pub def lock_units(
+    input: ClosureLock, sources: Dict[str, StagedSource], native: NativeClosureContext,
+) -> Result[list[LockedUnit], str]:
+    """Project a single lock into exact private sources and bindings without combining feature variants across locks."""
+    mut units: list[LockedUnit] = []
+    mut seen: set[str] = set()
+    for entry in input.lock.loaves:
+        if not source_entry(entry) or installed_lock_entry(entry, native.borrowed_entry):
+            continue
+        source = locked_source(entry)?
+        key = source.key()
+        if key not in sources or sources[key].source != source:
+            return Err(f"{entry.name} {entry.version}: no matching staged source authority")
+        if len(entry.features) == 0:
+            return Err(f"{entry.name} {entry.version}: no selected feature binding")
+        for selection in entry.features:
+            binding = Binding(
+                source=source, entry=entry.entry, domain=selection.domain, target=selection.target,
+                features=sorted(selection.enabled),
+            )
+            if binding.key() in seen:
+                return Err(f"{entry.name} {entry.version}: duplicate locked binding for {binding.domain} {binding.target}")
+            seen.add(binding.key())
+            edges = binding_edges(input.lock, entry, binding, native.borrowed_entry)?
+            installed_edges = locked_installed_edges(entry, native.borrowed_entry)
+            units.append(
+                LockedUnit(
+                    binding=binding, source=sources[key], edges=edges, installed_edges=installed_edges,
+                    requested=legacy_demand(entry, selection, native.configuration.triple, native.installed)?,
+                ),
+            )
+    return Ok(units)
+
+
+pub def publisher_roots(input: ClosureLock, target: str) -> Result[set[str], str]:
+    """Record the locked requests entering the issued graph from an ordinary root or local project."""
+    mut selected: set[str] = set()
+    for entry in input.lock.loaves:
+        if entry.origin not in ["root", "path"]:
+            continue
+        for edge in entry.dependencies:
+            if issued_boundary(input.lock, edge):
+                binding = dependency_binding(input.lock, edge, target)?
+                selected.add(binding.key())
+    return Ok(selected)
+
+
+def issued_boundary(lock: OvenLock, edge: LockDependency) -> bool:
+    """A checked local graph edge is a publisher root only when its exact destination is an issued source."""
+    for entry in lock.loaves:
+        if not source_entry(entry) or entry.name != edge.loaf or entry.version != edge.version:
+            continue
+        if edge.entry != "" and entry.entry != edge.entry:
+            continue
+        if len([value for value in entry.features if value.domain == edge.domain]) > 0:
+            return true
+    return false
+
+
+def binding_edges(
+    lock: OvenLock, entry: LockLoaf, binding: Binding, borrowed: Option[LockLoaf],
+) -> Result[list[SelectedEdge], str]:
+    """Find a binding's edges without conflating edges whose lock supplies different parent domains."""
+    mut edges: list[SelectedEdge] = []
+    if len(entry.features) > 1 and len(entry.dependencies) > 0:
+        return Err(f"{entry.name} {entry.version}: lock dependency edges have no unique parent binding")
+    for edge in entry.dependencies:
+        if borrowed_dependency(edge, borrowed):
+            continue
+        selected = dependency_binding(lock, edge, binding.target)?
+        edges.append(SelectedEdge(alias=crate_identifier(edge.key), binding=selected))
+    return Ok(edges)
+
+
+def borrowed_dependency(edge: LockDependency, installed: Option[LockLoaf]) -> bool:
+    """Whether a lock edge names the installed Loaf, which the closure borrows instead of compiling."""
+    if let Some(selected) = installed:
+        return edge.loaf == selected.name and edge.version == selected.version and edge.entry == selected.entry
+    return false
+
+
+def locked_installed_edges(entry: LockLoaf, installed: Option[LockLoaf]) -> list[InstalledClosureEdge]:
+    """Retain the verified bootstrap boundary without turning it into an issued source or a new Unit."""
+    return [
+        InstalledClosureEdge(alias=crate_identifier(edge.key), entry=edge.entry)
+        for edge in entry.dependencies if borrowed_dependency(edge, installed)
+    ]
+
+
+def dependency_binding(lock: OvenLock, edge: LockDependency, parent_target: str) -> Result[Binding, str]:
+    """Read the fully resolved child's domain, target and explicit old entry from the same validated lock."""
+    mut matches: list[Binding] = []
+    for entry in lock.loaves:
+        if entry.name != edge.loaf or entry.version != edge.version or not source_entry(entry):
+            continue
+        if edge.entry != "" and entry.entry != edge.entry:
+            continue
+        for selection in entry.features:
+            if selection.domain != edge.domain:
+                continue
+            if edge.target != "" and selection.target != edge.target:
+                continue
+            if edge.target == "" and edge.domain == "target" and selection.target != parent_target:
+                continue
+            matches.append(
+                Binding(
+                    source=locked_source(entry)?, entry=entry.entry, domain=selection.domain, target=selection.target,
+                    features=sorted(selection.enabled),
+                ),
+            )
+    if len(matches) != 1:
+        return Err(f"{edge.loaf} {edge.version}: resolved dependency graph has {len(matches)} bindings for `{edge.key}`")
+    return Ok(matches[0])
+
+
+pub def verify_realized_graph(expected: list[LockedUnit], realized: list[RealizedUnit]) -> Result[None, str]:
+    """Require the actual selected native dependencies to equal this lock before any final closure publication."""
+    mut observed: Dict[str, RealizedUnit] = {}
+    for unit in realized:
+        key = unit.binding.key()
+        if key in observed:
+            return Err(graph_error(unit.binding, "the producer realized the same binding twice"))
+        observed[key] = unit
+    for unit in expected:
+        key = unit.binding.key()
+        if key not in observed:
+            return Err(graph_error(unit.binding, "the producer omitted the binding"))
+        actual = observed[key]
+        if actual.binding != unit.binding or actual.source_root.0 != unit.source.root.0:
+            return Err(graph_error(unit.binding, "the realized source, domain, target or features differ"))
+        if unit.installed_edges != actual.installed_edges or not equal_edges(unit.edges, actual.edges, observed):
+            return Err(graph_error(unit.binding, "the realized dependency edges differ"))
+        for digest in [actual.unit, actual.library.digest, actual.graph.digest, actual.portable.digest]:
+            if not archive_digest(digest):
+                return Err(graph_error(unit.binding, "the realized Unit lacks an authenticated payload or companion digest"))
+    if len(observed) != len(expected):
+        return Err("resolved dependency graph includes a native binding absent from the lock")
+    return Ok(None)
+
+
+pub enum FactState:
+    """An ordinary selected fact is ready, or its supported policy explicitly declines the build."""
+
+    Ready(Option[RecordedRustFact])
+    Refused(str)
+
+
+pub model FactContext:
+    """The already selected compiler version and closure profile, carried to a stateless fact selector."""
+
+    pub toolchain: str
+    pub profile: str
+
+
+pub model PreparedUnit:
+    """The actual activation and the selected exact fact delivered once to the ordinary native compiler."""
+
+    pub activation: ActivatedUnit
+    pub fact: Option[RecordedRustFact]
+
+
+pub model NativeClosureContext:
+    """One selected installation and private compilation work assigned by the closure command."""
+
+    pub toolchain: Toolchain
+    pub configuration: TargetConfiguration
+    pub profile: str
+    pub work: Path
+    pub installed: RegistryUnits
+    pub borrowed: Option[BootstrapInstalled] = None
+    pub borrowed_entry: Option[LockLoaf] = None
+
+
+pub model ClosureProducer:
+    """Bound ordinary native producer operations for one authenticated publisher invocation."""
+
+    pub activate: (ClosureLock, list[LockedUnit], TargetConfiguration) -> Result[list[ActivatedUnit], str]
+    pub fact: (FactContext, ActivatedUnit) -> Result[FactState, str]
+    pub compile: (NativeClosureContext, list[PreparedUnit]) -> Result[list[RealizedUnit], str]
+
+
+pub enum DemandResult:
+    """A verified compiled Unit identity or a policy refusal of this exact demand."""
+
+    Compiled(str)
+    Refused(str)
+
+
+pub model DemandOutcome:
+    """What one demanded binding resolved to."""
+
+    pub binding: Binding
+    pub result: DemandResult
+
+
+pub model CompletedLock:
+    """One lock's digest and the outcome of each binding it demanded."""
+
+    pub digest: str
+    pub demands: list[DemandOutcome]
+
+
+pub model CompletedClosure:
+    """Demand results stay distinct from physically deduplicated, verified native products."""
+
+    pub locks: list[CompletedLock]
+    pub units: list[RealizedUnit]
+
+
+model PreparedLock:
+    """A decoded lock with its expected units, the compile requests it prepared and the bindings it refused."""
+
+    input: ClosureLock
+    expected: list[LockedUnit]
+    requests: list[PreparedUnit]
+    refused: Dict[str, str]
+
+
+model ClassifiedFacts:
+    """The units whose Rust facts admit them for compilation, and the bindings refused with their reasons."""
+
+    requests: list[PreparedUnit]
+    refused: Dict[str, str]
+
+
+pub def complete_closure(
+    inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, context: FactContext,
+    native: NativeClosureContext,
+) -> Result[CompletedClosure, str]:
+    """Admit all lock activations and policy decisions before materializing any approved Units."""
+    prepared = prepare_locks(inputs, staged, producer, context, native)?
+    mut locks: list[CompletedLock] = []
+    mut all_units: Dict[str, RealizedUnit] = {}
+    for position in range(len(prepared)):
+        lock = prepared[position]
+        ready = [unit for unit in lock.expected if unit.binding.key() not in lock.refused]
+        mut realized: list[RealizedUnit] = []
+        if len(lock.requests) > 0:
+            compile = producer.compile
+            mut work = native
+            work.work = native.work.joinpath(str(position))
+            realized = compile(work, lock.requests)?
+        verify_realized_graph(ready, realized)?
+        demands = demand_outcomes(lock.expected, lock.refused, realized)
+        locks.append(CompletedLock(digest=lock.input.digest, demands=demands))
+        retain_products(realized, all_units)?
+    units = [all_units[key] for key in sorted([key for key in all_units.keys()])]
+    return Ok(CompletedClosure(locks=locks, units=units))
+
+
+def prepare_locks(
+    inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, context: FactContext,
+    native: NativeClosureContext,
+) -> Result[list[PreparedLock], str]:
+    """Separate pure activation and typed build-fact refusals from any compiler or archiver work."""
+    mut prepared: list[PreparedLock] = []
+    for input in inputs.locks:
+        expected = lock_units(input, staged, native)?
+        activate = producer.activate
+        activated = activate(input, expected, native.configuration)?
+        verify_activation(expected, activated)?
+        facts = classify_facts(expected, activated, context, producer.fact)?
+        prepared.append(PreparedLock(input=input, expected=expected, requests=facts.requests, refused=facts.refused))
+    return Ok(prepared)
+
+
+def verify_activation(expected: list[LockedUnit], activated: list[ActivatedUnit]) -> Result[None, str]:
+    """Check the complete native-selected graph even when a binding will later receive a supported refusal."""
+    mut observed: Dict[str, ActivatedUnit] = {}
+    for unit in activated:
+        key = unit.binding.key()
+        if key in observed:
+            return Err(graph_error(unit.binding, "the producer activated the same binding twice"))
+        observed[key] = unit
+    for unit in expected:
+        key = unit.binding.key()
+        if key not in observed:
+            return Err(graph_error(unit.binding, "the producer did not activate the binding"))
+        actual = observed[key]
+        if actual.binding != unit.binding or actual.source_root.0 != unit.source.root.0:
+            return Err(graph_error(unit.binding, "the activated source, target, domain or features differ"))
+        if unit.installed_edges != actual.installed_edges or not selected_edges_match(unit.edges, actual.edges):
+            return Err(graph_error(unit.binding, "the activated dependency edges differ"))
+    if len(observed) != len(expected):
+        return Err("resolved dependency graph includes an activated binding absent from the lock")
+    return Ok(None)
+
+
+def selected_edges_match(expected: list[SelectedEdge], actual: list[SelectedEdge]) -> bool:
+    """Whether two edge lists hold the same edges, each exactly once, in any order."""
+    if len(expected) != len(actual):
+        return false
+    mut edges: Dict[str, SelectedEdge] = {}
+    for edge in actual:
+        if edge.key() in edges:
+            return false
+        edges[edge.key()] = edge
+    mut seen: set[str] = set()
+    for edge in expected:
+        key = edge.key()
+        if key in seen or key not in edges or edges[key] != edge:
+            return false
+        seen.add(key)
+    return true
+
+
+def classify_facts(
+    expected: list[LockedUnit], activated: list[ActivatedUnit], context: FactContext,
+    select: (FactContext, ActivatedUnit) -> Result[FactState, str],
+) -> Result[ClassifiedFacts, str]:
+    """Classify only the selected fact policy, then block its transitive dependents in this lock."""
+    mut refused: Dict[str, str] = {}
+    mut ready: list[PreparedUnit] = []
+    for unit in activated:
+        match select(context, unit)?:
+            FactState.Ready(fact) => ready.append(PreparedUnit(activation=unit, fact=fact))
+            FactState.Refused(reason) =>
+                if reason == "":
+                    return Err(graph_error(unit.binding, "build-fact refusal has no reason"))
+                refused[unit.binding.key()] = reason
+    refuse_dependents(expected, refused)
+    requests = [request for request in ready if request.activation.binding.key() not in refused]
+    return Ok(ClassifiedFacts(requests=requests, refused=refused))
+
+
+def refuse_dependents(expected: list[LockedUnit], mut refused: Dict[str, str]) -> None:
+    """Propagate a declined fact along the validated lock's exact native edges."""
+    mut changed = true
+    while changed:
+        changed = false
+        for unit in expected:
+            key = unit.binding.key()
+            if key in refused:
+                continue
+            for edge in unit.edges:
+                if edge.binding.key() in refused:
+                    child = edge.binding.source
+                    refused[key] = f"{unit.binding.source.loaf} {unit.binding.source.version} links {child.loaf} {child.version}, which is refused"
+                    changed = true
+                    break
+
+
+def demand_outcomes(
+    expected: list[LockedUnit], refused: Dict[str, str], realized: list[RealizedUnit],
+) -> list[DemandOutcome]:
+    """Join all previously verified products to their exact demand without losing other lock bindings."""
+    mut compiled: Dict[str, str] = {}
+    for unit in realized:
+        compiled[unit.binding.key()] = unit.unit
+    mut demands: list[DemandOutcome] = []
+    for unit in expected:
+        key = unit.binding.key()
+        if key in refused:
+            demands.append(DemandOutcome(binding=unit.binding, result=DemandResult.Refused(refused[key])))
+        else:
+            demands.append(DemandOutcome(binding=unit.binding, result=DemandResult.Compiled(compiled[key])))
+    return demands
+
+
+def retain_products(realized: list[RealizedUnit], mut units: Dict[str, RealizedUnit]) -> Result[None, str]:
+    """Retain the first verified physical view for an identical Unit and its complete product set."""
+    for unit in realized:
+        if unit.unit in units:
+            if not same_publication(units[unit.unit], unit):
+                return Err(graph_error(unit.binding, "one published Unit identity names different realized inputs or products"))
+        else:
+            units[unit.unit] = unit
+    return Ok(None)
+
+
+def same_publication(left: RealizedUnit, right: RealizedUnit) -> bool:
+    """Deduplicate one authenticated Unit and its products independently of the incoming old lock entry name."""
+    return (
+        left.binding.source == right.binding.source
+        and left.binding.domain == right.binding.domain
+        and left.binding.target == right.binding.target
+        and left.binding.features == right.binding.features
+        and left.source_root.0 == right.source_root.0
+        and left.kind == right.kind
+        and left.crate_name == right.crate_name
+        and left.metadata_name == right.metadata_name
+        and left.crate_hash == right.crate_hash
+        and left.library.path.name() == right.library.path.name()
+        and left.library.digest == right.library.digest
+        and left.graph.digest == right.graph.digest
+        and left.portable.digest == right.portable.digest
+        and left.installed_edges == right.installed_edges
+        and linked_units(left.edges) == linked_units(right.edges)
+    )
+
+
+def linked_units(edges: list[RealizedEdge]) -> list[str]:
+    """Identify linked current Units independently of order or incoming old lock labels."""
+    return sorted([coordinates([edge.selected.alias, edge.unit]) for edge in edges])
+
+
+def equal_edges(expected: list[SelectedEdge], actual: list[RealizedEdge], units: Dict[str, RealizedUnit]) -> bool:
+    """Compare every selected edge and join it to the actual linked child Unit from the same build."""
+    if len(expected) != len(actual):
+        return false
+    mut observed: Dict[str, RealizedEdge] = {}
+    for edge in actual:
+        key = edge.selected.key()
+        if key in observed:
+            return false
+        observed[key] = edge
+    mut compared: set[str] = set()
+    for edge in expected:
+        key = edge.key()
+        if key in compared or key not in observed or observed[key].selected != edge:
+            return false
+        compared.add(key)
+        child = edge.binding.key()
+        if child not in units or observed[key].unit != units[child].unit:
+            return false
+    return true
+
+
+def graph_error(binding: Binding, reason: str) -> str:
+    """Name the binding whose resolved dependency graph is refused, and why."""
+    return f"{binding.source.loaf} {binding.source.version}: resolved dependency graph: {reason}"

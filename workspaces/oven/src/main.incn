@@ -32,8 +32,10 @@ from rust_registry import read_registry_units
 from rust_activation import ActivationPurpose
 from rust_manifest import rust_facet
 from rust_testing import build_rust_tests
-from project_lock import ensure_project_lock_with_admission, lock_project, locked_report, parse_lock_command
+from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from dependency_commands import dependency_command, parse_dependency_command
+from closure_compile import closure_options
+from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import load_toolchain, readmit_relinked_installation, rust_compiler
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
@@ -93,6 +95,7 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "fmt",
     "inspect",
     "lock",
+    "compile-closure",
     "add",
     "dependency",
     "update",
@@ -313,6 +316,11 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
         return true
     if command in ["lock", "add", "dependency", "update"]:
         lock(command, rest)
+        return true
+    if command == "compile-closure":
+        match closure_options(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(options) => finish(command, run_compile_closure(options))
         return true
     return false
 

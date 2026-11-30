@@ -31,6 +31,7 @@ from toolchain_types import InstalledRuntime
 from unit_freshness import Key, cache_identities, compiler_fingerprint, fingerprint, sdk_content_identity
 from rust_freshness import extern_paths
 from rust_manifest import RustFacet
+from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
 from rust_registry import registry_selection
 
 
@@ -55,6 +56,8 @@ pub model BuiltUnit:
     # The shape member from the same immutable binding as this Incan facade's artifact.
     pub provider_call_shapes: Option[FactFile] = None
     pub provider_project: str = ""
+    pub publisher_externs: list[NativeCrate] = []
+    pub publisher_archives: list[PublisherArchive] = []
 
 
 pub def facet_slot(facet: LocalFacet, profile: str) -> str:
@@ -115,6 +118,8 @@ pub model RustBuild:
 
     pub project: str
     pub profile: str = "debug"
+    # Selected only by the authenticated source publisher, never by ordinary local, lint or installed validation.
+    pub publisher: Option[PublisherRustInputs] = None
     # The toolchain's pinned compiler; never whichever `rustc` is first on PATH.
     pub rustc: str
     pub registry: RegistryUnits

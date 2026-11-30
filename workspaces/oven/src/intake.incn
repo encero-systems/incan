@@ -74,6 +74,27 @@ pub model ManifestReader:
     """One preparation's shared source readings; cloning its handle never snapshots the memo's document trees."""
 
     pub state: Rc[RefCell[ManifestStore]] = Rc.new(RefCell.new(ManifestStore()))
+    # Exact physical manifest paths and digests already admitted by the source publisher.
+    issued_manifests: Dict[str, str] = {}
+
+    @staticmethod
+    pub def for_issued(admitted: Dict[str, str]) -> ManifestReader:
+        """Read enrolled publisher manifests through their own ordinary intake context."""
+        mut reader = ManifestReader()
+        reader.issued_manifests = admitted
+        return reader
+
+    pub def admits_issued(self, snapshot: ManifestSnapshot) -> Result[bool, IntakeError]:
+        """Require the same already parsed snapshot to hold the exact physical source authorization."""
+        manifest = snapshot.evidence.path
+        if manifest not in self.issued_manifests:
+            return Ok(false)
+        if hexlify(snapshot.evidence.sha256_digest) != self.issued_manifests[manifest]:
+            return Err(
+                refusal(manifest, [], IntakeErrorKind.Invalid, "the selected issued manifest changed after admission")
+                .with_source(snapshot.evidence.source),
+            )
+        return Ok(true)
 
 
 pub def read_manifest_snapshot(
@@ -155,21 +176,23 @@ def digests_in(mut store: BorrowedMut[ManifestStore]) -> Dict[str, str]:
 pub def read_project(root: Path, reader: ManifestReader = ManifestReader()) -> Result[LocalProject, IntakeError]:
     """Normalize one parsed generation once, preserving its raw evidence and the independent parsed view."""
     snapshot = read_manifest_snapshot(root, reader)?
+    issued = reader.admits_issued(snapshot)?
     mut held = reader.state.as_ref().borrow_mut()
-    return project_in(root, snapshot, held.deref_mut())
+    return project_in(root, snapshot, held.deref_mut(), issued)
 
 
 def project_in(
     root: Path,
     snapshot: ManifestSnapshot,
     mut store: BorrowedMut[ManifestStore],
+    issued: bool,
 ) -> Result[LocalProject, IntakeError]:
     """Normalize an exact snapshot once within the caller-owned preparation context."""
     if root.0 in store.projects:
         previous = store.projects[root.0]
         if previous.evidence.sha256_digest == snapshot.evidence.sha256_digest:
             return Ok(previous)
-    mut intent = intent_from_snapshot(snapshot)?
+    mut intent = intent_from_snapshot(snapshot, issued)?
     # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
     library = Path(source_root_for(root, intent)).joinpath("lib.incn")
     ignored = library_scripts(root, intent.scripts, library)

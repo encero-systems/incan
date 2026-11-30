@@ -692,7 +692,7 @@ def helper_json(
     return JsonValue.parse(stdout).map_err((error) => f"{phase}: {error.message()}")
 
 
-def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:
+pub def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:
     """Run one native phase, append its wall duration, and preserve the failing phase's exact log."""
     name = str(child.name)
     log = child.log.clone()
@@ -708,7 +708,7 @@ def require_native_step(context: NativeContext, child: Step) -> Result[None, str
     return Ok(None)
 
 
-def common_environment(context: NativeContext) -> Dict[str, str]:
+pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its Rust workers with the same release home."""
     return {
         "INCAN_HOME": context.home.0,
@@ -726,7 +726,7 @@ def common_environment(context: NativeContext) -> Dict[str, str]:
     }
 
 
-def step(
+pub def step(
     context: NativeContext,
     name: str,
     executable: str,

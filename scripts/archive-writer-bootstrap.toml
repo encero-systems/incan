@@ -1,0 +1,11 @@
+[project]
+name = "compile-closure/archive-bootstrap"
+version = "0.0.0"
+
+[rust]
+type = "lib"
+edition = "2021"
+
+[dependencies]
+ar_archive_writer = { loaf = "crates-io/ar_archive_writer", version = "=0.5.3" }
+object = { loaf = "crates-io/object", version = "=0.39.1", features = ["read", "std"], default-features = false }

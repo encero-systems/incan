@@ -1,0 +1,46 @@
+"""Select the no-link native producer binding for the release launcher built from the existing seed."""
+
+from std.fs import Path
+from closure_activation import activate_locked_units
+from closure_compile import ActivatedUnit, ClosureProducer, FactContext, FactState, NativeClosureContext, PreparedUnit, RealizedUnit
+from closure_native_producer import compile_native_units
+from rust_activation import TargetConfiguration
+from rust_fact_out import PreparedOut
+from rust_publisher_inputs import PublisherArchive
+from rust_fact_selection import FactBinding, SelectedFact, selected_fact
+
+
+pub def seed_producer() -> ClosureProducer:
+    """Use the ordinary Rust compiler with the release bootstrap's no-link fact policy."""
+    return ClosureProducer(activate=activate_locked_units, fact=seed_fact, compile=compile_seed)
+
+
+def compile_seed(context: NativeClosureContext, units: list[PreparedUnit]) -> Result[list[RealizedUnit], str]:
+    """Compile the units with the seed producer, which publishes no link archives."""
+    return compile_native_units(context, units, no_archives)
+
+
+def no_archives(
+    unit: PreparedUnit, _out: Option[PreparedOut], _work: Path, _configuration: TargetConfiguration,
+) -> Result[list[PublisherArchive], str]:
+    """Keep link or tool work outside the seed-built launcher even if a caller violates fact policy."""
+    if let Some(fact) = unit.fact:
+        if len(fact.links) > 0 or len(fact.tools) > 0:
+            return Err("the release bootstrap publisher cannot materialize native link or tool outputs")
+    return Ok([])
+
+
+def seed_fact(context: FactContext, unit: ActivatedUnit) -> Result[FactState, str]:
+    """Carry the exact selected cfg/out fact to the compiler and classify native publisher work separately."""
+    source = unit.binding.source
+    package = f"{source.loaf} {source.version}"
+    selected = FactBinding(
+        toolchain=context.toolchain, target=unit.binding.target, profile=context.profile, features=unit.binding.features,
+    )
+    match selected_fact(package, unit.build_script, selected, unit.facts)?:
+        SelectedFact.Plain => return Ok(FactState.Ready(None))
+        SelectedFact.Unavailable(reason) => return Ok(FactState.Refused(reason))
+        SelectedFact.Recorded(fact) =>
+            if len(fact.links) > 0 or len(fact.tools) > 0:
+                return Ok(FactState.Refused(f"{package}: this first release closure requires a native publisher fact"))
+            return Ok(FactState.Ready(Some(fact)))

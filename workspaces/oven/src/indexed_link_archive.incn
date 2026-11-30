@@ -1,0 +1,169 @@
+"""Write the publisher's indexed static library from its verified native objects."""
+
+from rust::ar_archive_writer @ "0.5.3" import ArchiveKind, DEFAULT_OBJECT_READER, NewArchiveMember, write_archive_to_stream
+from rust::object @ "0.39.1" import Architecture, BinaryFormat, File as ObjectFile, Object, ObjectKind
+from rust::object::read::archive import ArchiveFile, ArchiveKind as ReadArchiveKind
+from rust::std::fs import OpenOptions
+from rust::std::str import from_utf8
+from rust::std::string import String as RustString
+from rust::std::vec import Vec
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from archive_member_ranges import member_ranges
+
+
+pub model ArchiveObject:
+    """The ordinary compiler's observed output name, physical file and exact digest."""
+
+    pub name: str
+    pub path: Path
+    pub digest: str
+
+
+model ArchiveTarget:
+    """The archive kind, object format and architecture of a target's link archive."""
+
+    kind: ArchiveKind
+    format: BinaryFormat
+    architecture: Architecture
+    darwin: bool
+
+
+model MemberPin:
+    """The name, digest and length a written archive member must keep."""
+
+    name: str
+    digest: str
+    length: int
+
+
+pub def indexed_archive(target: str, objects: list[ArchiveObject], destination: Path) -> Result[str, str]:
+    """Write and verify one private non-thin indexed archive. Return its exact payload digest."""
+    selected = archive_target(target)?
+    if len(objects) == 0:
+        return Err("an indexed static library requires at least one declared object")
+    mut members = Vec.new()
+    mut pins: list[MemberPin] = []
+    mut names: set[str] = set()
+    for item in objects:
+        if not object_name(item.name) or item.name in names:
+            return Err(f"{item.name}: invalid or repeated declared object name")
+        names.add(item.name)
+        content = object_bytes(item, selected)?
+        pins.append(MemberPin(name=item.name, digest=item.digest, length=len(content)))
+        members.push(NewArchiveMember.new(content, DEFAULT_OBJECT_READER, RustString.from(item.name)))
+    mut options = OpenOptions.new()
+    options.write(true).create_new(true)
+    mut output = options.open(destination.0).map_err((error) => f"{destination.0}: {error.to_string()}")?
+    write_archive_to_stream(output, members.as_slice(), selected.kind, false, None).map_err(
+        (error) => f"{destination.0}: {error.to_string()}",
+    )?
+    content = destination.read_bytes().map_err((error) => f"{destination.0}: {error.message()}")?
+    verify_index(content, selected, pins)?
+    return Ok(digest(content))
+
+
+def archive_target(triple: str) -> Result[ArchiveTarget, str]:
+    """Select the implemented indexed archive format and object architecture from the exact target."""
+    if triple == "aarch64-apple-darwin":
+        return Ok(
+            ArchiveTarget(kind=ArchiveKind.Darwin, format=BinaryFormat.MachO, architecture=Architecture.Aarch64, darwin=true),
+        )
+    if triple == "x86_64-unknown-linux-gnu":
+        return Ok(
+            ArchiveTarget(kind=ArchiveKind.Gnu, format=BinaryFormat.Elf, architecture=Architecture.X86_64, darwin=false),
+        )
+    return Err(f"no admitted static archive format for target {triple}")
+
+
+def object_bytes(item: ArchiveObject, selected: ArchiveTarget) -> Result[bytes, str]:
+    """Join the bytes about to enter the archive to the native compiler receipt and target format."""
+    path = item.path.resolve().map_err((error) => f"{item.path.0}: {error.message()}")?
+    if path.0 != item.path.0 or not path.is_file() or item.path.name() != item.name:
+        return Err(f"{item.path.0}: expected the exact physical declared object")
+    content = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+    if digest(content) != item.digest:
+        return Err(f"{path.0}: compiler output differs from its recorded digest")
+    parsed = ObjectFile.parse(content.as_slice()).map_err((error) => f"{path.0}: {error.to_string()}")?
+    if parsed.kind() != ObjectKind.Relocatable or parsed.format() != selected.format:
+        return Err(f"{path.0}: expected a relocatable object in the selected target format")
+    if parsed.architecture() != selected.architecture:
+        return Err(f"{path.0}: object architecture differs from the selected target")
+    return Ok(content)
+
+
+def verify_index(content: bytes, selected: ArchiveTarget, pins: list[MemberPin]) -> Result[None, str]:
+    """Read back ordered archive contents and require a valid symbol table naming only admitted objects."""
+    archive = ArchiveFile.parse(content.as_slice()).map_err((error) => error.to_string())?
+    if archive.is_thin() or not readable_format(archive.kind(), selected.darwin):
+        return Err("the indexed archive does not match its selected target format")
+    mut members = archive.members()
+    mut names: set[str] = set()
+    ranges = member_ranges(content, selected.darwin)?
+    if len(ranges) != len(pins):
+        return Err("indexed archive has a different count of bounded member ranges")
+    for index in range(len(pins)):
+        pin = pins[index]
+        match members.next():
+            None => return Err(f"indexed archive omitted object {pin.name}")
+            Some(entry) =>
+                member = entry.map_err((error) => error.to_string())?
+                name = str(from_utf8(member.name()).map_err((error) => error.to_string())?)
+                selected_range = ranges[index]
+                size: u64 = (selected_range.stop - selected_range.start).wrapping_resize()
+                raw = content[selected_range.start:selected_range.stop]
+                if name != pin.name or member.size() != size or not member_bytes(raw, pin, selected.darwin):
+                    return Err(f"indexed archive member differs from declared object {pin.name}")
+                names.add(name)
+    if members.next() is not None:
+        return Err("indexed archive has an extra object")
+    match archive.symbols().map_err((error) => error.to_string())?:
+        None => return Err("static library has no symbol index")
+        Some(iterator) =>
+            mut symbols = iterator
+            while true:
+                match symbols.next():
+                    None => break
+                    Some(entry) =>
+                        symbol = entry.map_err((error) => error.to_string())?
+                        member = archive.member(symbol.offset()).map_err((error) => error.to_string())?
+                        name = str(from_utf8(member.name()).map_err((error) => error.to_string())?)
+                        if name not in names or symbol.name().is_empty():
+                            return Err("static library symbol index names an unknown member or empty symbol")
+    return Ok(None)
+
+
+def member_bytes(raw: bytes, pin: MemberPin, darwin: bool) -> bool:
+    """Verify the original object and only the Darwin writer's specified newline padding."""
+    mut padding = 0
+    if darwin:
+        padding = (8 - pin.length % 8) % 8
+    if len(raw) != pin.length + padding or digest(raw[:pin.length]) != pin.digest:
+        return false
+    for byte in raw[pin.length:]:
+        if byte != 10u8:
+            return false
+    return true
+
+
+def readable_format(kind: ReadArchiveKind, darwin: bool) -> bool:
+    """Whether a read archive is in the target's format: BSD on Darwin, GNU elsewhere."""
+    if darwin:
+        return kind in [ReadArchiveKind.Bsd, ReadArchiveKind.Bsd64]
+    return kind in [ReadArchiveKind.Gnu, ReadArchiveKind.Gnu64]
+
+
+def object_name(name: str) -> bool:
+    """Whether a member name is a portable `.o` object name."""
+    if not name.endswith(".o") or len(name) <= 2 or name.startswith("."):
+        return false
+    for character in name:
+        if character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.":
+            return false
+    return true
+
+
+def digest(data: bytes) -> str:
+    """The `sha256:`-prefixed digest of some bytes."""
+    return "sha256:" + hexlify(sha256.digest(data))

@@ -111,7 +111,7 @@ def read_registration(alias: str, value: TomlValue, file: str) -> Result[Option[
     )
 
 
-def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
+pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
     """Check RFC 117 spellings and pin the digest of the unwrapped key material."""
     if not identifier.startswith("sha256:"):
         return Err("registry id must use sha256:<lowercase root digest>")

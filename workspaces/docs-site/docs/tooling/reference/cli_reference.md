@@ -210,6 +210,14 @@ Success prints one `NAME OLD → NEW` line per raised requirement and one `NAME 
 
 It runs only on a toolchain the project's `requires-incan` admits. This command is available only as `oven update`.
 
+## `oven compile-closure`
+
+`oven compile-closure LOCK... --profile debug|release --sources DIR --index DIR --out DIR` compiles the registry Loaves the locks name, from their source archives, into a registry closure. Each lock entry must record its registry, adopted revision and issued archive checksum. `--index` is a registry index checkout whose `keys/root.json` names the registry's public root. Its index line and manifest for each Loaf version must agree with the lock. `--sources` holds the archives as `blobs/sha256/<hex>.tar`. An archive is admitted only when its bytes have the lock's digest and form a canonical source Loaf archive: an uncompressed tar whose entries are sorted by path, with modes 0644 or 0755 and zeroed times and owners.
+
+The command writes `--out`, which must not exist, holding `closure.json` (`incan.oven.closure/1`) and an `entries/` directory. Every unit names the identity this Oven computed, its payload digest, the lock's registry, revision and archive checksum, its profile and features, and the entries it links. On success it prints `compiled N units into DIR; refused M` and exits `0`. A missing or mislabeled archive, a lock whose dependency graph differs from the one the manifests resolve, and two locks that bind one Loaf version to different revisions are refused before `--out` is written.
+
+A Loaf whose build fact for the selected binding has `[[rust.facts.link]]` records has its C objects compiled by the declared compiler from an owner named in `INCAN_OVEN_LINK_OWNERS`. The owner's inventory must have the recorded identity and its compiler the recorded digest. Oven writes the static archive in process and links it into the Loaf's library. A link fact in a local project's manifest is refused.
+
 ## `oven trust`
 
 `oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf` or `project`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
@@ -582,6 +590,7 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `INCAN_JOBS` | A positive integer: how many ready Rust units a build compiles at once, and how many compiler workers one compiler generation runs. Default: the CPU count. The worker count never exceeds what physical memory holds at the workers' footprint ceiling. Another value selects the default. |
 | `INCAN_C_COMPILER` | `host` selects the host C compiler for [`[c]`](project_configuration.md#c) Cloves. A build that compiles a Clove without it is refused. |
 | `INCAN_C_ABI_CLANG` | The Clang executable that verifies checked C bindings, in place of the installed toolchain's own Clang or the platform's; see [`std.interop`](../../language/reference/stdlib/interop.md). |
+| `INCAN_OVEN_LINK_OWNERS` | Colon-separated compiler owner directories that [`compile-closure`](#oven-compile-closure) may use for a Loaf's link facts. The first owner whose inventory and compiler digest match the record is used; with none, the Loaf is refused. |
 | `INCAN_BAKERY` | Optional bakery directory for one invocation. It overrides `storage.root` in the home's `config.toml` without changing the file; otherwise the [storage policy](#storage-policy) selects the bakery, `<INCAN_HOME>/bakery` by default. |
 | `INCAN_SYSROOT` | Explicit local Rust sysroot for installation. Otherwise installation probes Rustup `1.98.0`, then `rustc`. Identity verification is required. |
 | `INCAN_ENGINE_TRACE` | Existing directory, the [tracing](#tracing) channel. |

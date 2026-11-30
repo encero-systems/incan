@@ -1,0 +1,102 @@
+"""Join actual native invocation results to the publisher's activated source demand graph."""
+
+from std.fs import Path
+from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, SelectedEdge
+from closure_installed import BootstrapInstalled, InstalledClosureEdge
+from closure_products import NativeProducts, native_products
+from rust_build import BuiltUnit
+from toolchain_types import NativeCrate
+
+
+pub model CompiledRustFacet:
+    """The ordinary producer's chosen library layout and actual direct alias/path bindings used for it."""
+
+    pub library: BuiltUnit
+    pub kind: str
+    pub qualified_name: str
+    pub externs: list[NativeCrate]
+
+
+model ObservedProduct:
+    """A binding and the native products observed for it."""
+
+    binding: Binding
+    products: NativeProducts
+
+
+pub def realize_compiled_units(
+    prepared: list[PreparedUnit], compiled: Dict[str, CompiledRustFacet], store: Path, rustc: str,
+    identify: (str, str) -> Result[Tuple[str, str], str], installed: Option[BootstrapInstalled],
+) -> Result[list[RealizedUnit], str]:
+    """Keep actual compiler-observed externs separate from the lock's independent graph comparison."""
+    if len(prepared) != len(compiled):
+        return Err("the ordinary compiler returned a different number of activated source facets")
+    products = produced_libraries(prepared, compiled, store, rustc, identify)?
+    mut observed: list[RealizedUnit] = []
+    for request in prepared:
+        active = request.activation
+        actual = compiled[active.facet.key()]
+        artifacts = products[actual.library.artifact].products
+        edges, installed_edges = linked_edges(active.source_root, actual.externs, products, installed)?
+        observed.append(
+            RealizedUnit(
+                binding=active.binding, source_root=active.source_root, edges=edges, installed_edges=installed_edges, unit=artifacts.unit,
+                kind=actual.kind, crate_name=artifacts.crate_name, metadata_name=artifacts.metadata_name,
+                crate_hash=artifacts.crate_hash,
+                library=artifacts.library, graph=artifacts.graph, portable=artifacts.portable,
+            ),
+        )
+    return Ok(observed)
+
+
+def produced_libraries(
+    prepared: list[PreparedUnit], compiled: Dict[str, CompiledRustFacet], store: Path, rustc: str,
+    identify: (str, str) -> Result[Tuple[str, str], str],
+) -> Result[Dict[str, ObservedProduct], str]:
+    """Verify every completed library product and index it by the locator the actual compiler selected."""
+    mut products: Dict[str, ObservedProduct] = {}
+    for request in prepared:
+        active = request.activation
+        key = active.facet.key()
+        if key not in compiled:
+            return Err(f"{active.source_root.0}: the ordinary compiler omitted an activated source facet")
+        actual = compiled[key]
+        path = actual.library.artifact
+        if path in products or actual.kind == "":
+            return Err(f"{path}: the ordinary compiler returned a repeated or incomplete library selection")
+        readback = native_products(actual.library, actual.qualified_name, store, rustc, identify)?
+        products[path] = ObservedProduct(binding=active.binding, products=readback)
+    return Ok(products)
+
+
+def linked_edges(
+    parent: Path, externs: list[NativeCrate], actual: Dict[str, ObservedProduct], installed: Option[BootstrapInstalled],
+) -> Result[Tuple[list[RealizedEdge], list[InstalledClosureEdge]], str]:
+    """Bind each actual extern alias to its actual authenticated child Unit, with no name or lock fallback."""
+    mut links: list[RealizedEdge] = []
+    mut installed_links: list[InstalledClosureEdge] = []
+    mut aliases: set[str] = set()
+    for binding in externs:
+        if binding.name == "" or binding.name in aliases:
+            return Err(f"{parent.0}: the compiler selected unknown native dependency `{binding.name}` at {binding.path}")
+        aliases.add(binding.name)
+        if binding.path not in actual:
+            installed_links.append(linked_installed_edge(parent, binding, installed)?)
+            continue
+        reached = actual[binding.path]
+        if binding.identity != "" and binding.identity != reached.products.unit:
+            return Err(f"{parent.0}: the compiler's recorded identity for `{binding.name}` disagrees with its selected payload")
+        links.append(
+            RealizedEdge(selected=SelectedEdge(alias=binding.name, binding=reached.binding), unit=reached.products.unit),
+        )
+    return Ok((links, installed_links))
+
+
+def linked_installed_edge(
+    parent: Path, actual: NativeCrate, installed: Option[BootstrapInstalled],
+) -> Result[InstalledClosureEdge, str]:
+    """Export the old registry entry actually named on the invocation, never the transport row's native Unit field."""
+    if let Some(boundary) = installed:
+        if actual.path == boundary.artifact.0 and actual.identity in ["", boundary.pin.entry]:
+            return Ok(InstalledClosureEdge(alias=actual.name, entry=boundary.pin.entry))
+    return Err(f"{parent.0}: the compiler selected unknown native dependency `{actual.name}` at {actual.path}")

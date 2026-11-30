@@ -28,6 +28,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import host_memory, shared_memory
+from release_archive_writer import admit_archive_writer, archive_writer_plan, project_writerless_launcher
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_support import (
     FAMILIES,
@@ -258,6 +259,9 @@ def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
     mut candidate = build_source_closure(run)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, candidate)?
+    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
+        phase(run, "archive-writer")?
+        admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
     phase(run, "bundle")?
     return build_bundle(run, candidate)
 
@@ -530,11 +534,23 @@ def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> R
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
-    """Select the source tree from which the released seed builds the conductor and the support helper."""
+    """
+    Select the source tree from which the released seed builds the conductor and the support helper.
+
+    A seed whose registry closure lacks the archive writer's Loaves builds both from the writer-less projection, and
+    that conductor later compiles those Loaves for the candidate.
+    """
     context = native_context(run, run.seed_oven, run.seed_home)
+    seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
+    writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
     if run.options.seed_source == "":
+        if writer is not None:
+            return Err("a seed whose registry closure lacks the archive writer's Loaves needs --seed-source")
         return Ok(context)
-    return Ok(context.with_repo(seed_tool_source(run)?))
+    source = seed_tool_source(run)?
+    if writer is not None:
+        project_writerless_launcher(source)?
+    return Ok(context.with_repo(source))
 
 
 def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
