@@ -11,6 +11,21 @@ from std.fs import IoError, Path
 from std.hash import file_digest
 from std.json import JsonValue
 
+# Where each operand sits on the command line `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`.
+const SAMPLES_ARGUMENT: int = 0
+const REPORT_ARGUMENT: int = 1
+const OVEN_ARGUMENT: int = 2
+const HOME_ARGUMENT: int = 3
+const TABLE_ARGUMENT: int = 4
+# Where each column sits in a row of the seven-column timing table.
+const SUBJECT_COLUMN: int = 0
+const METRIC_COLUMN: int = 1
+const SAMPLE_COLUMN: int = 2
+const FIRST_COLUMN: int = 3
+const COMPLETION_COLUMN: int = 4
+const STATUS_COLUMN: int = 5
+const TARGET_COLUMN: int = 6
+
 
 pub model Settings:
     """Retained samples, report path, measured Oven and home, and selected timing table."""
@@ -55,16 +70,16 @@ pub def parse(arguments: list[str]) -> Result[Settings, str]:
     """Parse `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`."""
     if len(arguments) < 4 or len(arguments) > 5:
         return Err("expected SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]")
-    samples = Path(arguments[0])
+    samples = Path(arguments[SAMPLES_ARGUMENT])
     mut table = samples.joinpath("times.tsv")
     if len(arguments) == 5:
-        table = Path(arguments[4])
+        table = Path(arguments[TABLE_ARGUMENT])
     return Ok(
         Settings(
             samples=samples,
-            report=Path(arguments[1]),
-            oven=Path(arguments[2]),
-            home=Path(arguments[3]),
+            report=Path(arguments[REPORT_ARGUMENT]),
+            oven=Path(arguments[OVEN_ARGUMENT]),
+            home=Path(arguments[HOME_ARGUMENT]),
             table=table,
         ),
     )
@@ -148,13 +163,13 @@ def parse_samples(source: str) -> Result[list[Sample], str]:
             return Err(f"timing row {index + 1} has {len(fields)} fields")
         samples.append(
             Sample(
-                subject=fields[0],
-                metric=fields[1],
-                sample=decimal(fields[2], "sample")?,
-                first_ms=optional_float(fields[3])?,
-                completion_ms=number(fields[4], "completion")?,
-                status=decimal(fields[5], "status")?,
-                target=optional_float(fields[6])?,
+                subject=fields[SUBJECT_COLUMN],
+                metric=fields[METRIC_COLUMN],
+                sample=decimal(fields[SAMPLE_COLUMN], "sample")?,
+                first_ms=optional_float(fields[FIRST_COLUMN])?,
+                completion_ms=number(fields[COMPLETION_COLUMN], "completion")?,
+                status=decimal(fields[STATUS_COLUMN], "status")?,
+                target=optional_float(fields[TARGET_COLUMN])?,
             ),
         )
     if len(samples) == 0:

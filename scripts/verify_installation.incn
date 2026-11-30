@@ -51,6 +51,11 @@ pub const CENSUS_WORKER_RESERVATION_BYTES: int = 2 * GIB
 # The census case that drives the installed language server live: initialization, navigation, call hierarchy and the
 # stale-buffer contract. The census runs it with `INCAN_LSP` naming the installed server, so no gate repeats it.
 pub const LSP_CONTRACT_CASE: str = "graph/incan/relationships"
+# Where each operand of an internal phase sits after `--phase`, as `verification_phase_arguments` passes them.
+const PHASE_NAME_ARGUMENT: int = 0
+const PHASE_RUN_ARGUMENT: int = 1
+const PHASE_JOBS_ARGUMENT: int = 2
+const PHASE_TIMEOUT_ARGUMENT: int = 3
 
 
 pub enum VerificationPhase(str):
@@ -331,10 +336,10 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     """Run one internal installed-verification phase in the existing evidence directory."""
     if len(arguments) != 4:
         return Err("internal verification phase needs NAME RUN JOBS TIMEOUT")
-    phase = parse_verification_phase(arguments[0])?
-    run = Path(arguments[1]).resolve().map_err((error) => error.message())?
-    jobs = phase_positive(arguments[2], "jobs")?
-    timeout_seconds = phase_positive(arguments[3], "timeout")?
+    phase = parse_verification_phase(arguments[PHASE_NAME_ARGUMENT])?
+    run = Path(arguments[PHASE_RUN_ARGUMENT]).resolve().map_err((error) => error.message())?
+    jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
+    timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds)?
     started = Instant.now()
     trace = verification_release_trace()?

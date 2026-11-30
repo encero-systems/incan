@@ -6,6 +6,10 @@ from std.fs import Path
 from corpus import inventory, load
 from execute import run
 
+# Where each operand sits on the command line `comic-conformance MANIFEST [--inventory]`.
+const MANIFEST_ARGUMENT: int = 1
+const OPTION_ARGUMENT: int = 2
+
 
 def main() -> None:
     """Inventory exits 0; execution exits 1 on failure, 3 if incomplete, or 0 only when complete."""
@@ -13,11 +17,11 @@ def main() -> None:
     if len(arguments) < 2 or len(arguments) > 3:
         println("usage: comic-conformance MANIFEST [--inventory]")
         exit(2)
-    inventory_only = len(arguments) == 3 and arguments[2] == "--inventory"
+    inventory_only = len(arguments) == 3 and arguments[OPTION_ARGUMENT] == "--inventory"
     if len(arguments) == 3 and not inventory_only:
         println("unknown option")
         exit(2)
-    match load(Path(arguments[1])):
+    match load(Path(arguments[MANIFEST_ARGUMENT])):
         Err(error) =>
             println(f"FAILED: {error}")
             exit(1)

@@ -25,6 +25,11 @@ from json_fields import required_items, required_text
 from scratch import scratch_directory
 from store_path_conversion import snapshot
 
+# Where the function and its fingerprint sit in a row of the driver's native fingerprint report
+# `IDENTITY\tNAME\tFINGERPRINT\tPARTITION`.
+pub const FINGERPRINT_NAME_COLUMN: int = 1
+pub const FINGERPRINT_VALUE_COLUMN: int = 2
+
 
 pub def stop_example_engine(binary: str, store: Path) -> Result[None, str]:
     """Stop one disposable records engine after its final request."""

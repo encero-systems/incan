@@ -54,6 +54,20 @@ from compiler_graph_rows import (
     evaluation_value_digest, read_evaluation, read_identity, read_incoming, read_outgoing, read_pointer,
 )
 
+# Where the schema and the slot's family, origin and identity sit in an output-index key, which names its schema and
+# profile and then the slot's family, identity profile, origin, identity and facet.
+pub const OUTPUT_SCHEMA_FIELD: int = 0
+pub const OUTPUT_FAMILY_FIELD: int = 2
+pub const OUTPUT_ORIGIN_FIELD: int = 4
+pub const OUTPUT_IDENTITY_FIELD: int = 5
+# Where each field sits in an encoded six-field record key.
+pub const KEY_FAMILY_FIELD: int = 0
+pub const KEY_IDENTITY_PROFILE_FIELD: int = 1
+pub const KEY_ORIGIN_FIELD: int = 2
+pub const KEY_IDENTITY_FIELD: int = 3
+pub const KEY_FACET_FIELD: int = 4
+pub const KEY_CONTEXT_FIELD: int = 5
+
 
 pub model PublishedEvaluation:
     """The one selected generation and identities installed by a completed evaluation transaction."""
@@ -669,13 +683,13 @@ pub def family_outputs(
             if len(fields) != 7:
                 continue
             if let Some(scope) = slots:
-                if fields[4] != scope.origin or fields[5] in excluded:
+                if fields[OUTPUT_ORIGIN_FIELD] != scope.origin or fields[OUTPUT_IDENTITY_FIELD] in excluded:
                     continue
                 if let Some(names) = included:
-                    if fields[5] not in names:
+                    if fields[OUTPUT_IDENTITY_FIELD] not in names:
                         continue
                 if let Some(reach) = scope.plan_reach:
-                    if reach.named_owner(fields[5]) == Some(false):
+                    if reach.named_owner(fields[OUTPUT_IDENTITY_FIELD]) == Some(false):
                         continue
             if let Some(location) = entry.location:
                 if not location.tombstone:
@@ -727,10 +741,13 @@ pub def family_slots(selected: Snapshot, family: str, profile: str, slots: Outpu
             if location.tombstone:
                 continue
             fields = entry.key.split("\t")
-            if len(fields) != 7 or fields[4] != slots.origin or fields[5] in excluded:
+            if (
+                len(fields) != 7 or fields[OUTPUT_ORIGIN_FIELD] != slots.origin
+                or fields[OUTPUT_IDENTITY_FIELD] in excluded
+            ):
                 continue
             if let Some(names) = slots.included:
-                if fields[5] not in names:
+                if fields[OUTPUT_IDENTITY_FIELD] not in names:
                     continue
             listed.append(OutputSlot(indexed=entry.key, revision=hexlify(location.digest)))
     return Ok(listed)
@@ -1095,12 +1112,12 @@ pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
         return Err("compiler output index contains a malformed record key")
     return Ok(
         RecordKey(
-            family=fields[0],
-            identity_profile=fields[1],
-            origin=fields[2],
-            identity=fields[3],
-            facet=fields[4],
-            context=fields[5],
+            family=fields[KEY_FAMILY_FIELD],
+            identity_profile=fields[KEY_IDENTITY_PROFILE_FIELD],
+            origin=fields[KEY_ORIGIN_FIELD],
+            identity=fields[KEY_IDENTITY_FIELD],
+            facet=fields[KEY_FACET_FIELD],
+            context=fields[KEY_CONTEXT_FIELD],
         ),
     )
 

@@ -13,6 +13,17 @@ const DESCRIPTOR_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
+# Where each field of a decoded native descriptor sits, in both of its versions: Crumb orders a record's fields by
+# identity, and the earlier version has no warnings.
+const DESCRIPTOR_BINARY_FIELD: int = 0
+const DESCRIPTOR_IDENTITY_FIELD: int = 1
+const DESCRIPTOR_KEY_FIELD: int = 2
+const DESCRIPTOR_PAYLOAD_FIELD: int = 3
+const DESCRIPTOR_WARNINGS_FIELD: int = 4
+# Where each field of a decoded native selection sits.
+const SELECTION_HANDLE_FIELD: int = 0
+const SELECTION_KEY_FIELD: int = 1
+const SELECTION_VIEW_FIELD: int = 2
 
 
 @derive(Eq)
@@ -77,16 +88,22 @@ pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     """Open a keyed descriptor or validate the predecessor's native-unit JSON schema."""
     if data[:4] == b"CRMB":
         if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(), 5):
-            if text(fields[2].value)? != key:
+            if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
                 return Err("native descriptor was stored under a different key")
             return Ok(NativeUnit(
-                binary=text(fields[0].value)?, identity=text(fields[1].value)?, payload=text(fields[3].value)?,
-                warnings=text(fields[4].value)?,
+                binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+                identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+                payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+                warnings=text(fields[DESCRIPTOR_WARNINGS_FIELD].value)?,
             ))
         fields = decode_graph_row(data, OLD_DESCRIPTOR_ROW, old_descriptor_description(), 4)?
-        if text(fields[2].value)? != key:
+        if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
             return Err("native descriptor was stored under a different key")
-        return Ok(NativeUnit(binary=text(fields[0].value)?, identity=text(fields[1].value)?, payload=text(fields[3].value)?))
+        return Ok(NativeUnit(
+            binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+            identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+            payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+        ))
     value = parse(str(from_utf8(data).map_err((error) => str(error))?)).map_err((error) => error.message())?
     if required_text(value, "schema")? != "incan.engine.native-unit/1":
         return Err("unsupported native unit descriptor")
@@ -118,9 +135,12 @@ pub def decode_selection(view: str, data: bytes) -> Result[str, str]:
     mut handle = ""
     if data[:4] == b"CRMB":
         fields = decode_graph_row(data, SELECTION_ROW, selection_description(), 3)?
-        if text(fields[1].value)? != SELECTION_KEY or text(fields[2].value)? != view:
+        if (
+            text(fields[SELECTION_KEY_FIELD].value)? != SELECTION_KEY
+            or text(fields[SELECTION_VIEW_FIELD].value)? != view
+        ):
             return Err("native selection was stored under a different key or view")
-        handle = text(fields[0].value)?
+        handle = text(fields[SELECTION_HANDLE_FIELD].value)?
     else:
         handle = str(from_utf8(data).map_err((error) => str(error))?)
     if program_view(handle)? != view:

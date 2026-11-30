@@ -6,6 +6,9 @@ answers one such request per JSON line on standard input.
 
 from std.json import parse
 
+# Where the profile sits in `--overlay-serve --profile PROFILE`.
+const PROFILE_ARGUMENT: int = 2
+
 
 pub model OverlayRequest:
     """One editor overlay request: the document's source path, the file holding its unsaved buffer and its version."""
@@ -128,6 +131,6 @@ pub def parse_serve(arguments: list[str]) -> Result[str, str]:
     if arguments == ["--overlay-serve"]:
         return Ok("debug")
     if len(arguments) == 3 and arguments[0] == "--overlay-serve" and arguments[1] == "--profile":
-        if arguments[2] in ["debug", "release"]:
-            return Ok(arguments[2])
+        if arguments[PROFILE_ARGUMENT] in ["debug", "release"]:
+            return Ok(arguments[PROFILE_ARGUMENT])
     return Err("an overlay server takes `--overlay-serve [--profile debug|release]`")

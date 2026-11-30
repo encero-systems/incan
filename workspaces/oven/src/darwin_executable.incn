@@ -14,6 +14,9 @@ const LC_UUID_SIZE: int = 24
 const LC_CODE_SIGNATURE: int = 29
 const LC_CODE_SIGNATURE_SIZE: int = 16
 const SIGNING_IDENTIFIER: str = "incan.native"
+# The bytes of an RFC-shaped UUID that hold its version, in the high nibble, and its variant, in the high bits.
+const UUID_VERSION_BYTE: int = 6
+const UUID_VARIANT_BYTE: int = 8
 
 
 pub def normalize_release_executable(path: Path, profile: str) -> Result[None, str]:
@@ -73,8 +76,8 @@ def replace_uuid(contents: bytes, offset: int, signature_offset: int, signature_
             digest_buffer.write_bytes(b"\x00").map_err((error) => error.message())?
     digest = sha256.digest(digest_buffer.getvalue())
     mut uuid: list[u8] = [digest[index] for index in range(16)]
-    uuid[6] = ((int(uuid[6]) & 15) | 48).wrapping_resize()
-    uuid[8] = ((int(uuid[8]) & 63) | 128).wrapping_resize()
+    uuid[UUID_VERSION_BYTE] = ((int(uuid[UUID_VERSION_BYTE]) & 15) | 48).wrapping_resize()
+    uuid[UUID_VARIANT_BYTE] = ((int(uuid[UUID_VARIANT_BYTE]) & 63) | 128).wrapping_resize()
     uuid_bytes = BytesIO(b"")
     for value in uuid:
         uuid_bytes.write(value, Endian.Big).map_err((error) => error.message())?

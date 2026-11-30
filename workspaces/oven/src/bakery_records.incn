@@ -16,6 +16,17 @@ from pub::incan_platform.store.files import StoreError
 const UNIT_ROW: bytes = b"bakuni\x00"
 const UNIT_SCHEMA: str = "incan.bakery.unit/1"
 const VARIANTS_ROW: bytes = b"bakvar\x00"
+# Where each field of a decoded unit row sits that a reader selects: Crumb orders a record's fields by identity.
+const UNIT_FILES_FIELD: int = 0
+const UNIT_IDENTITY_FIELD: int = 1
+const UNIT_KIND_FIELD: int = 2
+const UNIT_NAME_FIELD: int = 3
+const UNIT_REACHES_FIELD: int = 5
+# Where each part of a member file sits in its encoded tuple.
+const FILE_PATH_PART: int = 0
+const FILE_DIGEST_PART: int = 1
+const FILE_SIZE_PART: int = 2
+const FILE_PROGRAM_PART: int = 3
 
 
 pub model FactFile:
@@ -85,17 +96,23 @@ def read_unit(encoded: bytes) -> Result[Fact, str]:
     """Recover the member files and edges from an authenticated unit row."""
     fields = decode_graph_row(encoded, UNIT_ROW, unit_description(), 6)?
     mut files: list[FactFile] = []
-    for entry in items(fields[0].value)?:
+    for entry in items(fields[UNIT_FILES_FIELD].value)?:
         parts = tuple_items(entry, 4)?
-        member_path = text(parts[0])?
-        program = match parts[3]:
+        member_path = text(parts[FILE_PATH_PART])?
+        program = match parts[FILE_PROGRAM_PART]:
             Value.Boolean(flag) => flag
             _ => return Err(f"invalid bakery member mode for {member_path}")
-        files.append(FactFile(path=member_path, digest=text(parts[1])?, size=number(parts[2])?, program=program))
+        files.append(FactFile(
+            path=member_path, digest=text(parts[FILE_DIGEST_PART])?, size=number(parts[FILE_SIZE_PART])?,
+            program=program,
+        ))
     mut reaches: list[str] = []
-    for member in items(fields[5].value)?:
+    for member in items(fields[UNIT_REACHES_FIELD].value)?:
         reaches.append(text(member)?)
-    return Ok(Fact(identity=text(fields[1].value)?, kind=text(fields[2].value)?, name=text(fields[3].value)?, reaches=reaches, files=files))
+    return Ok(Fact(
+        identity=text(fields[UNIT_IDENTITY_FIELD].value)?, kind=text(fields[UNIT_KIND_FIELD].value)?,
+        name=text(fields[UNIT_NAME_FIELD].value)?, reaches=reaches, files=files,
+    ))
 
 
 pub def layout_fact_text(fact: Fact, provenance: str) -> Result[str, str]:

@@ -11,6 +11,10 @@ from pub::incan_platform.path_components import names_no_entry
 from observation import file_digest
 from rust_link_records import LinkArgument, LinkRecord
 
+# Where each field sits in an inventory entry `KIND\tPATH\tVALUE`: a file's value is its digest, a link's its target.
+const ENTRY_KIND_FIELD: int = 0
+const ENTRY_VALUE_FIELD: int = 2
+
 
 model PublisherOwner:
     """The explicit producer selection after authenticating its Clang transport and physical root."""
@@ -101,8 +105,8 @@ def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[Veri
     mut reads: Dict[str, str] = {}
     for relative in ordered:
         fields = inventory[relative].split("\t")
-        if fields[0] == "file":
-            reads[root.joinpath(without_dot(relative)).0] = fields[2]
+        if fields[ENTRY_KIND_FIELD] == "file":
+            reads[root.joinpath(without_dot(relative)).0] = fields[ENTRY_VALUE_FIELD]
     return Ok(VerifiedLinkOwner(executable=executable, identity=identity, paths=resolved, reads=reads))
 
 

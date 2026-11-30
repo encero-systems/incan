@@ -28,11 +28,41 @@ from pub::incan_platform.store.repair import quarantine_record
 from store_path_conversion import payload_path, pin_payload, put_payloads, readmit_payload, snapshot
 
 pub from sealed_set_types import ExternalReference, Profile, Record, SetSpec
-from sealed_set_types import Entry, Object, VerifiedSet
+from sealed_set_types import (
+    ENTRY_EXTERNAL_PART,
+    ENTRY_KEY_PART,
+    ENTRY_PAYLOADS_PART,
+    ENTRY_REFERENCES_PART,
+    ENTRY_REVISION_PART,
+    ENTRY_VALUE_PART,
+    EXTERNAL_KEY_PART,
+    EXTERNAL_REVISION_PART,
+    EXTERNAL_SET_ROOT_PART,
+    EXTERNAL_VALUE_PART,
+    PROFILE_CODEC_PART,
+    PROFILE_IDENTITY_PART,
+    PROFILE_SCHEMA_PART,
+    Entry,
+    Object,
+    VerifiedSet,
+)
 from sealed_local_records import local_envelope, local_envelope_objects, local_receipt, read_local_receipt
 
 const FORMAT: str = "incan.sealed-set/2"
 const SET_PREFIX: str = "sealed/set/"
+# Where each part of a transport manifest sits in its encoded array.
+pub const MANIFEST_FORMAT_PART: int = 0
+pub const MANIFEST_PROFILE_PART: int = 1
+pub const MANIFEST_ORIGIN_PART: int = 2
+pub const MANIFEST_PRODUCER_PART: int = 3
+pub const MANIFEST_RECEIPT_PART: int = 4
+pub const MANIFEST_ENTRIES_PART: int = 5
+pub const MANIFEST_NAMESPACES_PART: int = 6
+pub const MANIFEST_DEPENDENCIES_PART: int = 7
+pub const MANIFEST_OBJECTS_PART: int = 8
+pub const MANIFEST_INDEX_PART: int = 9
+# Where the member entry sits in an encoded record envelope, after its profile and origin.
+const ENVELOPE_ENTRY_PART: int = 2
 
 
 pub def export_set(view: Snapshot, spec: SetSpec, directory: Path) -> Result[str, StoreError]:
@@ -369,8 +399,8 @@ pub def payload_references(key: str, value: bytes) -> Result[list[str], StoreErr
         text = RustString.from_utf8(value).map_err((error) => problem("integrity", key, str(error)))?
         parsed = JsonValue.parse(str(text)).map_err((error) => problem("integrity", key, error.message()))?
         envelope = array(parsed, 3)?
-        entry = array(envelope[2], 6)?
-        return Ok([string(entry[2])?] + string_list(entry[3])?)
+        entry = array(envelope[ENVELOPE_ENTRY_PART], 6)?
+        return Ok([string(entry[ENTRY_VALUE_PART])?] + string_list(entry[ENTRY_PAYLOADS_PART])?)
     return Ok([])
 
 
@@ -483,28 +513,28 @@ def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
     text = RustString.from_utf8(document).map_err((error) => problem("integrity", "manifest", str(error)))?
     parsed = JsonValue.parse(str(text)).map_err((error) => problem("integrity", "manifest", error.message()))?
     fields = array(parsed, 10)?
-    if string(fields[0])? != FORMAT:
+    if string(fields[MANIFEST_FORMAT_PART])? != FORMAT:
         return Err(problem("format", "manifest", "unsupported sealed-set format"))
-    profile = string_list(fields[1])?
+    profile = string_list(fields[MANIFEST_PROFILE_PART])?
     if len(profile) != 3:
         return Err(problem("format", "manifest", "profile requires identity, schema and codec"))
     mut entries: list[Entry] = []
-    for value in array(fields[5])?:
+    for value in array(fields[MANIFEST_ENTRIES_PART])?:
         item = array(value, 6)?
         entries.append(
             Entry(
                 record=Record(
-                    key=string(item[0])?,
-                    revision=string(item[1])?,
-                    payloads=string_list(item[3])?,
-                    references=string_list(item[4])?,
-                    external=decode_external(item[5])?,
+                    key=string(item[ENTRY_KEY_PART])?,
+                    revision=string(item[ENTRY_REVISION_PART])?,
+                    payloads=string_list(item[ENTRY_PAYLOADS_PART])?,
+                    references=string_list(item[ENTRY_REFERENCES_PART])?,
+                    external=decode_external(item[ENTRY_EXTERNAL_PART])?,
                 ),
-                value=string(item[2])?,
+                value=string(item[ENTRY_VALUE_PART])?,
             ),
         )
     mut objects: list[Object] = []
-    for value in array(fields[8])?:
+    for value in array(fields[MANIFEST_OBJECTS_PART])?:
         item = array(value, 2)?
         length = match item[1].as_int():
             Some(number) => number
@@ -514,15 +544,20 @@ def decode_manifest(document: bytes) -> Result[VerifiedSet, StoreError]:
             return Err(problem("integrity", "manifest", "negative object length"))
         objects.append(Object(digest=string(item[0])?, length=length))
     spec = SetSpec(
-        profile=Profile(identity=profile[0], schema=profile[1], codec=profile[2]),
-        origin=string(fields[2])?,
-        producer=string(fields[3])?,
-        receipt=string(fields[4])?,
+        profile=Profile(
+            identity=profile[PROFILE_IDENTITY_PART],
+            schema=profile[PROFILE_SCHEMA_PART],
+            codec=profile[PROFILE_CODEC_PART],
+        ),
+        origin=string(fields[MANIFEST_ORIGIN_PART])?,
+        producer=string(fields[MANIFEST_PRODUCER_PART])?,
+        receipt=string(fields[MANIFEST_RECEIPT_PART])?,
         records=[entry.record for entry in entries],
-        namespaces=string_list(fields[6])?,
-        dependencies=string_list(fields[7])?,
+        namespaces=string_list(fields[MANIFEST_NAMESPACES_PART])?,
+        dependencies=string_list(fields[MANIFEST_DEPENDENCIES_PART])?,
     )
-    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=string(fields[9])?, document=document))
+    index = string(fields[MANIFEST_INDEX_PART])?
+    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=index, document=document))
 
 
 def array(value: JsonValue, length: int = -1) -> Result[list[JsonValue], StoreError]:
@@ -645,10 +680,10 @@ def decode_external(value: JsonValue) -> Result[list[ExternalReference], StoreEr
         fields = array(item, 4)?
         references.append(
             ExternalReference(
-                set_root=string(fields[0])?,
-                key=string(fields[1])?,
-                revision=string(fields[2])?,
-                value=string(fields[3])?,
+                set_root=string(fields[EXTERNAL_SET_ROOT_PART])?,
+                key=string(fields[EXTERNAL_KEY_PART])?,
+                revision=string(fields[EXTERNAL_REVISION_PART])?,
+                value=string(fields[EXTERNAL_VALUE_PART])?,
             ),
         )
     return Ok(references)

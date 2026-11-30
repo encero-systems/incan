@@ -28,6 +28,10 @@ from unit_freshness import fingerprint
 const PAGE_SCHEMA: str = "incan.graph.page/3"
 # How many preference selections one page keeps answers for; the oldest is dropped first.
 const ANSWERS: int = 8
+# Where each part of a page input sits: its path, its metadata stamp, and whether it only anchors the page.
+const INPUT_PATH_PART: int = 0
+const INPUT_STAMP_PART: int = 1
+const INPUT_ANCHOR_PART: int = 2
 
 
 pub model GraphPage:
@@ -78,11 +82,13 @@ pub def warm_page(key: str) -> Result[Option[GraphPage], str]:
             mut anchor_changed = false
             for item in required_items(document, "inputs")?:
                 fields = item.expect_array().map_err((error) => error.message())?
-                path = string_value(fields[0])?
-                anchor_only = len(fields) == 3 and fields[2].expect_bool().map_err((error) => error.message())?
+                path = string_value(fields[INPUT_PATH_PART])?
+                anchor_only = (
+                    len(fields) == 3 and fields[INPUT_ANCHOR_PART].expect_bool().map_err((error) => error.message())?
+                )
                 match current_stamp(Path(path)):
                     Ok(stamp) =>
-                        if stamp != string_value(fields[1])?:
+                        if stamp != string_value(fields[INPUT_STAMP_PART])?:
                             if not anchor_only:
                                 trace(f"graph page {key[:12]}: {path} changed")
                                 return Ok(None)

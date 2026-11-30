@@ -68,7 +68,7 @@ from crate.store.files import (
     sync_directory,
 )
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
-from crate.store.manifest import MANIFEST_SCHEMA, check_view_key
+from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 
@@ -473,13 +473,13 @@ def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Res
                     # indexes name the same segments.
                     continue
                 elif len(fields) == 3 and fields[0] == "view":
-                    check_view_key(fields[1])?
-                    views.append(ViewRoot(view=fields[1], root=fields[2]))
-                    if fields[1] == view:
-                        index = fields[2]
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=fields[VIEW_ROOT_WORD]))
+                    if fields[VIEW_KEY_WORD] == view:
+                        index = fields[VIEW_ROOT_WORD]
                 elif len(fields) == 2 and fields[0] == "view":
-                    check_view_key(fields[1])?
-                    views.append(ViewRoot(view=fields[1], root=""))
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
                 else:
                     return Err(failure("integrity", path.value, f"malformed manifest line {line}"))
             return Ok(

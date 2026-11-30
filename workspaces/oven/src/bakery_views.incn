@@ -18,6 +18,11 @@ const VIEW_ROW: bytes = b"bakvie\x00"
 const FILE_VIEW_ROW: bytes = b"bakfil\x00"
 pub const VIEW_RECORD: str = "fact.crumb"
 pub const LEGACY_VIEW: str = "fact.json"
+# Where each field of a decoded view row sits: Crumb orders a record's fields by identity.
+const VIEW_IDENTITY_FIELD: int = 0
+const VIEW_LAYOUT_FIELD: int = 1
+const VIEW_LEGACY_FIELD: int = 2
+const VIEW_SNAPSHOT_FIELD: int = 3
 
 
 pub model ViewSelection:
@@ -77,18 +82,19 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
     if path.is_file():
         data = path.read_bytes().map_err((error) => error.message())?
         fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
-        legacy = match fields[2].value:
+        legacy = match fields[VIEW_LEGACY_FIELD].value:
             Value.Boolean(flag) => flag
             _ => return Err(f"invalid layout version flag in {path.0}")
 
-        snapshot = match fields[3].value:
+        snapshot = match fields[VIEW_SNAPSHOT_FIELD].value:
             Value.Binary(value) => value
             _ => return Err(f"invalid library snapshot bytes in {path.0}")
 
-        layout = text(fields[1].value)?
+        layout = text(fields[VIEW_LAYOUT_FIELD].value)?
         if (layout == "") != (len(snapshot) == 0) or (layout != "" and snapshot[:4] != b"CRMB"):
             return Err(f"invalid bakery view selection in {path.0}")
-        return Ok(Some(ViewSelection(identity=text(fields[0].value)?, layout=layout, snapshot=snapshot, legacy=legacy)))
+        identity = text(fields[VIEW_IDENTITY_FIELD].value)?
+        return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=legacy)))
     previous = directory.joinpath(LEGACY_VIEW)
     if not previous.is_file():
         return Ok(None)

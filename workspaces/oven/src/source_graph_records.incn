@@ -10,6 +10,19 @@ from json_fields import required_items, required_text
 const SOURCES: bytes = b"srcgrp\x00"
 const IMPORTS: bytes = b"srcimp\x00"
 const REQUESTS: str = "list<tuple<string,option<string>,list<string>,string>>"
+# Where each part of a Rust import request sits in its encoded tuple.
+const REQUEST_CRATE_PART: int = 0
+const REQUEST_VERSION_PART: int = 1
+const REQUEST_FEATURES_PART: int = 2
+const REQUEST_SOURCE_PART: int = 3
+# Where each field of a decoded source graph sits: Crumb orders a record's fields by identity.
+const GRAPH_IMPORTS_FIELD: int = 0
+const GRAPH_REACH_FIELD: int = 1
+const GRAPH_SURFACES_FIELD: int = 2
+# Where each part of a scope's reach sits in its encoded tuple.
+const REACH_SCOPE_PART: int = 0
+const REACH_READS_PART: int = 1
+const REACH_ABSENT_PART: int = 2
 
 
 def graph_description() -> Description:
@@ -65,17 +78,20 @@ def read_requests(value: Value) -> Result[list[JsonValue], str]:
     mut result: list[JsonValue] = []
     for item in items(value)?:
         row = tuple_items(item, 4)?
-        crate_name = text(row[0])?
+        crate_name = text(row[REQUEST_CRATE_PART])?
         mut version = JsonValue.null()
-        match row[1]:
+        match row[REQUEST_VERSION_PART]:
             Value.NoneValue => pass
             Value.Some(values) =>
                 if len(values) != 1:
                     return Err(f"invalid Rust import version for {crate_name}")
                 version = JsonValue.string(text(values[0])?)
             _ => return Err(f"invalid Rust import version for {crate_name}")
-        result.append(JsonValue.object({"crate": JsonValue.string(crate_name), "version": version,
-            "features": read_text_list(row[2])?, "source": JsonValue.string(text(row[3])?)}))
+        result.append(JsonValue.object({
+            "crate": JsonValue.string(crate_name), "version": version,
+            "features": read_text_list(row[REQUEST_FEATURES_PART])?,
+            "source": JsonValue.string(text(row[REQUEST_SOURCE_PART])?),
+        }))
     return Ok(result)
 
 
@@ -125,9 +141,9 @@ pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[Json
     mut surfaces: list[Value] = []
     if include_imports:
         fields = decode_graph_row(encoded, SOURCES, graph_description(), 3)?
-        imports = items(fields[0].value)?
-        reach = items(fields[1].value)?
-        surfaces = items(fields[2].value)?
+        imports = items(fields[GRAPH_IMPORTS_FIELD].value)?
+        reach = items(fields[GRAPH_REACH_FIELD].value)?
+        surfaces = items(fields[GRAPH_SURFACES_FIELD].value)?
         if len(imports) != len(reach) or len(surfaces) != len(reach):
             return Err("source graph scope count differs from its import or surface inventory")
     else:
@@ -136,10 +152,13 @@ pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[Json
     for index in range(len(reach)):
         row = tuple_items(reach[index], 3)?
         mut reads: list[JsonValue] = []
-        for item in items(row[1])?:
+        for item in items(row[REACH_READS_PART])?:
             pair = tuple_items(item, 2)?
             reads.append(JsonValue.object({"path": JsonValue.string(text(pair[0])?), "digest": JsonValue.string(text(pair[1])?)}))
-        mut graph = {"scope": JsonValue.string(text(row[0])?), "read": JsonValue.array(reads), "absent": read_text_list(row[2])?}
+        mut graph = {
+            "scope": JsonValue.string(text(row[REACH_SCOPE_PART])?), "read": JsonValue.array(reads),
+            "absent": read_text_list(row[REACH_ABSENT_PART])?,
+        }
         if include_imports:
             match imports[index]:
                 Value.NoneValue => pass

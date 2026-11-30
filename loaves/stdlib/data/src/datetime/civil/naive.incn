@@ -58,6 +58,16 @@ pub from crate.datetime.civil.naive._ordinal_bytes import (
     ordinal_key_signed_magnitude_i64_is_canonical,
 )
 
+# Where each field sits in a `Date` ordinal key: the nine-byte signed-magnitude year, then the month and the day.
+const DATE_YEAR_BYTE: int = 0
+const DATE_MONTH_BYTE: int = 9
+const DATE_DAY_BYTE: int = 10
+# Where each field sits in a `Time` ordinal key: the hour, minute and second, then the little-endian nanoseconds.
+const TIME_HOUR_BYTE: int = 0
+const TIME_MINUTE_BYTE: int = 1
+const TIME_SECOND_BYTE: int = 2
+const TIME_NANOSECOND_BYTE: int = 3
+
 
 pub model Date with OrdinalKey:
     """
@@ -155,11 +165,11 @@ pub model Date with OrdinalKey:
         """
         if len(data) != 11:
             return Err(OrdinalMapError.invalid_key_record("Date OrdinalMap key bytes must be 11 bytes"))
-        if not ordinal_key_signed_magnitude_i64_is_canonical(data, 0):
+        if not ordinal_key_signed_magnitude_i64_is_canonical(data, DATE_YEAR_BYTE):
             return Err(OrdinalMapError.invalid_key_record("Date OrdinalMap year must use canonical signed-magnitude encoding"))
-        year = ordinal_key_read_signed_magnitude_i64(data, 0)
-        month = int(data[9])
-        day = int(data[10])
+        year = ordinal_key_read_signed_magnitude_i64(data, DATE_YEAR_BYTE)
+        month = int(data[DATE_MONTH_BYTE])
+        day = int(data[DATE_DAY_BYTE])
         match Date.from_fields(year, month, day):
             Ok(value) => return Ok(value)
             Err(err) => return Err(OrdinalMapError.invalid_key_record(err.message()))
@@ -480,10 +490,10 @@ pub model Time with OrdinalKey:
         """
         if len(data) != 7:
             return Err(OrdinalMapError.invalid_key_record("Time OrdinalMap key bytes must be 7 bytes"))
-        hour = int(data[0])
-        minute = int(data[1])
-        second = int(data[2])
-        nanosecond = ordinal_key_read_u32_le(data, 3)
+        hour = int(data[TIME_HOUR_BYTE])
+        minute = int(data[TIME_MINUTE_BYTE])
+        second = int(data[TIME_SECOND_BYTE])
+        nanosecond = ordinal_key_read_u32_le(data, TIME_NANOSECOND_BYTE)
         match Time.from_fields(hour, minute, second, nanosecond):
             Ok(value) => return Ok(value)
             Err(err) => return Err(OrdinalMapError.invalid_key_record(err.message()))

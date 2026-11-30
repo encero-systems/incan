@@ -8,7 +8,9 @@ from std.environ import get_or
 from std.encoding.hex import hexlify
 from std.hash import file_digest, sha256
 from std.io import BytesIO
-from pub::incan_platform.store.index import Entry, Location, entries_for_keys, pack_path, page_file, read_page
+from pub::incan_platform.store.index import (
+    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, pack_path, page_file, read_page,
+)
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
 from std.fs import Path
@@ -457,8 +459,8 @@ def refuse_bulk_index_neighbor(root: StorePath, reference: str, offset: int) -> 
     original = path.store_read_bytes().map_err((error) => error.message())?
     parts = reference.split(":")
     assert len(parts) == 4, "fixture must use an installed pack"
-    start = int(parts[1])
-    end = start + int(parts[2])
+    start = int(parts[REFERENCE_OFFSET_PART])
+    end = start + int(parts[REFERENCE_LENGTH_PART])
     assert start >= 0 and end <= len(original) and 0 <= offset and start + offset < end
     at = start + offset
     buffer = BytesIO(original)
@@ -468,7 +470,7 @@ def refuse_bulk_index_neighbor(root: StorePath, reference: str, offset: int) -> 
     pack = hexlify(sha256.digest(changed))
     digest = hexlify(sha256.digest(changed[start:end]))
     pack_path(root, pack).store_write_bytes(changed).map_err((error) => error.message())?
-    damaged = f"{pack}:{parts[1]}:{parts[2]}:{digest}"
+    damaged = f"{pack}:{parts[REFERENCE_OFFSET_PART]}:{parts[REFERENCE_LENGTH_PART]}:{digest}"
     match entries_for_keys(root, damaged, ["k-1000"]):
         Ok(_) => return Err("bulk lookup accepted malformed unrequested neighbor text")
         Err(error) =>

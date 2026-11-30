@@ -44,6 +44,22 @@ pub const STANDARD_PACKAGES: FrozenList[str] = [
     "vocab",
     "interop",
 ]
+# Where each operand of the internal reference worker sits, in the order `reference_worker_arguments` passes them.
+pub const REFERENCE_SOURCE_ARGUMENT: int = 0
+pub const REFERENCE_OUTPUT_ARGUMENT: int = 1
+pub const REFERENCE_SEED_HOME_ARGUMENT: int = 2
+pub const REFERENCE_SEED_LSP_ARGUMENT: int = 3
+pub const REFERENCE_JOBS_ARGUMENT: int = 4
+pub const REFERENCE_TIMEOUT_ARGUMENT: int = 5
+pub const REFERENCE_CACHE_ARGUMENT: int = 6
+# Where each word sits in the runner's final line `total: N passed, N failed, N pending` once its commas are removed.
+const TOTAL_LABEL_WORD: int = 0
+const PASSED_COUNT_WORD: int = 1
+const PASSED_LABEL_WORD: int = 2
+const FAILED_COUNT_WORD: int = 3
+const FAILED_LABEL_WORD: int = 4
+const PENDING_COUNT_WORD: int = 5
+const PENDING_LABEL_WORD: int = 6
 
 
 pub model ReleaseOptions:
@@ -1237,17 +1253,17 @@ def parse_total(line: str) -> Result[Counts, str]:
     fields = line.replace(",", "").split(" ")
     if (
         len(fields) != 7
-        or fields[0] != "total:"
-        or fields[2] != "passed"
-        or fields[4] != "failed"
-        or fields[6] != "pending"
+        or fields[TOTAL_LABEL_WORD] != "total:"
+        or fields[PASSED_LABEL_WORD] != "passed"
+        or fields[FAILED_LABEL_WORD] != "failed"
+        or fields[PENDING_LABEL_WORD] != "pending"
     ):
         return Err(f"invalid final total: {line}")
     return Ok(
         Counts(
-            passed=positive_or_zero(fields[1])?,
-            failed=positive_or_zero(fields[3])?,
-            pending=positive_or_zero(fields[5])?,
+            passed=positive_or_zero(fields[PASSED_COUNT_WORD])?,
+            failed=positive_or_zero(fields[FAILED_COUNT_WORD])?,
+            pending=positive_or_zero(fields[PENDING_COUNT_WORD])?,
         ),
     )
 

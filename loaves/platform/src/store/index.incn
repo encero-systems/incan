@@ -41,6 +41,11 @@ const NAME_BYTES: int = 64
 const DIGEST_BYTES: int = 32
 # The checked pages one process keeps; a process that meets more starts again from none.
 const CHECKED_PAGE_LIMIT: int = 2048
+# Where each part sits in a packed page reference `PACK:OFFSET:LENGTH:DIGEST`.
+pub const REFERENCE_PACK_PART: int = 0
+pub const REFERENCE_OFFSET_PART: int = 1
+pub const REFERENCE_LENGTH_PART: int = 2
+pub const REFERENCE_DIGEST_PART: int = 3
 
 
 pub model Location:
@@ -213,16 +218,19 @@ def located_page(root: Path, reference: str) -> Result[PageLocation, IndexError]
     if ":" not in reference:
         return Ok(PageLocation(file=page_path(root, reference), pack="", offset=0, length=-1, digest=reference))
     parts = reference.split(":")
-    if len(parts) != 4 or len(parts[0]) != 64 or len(parts[3]) != 64:
+    if len(parts) != 4 or len(parts[REFERENCE_PACK_PART]) != 64 or len(parts[REFERENCE_DIGEST_PART]) != 64:
         return Err(IndexError(object=reference, detail="malformed index page reference"))
-    match decimal(parts[1]):
+    match decimal(parts[REFERENCE_OFFSET_PART]):
         None => return Err(IndexError(object=reference, detail="malformed index page offset"))
         Some(offset) =>
-            match decimal(parts[2]):
+            match decimal(parts[REFERENCE_LENGTH_PART]):
                 None => return Err(IndexError(object=reference, detail="malformed index page length"))
                 Some(length) =>
-                    file = pack_path(root, parts[0])
-                    return Ok(PageLocation(file=file, pack=parts[0], offset=offset, length=length, digest=parts[3]))
+                    file = pack_path(root, parts[REFERENCE_PACK_PART])
+                    return Ok(PageLocation(
+                        file=file, pack=parts[REFERENCE_PACK_PART], offset=offset, length=length,
+                        digest=parts[REFERENCE_DIGEST_PART],
+                    ))
 
 
 def decimal(text: str) -> Option[int]:

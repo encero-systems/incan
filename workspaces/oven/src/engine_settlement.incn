@@ -27,6 +27,12 @@ from jec import begin as begin_work, record as record_work
 from observation import trace
 from store_path_conversion import store_path
 
+# Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
+const STORE_ARGUMENT: int = 0
+const PRODUCER_ARGUMENT: int = 1
+const RECORDS_ARGUMENT: int = 2
+const GENERATION_ARGUMENT: int = 3
+
 
 pub model SettlementProgram:
     """The immutable service generation that may execute jobs for this coordinator."""
@@ -59,11 +65,13 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     if len(arguments) != 4:
         return Err(transport("settlement requires its store and compiler, records, and service generations"))
     binary = executable().map_err(transport)?
-    if service_generation(binary).map_err(transport)? != arguments[3]:
+    if service_generation(binary).map_err(transport)? != arguments[GENERATION_ARGUMENT]:
         return Err(transport("the installed Oven changed before settlement started"))
     socket = stdin().as_fd().try_clone_to_owned().map_err((error) => transport(str(error)))?
     channel = Channel(transport=Connection.from_stream(UnixStream.from(socket)))
-    return Settlement.run(Path(arguments[0]), arguments[1], arguments[2], channel)
+    return Settlement.run(
+        Path(arguments[STORE_ARGUMENT]), arguments[PRODUCER_ARGUMENT], arguments[RECORDS_ARGUMENT], channel,
+    )
 
 
 pub class Settlement:

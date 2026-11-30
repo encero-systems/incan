@@ -18,6 +18,8 @@ from engine_protocol_fixtures import json_text_is
 from generic_member_record_fixture import verify_generic_receiver_dependencies
 from generic_position_controls import generic_source, verify_generic_length_fanout, verify_generic_main_position_controls
 from lowering_record_fixtures import (
+    FINGERPRINT_NAME_COLUMN,
+    FINGERPRINT_VALUE_COLUMN,
     attempt_trace,
     command_proof,
     lowering_attempts,
@@ -1207,7 +1209,10 @@ def native_fingerprints(root: Path) -> Result[list[str], str]:
 
 def fingerprint_for(rows: list[str], function: str) -> Result[str, str]:
     """Select one function's complete tracked fingerprint without accepting duplicates."""
-    matches = [row.split("\t")[2] for row in rows if len(row.split("\t")) == 4 and row.split("\t")[1] == function]
+    matches = [
+        row.split("\t")[FINGERPRINT_VALUE_COLUMN] for row in rows
+        if len(row.split("\t")) == 4 and row.split("\t")[FINGERPRINT_NAME_COLUMN] == function
+    ]
     if len(matches) != 1:
         return Err(f"native fingerprint report has {len(matches)} rows for {function}: {rows}")
     return Ok(matches[0])

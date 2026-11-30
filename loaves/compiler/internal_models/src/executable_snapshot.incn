@@ -12,6 +12,11 @@ from executable_scope import complete_scope_digest, executable_scope_key
 
 const ROW: bytes = b"reopen\x00"
 pub const REOPEN_SELECTION: str = "reopen-snapshot.crumb"
+# Where each field of a decoded snapshot descriptor sits: Crumb orders a record's fields by identity.
+const GENERATION_FIELD: int = 0
+const MANIFEST_FIELD: int = 1
+const ORIGIN_FIELD: int = 2
+const VIEW_FIELD: int = 3
 
 
 pub model ExecutableSnapshot:
@@ -49,10 +54,10 @@ pub def executable_snapshot_descriptor(snapshot: Borrowed[Snapshot], origin: Bor
 pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[bytes]) -> Result[ExecutableSnapshot, str]:
     """Open the named generation and view after admitting the trusted request descriptor."""
     fields = decode_graph_row(encoded, ROW, description(), 4)?
-    generation = number(fields[0].value)?
-    manifest = text(fields[1].value)?
-    origin = text(fields[2].value)?
-    view = text(fields[3].value)?
+    generation = number(fields[GENERATION_FIELD].value)?
+    manifest = text(fields[MANIFEST_FIELD].value)?
+    origin = text(fields[ORIGIN_FIELD].value)?
+    view = text(fields[VIEW_FIELD].value)?
     if generation < 1 or not complete_scope_digest(manifest) or origin == "" or view == "":
         return Err(f"invalid pinned graph for reopened peers: generation {generation}, origin {origin}, view {view}")
     graph = read_manifest(disk_root(bakery), generation, manifest, view).map_err((error) => error.message())?

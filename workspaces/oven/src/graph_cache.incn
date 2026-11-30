@@ -21,6 +21,9 @@ from frozen_inputs import observation as frozen_observation
 # The prepared form of a published graph's relationships; a change to its files or keys selects new entries.
 const RELATIONSHIP_DOMAIN: str = "incan.codegraph.relationships/1"
 const HEX_DIGITS: FrozenList[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+# Where the record range sits in a relationship index row `MARK\tOFFSET\tLENGTH`.
+const OFFSET_COLUMN: int = 1
+const LENGTH_COLUMN: int = 2
 
 
 @derive(Eq)
@@ -396,7 +399,7 @@ pub def relationship_candidates(location: Path, keys: list[str]) -> Result[list[
             fields = row.split("\t")
             if len(fields) != 3:
                 return Err(f"malformed relationship index row in {location.0}")
-            ranges[whole(fields[1])?] = whole(fields[2])?
+            ranges[whole(fields[OFFSET_COLUMN])?] = whole(fields[LENGTH_COLUMN])?
     # 2. Only the selected ranges are read, in the order the graph recorded them.
     mut lines: list[str] = []
     if len(ranges) == 0:

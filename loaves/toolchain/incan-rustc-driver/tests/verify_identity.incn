@@ -9,6 +9,12 @@ from std.environ import args
 from std.fs import Path
 from std.json import JsonValue
 
+# Where each operand sits on the command line `DRIVER SYSROOT UNIT NEW_SCRATCH_DIRECTORY`.
+const DRIVER_ARGUMENT: int = 0
+const SYSROOT_ARGUMENT: int = 1
+const UNIT_ARGUMENT: int = 2
+const SCRATCH_ARGUMENT: int = 3
+
 
 pub model Settings:
     """Supplied driver, sysroot, independently described unit, and new evidence directory."""
@@ -59,10 +65,10 @@ pub def parse(arguments: list[str]) -> Result[Settings, str]:
         return Err("expected DRIVER SYSROOT UNIT NEW_SCRATCH_DIRECTORY")
     return Ok(
         Settings(
-            driver=Path(arguments[0]),
-            sysroot=Path(arguments[1]),
-            unit=Path(arguments[2]),
-            scratch=Path(arguments[3]),
+            driver=Path(arguments[DRIVER_ARGUMENT]),
+            sysroot=Path(arguments[SYSROOT_ARGUMENT]),
+            unit=Path(arguments[UNIT_ARGUMENT]),
+            scratch=Path(arguments[SCRATCH_ARGUMENT]),
         ),
     )
 

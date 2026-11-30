@@ -38,6 +38,10 @@ from engine_wire import zero_id
 from freshness_fixtures import fixture, make_executable, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
 
+# Where the source file sits in a lowering trace line `redo-item: lowering\tPATH\tFRAME\tCONCRETE\tFILE`.
+const LOWERING_FILE_FIELD: int = 4
+
+
 pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     """Dependency rebuilds rekey consumers; exact relocated native artifacts and fresh ABI publication stay valid."""
     scratch = scratch_directory()?
@@ -179,8 +183,8 @@ def lowering_module_count(items: list[str]) -> int:
     mut modules: set[str] = set()
     for item in items:
         fields = item.split("\t")
-        if len(fields) >= 5 and fields[4] != "":
-            modules.add(fields[4])
+        if len(fields) >= 5 and fields[LOWERING_FILE_FIELD] != "":
+            modules.add(fields[LOWERING_FILE_FIELD])
     return len(modules)
 
 model MatrixBuild:
@@ -394,7 +398,7 @@ model SemanticEditMatrix:
                     counts.lowering_items.append(line)
                     fields = line.split("\t")
                     if len(fields) >= 5:
-                        lowered_modules.add(fields[4])
+                        lowered_modules.add(fields[LOWERING_FILE_FIELD])
                 elif line.startswith("redo-codegen: "):
                     document = parse(line[len("redo-codegen: "):]).map_err((error) => error.message())?
                     execution = document.require("execution").map_err((error) => error.message())?.expect_str().map_err(

@@ -5,7 +5,7 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.store import begin, commit, get, put
-from pub::incan_platform.store.index import read_page
+from pub::incan_platform.store.index import REFERENCE_DIGEST_PART, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, snapshot, store_path
 
@@ -176,10 +176,12 @@ def pack_report(root: Path) -> Result[PackReport, str]:
             continue
         seen.add(reference)
         parts = reference.split(":")
-        live[parts[0]] = live.get(parts[0]).unwrap_or(0) + int(parts[2])
+        live[parts[REFERENCE_PACK_PART]] = (
+            live.get(parts[REFERENCE_PACK_PART]).unwrap_or(0) + int(parts[REFERENCE_LENGTH_PART])
+        )
         page = read_page(store_path(root), reference).map_err((error) => error.detail)?
         if page.level == 0:
-            leaves.append(parts[3])
+            leaves.append(parts[REFERENCE_DIGEST_PART])
         if page.level > 0:
             for entry in page.entries:
                 pending.append(entry.child)

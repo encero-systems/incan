@@ -9,6 +9,16 @@ from std.tempfile import TemporaryDirectory
 from check_support import repository_root, write_stderr
 from release_support import TOOLCHAIN_VERSION, full_sha
 
+# Where each operand sits on the command line
+# `COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP`.
+const COMMIT_ARGUMENT: int = 0
+const MAC_ARCHIVE_ARGUMENT: int = 1
+const MAC_OVEN_ARGUMENT: int = 2
+const MAC_LSP_ARGUMENT: int = 3
+const LINUX_ARCHIVE_ARGUMENT: int = 4
+const LINUX_OVEN_ARGUMENT: int = 5
+const LINUX_LSP_ARGUMENT: int = 6
+
 
 pub model HostBundle:
     """One native host target and its compiler archive, Oven, and language server."""
@@ -38,20 +48,20 @@ def main() -> None:
 
 pub def publish(arguments: list[str]) -> Result[Path, str]:
     """Validate every input before publishing either host, then atomically replace `build-toolchain.json`."""
-    commit = str(arguments[0])
+    commit = str(arguments[COMMIT_ARGUMENT])
     if not full_sha(commit):
         return Err("COMMIT must be the full source commit every bundle is built from")
     mac = HostBundle(
         target="aarch64-apple-darwin",
-        archive=Path(arguments[1]),
-        oven=Path(arguments[2]),
-        lsp=Path(arguments[3]),
+        archive=Path(arguments[MAC_ARCHIVE_ARGUMENT]),
+        oven=Path(arguments[MAC_OVEN_ARGUMENT]),
+        lsp=Path(arguments[MAC_LSP_ARGUMENT]),
     )
     linux = HostBundle(
         target="x86_64-unknown-linux-gnu",
-        archive=Path(arguments[4]),
-        oven=Path(arguments[5]),
-        lsp=Path(arguments[6]),
+        archive=Path(arguments[LINUX_ARCHIVE_ARGUMENT]),
+        oven=Path(arguments[LINUX_OVEN_ARGUMENT]),
+        lsp=Path(arguments[LINUX_LSP_ARGUMENT]),
     )
     validate(mac)?
     validate(linux)?

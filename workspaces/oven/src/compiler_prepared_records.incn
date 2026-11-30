@@ -43,6 +43,16 @@ from compiler_namespace_products import (
 )
 from unit import UnitDescription
 
+# Where a closed member product's record scalar inputs, as Lowering writes them, carry its body's source file and
+# checked witness.
+const SOURCE_FILE_INPUT: int = 3
+const CHECKED_WITNESS_INPUT: int = 5
+# Where each part of a namespace member witness sits, as the compiler driver lists them: the member's symbol
+# identity, its stable identity and its checked witness.
+const MEMBER_EVENT_PART: int = 0
+const MEMBER_IDENTITY_PART: int = 1
+const MEMBER_WITNESS_PART: int = 2
+
 
 pub class PreparedBodyRecordSource with RecordSource:
     """
@@ -217,13 +227,14 @@ pub class PreparedBodyRecordSource with RecordSource:
         mut seen: set[str] = set()
         mut events: set[str] = set()
         for pair in namespace.member_witnesses:
-            if len(pair) != 3 or "" in pair or pair[1] in seen or pair[0] in events:
+            if len(pair) != 3 or "" in pair or pair[MEMBER_IDENTITY_PART] in seen or pair[MEMBER_EVENT_PART] in events:
                 return Err(f"invalid or duplicate checked namespace member identity in {origin} {namespace.module}")
-            seen.add(pair[1])
-            events.add(pair[0])
-            member = member_key(origin, pair[1])
+            seen.add(pair[MEMBER_IDENTITY_PART])
+            events.add(pair[MEMBER_EVENT_PART])
+            member = member_key(origin, pair[MEMBER_IDENTITY_PART])
             receipt = self.receipt(scope, member, shared, certificate)?
-            self.stage_product(transaction, member, pair[2].encode("utf-8"), receipt, member_rank)?
+            witness = pair[MEMBER_WITNESS_PART].encode("utf-8")
+            self.stage_product(transaction, member, witness, receipt, member_rank)?
         return Ok(None)
 
     def stage_product(
@@ -315,7 +326,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         owner = last[len(marker):]
         # The existing scalar inputs carry the body source path and its checked witness.
         root = Path(unit.project_root).resolve().map_err((error) => error.message())?.0 + "/"
-        file = Path(inputs[3]).resolve().map_err((error) => error.message())?.0
+        file = Path(inputs[SOURCE_FILE_INPUT]).resolve().map_err((error) => error.message())?.0
         if not file.startswith(root):
             return Err("closed member product names a source outside the selected project")
         module = file[len(root):]
@@ -324,7 +335,7 @@ pub class PreparedBodyRecordSource with RecordSource:
         graph = match selected:
             Some(value) => value
             None => return Err("retained closed member product has no selected graph")
-        return self.admit_retained_member(orders, graph, cutoff, origin, module, owner, inputs[5])
+        return self.admit_retained_member(orders, graph, cutoff, origin, module, owner, inputs[CHECKED_WITNESS_INPUT])
 
     def admit_retained_member(
         mut self,

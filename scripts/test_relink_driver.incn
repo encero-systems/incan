@@ -26,6 +26,8 @@ from release_support import TOOLCHAIN_DIRECTORY, digest
 
 # The fields of an installed manifest every compiler home needs, before its registry fields.
 const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
+# Where the entry directory sits in an installed registry path `registry/entries/sha256-DIGEST/...`.
+const ENTRY_COMPONENT: int = 2
 
 
 def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
@@ -274,9 +276,9 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
         return Err("installed toolchain has no direct registry extern for the real readmission regression")
     artifact = toolchain.joinpath(selected)
     components = selected.split("/")
-    if len(components) < 3 or not components[2].startswith("sha256-"):
+    if len(components) < 3 or not components[ENTRY_COMPONENT].startswith("sha256-"):
         return Err(f"registry extern has no entry identity: {selected}")
-    identity = "sha256:" + components[2][len("sha256-"):]
+    identity = "sha256:" + components[ENTRY_COMPONENT][len("sha256-"):]
     # 2. The production reader authenticates the sibling alias as part of the compiler home's admission.
     installed_toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
     installed_sysroot = installed_toolchain.joinpath("sysroot")

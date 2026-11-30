@@ -32,6 +32,8 @@ from release_archive_writer import admit_archive_writer, archive_writer_plan, pr
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_support import (
     FAMILIES,
+    REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
+    REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
     BackgroundStep,
     BaselineReport,
@@ -318,11 +320,11 @@ def run_reference_worker(arguments: list[str]) -> Result[None, str]:
     """Reconstruct the immutable seed census context in a child that can overlap candidate production."""
     if len(arguments) != 7:
         return Err("internal reference census needs SOURCE OUTPUT SEED_HOME SEED_LSP JOBS TIMEOUT CACHE")
-    source = Path(arguments[0]).resolve().map_err((error) => error.message())?
-    output = Path(arguments[1]).resolve().map_err((error) => error.message())?
-    seed_home = Path(arguments[2]).resolve().map_err((error) => error.message())?
-    jobs = positive_worker_value(arguments[4], "jobs")?
-    timeout_seconds = positive_worker_value(arguments[5], "timeout")?
+    source = Path(arguments[REFERENCE_SOURCE_ARGUMENT]).resolve().map_err((error) => error.message())?
+    output = Path(arguments[REFERENCE_OUTPUT_ARGUMENT]).resolve().map_err((error) => error.message())?
+    seed_home = Path(arguments[REFERENCE_SEED_HOME_ARGUMENT]).resolve().map_err((error) => error.message())?
+    jobs = positive_worker_value(arguments[REFERENCE_JOBS_ARGUMENT], "jobs")?
+    timeout_seconds = positive_worker_value(arguments[REFERENCE_TIMEOUT_ARGUMENT], "timeout")?
     paths = ReleasePaths(
         output=output,
         source=source,
@@ -340,12 +342,12 @@ def run_reference_worker(arguments: list[str]) -> Result[None, str]:
             prove_fixed_point=false,
             jobs=jobs,
             timeout_seconds=timeout_seconds,
-            reference_cache=arguments[6],
+            reference_cache=arguments[REFERENCE_CACHE_ARGUMENT],
         ),
         paths=paths,
         seed_home=seed_home,
         seed_oven=seed_home.joinpath("bin/incan"),
-        seed_lsp=Path(arguments[3]),
+        seed_lsp=Path(arguments[REFERENCE_SEED_LSP_ARGUMENT]),
         target="",
         started=Instant.now(),
         trace=ReleaseTrace.open(output.joinpath("trace"))?,

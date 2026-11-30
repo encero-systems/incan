@@ -12,6 +12,10 @@ pub from rust::internal_models_native import (
 )
 
 const COUNTS: bytes = b"chkbdy\x00"
+# Where each field of a decoded body tally sits: Crumb orders a record's fields by identity.
+const ATTEMPT_FIELD: int = 0
+const EVALUATIONS_FIELD: int = 1
+const DESCRIPTOR_FIELD: int = 2
 
 
 pub def provider_body_count_profile() -> str:
@@ -42,9 +46,12 @@ pub def encode_provider_body_tally(descriptor: str, attempt: str, evaluations: i
 pub def decode_provider_body_tally(encoded: bytes, descriptor: str, attempt: str) -> Result[int, str]:
     """Require the exact activation's typed companion, including when it reports zero."""
     fields = decode_graph_row(encoded, COUNTS, provider_description(), 3)?
-    if descriptor == "" or attempt == "" or text(fields[0].value)? != attempt or text(fields[2].value)? != descriptor:
+    if (
+        descriptor == "" or attempt == "" or text(fields[ATTEMPT_FIELD].value)? != attempt
+        or text(fields[DESCRIPTOR_FIELD].value)? != descriptor
+    ):
         return Err("provider body tally belongs to another activation")
-    evaluations = number(fields[1].value)?
+    evaluations = number(fields[EVALUATIONS_FIELD].value)?
     if evaluations < 0:
         return Err("provider body tally must be nonnegative")
     return Ok(evaluations)

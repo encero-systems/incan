@@ -31,6 +31,12 @@ from unit_compiler import write_selected_records
 
 # These are checking pages. Native code generation selects its executable frames independently.
 const PAGE_FAMILIES: FrozenList[str] = ["local", "final"]
+# Where each field of a decoded page selection sits: Crumb orders a record's fields by identity.
+const SELECTION_CONTEXT_FIELD: int = 0
+const SELECTION_INDEX_FIELD: int = 1
+const SELECTION_OWNERS_FIELD: int = 2
+const SELECTION_PAGES_FIELD: int = 3
+const SELECTION_SOURCE_FIELD: int = 4
 
 
 model KeptPages:
@@ -175,11 +181,11 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
         return Ok(KeptPages(source=""))
     encoded = file.read_bytes().map_err((error) => error.message())?
     fields = decode_graph_row(encoded, b"chksel\x00", selection_description(), 5)?
-    context = text(fields[0].value)?
-    index = text(fields[1].value)?
-    owners = named_digests(fields[2].value)?
-    pages = named_digests(fields[3].value)?
-    source = text(fields[4].value)?
+    context = text(fields[SELECTION_CONTEXT_FIELD].value)?
+    index = text(fields[SELECTION_INDEX_FIELD].value)?
+    owners = named_digests(fields[SELECTION_OWNERS_FIELD].value)?
+    pages = named_digests(fields[SELECTION_PAGES_FIELD].value)?
+    source = text(fields[SELECTION_SOURCE_FIELD].value)?
     parking = parked_directory(directory)
     mut parked: list[str] = []
     if parking.is_dir():

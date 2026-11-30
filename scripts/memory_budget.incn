@@ -33,6 +33,12 @@ const MAX_NATIVE_OBSERVATION_BYTES: int = 16 * MIB
 const MAX_NATIVE_RECORD_BYTES: int = 65536
 const NATIVE_MISS: str = "oven: unit internal_models_native rust: compiled identity="
 const PROVIDER_KEY: str = "oven: release-library-internal_models_bindings: key "
+# Where each operand of the internal Oven observation sits: OVEN PROJECT DIRECTORY LOG PREFIX.
+const OBSERVED_OVEN_ARGUMENT: int = 0
+const OBSERVED_PROJECT_ARGUMENT: int = 1
+const OBSERVED_DIRECTORY_ARGUMENT: int = 2
+const OBSERVED_LOG_ARGUMENT: int = 3
+const OBSERVED_PREFIX_ARGUMENT: int = 4
 const NATIVE_DIMENSIONS: FrozenList[str] = ["compiler", "command", "sources", "artifacts", "environment"]
 
 
@@ -194,11 +200,11 @@ pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     """Build the candidate Oven once while sampling that existing release step for later informational reuse."""
     if len(arguments) != 5:
         return Err("internal Oven observation needs OVEN PROJECT DIRECTORY LOG PREFIX")
-    oven = Path(arguments[0]).absolute().map_err((error) => error.message())?
-    project = Path(arguments[1]).absolute().map_err((error) => error.message())?
-    directory = Path(arguments[2]).absolute().map_err((error) => error.message())?
-    log_path = Path(arguments[3]).absolute().map_err((error) => error.message())?
-    prefix = Path(arguments[4]).absolute().map_err((error) => error.message())?
+    oven = Path(arguments[OBSERVED_OVEN_ARGUMENT]).absolute().map_err((error) => error.message())?
+    project = Path(arguments[OBSERVED_PROJECT_ARGUMENT]).absolute().map_err((error) => error.message())?
+    directory = Path(arguments[OBSERVED_DIRECTORY_ARGUMENT]).absolute().map_err((error) => error.message())?
+    log_path = Path(arguments[OBSERVED_LOG_ARGUMENT]).absolute().map_err((error) => error.message())?
+    prefix = Path(arguments[OBSERVED_PREFIX_ARGUMENT]).absolute().map_err((error) => error.message())?
     log_path.parent().mkdir(true, true).map_err((error) => error.message())?
     prefix.parent().mkdir(true, true).map_err((error) => error.message())?
     log = File.create(log_path.0).map_err((error) => f"{log_path.0}: {error}")?

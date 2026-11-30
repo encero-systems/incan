@@ -43,6 +43,20 @@ const NANOSECONDS: int = 1000000000
 const FILE_TYPE: int = 61440
 const REGULAR_FILE: int = 32768
 const DIRECTORY: int = 16384
+# Where each field of a decoded ledger row sits: Crumb orders a record's fields by identity.
+const LEDGER_DIRECTORIES_FIELD: int = 0
+const LEDGER_EXTENSION_FIELD: int = 1
+const LEDGER_FILES_FIELD: int = 2
+# Where each part of a directory row sits in its encoded tuple.
+const DIRECTORY_PATH_PART: int = 0
+const DIRECTORY_STAMP_PART: int = 1
+const DIRECTORY_FILES_PART: int = 2
+const DIRECTORY_DIRECTORIES_PART: int = 3
+# Where each part of a file row sits in its encoded tuple.
+const FILE_PATH_PART: int = 0
+const FILE_STAMP_PART: int = 1
+const FILE_DIGEST_PART: int = 2
+const FILE_CODE_PART: int = 3
 
 
 @derive(Eq)
@@ -265,23 +279,31 @@ pub model Ledger:
         # 1. Only a ledger of this version, for the same kind of files, can vouch for the files it names.
         encoded = self.location.read_bytes().map_err((error) => error.message())?
         fields = decode_graph_row(encoded, OBSERVATION_LEDGER, ledger_description(), 3)?
-        if text(fields[1].value)? != self.extension:
+        if text(fields[LEDGER_EXTENSION_FIELD].value)? != self.extension:
             return Err("observation ledger selects a different source extension")
         # Stage both inventories before replacing any part of the old state.
         mut directories: Dict[str, DirectoryEntry] = {}
         mut files: Dict[str, FileEntry] = {}
-        for row in items(fields[0].value)?:
+        for row in items(fields[LEDGER_DIRECTORIES_FIELD].value)?:
             parts = tuple_items(row, 4)?
-            path = text(parts[0])?
+            path = text(parts[DIRECTORY_PATH_PART])?
             if path in directories:
                 return Err("duplicate observed directory")
-            directories[path] = DirectoryEntry(stamp=text(parts[1])?, files=read_names(parts[2])?, directories=read_names(parts[3])?)
-        for row in items(fields[2].value)?:
+            directories[path] = DirectoryEntry(
+                stamp=text(parts[DIRECTORY_STAMP_PART])?,
+                files=read_names(parts[DIRECTORY_FILES_PART])?,
+                directories=read_names(parts[DIRECTORY_DIRECTORIES_PART])?,
+            )
+        for row in items(fields[LEDGER_FILES_FIELD].value)?:
             parts = tuple_items(row, 4)?
-            path = text(parts[0])?
+            path = text(parts[FILE_PATH_PART])?
             if path in files or path in directories:
                 return Err("duplicate observed file")
-            files[path] = FileEntry(stamp=text(parts[1])?, digest=read_digest(parts[2], false)?, code=read_digest(parts[3], true)?)
+            files[path] = FileEntry(
+                stamp=text(parts[FILE_STAMP_PART])?,
+                digest=read_digest(parts[FILE_DIGEST_PART], false)?,
+                code=read_digest(parts[FILE_CODE_PART], true)?,
+            )
         self.directories = directories
         self.files = files
         return Ok(None)

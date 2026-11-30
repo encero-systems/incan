@@ -6,6 +6,14 @@ from rust::incan_platform_clock import (
     process_table_text,
 )
 
+# Where each reading sits in a process row `PID\tPARENT\tFOOTPRINT\tPEAK\tRESIDENT\tNAME` of the platform adapter.
+const PID_COLUMN: int = 0
+const PARENT_COLUMN: int = 1
+const FOOTPRINT_COLUMN: int = 2
+const PEAK_COLUMN: int = 3
+const RESIDENT_COLUMN: int = 4
+const NAME_COLUMN: int = 5
+
 
 pub model ProcessResource:
     """One live process's identity and kernel memory readings at one observation."""
@@ -44,12 +52,12 @@ pub def parse_process_table(text: str) -> list[ProcessResource]:
             continue
         processes.append(
             ProcessResource(
-                pid=int(fields[0]),
-                parent=int(fields[1]),
-                footprint=int(fields[2]),
-                lifetime_peak=int(fields[3]),
-                resident=int(fields[4]),
-                name=fields[5],
+                pid=int(fields[PID_COLUMN]),
+                parent=int(fields[PARENT_COLUMN]),
+                footprint=int(fields[FOOTPRINT_COLUMN]),
+                lifetime_peak=int(fields[PEAK_COLUMN]),
+                resident=int(fields[RESIDENT_COLUMN]),
+                name=fields[NAME_COLUMN],
             ),
         )
     return processes

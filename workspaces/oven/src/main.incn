@@ -101,6 +101,14 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "update",
     "trust",
 ]
+# Where each operand of an internal Rust unit request sits: its facet, inputs and output, followed by its options.
+const FACET_OPERAND: int = 0
+const INPUTS_OPERAND: int = 1
+const OUTPUT_OPERAND: int = 2
+const FIRST_OPTION_OPERAND: int = 3
+# Where the run and the flag sit in `oven inspect run RUN --proofs`.
+const PROOF_RUN_OPERAND: int = 1
+const PROOFS_FLAG_OPERAND: int = 2
 
 
 def main() -> None:
@@ -406,10 +414,10 @@ def scheduled_unit_command(arguments: list[str]) -> None:
     """Run one parent-admitted Rust facet without exposing the scheduler protocol as a public command."""
     if len(arguments) < 4:
         fail("oven internal Rust unit request is incomplete", 2)
-    facet = arguments[0]
-    inputs = Path(arguments[1])
-    output = Path(arguments[2])
-    match parse_options(arguments[3:]):
+    facet = arguments[FACET_OPERAND]
+    inputs = Path(arguments[INPUTS_OPERAND])
+    output = Path(arguments[OUTPUT_OPERAND])
+    match parse_options(arguments[FIRST_OPTION_OPERAND:]):
         Err(reason) => fail(f"oven internal Rust unit request: {reason}", 2)
         Ok(options) => finish(
             "internal Rust unit",
@@ -515,8 +523,11 @@ def fail(message: str, code: i32) -> None:
 
 def records_command(command: str, arguments: list[str]) -> None:
     """Dispatch a project command to the engine; a Rust project without an Incan entry builds here."""
-    if command == "inspect" and len(arguments) == 3 and arguments[0] == "run" and arguments[2] == "--proofs":
-        match bakery().and_then((store) => proof_report(store, arguments[1])):
+    if (
+        command == "inspect" and len(arguments) == 3 and arguments[0] == "run"
+        and arguments[PROOFS_FLAG_OPERAND] == "--proofs"
+    ):
+        match bakery().and_then((store) => proof_report(store, arguments[PROOF_RUN_OPERAND])):
             Ok(text) => println(text)
             Err(reason) => fail(f"oven inspect: {reason}", 1)
         return

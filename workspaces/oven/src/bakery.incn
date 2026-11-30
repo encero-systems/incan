@@ -96,6 +96,9 @@ const VERIFY: int = -2
 const OPEN_FILE: u32 = 420
 const OPEN_PROGRAM: u32 = 493
 const RECORD_SUFFIX: str = ".oven-unit"
+# Where the digest and the replacement file sit in `oven bakery repair-payload SHA256 FILE`.
+const REPAIR_DIGEST_ARGUMENT: int = 1
+const REPAIR_FILE_ARGUMENT: int = 2
 # Payload digests verified against exact metadata observations; external changes require a fresh digest.
 static verified: dict[str, str] = {}
 
@@ -1185,9 +1188,10 @@ pub def repair_payload_command(arguments: list[str]) -> Result[i32, str]:
     """Re-admit a payload only from an explicit replacement whose full digest matches its committed name."""
     if len(arguments) != 3:
         return Err("usage: oven bakery repair-payload SHA256 FILE")
-    readmit_payload(bakery()?, Path(arguments[2]), arguments[1]).map_err(store_failure)?
+    replacement, digest = Path(arguments[REPAIR_FILE_ARGUMENT]), arguments[REPAIR_DIGEST_ARGUMENT]
+    readmit_payload(bakery()?, replacement, digest).map_err(store_failure)?
     forget_verified()
-    println(f"re-admitted payload {arguments[1]}")
+    println(f"re-admitted payload {digest}")
     return Ok(0)
 
 

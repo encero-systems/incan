@@ -16,6 +16,15 @@ const OMITTED_FIELDS: FrozenDict[str, str] = {
     "LoafCallable": "declaration_frame",
     "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
 }
+# The pieces of `ModelField(identity=b"ID", name="NAME", storage="TYPE", ...)` after its opening, split at each quote.
+const FIELD_IDENTITY_PIECE: int = 0
+const FIELD_NAME_LABEL_PIECE: int = 1
+const FIELD_NAME_PIECE: int = 2
+const FIELD_STORAGE_LABEL_PIECE: int = 3
+const FIELD_OPTIONS_PIECE: int = 5
+# Where the selector and the name sit in a declaration `CALL(b"SELECTOR", "NAME", ...)` split at each quote.
+const SELECTOR_PIECE: int = 1
+const NAME_PIECE: int = 3
 
 
 def label_id(name: str) -> str:
@@ -43,13 +52,16 @@ def fields(line: str) -> Result[list[str], str]:
     mut selected: set[str] = set()
     for part in line.split("ModelField(identity=b\"")[1:]:
         pieces = part.split("\"")
-        if len(pieces) < 6 or pieces[1] != ", name=" or pieces[3] != ", storage=":
+        if (
+            len(pieces) < 6 or pieces[FIELD_NAME_LABEL_PIECE] != ", name="
+            or pieces[FIELD_STORAGE_LABEL_PIECE] != ", storage="
+        ):
             return Err("unrecognized namespace field: " + part)
-        name = pieces[2].clone()
+        name = pieces[FIELD_NAME_PIECE].clone()
         mut label = name.clone()
-        if pieces[5].startswith(", canonical=false)"):
+        if pieces[FIELD_OPTIONS_PIECE].startswith(", canonical=false)"):
             label = "checked_namespace.presentation." + name
-        identity = hex_literal(pieces[0], 6)?
+        identity = hex_literal(pieces[FIELD_IDENTITY_PIECE], 6)?
         if identity != label_id(label) or identity in selected:
             return Err("invalid or repeated namespace field: " + name)
         selected.add(identity)
@@ -80,8 +92,8 @@ def variant(line: str) -> Result[str, str]:
     parts = line.split("\"")
     if not line.startswith("variant_schema(b\"") or len(parts) < 5:
         return Err("invalid executable alternative: " + line)
-    name = parts[3]
-    key = hex_literal(parts[1], 6)?
+    name = parts[NAME_PIECE]
+    key = hex_literal(parts[SELECTOR_PIECE], 6)?
     if key != label_id(name):
         return Err("invalid executable alternative selector: " + name)
     payload = fields(line)?
@@ -108,11 +120,11 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
         line = raw.strip()
         if line.startswith("return model_description(") or line.startswith("return enum_schema("):
             parts = line.split("\"")
-            if owner != "" or len(parts) != 5 or not parts[3].startswith(PREFIX):
+            if owner != "" or len(parts) != 5 or not parts[NAME_PIECE].startswith(PREFIX):
                 return Err("invalid executable shape: " + line)
-            owner = parts[3][len(PREFIX):]
-            key = hex_literal(parts[1], 7)?
-            if key != label_id(parts[3]) + "00" or owner in result:
+            owner = parts[NAME_PIECE][len(PREFIX):]
+            key = hex_literal(parts[SELECTOR_PIECE], 7)?
+            if key != label_id(parts[NAME_PIECE]) + "00" or owner in result:
                 return Err("invalid or duplicate executable root: " + owner)
             is_model = line.startswith("return model_description(")
             members = []

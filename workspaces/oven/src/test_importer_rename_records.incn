@@ -20,6 +20,20 @@ from scratch import scratch_directory
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_platform.store import Snapshot, get
 
+# Where each field sits in a `ranked-stage` work key: the stage's identity and its family.
+const STAGE_IDENTITY_COLUMN: int = 1
+const STAGE_FAMILY_COLUMN: int = 2
+# Where each field sits in a `ranked-reader` work key: the reader, its local and final Body records before and after
+# the edit, its declaration signature before and after, and the readers its frontier still holds.
+const READER_IDENTITY_COLUMN: int = 1
+const PRIOR_LOCAL_COLUMN: int = 2
+const CURRENT_LOCAL_COLUMN: int = 3
+const PRIOR_FINAL_COLUMN: int = 4
+const CURRENT_FINAL_COLUMN: int = 5
+const PRIOR_SIGNATURE_COLUMN: int = 6
+const CURRENT_SIGNATURE_COLUMN: int = 7
+const FRONTIER_COLUMN: int = 8
+
 
 pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result[None, str]:
     """An installed build checks the renamed function and its caller once each, stopping before load_summary."""
@@ -278,17 +292,29 @@ def importer_frontier_order(trace: Path) -> Result[list[str], str]:
             fields = key.split("\t")
             if fields[0] == "ranked-stage":
                 assert len(fields) == 3, f"a ranked stage key has {len(fields)} fields: {key}"
-                result.append(fields[1].split("|")[0] + "\t" + fields[2])
+                result.append(fields[STAGE_IDENTITY_COLUMN].split("|")[0] + "\t" + fields[STAGE_FAMILY_COLUMN])
             elif fields[0] == "ranked-reader":
                 assert len(fields) == 9, f"a ranked reader key has {len(fields)} fields: {key}"
                 # The resolved call stores its parameter label in both body records.
-                assert len(fields[2]) == 64 and len(fields[3]) == 64 and fields[2] != fields[3], f"local records: {key}"
-                assert len(fields[4]) == 64 and len(fields[5]) == 64 and fields[4] != fields[5], f"final records: {key}"
+                assert changed_digest(fields[PRIOR_LOCAL_COLUMN], fields[CURRENT_LOCAL_COLUMN]), f"local records: {key}"
+                assert changed_digest(fields[PRIOR_FINAL_COLUMN], fields[CURRENT_FINAL_COLUMN]), f"final records: {key}"
                 # Downstream callers read import_jsonl's own declaration, whose signature stays equal.
-                assert len(fields[6]) == 64 and fields[6] == fields[7], f"the reader's signature changed: {key}"
-                assert fields[8] == "0", f"a ranked reader left a frontier: {key}"
-                result.append(fields[1].split("|")[0] + "\treader")
+                assert same_digest(
+                    fields[PRIOR_SIGNATURE_COLUMN], fields[CURRENT_SIGNATURE_COLUMN],
+                ), f"the reader's signature changed: {key}"
+                assert fields[FRONTIER_COLUMN] == "0", f"a ranked reader left a frontier: {key}"
+                result.append(fields[READER_IDENTITY_COLUMN].split("|")[0] + "\treader")
     return Ok(result)
+
+
+def changed_digest(before: str, after: str) -> bool:
+    """Whether a record's digests before and after the edit are full SHA-256 names that differ."""
+    return len(before) == 64 and len(after) == 64 and before != after
+
+
+def same_digest(before: str, after: str) -> bool:
+    """Whether a signature's digests before and after the edit are one full SHA-256 name."""
+    return len(before) == 64 and before == after
 
 
 def importer_ranked_completions(trace: Path) -> Result[list[str], str]:

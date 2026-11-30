@@ -11,6 +11,15 @@ pub const DESUGARER: str = "vocab.desugarer_artifact"
 # Every vocabulary a manifest publishes names the unit that registered it, so this field is present exactly when the
 # manifest publishes vocabulary, with or without a desugarer.
 pub const VOCABULARY: str = "vocab.unit_identity"
+# Where each field of a decoded reading sits: Crumb orders a record's fields by identity.
+const READING_SELECTION_FIELD: int = 0
+const READING_SOURCE_FIELD: int = 1
+const READING_STAMP_FIELD: int = 2
+const READING_VALUE_FIELD: int = 3
+# Where each part of a retained vocabulary reading sits in its tuple.
+const VOCABULARY_DIGEST_PART: int = 0
+const VOCABULARY_ARTIFACTS_PART: int = 1
+const VOCABULARY_IDENTITIES_PART: int = 2
 
 pub enum ReadingKind:
     """Identify the source fact and the format used to retain it for reuse."""
@@ -66,9 +75,13 @@ pub enum ReadingKind:
         """Require the exact nominal family, source, selection and observed or content generation."""
         selector, description = self.contract()
         fields = decode_graph_row(encoded, selector, description, 4)?
-        if text(fields[0].value)? != selection or text(fields[1].value)? != source or text(fields[2].value)? != stamp:
+        if (
+            text(fields[READING_SELECTION_FIELD].value)? != selection
+            or text(fields[READING_SOURCE_FIELD].value)? != source
+            or text(fields[READING_STAMP_FIELD].value)? != stamp
+        ):
             return Ok(None)
-        return Ok(Some(self.public_value(fields[3].value)?))
+        return Ok(Some(self.public_value(fields[READING_VALUE_FIELD].value)?))
 
     def stored_value(self, value: JsonValue) -> Result[Value, str]:
         """Validate the JSON payload and encode it in the value type assigned to this family."""
@@ -112,7 +125,7 @@ pub enum ReadingKind:
                 return Ok(JsonValue.object({"manifest": JsonValue.string(text(pair[0])?), "digest": JsonValue.string(text(pair[1])?)}))
             ReadingKind.Vocabulary =>
                 pair = tuple_items(value, 3)?
-                artifacts = items(pair[1])?
+                artifacts = items(pair[VOCABULARY_ARTIFACTS_PART])?
                 if len(artifacts) > 1:
                     return Err("multiple retained vocabulary workers")
                 mut fields: Dict[str, JsonValue] = {}
@@ -130,12 +143,13 @@ pub enum ReadingKind:
                             else:
                                 artifact[names[index]] = JsonValue.string(text(present[0])?)
                     fields[DESUGARER] = JsonValue.object(artifact)
-                identities = items(pair[2])?
+                identities = items(pair[VOCABULARY_IDENTITIES_PART])?
                 if len(identities) > 1:
                     return Err("multiple retained vocabulary identities")
                 if len(identities) == 1:
                     fields[VOCABULARY] = JsonValue.string(text(identities[0])?)
-                return Ok(JsonValue.object({"digest": JsonValue.string(text(pair[0])?), "fields": JsonValue.object(fields)}))
+                digest = text(pair[VOCABULARY_DIGEST_PART])?
+                return Ok(JsonValue.object({"digest": JsonValue.string(digest), "fields": JsonValue.object(fields)}))
             _ => return Ok(JsonValue.string(text(value)?))
 
 

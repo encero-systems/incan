@@ -18,6 +18,14 @@ pub const PROVIDER_CALL_SHAPES: str = "provider-call-shapes.crumb"
 pub const LIBRARY_CALL_SHAPES_PROFILE: str = "incan.library.checked-rust-call-shapes/2"
 const SHAPES_ROW: bytes = b"libcal\x00"
 const COVERED_MODULES: bytes = b"covers"
+# Where each part of one owner's call shapes sits in its encoded tuple.
+const OWNER_MODULE_PART: int = 0
+const OWNER_IDENTITY_PART: int = 1
+const OWNER_FIELDS_PART: int = 2
+# Where each part of one call-shape field sits in its encoded tuple.
+const FIELD_NODE_PART: int = 0
+const FIELD_SELECTOR_PART: int = 1
+const FIELD_VALUES_PART: int = 2
 
 
 pub def stage_provider_call_shapes(checked_output: Path, library: Path) -> Result[None, str]:
@@ -106,20 +114,21 @@ def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMembe
     mut previous_owner = ""
     for value in items(row[1].value)?:
         columns = tuple_items(value, 3)?
-        module = text(columns[0])?
-        identity = text(columns[1])?
+        module = text(columns[OWNER_MODULE_PART])?
+        identity = text(columns[OWNER_IDENTITY_PART])?
         owner = module + "\n" + identity
         if module == "" or identity == "" or owner <= previous_owner:
             return Err("library call shape owners are missing or out of canonical order")
         previous_owner = owner
         mut fields: list[CallShapeField] = []
-        for value in items(columns[2])?:
+        for value in items(columns[OWNER_FIELDS_PART])?:
             parts = tuple_items(value, 3)?
-            node = text(parts[0])?
-            selector = text(parts[1])?
+            node = text(parts[FIELD_NODE_PART])?
+            selector = text(parts[FIELD_SELECTOR_PART])?
             if node == "" or selector not in ["checked_calls", "arg_coercions"]:
                 return Err(f"invalid library call shape field {node} for {owner}")
-            fields.append(CallShapeField(node=node, selector=selector, values=[text(item)? for item in items(parts[2])?]))
+            values = [text(item)? for item in items(parts[FIELD_VALUES_PART])?]
+            fields.append(CallShapeField(node=node, selector=selector, values=values))
         owners.append(OwnerCallShapes(module=module, identity=identity, fields=fields))
     mut covered: list[str] = []
     mut previous_module = ""

@@ -9,8 +9,16 @@ from std.json import JsonValue, parse
 from files import read, write
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is, stop_engine
-from lowering_record_fixtures import command_proof, proof_count
+from lowering_record_fixtures import FINGERPRINT_NAME_COLUMN, FINGERPRINT_VALUE_COLUMN, command_proof, proof_count
 from scratch import scratch_directory
+
+# Where each column sits in a native plan report's `mono-item` line, as the driver writes it: the item's category, its
+# codegen unit count and units, its definition and its symbol.
+const ITEM_CATEGORY_COLUMN: int = 2
+const ITEM_UNIT_COUNT_COLUMN: int = 4
+const ITEM_UNITS_COLUMN: int = 5
+const ITEM_DEFINITION_COLUMN: int = 6
+const ITEM_SYMBOL_COLUMN: int = 7
 
 
 model CallableObject:
@@ -113,13 +121,16 @@ def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
     mut selected: list[str] = []
     for line in report.split("\n"):
         fields = line.split("\t")
-        if len(fields) == 4 and fields[0] != "" and fields[1] == "main" and len(fields[2]) == 64:
+        if (
+            len(fields) == 4 and fields[0] != "" and fields[FINGERPRINT_NAME_COLUMN] == "main"
+            and len(fields[FINGERPRINT_VALUE_COLUMN]) == 64
+        ):
             selected.append(line)
     if len(selected) != 1:
         return Err("seed did not issue one selected native main")
     input = selected[0]
     fields = input.split("\t")
-    fingerprint = fields[2]
+    fingerprint = fields[FINGERPRINT_VALUE_COLUMN]
     source = root.joinpath("main.incn").0
     mut counts: list[int] = []
     for entry in trace.iterdir().map_err((error) => error.message())?:
@@ -210,8 +221,13 @@ def select_callable(native: str, debug_map: str, source: Path, bakery: Path, nam
             found_source = True
         if line.startswith("mono-item\t"):
             fields = line.split("\t")
-            if len(fields) == 8 and fields[2] == "function" and fields[4] == "1" and fields[6].startswith("__incan_unit_") and fields[6].endswith(f"::{name}"):
-                selected.append(CallableObject(group=fields[5], symbol=fields[7]))
+            if (
+                len(fields) == 8 and fields[ITEM_CATEGORY_COLUMN] == "function"
+                and fields[ITEM_UNIT_COUNT_COLUMN] == "1"
+                and fields[ITEM_DEFINITION_COLUMN].startswith("__incan_unit_")
+                and fields[ITEM_DEFINITION_COLUMN].endswith(f"::{name}")
+            ):
+                selected.append(CallableObject(group=fields[ITEM_UNITS_COLUMN], symbol=fields[ITEM_SYMBOL_COLUMN]))
     if not found_source or len(selected) != 1:
         return Err(f"{name} does not name one authored native callable in the ordinary Plan")
     mut result = selected[0]

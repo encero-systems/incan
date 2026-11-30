@@ -4,6 +4,9 @@ from crate.store.files import StoreError, failure
 from crate.store.path import StorePath as Path
 
 pub const MANIFEST_SCHEMA: str = "incan.segment-manifest/3"
+# Where the view key and its index root sit in a manifest line `view KEY ROOT`.
+pub const VIEW_KEY_WORD: int = 1
+pub const VIEW_ROOT_WORD: int = 2
 
 
 pub def manifest_path(root: Path, generation: int, digest: str) -> Path:

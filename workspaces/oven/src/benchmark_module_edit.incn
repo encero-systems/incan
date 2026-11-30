@@ -16,6 +16,11 @@ from engine_wire import zero_id
 from home_paths import TOOLCHAIN
 from toolchain import located
 
+# Where each operand sits on the command line `SOURCE_REPOSITORY SOURCE_COMMIT NEW_EVIDENCE_DIRECTORY`.
+const REPOSITORY_ARGUMENT: int = 0
+const REVISION_ARGUMENT: int = 1
+const EVIDENCE_ARGUMENT: int = 2
+
 
 model Bench:
     """Use the same installed compiler, client, profile and source revision for both subjects."""
@@ -188,7 +193,8 @@ def main() -> None:
         exit(2)
     bench = Bench(
         oven=Path(get_or("INCAN", "")), home=Path(get_or("INCAN_HOME", "")),
-        repository=Path(arguments[0]), revision=arguments[1], evidence=Path(arguments[2]),
+        repository=Path(arguments[REPOSITORY_ARGUMENT]), revision=arguments[REVISION_ARGUMENT],
+        evidence=Path(arguments[EVIDENCE_ARGUMENT]),
     )
     match bench.measure():
         Err(reason) =>

@@ -26,6 +26,10 @@ options:
   -h, --help   show this help message and exit
   --base BASE
   --all        check every reference page"""
+# Where each column sits in a reference exception row `PAGE\tPHRASE\tREASON`.
+const PAGE_COLUMN: int = 0
+const PHRASE_COLUMN: int = 1
+const REASON_COLUMN: int = 2
 
 
 pub model Finding:
@@ -203,12 +207,12 @@ def load_allow(path: Path) -> Result[list[tuple[str, str]], str]:
         fields = line.split("\t")
         if len(fields) < 2:
             continue
-        phrase = fields[1]
+        phrase = fields[PHRASE_COLUMN]
         if phrase.strip() == "":
             return Err(f"{path.0}:{index + 1}: expected a nonempty exact phrase")
-        if len(fields) < 3 or fields[2].strip() == "":
+        if len(fields) < 3 or fields[REASON_COLUMN].strip() == "":
             return Err(f"{path.0}:{index + 1}: expected a nonempty exception reason")
-        allowed.append((fields[0].strip(), phrase))
+        allowed.append((fields[PAGE_COLUMN].strip(), phrase))
     return Ok(allowed)
 
 

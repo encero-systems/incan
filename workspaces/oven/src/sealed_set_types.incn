@@ -1,5 +1,23 @@
 """The fact types shared by portable sealed sets and their local admission records."""
 
+# Where each part of a profile sits in its encoded triple, in the transport manifest and in the local receipt.
+pub const PROFILE_IDENTITY_PART: int = 0
+pub const PROFILE_SCHEMA_PART: int = 1
+pub const PROFILE_CODEC_PART: int = 2
+# Where each part of a member entry sits in its encoding, in the transport manifest and in the local receipt.
+pub const ENTRY_KEY_PART: int = 0
+pub const ENTRY_REVISION_PART: int = 1
+pub const ENTRY_VALUE_PART: int = 2
+pub const ENTRY_PAYLOADS_PART: int = 3
+pub const ENTRY_REFERENCES_PART: int = 4
+pub const ENTRY_EXTERNAL_PART: int = 5
+# Where each part of an external reference sits in its encoding, in the transport manifest and in the local receipt.
+pub const EXTERNAL_SET_ROOT_PART: int = 0
+pub const EXTERNAL_KEY_PART: int = 1
+pub const EXTERNAL_REVISION_PART: int = 2
+pub const EXTERNAL_VALUE_PART: int = 3
+
+
 pub model Profile:
     """Exact identity, family schema and codec contracts; the adapter supplies the supported profile."""
 

@@ -26,7 +26,8 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, family_outputs, matching_plan_evaluation, prepare_evaluation, retire_output,
+    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_evaluation,
+    retire_output,
 )
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan, canonical_digest
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
@@ -99,17 +100,7 @@ pub def retire_unfolded(
 
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(rechecked), excluded=folded)
     for output in family_outputs(prior, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(slots))?:
-        fields = output.split("\t")
-        if len(fields) != 6:
-            return Err("plan-module output index returned a malformed record key")
-        key = RecordKey(
-            family=fields[0],
-            identity_profile=fields[1],
-            origin=fields[2],
-            identity=fields[3],
-            facet=fields[4],
-            context=fields[5],
-        )
+        key = decode_record_key(output).map_err((_) => "plan-module output index returned a malformed record key")?
         retire_output(prepared, LOWERING_PROFILE, key)?
     return Ok(None)
 

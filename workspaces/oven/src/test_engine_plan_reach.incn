@@ -5,6 +5,9 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue, parse
+from compiler_graph_records import (
+    KEY_FAMILY_FIELD, KEY_IDENTITY_FIELD, OUTPUT_FAMILY_FIELD, OUTPUT_IDENTITY_FIELD, OUTPUT_SCHEMA_FIELD,
+)
 from engine_protocol_fixtures import stop_engine
 from files import make_directory, write
 from scratch import scratch_directory
@@ -70,10 +73,12 @@ def module_reads(report: JsonValue, names: list[str]) -> Result[int, str]:
             (error) => error.message(),
         )?
         fields = key.split("\t")
-        slot = len(fields) == 7 and fields[0] == "incan.engine.output/2" and fields[2] in [
-            "namespace", "namespace-header", "plan-module",
-        ] and fields[5] in names
-        payload = len(fields) == 6 and fields[0] == "plan-module" and fields[3] in names
+        slot = (
+            len(fields) == 7 and fields[OUTPUT_SCHEMA_FIELD] == "incan.engine.output/2"
+            and fields[OUTPUT_FAMILY_FIELD] in ["namespace", "namespace-header", "plan-module"]
+            and fields[OUTPUT_IDENTITY_FIELD] in names
+        )
+        payload = len(fields) == 6 and fields[KEY_FAMILY_FIELD] == "plan-module" and fields[KEY_IDENTITY_FIELD] in names
         if slot or payload:
             calls += record.require("reads").map_err((error) => error.message())?.expect_int().map_err(
                 (error) => error.message(),

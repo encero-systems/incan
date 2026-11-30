@@ -20,6 +20,24 @@ from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 
 pub const LOWERING_PROFILE: str = "incan.lowering-records/12"
+# Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
+const KEPT_INDEXED_PART: int = 0
+const KEPT_SLOT_PART: int = 1
+const KEPT_OUTPUT_PART: int = 2
+const KEPT_EVALUATION_PART: int = 3
+const KEPT_MODULE_PART: int = 4
+const KEPT_VALUE_DIGEST_PART: int = 5
+const KEPT_NAMESPACE_PART: int = 6
+const KEPT_CERTIFICATE_PART: int = 7
+const KEPT_BOUND_PART: int = 8
+const KEPT_FUNCTIONS_PART: int = 9
+const KEPT_WITNESSED_PART: int = 10
+const KEPT_PROOFS_PART: int = 11
+# Where each part of a kept function sits in its tuple of a recorded plan-module selection.
+const KEPT_FUNCTION_IDENTITY_PART: int = 0
+const KEPT_FUNCTION_SYMBOL_PART: int = 1
+const KEPT_FUNCTION_NAME_PART: int = 2
+const KEPT_FUNCTION_KEY_PART: int = 3
 
 
 pub def plan_reads_changed(changed: Borrowed[list[InputReaders]]) -> Dict[str, list[RecordKey]]:
@@ -249,21 +267,27 @@ pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[
         return Err("a recorded plan-module selection names another origin")
     for row in items(fields[0].value)?:
         parts = tuple_items(row, 12)?
-        bound = match parts[8]:
+        bound = match parts[KEPT_BOUND_PART]:
             Value.Boolean(flag) => flag
             _ => return Err(f"invalid recorded plan-module selection for origin {origin}")
         mut functions: list[SelectedPlanFunction] = []
-        for item in items(parts[9])?:
+        for item in items(parts[KEPT_FUNCTIONS_PART])?:
             named = tuple_items(item, 4)?
-            functions.append(SelectedPlanFunction(identity=text(named[0])?, symbol=text(named[1])?, function=text(named[2])?, key=text(named[3])?))
+            functions.append(SelectedPlanFunction(
+                identity=text(named[KEPT_FUNCTION_IDENTITY_PART])?, symbol=text(named[KEPT_FUNCTION_SYMBOL_PART])?,
+                function=text(named[KEPT_FUNCTION_NAME_PART])?, key=text(named[KEPT_FUNCTION_KEY_PART])?,
+            ))
         mut proofs: Dict[str, str] = {}
-        for item in items(parts[11])?:
+        for item in items(parts[KEPT_PROOFS_PART])?:
             pair = tuple_items(item, 2)?
             proofs[text(pair[0])?] = text(pair[1])?
         entry = SelectedPlanModule(
-            indexed=text(parts[0])?, slot=text(parts[1])?, output=text(parts[2])?, evaluation=text(parts[3])?,
-            module=text(parts[4])?, value_digest=text(parts[5])?, namespace=number(parts[6])?, certificate=text(parts[7])?,
-            bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[10])?], proofs=proofs,
+            indexed=text(parts[KEPT_INDEXED_PART])?, slot=text(parts[KEPT_SLOT_PART])?,
+            output=text(parts[KEPT_OUTPUT_PART])?, evaluation=text(parts[KEPT_EVALUATION_PART])?,
+            module=text(parts[KEPT_MODULE_PART])?, value_digest=text(parts[KEPT_VALUE_DIGEST_PART])?,
+            namespace=number(parts[KEPT_NAMESPACE_PART])?, certificate=text(parts[KEPT_CERTIFICATE_PART])?,
+            bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[KEPT_WITNESSED_PART])?],
+            proofs=proofs,
         )
         if entry.indexed in kept:
             return Err("a recorded plan-module selection names one slot twice")

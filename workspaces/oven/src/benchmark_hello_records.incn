@@ -14,8 +14,28 @@ from files import parse_json, read, read_json, write
 from home_paths import TOOLCHAIN
 from json_fields import array_value, required_items, required_text, string_value
 from observation import file_digest
+from sealed_set import (
+    MANIFEST_ENTRIES_PART,
+    MANIFEST_FORMAT_PART,
+    MANIFEST_OBJECTS_PART,
+    MANIFEST_ORIGIN_PART,
+    MANIFEST_PRODUCER_PART,
+    MANIFEST_PROFILE_PART,
+)
+from sealed_set_types import ENTRY_KEY_PART, ENTRY_REVISION_PART, ENTRY_VALUE_PART
 from unit_transport import descriptor_path, read_unit_document
 from toolchain import located
+
+# The lines of the measured build's `identity.txt`, as the module-edit benchmark writes them, that name the digests of
+# the measured Oven, its compiler driver and the toolchain manifest.
+const OVEN_DIGEST_LINE: int = 2
+const DRIVER_DIGEST_LINE: int = 4
+const MANIFEST_DIGEST_LINE: int = 5
+# An installed compiler record's key is `loaf/PROFILE/NAME/FAMILY/ORDINAL/SELECTOR`; its facet leaves the ordinal out.
+const KEY_ORDINAL_PART: int = 4
+const KEY_SELECTOR_PART: int = 5
+# The column of a native plan report's `plan\tfunctions` line that counts the emitted functions.
+const PLAN_FUNCTIONS_COLUMN: int = 2
 
 
 model Selection:
@@ -72,7 +92,12 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
     toolchain = home.joinpath("toolchains").joinpath(TOOLCHAIN)
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     provenance = read(hello.parent().joinpath("identity.txt"))?.split("\n")
-    if len(provenance) < 6 or provenance[2] != file_digest(oven)? or provenance[4] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))? or provenance[5] != file_digest(toolchain.joinpath("toolchain.json"))?:
+    if (
+        len(provenance) < 6
+        or provenance[OVEN_DIGEST_LINE] != file_digest(oven)?
+        or provenance[DRIVER_DIGEST_LINE] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?
+        or provenance[MANIFEST_DIGEST_LINE] != file_digest(toolchain.joinpath("toolchain.json"))?
+    ):
         return Err("candidate client, compiler or toolchain pin differs from the measured build")
     selected = sealed_selection(toolchain, manifest)?
     trace = output.joinpath("dependency-trace")
@@ -81,7 +106,7 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
     if file_digest(source)? != read(hello.joinpath("cold.source.sha256"))?.strip():
         return Err("hello source differs from the measured input")
     inspector = home.joinpath("bin/oven")
-    if file_digest(inspector)? != provenance[2]:
+    if file_digest(inspector)? != provenance[OVEN_DIGEST_LINE]:
         return Err("installed Oven operational surface differs from the measured client")
     executed = Command.new(inspector.0).args(["inspect", "dependencies", source.0, "--profile", "release"])
         .env("INCAN_HOME", home.0).env("INCAN_ENGINE_TRACE", trace.0)
@@ -112,14 +137,19 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
     if hexlify(sha256.digest(encoded)) != directory_digest:
         return Err("installed directory differs from the measured toolchain pin")
     table = array_value(parse_json(str(RustString.from_utf8(encoded).map_err((error) => str(error))?))?)?
-    if len(table) != 10 or string_value(table[0])? != "incan.sealed-set/2":
+    if len(table) != 10 or string_value(table[MANIFEST_FORMAT_PART])? != "incan.sealed-set/2":
         return Err("unrecognized installed directory format")
     expected = compiler_record_profile()
-    profile = [string_value(field)? for field in array_value(table[1])?]
-    if profile != [expected.identity, expected.schema, expected.codec] or string_value(table[2])? != "installed-toolchain" or string_value(table[3])? != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?:
+    profile = [string_value(field)? for field in array_value(table[MANIFEST_PROFILE_PART])?]
+    if (
+        profile != [expected.identity, expected.schema, expected.codec]
+        or string_value(table[MANIFEST_ORIGIN_PART])? != "installed-toolchain"
+        or string_value(table[MANIFEST_PRODUCER_PART])?
+        != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?
+    ):
         return Err("sealed set has an unrelated profile, origin or compiler producer")
     mut sizes: Dict[str, int] = {}
-    for item in array_value(table[8])?:
+    for item in array_value(table[MANIFEST_OBJECTS_PART])?:
         pair = array_value(item)?
         digest = string_value(pair[0])?
         size = pair[1].expect_int().map_err((error) => error.message())?
@@ -132,15 +162,18 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
         if top == "":
             return Err("empty installed record directory root")
     mut selected = Selection(directory_digest=directory_digest, directory_bytes=directory_bytes, directory_root=top)
-    for item in array_value(table[5])?:
+    for item in array_value(table[MANIFEST_ENTRIES_PART])?:
         entry = array_value(item)?
-        key = string_value(entry[0])?
-        value = string_value(entry[2])?
+        key = string_value(entry[ENTRY_KEY_PART])?
+        value = string_value(entry[ENTRY_VALUE_PART])?
         parts = key.split("/")
-        if len(parts) != 6 or parts[0] != "loaf" or key in selected.lengths or value not in sizes or value != string_value(entry[1])?:
+        if (
+            len(parts) != 6 or parts[0] != "loaf" or key in selected.lengths or value not in sizes
+            or value != string_value(entry[ENTRY_REVISION_PART])?
+        ):
             return Err(f"unrecognized installed compiler record {key}")
         selected.lengths[key] = sizes[value]
-        selector = "/".join(parts[:4]) + "/" + parts[5]
+        selector = "/".join(parts[:KEY_ORDINAL_PART]) + "/" + parts[KEY_SELECTOR_PART]
         selected.facets[selector] = selected.facets.get(selector, []) + [key]
     return Ok(selected)
 
@@ -319,7 +352,7 @@ model Census:
                 for line in plan.split("\n"):
                     fields = line.split("\t")
                     if line.startswith("plan\tfunctions\t") and len(fields) >= 3:
-                        reported = fields[2]
+                        reported = fields[PLAN_FUNCTIONS_COLUMN]
                     if line.startswith("plan-function\t") and len(fields) >= 4:
                         count += 1
                         function = fields[len(fields) - 2] + "\t" + fields[len(fields) - 1]

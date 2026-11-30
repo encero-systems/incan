@@ -7,6 +7,10 @@ from std.json import parse
 from corpus import load
 from row_writer_cases import run_writers
 
+# Where each operand sits on the command line `comic-row-writer MANIFEST INLINE_DESCRIPTIONS`.
+const MANIFEST_ARGUMENT: int = 1
+const DESCRIPTIONS_ARGUMENT: int = 2
+
 
 def run(manifest: str, descriptions: str) -> Result[i32, str]:
     """Read the neutral pinned corpus and explicit inline writer inputs, then report every comparison."""
@@ -24,7 +28,7 @@ def main() -> None:
     if len(arguments) != 3:
         println("usage: comic-row-writer MANIFEST INLINE_DESCRIPTIONS")
         exit(2)
-    match run(arguments[1], arguments[2]):
+    match run(arguments[MANIFEST_ARGUMENT], arguments[DESCRIPTIONS_ARGUMENT]):
         Ok(code) => exit(code)
         Err(error) =>
             println("FAILED: " + error)
