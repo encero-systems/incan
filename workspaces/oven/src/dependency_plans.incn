@@ -5,6 +5,7 @@ planned text must read back as planned.
 """
 
 from std.toml import TomlValue
+from git_sources import REVISION_KEYS
 from loaf_identity import crate_name, refuse_capitals, validate_loaf_identity
 from registry_units import RegistryUnit
 from semver_req import (
@@ -440,13 +441,22 @@ pub def plan_remove(name: str, text: str, manifest: str) -> Result[ManifestChang
 def entry_line(key: str, entry: Dict[str, TomlValue]) -> str:
     """
     `KEY: NAME REQUIREMENT` for a registry entry, `KEY: provider NAME REQUIREMENT` for a provider requirement (RFC
-    117), and `KEY: path DIR` for a local one, after its Loaf name when it has one.
+    117), and `KEY: path DIR` for a local one, after its Loaf name when it has one. A Git entry is `KEY: git URL KIND
+    REVISION`, then `, Loaf NAME` when it names its Loaf.
     """
     mut loaf = ""
     if "loaf" in entry:
         loaf = entry["loaf"].as_str().unwrap_or("")
     elif "provider" in entry:
         loaf = "provider " + entry["provider"].as_str().unwrap_or("")
+    if "git" in entry:
+        mut source = "git " + entry["git"].as_str().unwrap_or("")
+        for kind in REVISION_KEYS:
+            if kind in entry:
+                source += f" {kind} {entry[kind].as_str().unwrap_or("")}"
+        if loaf == "":
+            return f"{key}: {source}"
+        return f"{key}: {source}, Loaf {loaf}"
     if "path" in entry:
         path = entry["path"].as_str().unwrap_or("")
         if loaf == "":

@@ -901,7 +901,9 @@ def toolchain_roots(toolchain: Toolchain) -> list[str]:
 def declarations_of(manifest: str, content: bytes) -> Declarations:
     """
     What a manifest's admitted bytes lead capture to: the lock, the vocabulary entry, the contract models and C headers
-    it declares, and its source root. A manifest that does not parse declares nothing; planning reports why.
+    it declares, its source root and its path dependencies. A manifest that does not parse declares nothing; planning
+    reports why. A Git dependency declares no editable input: its tree is extracted once per pinned commit and checked
+    against the lock's digest, and the lock that pins it is captured.
     """
     root = Path(manifest).parent()
     match parse_document(content, manifest):
@@ -923,7 +925,11 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut rust_source_root = ""
             if let Some(declared_root) = document.rust_source_root:
                 rust_source_root = declared_root
-            dependencies = [dependency_root(root, dependency.path) for dependency in intent.dependencies if not dependency.rust_facet]
+            dependencies = [
+                dependency_root(root, dependency.path)
+                for dependency in intent.dependencies
+                if not dependency.rust_facet and dependency.git is None
+            ]
             mut scripts = sorted(unique([value for value in intent.scripts.values()]))
             if len(scripts) < 2:
                 scripts = []
