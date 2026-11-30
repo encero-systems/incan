@@ -28,6 +28,12 @@ pub model ViewSelection:
     pub snapshot: bytes = b""
     pub legacy: bool = false
 
+    pub def recorded_layout(self) -> Option[str]:
+        """The frozen library layout this view selects, or `None` for a project view, which stores an empty layout."""
+        if self.layout == "":
+            return None
+        return Some(self.layout)
+
 
 def view_description() -> Description:
     """Encode the immutable generation separately from the selected unit identity."""

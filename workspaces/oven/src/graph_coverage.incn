@@ -5,6 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue, parse
 from std.primitives import decode_utf8
+from pub::incan_platform.path_components import has_unnamed_component
 from graph_queries import nested, text
 from unit_freshness import fingerprint
 
@@ -65,8 +66,7 @@ def coverage_rows(rows: list[JsonValue]) -> Result[Dict[str, CoverageCounts], st
     mut measured: Dict[str, CoverageCounts] = {}
     for row in rows:
         path = text(row, "path")
-        components = path.split("/")
-        invalid_component = "" in components or "." in components or ".." in components
+        invalid_component = has_unnamed_component(path)
         drive_qualified = (
             len(path) >= 2 and path[1:2] == ":" and path[0:1].lower() in "abcdefghijklmnopqrstuvwxyz"
         )

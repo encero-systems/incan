@@ -5,6 +5,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
+from pub::incan_platform.path_components import names_no_entry
 from files import make_directory
 from intake import read_project
 from lock_format import OvenLock, lock_text, published_lock, read_lock, read_lock_text
@@ -92,7 +93,7 @@ def validate_member(relative: str) -> Result[None, str]:
     if relative == "" or relative.startswith("/") or "\\" in relative:
         return Err(f"invalid source-Loaf member `{relative}`")
     for part in relative.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err(f"invalid source-Loaf member `{relative}`")
     return Ok(None)
 

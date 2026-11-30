@@ -66,17 +66,20 @@ pub trait Callable2[A, B, R]:
     Example:
 
     ```incan
-    model BinaryOp with Callable2[int, int, int]:
-        op_name: str
-        
-        def __call__(self, a: int, b: int) -> int:
-            match self.op_name:
-                "add" => return a + b
-                "mul" => return a * b
-                _ => return 0
+    enum Operation:
+        Add
+        Mul
 
-    add_op = BinaryOp(op_name="add")
-    mul_op = BinaryOp(op_name="mul")
+    model BinaryOp with Callable2[int, int, int]:
+        operation: Operation
+
+        def __call__(self, a: int, b: int) -> int:
+            match self.operation:
+                Operation.Add => return a + b
+                Operation.Mul => return a * b
+
+    add_op = BinaryOp(operation=Operation.Add)
+    mul_op = BinaryOp(operation=Operation.Mul)
 
     println(add_op(3, 4))  # 7
     println(mul_op(3, 4))  # 12

@@ -9,6 +9,7 @@ from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from crate.durability import sync_ordered
+from crate.path_components import names_no_entry
 from crate.store import claim, sync_durable
 from crate.store.bytes import append_bytes
 from crate.store.disk import root as disk_root
@@ -118,7 +119,7 @@ pub def retained_runtime(
     if path.name() != digest or physical(generation)?.value != generation:
         return Err("retained Rust generation is not in its canonical content-named directory")
     for part in member.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err("retained Rust member must be a normalized relative path")
     root = path.join(member).value
     if physical(root)?.value != root:

@@ -141,7 +141,7 @@ pub def compile_prepared_unit_completion(
     if let Some(path) = library_checked_output:
         if unit.kind != "library" or graph_body_records is not None:
             return Err("library checked output requires an ordinary library compiler request")
-        if not toolchain.supports_library_checked_local or unit.library_publication == "":
+        if not toolchain.supports_library_checked_local or unit.publication_profile() is None:
             return Err("library checked output requires the selected library publication profile")
         if path.exists() or checker_record_report_path(path).exists():
             return Err("library checked output requires a fresh request-owned path")

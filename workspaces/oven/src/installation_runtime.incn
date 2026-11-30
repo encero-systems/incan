@@ -11,6 +11,7 @@ from pub::incan_platform.directory_retention import (
 )
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
 from frozen_inputs import Document
 from home_paths import home
 from json_fields import required_text
@@ -143,7 +144,7 @@ def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str
         if character not in "0123456789abcdef":
             return Err(f"{document.path}: invalid retained Rust runtime digest")
     for part in member.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err(f"{document.path}: invalid retained Rust runtime member")
     if not root.endswith(f"/{digest}/{member}"):
         return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")

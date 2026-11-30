@@ -7,6 +7,7 @@ from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
+from pub::incan_platform.path_components import names_no_entry
 from observation import file_digest
 from rust_link_records import LinkArgument, LinkRecord
 
@@ -175,7 +176,7 @@ def safe_owner_path(relative: str) -> Result[None, str]:
     if relative == ".":
         return Ok(None)
     for part in relative.split("/"):
-        if part in ["", ".", ".."] or not inventory_text(part):
+        if names_no_entry(part) or not inventory_text(part):
             return Err(f"{relative}: expected a portable compiler owner path")
     return Ok(None)
 

@@ -419,10 +419,10 @@ pub trait FallibleIterator[T, E]:
         """
         mut items: list[T] = []
         while true:
-            match self.__next__():
-                Ok(Some(item)) => items.append(item)
-                Ok(None) => return Ok(items)
-                Err(error) => return Err(error)
+            polled: Result[Option[T], E] = self.__next__()
+            match polled?:
+                Some(item) => items.append(item)
+                None => return Ok(items)
 
     def fold[U with Clone, Folder with (Clone, Callable2[U, T, U])](mut self, init: U, f: Folder) -> Result[U, E]:
         """
@@ -433,11 +433,11 @@ pub trait FallibleIterator[T, E]:
         """
         mut acc = init
         while true:
-            match self.__next__():
-                Ok(Some(item)) =>
+            polled: Result[Option[T], E] = self.__next__()
+            match polled?:
+                Some(item) =>
                     acc = f(acc, item)
-                Ok(None) => return Ok(acc)
-                Err(error) => return Err(error)
+                None => return Ok(acc)
 
 pub trait Sum[T]:
     """
@@ -504,12 +504,11 @@ pub model MapFallibleIterator[
         """
         Pull one source item and return its mapped value, exhaustion, or error.
         """
-        match self.source.__next__():
-            Ok(Some(item)) =>
+        match self.source.__next__()?:
+            Some(item) =>
                 map_item = self.f
                 return Ok(Some(map_item(item)))
-            Ok(None) => return Ok(None)
-            Err(error) => return Err(error)
+            None => return Ok(None)
 
 
 pub model FilterFallibleIterator[
@@ -533,13 +532,12 @@ pub model FilterFallibleIterator[
         Return the next accepted item, ordinary exhaustion, or source error.
         """
         while true:
-            match self.source.__next__():
-                Ok(Some(item)) =>
+            match self.source.__next__()?:
+                Some(item) =>
                     predicate = self.f
                     if predicate(item):
                         return Ok(Some(item))
-                Ok(None) => return Ok(None)
-                Err(error) => return Err(error)
+                None => return Ok(None)
 
 
 pub model FlatMapFallibleIterator[
@@ -571,13 +569,12 @@ pub model FlatMapFallibleIterator[
                 item = self.current[self.index]
                 self.index += 1
                 return Ok(Some(item))
-            match self.source.__next__():
-                Ok(Some(item)) =>
+            match self.source.__next__()?:
+                Some(item) =>
                     expand = self.f
                     self.current = expand(item)
                     self.index = 0
-                Ok(None) => return Ok(None)
-                Err(error) => return Err(error)
+                None => return Ok(None)
 
 
 pub model TakeFallibleIterator[T, E, Source with FallibleIterator[T, E]] with FallibleIterator[T, E]:
@@ -598,12 +595,11 @@ pub model TakeFallibleIterator[T, E, Source with FallibleIterator[T, E]] with Fa
         """
         if self.remaining <= 0:
             return Ok(None)
-        match self.source.__next__():
-            Ok(Some(item)) =>
+        match self.source.__next__()?:
+            Some(item) =>
                 self.remaining -= 1
                 return Ok(Some(item))
-            Ok(None) => return Ok(None)
-            Err(error) => return Err(error)
+            None => return Ok(None)
 
 
 pub model InspectFallibleIterator[
@@ -626,13 +622,12 @@ pub model InspectFallibleIterator[
         """
         Observe and return one successful item, or forward exhaustion or error.
         """
-        match self.source.__next__():
-            Ok(Some(item)) =>
+        match self.source.__next__()?:
+            Some(item) =>
                 observe = self.f
                 observe(item)
                 return Ok(Some(item))
-            Ok(None) => return Ok(None)
-            Err(error) => return Err(error)
+            None => return Ok(None)
 
 
 pub model MapErrFallibleIterator[

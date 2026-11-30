@@ -5,6 +5,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
 from closure_sources import StagedSource
 from files import json_text, make_directory
 from observation import file_digest
@@ -178,6 +179,6 @@ def physical(path: Path, directory: bool) -> Result[Path, str]:
 def safe_relative(path: str) -> Result[None, str]:
     """Require a canonical relative name before any filesystem lookup."""
     for part in path.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err(f"{path}: expected a relative generated input path")
     return Ok(None)

@@ -46,14 +46,12 @@ pub model _OrdinalTextKey with OrdinalKey:
         """Return the primitive payload of a successfully decoded source adapter.
 
         1. Decode through the same source-owned OrdinalKey implementation.
-        2. Project its primitive payload or propagate its structured error.
+        2. Project its primitive payload.
         """
-        # 1. Decode through the source-owned key implementation.
-        decoded = _OrdinalTextKey.from_ordinal_bytes(data)
-        # 2. Project its primitive payload or propagate the structured error.
-        match decoded:
-            Ok(key) => return Ok(key.value)
-            Err(error) => return Err(error)
+        # 1. Decode through the source-owned key implementation, propagating its structured error.
+        key = _OrdinalTextKey.from_ordinal_bytes(data)?
+        # 2. Project its primitive payload.
+        return Ok(key.value)
 
     def ordinal_bytes(self) -> bytes:
         """Encode exactly the receiver's UTF-8 bytes.

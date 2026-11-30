@@ -8,6 +8,14 @@ from check_support import read, repository_root
 
 const PREFIX: str = "incan.graph.executable/1/"
 const HEADER: str = "// Generated from the Incan executable shapes by scripts/generate_executable_projection.incn."
+# The invocation-only fields each native projection initializes explicitly, by model name.
+const OMITTED_FIELDS: FrozenDict[str, str] = {
+    "Body": "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes",
+    "BodyIrModule": "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables",
+    "EnumDeclaration": "linked_layout_witness",
+    "LoafCallable": "declaration_frame",
+    "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
+}
 
 
 def label_id(name: str) -> str:
@@ -49,29 +57,17 @@ def fields(line: str) -> Result[list[str], str]:
     return Ok(output)
 
 
-def omitted_fields(name: str) -> str:
-    """Name the invocation-only fields explicitly initialized by each native projection."""
-    match name:
-        "Body" => return "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes"
-        "BodyIrModule" => return "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables"
-        "EnumDeclaration" => return "linked_layout_witness"
-        "LoafCallable" => return "declaration_frame"
-        "NominalDeclaration" => return "linked_layout_witness, owned_callable_fields"
-        _ => return ""
-
-
 def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
     """Bind every persisted model field and explicitly initialize excluded native state."""
     if name in ["LocalId", "ScopeId"]:
         if len(members) != 1 or not members[0].startswith("arg0: "):
             return Err("executable tuple wrapper requires one field: " + name)
         return Ok([f"tuple_record!({name}, {members[0][6:]});", ""])
-    defaults = omitted_fields(name)
     mut prefix = "model! { "
     mut suffix = "} }"
-    if defaults != "":
+    if OMITTED_FIELDS.contains_key(name):
         prefix = "model_with_omissions! { "
-        suffix = "} default [" + defaults + "] }"
+        suffix = "} default [" + OMITTED_FIELDS[name] + "] }"
     mut result = [prefix + name + " {"]
     for member in members:
         result.append("    " + member + ",")

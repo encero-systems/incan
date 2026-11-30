@@ -1,6 +1,7 @@
 """Decode publisher link records before resolving their authenticated owners or running a compiler."""
 
 from std.toml import TomlValue
+from pub::incan_platform.path_components import names_no_entry
 from cfg_predicate import parse_selector
 from rust_fact_values import OutFile, fact_digest
 from toml_fields import optional_strings, required_string
@@ -235,7 +236,7 @@ def read_arguments(values: list[TomlValue]) -> Result[list[LinkArgument], str]:
 def valid_path(path: str) -> bool:
     """Whether a path has no empty, `.` or `..` components."""
     for part in path.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return false
     return true
 

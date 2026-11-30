@@ -138,7 +138,7 @@ pub model Writer:
     @staticmethod
     pub def open(destination: str) -> Result[Writer, TraceError]:
         """Open a bounded native buffer once; ownership stays behind the typed writer API."""
-        if destination == "" or destination == "-":
+        if names_no_file(destination):
             return Err(TraceError.Channel)
         mut options = OpenOptions.new()
         options.create(true).append(true)
@@ -476,6 +476,11 @@ def bounded(value: Borrowed[str]) -> bool:
     return int(value.len()) <= MAX_TEXT
 
 
+def names_no_file(destination: str) -> bool:
+    """Whether a trace destination names no file: empty, or `-`, a console stream that no channel writes to."""
+    return destination in ["", "-"]
+
+
 pub def record(destination: str, span: Borrowed[EngineSpan]) -> Result[None, TraceError]:
     """Append one complete schema record to a file; no schema output can select a console stream."""
     if destination == "":
@@ -487,7 +492,7 @@ pub def record(destination: str, span: Borrowed[EngineSpan]) -> Result[None, Tra
 
 pub def append(destination: str, text: Borrowed[str]) -> Result[None, TraceError]:
     """Queue one bounded record on a retained channel; callers flush at their process lifecycle boundary."""
-    if destination == "" or destination == "-":
+    if names_no_file(destination):
         return Err(TraceError.Channel)
     if len(text) > MAX_RECORD:
         return Err(TraceError.RecordBound)

@@ -104,13 +104,10 @@ def _write_all(_context: StoreContextRef, path: str, data: bytes) -> Result[None
 
 def _children(_context: StoreContextRef, path: str) -> Result[list[str], str]:
     """Return direct disk children in host iteration order."""
-    match _path(path).children():
-        Err(error) => return Err(error)
-        Ok(children) =>
-            mut values: list[str] = []
-            for child in children:
-                values.append(child.value)
-            return Ok(values)
+    mut values: list[str] = []
+    for child in _path(path).children()?:
+        values.append(child.value)
+    return Ok(values)
 
 
 def _length(_context: StoreContextRef, path: str) -> Result[int, str]:
@@ -192,10 +189,9 @@ def _lock_exclusive(_context: StoreContextRef, path: str) -> Result[LockGuard, s
 
 def _try_lock_exclusive(_context: StoreContextRef, path: str) -> Result[Option[LockGuard], str]:
     """Try to acquire an exclusive operating-system lock guard."""
-    match try_exclusive(_path(path)):
-        Err(error) => return Err(error)
-        Ok(None) => return Ok(None)
-        Ok(Some(guard)) => return Ok(Some(guard.placement_guard()))
+    match try_exclusive(_path(path))?:
+        None => return Ok(None)
+        Some(guard) => return Ok(Some(guard.placement_guard()))
 
 
 def _digest(_context: StoreContextRef, path: str, algorithm: str) -> Result[bytes, str]:

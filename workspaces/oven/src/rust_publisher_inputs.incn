@@ -41,7 +41,7 @@ pub def publisher_arguments(arguments: list[str], selected: PublisherRustInputs)
         parent = archive.path.parent()
         match read_view(parent)?:
             Some(marker) =>
-                if marker.identity != archive.unit or marker.layout == "":
+                if marker.identity != archive.unit or marker.recorded_layout() is None:
                     return Err(f"{archive.path.0}: publisher archive names another Bakery layout")
             None => return Err(f"{archive.path.0}: publisher archive has no retained Bakery view")
         if parent.0 not in directories:

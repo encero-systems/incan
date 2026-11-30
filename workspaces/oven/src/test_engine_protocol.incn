@@ -474,9 +474,7 @@ def check_worker_residency_case(inject_failure: bool) -> Result[None, str]:
                     Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
                     Ok(_) => return Err(cleanup)
             Ok(_) => pass
-    match checked:
-        Err(error) => return Err(error)
-        Ok(_) => pass
+    checked?
     check_frozen_installation_reads(root.joinpath("jec"))?
     # Stop acknowledges that the resident service drained its buffered observations.
     lines = observed_lines(root.joinpath("observations"))?

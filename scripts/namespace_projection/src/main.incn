@@ -13,6 +13,19 @@ from std.primitives.crumb.values import Metadata
 const HEADER: str = "// Generated from internal_models/namespace_schema.incn by scripts/generate_namespace_projection.incn."
 const NAMESPACE: str = "checked_namespace."
 const PREFIX: str = "incan.compiler.checked-namespace/7/"
+# The native type parameters of the checked-namespace types that carry references, by type name.
+const SCOPED_TYPES: FrozenDict[str, str] = {
+    "AccessMode": "AccessMode<TypeRef>",
+    "OwnershipContract": "OwnershipContract<TypeRef, CanonicalIdentityExport>",
+    "ResultDependency": "ResultDependency<CanonicalIdentityExport>",
+}
+
+
+enum ProjectedKind(str):
+    """The two shapes a checked-namespace description can declare, as its `kind` metadata spells them."""
+
+    Record = "Record"
+    Enum = "Enum"
 
 
 def main() -> Result[None, str]:
@@ -59,10 +72,10 @@ class ProjectionRenderer:
             return Err("repeated checked-namespace selector: " + key)
         self._selected.add(key)
         kind = self.text_property(metadata, "kind")?
-        match kind:
-            "Record" => return self.record(name, metadata)
-            "Enum" => return self.variants(name, metadata)
-            _ => return Err("unexpected checked-namespace kind: " + kind)
+        match ProjectedKind.from_value(kind):
+            Some(ProjectedKind.Record) => return self.record(name, metadata)
+            Some(ProjectedKind.Enum) => return self.variants(name, metadata)
+            None => return Err("unexpected checked-namespace kind: " + kind)
 
     def record(mut self, name: str, metadata: Metadata) -> Result[list[str], str]:
         """Render named fields or the single unnamed scope discriminant value."""
@@ -137,11 +150,9 @@ def label_id(name: str) -> str:
 
 def scoped_type(name: str) -> str:
     """Supply native type parameters for checked-namespace types that carry references."""
-    match name:
-        "AccessMode" => return "AccessMode<TypeRef>"
-        "OwnershipContract" => return "OwnershipContract<TypeRef, CanonicalIdentityExport>"
-        "ResultDependency" => return "ResultDependency<CanonicalIdentityExport>"
-        _ => return name
+    if SCOPED_TYPES.contains_key(name):
+        return SCOPED_TYPES[name]
+    return name
 
 
 def payload_suffix(payload: list[str]) -> Result[str, str]:

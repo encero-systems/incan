@@ -1,6 +1,7 @@
 """Decode and select the producer's exact bound Rust fact without executing publisher work."""
 
 from std.toml import TomlValue
+from pub::incan_platform.path_components import names_no_entry
 from rust_fact_values import RecordedOutFile, fact_digest
 from rust_link_records import LinkRecord, read_links, refuse_tool_out
 from toml_fields import required_string, optional_strings
@@ -173,7 +174,7 @@ def portable_out_path(path: str) -> bool:
     if path == ".":
         return true
     for part in path.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return false
     return true
 

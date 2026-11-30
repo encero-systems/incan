@@ -4,6 +4,7 @@ from rust::std::fs import copy as copy_file
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.path_components import names_no_entry
 from closure_installed import verify_bootstrap_payload
 from closure_compile import (
     CLOSURE_DOCUMENT, ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
@@ -53,7 +54,7 @@ pub def publish_closure_result(
     refused = refused_rows(completed)
     requested = Path(inputs.options.out).absolute().map_err((error) => error.message())?
     name = requested.name()
-    if name in ["", ".", ".."]:
+    if names_no_entry(name):
         return Err(f"{inputs.options.out}: expected a new closure output directory")
     parent = requested.parent()
     make_directory(parent)?
@@ -225,7 +226,7 @@ def write_verified_json(path: Path, document: JsonValue) -> Result[None, str]:
 
 def plain_name(name: str) -> bool:
     """Whether a name is one portable path component of letters, digits, `-`, `_` and `.`."""
-    if name in ["", ".", ".."]:
+    if names_no_entry(name):
         return false
     for character in name:
         if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.":

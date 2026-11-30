@@ -6,6 +6,7 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
 from files import parse_json, read
 from lock_format import LockLoaf, OvenLock, read_lock_text
 from observation import file_digest
@@ -341,7 +342,7 @@ def copy_bytes(source: Path, destination: Path) -> Result[None, str]:
 
 def safe_component(value: str) -> bool:
     """Whether a value is one portable path component of letters, digits, `-`, `_`, `.` and `+`."""
-    if value in ["", ".", ".."]:
+    if names_no_entry(value):
         return false
     for character in value:
         if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+":

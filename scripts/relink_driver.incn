@@ -16,6 +16,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from pub::incan_platform.path_components import has_unnamed_component
 from check_support import write_stderr
 from native_build import (
     NativeContext,
@@ -427,8 +428,7 @@ def compiler_registry_path(path: str, base: str) -> str:
     prefix = registry + "/"
     if installed.startswith(prefix):
         suffix = installed[len(prefix):]
-        components = suffix.split("/")
-        if "" not in components and "." not in components and ".." not in components:
+        if not has_unnamed_component(suffix):
             return "registry/" + suffix
     return installed
 

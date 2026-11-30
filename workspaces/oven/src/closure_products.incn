@@ -79,7 +79,7 @@ def selected_layout(directory: Path, store: Path) -> Result[ViewSelection, str]:
         Some(found) => found
         None => return Err(f"{directory.0}: native result has no finished library view")
     physical = store.resolve().map_err((error) => error.message())?
-    if value.layout == "" or directory.0 != physical.joinpath("libraries").joinpath(value.layout).0:
+    if value.recorded_layout() is None or directory.0 != physical.joinpath("libraries").joinpath(value.layout).0:
         return Err(f"{directory.0}: native result is outside the selected library layout")
     return Ok(value)
 

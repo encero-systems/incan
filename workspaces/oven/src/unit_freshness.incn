@@ -552,12 +552,12 @@ pub def unit_key_with(
     if native:
         replay = assembled(compiler, described, source_contents(unit, project, graph, false)?, artifacts)?.digest
     mut descriptor = fingerprint([json_text(unit.to_json())?])?
-    if unit.kind == "library" and unit.library_publication != "":
-        # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
-        publication = unit.library_publication
-        key.digest = "sha256:" + fingerprint([key.digest, publication])?
-        key.parts.append(f"library-publication {publication}")
-        descriptor = fingerprint([descriptor, publication])?
+    if let Some(profile) = unit.publication_profile():
+        if unit.kind == "library":
+            # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
+            key.digest = "sha256:" + fingerprint([key.digest, profile])?
+            key.parts.append(f"library-publication {profile}")
+            descriptor = fingerprint([descriptor, profile])?
     return Ok(
         Key(
             digest=key.digest,

@@ -49,6 +49,7 @@ from engine_overlay import (
 )
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_components import names_no_entry
 
 # The schema of the document an overlay request answers with.
 const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/1"
@@ -156,7 +157,7 @@ def answer_overlay(
             relative = path[len(prefix):]
             mut editable = path.endswith(".incn")
             for part in relative.split("/"):
-                if part in ["", ".", ".."]:
+                if names_no_entry(part):
                     return Err(f"an editor buffer needs a canonical source path: {path}")
                 if part.startswith(".") or part == "target":
                     editable = false

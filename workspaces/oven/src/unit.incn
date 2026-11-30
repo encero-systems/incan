@@ -20,6 +20,7 @@ from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
@@ -139,6 +140,12 @@ pub model UnitDescription:
     pub manifests: ManifestReader = ManifestReader()
     # Preparation retains the selected compiler generation; it is never serialized as a compiler input field.
     pub selected_toolchain: Option[Toolchain] = None
+
+    pub def publication_profile(self) -> Option[str]:
+        """The output contract an ordinary library publishes, or `None` where the stored field is empty."""
+        if self.library_publication == "":
+            return None
+        return Some(self.library_publication)
 
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
@@ -282,8 +289,8 @@ pub def manifest_candidates(source: Path) -> list[Path]:
         parent = directory.parent()
         if parent.0 == directory.0:
             return candidates
-        if parent.0 in ["", "."]:
-            if directory.0 not in ["", "."] and not directory.0.startswith("/"):
+        if names_current_directory(parent.0):
+            if not names_current_directory(directory.0) and not directory.0.startswith("/"):
                 candidates.append(Path("./loaf.toml"))
             return candidates
         directory = parent

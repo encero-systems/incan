@@ -12,6 +12,7 @@ from std.fs import Path
 from observation import FileMetadata, SETTLE_SECONDS, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
+from pub::incan_platform.path_components import names_current_directory
 from intake import ManifestReader, entry_source
 from unit_freshness import fingerprint
 
@@ -130,7 +131,7 @@ pub def mirror_into(
         if path in state.files:
             state.files[path] = None
         mut parent = Path(path).parent()
-        while parent.0 not in ["", "."] and parent.0 not in virtual_directories:
+        while not names_current_directory(parent.0) and parent.0 not in virtual_directories:
             virtual_directories.add(parent.0)
             parent = parent.parent()
     mut written = mirror_directory(state, program, overlay, "", buffers)?

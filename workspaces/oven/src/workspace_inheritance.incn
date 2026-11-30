@@ -8,6 +8,7 @@ the member, so the shared entry is spelled once for every member. A member's env
 from std import toml
 from std.fs import Path
 from std.toml import TomlValue
+from pub::incan_platform.path_components import names_current_directory
 from files import read
 from manifest_errors import IntakeError, IntakeErrorKind
 
@@ -164,7 +165,7 @@ def parts(path: str) -> list[str]:
     """An absolute path's components with `.` and `..` resolved lexically."""
     mut found: list[str] = []
     for part in path.split("/"):
-        if part == "" or part == ".":
+        if names_current_directory(part):
             continue
         if part == "..":
             if len(found) > 0:

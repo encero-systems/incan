@@ -48,13 +48,20 @@ pub def unit_ledger(project_root: str, name: str) -> Path:
     return Path(project_root).joinpath("target").joinpath("incan").joinpath("observations").joinpath(f"{name}.crumb")
 
 
+pub def configured_stdlib() -> Option[str]:
+    """The editable standard-library root that `INCAN_STDLIB` selects, or `None` when it is unset or empty."""
+    configured = get_or("INCAN_STDLIB", "")
+    if configured == "":
+        return None
+    return Some(configured)
+
+
 pub def standard_library_dir() -> Result[Path, str]:
     """
     The toolchain's standard-library directory: `INCAN_STDLIB` when set, else the standard sources the installed
     toolchain ships in its `stdlib` directory.
     """
-    configured = get_or("INCAN_STDLIB", "")
-    if configured != "":
+    if let Some(configured) = configured_stdlib():
         return Ok(Path(configured))
     shipped = home()?.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("stdlib")
     if shipped.is_dir():
@@ -64,7 +71,7 @@ pub def standard_library_dir() -> Result[Path, str]:
 
 pub def standard_packages(reader: ManifestReader = ManifestReader()) -> Result[list[StandardPackage], str]:
     """Read installed package intent from the admitted page; explicit editable source overrides retain live intake."""
-    if get_or("INCAN_STDLIB", "") == "":
+    if configured_stdlib() is None:
         _ = standard_library_dir()?
         mut directory = home()?.joinpath("toolchains").joinpath(TOOLCHAIN)
         directory = directory.resolve().map_err((error) => f"cannot {error.message()}")?
@@ -94,7 +101,7 @@ pub def owners_dir() -> Result[Path, str]:
 
 pub def standard_intents() -> Result[list[ProjectIntent], str]:
     """The complete admitted standard declarations; source overrides use the same live intake as other projects."""
-    if get_or("INCAN_STDLIB", "") == "":
+    if configured_stdlib() is None:
         _ = standard_library_dir()?
         mut directory = home()?.joinpath("toolchains").joinpath(TOOLCHAIN)
         directory = directory.resolve().map_err((error) => f"cannot {error.message()}")?

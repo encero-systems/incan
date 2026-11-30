@@ -5,6 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
+from pub::incan_platform.path_components import has_unnamed_component
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
@@ -124,8 +125,7 @@ def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMembe
     mut previous_module = ""
     for value in items(row[0].value)?:
         module = text(value)?
-        parts = module.split("/")
-        if module <= previous_module or "" in parts or "." in parts or ".." in parts:
+        if module <= previous_module or has_unnamed_component(module):
             return Err("library call shape coverage is missing or out of canonical order")
         previous_module = module
         covered.append(module)

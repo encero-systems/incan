@@ -51,7 +51,7 @@ from engine_program_records import (
     RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_view, selected_program_handle,
 )
 from features import FeatureRequest
-from home import StandardPackage, dependency_artifact_dir
+from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
     Made, check_prepared, executable_project_root, executable_view, obtain_executable, prepare_project_library,
@@ -97,6 +97,7 @@ from trace_adapter import request_label
 from compiler_reopened_peers import selection as reopen_selection
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from std.primitives.text import copy_frozen_bytes
+from pub::incan_platform.path_components import names_no_entry
 from compiler_runtime_requirements import (
     RUNTIME_REQUIREMENTS, RUNTIME_REQUIREMENTS_REPORT, runtime_requirements_key, stage_runtime_recipe,
 )
@@ -1214,7 +1215,7 @@ def standalone_selector(epoch: BuildEpoch, producer: str) -> Result[Option[str],
     installed pin, profile and admitted compiler select an already finalized RFC 124 record. Any broader input shape
     takes the existing producer path. Metadata, projection paths and absent ancestor manifests do not affect a unit.
     """
-    if producer == "" or len(epoch.roots) != 1 or get_or("INCAN_STDLIB", "") != "":
+    if producer == "" or len(epoch.roots) != 1 or configured_stdlib() is not None:
         return Ok(None)
     source = Path(epoch.roots[0])
     prefix = source.parent().0 + "/"
@@ -1263,7 +1264,7 @@ def indexed_program(
             match stored_program(selected, key)?:
                 None => return Ok(None)
                 Some(unit) =>
-                    if unit.binary in ["", ".", ".."] or Path(unit.binary).name() != unit.binary:
+                    if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
                     mut retained = [unit.identity]
                     if unit.warnings != "":

@@ -15,6 +15,7 @@ same bytes, which is what makes the archive digest a source Loaf's identity.
 """
 
 from std.io import BytesIO, Endian, IoError, _BytesIO
+from pub::incan_platform.path_components import names_no_entry
 
 const BLOCK: int = 512
 const NAME_WIDTH: int = 100
@@ -230,7 +231,7 @@ pub def path_problem(path: str) -> Option[str]:
         if character < " " or character > "~" or character == "\\":
             return Some("holds a character other than printable ASCII, or a backslash")
     for component in path.split("/"):
-        if component == "" or component == "." or component == "..":
+        if names_no_entry(component):
             return Some("has an empty, `.` or `..` component")
     return None
 

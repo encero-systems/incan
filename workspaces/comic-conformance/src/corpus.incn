@@ -158,7 +158,7 @@ def checked_path(root: Path, entry: JsonValue, mut seen: set[str]) -> Result[Pat
     if relative == "" or relative in seen or "\\" in relative or ":" in relative:
         return Err("invalid or duplicate corpus path")
     for segment in relative.split("/"):
-        if segment == "" or segment == "." or segment == "..":
+        if segment in ["", ".", ".."]:
             return Err("corpus path escapes its declared root")
     seen.add(relative)
     return Ok(root.joinpath(relative))

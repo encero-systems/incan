@@ -101,10 +101,9 @@ pub def fallible_collect[T with Clone, E with Clone, Source with FallibleIterato
     """Poll the borrowed original until exhaustion, discarding partial output on the first error."""
     mut items: list[T] = []
     while true:
-        match source.__next__():
-            Ok(Some(item)) => items.append(item)
-            Ok(None) => return Ok(items)
-            Err(error) => return Err(error)
+        match source.__next__()?:
+            Some(item) => items.append(item)
+            None => return Ok(items)
 
 
 pub def fallible_fold[T with Clone, E with Clone, Source with FallibleIterator[T, E], U with Clone, Folder with (Clone, Callable2[U, T, U])](
@@ -115,11 +114,10 @@ pub def fallible_fold[T with Clone, E with Clone, Source with FallibleIterator[T
     """Update the accumulator in source order and stop before calling the folder on a failing poll."""
     mut accumulator = initial
     while true:
-        match source.__next__():
-            Ok(Some(item)) =>
+        match source.__next__()?:
+            Some(item) =>
                 accumulator = f(accumulator, item)
-            Ok(None) => return Ok(accumulator)
-            Err(error) => return Err(error)
+            None => return Ok(accumulator)
 
 
 pub def fallible_next[T with Clone, E with Clone, Source with (Clone, FallibleIterator[T, E])](mut source: Source) -> Result[Option[T], E]:
