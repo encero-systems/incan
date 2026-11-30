@@ -1,5 +1,6 @@
 """Local intake contracts; these do not establish a selected Rust compilation plan."""
 
+from rust::incan_stdlib::testing import TestEnv
 from intake import entry_source, intake, read_project, ManifestReader
 from manifest_intent import parse_intent, parse_document
 from manifest_errors import IntakeError, IntakeErrorKind
@@ -9,6 +10,8 @@ from std.testing import fail
 from scratch import scratch_directory
 from toml_fields import read_manifest
 from files import make_directory, read, write
+from git_fixtures import GitFixture, route
+from git_sources import GitRevisionKind
 from dependency_plans import listed_dependencies
 from features import FeatureRequest
 from rust_activation import ActivationPurpose
@@ -538,4 +541,112 @@ pub def test_a_provider_dependency_is_read_as_a_provider_requirement() -> Result
         match parse_intent(manifest, "loaf.toml"):
             Ok(_) => fail(f"a provider entry was accepted: {entry}")
             Err(_) => pass
+    return Ok(None)
+
+
+pub def test_a_git_dependency_names_one_revision_and_a_git_crate_its_ways_forward() -> Result[None, IntakeError]:
+    """
+    A Loaf dependency named by Git keeps its repository, its one revision, the Loaf it selects and its version
+    requirement. An entry with no revision or with two, a commit id that is not full, a URL that carries credentials
+    or that Oven does not fetch from, and `path` beside `git` are refused. A Rust crate named by Git is refused with
+    the two ways forward: the Loaf a registry adopted from it, or its repository given a `loaf.toml`.
+    """
+    url = "https://github.com/acme/tools"
+    selection = "loaf = \"parser\", version = \"1\", features = [\"fast\"]"
+    entry = f"parser = {{ git = \"{url}/\", tag = \"v1.2.0\", {selection} }}"
+    edge = parse_intent(project_manifest(f"[dependencies]\n{entry}\n"), "loaf.toml")?.dependencies[0]
+    assert edge.path == "" and edge.features == ["fast"]
+    match listed_dependencies(project_manifest(f"[dependencies]\n{entry}\n"), "loaf.toml"):
+        Ok(lines) => assert lines == [f"parser: git {url}/ tag v1.2.0, Loaf parser"], f"{lines}"
+        Err(reason) => fail(reason)
+    match edge.git:
+        None => fail("a Git dependency lost its source")
+        Some(request) =>
+            assert request.repository == url, request.repository
+            assert request.kind == GitRevisionKind.Tag and request.revision == "v1.2.0"
+            assert request.loaf == Some("parser") and request.version == Some("1")
+    for source, expected in [
+        (f"git = '{url}'", "names one revision"),
+        (f"git = '{url}', tag = 'v1', branch = 'main'", "not `tag` and `branch`"),
+        (f"git = '{url}', rev = 'abc123'", "not a full commit id"),
+        ("git = 'https://user:token@github.com/acme/tools', tag = 'v1'", "carries credentials"),
+        ("git = 'http://github.com/acme/tools', tag = 'v1'", "is not a repository URL"),
+        (f"git = '{url}', tag = 'v1', path = '../tools'", "remove `path` or `git`"),
+    ]:
+        match parse_intent(project_manifest(f"[dependencies]\ntools = {{ {source} }}\n"), "loaf.toml"):
+            Ok(_) => fail(f"a Git entry was accepted: {source}")
+            Err(error) => assert expected in error.detail, error.message()
+    # A crate from Git: the registry's Loaf, or the repository made a Loaf and named by `git` at the same revision.
+    for table, cargo_entry in [
+        ("rust-dependencies", f"fancy = {{ git = '{url}', branch = 'main' }}"),
+        ("dependencies", f"fancy = {{ crate = 'fancy', git = '{url}', branch = 'main' }}"),
+    ]:
+        match parse_intent(project_manifest(f"[{table}]\n{cargo_entry}\n"), "loaf.toml"):
+            Ok(_) => fail(f"a Rust crate from Git was accepted under [{table}]")
+            Err(error) =>
+                assert error.kind == IntakeErrorKind.Unsupported, error.message()
+                assert "fancy = { loaf = \"crates-io/fancy\", version = \"*\" }" in error.detail, error.message()
+                assert f"fancy = {{ git = \"{url}\", branch = \"main\" }}" in error.detail, error.message()
+                assert "loaf.toml whose [rust] table declares the crate" in error.detail, error.message()
+    return Ok(None)
+
+
+pub def test_loaf_selects_one_loaf_of_a_repository_that_holds_several(mut env: TestEnv) -> Result[None, str]:
+    """
+    Intake fetches a Git dependency and reads the Loaf it selects: `loaf` selects one Loaf of a repository whose
+    workspace holds several, and a Loaf whose library is its Rust crate is linked as that crate. Without `loaf`, or
+    naming none of them, the entry is refused with the Loaves the repository holds, and a repository that holds a
+    Rust crate instead of a Loaf is refused with the ways forward.
+    """
+    scratch = scratch_directory()?
+    tools = GitFixture.init(scratch.path().joinpath("tools"))?
+    cargo = GitFixture.init(scratch.path().joinpath("crate"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([tools, cargo], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    tools.write("loaf.toml", "[workspace]\nmembers = [\"parser\", \"printer\", \"native\"]\n")?
+    # A path dependency of `parser` leaves the repository.
+    escape = "\n[dependencies]\nescape = { path = \"../..\" }\n"
+    tools.loaf("parser", "parser", escape, "pub def parse() -> int:\n    return 1\n")?
+    tools.loaf("printer", "printer", "", "pub def show() -> int:\n    return 2\n")?
+    tools.write("native/loaf.toml", "[project]\nname = \"native\"\nversion = \"0.1.0\"\n\n[rust]\ntype = \"lib\"\n")?
+    tools.write("native/src/lib.rs", "pub fn native() -> i64 {\n    3\n}\n")?
+    commit = tools.commit("three Loaves")?
+    app = scratch.path().joinpath("app")
+    make_directory(app.joinpath("src"))?
+    write(app.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 0\n")?
+    source = f"git = \"{tools.url()}\", rev = \"{commit}\""
+    write(app.joinpath("loaf.toml"), project_manifest(f"[dependencies]\nshown = {{ {source}, loaf = \"printer\" }}\n"))?
+    packet = intake_result(intake(app))?
+    roots = [project.root for project in packet.projects if project.intent.name == "printer"]
+    assert len(roots) == 1 and roots[0].endswith(f"/{commit}/printer"), f"{roots}"
+    assert [edge.alias for edge in packet.edges] == ["shown"]
+    native = f"[dependencies]\nnative = {{ {source}, loaf = \"native\", features = [\"extra\"] }}\n"
+    write(app.joinpath("loaf.toml"), project_manifest(native))?
+    intent = intake_result(read_project(app))?.intent
+    assert intent.dependencies[0].rust_facet, "a Git Loaf whose library is its Rust crate was linked as Incan"
+    crates = [request for request in intent.rust_inputs if request.alias == "native"]
+    assert len(crates) == 1 and crates[0].loaf == Some("native") and crates[0].features == ["extra"]
+    assert crates[0].path == Some(Path(roots[0]).parent().joinpath("native").0), "the Rust crate is not the tree's"
+    for extra, expected in [
+        ("", "holds 3 Loaves (native, parser, printer); name one with `loaf`"),
+        (", loaf = \"other\"", "no Loaf named `other`"),
+        (", loaf = \"printer\", version = \"2\"", "Loaf printer 0.1.0 does not satisfy 2"),
+        (", loaf = \"parser\"", "a path dependency of a Loaf fetched from Git stays inside its tree"),
+    ]:
+        write(app.joinpath("loaf.toml"), project_manifest(f"[dependencies]\nshown = {{ {source}{extra} }}\n"))?
+        match intake(app):
+            Ok(_) => fail(f"a Git entry selected a Loaf with `{extra}`")
+            Err(error) => assert expected in error.detail, error.message()
+    cargo.write("Cargo.toml", "[package]\nname = \"fancy\"\nversion = \"0.1.0\"\n")?
+    cargo.write("src/lib.rs", "pub fn fancy() {}\n")?
+    cargo_commit = cargo.commit("a crate")?
+    cargo_source = f"git = \"{cargo.url()}\", rev = \"{cargo_commit}\""
+    write(app.joinpath("loaf.toml"), project_manifest(f"[dependencies]\nfancy = {{ {cargo_source} }}\n"))?
+    match intake(app):
+        Ok(_) => fail("a repository that holds a Rust crate was read as a Loaf")
+        Err(error) =>
+            assert "holds a Rust crate, not a Loaf" in error.detail, error.message()
+            assert "crates-io/NAME" in error.detail, error.message()
     return Ok(None)

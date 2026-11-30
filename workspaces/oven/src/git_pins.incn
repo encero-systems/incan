@@ -1,0 +1,248 @@
+"""
+The Git sources one preparation reads: the commit each repository revision is pinned to, and the Loaf each Git
+dependency selects in that commit's tree. The root's oven.lock pins a revision; one that no lock pins is resolved once.
+"""
+
+from std import toml
+from std.fs import Path
+from std.toml import TomlValue
+from files import read
+from git_sources import GitRequest, GitRevisionKind
+from git_store import GitPin, GitStore
+from lock_format import LockLoaf, OvenLock
+from semver_req import parse_requirement, parse_version, requirement_matches
+from error_text import toml_result
+from pub::incan_platform.error_text import io_result
+
+# The characters that make a workspace member a glob pattern.
+const GLOB_CHARACTERS: str = "*?["
+
+
+pub model GitLoaf:
+    """The Loaf a Git dependency selects: its directory in the extracted tree, its project name and its version."""
+
+    pub root: Path
+    pub name: str
+    pub version: str
+    # Whether the dependency links the Loaf's Rust crate, as `loaf` beside `path` does, rather than an Incan library.
+    pub rust_facet: bool = false
+
+
+pub model GitSource:
+    """Where a project read from an extracted tree came from: the pin of its tree and its place in the repository."""
+
+    pub pin: GitPin
+    # The project's path within the repository, empty for the repository's root.
+    pub location: str
+
+
+pub class GitPins:
+    """
+    One preparation's Git pins, by repository revision. The first project it reads is its root, whose lock pins the
+    revisions of the whole graph; a revision no lock pins is resolved once and kept for the rest of the preparation.
+    """
+
+    pins: Dict[str, GitPin] = {}
+    adopted: bool = false
+    # The extracted trees this preparation handed out, each with the key of the pin it was extracted for.
+    trees: Dict[str, str] = {}
+
+    pub def adopts(mut self) -> bool:
+        """Whether the root's lock is still to be adopted; true once, for the first project the preparation reads."""
+        if self.adopted:
+            return false
+        self.adopted = true
+        return true
+
+    pub def adopt(mut self, lock: OvenLock) -> None:
+        """Pin every repository revision the root's lock records, keeping the pins this preparation already holds."""
+        for entry in lock.loaves:
+            if let Some(pin) = locked_pin(entry):
+                if pin.key() not in self.pins:
+                    self.pins[pin.key()] = pin
+
+    pub def selected(mut self, request: GitRequest) -> Result[GitLoaf, str]:
+        """
+        The Loaf a Git dependency selects.
+
+        1. The revision's pin: this preparation's, else resolved now and kept for the rest of it.
+        2. The pinned commit's tree, which the store extracts only when it holds none.
+        3. The Loaf in that tree the entry selects, at a version its requirement accepts.
+        """
+        store = GitStore.selected()?
+        # 1. A locked revision is never resolved again.
+        key = request.key()
+        if key not in self.pins:
+            self.pins[key] = store.resolved(request)?
+        # 2. The tree is verified against the pinned digest.
+        tree = store.tree(self.pins[key])?
+        if tree.0 not in self.trees:
+            self.trees[tree.0] = key
+        # 3. The Loaf and its version.
+        return selected_loaf(tree, request)
+
+    pub def tree_of(self, project: str) -> Option[str]:
+        """The extracted tree this preparation handed out that holds `project`, if one does."""
+        for tree in sorted([name for name in self.trees.keys()]):
+            if project == tree or project.startswith(tree + "/"):
+                return Some(tree)
+        return None
+
+    pub def source_of(self, project: str) -> Option[GitSource]:
+        """The pin and repository place of a project read from a tree this preparation handed out."""
+        match self.tree_of(project):
+            None => return None
+            Some(tree) =>
+                mut location = ""
+                if project != tree:
+                    location = project[len(tree) + 1:]
+                return Some(GitSource(pin=self.pins[self.trees[tree]], location=location))
+
+
+def locked_pin(entry: LockLoaf) -> Option[GitPin]:
+    """The repository revision a Git-origin lock entry pins; `None` for an entry of another origin."""
+    if entry.origin != "git":
+        return None
+    for kind, revision in [
+        (GitRevisionKind.Rev, entry.rev),
+        (GitRevisionKind.Tag, entry.tag),
+        (GitRevisionKind.Branch, entry.branch),
+    ]:
+        if revision != "":
+            return Some(
+                GitPin(
+                    repository=entry.source,
+                    kind=kind,
+                    revision=revision,
+                    commit=entry.commit,
+                    digest=entry.checksum,
+                ),
+            )
+    return None
+
+
+pub def selected_loaf(tree: Path, request: GitRequest) -> Result[GitLoaf, str]:
+    """
+    The Loaf a request selects in an extracted tree.
+
+    1. The tree holds a Loaf: a `loaf.toml` at its root. A tree that holds a Rust crate instead is refused with the
+       two ways forward.
+    2. `loaf` selects one Loaf of the repository by project name; without it, the repository holds exactly one.
+    3. The entry's version requirement accepts the selected Loaf's version.
+    """
+    # 1. A Git source holds a Loaf.
+    manifest = tree.joinpath("loaf.toml")
+    if not manifest.is_file():
+        if tree.joinpath("Cargo.toml").is_file():
+            ways = (
+                "depend on the Loaf a registry adopted from the crate, "
+                + "`{ loaf = \"crates-io/NAME\", version = \"REQUIREMENT\" }`, or give the crate's repository a "
+                + "loaf.toml whose [rust] table declares the crate and depend on it with `git`"
+            )
+            return Err(f"{request.spelled()} holds a Rust crate, not a Loaf: {ways}")
+        return Err(f"{request.spelled()} holds no Loaf: the repository has no loaf.toml at its root")
+    loaves = repository_loaves(tree, manifest)?
+    # 2. One Loaf, named or the only one.
+    mut chosen: list[GitLoaf] = []
+    match request.loaf:
+        Some(name) => chosen = [loaf for loaf in loaves if loaf.name == name]
+        None => chosen = loaves
+    if len(chosen) != 1:
+        return Err(selection_refusal(request, loaves))
+    selected = chosen[0].clone()
+    # 3. The fetched manifest's version satisfies the entry's requirement.
+    if let Some(wanted) = request.version:
+        if not requirement_matches(parse_requirement(wanted)?, parse_version(selected.version)?):
+            return Err(f"{request.spelled()}: Loaf {selected.name} {selected.version} does not satisfy {wanted}")
+    return Ok(selected)
+
+
+def selection_refusal(request: GitRequest, loaves: list[GitLoaf]) -> str:
+    """Name the Loaves a repository holds when an entry selects none of them, or does not say which one it means."""
+    names = ", ".join(sorted([loaf.name for loaf in loaves]))
+    match request.loaf:
+        Some(name) => return f"{request.spelled()} holds no Loaf named `{name}`; it holds {names}"
+        None => return f"{request.spelled()} holds {len(loaves)} Loaves ({names}); name one with `loaf`"
+
+
+def repository_loaves(tree: Path, manifest: Path) -> Result[list[GitLoaf], str]:
+    """
+    Every Loaf a repository's tree holds: its root project, and each member its root workspace lists, each with the
+    project name and version its own manifest declares.
+    """
+    document = parse_manifest(manifest)?
+    mut loaves: list[GitLoaf] = []
+    if toml_result(document.get_optional[str]("project.name"))? is not None:
+        loaves.append(manifest_loaf(tree, document, manifest)?)
+    members = toml_result(document.get_optional[list[str]]("workspace.members"))?.unwrap_or([])
+    excluded = toml_result(document.get_optional[list[str]]("workspace.exclude"))?.unwrap_or([])
+    for directory in member_directories(tree, members, excluded)?:
+        member = tree.joinpath(directory).joinpath("loaf.toml")
+        if not member.is_file():
+            return Err(f"{manifest.0}: workspace member `{directory}` has no loaf.toml")
+        loaves.append(manifest_loaf(tree.joinpath(directory), parse_manifest(member)?, member)?)
+    if len(loaves) == 0:
+        return Err(f"{manifest.0} declares no project and no workspace member")
+    return Ok(loaves)
+
+
+def member_directories(tree: Path, members: list[str], excluded: list[str]) -> Result[list[str], str]:
+    """The member directories a workspace lists, a pattern's matches among them, except the excluded ones."""
+    mut directories: list[str] = []
+    for member in members:
+        mut found = [member]
+        if has_glob(member):
+            found = matched(tree, member)?
+        for directory in found:
+            if directory not in directories and directory not in excluded:
+                directories.append(directory)
+    return Ok(directories)
+
+
+def has_glob(pattern: str) -> bool:
+    """Whether a member names its directories by a pattern."""
+    for char in pattern:
+        if char in GLOB_CHARACTERS:
+            return true
+    return false
+
+
+def matched(tree: Path, pattern: str) -> Result[list[str], str]:
+    """The directories holding a `loaf.toml` whose names match a member pattern's last component."""
+    parts = pattern.split("/")
+    parent = "/".join(parts[:-1])
+    mut directories: list[str] = []
+    for found in io_result(tree.joinpath(parent).glob(parts[-1]))?:
+        if found.joinpath("loaf.toml").is_file():
+            mut directory = found.name()
+            if parent != "":
+                directory = f"{parent}/{directory}"
+            directories.append(directory)
+    return Ok(sorted(directories))
+
+
+def manifest_loaf(root: Path, document: TomlValue, manifest: Path) -> Result[GitLoaf, str]:
+    """
+    One Loaf of the tree, by its manifest's project name and version. A Loaf without an Incan library whose manifest
+    declares a `[rust]` table, or that has a conventional `src/lib.rs`, is linked as its Rust crate.
+    """
+    match toml_result(document.get_optional[str]("project.name"))?:
+        None => return Err(f"{manifest.0}: a Loaf needs [project] name")
+        Some(name) =>
+            version = toml_result(document.get_optional[str]("project.version"))?.unwrap_or("")
+            # The Incan library sits under the source root intake selects for the Loaf.
+            mut sources = root
+            match toml_result(document.get_optional[str]("build.source-root"))?:
+                Some(declared) => sources = root.joinpath(declared)
+                None =>
+                    if root.joinpath("src").is_dir():
+                        sources = root.joinpath("src")
+            tables = document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
+            has_crate = "rust" in tables or root.joinpath("src/lib.rs").is_file()
+            rust_facet = has_crate and not sources.joinpath("lib.incn").is_file()
+            return Ok(GitLoaf(root=root, name=name, version=version, rust_facet=rust_facet))
+
+
+def parse_manifest(manifest: Path) -> Result[TomlValue, str]:
+    """Parse one manifest of a fetched tree."""
+    return toml.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")

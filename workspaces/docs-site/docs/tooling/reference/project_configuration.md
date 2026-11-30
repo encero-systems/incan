@@ -71,7 +71,19 @@ regex = { loaf = "crates-io/regex", version = "1" }
 json = { loaf = "crates-io/serde_json", version = "1", features = ["preserve_order"] }
 ```
 
-The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A requirement must match an available toolchain registry unit. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. Git selectors are not dependency sources for this CLI. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
+The dependency key is the code-facing alias. `package`, `crate`, bare string values and the `[rust-dependencies]` table are refused with the corresponding `loaf` form. A requirement must match an available toolchain registry unit. Declaration does not download a Loaf. `target` accepts an exact target triple or a supported `cfg(...)` predicate. A Cargo manifest is not a dependency source: a `Cargo.toml` beside `loaf.toml` is never read, and `run`, `build`, `test`, `lint` and `check` warn that it was ignored, naming it.
+
+A Git dependency names a Loaf that is not on a registry by its repository's URL, `git`, and exactly one revision: `rev`, a full commit id, `tag` or `branch`. `loaf` names the Loaf when the repository holds more than one, and `version` is a requirement the Loaf's version must satisfy. It also accepts `features` (default empty), `default-features` (default `true`) and `optional` (default `false`), and its alias is its `pub::ALIAS` namespace, as for a local edge. A Loaf whose library is its Rust crate, with a `[rust]` table or a conventional `src/lib.rs` and no Incan library, is linked as that crate, as `loaf` beside `path` links a local one. `oven dependency list` prints the entry as `KEY: git URL KIND REVISION`, followed by `, Loaf NAME` when it names one.
+
+```toml
+[dependencies]
+helper = { git = "https://github.com/acme/helper", tag = "v1.2.0" }
+parser = { git = "https://github.com/acme/tools", rev = "3f2a9c41d0c85e7a6b1f4d2c9e8a7b6c5d4e3f2a", loaf = "parser" }
+```
+
+The URL uses `https://`, `ssh://` or `USER@HOST:PATH`; a mirror or a repository on this machine is reached through Git's own `url.<base>.insteadOf` configuration. A URL that carries a password, or for `https` a user name, is refused: Git's own credential helpers supply credentials, which never enter `loaf.toml` or `oven.lock`. An entry with no revision or with two, a `rev` that is not a full commit id, and `path` or `registry` beside `git` are refused. A Rust crate named by Git, with `crate` or `package` or under `[rust-dependencies]`, is refused naming the Loaf a registry adopted from the crate and the repository given a `loaf.toml` whose `[rust]` table declares the crate.
+
+Oven fetches the revision with the system `git` when the project is first resolved, resolving a tag or branch to its commit, and keeps the commit's tree in the bakery. The repository's root must hold a `loaf.toml`: its project, or the members its `[workspace]` lists. A repository without one is refused, and one that holds a Rust crate is refused with the two ways forward. A path dependency of a fetched Loaf stays inside its repository. [`oven.lock`](lock_file.md#loaf-entries) records the repository, the revision, its commit and the tree's digest, and from then on every command reads the recorded commit's tree and fetches nothing: a tag or branch that moves upstream changes nothing until the entry's revision is edited.
 
 `loaf` accepts an unscoped identity or one scope and name separated by `/`. Components contain 1 through 64 lowercase ASCII letters, digits or hyphens and begin with a letter or digit. Unscoped local identities and exact upstream names under `crates-io/` may also contain underscores. Capitals are refused and are never folded. The default Rust crate name is the identity's final component with hyphens replaced by underscores.
 
