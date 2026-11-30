@@ -3,8 +3,8 @@
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from std.environ import args
-from std.fs import Path
-from std.json import JsonValue
+from std.fs import IoError, Path
+from std.json import JsonError, JsonValue
 
 # Where each operand sits on the command line `DRIVER SYSROOT NATIVE_BUILDER SOURCE_ROOT TEMPLATE_UNIT NEW_SCRATCH`.
 const DRIVER_ARGUMENT: int = 0
@@ -263,3 +263,33 @@ def write_json(path: Path, value: JsonValue) -> Result[None, str]:
 def json_text(value: JsonValue, key: str) -> Result[str, str]:
     """Return one required JSON string field."""
     return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => error.message())
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+
+def read(path: Path) -> Result[str, str]:
+    """Read a strict UTF-8 file; a failure names the operation and the path."""
+    return io_result(path.read_text("utf-8", "strict"))
+
+
+def write(path: Path, text: str) -> Result[None, str]:
+    """Create or replace a strict UTF-8 file; a failure names the operation and the path."""
+    return io_result(path.write_text(text, "utf-8", "strict", None))
+
+
+def make_directory(path: Path) -> Result[None, str]:
+    """Create a directory and its missing parents, keeping one that exists; a failure names the path."""
+    return io_result(path.mkdir(true, true))

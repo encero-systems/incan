@@ -1,0 +1,22 @@
+"""
+Carry a typed failure as exactly its own message, so `?` passes it on through the record contracts' text errors.
+
+The filesystem and store converters are the platform's, `pub::incan_platform.error_text`.
+"""
+
+from std.encoding import EncodingError
+from std.json import JsonError
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """`result` with a text-encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

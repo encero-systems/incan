@@ -1,0 +1,31 @@
+"""
+Carry an I/O or store failure as exactly its own message, for callers whose errors are text.
+
+The store and the filesystem report typed failures. A caller that reports failures as text converts each result once,
+with the converter for its failure type, instead of rendering the message inline at every call.
+"""
+
+from std.primitives.io import IoError
+from crate.store.files import StoreError
+from crate.store.path import StoreIoError
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def store_result[T](result: Result[T, StoreError]) -> Result[T, str]:
+    """`result` with a store failure as its own message, which names the failure kind and its object."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def store_io_result[T](result: Result[T, StoreIoError]) -> Result[T, str]:
+    """`result` with a store placement failure as its own message, which names the operation and the object."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

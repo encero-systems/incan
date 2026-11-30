@@ -7,12 +7,41 @@ from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
-from std.environ import get_or
-from std.fs import Path
-from std.hash import file_digest
-from std.json import JsonValue
+from std.environ import EnvironError, get_or
+from std.fs import IoError, Path
+from std.hash import HashError, file_digest
+from std.json import JsonError, JsonValue
 
 pub const TOOLCHAIN_NAME: str = "0.6.0-dev.11"
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """`result` with a digest failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
 
 
 pub model BenchmarkToolchain:
@@ -99,7 +128,7 @@ pub def identity(root: Path, toolchain: BenchmarkToolchain, evidence: Path) -> R
     commit = require("git", ["rev-parse", "HEAD"], root)?.stdout.strip()
     rust_version = require(toolchain.rustc.0, ["--version"], root)?.stdout.strip()
     python_version = require("python3", ["--version"], root)?.stdout.strip()
-    digest = hexlify(file_digest(toolchain.driver, "sha256").map_err((error) => error.message())?)
+    digest = hexlify(hash_result(file_digest(toolchain.driver, "sha256"))?)
     mut text = f"Measured: {DateTime.utc_now().isoformat()}Z\n\nCommit: `{commit}`\n\n"
     text += f"Toolchain: `{TOOLCHAIN_NAME}`; driver SHA-256: `{digest}`.\n\n"
     text += f"Rust: `{rust_version}`; Python: `{python_version}`; host: `{OS} {ARCH}`.\n\n"
