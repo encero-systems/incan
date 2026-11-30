@@ -1,0 +1,606 @@
+"""
+Compiler findings that say what a glob import supplied: clippy's suggestions, unreachable items and rustc's errors.
+
+`incan lint` prints clippy's JSON diagnostics for each local library, each library's followed by a `lint NAME (PROJECT)`
+summary line, so a diagnostic belongs to the project named after it. Build commands print rustc's human-readable errors
+after a `rustc failed for NAME:` line. A path in either is relative to the project that owns the file, behind `source/`.
+"""
+
+from std.json import JsonError, JsonValue
+from std.regex import Regex
+from check_support import compile_pattern
+from glob_import_sources import PROBE
+
+# Where a project's own files appear in the compiler's paths.
+const SOURCE_PREFIX: str = "source/"
+# The clippy lints whose suggestion names what a glob import supplies.
+const GLOB_LINTS: FrozenList[str] = ["clippy::wildcard_imports", "clippy::enum_glob_use"]
+const UNREACHABLE_MESSAGE: str = "unreachable `pub` item"
+# Every clippy finding links to its lint's documentation.
+const CLIPPY_LINK: str = "rust-lang.github.io/rust-clippy"
+const WORD: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+# The keywords that open an item, and the words that may stand between `pub` and the item's name.
+const ITEM_KEYWORDS: FrozenList[str] = ["fn", "struct", "enum", "union", "trait", "type", "mod", "static", "const"]
+const ITEM_QUALIFIERS: FrozenList[str] = ["unsafe", "async", "extern", "C", "default", "auto", "safe"]
+
+const ANSI: str = "\\x1b\\[[0-9;]*m"
+const SUMMARY: str = "^lint (\\S+) \\((.+)\\): "
+const FAILED_CRATE: str = "rustc failed for (\\S+?):?\\s*$"
+const DIAGNOSTIC: str = "^(error|warning)(?:\\[[A-Z0-9]+\\])?: (.+)$"
+const LOCATION: str = "^\\s*--> (.+):(\\d+):(\\d+)\\s*$"
+const CANDIDATE: str = "^\\s*\\d+\\s*\\+\\s*(?:pub(?:\\([^)]*\\))?\\s+)?use\\s+(.+?);\\s*$"
+const INLINE_CANDIDATE: str = "`use ([^`;]+);`"
+const SCOPE_MESSAGES: FrozenList[str] = [
+    "^cannot find [a-z ,]+ `([^`]+)` in this scope$",
+    "^failed to resolve: use of (?:undeclared|unresolved) [a-z ]+ `([^`]+)`",
+    "^missing generics for [a-z ]+ `([^`]+)`$",
+]
+const MODULE_MESSAGE: str = "^cannot find [a-z ,]+ `([^`]+)` in (?:module|crate|enum) `([^`]+)`$"
+const IMPORT_MESSAGE: str = "^unresolved imports? `"
+# The notes rustc adds when the missing name names one item, or several, that exist out of reach.
+const INACCESSIBLE: FrozenList[str] = ["exists but is inaccessible", "exist but are inaccessible"]
+const QUOTED: str = "`([^`]+)`"
+# A path that a `consider importing` help line names on its own line.
+const LISTED_CANDIDATE: str = "^\\s{4,}([A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)+)\\s*$"
+const SEGMENT_MESSAGE: str = "^cannot find `([^`]+)` in `([^`]+)`$"
+const ROOT_MESSAGE: str = "^cannot find [a-z ,]+ `([^`]+)` in the crate root$"
+const METHOD_MESSAGE: str = "^no [a-z ]+ named `([^`]+)` found"
+# A formatting macro whose `write_fmt` needs `std::fmt::Write` or `std::io::Write` in scope.
+const WRITE_MESSAGE: str = "^cannot write into `"
+const CONFLICT_MESSAGE: str = "^the name `([^`]+)` is defined multiple times$"
+const NARROW_MESSAGE: str = "^`([^`]+)` is (?:only public within the crate|private), and cannot be re-exported"
+const PRIVATE_MESSAGE: str = "^[a-z ]+ `([^`]+)` is private$"
+# A name that resolves, but to an item of another kind, as a module where a function was called.
+const MISMATCH_MESSAGE: str = "^expected [a-z ,]+, found [a-z ]+ `([^`]+)`$"
+
+
+@derive(Eq, Clone)
+pub enum NeedKind(str):
+    """What a compiler error says a rewritten site lacks."""
+
+    Scope = "scope"
+    Module = "module"
+    Method = "method"
+    Probe = "probe"
+    Conflict = "conflict"
+    Narrow = "narrow"
+    Private = "private"
+    Mismatch = "mismatch"
+    Other = "other"
+
+
+@derive(Clone)
+pub model Need:
+    """
+    One compiler error, read as a name the code at a position needs, with rustc's import candidates for it and,
+    when rustc points at an item that exists but is out of reach, that item's file and line.
+    """
+
+    pub kind: NeedKind
+    pub crate_name: str
+    pub file: str
+    pub line: int
+    pub column: int
+    pub name: str = ""
+    pub module: str = ""
+    pub candidates: list[str] = []
+    pub text: str = ""
+    pub home_file: str = ""
+    pub home_line: int = 0
+
+    pub def describe(self) -> str:
+        """The error's position and first line, for reporting an error the tool cannot act on."""
+        return f"{self.crate_name}: {self.file}:{self.line}:{self.column}: {self.text}"
+
+
+@derive(Clone)
+pub model Suggestion:
+    """The names clippy found a glob import supplying, at the glob's file and line."""
+
+    pub file: str
+    pub line: int
+    pub names: list[str] = []
+
+
+@derive(Clone)
+pub model Unreachable:
+    """A `pub` item that nothing outside its crate can reach, by position and the name it declares."""
+
+    pub file: str
+    pub line: int
+    pub column: int
+    pub name: str
+
+    pub def key(self) -> str:
+        """The position that identifies the item."""
+        return f"{self.file}:{self.line}:{self.column}"
+
+
+@derive(Clone)
+pub model LintFindings:
+    """What one lint run reported for one project: glob suggestions, unused imports and unreachable items."""
+
+    pub suggestions: list[Suggestion] = []
+    pub unused: list[str] = []
+    pub unused_names: list[Unreachable] = []
+    pub unreachable: list[Unreachable] = []
+
+
+pub class LintReader:
+    """Reads `incan lint` output, keeping only the diagnostics of one project's libraries."""
+
+    project: str
+    pending: LintFindings = LintFindings()
+    pub findings: LintFindings = LintFindings()
+
+    @staticmethod
+    pub def for_project(project: str) -> LintReader:
+        """A reader that keeps the diagnostics of the project at this absolute path."""
+        return LintReader(project=project)
+
+    pub def read(mut self, output: str) -> Result[None, str]:
+        """Read every line, attributing diagnostics to the library whose summary line follows them."""
+        summary = compile_pattern(SUMMARY)?
+        for line in output.split("\n"):
+            if line.startswith("{\"$message_type\":\"diagnostic\""):
+                self.diagnostic(JsonValue.parse(line).map_err(json_error)?)?
+                continue
+            match summary.captures(line):
+                Some(found) =>
+                    if found.group(2).unwrap_or("") == self.project:
+                        self.findings.suggestions.extend(self.pending.suggestions)
+                        self.findings.unused.extend(self.pending.unused)
+                        self.findings.unreachable.extend(self.pending.unreachable)
+                        self.findings.unused_names.extend(self.pending.unused_names)
+                    self.pending = LintFindings()
+                None => pass
+        return Ok(None)
+
+    def keep_unused(mut self, value: JsonValue) -> Result[None, str]:
+        """Keep each name an `unused_imports` diagnostic highlights, at its position."""
+        match value.get("spans"):
+            None => return Ok(None)
+            Some(spans) =>
+                for span in spans.expect_array().map_err(json_error)?:
+                    name = declared_name(span)?
+                    if name != "":
+                        file = project_file(text_field(span, "file_name"))
+                        line = int_field(span, "line_start")
+                        column = int_field(span, "column_start")
+                        self.pending.unused_names.append(Unreachable(file=file, line=line, column=column, name=name))
+                return Ok(None)
+
+    def unreachable(mut self, file: str, line: int, column: int, name: str) -> None:
+        """Keep an item that other crates cannot name, at its position."""
+        if name != "":
+            self.pending.unreachable.append(Unreachable(file=file, line=line, column=column, name=name))
+
+    def diagnostic(mut self, value: JsonValue) -> Result[None, str]:
+        """
+        Keep a glob suggestion, an unused import, or an item other crates cannot name: one `unreachable_pub` reports,
+        one `unnameable_types` reports as reachable through a public signature but not nameable, or one `dead_code`
+        reports unused, which names items a macro declares where `unreachable_pub` cannot; ignore the rest.
+        """
+        code = diagnostic_code(value)
+        primary = primary_span(value)?
+        match primary:
+            None => return Ok(None)
+            Some(span) =>
+                file = project_file(text_field(span, "file_name"))
+                line = int_field(span, "line_start")
+                if code in GLOB_LINTS:
+                    for replacement in replacements(value)?:
+                        names = suggested_names(replacement)
+                        self.pending.suggestions.append(Suggestion(file=file, line=line, names=names))
+                elif code == "unused_imports":
+                    self.pending.unused.append(f"{file}:{line}")
+                    self.keep_unused(value)?
+                elif code == "unreachable_pub" and text_field(value, "message") == UNREACHABLE_MESSAGE:
+                    self.unreachable(file, line, int_field(span, "column_start"), declared_name(span)?)
+                elif code == "dead_code":
+                    name = quoted_name(text_field(value, "message"))
+                    self.unreachable(file, line, int_field(span, "column_start"), name)
+                elif code == "unnameable_types":
+                    name = unnameable_name(text_field(value, "message"))
+                    self.unreachable(file, line, int_field(span, "column_start"), name)
+        return Ok(None)
+
+
+pub def quoted_name(message: str) -> str:
+    """The item a `dead_code` message names, as in ``function `parse` is never used``, or an empty string."""
+    parts = message.split("`")
+    if len(parts) != 3 or not parts[len(parts) - 1].startswith(" is never "):
+        return ""
+    return first_word(parts[1])
+
+
+pub def unnameable_name(message: str) -> str:
+    """The type an `unnameable_types` message names: `Profile` in ``struct `inner::Profile` is reachable but ...``."""
+    parts = message.split("`")
+    if len(parts) < 3:
+        return ""
+    segments = parts[1].split("::")
+    return first_word(segments[len(segments) - 1])
+
+
+pub def suggested_names(replacement: str) -> list[str]:
+    """The names a glob suggestion lists: `super::{a, b}` names `a` and `b`, `super::a` names `a`."""
+    parts = replacement.split("::{")
+    if len(parts) == 2 and parts[1].endswith("}"):
+        inner = parts[1][: len(parts[1]) - 1]
+        return [name.strip() for name in inner.split(",") if name.strip() != ""]
+    segments = replacement.split("::")
+    return [segments[len(segments) - 1]]
+
+
+pub def declared_name(span: JsonValue) -> Result[str, str]:
+    """
+    The name an unreachable item declares: the identifier after the item keyword of its highlighted head
+    (`pub const fn konst(...) -> u8` declares `konst`), or the name or alias a `pub use` leaf imports
+    (`BTreeMap as Tree` imports `Tree`).
+    """
+    texts = span.get("text")
+    match texts:
+        None => return Ok("")
+        Some(lines) =>
+            rows = lines.expect_array().map_err(json_error)?
+            if len(rows) == 0:
+                return Ok("")
+            text = text_field(rows[0], "text")
+            start = int_field(rows[0], "highlight_start") - 1
+            end = int_field(rows[0], "highlight_end") - 1
+            if start < 0 or end > len(text) or start >= end:
+                return Ok("")
+            highlighted = text[start:end]
+            if "$" in highlighted:
+                # A macro's definition: the name is a metavariable; `dead_code` names such items instead.
+                return Ok("")
+            head = words(highlighted)
+            if len(head) > 0 and head[0] == "pub":
+                return Ok(item_name(head))
+            mut name = last_word(highlighted)
+            rest = text[end:].strip()
+            if rest.startswith("as "):
+                name = first_word(rest[3:].strip())
+            return Ok(name)
+
+
+def item_name(head: list[str]) -> str:
+    """The name an item head declares: the first identifier after an item keyword that is not itself a keyword."""
+    for index in range(len(head)):
+        if head[index] not in ITEM_KEYWORDS:
+            continue
+        following = [word for word in head[index + 1 :] if word != "mut"]
+        if len(following) == 0:
+            return ""
+        if following[0] not in ITEM_KEYWORDS and following[0] not in ITEM_QUALIFIERS:
+            return following[0]
+    return ""
+
+
+def words(text: str) -> list[str]:
+    """Every run of identifier characters in `text`, in order."""
+    mut found: list[str] = []
+    mut current: list[str] = []
+    for character in text:
+        if character in WORD:
+            current.append(character)
+        elif len(current) > 0:
+            found.append("".join(current))
+            current = []
+    if len(current) > 0:
+        found.append("".join(current))
+    return found
+
+
+def last_word(text: str) -> str:
+    """The last run of identifier characters in `text`."""
+    mut end = len(text)
+    while end > 0 and text[end - 1] not in WORD:
+        end -= 1
+    mut start = end.clone()
+    while start > 0 and text[start - 1] in WORD:
+        start -= 1
+    return text[start:end]
+
+
+def first_word(text: str) -> str:
+    """The leading run of identifier characters in `text`."""
+    mut end = 0
+    while end < len(text) and text[end] in WORD:
+        end += 1
+    return text[:end]
+
+
+def diagnostic_code(value: JsonValue) -> str:
+    """A JSON diagnostic's lint or error code, or an empty string."""
+    match value.get("code"):
+        Some(code) =>
+            if code.is_null():
+                return ""
+            return text_field(code, "code")
+        None => return ""
+
+
+def primary_span(value: JsonValue) -> Result[Option[JsonValue], str]:
+    """The primary span of a JSON diagnostic, if it has one."""
+    match value.get("spans"):
+        None => return Ok(None)
+        Some(spans) =>
+            for span in spans.expect_array().map_err(json_error)?:
+                match span.get("is_primary"):
+                    Some(primary) =>
+                        if primary.as_bool() == Some(true):
+                            return Ok(Some(span))
+                    None => pass
+            return Ok(None)
+
+
+def replacements(value: JsonValue) -> Result[list[str], str]:
+    """Every suggested replacement among a JSON diagnostic's children."""
+    mut found: list[str] = []
+    match value.get("children"):
+        None => return Ok(found)
+        Some(children) =>
+            for child in children.expect_array().map_err(json_error)?:
+                match child.get("spans"):
+                    Some(spans) =>
+                        for span in spans.expect_array().map_err(json_error)?:
+                            text = text_field(span, "suggested_replacement")
+                            if text != "":
+                                found.append(text)
+                    None => pass
+            return Ok(found)
+
+
+def text_field(value: JsonValue, key: str) -> str:
+    """A string field of a JSON object, or an empty string when it is missing or not a string."""
+    match value.get(key):
+        Some(field) => return field.as_str().unwrap_or("")
+        None => return ""
+
+
+def int_field(value: JsonValue, key: str) -> int:
+    """An integer field of a JSON object, or 0 when it is missing or not an integer."""
+    match value.get(key):
+        Some(field) => return field.as_int().unwrap_or(0)
+        None => return 0
+
+
+pub def project_file(name: str) -> str:
+    """A compiler path made relative to the project that owns it."""
+    if name.startswith(SOURCE_PREFIX):
+        return name[len(SOURCE_PREFIX):]
+    return name
+
+
+def json_error(error: JsonError) -> str:
+    """A JSON diagnostic that clippy printed and the reader could not take apart."""
+    return f"unreadable clippy JSON: {error.message()}"
+
+
+pub def project_output(output: str, project: str) -> Result[str, str]:
+    """The part of `incan lint` output that belongs to one project: the lines before that project's summary line."""
+    summary = compile_pattern(SUMMARY)?
+    mut chunk: list[str] = []
+    mut kept: list[str] = []
+    for line in output.split("\n"):
+        match summary.captures(line):
+            Some(found) =>
+                if found.group(2).unwrap_or("") == project:
+                    kept.extend(chunk)
+                chunk = []
+            None => chunk.append(line)
+    return Ok("\n".join(kept))
+
+
+pub class ErrorReader:
+    """Reads rustc's human-readable errors from a build's output as the needs they express."""
+
+    ansi: Regex
+    failed: Regex
+    diagnostic: Regex
+    location: Regex
+    candidate: Regex
+    inline_candidate: Regex
+    scope: list[Regex]
+    module: Regex
+    unresolved: Regex
+    quoted: Regex
+    listed_candidate: Regex
+    segment: Regex
+    root: Regex
+    method: Regex
+    write: Regex
+    conflict: Regex
+    narrow: Regex
+    private: Regex
+    mismatch: Regex
+
+    @staticmethod
+    pub def compiled() -> Result[ErrorReader, str]:
+        """A reader with every pattern compiled once."""
+        return Ok(
+            ErrorReader(
+                ansi=compile_pattern(ANSI)?,
+                failed=compile_pattern(FAILED_CRATE)?,
+                diagnostic=compile_pattern(DIAGNOSTIC)?,
+                location=compile_pattern(LOCATION)?,
+                candidate=compile_pattern(CANDIDATE)?,
+                inline_candidate=compile_pattern(INLINE_CANDIDATE)?,
+                scope=[compile_pattern(text)? for text in SCOPE_MESSAGES],
+                module=compile_pattern(MODULE_MESSAGE)?,
+                unresolved=compile_pattern(IMPORT_MESSAGE)?,
+                quoted=compile_pattern(QUOTED)?,
+                listed_candidate=compile_pattern(LISTED_CANDIDATE)?,
+                segment=compile_pattern(SEGMENT_MESSAGE)?,
+                root=compile_pattern(ROOT_MESSAGE)?,
+                method=compile_pattern(METHOD_MESSAGE)?,
+                write=compile_pattern(WRITE_MESSAGE)?,
+                conflict=compile_pattern(CONFLICT_MESSAGE)?,
+                narrow=compile_pattern(NARROW_MESSAGE)?,
+                private=compile_pattern(PRIVATE_MESSAGE)?,
+                mismatch=compile_pattern(MISMATCH_MESSAGE)?,
+            ),
+        )
+
+    pub def needs(self, output: str) -> list[Need]:
+        """Every error of a build's output, split into one block per diagnostic and attributed to its crate."""
+        clean = self.ansi.replace_all(output, "")
+        mut crate_name = ""
+        mut block: list[str] = []
+        mut found: list[Need] = []
+        for line in clean.split("\n"):
+            match self.failed.captures(line):
+                Some(failure) =>
+                    found.extend(self.block_needs(crate_name, block))
+                    block = []
+                    crate_name = failure.group(1).unwrap_or("")
+                    continue
+                None => pass
+            if self.diagnostic.is_match(line):
+                found.extend(self.block_needs(crate_name, block))
+                block = [line]
+            elif len(block) > 0:
+                block.append(line)
+        found.extend(self.block_needs(crate_name, block))
+        return found
+
+    def block_needs(self, crate_name: str, block: list[str]) -> list[Need]:
+        """The needs of one diagnostic block: none for a warning or a summary without a position."""
+        if len(block) == 0:
+            return []
+        match self.diagnostic.captures(block[0]):
+            None => return []
+            Some(head) =>
+                if head.group(1).unwrap_or("") != "error" or clippy_finding(block):
+                    return []
+                message = head.group(2).unwrap_or("")
+                for line in block:
+                    match self.location.captures(line):
+                        Some(place) =>
+                            mut base = Need(
+                                kind=NeedKind.Other,
+                                crate_name=crate_name,
+                                file=project_file(place.group(1).unwrap_or("")),
+                                line=int(place.group(2).unwrap_or("0")),
+                                column=int(place.group(3).unwrap_or("0")),
+                                candidates=self.candidates(block),
+                                text=message,
+                            )
+                            self.inaccessible(base, block)
+                            return self.classified(base, message)
+                        None => pass
+                return []
+
+    def inaccessible(self, mut need: Need, block: list[str]) -> None:
+        """Record where an item that rustc says exists but is inaccessible is defined: the location after that note."""
+        mut noted = false
+        for line in block:
+            if len([marker for marker in INACCESSIBLE if marker in line]) > 0:
+                noted = true
+                continue
+            if not noted:
+                continue
+            match self.location.captures(line):
+                Some(place) =>
+                    need.home_file = project_file(place.group(1).unwrap_or(""))
+                    need.home_line = int(place.group(2).unwrap_or("0"))
+                    return
+                None => pass
+
+    def candidates(self, block: list[str]) -> list[str]:
+        """The import paths rustc suggests in a block, in the order it lists them."""
+        mut paths: list[str] = []
+        for line in block:
+            match self.candidate.captures(line):
+                Some(found) => paths.append(found.group(1).unwrap_or(""))
+                None =>
+                    for found in self.inline_candidate.captures_iter(line):
+                        paths.append(found.group(1).unwrap_or(""))
+                    match self.listed_candidate.captures(line):
+                        Some(found) => paths.append(found.group(1).unwrap_or(""))
+                        None => pass
+        return paths
+
+    def classified(self, base: Need, message: str) -> list[Need]:
+        """Read the error's message as the kind of need it is, with the name, and the module for a path."""
+        for scope in self.scope:
+            match scope.captures(message):
+                Some(found) => return [with_kind(base, NeedKind.Scope, found.group(1).unwrap_or(""), "")]
+                None => pass
+        match self.module.captures(message):
+            Some(found) =>
+                return [with_kind(base, NeedKind.Module, found.group(1).unwrap_or(""), found.group(2).unwrap_or(""))]
+            None => pass
+        match self.segment.captures(message):
+            Some(found) =>
+                return [with_kind(base, NeedKind.Module, found.group(1).unwrap_or(""), found.group(2).unwrap_or(""))]
+            None => pass
+        match self.root.captures(message):
+            Some(found) => return [with_kind(base, NeedKind.Module, found.group(1).unwrap_or(""), "crate")]
+            None => pass
+        if self.unresolved.is_match(message):
+            return self.missing_imports(base, message)
+        match self.method.captures(message):
+            Some(found) => return [with_kind(base, NeedKind.Method, found.group(1).unwrap_or(""), "")]
+            None => pass
+        if self.write.is_match(message):
+            return [with_kind(base, NeedKind.Method, "write_fmt", "")]
+        match self.conflict.captures(message):
+            Some(found) => return [with_kind(base, NeedKind.Conflict, found.group(1).unwrap_or(""), "")]
+            None => pass
+        match self.narrow.captures(message):
+            Some(found) => return [with_kind(base, NeedKind.Narrow, found.group(1).unwrap_or(""), "")]
+            None => pass
+        match self.private.captures(message):
+            Some(found) => return [with_kind(base, NeedKind.Private, found.group(1).unwrap_or(""), "")]
+            None => pass
+        match self.mismatch.captures(message):
+            Some(found) =>
+                # A path such as `crate::adapter::query` names its module: the name is missing there.
+                segments = found.group(1).unwrap_or("").split("::")
+                name = segments[len(segments) - 1].clone()
+                if len(segments) > 1:
+                    return [with_kind(base, NeedKind.Module, name, "::".join(segments[: len(segments) - 1]))]
+                return [with_kind(base, NeedKind.Mismatch, name, "")]
+            None => pass
+        return [base]
+
+    def missing_imports(self, base: Need, message: str) -> list[Need]:
+        """
+        One need per path an unresolved import's message names, `super::Name` for example: the name, with the module
+        path as the import wrote it; a probe name says only that the build compiled its site. The message lists every
+        path in full, where the labels beside a long line are cut short.
+        """
+        mut found: list[Need] = []
+        for quoted in self.quoted.captures_iter(message):
+            segments = quoted.group(1).unwrap_or("").split("::")
+            if len(segments) < 2:
+                continue
+            name = segments[len(segments) - 1].clone()
+            module = "::".join(segments[: len(segments) - 1])
+            if name == PROBE:
+                found.append(with_kind(base, NeedKind.Probe, name, module))
+            else:
+                found.append(with_kind(base, NeedKind.Module, name, module))
+        if len(found) == 0:
+            return [base]
+        return found
+
+
+def clippy_finding(block: list[str]) -> bool:
+    """Whether an error block is a clippy lint a crate denies, which no import explains, rather than a compile error."""
+    for line in block:
+        if CLIPPY_LINK in line:
+            return true
+    return false
+
+
+def with_kind(base: Need, kind: NeedKind, name: str, module: str) -> Need:
+    """A copy of `base` read as one kind of need for one name."""
+    mut need = base.clone()
+    need.kind = kind
+    need.name = name
+    need.module = module
+    return need

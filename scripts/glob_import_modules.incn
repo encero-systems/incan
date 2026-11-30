@@ -1,0 +1,560 @@
+"""
+Brace regions, `mod` declarations and module trees of Rust crates, read from their sources without a Rust parser.
+
+A scan skips comments, strings, raw strings, character literals and lifetimes, so only real braces open and close
+regions. A region that `mod name {` opens is an inline module; `mod name;` declares a module in another file. A crate's
+module tree starts at its root file and follows those declarations, `#[path]` included, so a module path that the
+compiler names can be mapped back to a file and a region, and a line of a file to the module that contains it.
+"""
+
+from std.fs import Path
+from check_support import read
+
+# Characters that continue an identifier, a number or a keyword.
+const WORD: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+# Characters that start an identifier.
+const IDENTIFIER_START: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_"
+# Letters that start the name of a type, such as an enum a glob imports the variants of.
+const CAPITALS: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+# Literal prefixes that open a raw string, and those that open an ordinary string.
+const RAW_PREFIXES: FrozenList[str] = ["r", "br", "cr"]
+const STRING_PREFIXES: FrozenList[str] = ["b", "c"]
+
+
+@derive(Clone)
+pub model Region:
+    """
+    One brace pair: where it opens and closes, the inline module it opens if any, whether it is the body of a macro
+    invocation such as `items! { ... }`, and its enclosing region.
+    """
+
+    pub open_line: int
+    pub open_column: int
+    pub close_line: int = 0
+    pub close_column: int = 0
+    pub module: str = ""
+    pub test_only: bool = false
+    pub invocation: bool = false
+    pub parent: int = -1
+
+    pub def contains(self, line: int, column: int) -> bool:
+        """Whether a position lies strictly between the region's braces."""
+        after_open = line > self.open_line or (line == self.open_line and column > self.open_column)
+        before_close = line < self.close_line or (line == self.close_line and column < self.close_column)
+        return after_open and before_close
+
+
+@derive(Clone)
+pub model ModuleDeclaration:
+    """One `mod name;` declaration: its name, line, enclosing region, `#[path]` and whether it is test-only."""
+
+    pub name: str
+    pub line: int
+    pub region: int
+    pub path: str = ""
+    pub test_only: bool = false
+
+
+@derive(Clone)
+pub model Inclusion:
+    """One `include!("file")` item: the file, relative to the including file's directory, and its enclosing region."""
+
+    pub path: str
+    pub region: int
+
+
+@derive(Clone)
+pub model FileShape:
+    """The brace regions, module declarations and included files of one source file."""
+
+    pub regions: list[Region] = []
+    pub declarations: list[ModuleDeclaration] = []
+    pub inclusions: list[Inclusion] = []
+
+    pub def innermost(self, line: int, column: int) -> int:
+        """The deepest region containing a position, or -1 at the file's top level."""
+        mut found = -1
+        for index in range(len(self.regions)):
+            if self.regions[index].contains(line, column):
+                found = index
+        return found
+
+    pub def inline_modules(self, region: int) -> list[str]:
+        """The inline modules enclosing a region, outermost first, the region itself included when it is one."""
+        mut names: list[str] = []
+        mut current = region.clone()
+        while current >= 0:
+            if self.regions[current].module != "":
+                names = [self.regions[current].module] + names
+            current = self.regions[current].parent
+        return names
+
+    pub def test_region(self, region: int) -> bool:
+        """Whether a region lies inside an inline module compiled only into test builds."""
+        mut current = region.clone()
+        while current >= 0:
+            if self.regions[current].module != "" and self.regions[current].test_only:
+                return true
+            current = self.regions[current].parent
+        return false
+
+    pub def item_region(self, region: int) -> int:
+        """The region an item at `region` belongs to: macro invocation bodies around it count as their surroundings."""
+        mut current = region.clone()
+        while current >= 0 and self.regions[current].invocation:
+            current = self.regions[current].parent
+        return current
+
+    pub def module_region(self, region: int) -> int:
+        """The innermost inline module region at or above a region, or -1 for the file's own module."""
+        mut current = region.clone()
+        while current >= 0:
+            if self.regions[current].module != "":
+                return current
+            current = self.regions[current].parent
+        return -1
+
+
+class RustScanner:
+    """A single pass over one file's characters that records brace regions and module declarations."""
+
+    characters: list[str]
+    position: int = 0
+    line: int = 1
+    column: int = 1
+    stack: list[int] = []
+    tokens: list[str] = []
+    regions: list[Region] = []
+    declarations: list[ModuleDeclaration] = []
+    inclusions: list[Inclusion] = []
+
+    @staticmethod
+    pub def over(source: str) -> RustScanner:
+        """A scanner positioned at the start of `source`."""
+        return RustScanner(characters=[character for character in source])
+
+    pub def shape(mut self) -> FileShape:
+        """Scan every character and return the regions and declarations found."""
+        while self.position < len(self.characters):
+            self.step()
+        return FileShape(regions=self.regions, declarations=self.declarations, inclusions=self.inclusions)
+
+    def peek(self, offset: int) -> str:
+        """The character `offset` places ahead, or an empty string past the end."""
+        index = self.position + offset
+        if index < len(self.characters):
+            return self.characters[index]
+        return ""
+
+    def advance(mut self) -> None:
+        """Move past one character, keeping the 1-based line and column."""
+        if self.characters[self.position] == "\n":
+            self.line += 1
+            self.column = 1
+        else:
+            self.column += 1
+        self.position += 1
+
+    def step(mut self) -> None:
+        """Read the next lexeme: a comment, literal, brace, statement end, word or punctuation."""
+        character = self.characters[self.position]
+        following = self.peek(1)
+        if character == "/" and following == "/":
+            while self.position < len(self.characters) and self.characters[self.position] != "\n":
+                self.advance()
+        elif character == "/" and following == "*":
+            self.block_comment()
+        elif character == "\"":
+            self.tokens.append(self.string())
+        elif character == "'":
+            self.quote()
+        elif character == "{":
+            self.open_brace()
+        elif character == "}":
+            self.close_brace()
+        elif character == ";":
+            self.end_statement()
+            self.advance()
+        elif character in WORD:
+            self.word()
+        elif character in " \t\r\n":
+            self.advance()
+        else:
+            self.tokens.append(character)
+            self.advance()
+
+    def block_comment(mut self) -> None:
+        """Skip a block comment, which Rust nests."""
+        mut depth = 0
+        while self.position < len(self.characters):
+            if self.characters[self.position] == "/" and self.peek(1) == "*":
+                depth += 1
+                self.advance()
+            elif self.characters[self.position] == "*" and self.peek(1) == "/":
+                depth -= 1
+                self.advance()
+                if depth == 0:
+                    self.advance()
+                    return
+            self.advance()
+
+    def string(mut self) -> str:
+        """Skip an ordinary string literal from its opening quote and return it as a `"`-marked token."""
+        self.advance()
+        mut text: list[str] = []
+        while self.position < len(self.characters) and self.characters[self.position] != "\"":
+            if self.characters[self.position] == "\\":
+                self.advance()
+            if self.position < len(self.characters):
+                text.append(self.characters[self.position])
+                self.advance()
+        if self.position < len(self.characters):
+            self.advance()
+        return "\"" + "".join(text)
+
+    def raw_string(mut self) -> str:
+        """Skip a raw string literal from its first `#` or quote and return it as a `"`-marked token."""
+        mut hashes = 0
+        while self.peek(0) == "#":
+            hashes += 1
+            self.advance()
+        self.advance()
+        mut closing = "\""
+        for _ in range(hashes):
+            closing += "#"
+        mut text: list[str] = []
+        while self.position < len(self.characters):
+            if self.raw_closing(closing):
+                for _ in range(len(closing)):
+                    self.advance()
+                return "\"" + "".join(text)
+            text.append(self.characters[self.position])
+            self.advance()
+        return "\"" + "".join(text)
+
+    def raw_closing(self, closing: str) -> bool:
+        """Whether the closing quote and hashes of a raw string start here."""
+        for offset in range(len(closing)):
+            if self.peek(offset) != closing[offset]:
+                return false
+        return true
+
+    def quote(mut self) -> None:
+        """Skip a character literal, or keep a lifetime or label as a `'` token."""
+        if self.peek(1) == "\\":
+            self.advance()
+            self.advance()
+            self.advance()
+            while self.position < len(self.characters) and self.characters[self.position] != "'":
+                self.advance()
+            if self.position < len(self.characters):
+                self.advance()
+        elif self.peek(2) == "'":
+            self.advance()
+            self.advance()
+            self.advance()
+        else:
+            self.tokens.append("'")
+            self.advance()
+
+    def word(mut self) -> None:
+        """Read an identifier, keyword or number, or the literal that a prefix such as `r#` or `b` opens."""
+        mut text: list[str] = []
+        while self.position < len(self.characters) and self.characters[self.position] in WORD:
+            text.append(self.characters[self.position])
+            self.advance()
+        word = "".join(text)
+        if word in RAW_PREFIXES and self.raw_string_follows():
+            self.tokens.append(self.raw_string())
+        elif word in STRING_PREFIXES and self.peek(0) == "\"":
+            self.tokens.append(self.string())
+        elif word == "b" and self.peek(0) == "'":
+            self.quote()
+        elif word == "r" and self.peek(0) == "#" and self.peek(1) in IDENTIFIER_START and self.peek(1) != "":
+            # A raw identifier such as `r#type` names `type`.
+            self.advance()
+            self.word()
+        else:
+            self.tokens.append(word)
+
+    def raw_string_follows(self) -> bool:
+        """Whether a raw string's hashes and opening quote start here."""
+        mut offset = 0
+        while self.peek(offset) == "#":
+            offset += 1
+        return self.peek(offset) == "\""
+
+    def open_brace(mut self) -> None:
+        """Open a region, naming the inline module that `mod name {` opens."""
+        mut parent = -1
+        if len(self.stack) > 0:
+            parent = self.stack[len(self.stack) - 1]
+        region = Region(
+            open_line=self.line,
+            open_column=self.column,
+            module=declared_module(self.tokens),
+            test_only=test_attribute(self.tokens),
+            invocation=len(self.tokens) > 0 and self.tokens[len(self.tokens) - 1] == "!",
+            parent=parent,
+        )
+        self.regions.append(region)
+        self.stack.append(len(self.regions) - 1)
+        self.tokens = []
+        self.advance()
+
+    def close_brace(mut self) -> None:
+        """Close the innermost open region at this position."""
+        if len(self.stack) > 0:
+            index = self.stack.pop()
+            self.regions[index].close_line = self.line
+            self.regions[index].close_column = self.column
+        self.tokens = []
+        self.advance()
+
+    def end_statement(mut self) -> None:
+        """Record the `mod name;` declaration or `include!("file");` item that this semicolon ends."""
+        mut region = -1
+        if len(self.stack) > 0:
+            region = self.stack[len(self.stack) - 1]
+        included = included_file(self.tokens)
+        if included != "":
+            self.inclusions.append(Inclusion(path=included, region=region))
+        name = declared_module(self.tokens)
+        if name != "":
+            self.declarations.append(
+                ModuleDeclaration(
+                    name=name,
+                    line=self.line,
+                    region=region,
+                    path=path_attribute(self.tokens),
+                    test_only=test_attribute(self.tokens),
+                ),
+            )
+        self.tokens = []
+
+
+pub def file_shape(source: str) -> FileShape:
+    """The brace regions and module declarations of one file's text."""
+    mut scanner = RustScanner.over(source)
+    return scanner.shape()
+
+
+def included_file(tokens: list[str]) -> str:
+    """The file that a statement ending in `include!("file")` includes, or an empty string."""
+    count = len(tokens)
+    if count < 5 or tokens[count - 5] != "include" or tokens[count - 4] != "!" or tokens[count - 1] != ")":
+        return ""
+    literal = tokens[count - 2].clone()
+    if tokens[count - 3] != "(" or not literal.startswith("\""):
+        return ""
+    return literal[1:]
+
+
+def declared_module(tokens: list[str]) -> str:
+    """The module that a statement ending in `mod name` declares, or an empty string."""
+    count = len(tokens)
+    if count < 2 or tokens[count - 2] != "mod" or tokens[count - 1] == "":
+        return ""
+    if tokens[count - 1][0] in IDENTIFIER_START:
+        return tokens[count - 1]
+    return ""
+
+
+def outer_attributes(tokens: list[str]) -> list[list[str]]:
+    """The tokens inside each `#[...]` outer attribute of a statement, without the inner `#![...]` ones."""
+    mut attributes: list[list[str]] = []
+    mut index = 0
+    while index + 1 < len(tokens):
+        if tokens[index] == "#" and tokens[index + 1] == "[":
+            mut depth = 0
+            mut inside: list[str] = []
+            mut cursor = index + 1
+            while cursor < len(tokens):
+                if tokens[cursor] == "[":
+                    depth += 1
+                elif tokens[cursor] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                if depth > 0 and cursor > index + 1:
+                    inside.append(tokens[cursor])
+                cursor += 1
+            attributes.append(inside)
+            index = cursor
+        index += 1
+    return attributes
+
+
+def test_attribute(tokens: list[str]) -> bool:
+    """Whether a statement carries a `#[cfg(...)]` that compiles it only into test builds."""
+    for attribute in outer_attributes(tokens):
+        if len(attribute) > 0 and attribute[0] == "cfg" and "test" in attribute and "not" not in attribute:
+            return true
+    return false
+
+
+def path_attribute(tokens: list[str]) -> str:
+    """The file a `#[path = "..."]` attribute names, or an empty string."""
+    for attribute in outer_attributes(tokens):
+        if len(attribute) == 3 and attribute[0] == "path" and attribute[1] == "=":
+            value = attribute[len(attribute) - 1].clone()
+            if value.startswith("\""):
+                return value[1:]
+    return ""
+
+
+@derive(Clone)
+pub model ModuleLocation:
+    """Where a module's items are written: a file and the inline module region in it, -1 for the whole file."""
+
+    pub file: str
+    pub region: int
+    pub test_only: bool
+
+
+pub class CrateModules:
+    """The module tree of one crate, read from its root file through every `mod` declaration."""
+
+    pub loaf: Path
+    pub files: Dict[str, FileShape] = {}
+    pub file_modules: Dict[str, str] = {}
+    pub locations: Dict[str, ModuleLocation] = {}
+
+    pub def visit(mut self, file: str, module: str, directory: str, test: bool) -> Result[None, str]:
+        """Read one module file and every module it declares or includes, recursively."""
+        return self.read_module(file, module, directory, test, false)
+
+    def read_module(mut self, file: str, module: str, directory: str, test: bool, included: bool) -> Result[None, str]:
+        """
+        Read one file of a module, and the files it declares and includes.
+
+        1. Scan the file and record its module, unless another file of the module includes it, and its inline modules.
+        2. Follow each `mod name;` to `name.rs`, `name/mod.rs` or its `#[path]`, below the declaring module's directory.
+        3. Read each `include!("file")` as part of the module around it.
+        """
+        # 1. The file's own module and its inline modules.
+        if file in self.files:
+            return Ok(None)
+        path = self.loaf.joinpath(file)
+        if not path.is_file():
+            return Ok(None)
+        shape = file_shape(read(path)?)
+        self.files[file] = shape
+        self.file_modules[file] = module
+        if not included:
+            self.locations[module] = ModuleLocation(file=file, region=-1, test_only=test)
+        for index in range(len(shape.regions)):
+            if shape.regions[index].module != "":
+                inline = "::".join(shape.inline_modules(index))
+                self.locations[f"{module}::{inline}"] = ModuleLocation(
+                    file=file, region=index, test_only=test or shape.test_region(index),
+                )
+        # 2. The files the declarations name.
+        for declaration in shape.declarations:
+            chain = shape.inline_modules(declaration.region)
+            parent = nested(module, chain, "::")
+            below = nested(directory, chain, "/")
+            child = self.declared_file(file, below, declaration, len(chain) == 0)
+            child_test = test or declaration.test_only or shape.test_region(declaration.region)
+            self.read_module(child, f"{parent}::{declaration.name}", child_directory(child), child_test, false)?
+        # 3. The files the module includes.
+        for inclusion in shape.inclusions:
+            chain = shape.inline_modules(inclusion.region)
+            included_test = test or shape.test_region(inclusion.region)
+            target = joined(parent_directory(file), inclusion.path)
+            self.read_module(target, nested(module, chain, "::"), nested(directory, chain, "/"), included_test, true)?
+        return Ok(None)
+
+    def declared_file(self, file: str, below: str, declaration: ModuleDeclaration, top: bool) -> str:
+        """The file a `mod` declaration loads: its `#[path]`, else `name.rs`, else `name/mod.rs`."""
+        if declaration.path != "":
+            if top:
+                return joined(parent_directory(file), declaration.path)
+            return joined(below, declaration.path)
+        flat = joined(below, f"{declaration.name}.rs")
+        if self.loaf.joinpath(flat).is_file():
+            return flat
+        return joined(below, f"{declaration.name}/mod.rs")
+
+    pub def module_at(self, file: str, line: int, column: int) -> str:
+        """The module that contains a position of a file, or an empty string for a file outside the crate."""
+        match self.file_modules.get(file):
+            Some(module) =>
+                shape = self.files[file]
+                chain = shape.inline_modules(shape.module_region(shape.innermost(line, column)))
+                if len(chain) == 0:
+                    return module
+                return f"{module}::{"::".join(chain)}"
+            None => return ""
+
+    pub def test_at(self, file: str, line: int, column: int) -> bool:
+        """
+        Whether a position is compiled only into test builds: its module's `#[cfg(test)]` chain says so, or a block
+        around it, such as the body of a `#[cfg(test)]` function or `impl`, is test-only itself.
+        """
+        module = self.module_at(file, line, column)
+        match self.locations.get(module):
+            Some(location) =>
+                if location.test_only:
+                    return true
+            None => return false
+        shape = self.files[file].clone()
+        mut current = shape.innermost(line, column)
+        while current >= 0:
+            if shape.regions[current].test_only:
+                return true
+            current = shape.regions[current].parent
+        return false
+
+    pub def resolve(self, module: str, path: str) -> str:
+        """
+        The absolute path a `use` path names from `module`: `crate`, `self` and `super` are resolved, a first
+        segment that is a child module of `module`, or a capitalized item such as an enum, is local, and any other
+        first segment is another crate.
+        """
+        segments = path.split("::")
+        mut base: list[str] = module.split("::")
+        mut index = 0
+        if segments[0] == "crate":
+            base = ["crate"]
+            index = 1
+        elif segments[0] == "self":
+            index = 1
+        elif segments[0] == "super":
+            while index < len(segments) and segments[index] == "super":
+                if len(base) > 1:
+                    base = base[: len(base) - 1]
+                index += 1
+        elif f"{module}::{segments[0]}" not in self.locations and segments[0][:1] not in CAPITALS:
+            return path
+        return "::".join(base + segments[index:])
+
+
+pub def nested(base: str, names: list[str], separator: str) -> str:
+    """`base` followed by each of `names`, joined by `separator`: a module path or a directory below inline modules."""
+    mut path = base.clone()
+    for name in names:
+        path = f"{path}{separator}{name}"
+    return path
+
+
+pub def child_directory(file: str) -> str:
+    """The directory below which a module file's own `mod name;` declarations live."""
+    parent = parent_directory(file)
+    name = file.split("/")[len(file.split("/")) - 1]
+    if name in ["mod.rs", "lib.rs", "main.rs"]:
+        return parent
+    return joined(parent, name[: len(name) - 3])
+
+
+pub def parent_directory(file: str) -> str:
+    """The directory part of a relative path, or an empty string for a bare name."""
+    parts = file.split("/")
+    return "/".join(parts[: len(parts) - 1])
+
+
+pub def joined(directory: str, name: str) -> str:
+    """A relative path below `directory`, which may be empty."""
+    if directory == "":
+        return name
+    return f"{directory}/{name}"
