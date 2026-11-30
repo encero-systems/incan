@@ -2,7 +2,7 @@
 //!
 //! These are the user-facing method names available on `str`/`FrozenStr` in the language surface.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a string method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -235,14 +235,43 @@ pub fn as_str(id: StringMethodId) -> &'static str {
 
 /// Return the full metadata entry for a string method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: StringMethodId) -> &'static StringMethodInfo {
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`STRING_METHODS`], so the lookup cannot miss; the compiler-internal slice
+/// operation reads its own entry outside the table. The check after this function proves at compile time that every
+/// table entry is the one its own id reads.
+pub const fn info_for(id: StringMethodId) -> &'static StringMethodInfo {
     match id {
+        StringMethodId::Upper => const { &STRING_METHODS[0] },
+        StringMethodId::Lower => const { &STRING_METHODS[1] },
+        StringMethodId::Strip => const { &STRING_METHODS[2] },
+        StringMethodId::Replace => const { &STRING_METHODS[3] },
+        StringMethodId::Join => const { &STRING_METHODS[4] },
+        StringMethodId::ToString => const { &STRING_METHODS[5] },
+        StringMethodId::SplitWhitespace => const { &STRING_METHODS[6] },
+        StringMethodId::Split => const { &STRING_METHODS[7] },
+        StringMethodId::Contains => const { &STRING_METHODS[8] },
+        StringMethodId::StartsWith => const { &STRING_METHODS[9] },
+        StringMethodId::EndsWith => const { &STRING_METHODS[10] },
+        StringMethodId::Len => const { &STRING_METHODS[11] },
+        StringMethodId::IsEmpty => const { &STRING_METHODS[12] },
+        StringMethodId::Encode => const { &STRING_METHODS[13] },
         StringMethodId::Slice => &STRING_SLICE_METHOD,
-        _ => super::info_for_impl(STRING_METHODS, id, "string method info missing"),
     }
 }
+
+/// Every entry of [`STRING_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's
+/// entry.
+const _: () = {
+    let mut index = 0;
+    while index < STRING_METHODS.len() {
+        let entry = &STRING_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a string method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Build one stable string method registry entry, with no examples.
 const fn info(

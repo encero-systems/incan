@@ -1,6 +1,6 @@
 //! Dict method surface vocabulary.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a dict method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -71,11 +71,31 @@ pub fn as_str(id: DictMethodId) -> &'static str {
 
 /// Return the full metadata entry for a dict method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: DictMethodId) -> &'static DictMethodInfo {
-    super::info_for_impl(DICT_METHODS, id, "dict method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`DICT_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: DictMethodId) -> &'static DictMethodInfo {
+    match id {
+        DictMethodId::Keys => const { &DICT_METHODS[0] },
+        DictMethodId::Values => const { &DICT_METHODS[1] },
+        DictMethodId::Get => const { &DICT_METHODS[2] },
+        DictMethodId::Insert => const { &DICT_METHODS[3] },
+        DictMethodId::ContainsKey => const { &DICT_METHODS[4] },
+    }
 }
+
+/// Every entry of [`DICT_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's entry.
+const _: () = {
+    let mut index = 0;
+    while index < DICT_METHODS.len() {
+        let entry = &DICT_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a dict method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Whether calling the method changes the dict it is called on: `insert` does; `keys`, `values`, `get` and
 /// `contains_key` only read it.

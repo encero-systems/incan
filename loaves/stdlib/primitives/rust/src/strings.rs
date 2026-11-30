@@ -348,9 +348,13 @@ pub fn str_contains<H: AsRef<str>, N: AsRef<str>>(haystack: H, needle: N) -> boo
 
 /// Runtime f-string composition using shared semantics.
 ///
-/// `parts` length must be one greater than `args` length.
+/// `parts` length must be one greater than `args` length. The lowering's call always has that shape, so a mismatch
+/// is a defect of the generated call; it is raised as a runtime error naming both counts.
 pub fn fstring(parts: &[&str], args: &[String]) -> String {
-    semantics_fstring(parts, args)
+    match semantics_fstring(parts, args) {
+        Ok(text) => text,
+        Err(mismatch) => raise(mismatch),
+    }
 }
 
 /// Render an Incan `float` as text the way Python spells it: always visibly a float.

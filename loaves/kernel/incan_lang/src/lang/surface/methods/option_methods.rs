@@ -1,5 +1,5 @@
 use super::LangItemInfo;
-use crate::lang::registry::{RFC, RfcId, Since, Stability};
+use crate::lang::registry::{RFC, RfcId, Since, Stability, same_spelling};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum OptionMethodId {
@@ -87,10 +87,36 @@ pub fn as_str(id: OptionMethodId) -> &'static str {
     info_for(id).canonical
 }
 
-/// Return the full metadata entry for an option method; panics if the registry has no entry for `id`.
-pub fn info_for(id: OptionMethodId) -> &'static OptionMethodInfo {
-    super::info_for_impl(OPTION_METHODS, id, "option method info missing")
+/// Return the full metadata entry for an option method.
+///
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`OPTION_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: OptionMethodId) -> &'static OptionMethodInfo {
+    match id {
+        OptionMethodId::AsMut => const { &OPTION_METHODS[0] },
+        OptionMethodId::Copied => const { &OPTION_METHODS[1] },
+        OptionMethodId::UnwrapOr => const { &OPTION_METHODS[2] },
+        OptionMethodId::Unwrap => const { &OPTION_METHODS[3] },
+        OptionMethodId::IsSome => const { &OPTION_METHODS[4] },
+        OptionMethodId::IsNone => const { &OPTION_METHODS[5] },
+        OptionMethodId::Clone => const { &OPTION_METHODS[6] },
+    }
 }
+
+/// Every entry of [`OPTION_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's
+/// entry.
+const _: () = {
+    let mut index = 0;
+    while index < OPTION_METHODS.len() {
+        let entry = &OPTION_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "an option method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Build one stable option method registry entry, with no examples.
 const fn info(

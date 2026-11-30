@@ -1,6 +1,6 @@
 //! FrozenSet method surface vocabulary.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a frozen set method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -52,11 +52,30 @@ pub fn as_str(id: FrozenSetMethodId) -> &'static str {
 
 /// Return the full metadata entry for a frozen set method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: FrozenSetMethodId) -> &'static FrozenSetMethodInfo {
-    super::info_for_impl(FROZEN_SET_METHODS, id, "frozen set method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`FROZEN_SET_METHODS`], so the lookup cannot miss. The check after this
+/// function proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: FrozenSetMethodId) -> &'static FrozenSetMethodInfo {
+    match id {
+        FrozenSetMethodId::Len => const { &FROZEN_SET_METHODS[0] },
+        FrozenSetMethodId::IsEmpty => const { &FROZEN_SET_METHODS[1] },
+        FrozenSetMethodId::Contains => const { &FROZEN_SET_METHODS[2] },
+    }
 }
+
+/// Every entry of [`FROZEN_SET_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's
+/// entry.
+const _: () = {
+    let mut index = 0;
+    while index < FROZEN_SET_METHODS.len() {
+        let entry = &FROZEN_SET_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a frozen set method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Build one stable frozen set method registry entry, with no examples.
 const fn info(

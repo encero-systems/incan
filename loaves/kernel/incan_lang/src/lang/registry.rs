@@ -474,3 +474,25 @@ pub struct LangItemInfo<Id> {
     pub stability: Stability,
     pub examples: &'static [Example],
 }
+
+/// Return whether two registry spellings are the same text, in a form `const` checks can call.
+///
+/// Registry lookups match their id exhaustively and read each entry at a constant position. Each registry pairs that
+/// lookup with a compile-time check that every table entry is the one the lookup returns for its id, comparing the
+/// entries by their canonical spelling, which is unique within a table. `str` equality is not callable in `const`
+/// contexts, so this compares the bytes.
+#[must_use]
+pub(crate) const fn same_spelling(left: &str, right: &str) -> bool {
+    let (left, right) = (left.as_bytes(), right.as_bytes());
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < left.len() {
+        if left[index] != right[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}

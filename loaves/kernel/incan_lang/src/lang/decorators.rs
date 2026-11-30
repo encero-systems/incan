@@ -13,7 +13,7 @@
 //!
 //! Known namespace prefixes are registered in [`DECORATOR_NAMESPACES`] so that the validator can distinguish "unknown
 //! decorator in the `rust` namespace" from "completely unknown decorator".
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for supported decorators.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -190,12 +190,38 @@ pub fn as_str(id: DecoratorId) -> &'static str {
 }
 
 /// Return the metadata entry for a decorator.
-pub fn info_for(id: DecoratorId) -> &'static DecoratorInfo {
-    let Some(info) = DECORATORS.iter().find(|d| d.id == id) else {
-        panic!("decorator info missing for {id:?}");
-    };
-    info
+///
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`DECORATORS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: DecoratorId) -> &'static DecoratorInfo {
+    match id {
+        DecoratorId::Derive => const { &DECORATORS[0] },
+        DecoratorId::RustDerive => const { &DECORATORS[1] },
+        DecoratorId::Marker => const { &DECORATORS[2] },
+        DecoratorId::CBinding => const { &DECORATORS[3] },
+        DecoratorId::NoImplicitCoercion => const { &DECORATORS[4] },
+        DecoratorId::StaticMethod => const { &DECORATORS[5] },
+        DecoratorId::ClassMethod => const { &DECORATORS[6] },
+        DecoratorId::Requires => const { &DECORATORS[7] },
+        DecoratorId::Describe => const { &DECORATORS[8] },
+        DecoratorId::ProviderOperation => const { &DECORATORS[9] },
+        DecoratorId::MadePrivate => const { &DECORATORS[10] },
+    }
 }
+
+/// Every entry of [`DECORATORS`] is the one [`info_for`] returns for its id, so no arm reads another decorator's entry.
+const _: () = {
+    let mut index = 0;
+    while index < DECORATORS.len() {
+        let entry = &DECORATORS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a decorator lookup arm reads another decorator's entry"
+        );
+        index += 1;
+    }
+};
 
 const fn info(
     id: DecoratorId,

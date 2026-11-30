@@ -47,9 +47,9 @@ pub fn str_contains(haystack: &str, needle: &str) -> bool {
 /// - `s`: String to measure.
 ///
 /// ## Returns
-/// - `i64`: Number of Unicode scalar values.
+/// - `i64`: Number of Unicode scalar values. A string holds at most `isize::MAX` bytes, so the count always fits.
 pub fn str_len(s: &str) -> i64 {
-    s.chars().count() as i64
+    i64::try_from(s.chars().count()).unwrap_or(i64::MAX)
 }
 
 /// Concatenate two strings.
@@ -180,7 +180,7 @@ pub fn str_slice(
         }
         let stride = step.unsigned_abs();
         for (distance, character) in s[start_byte..end_byte].chars().enumerate() {
-            if (distance as u64).is_multiple_of(stride) {
+            if u64::try_from(distance).is_ok_and(|distance| distance.is_multiple_of(stride)) {
                 out.push(character);
             }
         }
@@ -195,7 +195,7 @@ pub fn str_slice(
     }
     let stride = step.unsigned_abs();
     for (distance, character) in s[end_byte..start_byte].chars().rev().enumerate() {
-        if (distance as u64).is_multiple_of(stride) {
+        if u64::try_from(distance).is_ok_and(|distance| distance.is_multiple_of(stride)) {
             out.push(character);
         }
     }
@@ -339,6 +339,30 @@ pub fn str_join<S: AsRef<str>>(sep: &str, items: &[S]) -> String {
     items.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(sep)
 }
 
+/// The literal parts and formatted arguments handed to [`fstring`] disagree in length.
+///
+/// A compiled f-string always has one more literal part than arguments: the text before, between and after the
+/// values. A mismatch is therefore a defect of the generated call, never of the program that wrote the f-string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FStringPartsMismatch {
+    /// Number of literal parts received.
+    pub parts: usize,
+    /// Number of formatted arguments received.
+    pub args: usize,
+}
+
+impl fmt::Display for FStringPartsMismatch {
+    /// Name both counts and the shape a compiled f-string always has.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "f-string assembly received {} literal parts for {} formatted arguments; a compiled f-string has one more \
+             part than arguments",
+            self.parts, self.args
+        )
+    }
+}
+
 /// Compose an f-string from literal parts and already-formatted arguments.
 ///
 /// ## Parameters
@@ -346,30 +370,37 @@ pub fn str_join<S: AsRef<str>>(sep: &str, items: &[S]) -> String {
 /// - `args`: Already-formatted argument strings.
 ///
 /// ## Returns
-/// - `String`: Assembled string.
-///
-/// ## Panics
-/// - If `parts.len() != args.len() + 1` (mismatched part/arg lengths).
+/// - `Ok(String)`: Each part followed by its argument, then the final part.
+/// - `Err(FStringPartsMismatch)`: If `parts.len() != args.len() + 1`; the caller decides how a defective call fails.
 ///
 /// ## Notes
 /// - Formatting is the caller's responsibility; this only concatenates.
-pub fn fstring(parts: &[&str], args: &[String]) -> String {
-    if parts.len() != args.len() + 1 {
-        // Defensive: compiler should ensure lengths match.
-        panic!("fstring parts/args length mismatch");
+pub fn fstring(parts: &[&str], args: &[String]) -> Result<String, FStringPartsMismatch> {
+    let mismatch = FStringPartsMismatch {
+        parts: parts.len(),
+        args: args.len(),
+    };
+    let Some((last, leading)) = parts.split_last() else {
+        return Err(mismatch);
+    };
+    if leading.len() != args.len() {
+        return Err(mismatch);
     }
     let mut out = String::new();
-    for i in 0..args.len() {
-        out.push_str(parts[i]);
-        out.push_str(&args[i]);
+    for (part, arg) in leading.iter().zip(args) {
+        out.push_str(part);
+        out.push_str(arg);
     }
-    out.push_str(parts.last().unwrap_or(&""));
-    out
+    out.push_str(last);
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{StringAccessError, str_char_at, str_slice, str_slice_byte_range, str_slice_from_byte_offset};
+    use super::{
+        FStringPartsMismatch, StringAccessError, fstring, str_char_at, str_slice, str_slice_byte_range,
+        str_slice_from_byte_offset,
+    };
 
     /// Preserve scalar indexing and Python-like bounds for ASCII text.
     #[test]
@@ -438,5 +469,26 @@ mod tests {
         ] {
             assert_eq!(result, Err(StringAccessError::IndexOutOfRange));
         }
+    }
+
+    /// Interleave each literal part with its argument and end with the final part, including the no-argument case.
+    #[test]
+    fn fstring_interleaves_parts_and_arguments() {
+        let args = ["1".to_string(), "two".to_string()];
+        assert_eq!(fstring(&["x=", ", y=", "!"], &args), Ok("x=1, y=two!".to_string()));
+        assert_eq!(fstring(&["", ""], &args[..1]), Ok("1".to_string()));
+        assert_eq!(fstring(&["plain"], &[]), Ok("plain".to_string()));
+    }
+
+    /// Refuse parts and arguments whose lengths disagree, reporting both counts, instead of panicking.
+    #[test]
+    fn fstring_refuses_mismatched_parts_and_arguments() {
+        let args = ["1".to_string()];
+        assert_eq!(
+            fstring(&["a", "b", "c"], &args),
+            Err(FStringPartsMismatch { parts: 3, args: 1 })
+        );
+        assert_eq!(fstring(&["a"], &args), Err(FStringPartsMismatch { parts: 1, args: 1 }));
+        assert_eq!(fstring(&[], &[]), Err(FStringPartsMismatch { parts: 0, args: 0 }));
     }
 }

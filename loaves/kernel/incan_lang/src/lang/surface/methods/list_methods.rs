@@ -1,6 +1,6 @@
 //! List method surface vocabulary.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a list method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -124,11 +124,37 @@ pub fn as_str(id: ListMethodId) -> &'static str {
 
 /// Return the full metadata entry for a list method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: ListMethodId) -> &'static ListMethodInfo {
-    super::info_for_impl(LIST_METHODS, id, "list method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`LIST_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: ListMethodId) -> &'static ListMethodInfo {
+    match id {
+        ListMethodId::Append => const { &LIST_METHODS[0] },
+        ListMethodId::Extend => const { &LIST_METHODS[1] },
+        ListMethodId::Clone => const { &LIST_METHODS[2] },
+        ListMethodId::Pop => const { &LIST_METHODS[3] },
+        ListMethodId::Contains => const { &LIST_METHODS[4] },
+        ListMethodId::Swap => const { &LIST_METHODS[5] },
+        ListMethodId::Reserve => const { &LIST_METHODS[6] },
+        ListMethodId::ReserveExact => const { &LIST_METHODS[7] },
+        ListMethodId::Remove => const { &LIST_METHODS[8] },
+        ListMethodId::Count => const { &LIST_METHODS[9] },
+        ListMethodId::Index => const { &LIST_METHODS[10] },
+    }
 }
+
+/// Every entry of [`LIST_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's entry.
+const _: () = {
+    let mut index = 0;
+    while index < LIST_METHODS.len() {
+        let entry = &LIST_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a list method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Whether calling the method changes the list it is called on: the methods that add, remove or reorder elements,
 /// or change the list's capacity, do; `clone`, `contains`, `count` and `index` only read it.
