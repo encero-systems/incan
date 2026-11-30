@@ -90,7 +90,7 @@ fn unit_text(generation: &str) -> String {
 fn caller(socket: &str, payload: &str) -> Result<Connection, String> {
     let mut connected = dial(&socket.to_owned())?;
     bound_reads(&mut connected, 5);
-    send_frame(&mut connected, &payload.as_bytes().to_vec())?;
+    send_frame(&connected, &payload.as_bytes().to_vec())?;
     Ok(connected)
 }
 
@@ -98,7 +98,7 @@ fn caller(socket: &str, payload: &str) -> Result<Connection, String> {
 fn raw_caller(socket: &str, sent: &[u8]) -> Result<Connection, String> {
     let mut connected = dial(&socket.to_owned())?;
     bound_reads(&mut connected, 5);
-    write_raw(&mut connected, &sent.to_vec())?;
+    write_raw(&connected, &sent.to_vec())?;
     Ok(connected)
 }
 
@@ -106,7 +106,7 @@ fn raw_caller(socket: &str, sent: &[u8]) -> Result<Connection, String> {
 fn record_caller(socket: &str, request: &RecordMessage) -> Result<Connection, String> {
     let mut connected = dial(&socket.to_owned())?;
     bound_reads(&mut connected, 5);
-    send_frame(&mut connected, &encode_record_message(request, GENERATION))?;
+    send_frame(&connected, &encode_record_message(request, GENERATION))?;
     Ok(connected)
 }
 
@@ -808,12 +808,12 @@ fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcom
     let arguments = vec!["--check".to_owned(), "/p/unit.json".to_owned(), "/p/sysroot".to_owned()];
     let compile_request = compile_frame(generation, &arguments, "/p", "/p/out", "/p/err", false)?;
     assert_eq!(&compile_request[..4], b"CRMB");
-    send_frame(&mut compiling, &compile_request)?;
+    send_frame(&compiling, &compile_request)?;
     let command = served(&mut host)?;
     assert!(command.cwd == "/p" && command.stdout == "/p/out");
     assert_eq!(command.arguments, vec!["/p/unit.json", "/p/sysroot"]);
     complete(&mut host, &ActivationOutcome::Exited(3), -1, -1);
-    let result = receive_frame(&mut compiling)?;
+    let result = receive_frame(&compiling)?;
     assert_eq!(&result[..4], b"CRMB");
     assert_eq!(read_completion(&result, generation)?.status, 3);
     assert!(read_completion(&result, "cw3-another").is_err());
@@ -827,7 +827,7 @@ fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcom
     });
     let packet = record_frame(&request, generation)?;
     assert_eq!(&packet[..4], b"CRMB");
-    send_frame(&mut preparing, &packet)?;
+    send_frame(&preparing, &packet)?;
     assert!(
         matches!(served_record(&mut host)?, RecordMessage::Prepare(value) if value.stage == "final" && value.snapshot == "s")
     );
@@ -839,7 +839,7 @@ fn current_compiler_and_record_activations_share_typed_socket_frames() -> Outcom
         -1,
         -1,
     );
-    let answer = receive_frame(&mut preparing)?;
+    let answer = receive_frame(&preparing)?;
     assert!(
         matches!(decode_record_message(&answer, generation)?, RecordMessage::Prepared(value) if value.prepared_root == "prepared")
     );

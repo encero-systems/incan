@@ -36,16 +36,9 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
-from compiler_namespace_products import (
-    contract_key,
-    stage_call_contracts,
-    interface_key,
-    member_key,
-    member_plan_inputs,
-    prepare_namespace_products,
-)
+from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
-from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
 from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
 from compiler_owner_records import read_eligibility
 from compiler_body_values import (
@@ -122,7 +115,7 @@ def staged_namespace_values(row: CompiledNamespaceValue, stable: str) -> Result[
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
-    prepare_namespace_products(transaction, source, scope, namespace, "fixture", [], rank, "fixture namespace")?
+    source.prepare_namespace_products(transaction, scope, namespace, "fixture", [], rank, "fixture namespace")?
     committed = commit(transaction).map_err((error) => error.message())?
     mut products: list[bytes] = []
     measure_frame_reads(true)
@@ -535,7 +528,7 @@ pub def test_executable_reads_require_the_current_callee_contract() -> Result[No
     target = SettledCallContract(target="provider", digest=after, reader="", owner="")
     mut module = CompiledNamespaceValue(module="file.incn", interface=b"i", body_ir=b"b", dependencies=[],
         call_contracts=Some([owner, target]), call_reads=[SettledCallRead(reader="call#1", target="provider", digest=after)])
-    links = stage_call_contracts(tx, source, "main", [module])?
+    links = source.stage_call_contracts(tx, "main", [module])?
     supplier = contract_key("main", "provider")
     assert links.owners["checked/caller"] == [supplier]
     assert links.modules["file.incn"] == [supplier]
@@ -543,9 +536,9 @@ pub def test_executable_reads_require_the_current_callee_contract() -> Result[No
     assert get(committed, encode_record_key(supplier)?).map_err((error) => error.message())?.is_some()
     mut mismatch = begin(committed)
     module.call_reads = [SettledCallRead(reader="call#1", target="provider", digest=before)]
-    assert stage_call_contracts(mismatch, source, "main", [module]).is_err()
+    assert source.stage_call_contracts(mismatch, "main", [module]).is_err()
     module.call_contracts = Some([owner])
-    assert stage_call_contracts(mismatch, source, "main", [module]).is_err()
+    assert source.stage_call_contracts(mismatch, "main", [module]).is_err()
     return Ok(None)
 
 

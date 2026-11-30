@@ -49,9 +49,7 @@ pub from compiler_captured_sources import (
 )
 from compiler_prepared_records import PreparedBodyRecordSource
 pub from compiler_prepared_records import prepared_product_request
-from compiler_namespace_products import (
-    ExecutableCallInputs, prepare_namespace_products, stage_call_contracts,
-)
+from compiler_namespace_products import ExecutableCallInputs
 from compiler_lowering_order import LoweringOrders
 from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value, lowering_event_source
 from compiler_plan_modules import (
@@ -304,7 +302,7 @@ def stage_compiled_scope_and_namespaces(
             staged_certificates.add(position.evidence)
     if let Some(prior) = selected:
         retire_missing_functions(prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs)?
-    executable = stage_call_contracts(staged.transaction, staged.source, origin, authenticated.outputs.namespaces)?
+    executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, retained, authenticated.restored_owners, selected,
@@ -481,7 +479,7 @@ def stage_compiled_namespaces(
         if order.contains_key(namespace.module):
             position = order[namespace.module]
         rank = ProducerRank(namespace=position.rank, stage=ProducerStage.Signature, dependency=0)
-        prepare_namespace_products(prepared, source, scope, namespace, origin, reads, rank, position.evidence)?
+        source.prepare_namespace_products(prepared, scope, namespace, origin, reads, rank, position.evidence)?
         # Restoring the complete record also restores positioned spans and editor documentation.
         reads.append(prepared_product_request(projection.positioned.key))
         if namespace.module in dependency_reads:

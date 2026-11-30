@@ -79,7 +79,7 @@ pub class Connection:
                     None => return -1
                     Some(open) => return int(open.as_raw_fd())
 
-    pub def read_part(mut self, count: int, bound: int) -> Result[bytes, str]:
+    pub def read_part(self, count: int, bound: int) -> Result[bytes, str]:
         """Read exactly a bounded part, polling a would-block stream until its configured deadline."""
         if count < 0 or count > bound:
             return Err("transport read exceeds its bound")
@@ -107,7 +107,7 @@ pub class Connection:
                             return Err(f"cannot read frame: {error}")
         return Ok(payload)
 
-    pub def send(mut self, payload: bytes) -> Result[None, str]:
+    pub def send(self, payload: bytes) -> Result[None, str]:
         """
         Write one frame.
 
@@ -123,7 +123,7 @@ pub class Connection:
         # 3. The payload follows.
         return self.write_part(payload, "the frame")
 
-    pub def write_part(mut self, part: bytes, what: str) -> Result[None, str]:
+    pub def write_part(self, part: bytes, what: str) -> Result[None, str]:
         """Write all of one part of a frame; a failure names the part."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_mut():
             None => return Err(CLOSED)
@@ -132,7 +132,7 @@ pub class Connection:
                     Ok(_) => return Ok(None)
                     Err(error) => return Err(f"cannot write {what}: {error}")
 
-    pub def receive(mut self) -> Result[bytes, str]:
+    pub def receive(self) -> Result[bytes, str]:
         """
         Read one frame's payload. A header that is not a length, a length over the bound or a payload cut short
         refuses it.
@@ -161,13 +161,13 @@ pub class Connection:
                     None => pass
                     Some(open) => _ = open.set_read_timeout(limit)
 
-    pub def poll_reads(mut self) -> Result[None, str]:
+    pub def poll_reads(self) -> Result[None, str]:
         """Put reads in nonblocking mode for a caller that polls readiness and resumes partial frames."""
         match self.stream.lock().map_err((_) => "the connection lock is poisoned")?.as_ref():
             None => return Err(CLOSED)
             Some(open) => return open.set_nonblocking(true).map_err((error) => f"cannot poll socket: {error}")
 
-    pub def write_at_most(mut self, seconds: u64) -> None:
+    pub def write_at_most(self, seconds: u64) -> None:
         """Bound each write by `seconds`."""
         # A timeout the system refuses leaves the socket unbounded, which only delays a stuck peer's refusal. A closed
         # connection has no writes left to bound, and the next write reports a poisoned lock.
