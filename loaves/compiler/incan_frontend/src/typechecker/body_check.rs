@@ -135,7 +135,10 @@ mod checked_views;
 mod declaration_owners;
 pub(crate) mod records;
 
-use artifact_merge::*;
+use artifact_merge::{
+    append_c_abi, append_calls, append_local_expressions, append_protocols, append_references, append_rust,
+    append_traits,
+};
 #[cfg(test)]
 mod tests;
 

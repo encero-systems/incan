@@ -1,6 +1,11 @@
 //! Symbol table construction, module and package configuration, and builtin symbols.
 
-use super::*;
+use super::{
+    BuiltinFnId, CallableParam, CanonicalSymbolId, CollectionTypeId, FunctionInfo, HashMap, HashSet, InventoryRevision,
+    ParamKind, ResolvedType, Scope, ScopeKind, Span, Symbol, SymbolId, SymbolKind, SymbolOrigin, SymbolTable, TraitId,
+    TraitInfo, TypeInfo, UNION_TYPE_NAME, VariantInfo, builtins, canonical_builtin_function_identity, collections,
+    constructors, conventions, numerics, stringlike, surface_types, traits,
+};
 
 impl SymbolTable {
     /// Create a root module scope populated with the language's builtin symbols.

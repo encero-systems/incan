@@ -1,7 +1,7 @@
 //! Deferred layouts of a compiled Loaf's declarations: what an install records instead of building each layout, and
 //! the build a lookup runs the first time it reads one.
 
-use super::*;
+use super::{ApiDeclaration, Arc, CanonicalSymbolId, HashMap, LibraryManifest, SymbolKind, TypeChecker, TypeInfo};
 use crate::library_manifest::compiler_records::RecordFamily;
 use crate::library_manifest::declaration_records::{qualified_name, restored_nominal_declaration};
 use crate::library_manifest::install_record::LoafInstallRecord;

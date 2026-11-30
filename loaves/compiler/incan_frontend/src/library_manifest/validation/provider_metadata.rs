@@ -1,6 +1,11 @@
 //! Field visibility, Rust ABI, contract metadata, and compiled provider metadata validation.
 
-use super::*;
+use super::{
+    ApiDeclaration, CHECKED_API_METADATA_SCHEMA_VERSION, CHECKED_REGISTRY_METADATA_SCHEMA_VERSION,
+    COMPILED_PROVIDER_METADATA_SCHEMA_VERSION, CONTRACT_METADATA_SCHEMA_VERSION, CompiledProviderMetadata, Component,
+    HashSet, LibraryManifestError, MemberVisibilityExport, Path, RUST_ABI_SCHEMA_VERSION, RawLibraryManifest,
+    SemanticSourceTargetKind, validate_checked_api_public_namespaces,
+};
 
 /// Reject field-visibility states that are not valid on their decoded manifest surface.
 pub(super) fn validate_field_visibilities(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {

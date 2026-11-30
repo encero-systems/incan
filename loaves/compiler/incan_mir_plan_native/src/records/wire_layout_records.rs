@@ -4,7 +4,13 @@
 //! are read from their identity-ordered slots. A shape here and its description in `wire_schema.rs` change
 //! together.
 
-use crate::records::prelude::*;
+use crate::records::prelude::{
+    EnumDeclaration, EnumVariant, FallibleIteratorMethods, FieldLifecycle, FieldMetadata, IteratorMethods,
+    ModelDeclaration, NativeTraitAdoption, NativeTraitMethod, Parameter, Wire, WirePositions, ZipCarrier,
+    boolean_value, list, number, optional, read_carrier, read_checked_type, read_list, read_optional, read_plan_type,
+    read_source_span, read_tuple_element, required, text, wire_carrier, wire_checked_type, wire_fields, wire_plan_type,
+    wire_source_span, wire_tuple_element,
+};
 
 /// Project one `StoredLayoutEnumDeclaration` onto its schema-admitted Crumb record.
 pub(crate) fn wire_enum_declaration(value: &EnumDeclaration) -> Result<Wire, String> {

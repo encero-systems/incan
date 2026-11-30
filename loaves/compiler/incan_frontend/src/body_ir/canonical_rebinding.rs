@@ -149,7 +149,7 @@ fn refresh_statements(statements: &mut [bir::Statement], rebind: &impl Fn(&mut C
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DependencyCallTargets, bir, displaced_call_target};
     use incan_semantics_core::{
         CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind,
     };

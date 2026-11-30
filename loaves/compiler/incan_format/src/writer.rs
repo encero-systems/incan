@@ -175,7 +175,7 @@ impl FormatWriter {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FormatConfig, FormatWriter};
     use crate::config::QuoteStyle;
 
     /// One step of a writer script: an operation, or a check of the writer's state at that point.
@@ -325,7 +325,7 @@ mod tests {
     }
 
     use Output::{Contains, EndsWith, Is, StartsWith};
-    use Step::*;
+    use Step::{BlankLines, Dedent, Exceeds, Fits, Indent, IndentIs, Newline, RemainingIs, Space, Write, Writeln};
 
     const WRITER_CASES: &[WriterCase] = &[
         WriterCase {

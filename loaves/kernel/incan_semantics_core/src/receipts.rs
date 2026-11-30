@@ -582,7 +582,10 @@ impl std::fmt::Display for OperationReceipt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AttributeSensitivity, AuthorityDecision, AuthorityMode, CanonicalSymbolId, OPERATION_RECEIPT_SCHEMA_VERSION,
+        OperationReceipt, ReceiptAttribute, ReceiptContractViolation, ReceiptStatus, ReplayClassification,
+    };
     use crate::facts::{AuthorityDenialReason, AuthorityGrantContext, AuthorityProvenance, SemanticSourceTargetKind};
 
     /// Build an authority decision for `host.http.request` requested by `app.billing.charge`.

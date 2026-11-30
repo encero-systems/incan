@@ -64,7 +64,7 @@ pub(super) fn decode(bytes: &[u8], module: &CompilerNodeId, source: &str) -> Res
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CallableBodyProducts, CompilerNodeId, decode, encode};
     use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 

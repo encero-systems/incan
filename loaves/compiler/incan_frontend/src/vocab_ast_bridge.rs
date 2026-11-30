@@ -15,8 +15,15 @@ use crate::ast;
 mod internal_to_public;
 mod public_to_internal;
 
-pub use internal_to_public::*;
-pub use public_to_internal::*;
+use internal_to_public::internal_expr_to_public;
+#[cfg(test)]
+use internal_to_public::internal_vocab_clause_to_public;
+pub use internal_to_public::{internal_statement_to_public, internal_vocab_block_to_public};
+use public_to_internal::public_decorator_from_internal;
+pub use public_to_internal::{
+    public_declarations_to_internal_with_anchor, public_expr_to_internal, public_expr_to_internal_with_anchor,
+    public_expression_to_internal,
+};
 
 const CURRENT_FIELD_SENTINEL_IDENT: &str = "__incan_vocab_current_row";
 

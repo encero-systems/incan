@@ -317,7 +317,7 @@ fn route_capture_names(path: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ItemFn, RouteArgs, expand_route};
 
     #[test]
     fn parse_methods_array_collects_all_methods() -> Result<(), Box<dyn std::error::Error>> {

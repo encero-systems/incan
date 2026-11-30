@@ -1,7 +1,10 @@
 use crate::ast::{ImportDecl, ImportKind, Spanned, Visibility};
 use crate::diagnostics::{errors, lints};
 
-use super::*;
+use super::{
+    CompileError, Declaration, DiagnosticOrigin, DiagnosticPhase, DiagnosticPosition, Program, SourcePositionIndex,
+    Span, code_for_error, explain, phase_for_typecheck_span, stable_diagnostic,
+};
 
 /// One retained line-start table preserves byte-offset behavior at line boundaries and inside UTF-8 scalars.
 #[test]

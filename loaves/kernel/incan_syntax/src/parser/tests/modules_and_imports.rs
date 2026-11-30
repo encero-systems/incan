@@ -2,7 +2,10 @@
 //! import` forms (`pub` re-exports, `rust::` versions and features, parenthesized item lists (#116), keyword path
 //! segments and item names) and RFC 171's targeted refusal of the retired `rust.module()` directive.
 
-use super::*;
+use super::{
+    CompileError, Declaration, ImportKind, ParseCase, Program, RefusalCase, Spanned, TestModuleDecl, Visibility, lexer,
+    parse_str, parse_with_module_path, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 fn parse_str_with_module_path(source: &str, module_path: Option<&str>) -> Result<Program, Vec<CompileError>> {
     let tokens = lexer::lex(source).map_err(|_| vec![])?;

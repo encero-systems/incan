@@ -1,6 +1,13 @@
 //! Dependency member symbol caches, re-export walks, and member resolution.
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberLinkLocation,
+    DependencyMemberReexport, DependencyMemberResolutionFailure, ExportedSymbol, FunctionInfo, HashMap, HashSet,
+    ImportItem, ImportKind, ImportPath, PUBLIC_LIBRARY_NAMESPACE, Program, ResolvedDependencyMember, ResolvedType,
+    RustImportBindingKind, RustItemInfo, Span, SymbolKind, SymbolOrigin, TransitiveLayout, TypeAliasTarget,
+    TypeChecker, TypeInfo, Visibility, canonicalize_source_module_segments, errors, exported_symbols,
+    logical_source_import_candidates,
+};
 
 impl TypeChecker {
     /// Cache exact member symbols exported by one dependency module for source `from ... import ...` resolution.

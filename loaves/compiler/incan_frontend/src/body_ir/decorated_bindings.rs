@@ -1,7 +1,10 @@
 //! RFC 036 originals with checked module and per-instantiation replacement frames, used exclusively by Body IR.
 
 use super::args::fixed_elements;
-use super::*;
+use super::{
+    BodyBuilder, BodyIrLoweringFacts, IncanCallableParamKind, IncanType, ResolvedType, TypeCheckInfo, ast, bir,
+    hir_span, parameter_types,
+};
 use crate::typechecker::MethodDecoratorReceiverRole;
 use incan_lang::lang::decorators;
 

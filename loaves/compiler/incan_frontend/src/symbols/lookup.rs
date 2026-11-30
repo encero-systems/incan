@@ -1,6 +1,11 @@
 //! Canonical identity minting, declaration identities, lookups, binding transactions and return types.
 
-use super::*;
+use super::{
+    BindingTransaction, CanonicalSymbolId, HashMap, HirSourceSpan, InventoryRevision, ResolvedType,
+    RustImportBindingKind, ScopeDiscriminant, ScopeKind, SemanticSourceTargetKind, Span, Symbol,
+    SymbolBindingCollision, SymbolId, SymbolKind, SymbolNamespace, SymbolOrigin, SymbolTable,
+    canonical_builtin_identity, default_identity_kind, identity_namespace_for_kind, rust_item_origin_and_name,
+};
 
 impl SymbolTable {
     // ---- RFC 120 canonical identity minting ----

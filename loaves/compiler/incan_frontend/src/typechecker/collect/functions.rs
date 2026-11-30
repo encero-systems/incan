@@ -1,6 +1,10 @@
 //! Collection of functions and their type parameter bounds.
 
-use super::*;
+use super::{
+    CallableParam, FunctionBindingInfo, FunctionDecl, FunctionInfo, FunctionOverloadInfo, HashMap, ResolvedType,
+    SemanticSourceTargetKind, Span, Symbol, SymbolId, SymbolKind, TypeBoundInfo, TypeChecker, TypeParam, errors,
+    overloaded_function_emitted_name,
+};
 
 impl TypeChecker {
     /// Register a top-level function declaration.

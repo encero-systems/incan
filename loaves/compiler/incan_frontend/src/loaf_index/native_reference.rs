@@ -253,7 +253,7 @@ fn anchor_root<'a>(root: &'a Option<PathBuf>, anchor: Anchor, reference: &str) -
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{LoafNativeClosure, NATIVE_CLOSURE_SCHEMA, NativeAnchors, Path, PathBuf, PublishedNativeClosure};
 
     /// A closure published in one home resolves into another home that installed the same toolchain and shares the
     /// bakery, and its bytes do not depend on either home.

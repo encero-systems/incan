@@ -1,6 +1,14 @@
 //! Collection of checked public exports, ownership contracts, export identities, and import and alias exports.
 
-use super::*;
+use super::{
+    AliasDecl, CanonicalSymbolId, CheckedAliasExport, CheckedExportIdentity, CheckedExportKind, CheckedFunctionExport,
+    CheckedNamedExport, Declaration, DefaultPathContext, FunctionInfo, ImportDecl, ImportItem, ImportKind, Program,
+    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, TypeChecker, VariableInfo, Visibility,
+    canonicalize_source_module_segments, checked_class_export, checked_const_export, checked_enum_export,
+    checked_function_export, checked_function_type_params, checked_model_export, checked_newtype_export,
+    checked_partial_export, checked_static_export, checked_trait_export, checked_type_alias_export,
+    decorator_resolution,
+};
 
 /// Collect private nominal declarations whose compiler-owned decorator preserves migration guidance for consumers.
 pub fn collect_checked_made_private_types(

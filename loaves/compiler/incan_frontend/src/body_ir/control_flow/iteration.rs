@@ -1,6 +1,9 @@
 //! For-pattern bindings, general and non-range iteration, dictionary values, and in-place item changes.
 
-use super::*;
+use super::{
+    BodyBuilder, CollectionTypeId, HirSourceSpan, IncanType, ast, bir, borrow_iterable_exclusively,
+    borrows_item_exclusively, hir_span, pattern_binds_in_place, tuple_element_types,
+};
 use incan_lang::lang::builtins::BuiltinMethodId;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 

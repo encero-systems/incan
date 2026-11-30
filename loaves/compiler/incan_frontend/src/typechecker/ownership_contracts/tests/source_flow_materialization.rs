@@ -1,6 +1,6 @@
 //! Stored-value and call-result materialization boundaries retained by source flow.
 
-use super::*;
+use super::{InputFlow, TypeChecker, checked, flow, flow_summary, source};
 
 /// An immutable ordinary slot may receive one selected call's fresh closed result. A returned view remains stored
 /// caller-owned state and must not borrow this route merely because its presented value type matches the slot.

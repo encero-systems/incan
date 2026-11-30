@@ -1,6 +1,10 @@
 //! Places, globals, reads, terminal paths, ownership facts, scope drops, and temporaries.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, DeriveId, HirSourceSpan,
+    IncanPrimitiveType, IncanType, SemanticSourceTargetKind, TerminalPath, ast, bir, carrier_projection,
+    count_reads_in_stmts, derives, hir_span, parameter_types,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Resolve one source reference from the canonical identity recorded by typechecking.

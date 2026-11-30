@@ -1,6 +1,13 @@
 //! Recorded fact accessors and call-site fact transfer on `TypeCheckInfo`.
 
-use super::*;
+use super::{
+    BuiltinFnId, BuiltinMethodId, CallSiteFacts, CallableParam, CanonicalSymbolId, CollectionTypeId,
+    ComputedPropertyAccessInfo, ConstValue, ConstructorFieldBinding, ErrorMessageDisplay, FixedUnpackPlan,
+    FunctionOverloadInfo, HashMap, IdentKind, IsInstanceTargetInfo, ParamKind, PartialProjectionInfo,
+    ProtocolIterationInfo, QualifiedTypeReferenceInfo, ResolvedMethodCall, ResolvedMethodDispatch,
+    ResolvedOperatorCall, ResolvedOperatorKind, ResolvedType, RustArgCoercionInfo, SemanticSourceTargetKind,
+    SourceTargetInfo, Span, TypeCheckInfo, ValidatedNewtypeCoercionInfo, callable_param_needs_boundary_snapshot,
+};
 
 impl TypeCheckInfo {
     /// RFC 164: the borrow a native reference parameter of `owner` spells at `slot` (`&T` shared, `&mut T` exclusive).

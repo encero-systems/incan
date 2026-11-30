@@ -884,7 +884,10 @@ fn retain(path: &Path, observation: &Observation, summary: &Summary) -> std::io:
 
 #[cfg(all(test, unix))]
 mod tests {
-    use super::*;
+    use super::{
+        ExecutableSurface, INSTALL_RECORD_SCHEMA, IndexedLoaf, LibraryManifestError, LoafIndexError, LoafInstallRecord,
+        LoafNamespace, artifact_stem, fs, manifest_input,
+    };
     use crate::library_manifest::LibraryManifest;
 
     /// A path executable projection reads a stable manifest, but a manifest replaced while the projection decodes it is

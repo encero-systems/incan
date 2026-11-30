@@ -628,7 +628,10 @@ pub struct AbiV0ReservedFacts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, IncanCallableParam, IncanCallableParamKind,
+        IncanInputAccess, IncanPrimitiveType, IncanType,
+    };
 
     #[test]
     fn semantic_types_render_canonical_incan_spelling() {

@@ -1,6 +1,10 @@
 //! Callees, checked bridge and foreign calls, callable targets, provider operations and method targets.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, ArgumentBinding, Block, BuiltinFnId, BuiltinMethodId, CanonicalSymbolId, CompilerNodeId,
+    Deserialize, HelperOp, HirSourceSpan, IncanType, LoafCallable, LocalId, Operand, PlaceOperand, Serialize,
+    render_runtime_requirement, render_type_arguments,
+};
 
 /// Call target for a [`StatementKind::Call`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

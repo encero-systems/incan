@@ -1,7 +1,10 @@
 //! The type checker's per-owner record accessors: produced, available and refused declaration, local and final
 //! records, retained records, and the physical inputs and digests of a selected graph body.
 
-use super::*;
+use super::{
+    Arc, BodyCheckInput, DiagnosticPositions, Fields, NodeBindingError, Positions, Program, SemanticNodeBindings, Span,
+    StableDeclarationId, TypeChecker, placement, produce_local, restore, unsupported,
+};
 
 impl TypeChecker {
     /// Return how many physical callable owners entered the body-check scope in the current test activation.

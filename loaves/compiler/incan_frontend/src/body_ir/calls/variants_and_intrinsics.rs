@@ -1,6 +1,10 @@
 //! Enum and value-enum variant calls, checked `isinstance` calls, and intrinsic result and option constructors.
 
-use super::*;
+use super::{
+    BodyBuilder, ConstructorId, DeclaredSlot, IdentKind, IncanCallableParamKind, SemanticSourceTargetKind,
+    SymbolOrigin, ast, bir, constructors, hir_span, plan_declared_args, result_variant_kind,
+    semantic_type_from_resolved,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Return the exact retained target for a qualified local fieldless normal-enum member, if safe to materialize.

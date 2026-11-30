@@ -377,7 +377,7 @@ pub fn float_to_string<F: std::borrow::Borrow<f64>>(value: F) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::float_to_string;
 
     #[test]
     fn float_to_string_keeps_an_integral_value_visibly_a_float() {

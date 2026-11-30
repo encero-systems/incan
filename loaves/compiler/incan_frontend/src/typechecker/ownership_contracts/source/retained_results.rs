@@ -4,7 +4,9 @@
 //! those typed selections and generator-expression syntax into the same dependency facts returned views and native
 //! borrowed results use; it never recognizes a dependency from a method's source spelling.
 
-use super::*;
+use super::{
+    Access, Builder, Event, Expr, Loan, LoanId, LoanKind, Path, ResolvedType, Root, Span, Spanned, Unavailable,
+};
 use crate::ast::CallArg;
 use incan_lang::lang::surface::iterator_methods::{self, IteratorMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};

@@ -1,6 +1,10 @@
 //! Function, method and property formatting, receivers, parameters, decorators, fields and bounds.
 
-use super::*;
+use super::{
+    Decorator, DecoratorArg, DecoratorArgValue, Expr, FieldDecl, Formatter, FunctionDecl, ImportPath, Literal,
+    MadePrivateMetadata, MethodDecl, Param, ParamKind, PropertyDecl, Receiver, ResultSource, Spanned, Statement,
+    TraitBound, TypeParam, Visibility,
+};
 
 impl Formatter {
     // ---- Functions and methods ----

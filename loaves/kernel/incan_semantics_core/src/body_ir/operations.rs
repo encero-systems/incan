@@ -1,6 +1,7 @@
 //! Binary operators, argument and spread elements, aggregates and argument bindings.
 
-use super::*;
+use super::{CanonicalSymbolId, ConstructorTarget, Deserialize, IncanType, Operand, Serialize};
+use std::fmt::Write as _;
 
 /// Binary operator kind supported by v0 lowering (arithmetic, bitwise, shift, comparison, identity, boolean).
 ///

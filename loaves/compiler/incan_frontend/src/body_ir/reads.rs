@@ -1,6 +1,6 @@
 //! Read-count analysis: how many times a name is read, which seeds each binding's last-use countdown.
 
-use super::*;
+use super::{KeywordId, SurfaceFeatureKey, ast};
 
 /// Count `name` occurrences across a tail of comprehension/generator clauses, for seeding a `for`-clause binding's
 /// last-use countdown alongside [`ComprehensionTerminal::count_reads`] (see
@@ -309,7 +309,7 @@ pub(super) fn count_reads_in_call_arg(name: &str, arg: &ast::CallArg) -> usize {
 
 #[cfg(test)]
 mod async_read_tests {
-    use super::*;
+    use super::{KeywordId, SurfaceFeatureKey, ast, count_reads_in_expr};
 
     /// A later awaited receiver remains a read when an earlier ordinary call considers moving the binding.
     #[test]

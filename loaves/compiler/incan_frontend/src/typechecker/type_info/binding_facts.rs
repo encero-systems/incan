@@ -1,6 +1,9 @@
 //! Partial projections, source targets, coercions, and function, property and constructor bindings.
 
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, CoercionPolicy, Expr, HashMap, NewtypePrimitiveConstraint, ResolvedType,
+    SemanticSourceTargetKind, Spanned, TypeBoundInfo,
+};
 
 /// Source-level partial projection metadata preserved after collection.
 #[derive(Debug, Clone, serde::Serialize)]

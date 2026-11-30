@@ -1,6 +1,11 @@
 //! Derive support for checked types: native, collection, surface, declared, nominal and newtype derives.
 
-use super::*;
+use super::{
+    ClassInfo, CollectionTypeId, DeriveId, DeriveSupport, EnumInfo, HashMap, MagicMethodId, MethodInfo, NewtypeInfo,
+    ResolvedType, RustItemKind, Spanned, SurfaceDeriveSupport, SurfaceTypeId, TypeChecker, TypeInfo,
+    collection_type_id, derives, is_relation_derive, magic_methods, needs_total_comparison, numerics,
+    payload_defaults_equality, surface_types,
+};
 
 impl TypeChecker {
     // ========================================================================

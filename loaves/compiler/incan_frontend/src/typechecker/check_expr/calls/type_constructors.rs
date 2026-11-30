@@ -1,6 +1,10 @@
 //! Public module type constructors, Rust struct constructors, Rust import calls and graph constructors.
 
-use super::*;
+use super::{
+    CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedType, RustFieldInfo,
+    RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
+    substitute_resolved_type, traits,
+};
 
 impl TypeChecker {
     /// Validate a constructor reached through a checked public module namespace while retaining its provider-owned

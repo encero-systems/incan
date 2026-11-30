@@ -1,6 +1,10 @@
 //! Temporary trait capabilities and tuple, collection, awaitable and named type bounds.
 
-use super::*;
+use super::{
+    CollectionTypeId, HashMap, HashSet, ResolvedType, TraitCapabilityId, TraitCapabilityInfo, TraitCapabilityType,
+    TraitCapabilityTypeArg, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits, numerics,
+    substitute_resolved_type, trait_capabilities,
+};
 
 impl TypeChecker {
     /// Resolve a temporary trait-owned capability bridge for a bound.

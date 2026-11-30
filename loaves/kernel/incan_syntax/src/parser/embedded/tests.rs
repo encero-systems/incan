@@ -8,7 +8,10 @@
 
 #[cfg(test)]
 mod embedded_fragment_tests {
-    use super::*;
+    use super::{
+        CompileError, Declaration, EmbeddedFragmentExpr, EmbeddedNode, EmbeddedTypeShape, EmbeddedValue, Expr, Program,
+        Statement, parse, parse_with_source, parse_with_source_and_lex_errors,
+    };
     use crate::lexer;
 
     type KeywordMap = std::collections::HashMap<String, Vec<incan_vocab::KeywordRegistration>>;

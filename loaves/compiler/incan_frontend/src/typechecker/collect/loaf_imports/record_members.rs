@@ -5,7 +5,10 @@
 use serde_json::Value;
 
 use super::record_types::RecordSpellings;
-use super::*;
+use super::{
+    ApiDeclaration, CanonicalSymbolId, FunctionOverloadInfo, HashMap, ImportItem, LoafImport, PublicModuleMember,
+    ResolvedPublicModuleSymbol, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
+};
 use crate::library_manifest::declaration_records::{DeclarationFacet, OVERLOAD_FIELD, restored_declaration};
 use crate::library_manifest::{CanonicalIdentityExport, ExportIdentity, LibraryIdentityGraph, PackageInternalExports};
 

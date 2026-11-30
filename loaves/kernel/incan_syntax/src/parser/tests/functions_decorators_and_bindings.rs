@@ -1,7 +1,11 @@
 //! Function declarations and parameter lists, decorator paths, arguments and namespaces, `const` / `static` /
 //! `__derives__` bindings, alias and partial declarations, and RFC 104 capability declarations.
 
-use super::*;
+use super::{
+    CompileError, Declaration, DecoratorArg, Expr, Literal, ParseCase, RefusalCase, Span, Statement, Type, Visibility,
+    parse_str, parse_str_err, require_class_decl, require_function_decl, require_model_decl, require_newtype_decl,
+    require_trait_decl, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 /// The full RFC 104 shape: docstring, description, a typed scope block, and checked `requires` references.
 #[test]

@@ -4,7 +4,14 @@
 //! Every Loaf takes this one route (DD-0007): a standard package is a Loaf like a dependency, and its manifest's
 //! checked API is the only source either has.
 
-use super::*;
+use super::{
+    ApiDeclaration, BTreeMap, BTreeSet, CheckedApiMetadataPackage, CompletionItem, CompletionItemKind, Declaration,
+    LoafIndex, LoafNamespace, Program, Span, api_class_markdown, api_const_markdown, api_enum_markdown,
+    api_function_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown, api_static_markdown,
+    api_trait_markdown, api_type_alias_markdown, checked_api_declaration_is_public_namespace_member,
+    checked_api_markdown, checked_api_modules_for_public_namespace, checked_api_public_module_paths,
+    identifier_at_offset, stdlib,
+};
 
 /// Complete the public modules and declarations of the Loaf module a `from <module> import …` line names.
 pub(super) fn import_item_completions(line_prefix: &str, loaves: &LoafIndex) -> Option<Vec<CompletionItem>> {

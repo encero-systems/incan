@@ -1,6 +1,17 @@
 //! Rust item references, checked capability, registry and C binding records, and program records.
 
-use super::*;
+use super::{
+    CAbiInteropArtifacts, CodegraphBuilder, CodegraphCBindingCallRecord, CodegraphCBindingFacadeRecord,
+    CodegraphCBindingRecord, CodegraphCapabilityRecord, CodegraphCapabilityScopeDimension, CodegraphContainmentRecord,
+    CodegraphDeclarationRecord, CodegraphImportBinding, CodegraphLanguage, CodegraphProvenance, CodegraphRecord,
+    CodegraphReferenceRecord, CodegraphRegistryRecord, Declaration, ImportDecl, ImportKind, ParsedModule, Span,
+    Visibility, c_binding_call_record_id, c_binding_declaration_id, c_binding_descriptor_identity,
+    c_binding_enum_record, c_binding_facade_record_id, c_binding_raw_call_owner_declaration_id, c_binding_record_id,
+    c_binding_resource_record, c_binding_struct_record, c_binding_symbol_record, capability_record_id,
+    checked_registry_subject_kind, checked_registry_value_json, codegraph_canonical_identity, containment_record,
+    declaration_id, declaration_summary, export_record, link_capability_as_str, provenance_for_identity,
+    registry_record_id, rust_path_display, source_span, visibility_spelling, visible_source_text,
+};
 
 impl<'analysis> CodegraphBuilder<'analysis> {
     /// Record each Rust item an import brings into scope as a reference fact of its own.

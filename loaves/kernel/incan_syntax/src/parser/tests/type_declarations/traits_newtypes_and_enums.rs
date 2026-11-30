@@ -1,6 +1,11 @@
 //! Trait supertraits and adoptions, newtypes and rusttypes, interop edges, metadata keys and enums.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Declaration, InteropAdapterKind, InteropDirection, ParseCase, Receiver,
+    RefusalCase, Type, ValueEnumLiteral, ValueEnumType, collections, parse_str, parse_str_err, require_class_decl,
+    require_enum_decl, require_newtype_decl, require_simple_type, require_trait_decl, run_parse_cases,
+    run_refusal_cases, test_failure,
+};
 
 #[test]
 fn test_parse_method_trait_target_after_return_type_is_rejected() -> Result<(), Vec<CompileError>> {

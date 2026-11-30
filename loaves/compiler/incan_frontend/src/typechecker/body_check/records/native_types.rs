@@ -1,6 +1,6 @@
 //! Structural primitives for persisted native storage types.
 
-use super::*;
+use super::{NodeBindingError, Positions, next, read_number};
 use incan_semantics_core::{
     IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, RuntimeBuiltinType,
 };

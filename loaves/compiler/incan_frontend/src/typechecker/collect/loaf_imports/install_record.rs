@@ -1,7 +1,10 @@
 //! The install record of a compiled Loaf: what installing it reads of its manifest
 //! ([`crate::library_manifest::install_record`]).
 
-use super::*;
+use super::{
+    ApiDeclaration, Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef,
+    SemanticSourceTargetKind, SymbolOrigin, TypeChecker,
+};
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::install_record::{
     INSTALL_RECORD_SCHEMA, InstallCanonicalType, InstallDeclaration, InstallDeclarationKind, InstallExportKind,

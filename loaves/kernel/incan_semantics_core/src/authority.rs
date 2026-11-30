@@ -166,7 +166,10 @@ impl AuthorityDecisionSource for StaticAuthority {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AuthorityDecisionSource, AuthorityDenialReason, AuthorityMode, AuthorityRequest, CanonicalSymbolId,
+        StaticAuthority,
+    };
     use crate::facts::SemanticSourceTargetKind;
     use crate::test_rows::{MutRow, run_mut_rows};
 

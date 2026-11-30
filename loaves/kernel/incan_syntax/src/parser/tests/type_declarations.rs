@@ -3,7 +3,12 @@
 //! properties, bodyless trait methods, supertraits and trait adoption, interop edges, enum diagnostics (#113) and value
 //! enums.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Declaration, EnumDecl, InteropAdapterKind, InteropDirection, ParseCase, Receiver,
+    RefusalCase, Spanned, Type, ValueEnumLiteral, ValueEnumType, Visibility, collections, parse_str, parse_str_err,
+    require_class_decl, require_model_decl, require_newtype_decl, require_source_span, require_trait_decl,
+    run_parse_cases, run_refusal_cases, test_failure,
+};
 
 mod methods_models_and_properties;
 mod traits_newtypes_and_enums;

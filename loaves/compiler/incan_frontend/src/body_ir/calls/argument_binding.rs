@@ -1,7 +1,12 @@
 //! Argument planning and binding: borrows for `mut` parameters, planned and declared argument slots, and factory
 //! arguments.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, IdentKind,
+    IncanCallableParamKind, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, SymbolOrigin, ast, bir,
+    expand_shaped_spread, fixed_elements, fixed_spreads, hir_span, named_static_receiver_type, parameter_types,
+    plan_declared_args,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Keep the source trait instantiation independently of the method's own generic header. Synthetic calls with

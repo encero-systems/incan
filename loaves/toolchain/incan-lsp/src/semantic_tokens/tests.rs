@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Category, ClassifiedRange, LineIndex, Modifier, Program, SemanticTokenModifier, SemanticTokenType, TOKEN_MODIFIERS,
+    TOKEN_TYPES, classified_ranges, encode, lexer, line_pieces_indexed,
+};
 use crate::test_rows::{SourceRow, run_source_rows};
 use incan_syntax::parser;
 

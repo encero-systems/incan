@@ -1,6 +1,9 @@
 //! Rust path and crate description, primitive types, public items, constructors and path resolution.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, DefId, DefKind, HashMap, HashSet, MacroKinds, RustItemKind, RustItemMetadata, RustMacroForm,
+    RustMacroInfo, RustTypeInfo, RustVisibility, Ty, TyCtxt, describe, inherent_methods, note_named, trait_impls, ty,
+};
 
 /// Describe named paths and bounded signature dependencies, closing unambiguous selected public field layouts
 /// transitively. Field records can be reached through nested Options and collections without a source import of each

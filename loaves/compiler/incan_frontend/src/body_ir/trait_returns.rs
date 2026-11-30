@@ -699,7 +699,7 @@ fn type_base(ty: &IncanType) -> Option<&str> {
 
 #[cfg(test)]
 mod carrier_identity_tests {
-    use super::*;
+    use super::{BTreeMap, bir, retained_return_owner};
 
     /// Canonical spelling alone cannot grant a witness, and a competing checked binding refuses it.
     #[test]

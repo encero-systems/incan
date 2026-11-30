@@ -1,6 +1,9 @@
 //! Rust type ASTs for planned types: carriers, references, collections, generators and callable objects.
 
-use super::*;
+use super::{
+    Carrier, ListLeaf, PlanType, RuntimeCarrier, Span, ThinVec, ast, hashed_type, ident, list_leaf_type, numeric_ty,
+    range_field_types, thin_vec, tuple_element_type, type_token_ty, zip_signature_ty,
+};
 
 /// Retain the standard library's absolute carrier identity independently of source nominal spellings.
 pub(super) fn standard_path(segments: &[&str], span: Span) -> ast::Path {

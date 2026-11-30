@@ -192,7 +192,7 @@ impl Default for PackageInternalExports {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::PackageInternalExports;
     use crate::library_manifest::LibraryManifest;
 
     #[test]

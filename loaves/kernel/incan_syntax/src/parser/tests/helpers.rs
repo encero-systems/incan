@@ -1,7 +1,10 @@
 //! Helpers that more than one parser test module uses: lexing and parsing a source string, the exact-span fixture
 //! lookup, and the declaration-shape accessors. A helper only one module needs stays private in that module.
 
-use super::*;
+use super::{
+    ClassDecl, CompileError, Declaration, FunctionDecl, ModelDecl, NewtypeDecl, Program, Span, Spanned, TraitDecl,
+    lexer, parse,
+};
 
 pub(super) fn parse_str(source: &str) -> Result<Program, Vec<CompileError>> {
     let tokens = lexer::lex(source).map_err(|_| vec![])?;

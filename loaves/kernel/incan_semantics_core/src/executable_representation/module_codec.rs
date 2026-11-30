@@ -1,6 +1,10 @@
 //! Module encoding and decoding, representation versions, and trait field bindings.
 
-use super::*;
+use super::{
+    BTreeSet, Body, BodyIrModule, CompilerNodeId, EXECUTABLE_REPRESENTATION_VERSION, EncodedModuleRepresentation,
+    EncodedOwnerRepresentation, ExecutableRepresentationError, NominalDeclaration, OLDEST_SUPPORTED_VERSION, Serialize,
+    TraitFieldBindings, malformed,
+};
 
 /// Encode an entire checked module for internal round-trip diagnostics.
 ///

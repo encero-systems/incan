@@ -1,6 +1,13 @@
 //! Identity graph coverage, nominal members, root and nested backing, and export identity projections.
 
-use super::*;
+use super::{
+    ApiDeclaration, BTreeSet, CanonicalIdentityExport, CanonicalIdentityOriginExport, ExportIdentityKind,
+    ExportIdentityProjection, LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+    LibraryManifestError, RawLibraryManifest, api_declaration_backs_identity_entry, canonical_identity_matches_path,
+    checked_api_alias_chain_reaches, dependency_hop, package_local_identity_target_matches, record_member_identity,
+    root_canonical_identity, validate_canonical_identity, validate_member_identity, validate_method_identities,
+    validate_nominal_member_identities,
+};
 
 /// Validate the versioned canonical identity boundary before any consumer hydrates frontend facts from it.
 pub(super) fn validate_identity_graph(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {

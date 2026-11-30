@@ -1,7 +1,10 @@
 //! F-string interpolation spans: multiple interpolations, nested expressions, closures, the debug format marker, direct
 //! zero-argument calls, method calls with indexing and comprehension filters.
 
-use super::*;
+use super::{
+    CompileError, Declaration, Expr, FStringFormat, FStringPart, ParseCase, Span, Statement, parse_str,
+    require_source_span, run_parse_cases, test_failure,
+};
 
 /// Build a structured fixture-shape failure for fallible parser tests.
 fn parser_test_error(message: &str) -> Vec<CompileError> {

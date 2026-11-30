@@ -393,7 +393,11 @@ fn present_stable_diagnostic(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CompileError, DiagnosticPhase, DiagnosticSeverity, NumberOrString, Position, RelatedDeclarationSource,
+        RelatedDeclarationSources, Url, compile_error_to_diagnostic, compile_error_to_diagnostic_with_phase,
+        compile_error_to_diagnostic_with_phase_and_sources, offset_to_position, position_to_offset,
+    };
 
     #[test]
     fn test_offset_to_position() {

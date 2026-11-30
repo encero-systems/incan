@@ -1,5 +1,5 @@
 //! Checked callable product fields shared with the Incan graph codec at the private compiler boundary.
-use super::*;
+use super::{Cell, Project, read_fields};
 use crate::ast::Span;
 use crate::library_manifest::FunctionExport;
 use incan_semantics_core::stable_identity::{DeclarationSignature, StableDeclarationId, StableDeclarationLocation};

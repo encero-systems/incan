@@ -1,6 +1,10 @@
 //! Recorded expression types, value destinations, exported bindings, and source targets.
 
-use super::*;
+use super::{
+    CBindingFunctionCall, CanonicalSymbolId, CheckedImportBindings, CheckedSourceBinding, DeriveId, FixedUnpackPlan,
+    ResolvedType, RustItemKind, SourceTargetInfo, Span, SymbolKind, TypeChecker, TypeInfo, errors,
+    numeric_type_id_for_compat,
+};
 
 impl TypeChecker {
     /// Record an expression's resolved type and the identities of its completed native storage. Native defaults

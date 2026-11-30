@@ -683,7 +683,7 @@ pub fn body_docstring(body: &crate::body_ir::Body) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Serialize, semantic_digest};
 
     /// Adjacent variable-length values must not be able to run together.
     ///

@@ -1,6 +1,9 @@
 //! Checked Rust interop artifacts: layouts, enums, conversions, calls, signatures and iteration hooks.
 
-use super::*;
+use super::{
+    BTreeMap, CallableParam, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, RustArgCoercionInfo,
+    RustTraitImportInfo, Span,
+};
 
 /// Rust interop decisions that must be preserved exactly across lowering.
 #[derive(Debug, Default, Clone)]

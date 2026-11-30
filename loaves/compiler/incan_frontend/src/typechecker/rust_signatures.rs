@@ -1,6 +1,11 @@
 //! Checked types for Rust signatures, callable bounds, shapes, and Rust display spellings.
 
-use super::*;
+use super::{
+    CallableParam, CollectionTypeId, NumericTypeId, ParamKind, RUST_NEVER_TYPE_DISPLAY, ResolvedType, RustFunctionSig,
+    RustImportBindingKind, RustItemKind, RustPayloadCarrier, RustTypeShape, Symbol, SymbolKind, TypeChecker, TypeInfo,
+    collection_name, collection_type_id, numerics, render_rust_type_shape_path, rust_display_is_owned_string,
+    split_canonical_public_library_type_name, strip_rust_borrow_lifetimes,
+};
 
 impl TypeChecker {
     /// Derive one checked call's loan identities from its retained Rust signature. Explicit lifetime names and type

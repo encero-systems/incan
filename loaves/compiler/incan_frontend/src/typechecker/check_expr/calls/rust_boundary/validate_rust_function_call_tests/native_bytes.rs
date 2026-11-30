@@ -1,6 +1,6 @@
 //! Rust byte buffers are Incan bytes wherever a signature names them.
 
-use super::*;
+use super::{ResolvedType, RustFunctionSig, Span, TypeChecker};
 
 /// A `Vec<u8>` result, alone or inside `Result` and `Option`, is Incan `bytes`.
 #[test]

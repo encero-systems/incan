@@ -230,7 +230,7 @@ const fn info(
 
 #[cfg(test)]
 mod implication_tests {
-    use super::*;
+    use super::{DeriveId, implied_derives};
 
     #[test]
     fn ord_implies_the_equality_and_partial_ordering_derives_and_display_implies_debug() {

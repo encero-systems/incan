@@ -1,10 +1,13 @@
 //! Lowering for conditional and looping control flow, and the iteration protocol behind `for`.
 
-use super::args::*;
-use super::primitives::*;
-use super::reads::*;
-use super::refusals::*;
-use super::*;
+use super::args::fixed_elements;
+use super::primitives::{RANGE_UNIT_STEP, range_value_element_type};
+use super::reads::count_reads_in_stmts;
+use super::refusals::{match_pattern_is_supported, tuple_element_types, unsupported_for_pattern};
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir,
+    hir_span,
+};
 
 mod branches_and_loops;
 mod enumerated_and_zipped;

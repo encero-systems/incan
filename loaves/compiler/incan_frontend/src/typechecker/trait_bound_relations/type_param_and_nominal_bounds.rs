@@ -1,6 +1,9 @@
 //! Active type parameter bounds, bound identity and implication, and nominal and primitive trait bounds.
 
-use super::*;
+use super::{
+    DeriveId, HashMap, ResolvedType, SymbolKind, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits,
+    derives, numerics, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Return the active generic placeholder name represented by `ty`.

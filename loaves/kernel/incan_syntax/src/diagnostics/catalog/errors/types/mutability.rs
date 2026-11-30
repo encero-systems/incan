@@ -1,6 +1,6 @@
 //! Mutability and match exhaustiveness errors.
 
-use super::*;
+use super::{CompileError, Span};
 
 // -- Mutability --------------------------------------------------------------
 

@@ -652,7 +652,7 @@ fn get_line_info(source: &str, offset: usize) -> (usize, usize, &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CompileError, DiagnosticRanges, Span, format_error, get_line_info};
 
     /// Supplementary text and tooling facts preserve diagnostic content without growing the common error carrier.
     #[test]

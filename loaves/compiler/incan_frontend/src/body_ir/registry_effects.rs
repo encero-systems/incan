@@ -1,6 +1,9 @@
 //! Checked registration effects and explicit subject materialization for the direct route.
 
-use super::*;
+use super::{
+    BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, IncanPrimitiveType, IncanType, ResolvedType,
+    SemanticSourceTargetKind, TypeCheckInfo, args, ast, bir, bodies, hir_span, parameter_types, registry_descriptions,
+};
 use crate::typechecker::RegistryDescriptionRegistry;
 use crate::typechecker::RegistryExplicitEntryInfo;
 use incan_semantics_core::SemanticRegistrySubjectKind;

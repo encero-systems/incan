@@ -1,9 +1,9 @@
 //! Imports of Rust items: `import rust::…` and `from rust::… import …`, bound with the Rust metadata the session
 //! prepared for them.
 
-use crate::ast::*;
+use crate::ast::{Ident, ImportItem, Span};
 use crate::diagnostics::errors;
-use crate::symbols::*;
+use crate::symbols::{RustImportBindingKind, RustItemInfo, Symbol, SymbolId, SymbolKind};
 use crate::typechecker::TypeChecker;
 use crate::typechecker::type_info::RustTraitImportInfo;
 use incan_lang::interop::{RustItemKind, RustTraitAssoc, RustVisibility};

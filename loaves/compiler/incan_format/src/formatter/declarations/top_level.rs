@@ -1,6 +1,10 @@
 //! Member spacing, declaration dispatch, consts, statics, test modules, docstrings and imports.
 
-use super::*;
+use super::{
+    ConstDecl, Declaration, Formatter, ImportDecl, ImportItem, ImportKind, ImportPath, MethodAliasDecl, MethodDecl,
+    MethodPartialDecl, PropertyDecl, RFC053_METHOD_BLANK_LINES, Spanned, StaticDecl, TestModuleDecl, VocabBlockStmt,
+    normalized_docstring_lines,
+};
 
 impl Formatter {
     /// Return whether a method declaration owns a formatted body.

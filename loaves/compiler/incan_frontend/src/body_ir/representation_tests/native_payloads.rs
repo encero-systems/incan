@@ -1,7 +1,7 @@
 //! A Rust record field whose type holds another Rust record retains that record's layout, so lowering can carry the
 //! payload even where the source never reads the record's own fields.
 
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeChecker};
 use crate::loaf_index::LoafIndex;
 use incan_lang::interop::{RustFieldInfo, RustItemKind, RustItemMetadata, RustTypeInfo, RustTypeShape, RustVisibility};
 use std::collections::BTreeMap;

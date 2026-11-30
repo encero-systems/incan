@@ -1,6 +1,9 @@
 //! Checked C ABI interop artifacts, C binding descriptors, and their descriptor identity.
 
-use super::*;
+use super::{
+    BTreeSet, Digest, HashMap, LinkCapabilityId, ScalarTypeId, Sha256, SourceTargetInfo, Span, Visibility,
+    link_capability_as_str, scalar_type_as_str,
+};
 
 /// Checked source-level C ABI binding contracts.
 #[derive(Debug, Default, Clone)]

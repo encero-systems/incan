@@ -1,8 +1,8 @@
 //! Lowering for `await` and `race` suspension points.
 
 use super::control_flow::intersect_local_states;
-use super::reads::*;
-use super::*;
+use super::reads::{count_reads_in_expr, count_reads_in_stmts};
+use super::{AbiV0RuntimeRequirement, BodyBuilder, IncanType, ast, bir, hir_span, semantic_type_from_resolved};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower `await expr` into a [`bir::StatementKind::Await`] suspension point.

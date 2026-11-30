@@ -1,4 +1,4 @@
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeChecker, bir, checked_seed};
 
 /// A match's payload ownership constrains its subject, not an unrelated model read inside the same arm. Moving a
 /// payload out must keep the subject owned while the independently observed dictionary can still be borrowed.

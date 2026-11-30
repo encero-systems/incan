@@ -1,6 +1,11 @@
 //! Method call checking entry points, receiver mutation checks, and builtin method argument expectations.
 
-use super::*;
+use super::{
+    CallArg, CollectionTypeId, CompileError, EnumVariantInstantiation, Expr, HashMap, IdentKind, MemberBindingSurface,
+    MethodArgumentContext, MethodCallSite, Receiver, ReceiverChange, ResolvedType, SelfMutation, Span, Spanned,
+    SymbolKind, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, collection_type_id, errors, substitute_resolved_type,
+    type_param_subst_map,
+};
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
 impl TypeChecker {

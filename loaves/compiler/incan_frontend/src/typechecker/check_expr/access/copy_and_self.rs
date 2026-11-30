@@ -1,6 +1,10 @@
 //! Copy and clone classification, fresh values, and call-site `Self` substitution.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CollectionTypeId, DeriveId, DeriveSupport, Expr, ImplementationTraitBoundInfo,
+    ImplementationTypeParamInfo, MethodInfo, ResolvedType, Spanned, SurfaceTypeId, TraitId, TypeChecker, TypeInfo,
+    collection_type_id, core_traits, substitute_resolved_type, surface_types, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Check if a type is copyable.

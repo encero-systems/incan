@@ -1,6 +1,11 @@
 //! Trait declarations, trait conformance, and imported Rust trait newtype adoption.
 
-use super::*;
+use super::{
+    Arc, CallableMarkerOwner, ClassDecl, DecoratorArg, DecoratorArgValue, DecoratorId, HashMap, HashSet, MethodDecl,
+    NewtypeDecl, Program, ResolvedType, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind,
+    SemanticSourceTargetKind, Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitBound, TraitDecl, TraitInfo, Type,
+    TypeChecker, TypeInfo, TypeParam, errors, resolve_decorator_id, rust_auto_trait,
+};
 
 impl TypeChecker {
     /// Validate that a class satisfies required fields and methods for one instantiated trait adoption.

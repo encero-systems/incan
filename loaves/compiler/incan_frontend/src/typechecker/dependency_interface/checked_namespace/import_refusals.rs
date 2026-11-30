@@ -1,6 +1,6 @@
 //! RFC 176 import refusals, checked against a provider's source (cold) and against its published namespace (warm).
 
-use super::*;
+use super::{Arc, CheckedNamespaceInterface, CompileError, ModuleDependencyInterface, Program, TypeChecker};
 
 /// One source module of the program under test: its cache key, its logical path and its source.
 struct Module {

@@ -1,7 +1,10 @@
 //! Statements and suite layout: assert statement forms, the single top-level indent error, blank lines at the start of
 //! and between suites, `if` / `elif` / `else` suite bodies, and `for` tuple bindings.
 
-use super::*;
+use super::{
+    AssertKind, CompileError, Declaration, Expr, Literal, ParseCase, Pattern, PatternArg, Span, Statement, TokenKind,
+    Type, lexer, parse_str, require_function_decl, run_parse_cases, test_failure,
+};
 
 #[test]
 fn test_assert_keyword_lexes_as_identifier() -> Result<(), Vec<CompileError>> {

@@ -1,6 +1,11 @@
 //! Unary operators, index, length, containment and call dunders, truthiness, and iteration protocols.
 
-use super::*;
+use super::{
+    BodyIrIterationHooksInfo, BodyIrProtocolCallInfo, CallArg, Expr, Literal, MagicMethodId, NumericFamily, NumericTy,
+    ProtocolIterationInfo, Receiver, ResolvedIterationHooks, ResolvedMethodDispatch, ResolvedOperatorKind,
+    ResolvedType, Span, Spanned, TypeChecker, UnaryOp, errors, inherit_same_trait_dispatch_module, magic_methods,
+    numeric_ty_from_resolved, numerics,
+};
 
 impl TypeChecker {
     /// Type-check a unary operation and return its result type.

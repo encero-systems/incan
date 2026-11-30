@@ -1,6 +1,12 @@
 //! Trait conformance self types, method signature compatibility, trait instantiation, and Body IR adoption facts.
 
-use super::*;
+use super::{
+    BindingRegistration, CallableParam, CanonicalSymbolId, Decorator, DecoratorId, FieldDecl, HashMap, HashSet,
+    ImportPath, MethodInfo, ParamKind, PropertyInfo, Receiver, ResolvedTraitAdoption, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, TraitBound, TraitInfo, TraitMethodEntry, TypeBoundInfo, TypeChecker,
+    TypeInfo, decorators, derives, errors, magic_methods, register_binding, substitute_method_info,
+    substitute_property_info, substitute_resolved_type, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Replace every nested `Self` occurrence in an annotation with the concrete owner type used for this method body.

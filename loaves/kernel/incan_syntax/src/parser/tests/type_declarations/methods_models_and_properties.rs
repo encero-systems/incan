@@ -1,6 +1,10 @@
 //! Trait and method declarations, models, classes, docstrings, field metadata and computed properties.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Declaration, ParseCase, Receiver, RefusalCase, Type, Visibility, collections,
+    parse_str_err, require_class_decl, require_enum_decl, require_model_decl, require_source_span, require_trait_decl,
+    run_parse_cases, run_refusal_cases, test_failure,
+};
 
 #[test]
 fn test_parse_bodyless_methods_outside_traits_are_rejected() -> Result<(), Vec<CompileError>> {

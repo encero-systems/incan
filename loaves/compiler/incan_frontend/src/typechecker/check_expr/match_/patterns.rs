@@ -1,6 +1,11 @@
 //! Pattern checking: lexical identities and constructor, nominal, enum, union, builtin, tuple and or patterns.
 
-use super::*;
+use super::{
+    CollectionTypeId, ConstructorId, FieldInfo, HashMap, HashSet, Pattern, PatternArg, PatternBorrow, ResolvedType,
+    RustEnumPatternResolution, ScopeKind, Span, Spanned, Symbol, SymbolKind, TupleShape, Type, TypeChecker, TypeInfo,
+    VariableInfo, borrowed_pattern_payload, borrowed_pattern_subject, classify_tuple_shape, collections, constructors,
+    errors, resolve_type, sorted_binding_names, substitute_resolved_type, type_param_subst_map,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

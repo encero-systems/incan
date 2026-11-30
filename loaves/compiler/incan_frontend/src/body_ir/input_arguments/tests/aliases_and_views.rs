@@ -1,6 +1,6 @@
 //! Local aliases, borrowed parameter operations, call profiles, method frames and returned views.
 
-use super::*;
+use super::{admitted, bir, staged};
 use crate::test_rows::{SourceRow, run_source_rows};
 
 /// An owned local transfer makes later source use invalid; shared inputs and local loans cannot be consumed.

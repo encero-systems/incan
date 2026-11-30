@@ -1,7 +1,10 @@
 //! Type syntax: module-qualified trait bounds, decimal type arguments, constrained primitives, type aliases, RFC 035
 //! `Callable[...]` desugaring and RFC 029 union pipe normalization.
 
-use super::*;
+use super::{
+    Declaration, ParseCase, RefusalCase, Type, TypeConstraintKey, Visibility, parse_str, require_function_decl,
+    require_newtype_decl, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 // ---- Type alias tests ----
 

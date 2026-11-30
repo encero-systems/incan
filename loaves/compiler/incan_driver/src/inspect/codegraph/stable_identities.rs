@@ -1,6 +1,12 @@
 //! Declaration facts, stable and canonical identities, record languages, and record ids.
 
-use super::*;
+use super::{
+    BTreeMap, CanonicalSymbolId, CheckedDeclarationFacts, CheckedRegistrySubjectKind, CheckedRegistryValue,
+    CodegraphCanonicalSymbolId, CodegraphIdentitySpan, CodegraphLanguage, CodegraphProvenance, CodegraphRecord,
+    CodegraphStableDeclarationId, CodegraphStableDeclarationLocation, CodegraphSymbolOrigin, CompilationAnalysis,
+    CompilationSession, Expr, ParsedModule, Span, Spanned, StableDeclarationContext, StableDeclarationId,
+    StableDeclarationLocation, SymbolOrigin, Value, json, sanitize_record_label,
+};
 
 /// Read early checked source identities without constructing Body IR or waiting for executable representations.
 pub(super) fn source_declaration_facts(

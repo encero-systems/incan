@@ -1,6 +1,6 @@
 //! Module identities, symbol namespaces and origins, and canonical symbol identities.
 
-use super::*;
+use super::{Deserialize, SemanticSourceTargetKind, Serialize, fmt};
 
 /// Render a module path into the identity string used by HIR, Body IR, and declaration identities.
 ///

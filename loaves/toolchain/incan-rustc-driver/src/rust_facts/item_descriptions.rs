@@ -1,6 +1,12 @@
 //! Rust item, type, alias, signature, trait bound, trait implementation, trait and module descriptions.
 
-use super::*;
+use super::{
+    DefId, DefKind, HashSet, RustAssociatedTypeBinding, RustFieldInfo, RustFunctionSig, RustImplementedTrait,
+    RustItemKind, RustItemMetadata, RustMacroForm, RustMacroInfo, RustMethodSig, RustModuleChild, RustModuleChildKind,
+    RustModuleInfo, RustParam, RustPayloadCarrier, RustTraitAssoc, RustTraitBound, RustTraitInfo, RustTypeInfo,
+    RustTypeMetadataCompleteness, RustTypeShape, RustVariantInfo, RustVisibility, Ty, TyCtxt, TypeFoldable, TypeFolder,
+    display, macro_forms, resolve, sym, ty, visible_path,
+};
 
 /// Fold signature constants under their declaring item's environment without normalizing aliases or opaque types.
 /// Concrete array lengths must cross the metadata boundary as values; unresolved generic constants stay explicit.

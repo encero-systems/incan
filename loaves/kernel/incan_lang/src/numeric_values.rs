@@ -286,7 +286,11 @@ pub fn format_decimal_value(coefficient: i128, literal_scale: u8) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        IntegerBounds, NumericTypeId, Ordering, canonical_decimal_value, common_lossless_integer_type,
+        compare_decimal_values, decimal_type_losslessly_widens_to, decimal_value_fits, format_decimal_value,
+        integer_bounds, numeric_type_losslessly_widens_to, parse_decimal_literal_body,
+    };
 
     /// Integer-bound lookup distinguishes signed, unsigned, and non-integer registry ids.
     #[test]

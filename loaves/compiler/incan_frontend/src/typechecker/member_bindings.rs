@@ -1,6 +1,10 @@
 //! RFC 120 member-name collisions and source-ordered member bindings.
 
-use super::*;
+use super::{
+    BindingRegistration, CompileError, EnumVariantAliasDecl, FieldDecl, HashMap, HashSet, MemberBindingKind,
+    MemberBindingSurface, MethodAliasDecl, MethodDecl, MethodPartialDecl, PropertyDecl, Span, Spanned, TypeChecker,
+    VariantDecl, errors, register_binding,
+};
 
 impl TypeChecker {
     /// Register every authored member spelling through one source-ordered first-wins collision mechanism.

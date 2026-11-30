@@ -162,7 +162,7 @@ pub fn vscode_pattern_regexes() -> HashMap<&'static str, String> {
 mod tests {
     use std::collections::HashMap;
 
-    use super::*;
+    use super::{KeywordId, VSCODE_KEYWORD_BUCKETS, keywords, spellings_for_keyword_ids, vscode_pattern_regexes};
 
     #[test]
     fn vscode_buckets_cover_every_keyword_exactly_once() {

@@ -383,7 +383,7 @@ fn float64_bits(width: i64, bits: &[u8]) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::super::rows::Meta;
-    use super::*;
+    use super::{Arc, Budget, Charge, RowWriteRequest, float64_bits, rows, schemas};
 
     fn metadata() -> Meta {
         metadata_at("example.Stored")

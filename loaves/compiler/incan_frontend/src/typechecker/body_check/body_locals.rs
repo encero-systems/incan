@@ -1,6 +1,10 @@
 //! Taking, installing, finalizing and ordering a body's local check state.
 
-use super::*;
+use super::{
+    AnchoredDiagnostic, Arc, BTreeMap, BodyCheckInput, BodyDiagnosticOrder, BodyLocal, CheckedBodyView, CompileError,
+    DiagnosticPositions, DiagnosticValueFault, LocalOwnerKind, Span, TypeCheckInfo, TypeChecker, append_c_abi,
+    append_calls, append_local_expressions, append_protocols, append_references, append_rust, append_traits,
+};
 
 impl BodyLocal {
     /// Detach only body-owned artifact families and pending decisions; declaration, imported metadata and signature

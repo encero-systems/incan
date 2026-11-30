@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Candidate, FieldTypes, HashMap, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, argument_uses,
+    bir, call_parameter, overlapping, temporary_is_read_only, walk, walk_mut,
+};
 
 /// Retain a compiler-created text or nominal argument as a reference when its source and complete use are
 /// observations. This closes the representation gap between an inferred-shared callee and the expression temporary

@@ -39,11 +39,40 @@ mod manifest_impls;
 mod provider_metadata;
 mod type_exports;
 
-pub use checked_conversion::*;
-pub use declaration_exports::*;
-pub use identity_graph::*;
-pub use provider_metadata::*;
-pub use type_exports::*;
+pub(crate) use checked_conversion::function_export_from_checked;
+use checked_conversion::{
+    alias_export_from_checked, class_export_from_checked, const_export_from_checked, enum_export_from_checked,
+    export_identity_from_checked, model_export_from_checked, newtype_export_from_checked, partial_export_from_checked,
+    rewrite_type_ref_names, static_export_from_checked, trait_export_from_checked, type_alias_export_from_checked,
+};
+pub use checked_conversion::{param_default_from_checked, params_from_checked};
+pub use declaration_exports::{
+    ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport, EnumVariantAliasExport,
+    EnumVariantExport, FieldRequirementExport, FunctionExport, MethodExport, ModelExport, NewtypeConstraintExport,
+    NewtypeConstraintKeyExport, NewtypeExport, ParamDefaultCallArgExport, ParamDefaultCallSignatureExport,
+    ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport, StaticExport, TraitExport,
+    TypeAliasExport,
+};
+pub(in crate::library_manifest) use identity_graph::legacy_library_contract_metadata;
+use identity_graph::legacy_library_identity_graph;
+pub(crate) use identity_graph::validate_source_signature;
+pub use identity_graph::{
+    CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
+    CanonicalIdentitySpanExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
+    LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LibraryIdentityGraph,
+    LibraryRustAbi,
+};
+pub use provider_metadata::{
+    CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata, ProviderDependencyKind,
+    ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement, ProviderFeatureMetadata,
+    ProviderModuleClaim, ProviderOperationMetadata,
+};
+pub use type_exports::{
+    FieldExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport,
+    ImplementationTraitBoundOriginExport, ImplementationTypeParamExport, MadePrivateExport, MemberVisibilityExport,
+    NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection, NominalTypeOriginExport, PropertyExport,
+    ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
+};
 
 /// Errors surfaced while reading, parsing, serializing, or validating `.incnlib` manifests.
 #[derive(Debug, thiserror::Error)]

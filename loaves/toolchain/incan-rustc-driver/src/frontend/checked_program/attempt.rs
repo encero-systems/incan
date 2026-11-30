@@ -1,7 +1,15 @@
 //! One checking attempt: collect the selected program, analyze it, reach its Loaf declarations, settle its recorded
 //! call reads and assemble its Body IR, or name the modules a changed read reopens.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CompilationAnalysis, CompilationSession,
+    LibraryManifest, PathBuf, PublicationFacts, RefusalReceipt, RetainedNamespaceBody, RootOrigin,
+    RuntimeDependencyContext, RustFactsSetup, UnitDescription, UnitKind, callable_products, canonical_lowering_inputs,
+    checked_local_identities, collect_library_modules_detailed_with_session, collect_modules_detailed_with_session,
+    collect_test_entries, complete_dependency_context, graph_body_output, load_loaf_modules, lower_authored_modules,
+    program_entrypoints, required_loaf_identities, retained_body_call_requirements, retained_generated_member_owners,
+    retained_namespace_bodies, runtime_declarations, settle_lowering_witnesses, validate_module_declarations,
+};
 
 pub(super) enum CheckedAttempt {
     Complete(CheckedProgram),

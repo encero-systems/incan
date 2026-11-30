@@ -1,6 +1,9 @@
 //! Conversion of public vocab declarations, decorators, statements and expressions into the internal AST.
 
-use super::*;
+use super::{
+    CURRENT_FIELD_SENTINEL_IDENT, SyntheticSpanAllocator, VocabAstBridgeError, ast, internal_expr_to_public,
+    map_public_binary_op, public_span,
+};
 
 /// Convert public vocabulary declarations into internal compilation-unit declarations under one source anchor.
 pub fn public_declarations_to_internal_with_anchor(

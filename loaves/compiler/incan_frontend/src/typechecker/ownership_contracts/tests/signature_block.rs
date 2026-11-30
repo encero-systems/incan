@@ -1,6 +1,6 @@
 //! Current-source value-use classification for the bounded compiler signature block.
 
-use super::*;
+use super::{CallableSource, Expr, InputCallKind, InputFlow, ResolvedType, TypeChecker, checked, flow, source};
 use crate::test_rows::{SourceRow, run_source_rows};
 
 /// Require one named body to retain a conflict-free checked graph.

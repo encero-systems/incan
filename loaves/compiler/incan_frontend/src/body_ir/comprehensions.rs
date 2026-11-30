@@ -1,10 +1,13 @@
 //! Lowering for list and dict comprehensions and generator expressions, and the clause/terminal machinery they share.
 
-use super::args::*;
+use super::args::fixed_elements;
 use super::control_flow::intersect_local_states;
-use super::free_vars::*;
-use super::reads::*;
-use super::*;
+use super::free_vars::free_vars_in_generator_deferred_body;
+use super::reads::{count_reads_in_comprehension_clauses, count_reads_in_expr, count_reads_in_generator_deferred_body};
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanType, ast, bir, hir_span,
+    semantic_type_from_resolved,
+};
 use crate::typechecker::ProtocolIterationInfo;
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {

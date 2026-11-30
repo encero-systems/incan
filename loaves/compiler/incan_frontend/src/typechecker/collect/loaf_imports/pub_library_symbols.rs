@@ -1,7 +1,11 @@
 //! Public library function symbols, module member lookups, and transitive export semantics.
 
 use super::deferred_layouts::DeclaringScopes;
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, FunctionOverloadInfo, HashMap, HashSet, LibraryManifest, ManifestExportRef,
+    PartialProjectionInfo, ResolvedPublicModuleSymbol, Span, StaticInfo, SymbolKind, TypeChecker, TypeInfo,
+    VariableInfo, VariantInfo, canonical_public_library_type_name, resolved_type_from_manifest_type_ref,
+};
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::compiler_records::RecordFamily;
 use crate::library_manifest::install_record::{InstallDeclarationKind, InstallExportKind, LoafInstallRecord};

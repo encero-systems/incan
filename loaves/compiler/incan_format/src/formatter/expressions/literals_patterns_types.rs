@@ -1,6 +1,9 @@
 //! Literals, operators, closure parameters, `if` and `match` forms, patterns and types.
 
-use super::*;
+use super::{
+    BinaryOp, CallArg, Formatter, IfExpr, Literal, MatchArm, MatchBody, Param, Pattern, PatternArg, Spanned, Statement,
+    Type, UnaryOp, escape_string,
+};
 
 impl Formatter {
     // ---- Literals ----

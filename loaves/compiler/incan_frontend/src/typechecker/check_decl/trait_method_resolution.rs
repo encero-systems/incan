@@ -1,6 +1,9 @@
 //! Trait method and property resolution for adoptions.
 
-use super::*;
+use super::{
+    HashSet, MethodInfo, PropertyInfo, ResolvedTraitAdoption, Span, TraitInfo, TraitMethodEntry, TraitMethodMatch,
+    TypeBoundInfo, TypeChecker, errors, method_infos_identical, substitute_method_info, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Resolve a trait method visible when a concrete type adopts `adopted_trait`, including methods from transitive

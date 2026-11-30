@@ -1,6 +1,12 @@
 //! Public module paths, members and namespace matches, and public module import symbols.
 
-use super::*;
+use super::{
+    ApiDeclaration, Arc, CanonicalSymbolId, FunctionOverloadInfo, HashMap, LibraryManifest, PartialProjectionInfo,
+    PublicModuleMember, ResolvedType, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
+    TypeInfo, TypeParamExport, checked_api_declaration_is_public_namespace_member,
+    checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
+    partial_export_from_api, resolved_type_from_manifest_type_ref,
+};
 
 impl TypeChecker {
     /// Return the public source spelling for one checked API declaration.

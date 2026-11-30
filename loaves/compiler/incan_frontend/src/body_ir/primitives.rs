@@ -1,6 +1,6 @@
 //! Narrow queries over checked types and literals that lowering maps to Body IR primitives.
 
-use super::*;
+use super::{CollectionTypeId, ConstructorId, IncanPrimitiveType, IncanType, ast, bir, constructors};
 use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 /// Return the checked payload types of an intrinsic `Result[ok, error]` carrier.

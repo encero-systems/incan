@@ -187,7 +187,7 @@ fn substitute_implementation_type_params(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HashMap, MethodInfo, ResolvedType, TypeBoundInfo, substitute_method_info};
 
     #[test]
     fn method_substitution_rewrites_generic_bound_arguments() {

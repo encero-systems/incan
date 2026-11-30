@@ -1,6 +1,6 @@
 //! Scalar shapes admitted in source, external and callable-object signatures.
 
-use super::*;
+use super::{Scalar, native_payload_type, native_sequence_element, sized_numeric};
 
 /// Report whether a local only lends its referent for reading, so nothing reached through it may be borrowed mutably.
 pub(super) fn shared_reference(ty: &Scalar) -> bool {

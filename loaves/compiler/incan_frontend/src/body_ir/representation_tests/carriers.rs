@@ -1,4 +1,4 @@
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, bir, checked_seed};
 
 /// A standard package owns generic newtype methods just like any other source package. Their wrapped-field
 /// projections and callable coverage must survive canonical carrier qualification without a native bridge.

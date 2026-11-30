@@ -202,7 +202,7 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PathBuf, checked_copy, checked_texts, retain_checked_sources};
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores a copy with the generated entries.

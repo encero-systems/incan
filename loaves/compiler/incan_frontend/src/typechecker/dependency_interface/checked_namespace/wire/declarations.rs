@@ -2,9 +2,25 @@
 //! Exhaustive patterns make an added field or alternative a compiler error until its Crumb contract is assigned.
 
 use super::super::{CheckedNamespaceInterface, NamespaceCompiledType, NamespaceMemberIdentities};
-use super::*;
-use crate::api_metadata::*;
-use crate::library_manifest::*;
+use super::{Cell, Project, read_fields};
+use crate::api_metadata::{
+    ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiDeclaration, ApiDocstring, ApiDocstringEntry,
+    ApiDocstringReturn, ApiEnum, ApiEnumVariant, ApiEnumVariantAlias, ApiFunction, ApiMethod, ApiModel, ApiNewtype,
+    ApiPartial, ApiProjectedFunction, ApiProperty, ApiStatic, ApiTrait, ApiTypeAlias, CheckedApiMetadata,
+    DecoratorArgMetadata, DecoratorCallArgMetadata, DecoratorDictEntry, DecoratorMetadata, DecoratorValue,
+    SafeMetadataValue, SourceAnchor,
+};
+use crate::library_manifest::{
+    CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
+    CanonicalIdentitySpanExport, EnumValueExport, EnumValueTypeExport, FieldExport, ImplementationAssociatedTypeExport,
+    ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
+    MadePrivateExport, MemberVisibilityExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection,
+    NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport, OwnershipExport,
+    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
+    ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
+    PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport, TypeParamExport,
+    TypeRef,
+};
 use crate::loaf_index::LoafIdentity;
 use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
 use crate::typechecker::ownership_contracts::defaults::DefaultValue;

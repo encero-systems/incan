@@ -1,6 +1,9 @@
 //! The program check pipeline from declaration collection to the finished result.
 
-use super::*;
+use super::{
+    CheckWork, CompileError, Declaration, ErrorKind, Program, Span, Spanned, SurfaceContext, TypeCheckInfo,
+    TypeChecker, VisibilityPoint, declaration_name, is_public_decl, native_newtype_facts,
+};
 
 impl TypeChecker {
     /// Collect concrete declarations first, then resolve aliases and partials in dependency order.

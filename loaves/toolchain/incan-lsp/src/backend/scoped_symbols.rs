@@ -1,6 +1,10 @@
 //! DSL-scoped symbol hovers, embedded-fragment ownership, and scoped symbol lookup at an offset.
 
-use super::*;
+use super::{
+    CallArg, Condition, Declaration, DictEntry, EmbeddedDslOwnership, EmbeddedOwnership, Expr, ListEntry, MatchBody,
+    Program, RaceForBody, ScopedSymbolOccurrence, Span, Spanned, Statement, SurfaceExprPayload, ast_walk,
+    identifier_at_offset, parser,
+};
 
 /// Build hover markdown for a DSL-scoped symbol descriptor.
 pub(super) fn scoped_symbol_hover_markdown(

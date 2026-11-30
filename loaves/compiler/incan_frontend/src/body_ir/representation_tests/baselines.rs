@@ -1,4 +1,6 @@
-use super::*;
+use super::{
+    BodyIrContext, CheckedBodyInputError, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, assert_same_module, bir,
+};
 
 /// Prove the settled read boundary feeds scalar function seeds without another body's facts. The expected module
 /// is constructed independently; empty declaration/layout inputs are justified by this fixture, not a general producer.

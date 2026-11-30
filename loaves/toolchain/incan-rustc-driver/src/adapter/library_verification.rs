@@ -1,6 +1,9 @@
 //! Source-backed declarations, native bridges and statics, and library layout, enum and argument verification.
 
-use super::*;
+use super::{
+    CalleeKind, Carrier, Plan, PlanError, PlanType, Sources, TerminatorKind, TyCtxt, ast, callees, declarations, types,
+    union_debug, validation, value_enum_serde,
+};
 use incan_lang::lang::derives::{self, DeriveId};
 
 /// Append source-backed carrier and nominal declarations in their established order. The shared source cache maps

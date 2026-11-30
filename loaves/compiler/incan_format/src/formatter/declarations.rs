@@ -1,7 +1,14 @@
 //! Declaration formatting: imports, models, classes, traits, enums, newtypes, functions, methods, properties,
 //! decorators, fields, params, and type params.
 
-use incan_syntax::ast::*;
+use incan_syntax::ast::{
+    AliasDecl, AssociatedTypeDecl, CapabilityDecl, ClassDecl, ConstDecl, Declaration, Decorator, DecoratorArg,
+    DecoratorArgValue, EnumDecl, EnumVariantAliasDecl, Expr, FieldDecl, FunctionDecl, ImportDecl, ImportItem,
+    ImportKind, ImportPath, InteropAdapterKind, InteropDirection, Literal, MadePrivateMetadata, MethodAliasDecl,
+    MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialDecl, PropertyDecl, Receiver,
+    ResultSource, Spanned, Statement, StaticDecl, TestModuleDecl, TraitBound, TraitDecl, TypeAliasDecl, TypeParam,
+    ValueEnumLiteral, ValueEnumType, VariantDecl, Visibility, VocabBlockStmt,
+};
 
 use super::{Formatter, RFC053_METHOD_BLANK_LINES};
 

@@ -1,6 +1,10 @@
 //! Match expression checking, union arm coverage, and match exhaustiveness.
 
-use super::*;
+use super::{
+    ConstructorId, Expr, HashSet, Literal, MatchArm, MatchBody, Pattern, PatternArg, ResolvedType, ScopeKind, Span,
+    Spanned, Symbol, SymbolKind, Type, TypeChecker, VariableInfo, block_cannot_complete, constructors,
+    coverage_row_head_is_wild, errors, expand_coverage_heads, resolve_type, union_ty,
+};
 
 impl TypeChecker {
     /// Split a constructor pattern name into its optional enum qualifier and variant segment.

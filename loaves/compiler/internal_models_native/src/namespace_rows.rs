@@ -537,7 +537,12 @@ pub fn decode_callable_inventory(encoded: &[u8]) -> Result<NamespaceAtom, String
 
 #[cfg(test)]
 mod executable_depth_tests {
-    use super::*;
+    use super::{
+        EXECUTABLE_DEPTH, NamespaceAtom, NamespaceField, PreparedWireReader, checked_projection_fields,
+        codec_allowance, crumb_message, decode_admitted, decode_admitted_executable, decode_checked_projection,
+        decode_checked_projection_view, encode_checked_projection, graph_read_budget_at_depth, logical,
+        selector_number, write_wire,
+    };
     use crate::crumb_rows::{ModelField, model_description};
     use internal_models_bindings::{complete_view, create_budget, mapped_bytes};
 

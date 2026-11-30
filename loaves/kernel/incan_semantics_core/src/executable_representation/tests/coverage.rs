@@ -1,6 +1,11 @@
 //! Version refusal, public membership, dependency coverage and fragment index tests.
 
-use super::*;
+use super::{
+    BTreeSet, Body, CallableParam, CallableParamDefault, CanonicalSymbolId, CompilerNodeId, CoverageReason,
+    DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
+    HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, Statement, StatementKind, SurfaceReader,
+    SymbolOrigin, body, call, decode_module, identity, module, publication, publish, require_supported_version,
+};
 use crate::test_rows::{SourceMutRow, run_source_mut_rows};
 
 /// A published binding can move in its source file without changing the native names consumers call.

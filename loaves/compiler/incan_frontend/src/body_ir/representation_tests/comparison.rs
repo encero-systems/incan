@@ -1,4 +1,4 @@
-use super::*;
+use super::{bir, capture_module_baseline};
 
 /// Compare the complete native representation as well as publication bytes. Derived Debug includes invocation-only
 /// fields that serde intentionally skips, and its ordered containers retain every index, name and source coordinate.

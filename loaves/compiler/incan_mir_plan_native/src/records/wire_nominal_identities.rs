@@ -4,7 +4,9 @@
 //! are read from their identity-ordered slots. A shape here and its description in `wire_schema.rs` change
 //! together.
 
-use crate::records::prelude::*;
+use crate::records::prelude::{
+    NominalKind, ProductNominal, Wire, WireField, WirePositions, required, text, unit, wire_fields, wire_variant,
+};
 
 /// Project one `NominalKind` alternative onto its identity and positional payload.
 pub(crate) fn wire_nominal_kind(value: &NominalKind) -> Result<Wire, String> {

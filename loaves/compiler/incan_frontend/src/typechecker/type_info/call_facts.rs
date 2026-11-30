@@ -1,6 +1,10 @@
 //! Call, protocol, operator and method dispatch facts, and identifier kinds.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, BodyIrReexportCallInfo, BuiltinFnId, BuiltinMethodId, CallableParam, CanonicalSymbolId,
+    CollectionTypeId, ConstructorFieldBinding, HashMap, HashSet, ImplementationTypeParamInfo, ResolvedType,
+    RustFunctionSig, Span,
+};
 
 /// Call-site semantic decisions selected by the typechecker.
 #[derive(Debug, Default, Clone)]

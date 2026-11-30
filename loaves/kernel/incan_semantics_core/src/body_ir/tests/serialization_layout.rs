@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    BinOp, CanonicalSymbolId, HirSourceSpan, IncanType, IsInstanceRvalue, IsInstanceTarget, LocalDecl, LocalId,
+    LocalOrigin, Operand, OwnershipFact, Place, Rvalue, ScopeId, SemanticSourceTargetKind, UnOp,
+};
 use crate::IncanPrimitiveType;
 use serde::Serialize;
 

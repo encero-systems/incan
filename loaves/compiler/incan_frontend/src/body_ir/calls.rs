@@ -1,8 +1,14 @@
 //! Lowering for calls: argument planning and binding, callable identity, nominal construction, method calls.
 
-use super::args::*;
-use super::primitives::*;
-use super::*;
+use super::args::{DeclaredSlot, DirectCallDeclaration, expand_shaped_spread, fixed_elements, plan_declared_args};
+use super::primitives::{result_type_parts, result_variant_kind};
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, ConstructorId, HashSet,
+    HirSourceSpan, IdentKind, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind,
+    ResolvedType, SemanticSourceTargetKind, TypeCheckInfo, ValidatedNewtypeCoercionInfo, ast, bir, carrier_projection,
+    collect, collections, constructors, defaults, fixed_spreads, hir_span, is_loaf_identity, parameter_types,
+    returned_views, runtime_nominals, rust_calls, semantic_type_from_resolved,
+};
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
 use incan_lang::lang::surface::collection_helpers::{self, BuiltinCollectionHelperId};
 use incan_lang::lang::surface::list_methods::ListMethodId;

@@ -1,6 +1,9 @@
 //! Active scoped symbol completions and the vocab context at an offset.
 
-use super::*;
+use super::{
+    CallArg, Condition, Declaration, DictEntry, Expr, HashMap, ListEntry, MatchBody, Program, RaceForBody,
+    ScopedSymbolLspContext, ScopedSymbolLspDescriptor, Spanned, Statement, SurfaceExprPayload, parser,
+};
 
 /// Return scoped symbol descriptors eligible for completion at the given document offset.
 pub(super) fn active_scoped_symbol_completions<'a>(

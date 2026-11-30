@@ -1,6 +1,14 @@
 //! Checked API metadata, registry and C binding previews at a source offset.
 
-use super::*;
+use super::{
+    ApiDeclaration, ApiMetadataPreview, ApiMethod, CAbiInteropArtifacts, CBindingPreview, CBindingType, COutputMode,
+    CResourceAccess, CheckedApiMetadata, Declaration, EnumValueTypeExport, FieldExport, HashMap, Program,
+    RegistryPreview, SourceAnchor, api_class_markdown, api_const_markdown, api_enum_markdown,
+    api_enum_variant_markdown, api_field_markdown, api_function_markdown, api_method_markdown, api_model_markdown,
+    api_newtype_markdown, api_partial_markdown, api_static_markdown, api_trait_markdown, api_type_alias_markdown,
+    c_binding_descriptor_identity, checked_api_markdown, constructors, link_capability_as_str, scalar_type_as_str,
+    typechecker,
+};
 
 /// Build hover-ready checked API snippets for public metadata declarations in an analyzed document.
 pub(super) fn api_metadata_previews(ast: &Program, metadata: &CheckedApiMetadata) -> Vec<ApiMetadataPreview> {

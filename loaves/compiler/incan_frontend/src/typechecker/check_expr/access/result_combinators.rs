@@ -1,6 +1,10 @@
 //! Result combinator callbacks, open `Result` and `Option` constructor sides, and result constructors.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CollectionTypeId, ConstructorId, DictEntry, Expr, ListEntry, ResolvedType, ResultMethodId,
+    Span, Spanned, Statement, TypeChecker, TypeInfo, branch_values, collection_type_id, constructors, errors,
+    result_methods,
+};
 
 impl TypeChecker {
     /// Return whether `method` names an RFC 070 `Result[T, E]` combinator.

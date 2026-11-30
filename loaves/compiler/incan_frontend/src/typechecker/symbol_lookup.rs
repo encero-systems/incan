@@ -1,6 +1,11 @@
 //! Type, symbol, variable and trait lookup, including trait implementation and adoption queries.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, DeriveId, HashSet, NewtypeInfo, PUBLIC_LIBRARY_NAMESPACE, ResolvedType,
+    SemanticSourceTargetKind, Span, StaticInfo, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeBoundInfo,
+    TypeChecker, TypeInfo, VariableInfo, builtin_derives, canonicalize_library_declaration_module_path,
+    derive_requirements, errors, split_canonical_public_library_type_name, stdlib,
+};
 
 impl TypeChecker {
     /// Look up a type by name and return its [`TypeInfo`], if known.

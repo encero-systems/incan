@@ -1,6 +1,9 @@
 //! Handwritten semantic admission for structural artifact leaves that are not blind container serialization.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, Span, next, parameter_fields,
+    read_number, read_parameters, read_type, stable_member_identity, type_fields,
+};
 use std::collections::{BTreeSet, HashMap};
 
 use crate::symbols::{ImplementationTraitBoundInfo, ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo};

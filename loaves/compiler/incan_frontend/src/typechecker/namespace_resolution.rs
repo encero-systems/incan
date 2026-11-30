@@ -1,6 +1,11 @@
 //! Canonical qualified-name resolution across module, type, and value namespaces.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, DependencyMemberLinkLocation, DependencyMemberResolutionFailure, ExportedSymbol, FieldInfo,
+    HashMap, HirSourceSpan, IdentKind, ImportPath, MethodInfo, ModuleInfo, PropertyInfo, ResolvedType, RustItemInfo,
+    SemanticSourceTargetKind, Span, SurfaceTypeId, SymbolKind, SymbolNamespace, SymbolOrigin, SymbolTable, TypeChecker,
+    TypeInfo, VariantInfo, errors, surface_types,
+};
 
 /// The declaration selected from a namespace before the requesting position applies its operation.
 #[derive(Debug, Clone)]

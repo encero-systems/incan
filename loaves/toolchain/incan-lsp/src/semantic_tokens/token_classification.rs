@@ -1,6 +1,8 @@
 //! Token stream and identifier classification, dotted path introducers, and f-string parts.
 
-use super::*;
+use super::{
+    Category, ClassifiedRange, FStringPart, KeywordCategory, Modifier, RegionKind, Token, TokenKind, keywords, lexer,
+};
 
 // ============================================================================
 // LAYER 1 — TOKEN STREAM

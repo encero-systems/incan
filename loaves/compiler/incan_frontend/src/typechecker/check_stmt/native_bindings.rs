@@ -1,6 +1,6 @@
 //! Assignments that bind C ABI slots, spans and raw results, and open native generic call bindings.
 
-use super::*;
+use super::{AssignmentStmt, CAbiSpanLocal, Expr, ResolvedType, Span, Spanned, Statement, TypeChecker, errors};
 
 impl TypeChecker {
     /// Give a compiler-managed C output constructor the ordinary local name supplied by its enclosing assignment.

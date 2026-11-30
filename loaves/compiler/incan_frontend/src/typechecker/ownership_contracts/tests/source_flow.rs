@@ -1,6 +1,6 @@
 //! Source flow over local modes, owned initializers, observers, branches, loops and loans.
 
-use super::*;
+use super::{InputFlow, ResolvedType, TypeChecker, checked, flow, source, source_graph};
 
 /// Immutable module constants are values outside a callable's storage graph. Mutable module static storage and
 /// every other unsupported root keep the existing exact refusal instead of acquiring synthetic local permissions.

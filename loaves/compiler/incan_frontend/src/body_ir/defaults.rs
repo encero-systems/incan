@@ -1,6 +1,9 @@
 //! Lowering a declared parameter default into the form a direct consumer can supply for an omitted argument.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, HashSet, HirSourceSpan, IncanCallableParamKind,
+    IncanType, SemanticSourceTargetKind, ast, bir, hir_span, lower_method_body, method_partial_target,
+};
 
 /// Prove that a declaration-owned default constructs only fresh literal data, including checked enum variants.
 /// Publication preserves this proof without source syntax; calls, parameter reads and writes to existing storage

@@ -1,6 +1,9 @@
 //! Registry artifacts and definitions, class layouts and field defaults, and newtype construction.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, CheckedParamDefault, ClassInfo, Expr, FunctionBindingInfo, HashMap, NewtypePrimitiveConstraint,
+    ResolvedType, SemanticRegistrySubjectKind, SemanticRegistryValue, Spanned, Visibility,
+};
 
 /// Checked RFC 113 registry data that later stages consume without re-parsing decorator expressions.
 #[derive(Debug, Default, Clone)]

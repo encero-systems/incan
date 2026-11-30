@@ -1,6 +1,9 @@
 //! Formatter tests: one module per subject, sharing the helpers in `helpers`.
 
-use super::*;
+use super::{
+    FormatConfig, FormatError, NormalizedLineBuffer, check_formatted, count_line_comments, diagnostics, format_diff,
+    format_parsed_source_with_config, format_source, format_source_with_config,
+};
 use incan_syntax::ast::{Declaration, Program};
 use incan_syntax::{lexer, parser};
 

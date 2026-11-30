@@ -1,6 +1,10 @@
 //! Compound, multi-target, tuple-unpacking and chained assignments.
 
-use super::*;
+use super::{
+    BodyBuilder, HashMap, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
+    SemanticSourceTargetKind, ast, bir, chained_integer_literal_types, hir_span, same_container_kind,
+    tuple_element_types, tuple_type_elements, unsupported_tuple_destructure,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower `name <op>= value` (`x += y`, `x &= y`, `x <<= y`, ...). Unlike field/index compound assignment, the

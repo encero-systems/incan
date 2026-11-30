@@ -1,6 +1,12 @@
 //! Nominal and newtype receiver methods, method fallbacks, and receiver protocol calls.
 
-use super::*;
+use super::{
+    CBindingEnumAccess, CallArg, CollectionTypeId, CompileError, Expr, MemberBindingSurface, MethodCallSite,
+    NewtypeInfo, ResolvedType, ResultMethodId, RustFunctionSig, RustPathMethodCall, SourceMethodPrepass, Span, Spanned,
+    TraitId, Type, TypeBoundInfo, TypeChecker, TypeInfo, collection_type_id, core_traits, enum_helpers, errors,
+    magic_methods, result_methods, substitute_resolved_type, surface_accepts_unknown_methods, surface_types,
+    trait_bounds,
+};
 
 impl TypeChecker {
     /// Resolve generic and nongeneric source receivers through the same declaration method tables.

@@ -609,7 +609,7 @@ pub mod __private {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{__private, Deserialize, HashMap, JsonError, JsonErrorKind, JsonValue, Serialize};
     use serde::Serializer;
     use serde::ser::Error as _;
 

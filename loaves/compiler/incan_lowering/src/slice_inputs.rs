@@ -429,7 +429,7 @@ pub fn snapshot_slice_place(builder: &mut Builder, place: Place, span: &SourceSp
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ListLeaf, PlanType, list_element, list_shape, read_only_list_slot, slice_list_type};
 
     /// An immutable list slot lends a slice of its elements; nested lists keep their inner vectors, and byte strings
     /// and exclusive or owned storage keep their carriers.

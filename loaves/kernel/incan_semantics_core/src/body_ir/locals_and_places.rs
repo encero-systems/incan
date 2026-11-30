@@ -1,6 +1,7 @@
 //! Locals, scopes, places, place projections and operands.
 
-use super::*;
+use super::{CanonicalSymbolId, Constant, Deserialize, HirSourceSpan, IncanType, OwnershipFact, Serialize};
+use std::fmt::Write as _;
 
 // ============================================================================
 // Locals, scopes, places

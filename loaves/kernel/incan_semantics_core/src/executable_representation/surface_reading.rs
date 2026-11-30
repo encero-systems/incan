@@ -1,6 +1,10 @@
 //! Surface index validation and decoding, and the streaming surface reader.
 
-use super::*;
+use super::{
+    AdmittedLayoutFrame, BTreeMap, Body, CanonicalSymbolId, DeclarationCoverage, ExecutableDeclaration,
+    ExecutableRepresentationError, MAX_SURFACE_INDEX_BYTES, SurfaceIndex, SurfaceReader, linked_layout_codec,
+    malformed, publication, require_supported_version, restore_trait_fields,
+};
 
 impl SurfaceIndex {
     /// Validate duplicate-free canonical ownership, contiguous disjoint ranges, and payload bounds before selection.

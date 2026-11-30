@@ -1,8 +1,11 @@
 //! Lowering an expression into an operand or a place, and materializing one into the other.
 
-use super::primitives::*;
-use super::refusals::*;
-use super::*;
+use super::primitives::{lower_checked_literal, lower_checked_negative_literal};
+use super::refusals::{tuple_type_elements, unsupported_expr_label};
+use super::{
+    BodyBuilder, CanonicalSymbolId, HirSourceSpan, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, ast, bir,
+    checked_json, collect, hir_span, lower_unary_op, parameter_types, registry_effects,
+};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SymbolNamespace;
 

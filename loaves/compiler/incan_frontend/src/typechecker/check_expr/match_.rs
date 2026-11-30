@@ -5,10 +5,12 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::*;
+use crate::ast::{Expr, Literal, MatchArm, MatchBody, Pattern, PatternArg, Span, Spanned, Statement, Type};
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::*;
+use crate::symbols::{
+    EnumInfo, FieldInfo, ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo, VariableInfo, resolve_type, union_ty,
+};
 use incan_lang::interop::RustItemKind;
 use incan_lang::lang::surface::constructors;
 use incan_lang::lang::surface::constructors::ConstructorId;

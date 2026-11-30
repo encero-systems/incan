@@ -1,6 +1,13 @@
 //! Library manifest encoding, decoding and validation, and library exports collected from checked exports.
 
-use super::*;
+use super::{
+    CheckedExportKind, CheckedExportProjection, CheckedNamedExport, LIBRARY_MANIFEST_FORMAT, LibraryContractMetadata,
+    LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError, Path, RawLibraryManifest,
+    SoftKeywordExports, alias_export_from_checked, class_export_from_checked, const_export_from_checked,
+    enum_export_from_checked, fs, function_export_from_checked, model_export_from_checked, newtype_export_from_checked,
+    partial_export_from_checked, retained, rewrite_type_ref_names, static_export_from_checked,
+    trait_export_from_checked, type_alias_export_from_checked, validate_raw_manifest,
+};
 
 impl LibraryManifest {
     /// Encode one independently addressed compiler-record value through the generation-bound compact transport.

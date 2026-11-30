@@ -1,6 +1,6 @@
 //! A same-package unit's view of its project library's package-internal section (DD-0007).
 
-use super::*;
+use super::{CanonicalSymbolId, FunctionInfo, HashMap, MethodInfo, SymbolKind, TypeChecker, TypeInfo};
 use crate::library_manifest::{LibraryManifest, PackageInternalExports};
 use crate::numeric_conversions::table_position;
 

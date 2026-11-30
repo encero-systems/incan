@@ -1,6 +1,6 @@
 //! A native record construction that leaves out published defaults is complete in Body IR.
 
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeChecker, bir};
 use crate::loaf_index::LoafIndex;
 use incan_lang::interop::{
     RustFieldInfo, RustFunctionSig, RustItemKind, RustItemMetadata, RustMethodSig, RustTypeInfo, RustTypeShape,

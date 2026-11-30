@@ -1,6 +1,11 @@
 //! Scopes and symbol definitions, including import, alias and registered bindings.
 
-use super::*;
+use super::{
+    BindingDefinitionMode, BindingIdentity, BindingKey, BindingRegistration, BuiltinFnId, CanonicalSymbolId,
+    InventoryRevision, PreparedScope, Scope, ScopeKind, SemanticSourceTargetKind, Span, Symbol, SymbolBindingCollision,
+    SymbolId, SymbolKind, SymbolNamespace, SymbolTable, builtins, default_identity_kind, identity_namespace_for_kind,
+    register_binding,
+};
 
 impl SymbolTable {
     /// Return the physical index that the next entered scope will receive. Retained checked lexical identities

@@ -31,7 +31,10 @@ use std::collections::{HashMap, HashSet};
 
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
 
-use crate::ast::*;
+use crate::ast::{
+    CallArg, Declaration, Decorator, DictEntry, Expr, ListEntry, MatchBody, MethodDecl, Param, ParamKind, Program,
+    Span, Spanned, Statement, TraitBound, Type, Visibility,
+};
 use crate::ast_walk::{any_expr_in_body, any_expr_in_declaration, any_expr_in_expr};
 use crate::body_ir::free_vars::free_vars_in_closure_body;
 use crate::diagnostics::errors;

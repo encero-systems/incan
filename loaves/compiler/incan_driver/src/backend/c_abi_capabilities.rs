@@ -159,7 +159,7 @@ pub(crate) fn require(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{SelectedCapability, UnitCapabilityRequirement, require};
 
     fn requirement(capability: &str, version: &str) -> UnitCapabilityRequirement {
         UnitCapabilityRequirement {

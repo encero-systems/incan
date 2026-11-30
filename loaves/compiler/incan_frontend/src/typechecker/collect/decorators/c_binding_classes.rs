@@ -1,6 +1,11 @@
 //! C binding class validation and member collection.
 
-use super::*;
+use super::{
+    BindingArgumentId, BindingMemberId, CBindingDescriptor, CBindingEnum, CBindingMembers, CBindingParameter,
+    CBindingResource, CBindingStruct, CBindingSymbol, CBindingType, CResourceAccess, ClassDecl, CompileError,
+    DecoratorArg, DecoratorArgValue, DecoratorId, Expr, HashSet, LinkCapabilityId, Literal, RawCBindingSymbol, Span,
+    TypeChecker, c_abi,
+};
 
 impl TypeChecker {
     /// Validate the source-owned descriptor attached to a checked C binding class.

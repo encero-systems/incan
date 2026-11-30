@@ -14,11 +14,21 @@ mod registrations;
 mod scoped_surfaces;
 mod scoped_symbols;
 
-pub use declaration_surfaces::*;
-pub use embedded_fragments::*;
-pub use registrations::*;
-pub use scoped_surfaces::*;
-pub use scoped_symbols::*;
+pub use declaration_surfaces::{
+    ClauseBodyKind, ClauseCardinality, ClausePlacement, ClauseSurface, DeclarationBodyKind, DeclarationHeadKind,
+    DeclarationSurface, ExpressionItemModifierKind, ExpressionItemModifierSurface,
+};
+pub use embedded_fragments::{EmbeddedFragmentDescriptor, EmbeddedFragmentFormatHint, EmbeddedFragmentSubmode};
+pub use registrations::{KeywordActivation, KeywordPlacement, KeywordRegistration, KeywordSpec};
+pub use scoped_surfaces::{
+    ScopedSurfaceChainMode, ScopedSurfaceDescriptor, ScopedSurfaceDiagnosticKind, ScopedSurfaceDiagnosticTemplate,
+    ScopedSurfaceEligibility, ScopedSurfaceFamily, ScopedSurfaceFormatHint, ScopedSurfaceMisuseScope,
+    ScopedSurfacePosition, ScopedSurfaceReceiver, ScopedSurfaceSyntax,
+};
+pub use scoped_symbols::{
+    ScopedSymbolDescriptor, ScopedSymbolDiagnosticKind, ScopedSymbolDiagnosticTemplate, ScopedSymbolEligibility,
+    ScopedSymbolFamily, ScopedSymbolMisuseScope, ScopedSymbolPosition, ScopedSymbolRoleMetadata,
+};
 
 /// Whether a declaration lowers into an expression or a statement list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

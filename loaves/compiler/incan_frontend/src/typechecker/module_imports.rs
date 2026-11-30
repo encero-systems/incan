@@ -1,6 +1,10 @@
 //! Dependency module imports, interface predeclaration, and import-aware checking entry points.
 
-use super::*;
+use super::{
+    Arc, ClassInfo, CompileError, Declaration, DependencyExportInterfaces, EnumInfo, ExportedSymbol, HashMap, HashSet,
+    ModelInfo, NewtypeInfo, Program, ResolvedType, Spanned, SurfaceContext, Symbol, SymbolId, SymbolKind, TraitInfo,
+    TypeAliasTarget, TypeChecker, TypeInfo, declaration_name, exported_symbols, is_public_decl,
+};
 
 impl TypeChecker {
     /// Import symbols from another module's AST into the symbol table.

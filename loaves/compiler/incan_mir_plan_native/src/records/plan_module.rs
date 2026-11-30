@@ -474,7 +474,12 @@ pub fn compact_admission_pin<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AdmittedDefinition, CompactAdmissionPin, Digest, MAX_PLAN_MODULE_FUNCTIONS, PLAN_MODULE_SCHEMA,
+        PlanModuleFunction, PlanModuleValue, PlanSelectedModule, Sha256, WholeModuleAdmission, compact_admission_pin,
+        decode_plan_module, decode_whole_module_admission, encode_plan_module, encode_whole_module_admission,
+        projected_definition, read_positioned_plan_members, record_length,
+    };
     use crate::records::lowering_events::{
         AdmittedFunction, AdmittedModule, LoweringEvent, decode_lowering_event, decode_module_note,
         encode_lowering_event, encode_module_note,

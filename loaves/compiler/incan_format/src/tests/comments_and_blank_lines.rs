@@ -4,7 +4,9 @@
 //! and docstring blank runs, literal `\n` sequences, duplicate comment anchors and backward-attaching comments after a
 //! blank line.
 
-use super::*;
+use super::{
+    Check, FormatCase, FormatError, NormalizedLineBuffer, count_line_comments, format_source, run_format_cases,
+};
 
 /// Leading trivia starts the file with or without a module docstring, including gaps and comments before imports.
 #[test]

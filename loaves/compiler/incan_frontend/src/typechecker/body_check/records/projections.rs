@@ -1,6 +1,10 @@
 //! Projection of checked body facts into record fields and their validation.
 
-use super::*;
+use super::{
+    BodyLocal, CanonicalSymbolId, CheckedBodyView, Fields, FinalTypes, NodeBindingError, Positions, Program,
+    SemanticSourceTargetKind, Span, TypeChecker, callable_params, local_fields, ownership, parameter_fields,
+    project_diagnostics, type_fields,
+};
 
 /// Emit one declaration record at the declaration producer's settlement boundary. Unsupported nonempty native
 /// fields refuse this profile; no later whole-check observer can manufacture a declaration record.

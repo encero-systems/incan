@@ -1,6 +1,9 @@
 //! Tests of restoring a checked body: positions, restored identities and the members a restore binds.
 
-use super::*;
+use super::{
+    BTreeMap, BodyLocal, CanonicalSymbolId, Positions, SemanticSourceTargetKind, Span, StableDeclarationId,
+    SymbolNamespace, fixture, restore_identity_context, stable_member_identity,
+};
 
 /// A restored body can name a field of a sibling module's model that it reaches only through a call's return
 /// type (`outcome = check_program(...)`, then `outcome.code`), with no lexical import of the model. When the

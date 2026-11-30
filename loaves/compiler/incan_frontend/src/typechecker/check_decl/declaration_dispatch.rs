@@ -1,6 +1,12 @@
 //! Declaration dispatch, capabilities, type aliases, partials, method partials, and test modules.
 
-use super::*;
+use super::{
+    CallArg, CallableMarkerOwner, CanonicalSymbolId, CapabilityDecl, CapabilityDeclarationInfo, CompileError,
+    Declaration, DictEntry, Expr, ImportPath, ListEntry, Literal, MethodInfo, MethodPartialDecl, PartialArg,
+    PartialDecl, Program, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, TestModuleDecl,
+    TypeAliasDecl, TypeChecker, TypeInfo, TypeParam, UnaryOp, capability_description_text,
+    declarations_may_contain_testing_fixture, dotted_path_segments, errors,
+};
 
 impl TypeChecker {
     /// Dispatch one declaration while routing a top-level function through its direct local-record producer. The

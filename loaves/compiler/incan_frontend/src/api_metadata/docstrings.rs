@@ -1,6 +1,10 @@
 //! Docstring parsing and validation against checked API declarations.
 
-use super::*;
+use super::{
+    ApiAlias, ApiDeclaration, ApiDocstring, ApiDocstringDiagnostic, ApiDocstringEntry, ApiDocstringReturn, ApiMethod,
+    CallableDocFacts, CheckedApiMetadata, CompileError, DeclarationDocFacts, DecoratorMetadata, DocstringBuilder,
+    DocstringSection, HashSet, SourceAnchor, SourceSpan, Span, TypeDocFacts, TypeRef,
+};
 
 /// Validate parsed API docstrings across a checked metadata package.
 pub fn validate_checked_api_docstrings(package: &[CheckedApiMetadata]) -> Vec<ApiDocstringDiagnostic> {

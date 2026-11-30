@@ -12,7 +12,21 @@ use tokio::sync::RwLock;
 use serde::Deserialize;
 use serde_json::json;
 use tower_lsp::jsonrpc::Result;
-use tower_lsp::lsp_types::*;
+use tower_lsp::lsp_types::{
+    CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem, CallHierarchyOutgoingCall,
+    CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams, CallHierarchyServerCapability, CodeAction,
+    CodeActionKind, CodeActionOrCommand, CodeActionParams, CodeActionProviderCapability, CodeActionResponse, Command,
+    CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse, Diagnostic,
+    DiagnosticSeverity, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, ExecuteCommandOptions,
+    ExecuteCommandParams, GotoDefinitionParams, GotoDefinitionResponse, Hover, HoverContents, HoverParams,
+    HoverProviderCapability, InitializeParams, InitializeResult, InitializedParams, Location, MarkupContent,
+    MarkupKind, MessageActionItem, MessageType, NumberOrString, OneOf, ParameterInformation, ParameterLabel, Position,
+    Range, ReferenceParams, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions, SemanticTokensParams,
+    SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo, SignatureHelp,
+    SignatureHelpOptions, SignatureHelpParams, SignatureInformation, SymbolKind, TextDocumentSyncCapability,
+    TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, TextEdit, Url, WorkspaceEdit,
+};
 use tower_lsp::{Client, LanguageServer};
 
 use crate::call_site_type_args;
@@ -77,17 +91,47 @@ mod signature_help;
 mod source_security_actions;
 mod trust_command;
 
-use api_markdown::*;
-use completions::*;
-use contract_model_command::*;
-use hover_context::*;
-use hovers_and_symbols::*;
-use metadata_previews::*;
-use scoped_symbol_contexts::*;
-use scoped_symbols::*;
-use signature_help::*;
-use source_security_actions::*;
-use trust_command::*;
+#[cfg(test)]
+use api_markdown::format_api_function_signature;
+use api_markdown::{
+    api_class_markdown, api_const_markdown, api_enum_markdown, api_enum_variant_markdown, api_field_markdown,
+    api_function_markdown, api_method_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown,
+    api_static_markdown, api_trait_markdown, api_type_alias_markdown, checked_api_markdown, enum_completion_detail,
+    enum_variant_completion_detail, enum_variant_completion_label,
+};
+use completions::{
+    builtin_list_repeat_hover, find_decorator_at_position, line_text_before_cursor, push_builtin_completions,
+    push_completion, push_contextual_completions, push_document_completions, push_rust_binding_completions,
+    specific_completion_items,
+};
+use contract_model_command::{
+    emit_contract_model_command_payload, parse_emit_contract_model_command_args, path_from_lsp_uri_or_path,
+};
+use hover_context::{
+    checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail, classmethod_context_at_offset,
+    collect_import_aliases, definition_location_for_identity, identifier_at_offset, is_private_function_binding,
+    resolve_decorator_path, unchecked_lookup_hover, value_type_kind,
+};
+use hovers_and_symbols::{
+    ResolvedValueHover, collect_rust_origin_symbols, compile_error_to_diagnostic_with_rust_context,
+    declaration_active_for_lsp, inactive_declaration_note_at_offset, lsp_document_symbol_name_and_detail,
+    lsp_symbol_kind_for_decl, resolved_value_hover, rust_item_kind_label, source_markdown_hover, source_surface_hover,
+};
+use metadata_previews::{
+    api_metadata_preview_at_offset, api_metadata_previews, c_binding_preview_at_offset, c_binding_previews,
+    registry_preview_at_offset, registry_previews,
+};
+use scoped_symbol_contexts::active_scoped_symbol_completions;
+use scoped_symbols::{
+    embedded_dsl_ownership_at_offset, embedded_dsl_ownership_hover_markdown, find_pub_library_import_span,
+    scoped_symbol_at_offset, scoped_symbol_completion_detail, scoped_symbol_hover_markdown,
+};
+use signature_help::{
+    find_property_symbol_info, format_function_signature, format_partial_decl_signature, format_property_signature,
+    format_type, local_signature_help_at_offset,
+};
+use source_security_actions::source_security_code_actions;
+use trust_command::{TrustEntry, diagnostic_is_not_trusted, trust_code_action, trust_entries_from_stop};
 
 const EMIT_CONTRACT_MODEL_COMMAND: &str = "incan.metadata.model.emit";
 const ADD_TRUST_COMMAND: &str = "incan.trust.add";

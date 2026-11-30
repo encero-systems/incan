@@ -538,7 +538,7 @@ pub fn lex_tolerant(source: &str) -> (Vec<Token>, Vec<CompileError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CompileError, FStringPart, PunctuationId, Token, TokenKind, lex};
     use crate::test_rows::{SourceRow, run_source_rows};
     use incan_lang::lang::keywords::KeywordId;
     use incan_lang::lang::operators::OperatorId;

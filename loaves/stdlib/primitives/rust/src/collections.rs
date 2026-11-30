@@ -408,7 +408,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        __private, HashMap, HashSet, dict_contains_key, dict_get, dict_get_mut, dict_not_contains_key, list_concat,
+        list_contains, list_count, list_extend, list_get, list_index, list_not_contains, list_remove, list_repeat,
+        list_slice, list_swap, set_contains, set_not_contains,
+    };
 
     #[test]
     fn containment_helpers_answer_membership_for_each_container() {

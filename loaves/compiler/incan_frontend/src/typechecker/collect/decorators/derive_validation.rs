@@ -1,6 +1,11 @@
 //! Derive validation, derive argument identities, Rust derive paths and `requires` extraction.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, Decorator, DecoratorArg, DecoratorArgValue, DecoratorId, Expr, HashSet, HirSourceSpan, Literal,
+    LocalDeriveFacts, ResolvedType, SemanticSourceTargetKind, Span, Spanned, SymbolKind, SymbolNamespace, SymbolOrigin,
+    TypeChecker, TypeInfo, decorator_resolution, decorators_named, derives, errors, positional_derive_names,
+    resolve_decorator_id,
+};
 
 impl TypeChecker {
     /// Validate @derive decorator arguments and report errors for unknown derives.

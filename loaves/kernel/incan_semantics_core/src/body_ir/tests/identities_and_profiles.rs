@@ -1,6 +1,9 @@
 //! Carrier keys, result identities, global write policies, and checked input and call profiles.
 
-use super::*;
+use super::{
+    Body, CanonicalSymbolId, GlobalWritePolicy, HirSourceSpan, IncanPrimitiveType, IncanType, LocalId, Place,
+    PlaceElem, SemanticSourceTargetKind, sample_body, sample_global_place, share_equal_identity_maps,
+};
 
 /// Primitive metadata records use source-owned layouts; neither their package nor an equal name creates a bridge.
 #[test]

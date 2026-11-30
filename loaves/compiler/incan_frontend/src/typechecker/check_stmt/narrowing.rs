@@ -1,6 +1,10 @@
 //! Returns, `isinstance` and `None` branch narrowing, and C ABI condition facts.
 
-use super::*;
+use super::{
+    BinaryOp, BranchNarrowing, BranchRefinement, CBindingType, COutputMode, CallArg, ConstructorId, Expr, HashSet,
+    Literal, ResolvedType, ScopeKind, Span, Spanned, Statement, Symbol, SymbolKind, Type, TypeChecker, VariableInfo,
+    constructors, errors, option_ty, union_ty,
+};
 
 impl TypeChecker {
     /// Check a return statement against the active function context, including an authenticated native usize result.

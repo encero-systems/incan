@@ -2,7 +2,7 @@
 //! Reads go through the borrow with no copy; an owned use gets an implicit clone, or is refused there when `T` has no
 //! clone; an `Owned[T]` parameter and a `mut` binding need an explicit `.clone()`.
 
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, ast};
 use crate::diagnostics::CompileError;
 use crate::loaf_index::LoafIndex;
 use crate::test_rows::{SourceRow, run_source_rows};

@@ -1,6 +1,6 @@
 //! Scoped surface families, syntax, eligibility, positions, diagnostics, receivers and descriptors.
 
-use super::*;
+use super::{Deserialize, Serialize};
 
 /// Family of scoped surface form registered by a DSL.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

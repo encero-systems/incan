@@ -2,14 +2,25 @@
 
 use std::sync::Arc;
 
-use crate::ast::*;
+use crate::ast::{
+    CallArg, CapabilityDecl, ClassDecl, ConstDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictEntry,
+    EnumDecl, Expr, FieldDecl, FunctionDecl, ImportPath, InteropAdapterKind, InteropDirection, InteropEdgeDecl,
+    ListEntry, Literal, MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl, Param, ParamKind, PartialArg,
+    PartialDecl, Program, PropertyDecl, Receiver, Span, Spanned, Statement, StaticDecl, SurfaceModifier,
+    TestModuleDecl, TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam, UnaryOp, ValueEnumLiteral, ValueEnumType,
+    Visibility,
+};
 use crate::ast_walk::any_expr_in_body;
 use crate::diagnostics::errors::{DerivedMember, StoredTypeParamOwner};
 use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::{
     substitute_method_info, substitute_property_info, substitute_resolved_type, type_param_subst_map,
 };
-use crate::symbols::*;
+use crate::symbols::{
+    BindingRegistration, CallableParam, FieldInfo, FunctionInfo, ImplementationTypeParamInfo, MethodInfo, NewtypeInfo,
+    PropertyInfo, ResolvedType, ScopeKind, Symbol, SymbolKind, SymbolTable, TraitInfo, TypeBoundInfo, TypeInfo,
+    UNION_TYPE_NAME, ValueEnumBacking, ValueEnumValue, VariableInfo, register_binding,
+};
 use crate::testing_markers::{TestingFixtureMarkerArgs, TestingMarkerSemantics, resolve_testing_fixture_marker_args};
 use crate::typechecker::helpers::{collection_type_id, dict_ty, list_ty};
 

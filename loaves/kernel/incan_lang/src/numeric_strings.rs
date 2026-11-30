@@ -90,7 +90,7 @@ pub fn normalize_numeric_string(input: &str) -> Option<Cow<'_, str>> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{float_to_string, parse_float_string, parse_int_string};
 
     #[test]
     fn renders_floats_as_python_spells_them() {

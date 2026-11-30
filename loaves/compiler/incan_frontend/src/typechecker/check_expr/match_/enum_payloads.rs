@@ -1,6 +1,10 @@
 //! Constructor subpatterns and Incan, Rust and native enum payload types.
 
-use super::*;
+use super::{
+    EnumInfo, HashMap, HashSet, PatternArg, PatternBinding, ResolvedType, RustEnumPatternResolution, RustItemKind,
+    Span, SymbolKind, TypeChecker, TypeInfo, borrowed_pattern_payload, borrowed_pattern_subject, constructors, errors,
+    substitute_resolved_type, type_param_subst_map,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

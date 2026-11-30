@@ -7,7 +7,7 @@ use super::{
 
 mod tables;
 
-pub use tables::*;
+pub use tables::{STDLIB_NAMESPACES, STDLIB_TRAIT_METHOD_MODULES};
 
 /// Root stdlib namespace (e.g. `import std::...`).
 pub const STDLIB_ROOT: &str = "std";

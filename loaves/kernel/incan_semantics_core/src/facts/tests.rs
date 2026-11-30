@@ -186,7 +186,10 @@ fn every_source_target_kind_round_trips_through_its_spelling() {
     assert_eq!(spellings.len(), all.len(), "two categories share one spelling");
 }
 
-use super::*;
+use super::{
+    CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, IncanType, SemanticFact, SemanticFactKind, SemanticFactStore,
+    SemanticFactValue, SemanticSourceTarget, SemanticSourceTargetKind,
+};
 
 #[test]
 fn compiler_node_ids_render_kind_prefixed_identity() {

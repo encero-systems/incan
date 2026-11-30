@@ -1,7 +1,11 @@
 //! Loop items lent to their loop: a builtin list loop whose body only reads its item binds a reference to each element.
 
 use super::match_reads::{formats_reference, lend_locals, lendable_value};
-use super::*;
+use super::{
+    Candidate, CollectionTypeId, FieldTypes, HashMap, HashSet, IncanType, ReadContext, Signatures, argument_uses, bir,
+    closure_reads, derived_temporaries_are_read_only, operand_type, place_type, read_only_callee, readonly,
+    scalar_projection, uses, walk, walk_neighbors,
+};
 
 /// Bind a plain `for` item by reference to its element when the loop only reads it (#1605), instead of copying each
 /// element out of the list. The loop polls a builtin iterator that lends a list, its item has a checked shared nominal

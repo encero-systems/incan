@@ -1,6 +1,10 @@
 //! Model and class constructor calls, constructor field bindings, and HTML, JSON-query and extractor constructors.
 
-use super::*;
+use super::{
+    CallArg, CanonicalSymbolId, ConstructorFieldBinding, Expr, FieldInfo, Literal, ResolvedType, Span, Spanned,
+    SurfaceTypeId, SymbolKind, TypeArgumentOrigin, TypeChecker, TypeInfo, errors, substitute_resolved_type,
+    surface_types,
+};
 
 impl TypeChecker {
     /// Retain a checked newtype payload's nominal arguments, permitting only parameters owned by the active frame.

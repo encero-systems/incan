@@ -1,6 +1,10 @@
 //! Body checking of functions, declaration owners, callables and properties, settlement, and checked body reuse.
 
-use super::*;
+use super::{
+    AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
+    CallableSource, CheckedBodyView, CompileError, DiagnosticPositions, DiagnosticValueFault, FunctionDecl,
+    LocalOwnerKind, Program, Span, Spanned, Statement, TypeChecker, YieldContext, records,
+};
 
 impl TypeChecker {
     /// Coordinate a completed function declaration and its independent statement producer. Defaults see generic

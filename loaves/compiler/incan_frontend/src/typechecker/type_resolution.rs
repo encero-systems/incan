@@ -1,6 +1,10 @@
 //! Checked type resolution and source type-annotation name validation.
 
-use super::*;
+use super::{
+    AnnotationOwner, CallableParam, CollectionTypeId, CompileError, PUBLIC_LIBRARY_NAMESPACE, Param, ResolvedType,
+    RustImportBindingKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeParam, c_abi, errors, numerics,
+    resolve_type, resolve_type_with_rust_arg_renderer, runtime_errors, written_tuple_elements,
+};
 
 impl TypeChecker {
     /// Resolve a type annotation and emit diagnostics for reserved or invalid type spellings.

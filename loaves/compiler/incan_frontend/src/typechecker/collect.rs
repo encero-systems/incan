@@ -2,11 +2,21 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::*;
+use crate::ast::{
+    AliasDecl, CapabilityDecl, ClassDecl, ConstDecl, Declaration, Decorator, EnumDecl, EnumVariantAliasDecl, Expr,
+    FunctionDecl, Ident, ImportPath, Literal, MethodPartialDecl, ModelDecl, NewtypeDecl, ParamKind, PartialArg,
+    PartialDecl, Span, Spanned, StaticDecl, TraitBound, TraitDecl, Type, TypeParam, ValueEnumLiteral, ValueEnumType,
+    VariantDecl, Visibility,
+};
 use crate::diagnostics::CompileError;
 use crate::diagnostics::errors;
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
-use crate::symbols::*;
+use crate::symbols::{
+    CallableParam, CapabilityInfo, CapabilityRequirement, ClassInfo, EnumInfo, FieldInfo, FunctionInfo,
+    FunctionOverloadInfo, MethodInfo, MethodScope, ModelInfo, NewtypeInfo, NewtypePrimitiveConstraint, PropertyInfo,
+    ResolvedType, StaticInfo, Symbol, SymbolId, SymbolKind, TraitInfo, TypeBoundInfo, TypeInfo, ValueEnumBacking,
+    ValueEnumInfo, ValueEnumValue, VariableInfo, VariantInfo, overloaded_function_emitted_name,
+};
 use crate::typechecker::helpers::freeze_const_type;
 use incan_lang::lang::decorators::{self as core_decorators, DecoratorId};
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind};

@@ -1,6 +1,13 @@
 //! Checked Rust method retention, receiver and argument checks, and Rust trait method calls.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CompileError, DeriveId, DeriveSupport, HashMap, ResolvedType, RustFunctionSig,
+    RustItemKind, RustMethodTraitImportUse, RustTraitAssoc, RustTraitImportInfo, RustTraitMethodCall,
+    RustTraitQualifiedCall, RustTypeInfo, Span, Spanned, Type, TypeChecker, errors, map_resolved_type_leaves,
+    render_resolved_type_as_rust_arg,
+};
+#[cfg(test)]
+use super::{Expr, numerics};
 
 impl TypeChecker {
     /// Retain an inherent Rust callee using the impl's declared native binders, rather than the owner's arity.

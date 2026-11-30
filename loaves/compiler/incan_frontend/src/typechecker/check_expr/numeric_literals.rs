@@ -1,6 +1,10 @@
 //! Suffixed, contextual and exact numeric literal checking.
 
-use super::*;
+use super::{
+    BinaryOp, CompileError, Expr, FloatLiteral, IntLiteral, IntegerBounds, Literal, NumericFamily, NumericTypeId,
+    ResolvedType, Span, Spanned, TypeChecker, UnaryOp, decimal_literal_digit_counts, decimal_precision_scale,
+    integer_bounds, numerics, signed_int_literal_value, unsigned_int_literal_magnitude,
+};
 use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 impl TypeChecker {

@@ -77,7 +77,10 @@ pub fn rust_auto_trait(path: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        RUST_CALLABLE_CAPABILITY_BOUNDS, RUST_FUTURE_CAPABILITY_BOUNDS, is_rust_callable_capability_bound,
+        is_rust_capability_bound, is_rust_future_capability_bound, rust_auto_trait, rust_callable_trait,
+    };
 
     #[test]
     fn callable_markers_are_capability_bounds() {

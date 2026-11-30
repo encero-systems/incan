@@ -1,6 +1,10 @@
 //! Dependency registry definitions, adopted traits, partial projections, and derivable metadata.
 
-use super::*;
+use super::{
+    Declaration, DecoratorArg, DecoratorId, DependencyRegistryDefinitions, Expr, HashMap, ImportPath, ListEntry,
+    Literal, PartialProjectionInfo, Program, RegistryDefinitionInfo, SemanticSourceTargetKind, SymbolKind, TraitDecl,
+    TypeChecker, TypeInfo, Visibility, canonicalize_source_module_segments, core_decorators,
+};
 
 impl TypeChecker {
     /// Cache exact provider traits referenced by dependency-owned type adoptions.

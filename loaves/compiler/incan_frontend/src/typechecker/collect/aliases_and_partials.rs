@@ -1,6 +1,11 @@
 //! Declaration collection dispatch, aliases and their targets, function bindings, and partials.
 
-use super::*;
+use super::{
+    AliasDecl, CallableParam, CanonicalSymbolId, CompileError, Declaration, FieldInfo, FunctionBindingInfo,
+    FunctionInfo, FunctionOverloadInfo, HashMap, HashSet, ImportPath, ParamKind, PartialArg, PartialCallableSignature,
+    PartialDecl, PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, TypeChecker, TypeInfo,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

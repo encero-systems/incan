@@ -1,6 +1,9 @@
 //! Labels and shape checks behind every explicit lowering refusal.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, CollectionTypeId, IncanType, ProviderOperationRecord, SemanticSourceTargetKind,
+    SurfaceFeatureKey, ast, bir, rust_tuple_arity,
+};
 
 /// Name one node that [`build_body_ir_module`]'s input contract required the *caller* to resolve before
 /// lowering, rather than one this stage has simply not modeled yet (#1166).

@@ -1,6 +1,10 @@
 //! Match lowering, scrutinee temporaries, owned payload moves and statement pattern arms.
 
-use super::*;
+use super::{
+    BodyBuilder, DeriveId, HashMap, HashSet, HirSourceSpan, IncanType, PatternReadScope, ast, bir, derives, hir_span,
+    intersect_local_states, match_pattern_is_supported, parameter_types, storage_names_reference,
+    without_payload_binding,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower a match expression into one structured [`bir::Rvalue::Match`] with arm-scoped bindings and results.

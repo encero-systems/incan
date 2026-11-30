@@ -1,6 +1,6 @@
 //! Constructor and pattern, indexing and collection, and tuple errors.
 
-use super::*;
+use super::{CollectionTypeId, CompileError, Span, collections};
 
 // -- Constructors & patterns -------------------------------------------------
 

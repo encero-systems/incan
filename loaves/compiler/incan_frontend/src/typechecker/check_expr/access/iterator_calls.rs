@@ -1,6 +1,10 @@
 //! Iterator protocol names, iterator callbacks, and iterator adapter and terminal methods.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CollectionTypeId, CompileError, Expr, IteratorMethodId, Literal, ResolvedType, Span,
+    Spanned, TraitId, TypeChecker, TypeInfo, collection_type_id, core_traits, errors, iterator_methods, list_ty,
+    option_ty,
+};
 
 impl TypeChecker {
     /// Return the canonical stdlib iterator trait name from the shared language registry.

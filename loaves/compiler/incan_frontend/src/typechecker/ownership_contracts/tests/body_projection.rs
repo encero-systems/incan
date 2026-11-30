@@ -1,6 +1,6 @@
 //! Body projection evidence, alias restoration, operation consumption, conditional paths and assertions.
 
-use super::*;
+use super::{CallableSource, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow};
 use crate::test_rows::{SourceRow, run_source_rows};
 
 /// The body owner is a canonical input, not a span-table lookup. A dependency module with an equal source range

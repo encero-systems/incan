@@ -1,6 +1,9 @@
 //! Resolution of source type annotations and rendering of checked types as Rust arguments.
 
-use super::*;
+use super::{
+    CallableParam, CollectionTypeId, ResolvedType, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind,
+    SymbolKind, SymbolTable, Type, UNION_TYPE_NAME, collections, numerics, surface_types, union_ty,
+};
 
 /// Resolve `a::b::c` in type position when `a` is a `rust::` import binding (module or item).
 pub(super) fn resolve_qualified_rust_type_path(segments: &[String], symbols: &SymbolTable) -> ResolvedType {

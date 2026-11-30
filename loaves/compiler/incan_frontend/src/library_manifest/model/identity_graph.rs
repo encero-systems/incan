@@ -1,6 +1,10 @@
 //! The library identity graph, export identities, canonical identity exports, and the Rust ABI record.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, CheckedApiMetadataPackage, CheckedNamedExport, Deserialize, HirSourceSpan,
+    LibraryContractMetadata, LibraryManifestError, PartialTargetKindExport, RUST_ABI_SCHEMA_VERSION, RustItemMetadata,
+    SemanticSourceTargetKind, Serialize, SymbolNamespace, SymbolOrigin, export_identity_from_checked,
+};
 use incan_semantics_core::stable_identity::DeclarationSignature;
 
 /// Serialized schema version for the public export identity graph.
@@ -655,7 +659,10 @@ impl LibraryRustAbi {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CanonicalIdentityExport, CanonicalSymbolId, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
+        HirSourceSpan, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LibraryIdentityGraph, SemanticSourceTargetKind,
+    };
 
     /// Graph lookups compare retained identities without changing ambiguity or direct-source selection.
     #[test]

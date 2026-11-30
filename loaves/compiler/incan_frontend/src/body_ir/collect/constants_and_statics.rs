@@ -1,6 +1,11 @@
 //! Published storage types, receiver methods, constants, type aliases, statics and static initializers.
 
-use super::*;
+use super::{
+    BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, ContextModules, HashMap, IncanPrimitiveType, IncanType,
+    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, bir, lower_constant_initializer_body,
+    lower_static_initializer_body, parameter_types, primitives, registry_descriptions, registry_effects,
+    semantic_type_from_resolved,
+};
 
 /// Retain imported storage types from their checked owning declarations without resolving a nominal by spelling.
 /// Conflicting copies of one canonical declaration cannot authorize either representation at a consumer global place.

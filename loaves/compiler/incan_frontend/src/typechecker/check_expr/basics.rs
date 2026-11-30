@@ -3,9 +3,9 @@
 //! These helpers implement the low-level building blocks used throughout expression checking: name resolution against
 //! the [`SymbolTable`], literal typing, and resolving `self` inside methods.
 
-use crate::ast::*;
+use crate::ast::{Literal, Span, Type};
 use crate::diagnostics::{CompileError, errors};
-use crate::symbols::*;
+use crate::symbols::{ResolvedType, Symbol, SymbolId, SymbolKind, TypeInfo, resolve_type};
 use crate::typechecker::{IdentKind, SourceTargetInfo};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::SemanticSourceTargetKind;

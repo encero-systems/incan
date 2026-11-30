@@ -1,6 +1,6 @@
 //! Native signatures that name a compiled Incan library's own carriers keep their Incan types.
 
-use super::*;
+use super::{ResolvedType, TypeChecker, TypeInfo};
 
 /// The standard library's frozen text and bytes carriers named by a Rust path stay native Rust types, as a source
 /// that imports them by `rust::` path (the runtime's frozen text observation) relies on: mapping them to Incan frozen

@@ -1,6 +1,9 @@
 //! Call-argument planning: the declared slot surface, spread expansion, and binding a written argument list to it.
 
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, CompilerNodeId, FixedUnpackPlan, IncanCallableParam, IncanCallableParamKind,
+    IncanType, TypeCheckInfo, ast, bir, parameter_types, semantic_type_from_resolved,
+};
 
 /// One resolved direct-call declaration narrowed to the executor-relevant facts.
 ///

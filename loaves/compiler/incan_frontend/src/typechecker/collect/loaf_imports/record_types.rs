@@ -7,7 +7,7 @@ use std::collections::BTreeSet;
 
 use incan_lang::lang::types::builtin_type_name;
 
-use super::*;
+use super::{ApiDeclaration, HashMap, PublicLibraryTypeIdentity, ResolvedType, SymbolKind, TypeChecker};
 use crate::api_metadata::ApiModel;
 use crate::library_manifest::declaration_records::{DeclarationFacet, qualified_name, restored_nominal_declaration};
 use crate::library_manifest::type_scope::DeclaredType;

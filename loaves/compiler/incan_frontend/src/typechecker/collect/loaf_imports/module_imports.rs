@@ -1,6 +1,12 @@
 //! Loaf module, `from` and root imports, standard surface and testing marker imports, and capability bounds.
 
-use super::*;
+#[cfg(test)]
+use super::HashSet;
+use super::{
+    DecoratorFeature, HashMap, Ident, ImportItem, ImportPath, LibraryManifest, LoafImport, ResolvedType, Span,
+    SurfaceFeatureKey, Symbol, SymbolKind, SymbolOrigin, TraitInfo, TypeChecker, VariableInfo, errors,
+    is_rust_capability_bound, stdlib, surface_functions, surface_types, testing_marker_semantics_from_manifest,
+};
 
 impl TypeChecker {
     /// Bind a compiled module while preserving its written source root for reserved-name validation. A `pub::` import
@@ -527,7 +533,7 @@ impl TypeChecker {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HashSet, TypeChecker};
 
     /// An import withheld by unattended preparation reports one stable fact instead of an unknown-package error.
     #[test]

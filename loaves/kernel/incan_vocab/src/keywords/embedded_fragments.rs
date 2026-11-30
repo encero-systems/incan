@@ -1,6 +1,8 @@
 //! RFC 081 embedded fragment submodes, format hints and descriptors.
 
-use super::*;
+use super::{
+    Deserialize, ScopedSurfaceDiagnosticTemplate, ScopedSurfaceEligibility, ScopedSurfaceMisuseScope, Serialize,
+};
 
 // ============================================================================
 // RFC 081 — descriptor-gated lexical submodes and typed embedded fragments

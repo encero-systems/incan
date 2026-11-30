@@ -1,6 +1,11 @@
 //! Local enum, nominal, newtype, fieldless enum, value enum and trait declarations.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ClassLayoutInfo, CompilerNodeId, DeriveId, IncanPrimitiveType, IncanType,
+    SemanticSourceTargetKind, TypeCheckInfo, ast, bir, checked_json, derives, is_direct_native_enum,
+    is_direct_replacement_checked_class, is_direct_replacement_checked_model, is_direct_replacement_checked_newtype,
+    is_direct_replacement_fieldless_enum, is_direct_replacement_value_enum, parameter_types,
+};
 
 /// Retain canonical normal-enum layouts from checked annotation and derive facts, never syntax-based type guesses.
 pub(in crate::body_ir) fn collect_local_enum_declarations(

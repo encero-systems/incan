@@ -1,6 +1,16 @@
 //! Testing fixtures, callable parameter and return rules, function preparation, and callable check frames.
 
-use super::*;
+use super::{
+    AsyncFixtureYieldShape, CallableCheckRestore, CallableMarkerOwner, Declaration, Decorator, DecoratorId, Expr,
+    FieldDecl, FunctionBindingInfo, FunctionDecl, HashMap, HashSet, MethodDecl, Param, ParamKind,
+    PreparedCallableCheck, PreparedFunctionCheck, PreparedMethodCheck, Program, Receiver, ResolvedType, ScopeKind,
+    SemanticRegistrySubjectKind, SemanticSourceTargetKind, Span, Spanned, Statement, SurfaceModifier,
+    SurfaceModifierTypeCheck, Symbol, SymbolKind, TestingFixtureMarkerArgs, TestingMarkerSemantics, Type,
+    TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
+    body_has_return_value, builtin_traits, declarations_may_contain_testing_fixture, decorators, errors,
+    fixture_function_span, is_possible_testing_fixture_decorator, local_type_for_param,
+    resolve_testing_fixture_marker_args, validate_async_fixture_yield_shape,
+};
 
 impl TypeChecker {
     /// Collect fixture names before function bodies are checked so dependency metadata is independent of declaration

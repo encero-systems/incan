@@ -45,9 +45,9 @@ mod fragments_and_comments;
 mod regions;
 mod token_classification;
 
-use fragments_and_comments::*;
-use regions::*;
-use token_classification::*;
+use fragments_and_comments::{apply_fragments, comment_ranges};
+use regions::{collect_regions, resolve_regions};
+use token_classification::classify_token_stream;
 
 // ============================================================================
 // LEGEND

@@ -6,12 +6,19 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::ast::*;
+use crate::ast::{
+    CallArg, DictEntry, Expr, IntLiteral, ListEntry, Literal, MatchBody, ParamKind, Receiver, SliceExpr, Span, Spanned,
+    Statement, Type, UnaryOp, Visibility,
+};
 use crate::diagnostics::errors::SelfMutation;
 use crate::diagnostics::errors::TypeArgumentOrigin;
 use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::{map_resolved_type_leaves, substitute_resolved_type, type_param_subst_map};
-use crate::symbols::*;
+use crate::symbols::{
+    CallableParam, EnumInfo, FieldInfo, ImplementationTraitBoundInfo, ImplementationTypeParamInfo, MethodInfo,
+    MethodScope, NewtypeInfo, ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, Symbol, SymbolKind,
+    TypeBoundInfo, TypeInfo, ValueEnumInfo, VariableInfo, VariantInfo, resolve_type, union_ty,
+};
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{
     collection_name, collection_type_id, generator_ty, is_frozen_bytes, is_frozen_str, is_intlike_for_index,

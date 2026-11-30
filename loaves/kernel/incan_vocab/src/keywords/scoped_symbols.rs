@@ -1,6 +1,6 @@
 //! Scoped symbol families, role metadata, eligibility, positions, diagnostics and descriptors.
 
-use super::*;
+use super::{Deserialize, Serialize};
 
 /// Compiler/tooling-known category for a scoped identifier symbol.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

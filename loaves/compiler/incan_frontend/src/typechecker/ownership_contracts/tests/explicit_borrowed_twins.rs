@@ -4,7 +4,7 @@
 //! `{borrow_mut:T}` markers and checked in both spellings, padded to the same width so every span agrees: the
 //! diagnostics of the two spellings are identical, refusals included.
 
-use super::*;
+use super::{ResolvedType, TypeChecker, checked, flow_summary};
 use crate::test_rows::{SourceRow, run_source_rows};
 
 /// The native spellings of a shared and an exclusive borrow, padded to the width of the explicit ones.

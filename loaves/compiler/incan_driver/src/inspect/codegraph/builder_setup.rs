@@ -1,6 +1,15 @@
 //! Codegraph builder construction, checked facts, and tolerant file and parsed module collection.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, CAbiInteropArtifacts, CanonicalSymbolId, CapabilityDeclarationInfo, CheckedDeclarationFacts,
+    CheckedRegistryMetadataModule, CliDiagnosticFailure, CodegraphBuilder, CodegraphContainmentRecord,
+    CodegraphLanguage, CodegraphMode, CodegraphModuleRecord, CodegraphNamespaceRecord, CodegraphPackage,
+    CodegraphProvenance, CodegraphRecord, CodegraphResult, CodegraphStableDeclarationId, CompilationSession, Cow,
+    ParsedModule, Path, PathBuf, SemanticModuleSnapshot, Span, StableDeclarationContext, StableDeclarationId,
+    StableDiagnostic, SymbolOrigin, codegraph_stable_identity, codegraph_stable_identity_from_semantic, declaration_id,
+    declaration_summary, diagnostics, enclosing_namespace, is_namespace_root, module_id, module_name_for_file,
+    namespace_id, path_string, read_source, source_span, stable_diagnostics,
+};
 
 impl<'analysis> CodegraphBuilder<'analysis> {
     /// Create a record builder for one strict or tolerant export.

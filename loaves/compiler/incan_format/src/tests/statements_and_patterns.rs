@@ -2,7 +2,7 @@
 //! a match arm arrow or an `elif` / `else` header, blank lines around multi-line `match` statements, qualified
 //! constructor patterns, `if let` / `while let` headers and bodies, and the bare right side of a tuple statement.
 
-use super::*;
+use super::{Check, FormatCase, FormatError, assert_format_round_trip_lex_parse, format_source, run_format_cases};
 
 #[test]
 fn test_format_source_match_arm_body_does_not_inherit_blank_line_after_nested_arm() -> Result<(), FormatError> {

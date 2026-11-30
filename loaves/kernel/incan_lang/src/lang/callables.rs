@@ -106,7 +106,7 @@ pub fn module_path_matches(module_path: &[String]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CallableTraitId, METHOD_NAMES, for_arity, from_str, generated_module, info_for, max_arity};
 
     #[test]
     fn registry_preserves_callable_arity() {

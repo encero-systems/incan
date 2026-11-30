@@ -717,7 +717,7 @@ fn flatten_metadata(value: &Meta, out: &mut Vec<Item>) {
 mod tests {
     use super::super::row_entry::RowRequest;
     use super::super::rows;
-    use super::*;
+    use super::{Budget, Item, RowAdmission, Value, columns, hash};
 
     const IDENTITY: [u8; 6] = [0x01, 0x3f, 0x54, 0x40, 0x0c, 0x82];
 

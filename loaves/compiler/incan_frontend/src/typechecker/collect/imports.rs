@@ -5,10 +5,10 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::ast::*;
+use crate::ast::{Ident, ImportDecl, ImportItem, ImportKind, ImportPath, Span};
 use crate::diagnostics::errors;
 use crate::module::{ExportedSymbol, canonicalize_source_module_segments};
-use crate::symbols::*;
+use crate::symbols::{ModuleInfo, Symbol, SymbolId, SymbolKind, SymbolTable, TypeInfo};
 use crate::typechecker::collect::loaf_imports::LoafImport;
 use crate::typechecker::{ImportedRegistryDefinitionInfo, PartialProjectionInfo, TypeChecker};
 use incan_lang::lang::stdlib::{self, is_typechecker_only_stdlib};

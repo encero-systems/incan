@@ -1,6 +1,10 @@
 //! Enum and value-enum declaration checking.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, DerivedKind, DerivedMember, EnumDecl, HashMap, HashSet, Program, ResolvedTraitAdoption,
+    ResolvedType, ScopeKind, SemanticSourceTargetKind, Span, StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo,
+    TypeChecker, TypeInfo, ValueEnumBacking, ValueEnumLiteral, ValueEnumType, ValueEnumValue, derives, errors,
+};
 
 impl TypeChecker {
     /// Validate enum decorators, value-enum rules, and variant payload field types.

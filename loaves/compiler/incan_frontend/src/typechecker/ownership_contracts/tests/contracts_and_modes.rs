@@ -1,6 +1,6 @@
 //! Explicit loops and bodies, carried views, ownership modes, receiver contracts and field views.
 
-use super::*;
+use super::{InputFlow, checked, flow_summary};
 
 /// Loops over explicit inputs execute under the conditional profile: a loop reads each item of a borrowed input,
 /// and an owned input or local may be transferred inside a loop whose break leaves it before a second iteration.

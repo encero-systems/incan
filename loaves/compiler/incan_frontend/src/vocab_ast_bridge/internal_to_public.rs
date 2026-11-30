@@ -1,6 +1,9 @@
 //! Conversion of internal vocab blocks, clauses, statements and expressions into the public vocab AST.
 
-use super::*;
+use super::{
+    CURRENT_FIELD_SENTINEL_IDENT, VocabAstBridgeError, ast, map_internal_binary_op, public_decorator_from_internal,
+    public_span,
+};
 
 /// Convert one internal raw vocab block to the public `incan_vocab::VocabDeclaration` model.
 ///

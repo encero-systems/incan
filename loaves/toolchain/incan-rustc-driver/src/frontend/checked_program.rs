@@ -1,7 +1,14 @@
 //! Checked program assembly: runtime declarations, checked modules, entrypoints, dependency contexts and retained
 //! native layouts.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
+    CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
+    PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
+    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_library_modules_detailed_with_session,
+    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
+    required_loaf_identities, validate_module_declarations,
+};
 
 mod attempt;
 mod resident_layouts;
@@ -715,7 +722,7 @@ pub(super) fn rust_value_modules(
 
 #[cfg(test)]
 mod shared_identity_tests {
-    use super::*;
+    use super::{BTreeMap, CanonicalSymbolId, SemanticSourceTargetKind, extend_shared_identities};
     use incan_semantics_core::HirSourceSpan;
     use incan_semantics_core::body_ir::SharedIdentities;
     use std::sync::Arc;

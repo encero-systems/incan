@@ -1,6 +1,6 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
-use super::*;
+use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use incan_mir_plan_native::AdmittedDefinition;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;

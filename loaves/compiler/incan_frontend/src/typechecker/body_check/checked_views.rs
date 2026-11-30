@@ -1,6 +1,11 @@
 //! Accessors and lowering inputs of checked body views and Body IR baseline inputs.
 
-use super::*;
+use super::{
+    BodyIrBaselineInputs, CAbiInteropArtifacts, CallArtifacts, CheckedBodyInputError, CheckedBodyView, ErrorKind,
+    ExpressionArtifacts, LocalOwnerKind, ProtocolArtifacts, ReferenceArtifacts, ResolvedType, RustInteropArtifacts,
+    Span, TraitArtifacts, TypeCheckInfo, append_c_abi, append_calls, append_local_expressions, append_protocols,
+    append_references, append_rust, append_traits,
+};
 
 impl CheckedBodyView {
     /// Revision-local declaration span selecting this immutable local result, never a persistent semantic key.

@@ -1,7 +1,11 @@
 //! Patterns and matching: named-key and qualified unit patterns, alternation and grouping, `if let` / `while let`
 //! conditions, match arm guards, fat-arrow arm bodies and their blank-line handling.
 
-use super::*;
+use super::{
+    CompileError, Condition, Declaration, Expr, MatchArm, MatchBody, ParseCase, Pattern, PatternArg, Program,
+    RefusalCase, Span, Spanned, Statement, parse_str, parse_str_err, require_function_decl, require_source_span,
+    run_parse_cases, run_refusal_cases, test_failure,
+};
 
 /// Return the exact span of the last fixture occurrence without introducing a panic path.
 fn require_last_source_span(source: &str, needle: &str) -> Result<Span, Vec<CompileError>> {

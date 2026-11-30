@@ -994,7 +994,10 @@ const fn info_contextual_binding(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        KeywordActivation, KeywordId, activation, activation_kind, activations, from_str, from_str_hard_only, is_hard,
+        is_soft, soft_keywords_for_namespace,
+    };
 
     #[test]
     fn assert_keyword_is_contextual_and_not_import_activated() {

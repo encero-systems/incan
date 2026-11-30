@@ -1,6 +1,12 @@
 //! Record fixtures for checked declarations and body-owned producers.
 
-use super::*;
+use super::{
+    Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
+    Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
+    compare_native, encode_final, final_type_values, function_calls, inputs, mutation, next, project_calls,
+    project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type, restore,
+    restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
+};
 
 /// Test-sink entry: check a fixture, select one owner, return only its canonical primitives and drop the checker.
 /// This measures the production declaration record without selecting it for reuse.

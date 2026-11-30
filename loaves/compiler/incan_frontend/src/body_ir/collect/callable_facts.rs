@@ -1,6 +1,10 @@
 //! Function default sources, published callable returns and defaults, and local function declarations.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ContextModules, FunctionDefaultSource, FunctionDefaultSources, HashMap, HashSet, IncanType,
+    LocalFunctionDeclarations, PublishedNewtypeReturn, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
+    is_direct_replacement_checked_newtype,
+};
 
 /// Collect the source expressions a synthesized partial needs to retain target defaults in Body IR: a function's
 /// parameter defaults, a model's or class's field defaults, or a plain newtype's required value parameter, in

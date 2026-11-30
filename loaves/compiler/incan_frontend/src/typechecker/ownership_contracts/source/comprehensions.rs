@@ -1,7 +1,7 @@
 //! Eager comprehension projection. Each `for` clause is a real control-flow loop, so a retained reader used after a
 //! source change on one iteration remains live across the back edge into the next iteration.
 
-use super::*;
+use super::{Builder, Expr, Span, Spanned, Unavailable};
 
 /// Values an eager comprehension materializes after all clauses accept the current bindings.
 enum Output<'a> {

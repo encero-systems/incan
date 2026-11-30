@@ -1,6 +1,13 @@
 //! Methods on runtime primitive, text, frozen, option, result and collection receivers.
 
-use super::*;
+use super::{
+    CallArg, CollectionTypeId, Expr, HelperOp, MethodCallSite, ResolvedType, SEMAPHORE_ACQUIRE_ERROR_TYPE_NAME,
+    SEMAPHORE_PERMIT_TYPE_NAME, StringMethodId, SurfaceTypeId, TypeChecker, bytes_methods, collection_type_id,
+    dict_methods, errors, float_methods, frozen_bytes_methods, frozen_dict_methods, frozen_list_methods,
+    frozen_set_methods, generator_ty, is_frozen_bytes, is_frozen_str, iterator_methods, list_methods, list_ty,
+    option_methods, option_ty, result_methods, runtime_string_method_identity_and_return, set_methods,
+    string_method_identity_and_return, string_methods, surface_accepts_unknown_methods, surface_types,
+};
 
 impl TypeChecker {
     /// Select established concurrency and floating-point surface results before ordinary source method lookup.

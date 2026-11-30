@@ -231,7 +231,7 @@ fn admission(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, Budget, RowAdmission, RowData, RowRequest, rows};
 
     /// The corpus's `bytes-enum-inline` envelope: one inline enum description and one row of its only variant.
     const ENUM_INLINE: &str = "43524d420101007401006b3f0604046b696e640304456e756d076e6f6d696e616c04071ddb0b3ce6d3000470617468030d6578616d706c652e53746174650a70726f7065727469657306000100282606030269640406013f54400c82046e616d65030552656164790a70726f70657274696573060000010003000100";

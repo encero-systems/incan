@@ -3,7 +3,10 @@
 //! #948), `rust::` imports with versions and their merging, top-level spacing between imports, consts, statics and
 //! declarations, RFC 053 spacing under a custom config, and typed feature conditions.
 
-use super::*;
+use super::{
+    Check, FormatCase, FormatConfig, FormatError, check_formatted, diagnostics, format_diff,
+    format_parsed_source_with_config, format_source, format_source_with_config, lexer, parser, run_format_cases,
+};
 
 /// Format one source file whose fragments are claimed by a `note:` raw-text descriptor.
 ///

@@ -1,6 +1,6 @@
 //! Checker construction, the default checker, and module, package and dependency configuration setters.
 
-use super::*;
+use super::{Arc, CompileError, HashSet, LoafIndex, StandardPackageNamespacePolicy, TypeCheckInfo, TypeChecker};
 
 impl TypeChecker {
     /// Create a checker with builtin symbols and fresh checking state.

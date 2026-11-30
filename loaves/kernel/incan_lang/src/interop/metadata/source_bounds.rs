@@ -1,6 +1,6 @@
 //! Callable and `AsFd` bounds read from Rust function source text.
 
-use super::*;
+use super::split_top_level_rust_args;
 
 /// Return whether `display` is a Rust callable bound display such as `impl FnMut(&mut T)`.
 #[must_use]

@@ -1,6 +1,9 @@
 //! Match-specific provenance checks for the whole-body shared-read proof, and payload bindings lent to their arm.
 
-use super::*;
+use super::{
+    Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures, bir,
+    borrowed, readonly, retain_shared_temporaries, scalar_projection, uses, walk, walk_mut,
+};
 use crate::body_ir::SemanticSourceTargetKind;
 use incan_semantics_core::SymbolOrigin;
 

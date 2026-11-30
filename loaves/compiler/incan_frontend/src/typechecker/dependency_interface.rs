@@ -3,7 +3,14 @@
 //! Each source module is collected once into a sealed interface. Downstream checkers install those immutable
 //! interfaces directly; the deterministic snapshot remains the comparison oracle for the retained legacy fallback.
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
+    DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
+    PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
+    SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
+};
+#[cfg(test)]
+use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
 mod stable_encoding;

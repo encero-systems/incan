@@ -1,6 +1,6 @@
 //! Display and RFC 104 capability errors.
 
-use super::*;
+use super::{CompileError, Span};
 
 // -- Display -----------------------------------------------------------------
 

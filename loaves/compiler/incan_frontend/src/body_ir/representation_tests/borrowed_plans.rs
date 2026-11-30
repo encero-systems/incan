@@ -3,7 +3,9 @@
 //! `mut` local is lent to an exclusive parameter; a local borrow takes a reference to its value. Plans are proven in
 //! the Incan spelling: the Rust spelling is refused before lowering.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyIrContext, IncanType, ProviderOperationCatalog, TypeChecker, bir, checked_seed,
+};
 use std::collections::BTreeMap;
 
 /// The native spellings of a shared and an exclusive borrow, padded to the width of the explicit ones.

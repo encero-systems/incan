@@ -40,8 +40,16 @@ use types::{next, parameter_fields, read_parameters, read_type, type_fields};
 mod fixtures;
 mod projections;
 
-pub(crate) use fixtures::*;
-pub(crate) use projections::*;
+#[cfg(test)]
+use fixtures::fixture;
+use fixtures::{default_writers, local_fields};
+pub(crate) use fixtures::{
+    fixture_record, produce_closed_declaration, produce_final_record, produce_local_record, verify_fixture,
+};
+#[cfg(test)]
+pub(crate) use fixtures::{selected_declaration_survives_local_projection, verify_fixture_with_loaves};
+use projections::{encode_final, final_type_values, project_calls, project_expressions, project_references, span_of};
+pub(crate) use projections::{produce_declaration, produce_final};
 
 /// The native boundary carries only field primitives. The Incan schema owns their versioned encoding.
 pub(crate) type Fields = Vec<Vec<String>>;

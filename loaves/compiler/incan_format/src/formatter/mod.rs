@@ -17,7 +17,10 @@ mod tests;
 
 use super::config::FormatConfig;
 use super::writer::FormatWriter;
-use incan_syntax::ast::*;
+use incan_syntax::ast::{
+    Declaration, ImportDecl, ImportKind, Program, Spanned, Statement, Visibility, VocabBlockStmt,
+    VocabExpressionItemStmt,
+};
 use statements::TupleValueLayout;
 
 pub(super) const RFC053_TOP_LEVEL_BLANK_LINES: usize = 2;

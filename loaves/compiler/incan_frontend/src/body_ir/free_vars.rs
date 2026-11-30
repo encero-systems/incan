@@ -1,6 +1,6 @@
 //! Free-variable analysis for closure and generator bodies: which names a deferred body captures.
 
-use super::*;
+use super::{HashSet, ast};
 
 /// Determine every lexical free variable used after a generator expression's first source, in first-occurrence
 /// order. The initial source is evaluated before constructing [`bir::Rvalue::Generator`] and therefore is not a

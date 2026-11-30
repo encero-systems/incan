@@ -1,6 +1,10 @@
 //! Statement dispatch, compound assignments, trait-typed annotations, open native call settlement and tuple statements.
 
-use super::*;
+use super::{
+    BinaryOp, BindingKind, CompoundAssignmentStmt, Expr, NumericTy, ResolvedType, SelfMutation, Span, Spanned,
+    Statement, SymbolKind, TupleAssignStmt, TupleUnpackStmt, TypeChecker, compound_assignment_fallback_dunder, errors,
+    numeric_op_from_ast, numeric_ty_from_resolved,
+};
 
 impl TypeChecker {
     // ========================================================================

@@ -1,6 +1,12 @@
 //! Method calls: receiver bindings, special and bound forms, receivers, evaluated callables and static methods.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BuiltinFnId, BuiltinMethodId, CallLoweringSite, CollectionTypeId,
+    CompilerNodeId, DeclaredSlot, HirSourceSpan, IncanCallableParamKind, IncanPrimitiveType, IncanType, ListMethodId,
+    MethodCallBinding, OptionMethodId, ResolvedType, ResultMethodId, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
+    collect, collection_method_changes_receiver, collections, fixed_elements, hir_span, parameter_types,
+    plan_declared_args,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Complete a caller-open receiver from one retained source nominal and its physical checked method signature.

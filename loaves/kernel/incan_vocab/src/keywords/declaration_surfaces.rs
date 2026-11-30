@@ -1,6 +1,6 @@
 //! Declaration head, body and clause surfaces, expression item modifiers, and declaration surfaces.
 
-use super::*;
+use super::{Deserialize, DesugarTarget, KeywordPlacement, Serialize, split_spelling};
 
 /// High-level shape of a DSL-owned declaration head.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

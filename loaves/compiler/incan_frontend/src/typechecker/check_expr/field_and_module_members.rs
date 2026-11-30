@@ -1,6 +1,9 @@
 //! F-string parts, field visibility, and imported module function and constant members.
 
-use super::*;
+use super::{
+    CompileError, Expr, FStringFormat, FStringPart, FieldInfo, FunctionInfo, HashMap, ImportPath, ResolvedType, Span,
+    Spanned, SymbolKind, TypeChecker, VariableInfo, errors,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

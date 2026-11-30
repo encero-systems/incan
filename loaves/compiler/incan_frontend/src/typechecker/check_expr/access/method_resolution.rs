@@ -1,6 +1,11 @@
 //! Named, overloaded, source, generic-placeholder, trait-receiver and newtype method resolution.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, Expr, HASH_DUNDER, Literal, MemberBindingSurface, MethodCandidate, MethodInfo, NewtypeInfo,
+    ParamKind, Receiver, ResolvedMethodCall, ResolvedType, SemanticSourceTargetKind, SourceMethodPrepass, Span,
+    Spanned, SymbolKind, SymbolOrigin, TraitId, Type, TypeBoundInfo, TypeChecker, TypeInfo, core_traits, errors,
+    is_frozen_bytes, is_frozen_str,
+};
 
 impl TypeChecker {
     /// Resolve a method on a type's own methods or trait-adopted methods.

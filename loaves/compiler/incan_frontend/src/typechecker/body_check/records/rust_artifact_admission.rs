@@ -1,6 +1,9 @@
 //! Structural admission for Rust interop artifacts.
 
-use super::*;
+use super::{
+    Fields, NodeBindingError, Positions, Span, native_types, next, parameter_fields, read_number, read_parameters,
+    read_type, type_fields,
+};
 use crate::typechecker::type_info::{RustCheckedCall, RustCheckedSignature, RustIterationHooks};
 use std::collections::{BTreeMap, HashMap};
 

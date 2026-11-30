@@ -4,7 +4,10 @@
 //! are read from their identity-ordered slots. A shape here and its description in `wire_schema.rs` change
 //! together.
 
-use crate::records::prelude::*;
+use crate::records::prelude::{
+    PlanType, Wire, WireField, WirePositions, alternative, boolean_value, list, number, read_float, read_list,
+    read_plan_type, required, text, unit, wire_fields, wire_plan_type, wire_variant,
+};
 
 /// The stored form of `StoredConstant` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,6 +1,10 @@
 //! Retained Rust trait candidates, trait method selection, and retained trait call resolution.
 
-use super::*;
+use super::{
+    Arc, HashMap, IdentKind, ResolvedType, RustFunctionSig, RustImplementedTrait, RustItemKind, RustItemMetadata,
+    RustPathMethodCall, RustTraitAssoc, RustTypeInfo, TraitCandidate, TypeChecker, contextual_integer_literal_fits,
+    numerics, render_resolved_type_as_rust_arg,
+};
 
 impl TypeChecker {
     /// Keep impl and method binders in distinct scopes when both declarations use the same source name.

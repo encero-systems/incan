@@ -1,6 +1,9 @@
 //! Type tokens, derive attributes, numeric and hashed types, enum declarations and zip types.
 
-use super::*;
+use super::{
+    Carrier, ListLeaf, PlanType, SizedNumeric, Span, ThinVec, ast, ident, item, keyword_token, library_alias,
+    list_leaf_type, name_token, thin_vec, tuple_element_type, ty,
+};
 
 /// Mirror admitted paths, tuples, references, slices, and function-pointer signatures into procedural derive tokens
 /// while preserving explicit lifetimes.

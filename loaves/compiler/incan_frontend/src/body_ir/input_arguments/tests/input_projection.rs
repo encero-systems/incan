@@ -1,6 +1,6 @@
 //! Scalar, owned, copied, nested and constructed input projections and owned local initializers.
 
-use super::*;
+use super::{admitted, bir, staged};
 
 /// Shared and exclusive scalar requests retain their source storage despite the carrier being Copy.
 #[test]

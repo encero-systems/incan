@@ -1,6 +1,6 @@
 //! Type mismatch, derive, and function and error-handling errors.
 
-use super::*;
+use super::{CompileError, Span, derives};
 
 // -- Type mismatches ---------------------------------------------------------
 

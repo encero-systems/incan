@@ -1,6 +1,12 @@
 //! Validated-newtype coercions, rigid type parameters, and type compatibility.
 
-use super::*;
+use super::{
+    CollectionTypeId, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, StringLikeId, SurfaceTypeKind,
+    TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo, UNION_TYPE_NAME,
+    ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep, builtin_traits,
+    collection_type_id, conventions, errors, helpers, numeric_type_id_for_compat, numeric_type_losslessly_widens_to,
+    stringlike_type_id, surface_types, type_info,
+};
 
 impl TypeChecker {
     // ========================================================================

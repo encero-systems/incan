@@ -2,7 +2,11 @@
 
 use crate::typechecker::undetermined_type_params::{written_arguments, written_expression};
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CanonicalSymbolId, Expr, HashMap, ResolvedType, Span, Spanned, TypeChecker, TypeInfo,
+    errors, first_open_type_param, is_built_from_literals, is_none_literal, is_open_binding, is_rust_capability_bound,
+    substitute_resolved_type,
+};
 
 /// A checked generic call whose callee's type parameters are bound as far as the call's sources allow.
 pub(super) struct OpenTypeParamCall<'call> {

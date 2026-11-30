@@ -191,7 +191,7 @@ fn checked_range(total: usize, offset: i64, length: i64) -> Option<Range<usize>>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, MappedFile};
     use std::io::Write;
 
     /// Build one mapping over an immutable temporary file retained by the test.

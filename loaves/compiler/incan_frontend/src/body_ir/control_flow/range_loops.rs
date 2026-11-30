@@ -1,6 +1,10 @@
 //! Range loop sources and counting loops over builtin and materialized ranges.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BuiltinRangeBounds, HirSourceSpan, IncanPrimitiveType, IncanType,
+    RANGE_UNIT_STEP, RangeLoopSource, ast, bir, count_reads_in_stmts, fixed_elements, hir_span, index_read,
+    inline_range_parts, range_value_element_type, zero_based_unit_arguments,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Classify a `for` header's iterable as a range the counting loop can drive, lowering it to a place when it

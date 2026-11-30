@@ -1,6 +1,10 @@
 //! Native element conversion, Rust trait associated and declared method calls, and iteration hooks.
 
-use super::*;
+use super::{
+    Cell, Expr, HashMap, ResolvedType, RustFunctionSig, RustItemKind, RustPathMethodCall, RustTraitAssoc,
+    RustTraitInfo, RustTraitQualifiedCall, Spanned, TraitCandidate, TypeChecker, map_resolved_type_leaves,
+    render_resolved_type_as_rust_arg,
+};
 use crate::typechecker::check_expr::access::MethodCallSite;
 
 impl TypeChecker {

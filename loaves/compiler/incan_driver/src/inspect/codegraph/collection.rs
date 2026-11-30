@@ -1,6 +1,15 @@
 //! Codegraph collection entry points, checked analysis of a directory, and diagnostics helpers.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, CAbiInteropArtifacts, CapabilityDeclarationInfo, CheckedCodegraphAnalysis,
+    CheckedRegistryMetadataModule, CliDiagnosticFailure, CodegraphBuilder, CodegraphError, CodegraphLoafProjection,
+    CodegraphPackage, CodegraphRecord, CodegraphResult, CodegraphSemanticContext, CompilationAnalysis,
+    CompilationSession, Cow, DirectoryTypecheckArtifacts, LibraryManifest, ParsedModule, Path, PathBuf,
+    PublicationFacts, StableDiagnostic, UnitDescription, UnitKind, UnitSessions, append_body_declaration_facts,
+    checked_declaration_facts, collect_checked_registry_metadata, collect_library_modules_detailed_with_session,
+    collect_modules_detailed_with_session, collect_modules_detailed_with_session_at_path,
+    logical_module_segments_from_file, path_string, source_declaration_facts,
+};
 
 /// Project a compiled library's graph from the exact checking pass and Body IR used by compilation. This boundary
 /// performs no collection, type checking or Body IR construction, and records only the owning unit's authored modules.

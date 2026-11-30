@@ -1,6 +1,10 @@
 //! Rust signature inference, native signature types, and retained Rust function values.
 
-use super::*;
+use super::{
+    CallArg, CoercionPolicy, CollectionTypeId, Expr, HashMap, ResolvedType, RustArgCoercionInfo, RustArgCoercionKind,
+    RustFunctionSig, RustItemKind, Span, Spanned, ToTokens, TypeChecker, TypeInfo, collection_type_id, errors,
+    map_resolved_type_leaves, numerics, render_resolved_type_as_rust_arg, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Return every callable-local Rust inference binder without treating a const value as a type argument.

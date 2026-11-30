@@ -1,6 +1,10 @@
 //! Building one `Body` per lowered function or method declaration, including receiver resolution.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, HirSourceSpan,
+    IncanCallableParamKind, IncanType, TypeCheckInfo, ast, bir, decorated_bindings, hir_span, parameter_types,
+    registry_descriptions, registry_effects,
+};
 use crate::symbols::ResolvedType;
 use crate::typechecker::FunctionBindingInfo;
 

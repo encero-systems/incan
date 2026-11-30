@@ -2,7 +2,12 @@
 //! spreads, decimal literals, explicit and inferred call type arguments, leading-dot fluent chains, generator
 //! expressions, `is not None`, comprehension tuple bindings, `loop` values, `race_for` and RFC 028 operator spellings.
 
-use super::*;
+use super::{
+    BinaryOp, CallArg, CompileError, CompoundOp, ComprehensionClause, Condition, Declaration, DictEntry, Expr,
+    ListEntry, Literal, ParamKind, ParseCase, Pattern, RaceForBody, Span, Statement, SurfaceExprPayload, Type, UnaryOp,
+    parse_str, parse_str_err, require_class_decl, require_function_decl, require_source_span, run_parse_cases,
+    test_failure,
+};
 
 #[test]
 fn test_parse_collection_literal_spread_invalid_markers() -> Result<(), Vec<CompileError>> {

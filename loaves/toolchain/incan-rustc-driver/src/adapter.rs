@@ -30,9 +30,17 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
-use library_verification::*;
+use library_verification::{
+    add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
+    native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
+    verify_planned_clone_bounds,
+};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
-pub(crate) use rustc_queries::*;
+pub(crate) use rustc_queries::{active_plan, recover};
+use rustc_queries::{
+    ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature,
+    native_type_or_refuse, refuse, replace_active_plan,
+};
 
 /// Serialize native compiles and the typed failure and extern-binding state they share.
 static COMPILATION: Mutex<()> = Mutex::new(());

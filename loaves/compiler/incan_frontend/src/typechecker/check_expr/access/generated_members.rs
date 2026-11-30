@@ -1,6 +1,12 @@
 //! Trait dispatch, clone reads, compiler-generated member identities, value-enum methods, and reflection methods.
 
-use super::*;
+use super::{
+    BuiltinMethodId, CallArg, CanonicalSymbolId, CollectionTypeId, Expr, FieldInfo, ImplementationTypeParamInfo,
+    ResolvedType, SemanticSourceTargetKind, Span, Spanned, SurfaceTypeId, SymbolKind, SymbolOrigin, TraitId, Type,
+    TypeChecker, TypeInfo, ValueEnumGeneratedCall, collection_type_id, core_traits, errors, iterator_methods, list_ty,
+    magic_methods, option_ty, stdlib, substitute_resolved_type, surface_types, trait_bounds, type_param_subst_map,
+    union_ty,
+};
 
 impl TypeChecker {
     /// Preserve the selected trait owner and receiver contract for downstream lowering.

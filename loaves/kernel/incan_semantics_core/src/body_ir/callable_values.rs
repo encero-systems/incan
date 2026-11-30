@@ -1,6 +1,9 @@
 //! Result variants, callable parameters and defaults, closures and generators.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, Deserialize, HirSourceSpan, IncanCallableParamKind, IncanType, LocalId, Operand, Serialize,
+    Statement, native_nominal_item, render_statement,
+};
 
 /// One direct compiler-owned `Result` construction with its checked payload and error facts retained.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -2,7 +2,11 @@
 
 use crate::rust_abi_cache::RustTypeAliasLookup;
 
-use super::*;
+use super::{
+    Arc, BTreeSet, CanonicalSymbolId, HashSet, PublicLibraryTypeIdentity, ResolvedType, RustFunctionSig,
+    RustImportBindingKind, RustItemKind, RustItemMetadata, RustParam, RustTypeIdentity, SemanticSourceTargetKind,
+    SymbolKind, TypeChecker, render_resolved_type_as_rust_arg, split_top_level_rust_args,
+};
 
 impl TypeChecker {
     /// Return canonical Rust metadata queries successfully resolved by this checker.

@@ -1,6 +1,6 @@
 //! Type parameter, bound, nominal origin, native union, type reference, field, property and receiver exports.
 
-use super::*;
+use super::{BTreeMap, CanonicalIdentityExport, Deserialize, ParamDefaultExport, Serialize};
 
 /// One exported generic type parameter and its bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

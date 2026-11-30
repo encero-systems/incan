@@ -1,6 +1,10 @@
 //! Value-enum calls, constructor result types and contexts, constructor checking, and type constructor hooks.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, ConstructorFieldBinding, Expr, FieldInfo, ParamKind, ResolvedType, Span, Spanned,
+    SurfaceTypeId, SymbolKind, TYPE_CONSTRUCTOR_HOOK, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, ValueEnumInfo,
+    errors, option_ty, surface_types, type_param_subst_map_call_site,
+};
 
 impl TypeChecker {
     /// Return whether a call target names an enum type.

@@ -2,10 +2,17 @@
 
 use std::collections::HashSet;
 
-use crate::ast::*;
+use crate::ast::{
+    AssertKind, AssertStmt, AssignmentStmt, BinaryOp, BindingKind, CallArg, CompoundAssignmentStmt, CompoundOp,
+    Condition, Expr, FieldAssignmentStmt, ForStmt, IfStmt, IndexAssignmentStmt, Literal, LoopStmt, Pattern, PatternArg,
+    Span, Spanned, Statement, SurfaceStmt, SurfaceStmtPayload, TupleAssignStmt, TupleUnpackStmt, Type, UnsafeStmt,
+    WhileStmt,
+};
 use crate::diagnostics::errors::{self, SelfMutation};
 use crate::numeric_adapters::{numeric_op_from_ast, numeric_ty_from_resolved};
-use crate::symbols::*;
+use crate::symbols::{
+    ResolvedType, ScopeKind, Symbol, SymbolId, SymbolKind, VariableInfo, module_qualified_nominal_name, union_ty,
+};
 use incan_lang::NumericTy;
 use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::errors as runtime_errors;

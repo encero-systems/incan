@@ -1,6 +1,10 @@
 //! Body builder construction, scopes, checked types, open type settlement, and local declarations.
 
-use super::*;
+use super::{
+    BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, HashMap, HashSet, HirSourceSpan, IncanType,
+    ReadCountdown, ResolvedType, RetainedTypeLeaf, ast, bir, checked_bridge, count_reads_in_stmts, named_leaf_paths,
+    parameter_types,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Borrow the providing declaration's closed return when published under this exact identity.

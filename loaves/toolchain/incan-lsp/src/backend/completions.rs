@@ -1,6 +1,14 @@
 //! Decorator, member, builtin, contextual and document completions.
 
-use super::*;
+use super::{
+    BuiltinCollectionHelperId, CompletionItem, CompletionItemKind, Declaration, DocumentState, HashMap, HashSet,
+    Position, Program, RustItemKind, RustModuleChildKind, RustOriginSymbol, RustTraitAssoc, Span, Spanned,
+    active_scoped_symbol_completions, call_site_type_args, classmethod_cls_detail, classmethod_context_at_offset,
+    collect_import_aliases, collection_helpers, collections, constructors, declaration_active_for_lsp, decorators,
+    enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label, format_function_signature,
+    format_partial_decl_signature, format_property_signature, format_type, keywords, loaves, position_to_offset,
+    resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail, typechecker,
+};
 use crate::diagnostics::source_index;
 
 /// Find a decorator at `offset` and resolve it to its registry info.

@@ -1,8 +1,8 @@
 //! Lowering for closures and partial applications, including how each computes and represents its captures.
 
-use super::free_vars::*;
-use super::reads::*;
-use super::*;
+use super::free_vars::free_vars_in_closure_body;
+use super::reads::count_reads_in_expr;
+use super::{BodyBuilder, CanonicalSymbolId, IncanType, SemanticSourceTargetKind, ast, bir, hir_span, parameter_types};
 use incan_lang::lang::builtins::BuiltinFnId;
 use incan_semantics_core::IncanInputAccess;
 

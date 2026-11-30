@@ -1,6 +1,12 @@
 //! The publication audit that projects identities, types, places, rvalues and statements into published form.
 
-use super::*;
+use super::{
+    AggregateKind, ArgumentElement, AssertionKind, BTreeMap, BTreeSet, BodyIrModule, CallableParam,
+    CallableParamDefault, CallableTarget, Callee, CanonicalSymbolId, CoverageReason, DictEntry,
+    FieldlessEnumVariantTarget, FormatPart, IncanType, MethodTarget, Operand, Pattern, Place, PlaceElem, PlaceRoot,
+    PublicationAudit, Rvalue, Statement, StatementKind, SymbolOrigin, TryErrorRouting, binder_belongs_to,
+    declaration_id, generated_value_enum_member_owner, generic_metadata_belongs_to, is_well_formed_source_binding,
+};
 use crate::{SemanticSourceTargetKind, SymbolNamespace};
 
 impl<'a> PublicationAudit<'a> {

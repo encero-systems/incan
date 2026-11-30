@@ -1,6 +1,10 @@
 //! Expression checking entry points, type receivers, contextual calls, and surface and embedded expressions.
 
-use super::*;
+use super::{
+    CallArg, CompileError, EmbeddedFragmentExpr, Expr, Literal, MutArgumentCallee, ResolvedType, Span, Spanned,
+    SurfaceExpr, SurfaceExprPayload, SurfaceExprTypeCheck, Type, TypeChecker, UnaryOp, errors, is_decimal_type,
+    is_frozen_bytes, is_frozen_str, keywords,
+};
 
 impl TypeChecker {
     // ========================================================================

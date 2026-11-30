@@ -28,10 +28,25 @@ mod partials_and_defaults;
 mod public_exports;
 
 pub(crate) use declaration_exports::checked_function_export;
-use declaration_exports::*;
-pub use members::*;
-use partials_and_defaults::*;
-pub use public_exports::*;
+#[cfg(test)]
+use declaration_exports::checked_trait_bound;
+use declaration_exports::{
+    checked_class_export, checked_const_export, checked_enum_export, checked_function_type_params,
+    checked_model_export, checked_newtype_export, checked_static_export, checked_trait_export,
+    checked_type_alias_export, map_type_bound_infos,
+};
+#[cfg(test)]
+use members::is_exported_method_name;
+pub(crate) use members::qualify_checked_default_for_manifest;
+use members::{
+    map_fields, map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, sorted_vec,
+};
+#[cfg(test)]
+use partials_and_defaults::checked_preset_value;
+use partials_and_defaults::{checked_param_default, checked_partial_export};
+#[cfg(test)]
+use public_exports::checked_projected_function_export;
+pub use public_exports::{collect_checked_made_private_types, collect_checked_public_exports};
 
 /// Retain feature requirements for public names before projection removes inactive declarations. These records
 /// explain an unavailable export; they grant no declaration identity or executable body to an inactive item.

@@ -1,6 +1,11 @@
 //! Tuple, type, JSON and collection indexing and slicing.
 
-use super::*;
+use super::{
+    CallArg, CollectionTypeId, ConstructorId, Expr, IdentKind, IntLiteral, Literal, ResolvedOperatorKind, ResolvedType,
+    SLICE_HOOK, SliceExpr, Span, Spanned, Type, TypeChecker, TypeInfo, UnaryOp, collection_name, collection_type_id,
+    constructors, errors, is_frozen_bytes, is_frozen_str, is_intlike_for_index, is_str_like, numerics, option_ty,
+    resolve_type, stdlib,
+};
 
 impl TypeChecker {
     /// Return the constant a tuple index spells: an integer literal, a negated one, which counts from the end, or

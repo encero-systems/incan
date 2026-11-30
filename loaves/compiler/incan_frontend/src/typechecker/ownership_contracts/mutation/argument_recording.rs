@@ -1,6 +1,11 @@
 //! Recording of `mut` arguments, forwarding, trait dispatch and argument places at call sites.
 
-use super::*;
+use super::{
+    ArgumentPlace, CallArg, CanonicalSymbolId, DeclaredParamSlot, Expr, HashSet, KeywordId, MutArgumentCallee,
+    MutArgumentPlace, MutParamForward, ParamKind, PendingMutArgument, ResolvedType, SemanticSourceTargetKind, Span,
+    Spanned, SymbolKind, TypeChecker, TypeInfo, callable_param_is_marked, function_type_params, keywords,
+    nominal_type_name,
+};
 
 impl TypeChecker {
     // ========================================================================

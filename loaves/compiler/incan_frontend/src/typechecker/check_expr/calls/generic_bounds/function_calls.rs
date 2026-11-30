@@ -1,6 +1,10 @@
 //! Generic function call validation, type binding seeds, and checked function call completion.
 
-use super::*;
+use super::{
+    CallArg, CanonicalSymbolId, CompileError, FunctionCallCompletion, FunctionInfo, HashMap, MethodInfo,
+    OpenTypeParamCall, ResolvedType, Span, Spanned, Type, TypeChecker, errors, first_open_type_param,
+    substitute_resolved_type, type_param_subst_map_call_site,
+};
 
 impl TypeChecker {
     /// Check one method call after overload/trait resolution proved the selected declaration.

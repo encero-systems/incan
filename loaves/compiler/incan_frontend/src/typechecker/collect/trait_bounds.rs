@@ -1,6 +1,9 @@
 //! Trait bound names and paths, derive trait adoptions, and imported and hidden trait symbols.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ImportPath, SemanticSourceTargetKind, Span, Symbol, SymbolKind, TraitInfo, TypeBoundInfo,
+    TypeChecker,
+};
 
 impl TypeChecker {
     /// Return the source module that owns a trait bound, including direct imports and module-qualified spellings.

@@ -1,4 +1,4 @@
-use super::*;
+use super::{assert_same_module, checked_seed};
 
 /// Verify own-body equality adaptation and its separate owner facet against the frozen module mutation, including
 /// fields omitted by the publication codec. The standard slot is a selected native contract in this adapter test.

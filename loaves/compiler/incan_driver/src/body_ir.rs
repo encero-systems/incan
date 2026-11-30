@@ -267,7 +267,7 @@ fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AuthoredComponent, BodyIrError, BodyIrModule, Cow, component_waves, imported_modules};
 
     #[test]
     fn component_waves_do_not_require_dependencies_to_precede_consumers() -> Result<(), String> {

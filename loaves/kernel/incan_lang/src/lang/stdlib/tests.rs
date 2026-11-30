@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    DeriveId, StdlibJsonTraitId, TraitId, derives, facets, find_namespace, is_graph_constructor_type,
+    is_known_stdlib_module, is_stdlib_json_trait_module_path, is_typechecker_only_stdlib,
+    known_stdlib_modules_for_hint, soft_keywords_for_import, stdlib_json_trait_id, stdlib_json_trait_id_for_identity,
+    stdlib_json_trait_id_from_path, stdlib_json_trait_scope_import_id, stdlib_prelude_module_namespace,
+    stdlib_stub_path, trait_method_module_segments, traits,
+};
 use crate::lang::keywords::KeywordId;
 
 fn segs(parts: &[&str]) -> Vec<String> {

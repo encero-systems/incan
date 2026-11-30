@@ -1,7 +1,10 @@
 //! Admission and reconstruction of a single source module's private callable products.
 //! Checker records and executable owners stay in their ordinary compiler-owned durable representations.
 
-use super::*;
+use super::{
+    BodyProduct, CallableBodyProducts, CheckedCallableInterface, CheckedCallableModule, CheckedCallableRead,
+    CheckedDeclarationFingerprints, LibraryManifestError, ReadGuard,
+};
 use crate::declaration_interface::callable_module::{CallableEntry, CallableLookupWitness};
 use crate::library_manifest::CheckedExportReplay;
 use crate::typechecker::callable_projection::{CallableHeader, CallableInventory, CallableOwner, CallableRead};

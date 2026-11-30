@@ -1,6 +1,6 @@
 //! Source-local C ABI call state and open native generic call bindings.
 
-use super::*;
+use super::{CAbiSpanKind, COutputMode, CanonicalSymbolId, HashMap, ResolvedType, Span};
 
 /// Source-local slot state before a checked C call establishes the exact native storage contract.
 ///

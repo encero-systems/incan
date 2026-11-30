@@ -37,12 +37,20 @@ mod identity_graph;
 mod provider_metadata;
 mod vocab_payload;
 
-use api_identity::*;
-use export_rules::*;
-use identity_graph::*;
-pub(crate) use provider_metadata::*;
+use api_identity::{
+    api_declaration_backs_identity_entry, canonical_identity_matches_path, checked_api_alias_chain_reaches,
+    dependency_hop, package_local_identity_target_matches, record_member_identity, root_canonical_identity,
+    validate_canonical_identity, validate_member_identity, validate_method_identities,
+    validate_nominal_member_identities,
+};
+use export_rules::{
+    validate_callable_param_exports, validate_manifest_version, validate_ownership_exports,
+    validate_relative_artifact_path, validate_soft_keyword_activations, validate_value_enum_exports,
+};
+use identity_graph::{validate_alias_callable_metadata, validate_identity_graph};
+pub(crate) use provider_metadata::sha256_digest;
+use provider_metadata::{validate_contract_metadata, validate_field_visibilities, validate_rust_abi};
 pub(super) use vocab_payload::validate_vocabulary;
-use vocab_payload::*;
 
 /// Validate one raw manifest payload before it is written or decoded into the semantic model.
 pub(super) fn validate_raw_manifest(raw: &RawLibraryManifest) -> Result<(), LibraryManifestError> {

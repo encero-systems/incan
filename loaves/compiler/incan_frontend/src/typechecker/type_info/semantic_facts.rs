@@ -1,6 +1,13 @@
 //! Semantic fact stores, semantic types, and their conversion from checked types.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, CallableParam, CanonicalStableDeclarationContext, CanonicalSymbolId, CollectionTypeId,
+    CompilerNodeId, FunctionBindingInfo, IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType,
+    ParamKind, RegistryDescriptionRegistry, ResolvedType, SemanticFact, SemanticFactKind, SemanticFactStore,
+    SemanticFactValue, SemanticRegistryEntry, SemanticRegistrySubjectKind, SemanticSourceTarget,
+    SemanticSourceTargetKind, SourceTargetInfo, Span, SurfaceTypeCategory, SymbolNamespace, SymbolOrigin,
+    TypeCheckInfo, collection_types, surface_types,
+};
 
 impl TypeCheckInfo {
     /// Return whether the method call at `span` calls a source method whose receiver is `mut self`.

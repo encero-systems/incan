@@ -1,4 +1,4 @@
-use super::*;
+use super::{TypeCheckInfo, bir, checked_seed};
 
 /// A caller rebuilt against an admitted namespace uses its published ABI, even if running the optimizer
 /// a second time on the provider body would infer a different access after its reads were rewritten.

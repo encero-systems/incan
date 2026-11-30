@@ -1,6 +1,12 @@
 //! One unit through the native pipeline: check its source, lower its plan, and compile or hand off rustc.
 
-use super::*;
+use super::{
+    Arc, BTreeSet, CheckedProgram, Dependencies, LibraryManifest, LoafNativeClosure, NativeAnchors,
+    NativeUnionDeclaration, Path, PathBuf, PlanAdmissions, PreparedSurface, RefusalReceipt, RuntimePlanRecords,
+    UnitCompiled, UnitDescription, UnitKind, callable_products, census_complete, check_compilation_source,
+    checked_program, lower_compilation_plan, macro_externs, native_crate_name, parse_dependencies,
+    prepare_loaf_publication, prepare_native_executable_surface, publish_native_unions, reached_names,
+};
 
 /// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
 /// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal

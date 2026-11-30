@@ -1,6 +1,10 @@
 //! Conversion of checked API declarations into library manifest exports.
 
-use super::*;
+use super::{
+    ApiClass, ApiEnum, ApiFunction, ApiMethod, ApiModel, ApiNewtype, ApiPartial, ApiProjectedFunction, ApiProperty,
+    ApiTrait, ClassExport, EnumExport, EnumVariantAliasExport, EnumVariantExport, FieldRequirementExport,
+    FunctionExport, MethodExport, ModelExport, NewtypeExport, PartialExport, PropertyExport, TraitExport,
+};
 
 /// Convert a checked API function into manifest-style callable metadata.
 pub fn function_export_from_api(function: &ApiFunction) -> FunctionExport {

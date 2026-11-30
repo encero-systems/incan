@@ -2,7 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, Declaration, DependencyMemberReexport, ExportedSymbol, FieldInfo, FunctionOverloadInfo,
+    HashMap, ImportPath, MethodInfo, ModuleDependencyInterface, Program, PropertyInfo, PublicLibraryTypeIdentity,
+    SemanticSourceTargetKind, Symbol, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, identity_owned_by,
+    ownership_contracts, provider_input_contract, provider_transitive_semantics,
+};
+#[cfg(test)]
+use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
 
@@ -1007,7 +1014,11 @@ mod overloads;
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Arc, BTreeSet, CanonicalSymbolId, CheckedNamespaceInterface, LoafIdentity, Program, PublicLibraryTypeIdentity,
+        ResolvedType, SemanticSourceTargetKind, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo,
+        executable_scope_value, provider_input_contract, restore_executable_scope_value, wire,
+    };
 
     /// A retained editable interface must install the same nominal ownership tables used by ordinary dependencies.
     #[test]

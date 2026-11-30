@@ -346,7 +346,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Generator, batch, enumerate, nonnegative_count, range, zip};
 
     #[test]
     fn range_positive_step() {

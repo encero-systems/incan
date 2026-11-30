@@ -1,6 +1,10 @@
 //! C binding enums, structs and types, and C interop library names.
 
-use super::*;
+use super::{
+    CBindingEnum, CBindingEnumVariant, CBindingStruct, CBindingStructField, CBindingType, COutputMode, CResourceAccess,
+    CallArg, CompileError, Decorator, Expr, HashSet, LinkCapabilityId, Literal, ResourceTypeConstructorId, Span,
+    Spanned, TypeChecker, c_abi,
+};
 
 impl TypeChecker {
     /// Collect one C enum and enforce its shared scalar carrier.

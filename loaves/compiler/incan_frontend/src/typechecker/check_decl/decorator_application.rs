@@ -1,6 +1,12 @@
 //! User-defined function and method decorators and decorator callables.
 
-use super::*;
+use super::{
+    BodyIrDecoratorApplication, BodyIrDecoratorStaticReceiver, CallArg, DecoratedFunctionBindingInfo,
+    DecoratedMethodBindingInfo, DecoratedMethodReceiver, Decorator, DecoratorArg, DecoratorArgValue, Expr,
+    FunctionDecl, FunctionInfo, HashMap, ImportPath, MethodDecl, MethodInfo, ResolvedType, SemanticSourceTargetKind,
+    Span, Spanned, Symbol, SymbolKind, SymbolTable, TypeChecker, TypeInfo, VariableInfo, errors,
+    function_info_callable_type, method_info_callable_type, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Apply RFC 036 user-defined decorators to a top-level function binding after its body has been checked.

@@ -1,6 +1,10 @@
 //! Source graph builder places, roots, events, branches, blocks and returned views.
 
-use super::*;
+use super::{
+    Builder, CanonicalSymbolId, Condition, Event, Expr, IfStmt, Node, OwnershipMode, Param, Path, Permission, Place,
+    Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned, Statement, Unavailable, taken_carrier,
+    view_error,
+};
 
 impl Builder<'_> {
     /// Select a prepared local binding by its canonical identity and exact declaration token. During body checking

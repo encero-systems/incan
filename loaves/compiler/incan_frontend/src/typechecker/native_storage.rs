@@ -766,7 +766,7 @@ fn has_native_storage(ty: &IncanType) -> bool {
 
 #[cfg(test)]
 mod storage_demand_tests {
-    use super::*;
+    use super::{Program, ResolvedType, TypeChecker, semantic_type_from_resolved};
 
     #[test]
     fn generic_defaults_enter_storage_only_through_selected_native_types() {

@@ -59,7 +59,7 @@ impl DecodeErrorsPolicy {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{DecodeErrorsPolicy, is_utf8_encoding_label};
 
     #[test]
     fn utf8_labels_normalize_case_and_underscores() {

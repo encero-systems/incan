@@ -1,7 +1,9 @@
 //! Checked rest-parameter storage and call packing for Body IR only.
 
 use super::args::{DeclaredSlot, fixed_elements};
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, IncanCallableParamKind, IncanPrimitiveType, IncanType, ast, bir, hir_span,
+};
 
 /// Represent a rest annotation by the collection the declaration actually receives.
 pub(super) fn parameter_storage_type(ty: IncanType, kind: ast::ParamKind) -> IncanType {

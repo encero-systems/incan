@@ -1,6 +1,10 @@
 //! Static writes performed by static initializers.
 
-use super::*;
+use super::{
+    AssertKind, AssertStmt, CallArg, ComprehensionClause, Condition, DictComp, DictEntry, Expr, FStringPart,
+    GeneratorExpr, HashSet, IfExpr, IfStmt, ListComp, ListEntry, MatchArm, MatchBody, RaceForBody, Span, Spanned,
+    Statement, SurfaceExprPayload, TypeChecker, errors,
+};
 
 impl TypeChecker {
     /// Validate RFC 052 "no static assignment in static initializers" by walking expression-driven call graphs.

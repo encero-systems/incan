@@ -1,6 +1,10 @@
 //! The contract model emit command.
 
-use super::*;
+use super::{
+    CanonicalModelBundle, ContractModelCommandFormat, EMIT_CONTRACT_MODEL_COMMAND, EmitContractModelCommandArgs,
+    LIBRARY_MANIFEST_EXTENSION, Path, PathBuf, Url, analysis, json, read_model_bundles_from_json,
+    read_project_model_bundles,
+};
 
 /// Parse model-emit command arguments from either one object argument or positional `[uriOrPath, model, format?]`.
 pub(super) fn parse_emit_contract_model_command_args(
@@ -140,7 +144,7 @@ pub(super) fn emit_contract_model_command_payload(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{EMIT_CONTRACT_MODEL_COMMAND, json, parse_emit_contract_model_command_args};
 
     /// An object argument that is not a model-emit request is refused with the command it was meant for.
     #[test]

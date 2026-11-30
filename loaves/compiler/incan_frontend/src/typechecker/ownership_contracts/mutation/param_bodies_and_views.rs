@@ -1,6 +1,13 @@
 //! `mut` parameter bodies, caller-visible parameters, and the views loops, comprehensions and patterns take.
 
-use super::*;
+use super::{
+    BTreeSet, BuiltinFnId, CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, DeclaredParamSlot,
+    DictMethodId, Expr, HashMap, InferredParameterField, InferredParameterFields, KeywordId, MutParamBody,
+    MutParamBodyState, Param, ParamView, Pattern, ReadOnlyPlace, ResolvedType, SemanticSourceTargetKind, Span, Spanned,
+    SymbolKind, TypeChecker, ViewAccess, ViewSource, advances_when_read, builtins, collect_mut_pattern_bindings,
+    collect_pattern_bindings, collection_type_id, dict_methods, dict_of_changeable_values, errors, keywords,
+    list_of_changeable_elements, place_root_name,
+};
 
 impl TypeChecker {
     // ========================================================================

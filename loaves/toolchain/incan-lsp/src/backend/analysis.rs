@@ -1,6 +1,16 @@
 //! Versioned document diagnostics come from the editor overlay. Navigation retains its existing checked state.
 
-use super::*;
+use super::{
+    ApiMetadataPreview, Arc, BTreeSet, CBindingPreview, CheckedApiMetadata, CheckedIdentitySnapshot,
+    CompilationSession, CompileError, Declaration, Diagnostic, DiagnosticPhase, DocumentState, FrontendSymbolKind,
+    HashMap, IncanLanguageServer, LoafIndex, ParsedModule, Path, PathBuf, Program, RegistryPreview,
+    RelatedDeclarationSource, RelatedDeclarationSources, ResolvedType, RustOriginSymbol, SymbolOrigin, TypeCheckInfo,
+    TypeInfo, Url, ValueTypeFact, api_metadata_previews, c_binding_previews, collect_checked_api_metadata,
+    collect_rust_origin_symbols, compile_error_to_diagnostic_with_phase,
+    compile_error_to_diagnostic_with_phase_and_sources, compile_error_to_diagnostic_with_rust_context, engine_overlay,
+    fs, lsp_root_error_diagnostic, phase_for_typecheck_span, registry_previews, trust_entries_from_stop, typechecker,
+    validate_checked_api_docstrings, value_type_kind,
+};
 
 use incan_driver::diagnostics::CliDiagnostic;
 use incan_driver::modules::{collect_document_modules, entry_module_segments};

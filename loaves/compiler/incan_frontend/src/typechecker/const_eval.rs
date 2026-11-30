@@ -8,7 +8,10 @@
 //! - `%` supports floats with Python remainder semantics
 //! - `**` yields `Int` only for non-negative int literal exponents; otherwise `Float`
 
-use crate::ast::*;
+use crate::ast::{
+    BinaryOp, CallArg, ConstDecl, DictEntry, Expr, IntLiteral, ListEntry, Literal, SliceExpr, Span, Spanned, Type,
+    UnaryOp,
+};
 use crate::diagnostics::{CompileError, errors};
 use crate::numeric_adapters::{numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast};
 use crate::partial_projection::{PartialPresetRef, merge_named_partial_args};

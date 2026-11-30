@@ -1,6 +1,10 @@
 //! Native identity prewarming, generic boundaries, and Rust reference and trait-object borrow shapes.
 
-use super::*;
+use super::{
+    CallArg, CoercionPolicy, Expr, ResolvedType, RustArgBoundaryMatch, RustArgCoercionInfo, RustArgCoercionKind,
+    RustFunctionSig, RustImportBindingKind, RustItemInfo, RustItemKind, RustItemMetadata, RustParam, RustTypeInfo,
+    RustVisibility, Span, Spanned, Symbol, SymbolKind, TypeChecker,
+};
 use crate::test_rows::{MutRow, run_mut_rows};
 
 /// Identity metadata prewarming skips `Box`, `Arc` and `Option` wrapper displays, owner-relative or standard, but still

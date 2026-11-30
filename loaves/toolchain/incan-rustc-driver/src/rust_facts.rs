@@ -26,8 +26,9 @@ mod crate_discovery;
 mod item_descriptions;
 mod public_paths;
 
-pub(crate) use crate_discovery::*;
-use item_descriptions::*;
+use crate_discovery::{describe_crates, describe_paths, display, macro_forms, visible_path};
+pub(crate) use crate_discovery::{primitive_owner, primitive_types, resolve};
+use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
 
 /// What one extraction reads: what to describe, and the crates and directories that resolve it.
 pub struct RustFactsRequest<'a> {

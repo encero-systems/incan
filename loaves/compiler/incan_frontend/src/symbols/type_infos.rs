@@ -1,6 +1,9 @@
 //! Type, class, model, newtype, enum, trait, capability, field, method and bound infos.
 
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, Hash, HashMap, Receiver, ResolvedType, Span, Type, TypeConstraintKey,
+    canonical_incan_type_name, resolved_type_contains_rust_path,
+};
 
 /// Class information
 #[derive(Debug, Clone, serde::Serialize)]

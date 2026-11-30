@@ -2,7 +2,10 @@
 
 use incan_lang::lang::keywords;
 use incan_semantics_core::SurfaceFeatureKey;
-use incan_syntax::ast::*;
+use incan_syntax::ast::{
+    AssertKind, AssertStmt, BindingKind, CompoundOp, Condition, Expr, ForStmt, IfStmt, LoopStmt, Pattern, Spanned,
+    Statement, SurfaceStmtPayload, TupleAssignStmt, TupleUnpackStmt, UnsafeStmt, WhileStmt,
+};
 
 use super::Formatter;
 use crate::writer::WriterCheckpoint;

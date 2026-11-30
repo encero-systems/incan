@@ -1,6 +1,10 @@
 //! Rust argument boundary matching, borrow mutability, and boundary value conversions.
 
-use super::*;
+use super::{
+    CallArg, CoercionPolicy, CollectionTypeId, Expr, ResolvedType, RustArgBoundaryMatch, RustArgCoercionInfo,
+    RustArgCoercionKind, Span, Spanned, ToTokens, TypeChecker, TypeInfo, admitted_builtin_coercion, collection_type_id,
+    errors, numerics,
+};
 
 impl TypeChecker {
     /// Return how a rusttype boundary matches an argument type.

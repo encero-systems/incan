@@ -1,6 +1,11 @@
 //! Checked fields, properties, methods and method defaults, and manifest-qualified defaults.
 
-use super::*;
+use super::{
+    CheckedField, CheckedMethod, CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature,
+    CheckedProperty, CheckedTypeBound, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo,
+    PropertyInfo, SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default,
+    resolve_type,
+};
 
 /// Map checked field metadata into manifest order, preserving source declaration order when it is available.
 ///

@@ -3,9 +3,14 @@
 use incan_lang::lang::types::numerics::{self, NumericTypeId};
 use incan_lang::numeric_values::common_lossless_integer_type;
 
-use super::args::*;
-use super::primitives::*;
-use super::*;
+use super::args::fixed_elements;
+use super::primitives::{
+    collection_equality_borrows, collection_helper_for_binop, is_string_like, lower_binary_op, string_helper_for_binop,
+};
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType,
+    ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, hir_span, numeric_destinations,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower an operator value and capture a scalar storage read before evaluating the next operand.

@@ -68,7 +68,7 @@ impl FormatConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{FormatConfig, QuoteStyle};
 
     /// A built configuration and the indent width, line length and quote style it must hold.
     struct BuilderCase {

@@ -1,6 +1,10 @@
 //! Partial expressions: presets, type bindings, and function, method and constructor targets.
 
-use super::*;
+use super::{
+    CallableParam, CompileError, Expr, GenericPartialTarget, HashMap, IdentKind, PartialExpr, Receiver, ResolvedType,
+    Span, Spanned, SymbolKind, TypeChecker, TypeInfo, calls, errors, substitute_resolved_type,
+    type_param_subst_map_call_site,
+};
 
 impl TypeChecker {
     /// Type-check a local partial expression and return its projected callable type.

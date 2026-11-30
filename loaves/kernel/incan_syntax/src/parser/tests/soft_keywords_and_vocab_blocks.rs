@@ -2,7 +2,10 @@
 //! blocks, expression-list clauses and clause modifiers, expression desugaring, braced blocks, nested declaration
 //! surfaces and in-block placement.
 
-use super::*;
+use super::{
+    CompileError, Declaration, Expr, ImportKind, ParseCase, Statement, SurfaceExprPayload, VocabCase, parse_str,
+    require_function_decl, run_parse_cases, run_vocab_cases,
+};
 
 #[test]
 fn test_parse_async_fixture_with_yield_ok() -> Result<(), Box<dyn std::error::Error>> {

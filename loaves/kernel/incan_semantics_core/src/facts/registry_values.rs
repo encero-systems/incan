@@ -1,6 +1,6 @@
 //! Semantic registry subject kinds, values and entries.
 
-use super::*;
+use super::{CompilerNodeId, fmt};
 
 /// Compiler-recognized registry subject category.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]

@@ -1,6 +1,10 @@
 //! Automatic-derive member refusals, hashable collection keys and type arguments, and literal argument bindings.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CanonicalSymbolId, CollectionTypeId, CompileError, DeriveId, DeriveSupport, DerivedMember,
+    DictEntry, Expr, HashMap, HashRemedy, HashedCollectionRole, ListEntry, ParamKind, ResolvedType, Span, Spanned,
+    SurfaceTypeId, SymbolKind, Type, TypeBoundInfo, TypeChecker, TypeInfo, collection_type_id, derives, errors,
+};
 
 impl TypeChecker {
     // ========================================================================

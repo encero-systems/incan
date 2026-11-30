@@ -1,6 +1,10 @@
 //! Attach the completed Body IR result to the graph output's checker owners and module namespaces.
 
-use super::*;
+use super::{
+    BTreeMap, BodyIrModule, CompilerNodeId, ExecutableOwnerInputs, ExecutableScopeRecords, ExecutableScopeWitness,
+    GraphBodyOutput, ParsedModule, PendingBodyValue, PendingNamespaceValue, TypeChecker, canonical_lowering_inputs,
+    encode_graph_executable_namespace, encode_graph_executable_owner,
+};
 
 /// The settled lowering witness of each body, by its direct call identity.
 type LoweringWitnesses<'a> = std::collections::HashMap<&'a CompilerNodeId, &'a String>;

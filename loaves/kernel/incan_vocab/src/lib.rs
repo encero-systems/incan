@@ -249,7 +249,14 @@ pub fn serialize_registration_json_pretty(registration: &VocabRegistration) -> R
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        ClauseCardinality, ClauseSurface, DeclarationBodyKind, DeclarationHeadKind, DeclarationSurface, DesugarTarget,
+        DslSurface, LibraryManifest, ModuleExport, ScopedSurfaceChainMode, ScopedSurfaceDescriptor,
+        ScopedSurfaceDiagnosticKind, ScopedSurfaceDiagnosticTemplate, ScopedSurfaceFamily, ScopedSurfaceMisuseScope,
+        ScopedSurfaceReceiver, ScopedSymbolDescriptor, ScopedSymbolDiagnosticKind, ScopedSymbolDiagnosticTemplate,
+        ScopedSymbolFamily, ScopedSymbolMisuseScope, ScopedSymbolRoleMetadata, VOCAB_METADATA_VERSION, VocabMetadata,
+        VocabRegistration, serialize_registration_json_pretty,
+    };
 
     #[test]
     fn vocab_registration_builds_metadata_from_rust_entrypoint() {

@@ -1,7 +1,10 @@
 //! Module-level declarations: runtime callables, entrypoint effects, constants, statics, decorated bindings and Loaf
 //! callables.
 
-use super::*;
+use super::{
+    Body, CallableParamDefault, CanonicalSymbolId, Constant, Deserialize, HirSourceSpan, IncanType, LocalOrigin,
+    Serialize, SharedIdentities, shared_identities,
+};
 
 /// One authenticated public runtime facade and the declaration selected by its Loaf identity graph. A Loaf's installed
 /// compiler records publish its bindings as a record of their own.

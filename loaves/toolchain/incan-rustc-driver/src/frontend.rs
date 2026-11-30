@@ -47,8 +47,11 @@ pub(crate) mod namespace_pages;
 mod runtime_plan_records;
 mod unit_compilation;
 
-use checked_program::*;
-use declaration_validation::*;
+use checked_program::{
+    RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
+    prepare_runtime_requirements, satisfy_runtime_requirements,
+};
+use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
 use unit_compilation::compile_unit;

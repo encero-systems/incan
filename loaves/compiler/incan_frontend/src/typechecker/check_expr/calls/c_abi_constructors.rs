@@ -1,6 +1,9 @@
 //! Checked C ABI string, span and output-slot constructors and span methods.
 
-use super::*;
+use super::{
+    CAbiBridgeCall, CAbiSpanKind, COutputMode, CallArg, CheckedBridgeOperation, CompileError, Expr,
+    PendingCAbiOutputSlot, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, c_abi, errors,
+};
 
 impl TypeChecker {
     /// Recognize `c.cstr(value)` as the explicit conversion from Incan text to temporary NUL-terminated storage.

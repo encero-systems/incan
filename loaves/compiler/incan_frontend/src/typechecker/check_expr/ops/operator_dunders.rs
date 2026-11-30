@@ -1,6 +1,10 @@
 //! Operator dunder resolution and derive-backed and user-defined operator methods.
 
-use super::*;
+use super::{
+    BinaryOp, CallArg, CompoundOp, DeriveId, DeriveSupport, Expr, MemberBindingSurface, ResolvedMethodDispatch,
+    ResolvedOperatorKind, ResolvedType, Span, Spanned, TypeBoundInfo, TypeChecker, TypeInfo, binary_operator_dunder,
+    builtin_traits, comparison_operator_derive, compound_binary_op, compound_in_place_dunder, derives, errors,
+};
 
 impl TypeChecker {
     /// Resolve a synthetic protocol hook, retaining the exact trait provenance selected by the source expression.

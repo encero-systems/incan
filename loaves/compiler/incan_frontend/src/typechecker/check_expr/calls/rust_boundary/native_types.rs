@@ -1,6 +1,8 @@
 //! Native Rust object and result types, callable parameter displays, and metadata prewarming.
 
-use super::*;
+use super::{
+    CollectionTypeId, Expr, HashMap, ResolvedType, RustFunctionSig, RustItemKind, Span, Spanned, ToTokens, TypeChecker,
+};
 use incan_lang::lang::types::collections;
 
 impl TypeChecker {

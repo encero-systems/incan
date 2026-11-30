@@ -1,6 +1,9 @@
 //! Retain checked method descriptions in the initialization of a sole source-local registry static.
 
-use super::*;
+use super::{
+    BodyBuilder, CanonicalSymbolId, IncanPrimitiveType, IncanType, ResolvedType, SemanticSourceTargetKind,
+    TypeCheckInfo, ast, bir, hir_span, parameter_types,
+};
 use crate::typechecker::RegistryDescriptionRegistry;
 use incan_semantics_core::SemanticRegistrySubjectKind;
 

@@ -406,7 +406,11 @@ impl<'a> PayloadReader<'a> {
 mod tests {
     #![deny(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::*;
+    use super::{
+        CanonicalSymbolId, EmittedSymbolDecodeError, HirSourceSpan, INCAN_GENERATED_SYMBOL_RUST_PREFIX,
+        INCAN_SYMBOL_RUST_PREFIX, ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
+        decode_incan_identity_from_demangled_symbol, decode_incan_symbol_identity, encode_incan_symbol_identity,
+    };
 
     fn identities() -> Vec<CanonicalSymbolId> {
         let kinds = [
