@@ -1,5 +1,6 @@
 """The first named-project capture and its native descriptor use the compiler's selected source graph."""
 
+from rust::incan_stdlib::testing import TestEnv
 from rust::std::fs import File, FileTimes
 from rust::std::process import Command
 from std.environ import get_or
@@ -15,6 +16,8 @@ from engine_protocol_fixtures import await_exit, await_service, detail, json_tex
 from engine_replies import refusal_code
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
+from git_fixtures import GitFixture, route
+from project_lock import LockCommand, lock_project
 from scratch import scratch_directory
 from store_path_conversion import snapshot
 from json_fields import required_text
@@ -247,3 +250,54 @@ def refused_publication(mut channel: Channel, source: Path) -> Result[None, str]
             Message.Complete(_) => return Err("interrupted publication completed")
             _ => pass
     return Err("interrupted publication was not refused")
+
+
+pub def test_a_git_dependency_runs_and_reruns_through_the_engine(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project that depends on a Loaf by Git repository and revision runs through the resident engine, and runs again
+    with the repository gone: the engine reads the locked commit's tree, fetches nothing and leaves the lock
+    byte-identical.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    repository = GitFixture.init(root.joinpath("helper"))?
+    config = root.joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    repository.loaf("", "helper", "", "pub def greeting() -> str:\n    return \"from git\"\n")?
+    pinned = repository.commit("helper")?
+    project = root.joinpath("app")
+    make_directory(project.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    dependency = f"helper = {{ git = \"{repository.url()}\", rev = \"{pinned}\" }}"
+    write(project.joinpath("loaf.toml"), f"{manifest}\n[dependencies]\n{dependency}\n")?
+    source = project.joinpath("src/main.incn")
+    write(source, "from pub::helper import greeting\n\ndef main() -> None:\n    println(greeting())\n")?
+    _ = lock_project(LockCommand(path=project.0))?
+    locked = read(project.joinpath("oven.lock"))?
+    store = root.joinpath("bakery")
+    make_directory(store)?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    mut routing = {"GIT_CONFIG_GLOBAL": config.0, "GIT_CONFIG_NOSYSTEM": "1"}
+    mut child = launch_service(binary, store, identity, routing)?
+    mut channel = await_service(store, identity)?
+    channel.transport.wait_at_most(600)
+    result = git_runs(channel, store, source, repository, root.joinpath("gone"), locked)
+    channel.transport.close()?
+    await_exit(child, true)?
+    return result
+
+
+def git_runs(
+    mut channel: Channel, store: Path, source: Path, repository: GitFixture, gone: Path, locked: str,
+) -> Result[None, str]:
+    """Run the program, move the repository away, run it again, and require the same output and the same lock."""
+    _ = completed_request(channel, store, source, 1, b"from git\n")?
+    _ = io_result(repository.root.rename(gone))?
+    _ = completed_request(channel, store, source, 2, b"from git\n")?
+    lock = source.parent().parent().joinpath("oven.lock")
+    assert read(lock)? == locked, "a run through the engine changed the lock"
+    return Ok(None)

@@ -1,0 +1,325 @@
+"""
+Fetch Git sources with the system `git`, and keep each fetched commit's tree in the bakery under its repository and
+commit, with the digest it was extracted with, so a locked build reads only what it pinned and fetches nothing it has.
+"""
+
+from rust::std::process import Command, Stdio
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from files import json_text, make_directory, read_json
+from git_sources import GitRequest, GitRevisionKind, revision_key
+from home_paths import bakery
+from json_fields import required_text
+from observation import trace
+from publication import publish
+from source_archive_codec import TarEntry, read_archive, write_archive
+from unix_source_mode import set_unix_source_mode
+from pub::incan_platform.error_text import io_result
+
+# The store's directories: a bare mirror per repository, an extracted tree per commit, and private stages.
+const MIRRORS: str = "mirrors"
+const TREES: str = "trees"
+const STAGES: str = "stages"
+# Where a path below `trees` names its repository key and its commit; the rest is its place in the tree.
+const REPOSITORY_PART: int = 0
+const COMMIT_PART: int = 1
+const LOCATION_PARTS: int = 2
+
+
+@derive(Clone, Eq)
+pub model GitPin:
+    """One repository revision as a lock pins it: the revision as written, its commit and its tree's digest."""
+
+    pub repository: str
+    pub kind: GitRevisionKind
+    pub revision: str
+    pub commit: str
+    # `sha256:` and the digest of the commit's tree in the canonical source-archive encoding.
+    pub digest: str
+
+    pub def key(self) -> str:
+        """The repository revision this pin answers, keyed as `GitRequest.key` keys a request."""
+        return revision_key(self.repository, self.kind, self.revision)
+
+
+@derive(Clone, Eq)
+pub model GitOrigin:
+    """Where a directory of an extracted tree came from: its repository, commit, tree digest and place in the tree."""
+
+    pub repository: str
+    pub commit: str
+    pub digest: str
+    # The directory's path within the repository, empty for the repository's root.
+    pub location: str
+
+
+pub class GitStore:
+    """The bakery's Git store: one bare mirror per repository and one extracted tree per fetched commit."""
+
+    root: Path
+
+    @staticmethod
+    pub def selected() -> Result[GitStore, str]:
+        """The store in the bakery this process uses, made on first use and spelled as intake spells a project."""
+        directory = bakery()?.joinpath("git")
+        make_directory(directory)?
+        return Ok(GitStore(root=io_result(directory.resolve())?))
+
+    @staticmethod
+    pub def existing() -> Result[Option[GitStore], str]:
+        """The store in the bakery this process uses, once something was fetched into it; it is never made here."""
+        directory = bakery()?.joinpath("git")
+        if not directory.is_dir():
+            return Ok(None)
+        return Ok(Some(GitStore(root=io_result(directory.resolve())?)))
+
+    pub def resolved(self, request: GitRequest) -> Result[GitPin, str]:
+        """
+        Resolve a request's revision to a commit and extract that commit's tree.
+
+        1. A tag or branch is resolved by asking the repository now; a full commit id names itself.
+        2. A commit whose tree the store holds is not fetched again; otherwise its objects are fetched into the
+           repository's mirror and its tree is extracted.
+        """
+        # 1. Resolution is the one step that asks the repository which commit a name points at.
+        mut commit = request.revision.clone()
+        if request.kind != GitRevisionKind.Rev:
+            commit = remote_commit(request)?
+        trace(f"git resolved {request.spelled()} to {commit}")
+        pin = GitPin(
+            repository=request.repository, kind=request.kind, revision=request.revision, commit=commit, digest="",
+        )
+        # 2. The tree's digest is the one it was extracted with.
+        if let Some(found) = self.recorded(request.repository, commit)?:
+            if self.tree_path(request.repository, commit).is_dir():
+                return Ok(GitPin(
+                    repository=pin.repository, kind=pin.kind, revision=pin.revision, commit=commit, digest=found.digest,
+                ))
+        mut extracted = pin.clone()
+        extracted.digest = self.fetched(pin)?
+        return Ok(extracted)
+
+    pub def tree(self, pin: GitPin) -> Result[Path, str]:
+        """
+        The extracted tree of a pinned commit. A tree the store holds with the pinned digest is used as it is, without
+        asking the repository; otherwise the commit is fetched and extracted, and refused when its tree's digest is not
+        the pinned one.
+        """
+        target = self.tree_path(pin.repository, pin.commit)
+        if let Some(found) = self.recorded(pin.repository, pin.commit)?:
+            if found.digest != pin.digest:
+                return Err(digest_refusal(pin, found.digest))
+            if target.is_dir():
+                return Ok(target)
+        _ = self.fetched(pin)?
+        return Ok(target)
+
+    pub def origin(self, path: str) -> Result[Option[GitOrigin], str]:
+        """The repository, commit and place of a directory inside an extracted tree; `None` for any other directory."""
+        prefix = self.root.joinpath(TREES).0 + "/"
+        if not path.startswith(prefix):
+            return Ok(None)
+        parts = path[len(prefix):].split("/")
+        if len(parts) < LOCATION_PARTS:
+            return Ok(None)
+        record = self.root.joinpath(TREES).joinpath(parts[REPOSITORY_PART]).joinpath(f"{parts[COMMIT_PART]}.json")
+        match self.record_at(record)?:
+            None => return Ok(None)
+            Some(found) =>
+                mut origin = found.clone()
+                origin.location = "/".join(parts[LOCATION_PARTS:])
+                return Ok(Some(origin))
+
+    def fetched(self, pin: GitPin) -> Result[str, str]:
+        """
+        Fetch a pinned commit into its repository's mirror and extract its tree; return the tree's digest.
+
+        1. The mirror fetches the commit unless it holds it.
+        2. The commit's tree is read through `git archive`, and its digest is that of its canonical source archive.
+        3. A pin that records a digest accepts only that digest.
+        4. The tree is placed whole, then recorded.
+        """
+        # 1. Only objects the mirror lacks are fetched.
+        mirror = self.mirror(pin.repository)?
+        fetch_commit(mirror, pin)?
+        # 2. Regular files only: a link or another entry kind in the commit's tree is refused by the archive reader.
+        reading = f"cannot read {pin.commit} of {pin.repository}"
+        archive = git(["--git-dir", mirror.0, "archive", "--format=tar", pin.commit], reading)?
+        entries = read_archive(archive).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
+        digest = "sha256:" + hexlify(sha256.digest(write_archive(entries)?))
+        # 3. The repository answered a commit whose tree is not the one the lock pinned.
+        if pin.digest != "" and digest != pin.digest:
+            return Err(digest_refusal(pin, digest))
+        # 4. A tree that exists is complete: it is placed by one rename of a finished stage.
+        target = self.tree_path(pin.repository, pin.commit)
+        if not target.is_dir():
+            self.place(target, entries)?
+        origin = JsonValue.object(
+            {
+                "repository": JsonValue.string(pin.repository),
+                "commit": JsonValue.string(pin.commit),
+                "digest": JsonValue.string(digest),
+            },
+        )
+        publish(self.record_path(pin.repository, pin.commit), json_text(origin)?)?
+        trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
+        return Ok(digest)
+
+    def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
+        """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
+        stages = self.root.joinpath(STAGES)
+        make_directory(stages)?
+        stage = io_result(TemporaryDirectory.try_new_with(".tree", "", Some(stages)))?
+        tree = stage.path().joinpath("tree")
+        make_directory(tree)?
+        for entry in entries:
+            file = tree.joinpath(entry.path)
+            make_directory(file.parent())?
+            io_result(file.write_bytes(entry.data))?
+            set_unix_source_mode(file, entry.executable)?
+        make_directory(target.parent())?
+        match tree.rename(target):
+            Ok(_) => return Ok(None)
+            Err(error) =>
+                # Another process placed the same commit's tree first; both hold the same files.
+                if target.is_dir():
+                    return Ok(None)
+                return Err(f"cannot place {target.0}: {error.message()}")
+
+    def mirror(self, repository: str) -> Result[Path, str]:
+        """The repository's bare mirror, made on first use with automatic garbage collection off."""
+        path = self.root.joinpath(MIRRORS).joinpath(repository_key(repository))
+        if not path.joinpath("HEAD").is_file():
+            make_directory(path.parent())?
+            _ = git(["init", "--bare", "--quiet", path.0], f"cannot make the mirror of {repository}")?
+            # Fetched commits are reached by no reference, so collection would drop them.
+            _ = git(["--git-dir", path.0, "config", "gc.auto", "0"], f"cannot configure the mirror of {repository}")?
+        return Ok(path)
+
+    def recorded(self, repository: str, commit: str) -> Result[Option[GitOrigin], str]:
+        """What the store recorded when it extracted `commit` of `repository`; `None` when it has not."""
+        return self.record_at(self.record_path(repository, commit))
+
+    def record_at(self, record: Path) -> Result[Option[GitOrigin], str]:
+        """Read one tree's record: its repository, commit and digest."""
+        if not record.is_file():
+            return Ok(None)
+        value = read_json(record)?
+        return Ok(
+            Some(
+                GitOrigin(
+                    repository=required_text(value, "repository")?,
+                    commit=required_text(value, "commit")?,
+                    digest=required_text(value, "digest")?,
+                    location="",
+                ),
+            ),
+        )
+
+    def tree_path(self, repository: str, commit: str) -> Path:
+        """Where the extracted tree of `commit` of `repository` lives."""
+        return self.root.joinpath(TREES).joinpath(repository_key(repository)).joinpath(commit)
+
+    def record_path(self, repository: str, commit: str) -> Path:
+        """Where the record of an extracted tree lives, beside the tree."""
+        return self.root.joinpath(TREES).joinpath(repository_key(repository)).joinpath(f"{commit}.json")
+
+
+def repository_key(repository: str) -> str:
+    """A repository's directory name in the store: the digest of its canonical URL."""
+    return hexlify(sha256.digest(repository.encode()))
+
+
+def digest_refusal(pin: GitPin, found: str) -> str:
+    """Refuse a commit whose tree differs from the one the lock pinned."""
+    return (
+        f"{pin.repository} at {pin.commit}: the fetched tree's digest {found} is not {pin.digest}, "
+        + "which oven.lock records; the tree is refused"
+    )
+
+
+def remote_commit(request: GitRequest) -> Result[str, str]:
+    """The commit a tag or branch names in its repository now; an annotated tag names the commit it points at."""
+    reference = request.kind.reference(request.revision)
+    peeled = reference + "^{}"
+    asking = f"cannot ask {request.repository} for {reference}"
+    listed = git(["ls-remote", request.repository, reference, peeled], asking)?
+    mut direct = ""
+    mut target = ""
+    for line in text_of(listed).split("\n"):
+        fields = line.split("\t")
+        if len(fields) != 2:
+            continue
+        if fields[1] == reference:
+            direct = fields[0]
+        elif fields[1] == peeled:
+            target = fields[0]
+    if target != "":
+        return Ok(target)
+    if direct == "":
+        return Err(f"{request.repository} has no {request.kind.value()} `{request.revision}`")
+    return Ok(direct)
+
+
+def fetch_commit(mirror: Path, pin: GitPin) -> Result[None, str]:
+    """
+    Fetch a commit's objects into the mirror unless it holds them: by the revision as written, then by the commit id,
+    then with every branch and tag, since a repository may refuse to serve a commit by its id.
+    """
+    mut reason = ""
+    for wanted in fetch_attempts(pin):
+        if holds(mirror, pin.commit):
+            return Ok(None)
+        arguments = ["--git-dir", mirror.0, "fetch", "--quiet", "--no-tags", "--no-write-fetch-head", pin.repository]
+        # A fetch that answered names no failure: the repository simply does not hold the commit.
+        match git(arguments + wanted, f"cannot fetch {pin.commit} from {pin.repository}"):
+            Ok(_) => reason = ""
+            Err(refused) => reason = refused
+    if holds(mirror, pin.commit):
+        return Ok(None)
+    if reason == "":
+        reason = f"{pin.repository} has no commit {pin.commit}"
+    return Err(reason)
+
+
+def fetch_attempts(pin: GitPin) -> list[list[str]]:
+    """The fetches that can bring a commit, from the narrowest to every branch and tag."""
+    mut attempts = [[pin.kind.reference(pin.revision)]]
+    if pin.kind != GitRevisionKind.Rev:
+        attempts.append([pin.commit])
+    attempts.append(["refs/heads/*", "refs/tags/*"])
+    return attempts
+
+
+def holds(mirror: Path, commit: str) -> bool:
+    """Whether the mirror holds `commit` as a commit object."""
+    match git(["--git-dir", mirror.0, "cat-file", "-e", commit + "^{commit}"], "commit check"):
+        Ok(_) => return true
+        # A missing object is the answer, not a failure.
+        Err(_) => return false
+
+
+def git(arguments: list[str], doing: str) -> Result[bytes, str]:
+    """
+    Run the system `git` and return its standard output. It never prompts: a repository that needs credentials that
+    Git's credential helpers do not supply is refused with Git's own message.
+    """
+    mut command = Command.new("git")
+    command.env("GIT_TERMINAL_PROMPT", "0").stdin(Stdio.null())
+    for argument in arguments:
+        command.arg(argument)
+    output = command.output().map_err((error) => f"{doing}: cannot run git: {error}")?
+    if not output.status.success():
+        return Err(f"{doing}: {text_of(output.stderr).strip()}")
+    return Ok(output.stdout)
+
+
+def text_of(content: bytes) -> str:
+    """Git's output as text; a byte that is not UTF-8 is replaced, since the text only names what Git did."""
+    match content.decode("utf-8", "replace"):
+        Ok(text) => return text
+        # Replacement decoding refuses no byte; an empty text would only shorten a message.
+        Err(_) => return ""

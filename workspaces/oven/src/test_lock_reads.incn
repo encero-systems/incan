@@ -1,17 +1,31 @@
 """Only `oven lock`, `oven add` and `oven update` write oven.lock; run, build, test and lint read it and never write."""
 
+from rust::incan_stdlib::testing import TestEnv
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
 from files import make_directory, read, write
+from git_fixtures import GitFixture, route
+from incan_units import make_unit
 from intake import ManifestReader, resolved_lock_text
-from lock_format import OvenLock, graph_identity, lock_path, read_lock, read_lock_text, write_lock
+from lock_format import (
+    LockLoaf,
+    OvenLock,
+    graph_identity,
+    lock_path,
+    published_lock,
+    read_lock,
+    read_lock_text,
+    write_lock,
+)
 from project_lock import LockCommand, ensure_project_lock, lock_project
 from registry_units import RegistryUnits
 from rust_registry import project_registry
 from scratch import scratch_directory
+from toolchain import load_toolchain
+from unit import describe
 from pub::incan_platform.error_text import io_result
 
 
@@ -158,4 +172,132 @@ pub def test_build_and_test_leave_a_committed_lock_byte_identical() -> Result[No
     rebuilt, rebuild_errors = command(oven, ["build", root.0], root)?
     assert rebuilt, f"oven build without a lock failed: {rebuild_errors}"
     assert not lock_path(root).exists(), "oven build created oven.lock"
+    return Ok(None)
+
+
+def git_app(root: Path, source: str) -> Result[None, str]:
+    """A root Loaf `app` whose program prints its Git dependency `helper`'s greeting; `source` names the repository."""
+    make_directory(root.joinpath("src"))?
+    project = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(root.joinpath("loaf.toml"), f"{project}\n[dependencies]\nhelper = {{ {source} }}\n")?
+    program = "from pub::helper import greeting\n\ndef main() -> None:\n    println(greeting())\n"
+    return write(root.joinpath("src/main.incn"), program)
+
+
+def helper_commit(repository: GitFixture, greeting: str) -> Result[str, str]:
+    """Commit the Loaf `helper`, whose `greeting` returns `greeting`, and return the commit."""
+    repository.loaf("", "helper", "", f"pub def greeting() -> str:\n    return \"{greeting}\"\n")?
+    return repository.commit(greeting)
+
+
+def with_digest(entry: LockLoaf, digest: str) -> LockLoaf:
+    """`entry` recording `digest` for its tree when it is a Git entry, else unchanged."""
+    mut changed = entry.clone()
+    if changed.origin == "git":
+        changed.checksum = digest
+    return changed
+
+
+def git_entry(root: Path) -> Result[LockLoaf, str]:
+    """The one Git entry of the root's lock."""
+    entries = [entry for entry in read_lock(lock_path(root))?.loaves if entry.origin == "git"]
+    if len(entries) != 1:
+        return Err(f"the lock records {len(entries)} Git entries")
+    return Ok(entries[0])
+
+
+def built_output(root: Path) -> Result[str, str]:
+    """Build the root's program in this process, from the graph its lock selects, and return what the program prints."""
+    unit = describe(root.joinpath("src/main.incn"), "debug", FeatureRequest())?
+    made = make_unit(unit, load_toolchain()?, root.joinpath("target/incan/debug/bin/app"))?
+    if made.code != 0:
+        return Err(f"the build exited {made.code}")
+    outcome = Command.new(made.launch.0).output().map_err((error) => str(error))?
+    return Ok(str(from_utf8(outcome.stdout).map_err((error) => str(error))?))
+
+
+pub def test_a_git_dependency_locks_builds_and_rebuilds_without_fetching(mut env: TestEnv) -> Result[None, str]:
+    """
+    A project that depends on a Loaf by Git repository and revision resolves, locks and builds.
+
+    1. The lock records the repository, the revision as written, its commit and the tree's digest.
+    2. With the repository gone, so nothing can be fetched, the lock stays byte-identical and the program rebuilds.
+    3. A lock whose Git entry lacks its commit is refused, and a Loaf that depends on Git cannot be published.
+    """
+    scratch = scratch_directory()?
+    repository = GitFixture.init(scratch.path().joinpath("helper"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    commit = helper_commit(repository, "from git")?
+    root = scratch.path().joinpath("app")
+    git_app(root, f"git = \"{repository.url()}\", rev = \"{commit}\"")?
+    # 1. Resolved and locked.
+    _ = lock_project(LockCommand(path=root.0))?
+    before = read(lock_path(root))?
+    helper = git_entry(root)?
+    assert helper.name == "helper" and helper.source == repository.url() and helper.path == "", before
+    assert helper.rev == commit and helper.commit == commit and helper.checksum.startswith("sha256:"), before
+    assert built_output(root)? == "from git\n"
+    # 2. The extracted tree and the lock carry every later command.
+    _ = io_result(repository.root.rename(scratch.path().joinpath("gone")))?
+    reread(root)?
+    _ = lock_project(LockCommand(path=root.0))?
+    assert read(lock_path(root))? == before, "a rebuild changed the lock"
+    assert built_output(root)? == "from git\n"
+    # 3. The format holds a Git entry to its fields, and publication to registries.
+    match published_lock(read_lock(lock_path(root))?, "app", "0.1.0"):
+        Ok(_) => return Err("a Loaf that depends on Git was sliced for publication")
+        Err(reason) => assert "cannot be published" in reason, reason
+    write(lock_path(root), before.replace(f"commit = \"{commit}\"\n", ""))?
+    match read_lock(lock_path(root)):
+        Ok(_) => return Err("a Git entry without its commit was read")
+        Err(reason) => assert "git-origin Loaf helper needs" in reason, reason
+    return Ok(None)
+
+
+pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env: TestEnv) -> Result[None, str]:
+    """
+    A dependency on a branch locks the commit the branch names then. When the branch moves upstream, every command
+    reads the locked commit's tree and `oven lock` leaves the lock byte-identical; an edit of the entry's revision moves
+    it. A lock whose digest the tree does not have is refused. Two revisions that select two commits of one Loaf are
+    refused, naming both.
+    """
+    scratch = scratch_directory()?
+    repository = GitFixture.init(scratch.path().joinpath("helper"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    env.set("GIT_CONFIG_GLOBAL", config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    first = helper_commit(repository, "first")?
+    root = scratch.path().joinpath("app")
+    git_app(root, f"git = \"{repository.url()}\", branch = \"main\"")?
+    _ = lock_project(LockCommand(path=root.0))?
+    before = read(lock_path(root))?
+    assert git_entry(root)?.branch == "main" and git_entry(root)?.commit == first, before
+    moved = helper_commit(repository, "moved")?
+    notice = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), false)?
+    assert notice is None, "a moved branch made the lock stale"
+    _ = lock_project(LockCommand(path=root.0))?
+    assert read(lock_path(root))? == before, "oven lock followed a moved branch"
+    assert built_output(root)? == "first\n"
+    # A valid lock that records another digest for the tree refuses it.
+    mut lock = read_lock(lock_path(root))?
+    lock.loaves = [with_digest(entry, "sha256:abababababababababababababababababababababababababababababababab") for entry in lock.loaves]
+    lock.graph = graph_identity(lock)?
+    write_lock(lock_path(root), lock)?
+    match built_output(root):
+        Ok(_) => return Err("a tree whose digest differs from the lock was built")
+        Err(reason) => assert "the fetched tree's digest" in reason and "which oven.lock records" in reason, reason
+    git_app(root, f"git = \"{repository.url()}\", rev = \"{moved}\"")?
+    _ = lock_project(LockCommand(path=root.0))?
+    assert git_entry(root)?.commit == moved and git_entry(root)?.rev == moved
+    both = f"rev = \"{first}\" }}\nsecond = {{ git = \"{repository.url()}\", branch = \"main\""
+    git_app(root, f"git = \"{repository.url()}\", {both}")?
+    match lock_project(LockCommand(path=root.0)):
+        Ok(_) => return Err("two commits of one Loaf were locked")
+        Err(reason) =>
+            assert "helper from" in reason and "required at two commits" in reason, reason
+            assert f"rev {first}" in reason and "branch main" in reason, reason
     return Ok(None)

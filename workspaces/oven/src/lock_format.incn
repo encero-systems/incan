@@ -51,7 +51,11 @@ pub model LockFeatures:
 
 @derive(Clone, Eq)
 pub model LockLoaf:
-    """One exact root, path, registry or toolchain Loaf in the resolved graph."""
+    """
+    One exact root, path, registry, toolchain or Git Loaf in the resolved graph. A Git Loaf records its repository as
+    `source`, its place in the repository as `path`, its tree's digest as `checksum`, the revision its entry names as
+    one of `rev`, `tag` or `branch`, and the commit that revision resolved to.
+    """
 
     pub name: str
     pub version: str
@@ -65,8 +69,16 @@ pub model LockLoaf:
     pub trust: str = ""
     pub adopted: bool = false
     pub entry: str = ""
+    pub rev: str = ""
+    pub tag: str = ""
+    pub branch: str = ""
+    pub commit: str = ""
     pub dependencies: list[LockDependency] = []
     pub features: list[LockFeatures] = []
+
+    pub def git_fields(self) -> list[tuple[str, str]]:
+        """The Git revision fields in format order: the revision as written, then the commit it resolved to."""
+        return [("rev", self.rev), ("tag", self.tag), ("branch", self.branch), ("commit", self.commit)]
 
 
 @derive(Clone, Eq)
@@ -203,6 +215,10 @@ def read_loaf(value: TomlValue, source: str) -> Result[LockLoaf, str]:
             "trust",
             "adopted",
             "entry",
+            "rev",
+            "tag",
+            "branch",
+            "commit",
             "dependencies",
             "features",
         ],
@@ -218,31 +234,54 @@ def read_loaf(value: TomlValue, source: str) -> Result[LockLoaf, str]:
         for selection in values:
             features.append(read_features(selection, source)?)
     origin = required_text(table, "origin", source)?
-    if origin not in ["root", "path", "registry", "toolchain"]:
-        return Err(f"{source}: Loaf origin must be root, path, registry or toolchain, got `{origin}`")
+    if origin not in ["root", "path", "registry", "toolchain", "git"]:
+        return Err(f"{source}: Loaf origin must be root, path, registry, toolchain or git, got `{origin}`")
     name = required_text(table, "name", source)?
     refuse_capitals(name).map_err((reason) => f"{source}: {reason}")?
     registry = optional_text(table, "registry", source)?
     if origin == "registry" and registry == "":
         return Err(f"{source}: registry-origin Loaf {name} needs a recorded registry identity")
-    return Ok(
-        LockLoaf(
-            name=name,
-            version=required_text(table, "version", source)?,
-            origin=origin,
-            path=optional_text(table, "path", source)?,
-            registry=registry,
-            protocol=optional_text(table, "protocol", source)?,
-            revision=optional_int(table, "revision", source)?,
-            checksum=optional_text(table, "checksum", source)?,
-            source=optional_text(table, "source", source)?,
-            trust=optional_text(table, "trust", source)?,
-            adopted=optional_bool(table, "adopted", source)?,
-            entry=optional_text(table, "entry", source)?,
-            dependencies=dependencies,
-            features=features,
-        ),
+    entry = LockLoaf(
+        name=name,
+        version=required_text(table, "version", source)?,
+        origin=origin,
+        path=optional_text(table, "path", source)?,
+        registry=registry,
+        protocol=optional_text(table, "protocol", source)?,
+        revision=optional_int(table, "revision", source)?,
+        checksum=optional_text(table, "checksum", source)?,
+        source=optional_text(table, "source", source)?,
+        trust=optional_text(table, "trust", source)?,
+        adopted=optional_bool(table, "adopted", source)?,
+        entry=optional_text(table, "entry", source)?,
+        rev=optional_text(table, "rev", source)?,
+        tag=optional_text(table, "tag", source)?,
+        branch=optional_text(table, "branch", source)?,
+        commit=optional_text(table, "commit", source)?,
+        dependencies=dependencies,
+        features=features,
     )
+    check_git_fields(entry, source)?
+    return Ok(entry)
+
+
+def check_git_fields(entry: LockLoaf, source: str) -> Result[None, str]:
+    """
+    A Git Loaf records its repository, commit and tree digest, and exactly one revision as its entry wrote it; a Loaf
+    of another origin records none of the Git fields.
+    """
+    mut written = 0
+    for name, value in entry.git_fields():
+        if value != "" and name != "commit":
+            written += 1
+    if entry.origin != "git":
+        if written > 0 or entry.commit != "":
+            return Err(f"{source}: {entry.origin}-origin Loaf {entry.name} records a Git revision")
+        return Ok(None)
+    if entry.source == "" or entry.commit == "" or entry.checksum == "" or written != 1:
+        detail = "a repository `source`, a `commit`, a `checksum` and one of `rev`, `tag` or `branch`"
+        return Err(f"{source}: git-origin Loaf {entry.name} needs {detail}")
+    return Ok(None)
 
 
 def read_dependency(value: TomlValue, source: str) -> Result[LockDependency, str]:
@@ -359,6 +398,10 @@ pub def published_lock(lock: OvenLock, name: str, version: str) -> Result[OvenLo
         if entry_identity(entry) not in reached:
             continue
         mut selected = entry.clone()
+        # A published Loaf's dependencies resolve from registries, so a Git source cannot be among them (RFC 117).
+        if selected.origin == "git":
+            source = f"{selected.name} from Git ({selected.source})"
+            return Err(f"{name} {version} depends on {source}; it cannot be published")
         if selected.name == name and selected.version == version:
             selected.origin = "root"
             selected.path = ""
@@ -456,6 +499,10 @@ def entry_fields(entry: LockLoaf, toolchain: LockToolchain) -> list[str]:
     ]
     if entry.origin == "toolchain":
         fields = fields + [toolchain.version, toolchain.identity]
+    # Only a Git entry folds its revision and commit, so a lock without one keeps its identity.
+    if entry.origin == "git":
+        for _, value in entry.git_fields():
+            fields.append(value)
     mut selected: list[str] = []
     for features in entry.features:
         selected.append(
@@ -492,9 +539,15 @@ def has_domain(entry: LockLoaf, domain: str) -> bool:
 
 
 def entry_identity(entry: LockLoaf) -> str:
-    """Distinguish coexisting versions, origins and compiled producers without filesystem location."""
+    """
+    Distinguish coexisting versions, origins and compiled producers without filesystem location; a Git entry also by
+    its repository, whose place within it is its `path`.
+    """
     domains = sorted([length_prefixed([features.domain, features.target]) for features in entry.features])
-    return length_prefixed([entry.name, entry.version, entry.origin, entry.path, entry.entry] + domains)
+    mut parts = [entry.name, entry.version, entry.origin, entry.path, entry.entry] + domains
+    if entry.origin == "git":
+        parts.append(entry.source)
+    return length_prefixed(parts)
 
 
 def edge_order(edge: LockDependency) -> str:
@@ -570,7 +623,7 @@ def render_loaf(entry: LockLoaf) -> str:
         ("source", entry.source),
         ("trust", entry.trust),
         ("entry", entry.entry),
-    ]:
+    ] + entry.git_fields():
         if value != "":
             text += f"{name} = {quoted(value)}\n"
     if entry.adopted:

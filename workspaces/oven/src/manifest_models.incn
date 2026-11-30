@@ -1,6 +1,7 @@
 """The declared intent a manifest normalizes into, and the source evidence it is read from."""
 
 from std.toml import TomlValue
+from git_sources import GitRequest
 from toolchain_access import ToolchainAccess
 from c_facet import CFacet
 from c_interop import CInteropTarget
@@ -18,10 +19,15 @@ pub model ManifestEvidence:
 
 @derive(Eq)
 pub model LocalDependency:
-    """An authored alias and relative path; neither is a resolved symbol name."""
+    """
+    An authored alias and relative path; neither is a resolved symbol name. A Git dependency has no authored path:
+    intake gives it the directory of the Loaf it selects in its pinned commit's tree.
+    """
 
     pub alias: str
     pub path: str
+    # The Git source the edge names instead of a path (`git` and one of `rev`, `tag` or `branch`).
+    pub git: Option[GitRequest] = None
     # Whether the edge stays inactive until a package feature selects `dep:<alias>`.
     pub optional: bool = false
     # Whether the edge selects the dependency's `default` feature.

@@ -71,13 +71,27 @@ type = "lib"
 
 The crate's own Cargo dependencies move into `native/loaf.toml`'s `[dependencies]` in the same Loaf form.
 
-### Git crates have no 0.6 source
+### A Git crate becomes a registry Loaf or a Loaf from Git
 
-0.6 takes Rust crates from the registry or a local path. A `git` entry is refused with the registry form, which works only if the crate is published:
+Rust crates named by Git are not carried over from 0.5.1. In 0.6 a Git source holds a Loaf: a crate comes from the registry, as the Loaf the registry adopted from it, or its repository becomes a Loaf. A `git` entry is refused with both forms:
+
+```toml
+[rust-dependencies]
+fancy = { git = "https://github.com/acme/fancy", branch = "main" }
+```
 
 ```text
-incan check: /path/to/app/loaf.toml: ["rust-dependencies"]: unsupported: use [dependencies] fancy = { loaf = "crates-io/fancy", version = "*" }
+incan check: /path/to/app/loaf.toml: ["rust-dependencies"]: unsupported: use [dependencies] fancy = { loaf = "crates-io/fancy", version = "*" }, the Loaf a registry adopted from the crate; a Rust crate from Git is not carried over from 0.5.1, so otherwise give its repository a loaf.toml whose [rust] table declares the crate and use fancy = { git = "https://github.com/acme/fancy", branch = "main" }
 ```
+
+The registry form works when the crate is published. Otherwise commit a `loaf.toml` to the crate's repository, with a `[rust]` table, as for a local crate above, and depend on it by Git:
+
+```toml
+[dependencies]
+fancy = { git = "https://github.com/acme/fancy", branch = "main" }
+```
+
+`oven lock` resolves the branch to its commit and records that commit in `oven.lock`; the branch moving upstream changes nothing until the entry's revision is edited. A `rev` names a commit by its full id, and a `tag` a release. [Project configuration](../reference/project_configuration.md#dependencies) has the rest of the entry's rules.
 
 ### A `Cargo.toml` beside `loaf.toml` is ignored
 

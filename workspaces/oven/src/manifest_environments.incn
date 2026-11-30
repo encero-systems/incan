@@ -17,6 +17,7 @@ from manifest_fields import (
 from manifest_models import LocalDependency, RustInputRequest
 from manifest_dependencies import (
     dependency_replacement,
+    git_dependency,
     inherited_edge,
     local_dependency,
     rust_request,
@@ -104,6 +105,8 @@ pub def parse_environment_dependencies(
                     native = inherited.facet
                     if let Some(local) = inherited.local:
                         selected_local = replace_local(selected_local, local)
+                elif "git" in entry:
+                    selected_local = replace_local(selected_local, git_dependency(alias, entry, manifest, field)?)
                 elif "loaf" in entry:
                     native = Some(rust_request(alias, entries[alias], manifest, "dependencies")?)
                 elif base is not None or "path" in entry:

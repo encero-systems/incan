@@ -21,11 +21,11 @@ Unknown fields are refused.
 
 ## Loaf entries
 
-Every `[[loaf]]` requires `name`, `version`, `origin` and `dependencies`. `origin` is one of `root`, `path`, `registry` or `toolchain`.
+Every `[[loaf]]` requires `name`, `version`, `origin` and `dependencies`. `origin` is one of `root`, `path`, `registry`, `toolchain` or `git`.
 
 | Field | Type | Contract |
 | --- | --- | --- |
-| `path` | String | A path-origin Loaf's path relative to the lock directory. Generated paths are never absolute. |
+| `path` | String | A path-origin Loaf's path relative to the lock directory. A git-origin Loaf's directory within its repository, omitted for the repository's root. Generated paths are never absolute. |
 | `registry` | String | Registry identity. Until a registry has a content-derived id, its configured name is recorded. A toolchain-origin Loaf records the registry its toolchain registry unit names. |
 | `protocol` | String | Registry provider protocol. Reserved in format 1. |
 | `revision` | Integer | Exact registry record revision. Zero when absent. |
@@ -34,7 +34,11 @@ Every `[[loaf]]` requires `name`, `version`, `origin` and `dependencies`. `origi
 | `trust` | String | Trust outcome reached for the selected content. |
 | `adopted` | Boolean | Whether the registry version was adopted locally. False when absent. |
 | `entry` | String | Exact compiled producer identity for a toolchain-origin Loaf. |
+| `rev`, `tag`, `branch` | String | A git-origin Loaf's revision as its dependency names it. Exactly one is present. |
+| `commit` | String | The commit a git-origin Loaf's revision resolved to when it was locked. |
 | `dependencies` | Array of inline tables | Exact outgoing edges. Empty when the entry has no dependencies. |
+
+A git-origin Loaf also records its repository's URL as `source` and, as `checksum`, `sha256:` followed by the digest of the commit's tree in the canonical source-archive encoding. It requires `source`, `commit`, `checksum` and one revision field; a Loaf of another origin records no revision field and no `commit`. The commit moves only when the dependency's revision is edited: a tag or branch that moves upstream changes nothing, and every command reads the recorded commit's tree without asking the repository. A tree fetched again whose digest differs from `checksum` is refused. Two commits of one Loaf from one repository are refused, naming both revisions, and a Loaf whose lock reaches a git-origin Loaf cannot be published.
 
 An edge requires `key`, `loaf` and `version`. `domain` defaults to `target`; `target` records a target predicate or triple; `entry` disambiguates a compiled producer. Two entries may have the same Loaf name when their exact versions differ. A refresh keeps each recorded producer that still satisfies its requirement. A requirement that no recorded version of its Loaf satisfies is resolved as a fresh lock would resolve it, and its version is locked beside the recorded ones; another producer of a recorded version is refused. A `name` or edge `loaf` with a capital letter is refused, never folded. An edge must resolve to exactly one entry in its domain.
 
@@ -66,7 +70,7 @@ A digest of a header or artifact file, as of every other interop fact, is part o
 
 ## Graph identity
 
-Each Loaf digest covers length-prefixed values for its origin, name, version, origin fields, feature closures and toolchain identity when applicable. Its dependency edges are ordered by key, domain, target, Loaf, version and compiled entry. Each edge is followed by the digest of the entry it reaches. Without `[[interop]]` entries, `graph` is the root entry's digest. With them, `graph` is the digest of the root entry's digest and the interop entries' facts, each length-prefixed.
+Each Loaf digest covers length-prefixed values for its origin, name, version, origin fields, feature closures, and the toolchain identity or the Git revision and commit when applicable. Its dependency edges are ordered by key, domain, target, Loaf, version and compiled entry. Each edge is followed by the digest of the entry it reaches. Without `[[interop]]` entries, `graph` is the root entry's digest. With them, `graph` is the digest of the root entry's digest and the interop entries' facts, each length-prefixed.
 
 Reordering `[[loaf]]` tables, dependency edges or feature names does not change `graph`. Changing a semantic field, an exact edge or any reached entry changes `graph`. Cycles, unresolved or ambiguous edges, multiple roots and entries outside the root closure are refused.
 
