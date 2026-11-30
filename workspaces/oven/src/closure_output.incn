@@ -15,6 +15,7 @@ from files import json_text, make_directory
 from observation import file_digest
 from publication import place
 from unit_publication import publication
+from pub::incan_platform.error_text import io_result
 
 
 pub model ClosureToolchain:
@@ -52,7 +53,7 @@ pub def publish_closure_result(
     if require_complete:
         require_complete_generation(completed)?
     refused = refused_rows(completed)
-    requested = Path(inputs.options.out).absolute().map_err((error) => error.message())?
+    requested = io_result(Path(inputs.options.out).absolute())?
     name = requested.name()
     if names_no_entry(name):
         return Err(f"{inputs.options.out}: expected a new closure output directory")
@@ -62,7 +63,7 @@ pub def publish_closure_result(
     output = physical.joinpath(name)
     held = output.lock_exclusive().map_err((error) => f"{output.0}: {error.message()}")?
     require_absent(output)?
-    scratch = TemporaryDirectory.try_new_with(".compile-closure-", "", Some(physical)).map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new_with(".compile-closure-", "", Some(physical)))?
     private = scratch.path().joinpath("result")
     make_directory(private)?
     write_result(private, inputs.options.profile, toolchain, completed, refused)?

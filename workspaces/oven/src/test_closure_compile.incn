@@ -1,9 +1,8 @@
 """`oven compile-closure` compiles a lock's registry Loaves from their admitted archives into a closure document."""
 
 from std.fs import Path
-from std.json import JsonValue
 from closure_fixture import LOAVES_PUB, archived, indexed, items, produce_closure, registry_entry, rooted, text
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, read_bytes, write
 from lock_format import (
     LockDependency,
     LockFeatures,
@@ -18,11 +17,12 @@ from observation import file_digest
 from rust_target import host_triple
 from scratch import scratch_directory
 from toolchain import load_toolchain, rust_compiler
+from pub::incan_platform.error_text import io_result
 
 
 def fixture_archive(name: str, sources: Path) -> Result[str, str]:
     """Archive one fixture Loaf's source into the sources' blob store and return its digest."""
-    return archived(Path(f"tests/fixtures/compile-closure/{name}").resolve().map_err((error) => error.message())?, sources)
+    return archived(io_result(Path(f"tests/fixtures/compile-closure/{name}").resolve())?, sources)
 
 
 def fixture_index(index: Path, name: str, checksum: str) -> Result[None, str]:
@@ -94,11 +94,11 @@ def incorrectly_named_archive(root: Path, sources: Path, first: str, second: str
     blobs = corrupt.joinpath("blobs/sha256")
     make_directory(blobs)?
     second_archive = sources.joinpath(f"blobs/sha256/{second[7:]}.tar")
-    contents = second_archive.read_bytes().map_err((error) => error.message())?
+    contents = read_bytes(second_archive)?
     mislabeled = blobs.joinpath(f"{first[7:]}.tar")
     mismatched_digest = second[7:]
     assert first != second and file_digest(second_archive)? == mismatched_digest
-    mislabeled.write_bytes(contents).map_err((error) => error.message())?
+    io_result(mislabeled.write_bytes(contents))?
     return Ok(corrupt)
 
 
@@ -187,7 +187,7 @@ pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure
     assert read(lock)? == original, "compile-closure rewrote its input lock"
     closure = result.joinpath("closure.json")
     original_closure = file_digest(closure)?
-    document = JsonValue.parse(read(closure)?).map_err((error) => error.message())?
+    document = parse_json(read(closure)?)?
     assert text(document, "schema")? == "incan.oven.closure/1"
     units = items(document, "units")?
     assert len(units) == 2, f"{len(units)} units"

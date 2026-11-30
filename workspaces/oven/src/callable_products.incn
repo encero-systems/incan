@@ -19,6 +19,7 @@ from frozen_inputs import observation as frozen_observation
 from native_references import NativeAnchors, anchored_reference, closure_reference, native_anchors
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from error_text import json_result
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
 
@@ -100,7 +101,7 @@ def semantic_description(
     anchors: NativeAnchors,
 ) -> Result[str, str]:
     """Normalize native profile policy, authenticated Loaf locations and anchored native paths, keeping other fields."""
-    mut fields = unit.to_json().expect_object().map_err((error) => error.message())?
+    mut fields = json_result(unit.to_json().expect_object())?
     fields["profile"] = JsonValue.string("")
     # Package features select declarations before checking. Guarded modules witness this selection in their graph.
     fields["declared_features"] = JsonValue.array([])
@@ -109,7 +110,7 @@ def semantic_description(
     fields["checked_products"] = JsonValue.null()
     mut loaves: list[JsonValue] = []
     for loaf in unit.loaves:
-        mut item = loaf.to_json().expect_object().map_err((error) => error.message())?
+        mut item = json_result(loaf.to_json().expect_object())?
         item["dir"] = JsonValue.string(f"loaf:{loaf.name}")
         loaves.append(JsonValue.object(item))
     fields["loaves"] = JsonValue.array(loaves)

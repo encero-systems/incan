@@ -18,6 +18,7 @@ from manifest_intent import ProjectIntent
 from toolchain import installation
 # The toolchain this Oven belongs to; it names the home's toolchain directory.
 pub from home_paths import TOOLCHAIN, home
+from error_text import intake_result
 
 
 pub model StandardPackage:
@@ -109,5 +110,5 @@ pub def standard_intents() -> Result[list[ProjectIntent], str]:
     reader = ManifestReader()
     mut intents: list[ProjectIntent] = []
     for package in standard_packages(reader)?:
-        intents.append(load_project(Path(package.root), reader).map_err((error) => error.message())?.intent)
+        intents.append(intake_result(load_project(Path(package.root), reader))?.intent)
     return Ok(intents)

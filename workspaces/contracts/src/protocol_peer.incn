@@ -11,8 +11,18 @@ from rust::std::rc import Rc
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.io import BytesIO
-from std.json import JsonValue, parse
-from files import optional_text as string
+from std.json import JsonValue
+from files import (
+    io_result,
+    items,
+    json_result,
+    json_text,
+    optional_text as string,
+    parse_json,
+    required,
+    string_of,
+    write,
+)
 
 # Bound unrelated notifications and untrusted LSP frames independently.
 const MAX_RESPONSE_MESSAGES: int = 128
@@ -64,7 +74,7 @@ pub class Peer:
             command.env_remove(variable)
         child = Rc.new(RefCell.new(command.spawn().map_err((error) => str(error))?))
         # 2. Record process ownership.
-        pid_file.write_text(str(child.borrow().id()), "utf-8", "strict", None).map_err((error) => error.message())?
+        write(pid_file, str(child.borrow().id()))?
         # 3. Retain shared handles without copying foreign resources.
         return Ok(
             Peer(
@@ -77,7 +87,7 @@ pub class Peer:
 
     def send(mut self, value: JsonValue) -> Result[None, str]:
         """Write a newline-delimited MCP message or a byte-counted LSP message."""
-        document = value.to_json().map_err((error) => error.message())?
+        document = json_text(value)?
         if self.framing == "jsonl":
             return self.write(f"{document}\n".encode("utf-8"))
         payload = document.encode("utf-8")
@@ -121,7 +131,7 @@ pub class Peer:
     pub def diagnostics(mut self, uri: str, version: int) -> Result[None, str]:
         """Wait for the LSP's completed checking pass before asking navigation questions."""
         for diagnostic in self.diagnostic_items(uri, Some(version))?:
-            if diagnostic.require("severity").map_err((error) => error.message())?.as_int() == Some(1):
+            if required(diagnostic, "severity")?.as_int() == Some(1):
                 return Err(f"LSP analysis refused the fixture: {diagnostic.to_json().unwrap_or("")}")
         return Ok(None)
 
@@ -131,17 +141,17 @@ pub class Peer:
             reply = self.receive()?
             if string(reply, "method") != "textDocument/publishDiagnostics":
                 continue
-            params = reply.require("params").map_err((error) => error.message())?
+            params = required(reply, "params")?
             if string(params, "uri") != uri:
                 continue
             mut actual_version: Option[int] = None
             if let Some(value) = params.get("version"):
                 if not value.is_null():
-                    actual_version = Some(value.expect_int().map_err((error) => error.message())?)
+                    actual_version = Some(json_result(value.expect_int())?)
             if actual_version != version:
                 continue
-            diagnostics = params.require("diagnostics").map_err((error) => error.message())?
-            return diagnostics.expect_array().map_err((error) => error.message())
+            diagnostics = required(params, "diagnostics")?
+            return items(diagnostics)
         return Err("LSP did not publish this live snapshot's diagnostics")
 
     pub def change_document(mut self, uri: str, version: int, source: str) -> Result[None, str]:
@@ -167,13 +177,13 @@ pub class Peer:
         """Read one successful textual MCP tool result, surfacing execution refusals as contract failures."""
         request = JsonValue.object({"name": JsonValue.string(name), "arguments": arguments})
         result = self.request(identifier, "tools/call", request)?
-        error = result.require("isError").map_err((error) => error.message())?
-        if error.expect_bool().map_err((error) => error.message())?:
+        error = required(result, "isError")?
+        if json_result(error.expect_bool())?:
             return Err(f"MCP tool {name} refused: {result.to_json().unwrap_or("")}")
-        blocks = result.require("content").map_err((error) => error.message())?
-        content = blocks.expect_array().map_err((error) => error.message())?
-        document = content[0].require("text").map_err((error) => error.message())?
-        return document.expect_str().map_err((error) => error.message())
+        blocks = required(result, "content")?
+        content = items(blocks)?
+        document = required(content[0], "text")?
+        return string_of(document)
 
     def receive(mut self) -> Result[JsonValue, str]:
         """Read one frame: a JSONL line, or an LSP header byte by byte and then exactly its `Content-Length` payload."""
@@ -191,13 +201,13 @@ pub class Peer:
         mut size = 0
         for line in header.split("\r\n"):
             if line.startswith("Content-Length:"):
-                value = parse(line[len("Content-Length:"):].strip()).map_err((error) => error.message())?
-                size = value.expect_int().map_err((error) => error.message())?
+                value = parse_json(line[len("Content-Length:"):].strip())?
+                size = json_result(value.expect_int())?
         if size <= 0 or size > MAX_LSP_PAYLOAD_BYTES:
             return Err("LSP frame has an invalid Content-Length")
         mut payload = zeroes(size)
         match self.output.borrow_mut().read_exact(payload):
-            Ok(_) => return parse(decode(payload)?).map_err((error) => error.message())
+            Ok(_) => return parse_json(decode(payload)?)
             Err(error) => return Err(f"cannot read LSP payload: {error}")
 
     def receive_line(mut self) -> Result[JsonValue, str]:
@@ -209,8 +219,8 @@ pub class Peer:
                 Ok(_) => pass
                 Err(error) => return Err(f"cannot read MCP message: {error}")
             if byte == b"\x0a":
-                return parse(decode(line.getvalue())?).map_err((error) => error.message())
-            line.write_bytes(byte).map_err((error) => error.message())?
+                return parse_json(decode(line.getvalue())?)
+            io_result(line.write_bytes(byte))?
 
     pub def finish(mut self) -> Result[None, str]:
         """Close stdin before waiting so a pending transport read observes EOF, including after LSP exit."""

@@ -11,6 +11,7 @@ from std.primitives.crumb.types import ScalarKind, TypeNode
 from std.primitives.crumb.values import Projection, Value
 from bench_codecs import budget, report
 from bench_data import descriptions, rows
+from error_text import crumb_result
 
 
 pub def components(workload: str, count: int) -> Result[None, str]:
@@ -25,20 +26,20 @@ pub def components(workload: str, count: int) -> Result[None, str]:
         values.append(record.value)
     report("retain_value_tree", retained_at.elapsed().as_secs_f64(), count, 0, len(values))
     mut setup = budget()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
     admitted_at = Instant.now()
     mut repeated_entries = 0
     iterations = min([count, 1000])
     for _ in range(iterations):
         mut allowance = budget()?
-        result = admit_dictionary(declared, registry, allowance).map_err((e) => e.message())?
+        result = crumb_result(admit_dictionary(declared, registry, allowance))?
         repeated_entries += len(result.entries)
     report("description_admission_iterations", admitted_at.elapsed().as_secs_f64(), iterations, 0, repeated_entries)
-    mut charge = Budget.create(bytes=count, elements=count, depth=1).map_err((e) => e.message())?
+    mut charge = crumb_result(Budget.create(bytes=count, elements=count, depth=1))?
     charge_at = Instant.now()
     for _ in range(count):
-        charge.charge_bytes(1).map_err((e) => e.message())?
-        charge.charge_elements(1).map_err((e) => e.message())?
+        crumb_result(charge.charge_bytes(1))?
+        crumb_result(charge.charge_elements(1))?
     if charge.charge_bytes(1).is_ok() or charge.charge_elements(1).is_ok():
         return Err("charge loop did not exhaust exactly its allowance")
     report("two_budget_charges_per_record", charge_at.elapsed().as_secs_f64(), count, 0, count)
@@ -48,27 +49,27 @@ pub def components(workload: str, count: int) -> Result[None, str]:
     number_iterations = count * 1000
     for index in range(number_iterations):
         value = ((index % 4096) - 2048).saturating_resize[i128]()
-        number_bytes += len(encode_native_signed(value, number_budget).map_err((e) => e.message())?)
+        number_bytes += len(crumb_result(encode_native_signed(value, number_budget))?)
     report("native_integer_frames", numbers_at.elapsed().as_secs_f64(), number_iterations, number_bytes, number_bytes)
     mut hash_budget = budget()?
     hashes_at = Instant.now()
     mut digest_bytes = 0
     for value in values:
-        result = value_hash(value, Projection.Object, hash_budget).map_err((e) => e.message())?
+        result = crumb_result(value_hash(value, Projection.Object, hash_budget))?
         digest_bytes += len(result.digest)
     report("object_hash", hashes_at.elapsed().as_secs_f64(), count, digest_bytes, digest_bytes)
     mut captured_budget = budget()?
     captured_at = Instant.now()
     mut preimage_bytes = 0
     for value in values:
-        result = value_hash(value, Projection.Object, captured_budget, true).map_err((e) => e.message())?
+        result = crumb_result(value_hash(value, Projection.Object, captured_budget, true))?
         match result.preimage:
             Some(preimage) => preimage_bytes += len(preimage)
             None => return Err("capture requested but absent")
     report("object_hash_with_preimage", captured_at.elapsed().as_secs_f64(), count, preimage_bytes, preimage_bytes)
     mut seal_budget = budget()?
     sealed_at = Instant.now()
-    seal = seal_hash(values, seal_budget).map_err((e) => e.message())?
+    seal = crumb_result(seal_hash(values, seal_budget))?
     report("logical_seal", sealed_at.elapsed().as_secs_f64(), count, preimage_bytes, len(seal.digest))
     if workload == "strings":
         mut keys: list[Value] = []
@@ -77,13 +78,8 @@ pub def components(workload: str, count: int) -> Result[None, str]:
                 Value.Record(members) => keys.append(members[0].value)
                 _ => return Err("dictionary benchmark expects records")
         mut key_budget = budget()?
-        dictionary = admit_dictionary(declared, registry, key_budget).map_err((e) => e.message())?
+        dictionary = crumb_result(admit_dictionary(declared, registry, key_budget))?
         keyed_at = Instant.now()
-        result = build_keys(
-            TypeNode.Scalar(ScalarKind.String),
-            keys,
-            dictionary,
-            key_budget,
-        ).map_err((e) => e.message())?
+        result = crumb_result(build_keys(TypeNode.Scalar(ScalarKind.String), keys, dictionary, key_budget))?
         report("column_dictionary", keyed_at.elapsed().as_secs_f64(), count, 0, len(result.values))
     return Ok(None)

@@ -28,11 +28,12 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import KEY_TYPE, encode_graph_row
 from std.io import BytesIO
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_local_envelopes_persist_and_sweep_in_rank_order() -> Result[None, str]:
     """Persist the three compiler-owned activation roots and evaluate local/final outputs once in certified order."""
-    before = store_snapshot(memory_root()).map_err((error) => error.message())?
+    before = store_result(store_snapshot(memory_root()))?
     first = activation("local", "first", 1)
     second = activation("local", "second", 0)
     final_record = activation("final", "first", 2)
@@ -81,8 +82,8 @@ pub def test_local_envelopes_persist_and_sweep_in_rank_order() -> Result[None, s
     assert roundtrip.evidence == order["left"].evidence
     assert decode_namespace_order(order["left"].certificate.clone(), "another-project").is_err()
     tampered = BytesIO(order["left"].certificate)
-    tampered.seek(0, 2).map_err((error) => error.message())?
-    tampered.write_bytes(b"x").map_err((error) => error.message())?
+    io_result(tampered.seek(0, 2))?
+    io_result(tampered.write_bytes(b"x"))?
     assert decode_namespace_order(tampered.getvalue(), "project").is_err()
     assert order["consumer"].rank == 3
     assert order["entry"].rank == 4

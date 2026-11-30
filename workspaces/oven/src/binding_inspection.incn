@@ -12,6 +12,7 @@ from files import json_text
 from graph_inspection import graph_response
 from json_fields import required_items, required_text, string_value
 from unit import project_root_of
+from error_text import json_result
 
 # The text report of a source or project that declares no binding, as 0.5.1 printed it.
 const NO_BINDINGS: str = "No checked C bindings."
@@ -118,7 +119,7 @@ pub def inspect_bindings(options: BindingOptions) -> Result[i32, str]:
 
 def relative_file(record: JsonValue, root: str) -> Result[str, str]:
     """The binding's file, relative to the inspected project when it is inside it."""
-    span = record.require("span").map_err((error) => error.message())?
+    span = json_result(record.require("span"))?
     file = required_text(span, "file")?
     if file.startswith(root + "/"):
         return Ok(file[len(root) + 1:])
@@ -166,10 +167,10 @@ def binding_lines(binding: JsonValue) -> Result[list[str], str]:
         for parameter in required_items(symbol, "parameters")?:
             parameters.append(
                 f"{required_text(parameter, "name")?}: {type_text(
-                    parameter.require("type").map_err((error) => error.message())?,
+                    json_result(parameter.require("type"))?,
                 )}",
             )
-        result = type_text(symbol.require("return_type").map_err((error) => error.message())?)
+        result = type_text(json_result(symbol.require("return_type"))?)
         lines.append(
             f"  symbol {required_text(symbol, "name")?}({", ".join(parameters)}) -> {result} is {required_text(
                 symbol,

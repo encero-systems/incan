@@ -7,9 +7,20 @@ from rust::std::time import Duration
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from graph_document import GraphDocument, document
-from files import items, json_text, optional_text as text, parse_json, remove, required, string_of, write
+from files import (
+    io_result,
+    items,
+    json_result,
+    json_text,
+    optional_text as text,
+    parse_json,
+    remove,
+    required,
+    string_of,
+    write,
+)
 from protocol_peer import Peer, decode, start
 
 
@@ -33,7 +44,7 @@ pub def check_process(incan: str, project: Path, coverage: Option[CoverageFixtur
         if local_source(record, project):
             paths.append(path)
     note = project.joinpath("co_change_note.txt")
-    note.write_text("co-change fixture\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    write(note, "co-change fixture\n")?
     paths.append("co_change_note.txt")
     git(project, ["add", "--"] + paths)?
     git(project, ["commit", "--allow-empty", "--no-gpg-sign", "-m", "graph process observation fixture"])?
@@ -176,7 +187,7 @@ def require_coverage_record(observation: JsonValue, source: JsonValue, path: str
     span = required(observation, "span")?
     if text(span, "file") != text(source, "path") or required(span, "start_line")?.as_int() != Some(1):
         return Err("coverage observation lost its file-level source span")
-    if required(observation, "degraded")?.expect_bool().map_err((error) => error.message())?:
+    if json_result(required(observation, "degraded")?.expect_bool())?:
         return Err("a validated coverage report produced a degraded observation")
     return Ok(None)
 
@@ -217,15 +228,15 @@ def check_package_keys(incan: str, project: Path) -> Result[str, str]:
     """The same authored source in a differently named package cannot reuse that package's declaration keys."""
     original = graph(incan, project, false)?
     manifest = project.joinpath("loaf.toml")
-    before = manifest.read_text("utf-8", "strict").map_err((error) => error.message())?
+    before = io_result(manifest.read_text("utf-8", "strict"))?
     mut lines = before.split("\n")
     for index in range(len(lines)):
         if lines[index].startswith("name = "):
             lines[index] = "name = \"graph_identity_scope_probe\""
             break
-    manifest.write_text("\n".join(lines), "utf-8", "strict", None).map_err((error) => error.message())?
+    write(manifest, "\n".join(lines))?
     renamed = graph(incan, project, false)
-    manifest.write_text(before, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(manifest, before)?
     after = renamed?
     left = declaration_keys(original.records)
     right = declaration_keys(after.records)
@@ -253,7 +264,7 @@ def check_memory(incan: str, project: Path, foreign: str) -> Result[None, str]:
     tolerant_snapshot = text(tolerant[0], "snapshot_id")
     mut peer = start(incan, project, ["mcp", "."], "jsonl")?
     discovered = peer.request(1, "server/discover", JsonValue.object({}))?
-    versions = items(discovered.require("supportedVersions").map_err((error) => error.message())?)?
+    versions = items(required(discovered, "supportedVersions")?)?
     if [string_of(version)? for version in versions] != ["2026-07-28"]:
         return Err("MCP feedback discovered an unexpected protocol")
     summary = parse_json(peer.tool(2, "graph_summary", JsonValue.object({}))?)?
@@ -300,12 +311,12 @@ def check_feedback_expiry(
     mut source = project.joinpath("src").joinpath("lib.rs")
     if not source.is_file():
         source = project.joinpath("src").joinpath("main.incn")
-    before = source.read_text("utf-8", "strict").map_err((error) => error.message())?
-    source.write_text(f"\n{before}", "utf-8", "strict", None).map_err((error) => error.message())?
+    before = io_result(source.read_text("utf-8", "strict"))?
+    write(source, f"\n{before}")?
     refuse_feedback(peer, 10, observation(key, checked, 3600), "feedback snapshot is stale")?
     refuse_feedback(peer, 11, observation(key, tolerant, 3600), "feedback snapshot is stale")?
     expired = memory(peer, 12)
-    source.write_text(before, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(source, before)?
     if len(expired?) != 0:
         return Err("changed source retained stale feedback")
     mut label = "provider::helper"
@@ -331,7 +342,7 @@ def check_unproved_feedback(
 ) -> Result[None, str]:
     """A current tolerant export can name a parseable declaration without conferring checked authority."""
     broken = before + "\n\npub def feedback_unproved() -> int:\n    return missing_feedback_value\n"
-    source.write_text(broken, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(source, broken)?
     records = document(incan, project, "jsonl", allow_errors=true)?.records
     selected = [record for record in records if text(record, "record") == "declaration" and text(record, "name") == "feedback_unproved"]
     if len(selected) != 1 or text(selected[0], "stable_key") != "":
@@ -340,7 +351,7 @@ def check_unproved_feedback(
     current = text(records[0], "snapshot_id")
     refuse_feedback(peer, 13, observation(declaration, checked, 3600), "feedback snapshot is stale")?
     unproved = refuse_feedback(peer, 14, observation(declaration, current, 3600), "unique proved declaration")
-    source.write_text(before, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(source, before)?
     return unproved
 
 
@@ -421,4 +432,4 @@ def observation(declaration: str, snapshot: str, ttl: int) -> JsonValue:
 def memory(mut peer: Peer, identifier: int) -> Result[list[JsonValue], str]:
     """Read current task memory through the public MCP tool and require its JSON array contract."""
     output = peer.tool(identifier, "task_memory", JsonValue.object({"task": JsonValue.string("helper")}))?
-    return parse(output).map_err((error) => error.message())?.expect_array().map_err((error) => error.message())
+    return items(parse_json(output)?)

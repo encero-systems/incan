@@ -23,11 +23,12 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_body_values import encode_body_inventory, select_checking_pairs
 from compiler_graph_records import family_listing, owner_evaluations
-from files import discard_file
+from files import discard_file, read_bytes
 from observation import trace
 from publication import place, publish_binary
 from unit import UnitDescription
 from unit_compiler import write_selected_records
+from pub::incan_platform.error_text import io_result
 
 # These are checking pages. Native code generation selects its executable frames independently.
 const PAGE_FAMILIES: FrozenList[str] = ["local", "final"]
@@ -179,7 +180,7 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
     file = selection_file(directory)
     if not file.is_file():
         return Ok(KeptPages(source=""))
-    encoded = file.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(file)?
     fields = decode_graph_row(encoded, b"chksel\x00", selection_description(), 5)?
     context = text(fields[SELECTION_CONTEXT_FIELD].value)?
     index = text(fields[SELECTION_INDEX_FIELD].value)?
@@ -189,7 +190,7 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
     parking = parked_directory(directory)
     mut parked: list[str] = []
     if parking.is_dir():
-        entries = parking.iterdir().map_err((error) => error.message())?
+        entries = io_result(parking.iterdir())?
         names = set([entry.name() for entry in entries if entry.is_file()])
         if len(names) > 0:
             parked = sorted([owner for owner in pages.keys() if pages[owner] in names])

@@ -7,6 +7,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from release_support import BaselineReport, append_bytes
+from check_support import io_result, json_result, write
 
 # Sources of the native crates the seed installs and its built tools reach by path. The seed links an installed crate
 # only into builds of the sources it was built from, so its tools take these from the seed's own commit.
@@ -66,7 +67,7 @@ pub def write_difference(path: Path, left: Borrowed[BaselineReport], right: Borr
             right_status = right.result_statuses[key]
         if left_status != right_status:
             lines.append(f"{key}\t{left_status}\t{right_status}")
-    return path.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, "\n".join(lines) + "\n")
 
 
 pub def host_target() -> Result[str, str]:
@@ -108,18 +109,16 @@ pub def read_json(path: Path) -> Result[JsonValue, str]:
 pub def replace_json(path: Path, value: JsonValue) -> Result[None, str]:
     """Publish pretty JSON through one same-directory staged file."""
     staged = Path(f"{path.0}.next")
-    staged
-        .write_text(value.to_pretty_json().map_err((error) => error.message())? + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(staged, json_result(value.to_pretty_json())? + "\n")?
     if path.exists() or path.is_symlink():
-        path.unlink().map_err((error) => error.message())?
-    _ = staged.move(path).map_err((error) => error.message())?
+        io_result(path.unlink())?
+    _ = io_result(staged.move(path))?
     return Ok(None)
 
 
 pub def set_manifest_string(path: Path, key: str, value: str) -> Result[None, str]:
     """Replace one string field in a JSON document atomically."""
-    mut fields = read_json(path)?.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(read_json(path)?.expect_object())?
     fields[key] = JsonValue.string(value)
     return replace_json(path, JsonValue.object(fields))
 

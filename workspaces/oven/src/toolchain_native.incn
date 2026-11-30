@@ -28,6 +28,7 @@ from unit_transport import read_unit_document
 from unit_freshness import artifact_files, record, unit_key
 from codegen import compiled_arguments
 from native_driver_facts import retain_release_driver_facts
+from error_text import json_result
 
 # Where each operand sits on the command line `toolchain_native REPOSITORY [PACKAGE PROFILE]`.
 const REPOSITORY_ARGUMENT: int = 1
@@ -160,11 +161,9 @@ def publish_support(repository: Path) -> Result[None, str]:
     # 3. No artifact or directory from the builder's runtime or standard packages enters this closure.
     manifest = toolchain_file()?
     mut document = read_json(manifest)?
-    document
-        .set("externs", JsonValue.array([native.to_json() for native in externs]))
-        .map_err((error) => error.message())?
+    json_result(document.set("externs", JsonValue.array([native.to_json() for native in externs])))?
     searched = JsonValue.array([JsonValue.string(path) for path in unique(directories + registry.search)])
-    document.set("search", searched).map_err((error) => error.message())?
+    json_result(document.set("search", searched))?
     return publish(manifest, json_text(document)?)
 
 

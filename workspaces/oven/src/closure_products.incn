@@ -8,6 +8,7 @@ from closure_sources import archive_digest
 from observation import file_digest, observe
 from rust_build import BuiltUnit
 from unit_publication import publication
+from pub::incan_platform.error_text import io_result
 
 
 pub model NativeProducts:
@@ -78,7 +79,7 @@ def selected_layout(directory: Path, store: Path) -> Result[ViewSelection, str]:
     value = match read_view(directory)?:
         Some(found) => found
         None => return Err(f"{directory.0}: native result has no finished library view")
-    physical = store.resolve().map_err((error) => error.message())?
+    physical = io_result(store.resolve())?
     if value.recorded_layout() is None or directory.0 != physical.joinpath("libraries").joinpath(value.layout).0:
         return Err(f"{directory.0}: native result is outside the selected library layout")
     return Ok(value)

@@ -5,7 +5,8 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_field, decode_graph_row, encode_graph_row, items, text, tuple_items
-from json_fields import required_items, required_text
+from json_fields import array_value, required_items, required_text, string_value
+from error_text import json_result
 
 const SOURCES: bytes = b"srcgrp\x00"
 const IMPORTS: bytes = b"srcimp\x00"
@@ -46,7 +47,7 @@ def text_list(values: list[JsonValue]) -> Result[Value, str]:
     """Encode a JSON list of strings as a Crumb list, preserving its order and rejecting non-string entries."""
     mut result: list[Value] = []
     for value in values:
-        result.append(Value.Text(value.expect_str().map_err((error) => error.message())?))
+        result.append(Value.Text(string_value(value)?))
     return Ok(Value.List(result))
 
 
@@ -64,10 +65,10 @@ def requests(values: list[JsonValue]) -> Result[Value, str]:
     for item in values:
         if len(item.keys()) != 4:
             return Err("unknown Rust import request fields")
-        supplied = item.require("version").map_err((error) => error.message())?
+        supplied = json_result(item.require("version"))?
         mut version = Value.NoneValue
         if not supplied.is_null():
-            version = Value.Some([Value.Text(supplied.expect_str().map_err((error) => error.message())?)])
+            version = Value.Some([Value.Text(string_value(supplied)?)])
         rows.append(Value.Tuple([Value.Text(required_text(item, "crate")?), version,
             text_list(required_items(item, "features")?)?, Value.Text(required_text(item, "source")?)]))
     return Ok(Value.List(rows))
@@ -121,7 +122,7 @@ pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
             reads.append(Value.Tuple([Value.Text(required_text(item, "path")?), Value.Text(required_text(item, "digest")?)]))
         reach.append(Value.Tuple([Value.Text(required_text(graph, "scope")?), Value.List(reads), text_list(required_items(graph, "absent")?)?]))
         match graph.get("imports"):
-            Some(rows) => imports.append(Value.Some([requests(rows.expect_array().map_err((error) => error.message())?)?]))
+            Some(rows) => imports.append(Value.Some([requests(array_value(rows)?)?]))
             None => imports.append(Value.NoneValue)
         mut surfaced: list[Value] = []
         if graph.get("surfaces") is not None:

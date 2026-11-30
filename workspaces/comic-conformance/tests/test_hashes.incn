@@ -6,17 +6,14 @@ from std.primitives.crumb.values import IntegerValue, Value, ValueField, MapEntr
 from std.primitives.crumb.types import AbsentPolicy, NominalKind, ScalarKind, TypeNode
 from std.primitives.crumb.ordering import order_values
 from std.primitives.hex import hexlify
+from error_text import crumb_result
 
 
 def test_streaming_matches_capture_and_literal_digest() -> Result[None, str]:
     """The preimage is independently fixed; default hashing returns no retained preimage."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
-    captured = value_hash(Value.Integer(IntegerValue.Signed(0i128)), Projection.Object, budget, true).map_err(
-        (e) => e.message(),
-    )?
-    streamed = value_hash(Value.Integer(IntegerValue.Signed(0i128)), Projection.Object, budget).map_err(
-        (e) => e.message(),
-    )?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
+    captured = crumb_result(value_hash(Value.Integer(IntegerValue.Signed(0i128)), Projection.Object, budget, true))?
+    streamed = crumb_result(value_hash(Value.Integer(IntegerValue.Signed(0i128)), Projection.Object, budget))?
     assert captured.digest == streamed.digest
     assert hexlify(streamed.digest) == "991e7a62cf2aef8a06713404f30c31a223803dae92ec3ab0e4eb83946faf1359"
     match captured.preimage:
@@ -31,7 +28,7 @@ def test_streaming_matches_capture_and_literal_digest() -> Result[None, str]:
 
 def test_duplicates_refused_before_projection() -> Result[None, str]:
     """Two numeric spellings of the same decimal cannot disguise an original duplicate key or set item."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     first = Value.Decimal(1990i128, 2)
     second = Value.Decimal(199i128, 1)
     assert value_hash(Value.Set([first, second]), Projection.Canonical, budget).is_err()
@@ -43,7 +40,7 @@ def test_duplicates_refused_before_projection() -> Result[None, str]:
 
 def test_omitted_fields_still_require_valid_original_input() -> Result[None, str]:
     """An invalid nested value cannot disappear behind canonical=false or a later projection."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     hidden = ValueField(identity=b"abcdef", canonical=false, absent=AbsentPolicy.Required, value=Value.Enum(b"short", []))
     assert value_hash(Value.Record([hidden]), Projection.Canonical, budget).is_err()
     assert budget.leave().is_err()
@@ -52,15 +49,15 @@ def test_omitted_fields_still_require_valid_original_input() -> Result[None, str
 
 def test_projection_keeps_set_multiplicity() -> Result[None, str]:
     """Distinct objects may become equal canonically, but two contributions must remain two."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     a = Value.Record(
         [ValueField(identity=b"abcdef", canonical=false, absent=AbsentPolicy.Required, value=Value.Text("a"))],
     )
     b = Value.Record(
         [ValueField(identity=b"abcdef", canonical=false, absent=AbsentPolicy.Required, value=Value.Text("b"))],
     )
-    pair = value_hash(Value.Set([b, a]), Projection.Canonical, budget, true).map_err((e) => e.message())?
-    single = value_hash(Value.Set([a]), Projection.Canonical, budget).map_err((e) => e.message())?
+    pair = crumb_result(value_hash(Value.Set([b, a]), Projection.Canonical, budget, true))?
+    single = crumb_result(value_hash(Value.Set([a]), Projection.Canonical, budget))?
     assert pair.digest != single.digest
     match pair.preimage:
         Some(bytes) =>
@@ -71,11 +68,11 @@ def test_projection_keeps_set_multiplicity() -> Result[None, str]:
 
 def test_description_integrity_is_derived_from_complete_metadata() -> Result[None, str]:
     """Changed properties and duplicate names cannot be hidden by supplying the old digest."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     old = Metadata.Map([MetadataEntry(key="property", value=Metadata.Integer(1i128))])
     changed = Metadata.Map([MetadataEntry(key="property", value=Metadata.Integer(2i128))])
-    digest = description_hash(old, budget).map_err((e) => e.message())?
-    verify_description_digest(old, digest.digest, budget).map_err((e) => e.message())?
+    digest = crumb_result(description_hash(old, budget))?
+    crumb_result(verify_description_digest(old, digest.digest, budget))?
     assert verify_description_digest(changed, digest.digest, budget).is_err()
     duplicate = Metadata.Map(
         [
@@ -86,8 +83,8 @@ def test_description_integrity_is_derived_from_complete_metadata() -> Result[Non
     assert description_hash(duplicate, budget).is_err()
     if description_hash(Metadata.Map([MetadataEntry(key="not.a.segment", value=Metadata.Null)]), budget).is_ok():
         return Err("non-segment metadata key was accepted")
-    text = description_hash(Metadata.Text("Public"), budget).map_err((e) => e.message())?
-    symbol = description_hash(Metadata.Symbol("Public"), budget).map_err((e) => e.message())?
+    text = crumb_result(description_hash(Metadata.Text("Public"), budget))?
+    symbol = crumb_result(description_hash(Metadata.Symbol("Public"), budget))?
     if text.digest == symbol.digest:
         return Err("metadata text and symbol used the same digest contribution")
     assert budget.leave().is_err()
@@ -96,25 +93,25 @@ def test_description_integrity_is_derived_from_complete_metadata() -> Result[Non
 
 def test_domains_and_seal_order_remain_distinct() -> Result[None, str]:
     """Identical scalar contributions cannot cross domains, and record order remains part of a seal."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     one = Value.Integer(IntegerValue.Signed(1i128))
     two = Value.Integer(IntegerValue.Signed(2i128))
-    object = value_hash(one, Projection.Object, budget).map_err((e) => e.message())?
-    canonical = value_hash(one, Projection.Canonical, budget).map_err((e) => e.message())?
+    object = crumb_result(value_hash(one, Projection.Object, budget))?
+    canonical = crumb_result(value_hash(one, Projection.Canonical, budget))?
     assert object.digest != canonical.digest
-    forward = seal_hash([one, two], budget).map_err((e) => e.message())?
-    reverse = seal_hash([two, one], budget).map_err((e) => e.message())?
+    forward = crumb_result(seal_hash([one, two], budget))?
+    reverse = crumb_result(seal_hash([two, one], budget))?
     assert forward.digest != reverse.digest
     return Ok(None)
 
 
 def test_limits_refuse_without_digest_and_balance_depth() -> Result[None, str]:
     """A failed traversal restores depth accounting, but does not refund already consumed work."""
-    mut shallow = Budget.create(bytes=65536, elements=65536, depth=2).map_err((e) => e.message())?
+    mut shallow = crumb_result(Budget.create(bytes=65536, elements=65536, depth=2))?
     nested = Value.List([Value.List([Value.List([Value.Integer(IntegerValue.Signed(1i128))])])])
     assert value_hash(nested, Projection.Object, shallow).is_err()
     assert shallow.leave().is_err()
-    mut small = Budget.create(bytes=10, elements=65536, depth=64).map_err((e) => e.message())?
+    mut small = crumb_result(Budget.create(bytes=10, elements=65536, depth=64))?
     assert value_hash(Value.Binary(b"large enough to refuse"), Projection.Object, small).is_err()
     assert small.leave().is_err()
     return Ok(None)
@@ -122,7 +119,7 @@ def test_limits_refuse_without_digest_and_balance_depth() -> Result[None, str]:
 
 def test_float_order_covers_signed_zero_infinities_and_nan() -> Result[None, str]:
     """Sorting uses mathematical order plus the profile's signed-zero/NaN rules, not input bytes."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     values = [
         Value.Float(64, b"\x7f\xf8\x00\x00\x00\x00\x00\x01"),
         Value.Float(64, b"\x00\x00\x00\x00\x00\x00\x00\x00"),
@@ -130,24 +127,24 @@ def test_float_order_covers_signed_zero_infinities_and_nan() -> Result[None, str
         Value.Float(64, b"\x80\x00\x00\x00\x00\x00\x00\x00"),
         Value.Float(64, b"\x7f\xf0\x00\x00\x00\x00\x00\x00"),
     ]
-    assert order_values(values, Projection.Object, budget).map_err((e) => e.message())? == [2, 3, 1, 4, 0]
+    assert crumb_result(order_values(values, Projection.Object, budget))? == [2, 3, 1, 4, 0]
     return Ok(None)
 
 
 def test_nominal_union_identity_is_not_structural_equality() -> Result[None, str]:
     """Equal empty payloads in distinct nominal branches keep different logical contributions."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     a = Value.Union(TypeNode.Nominal(NominalKind.Record, "", Some(b"aaaaaa"), []), [Value.Record([])])
     b = Value.Union(TypeNode.Nominal(NominalKind.Record, "", Some(b"bbbbbb"), []), [Value.Record([])])
-    first = value_hash(a, Projection.Object, budget).map_err((e) => e.message())?
-    second = value_hash(b, Projection.Object, budget).map_err((e) => e.message())?
+    first = crumb_result(value_hash(a, Projection.Object, budget))?
+    second = crumb_result(value_hash(b, Projection.Object, budget))?
     assert first.digest != second.digest
     return Ok(None)
 
 
 def test_sorting_temporary_memory_is_bounded() -> Result[None, str]:
     """A byte-empty budget cannot allocate ordering index buffers even for existing scalar values."""
-    mut budget = Budget.create(bytes=0, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=0, elements=65536, depth=64))?
     assert order_values(
         [Value.Integer(IntegerValue.Signed(2i128)), Value.Integer(IntegerValue.Signed(1i128))],
         Projection.Object,
@@ -158,7 +155,7 @@ def test_sorting_temporary_memory_is_bounded() -> Result[None, str]:
 
 def test_invalid_shapes_refuse_without_partial_digest() -> Result[None, str]:
     """Malformed payload arity, bit widths and duplicate identities fail even in capture mode."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     malformed = [
         Value.Some([]),
         Value.Float(16, b"00"),
@@ -175,14 +172,14 @@ def test_invalid_shapes_refuse_without_partial_digest() -> Result[None, str]:
 
 def test_metadata_key_order_and_list_order_have_different_meanings() -> Result[None, str]:
     """Map entry order is canonical; ordered declaration/property lists preserve their source order."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     a = MetadataEntry(key="a", value=Metadata.Integer(1i128))
     b = MetadataEntry(key="b", value=Metadata.Integer(2i128))
-    forward = description_hash(Metadata.Map([a, b]), budget).map_err((e) => e.message())?
-    reverse = description_hash(Metadata.Map([b, a]), budget).map_err((e) => e.message())?
+    forward = crumb_result(description_hash(Metadata.Map([a, b]), budget))?
+    reverse = crumb_result(description_hash(Metadata.Map([b, a]), budget))?
     assert forward.digest == reverse.digest
-    first = description_hash(Metadata.List([a.value, b.value]), budget).map_err((e) => e.message())?
-    second = description_hash(Metadata.List([b.value, a.value]), budget).map_err((e) => e.message())?
+    first = crumb_result(description_hash(Metadata.List([a.value, b.value]), budget))?
+    second = crumb_result(description_hash(Metadata.List([b.value, a.value]), budget))?
     assert first.digest != second.digest
     return Ok(None)
 
@@ -193,14 +190,14 @@ def test_ordered_map_hash_keeps_work_linear_and_preserves_the_digest() -> Result
     for index in range(2048):
         name = "workspace::compiler::nominal_scope::" + str(10000000 + index)
         entries.append(MapEntry(key=Value.Text(name), value=Value.Boolean(true)))
-    mut ordered = Budget.create(bytes=8388608, elements=900000, depth=64).map_err((error) => error.message())?
-    canonical = value_hash(Value.Map(entries), Projection.Canonical, ordered).map_err((error) => error.message())?
+    mut ordered = crumb_result(Budget.create(bytes=8388608, elements=900000, depth=64))?
+    canonical = crumb_result(value_hash(Value.Map(entries), Projection.Canonical, ordered))?
 
     # A different insertion order must take the general ordering path and produce the same logical digest.
     mut reverse: list[MapEntry] = []
     for index in range(len(entries)):
         reverse.append(entries[len(entries) - index - 1])
-    mut general = Budget.create(bytes=8388608, elements=8388608, depth=64).map_err((error) => error.message())?
-    permuted = value_hash(Value.Map(reverse), Projection.Canonical, general).map_err((error) => error.message())?
+    mut general = crumb_result(Budget.create(bytes=8388608, elements=8388608, depth=64))?
+    permuted = crumb_result(value_hash(Value.Map(reverse), Projection.Canonical, general))?
     assert canonical.digest == permuted.digest
     return Ok(None)

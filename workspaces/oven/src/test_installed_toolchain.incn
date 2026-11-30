@@ -16,6 +16,7 @@ from scratch import scratch_directory
 from toolchain_archive import archive, install_toolchain
 from toolchain import load_toolchain_at, prepare_installation
 from unit_publication import record_path, record_payload
+from pub::incan_platform.error_text import io_result
 
 
 
@@ -109,7 +110,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
     output = scratch.path().joinpath("archives/toolchain.tar.zst")
     archive(stage, output)?
     assert output.is_file()
-    assert [entry.name() for entry in output.parent().iterdir().map_err((error) => error.message())?] == ["toolchain.tar.zst"]
+    assert [entry.name() for entry in io_result(output.parent().iterdir())?] == ["toolchain.tar.zst"]
     broken = scratch.path().joinpath("broken")
     make_directory(broken)?
     write_file(broken.joinpath("member.txt"), "alpha\n")?
@@ -123,7 +124,7 @@ pub def test_a_pack_publishes_its_archive_whole_or_not_at_all() -> Result[None, 
         Ok(_) => return Err("a pack of an unreadable member published an archive")
         Err(_) => pass
     assert not failed.exists()
-    assert [entry.name() for entry in failed.parent().iterdir().map_err((error) => error.message())?] == []
+    assert [entry.name() for entry in io_result(failed.parent().iterdir())?] == []
     return Ok(None)
 
 
@@ -148,7 +149,7 @@ pub def test_install_checks_rust_prerequisites_before_staging() -> Result[None, 
     output = command.output().map_err((error) => str(error))?
     assert output.status.success(), decoded(output.stdout) + decoded(output.stderr)
     assert "1 passed" in decoded(output.stdout), decoded(output.stdout)
-    written = home.iterdir().map_err((error) => error.message())?
+    written = io_result(home.iterdir())?
     assert len(written) == 0, f"the missing prerequisite created {len(written)} home entries"
     return Ok(None)
 

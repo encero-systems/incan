@@ -8,6 +8,7 @@ from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.row_writer import write_rows
 from std.primitives.crumb.values import Metadata, MetadataEntry
 from std.primitives.views import MappedFile, MappedView
+from error_text import binary_result, crumb_result
 
 
 pub def member(identity: bytes, storage: str, absent: str = "required") -> Metadata:
@@ -56,13 +57,13 @@ pub def require_view(value: Option[MappedView]) -> Result[MappedView, str]:
 
 pub def encoded(descriptions: list[Description], records: list[RowRecord], sealed: bool) -> Result[bytes, str]:
     """Writer-built inputs supplement rather than replace the separately authored literal corpus."""
-    mut budget = Budget.create(bytes=16777216, elements=1048576, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    return write_rows(descriptions, records, registry, sealed, budget).map_err((e) => e.message())
+    mut budget = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    return crumb_result(write_rows(descriptions, records, registry, sealed, budget))
 
 
 pub def admitted(data: bytes) -> Result[RowSet, str]:
     """The returned set retains the data after both the original byte argument and handle leave scope."""
-    mut budget = Budget.create(bytes=16777216, elements=1048576, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    return read_rows(backing(data)?, [], registry, false, budget).map_err((e) => e.message())
+    mut budget = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    return binary_result(read_rows(backing(data)?, [], registry, false, budget))

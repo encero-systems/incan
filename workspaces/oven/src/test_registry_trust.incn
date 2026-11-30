@@ -24,6 +24,7 @@ from rust_registry import (
     verify_revocation,
     verify_statement,
 )
+from error_text import encoding_result
 
 const REGISTRY: str = "0073f8c44b82ef7f3f0fd95558bfe9261e8500a2de9e214bc1983cad43c57a67"
 const ROOT_KEY: str = "c84248d610c216a70ac930c7cbf36b3a3c8c84f8aa9472ca522344f5360d5b85"
@@ -47,7 +48,7 @@ const OTHER_REGISTRY_WITHDRAWAL: str = "c79204755a249b5c7f99da9e666faffb875ac725
 
 def octets(text: str) -> Result[bytes, str]:
     """Decode one hexadecimal fixture value."""
-    return unhexlify(text).map_err((error) => error.message())
+    return encoding_result(unhexlify(text))
 
 
 def key(text: str) -> Result[Key, str]:

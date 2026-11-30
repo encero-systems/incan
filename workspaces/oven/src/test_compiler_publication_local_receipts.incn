@@ -14,18 +14,19 @@ from pub::internal_models.records import (
 from compiler_graph_records import EditCutoff, evaluation_record_key, publish_evaluation
 from compiler_publication_local_receipts import PublicationLocalReceipts
 from graph_read_demands import begin_graph_demands, finish_graph_demands
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
 
 
 pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_frame() -> Result[None, str]:
     """Both publication stages receive the same full receipt and preserve the order of their graph selections."""
-    empty = snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(snapshot(memory_root()))?
     input = RecordKey(family="source", identity="input", identity_profile="fixture", origin="publication",
         facet="checked", context="source")
     key = RecordKey(family="local", identity="function:main::test", identity_profile="fixture", origin="publication",
         facet="checked", context="v1")
     dependency = RecordRequest(key=input, selection=RecordSelection.Field("value"), byte_limit=65536)
     source_key = encode_record_key(input)?
-    seeded = commit(put(begin(empty), source_key, b"original")).map_err((error) => error.message())?
+    seeded = store_result(commit(put(begin(empty), source_key, b"original")))?
     receipt = checked_receipt(seeded, key, dependency)?
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     published = publish_evaluation(seeded, "local-publication", rank, b"selected local product", receipt)?
@@ -63,11 +64,11 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
     assert exact[0].reads == 1, f"publication reopened the local frame: {exact[0].reads} opens of {exact[0].frame_bytes} bytes"
     assert exact[0].frame_bytes > exact[0].value_bytes
 
-    separate = fork(graph, "separate-publication-view").map_err((error) => error.message())?
-    other = commit(delete(begin(separate), published.evaluation_key)).map_err((error) => error.message())?
+    separate = store_result(fork(graph, "separate-publication-view"))?
+    other = store_result(commit(delete(begin(separate), published.evaluation_key)))?
     assert other.view == separate.view and other.view != graph.view
     assert local_receipts.for_lowering(other, key, active)? is None
-    changed = commit(put(begin(graph), source_key, b"changed")).map_err((error) => error.message())?
+    changed = store_result(commit(put(begin(graph), source_key, b"changed")))?
     mut changed_receipts = PublicationLocalReceipts.open(Some(changed), true)
     assert changed_receipts.for_spans(changed, key, active)? is not None
     assert changed_receipts.for_lowering(changed, key, EditCutoff())? is None
@@ -81,7 +82,7 @@ pub def test_publication_local_receipt_keeps_semantic_demands_and_reads_one_fram
         Some(current) => assert encode_read_receipt(current.as_ref())? == encode_read_receipt(replacement)?
         None => return Err("the newly published local version was not selected")
 
-    malformed = commit(put(begin(updated.snapshot), updated.evaluation_key, b"invalid evaluation")).map_err((error) => error.message())?
+    malformed = store_result(commit(put(begin(updated.snapshot), updated.evaluation_key, b"invalid evaluation")))?
     assert local_receipts.for_lowering(malformed, new_key, active).is_err()
     damage_frame(graph, published.value_key)?
     mut first_selection = PublicationLocalReceipts.open(Some(graph), true)
@@ -105,18 +106,18 @@ def checked_receipt(graph: Snapshot, key: RecordKey, dependency: RecordRequest) 
 
 def damage_frame(graph: Snapshot, key: str) -> Result[None, str]:
     """Flip one payload byte without changing the authenticated index or the selected frame's address."""
-    location = match locate_value(graph, key).map_err((error) => error.message())?:
+    location = match store_result(locate_value(graph, key))?:
         Some(found) => found
         None => return Err("the published record has no frame")
     segment = graph.root.joinpath("segments").joinpath(f"{location.segment}.seg")
-    stored = segment.store_read_bytes().map_err((error) => error.message())?
+    stored = store_io_result(segment.store_read_bytes())?
     last = location.offset + location.length - 1
     mut flipped = b"\x00"
     if stored[last:last + 1] == b"\x00":
         flipped = b"\x01"
     damaged = BytesIO(b"")
-    damaged.write_bytes(stored[:last]).map_err((error) => error.message())?
-    damaged.write_bytes(flipped).map_err((error) => error.message())?
-    damaged.write_bytes(stored[last + 1:]).map_err((error) => error.message())?
-    segment.store_write_bytes(damaged.getvalue()).map_err((error) => error.message())?
+    io_result(damaged.write_bytes(stored[:last]))?
+    io_result(damaged.write_bytes(flipped))?
+    io_result(damaged.write_bytes(stored[last + 1:]))?
+    store_io_result(segment.store_write_bytes(damaged.getvalue()))?
     return Ok(None)

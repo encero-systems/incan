@@ -17,6 +17,7 @@ from native_build import (
 )
 
 from release_support import STANDARD_PACKAGES, TOOLCHAIN_DIRECTORY, ReleaseTrace
+from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const GIB: int = 1073741824
 
@@ -109,16 +110,16 @@ def release_profile(arguments: list[str]) -> bool:
 
 def verify_candidate_release_wave() -> Result[None, str]:
     """Check the ordinary candidate wave under parallel, serial, constrained-memory, and refusal controls."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     sources = root.joinpath("source")
     for package in STANDARD_PACKAGES:
         project = sources.joinpath(f"loaves/stdlib/{package}")
-        project.mkdir(true, true).map_err((error) => error.message())?
+        make_directory(project)?
         manifest = f"[project]\nname = \"{package}\"\n"
-        project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+        write(project.joinpath("loaf.toml"), manifest)?
     driver = root.joinpath("recording-native")
-    driver.write_text(RECORDING_NATIVE, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(driver, RECORDING_NATIVE)?
     status = Command.new("chmod").arg("755").arg(driver.0).status().map_err((error) => str(error))?
     assert status.success(), "the recording native helper must be executable"
 
@@ -147,16 +148,16 @@ def verify_candidate_wave_control(
     """Run one isolated build and compare the actual scheduler trace with the published products."""
     home = lane.joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain)?
     manifest = JsonValue.object({"driver": JsonValue.string(driver.0), "sysroot": JsonValue.string("sysroot")})
-    text = manifest.to_json().map_err((error) => error.message())?
-    toolchain.joinpath("toolchain.json").write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+    text = json_result(manifest.to_json())?
+    write(toolchain.joinpath("toolchain.json"), text)?
     if refusal != "":
-        lane.joinpath(f"refuse-{refusal}").write_bytes(b"refuse").map_err((error) => error.message())?
+        io_result(lane.joinpath(f"refuse-{refusal}").write_bytes(b"refuse"))?
     trace_dir = lane.joinpath("trace")
     trace = ReleaseTrace.open(trace_dir)?
     evidence = lane.joinpath("evidence")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(evidence)?
     context = NativeContext(
         repo=sources,
         lane=lane,
@@ -197,13 +198,13 @@ def verify_candidate_wave_control(
         individual_admissions.append(f"{phase}-readmit")
         product = toolchain.joinpath(f"loaves/{package}/release/lib{package}.rlib")
         if refusal == "" or (refusal == "publish" and package == "codecs"):
-            assert product.read_text("utf-8", "strict").map_err((error) => error.message())? == package, package
+            assert read(product)? == package, package
         else:
             assert not product.exists(), package
 
     if refusal != "":
         admitted = evidence.joinpath("candidate-standards/release-admitted.txt")
-        roster = admitted.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")
+        roster = read(admitted)?.split("\n")
         assert len([name for name in declaration if name in roster]) == 0, "a refused wave gained an admission"
 
     mut compile_order = declaration
@@ -233,13 +234,13 @@ def verify_candidate_wave_control(
 
 def verify_standard_generation_evidence(evidence: Path) -> Result[None, str]:
     """Check that two Release passes in one evidence directory retain their own logs and timing rows."""
-    timings = evidence.joinpath("timings.tsv").read_text("utf-8", "strict").map_err((error) => error.message())?
+    timings = read(evidence.joinpath("timings.tsv"))?
     timed = [line.split("\t")[0] for line in timings.split("\n")]
     for prefix, generation in [("", "standards"), ("candidate-", "candidate-standards")]:
         primitives = f"{prefix}std-primitives-release"
         description = evidence.joinpath(f"{primitives}-describe.log")
-        text = description.read_text("utf-8", "strict").map_err((error) => error.message())?
-        document = JsonValue.parse(text).map_err((error) => error.message())?
+        text = read(description)?
+        document = json_result(JsonValue.parse(text))?
         assert trace_text(document, "generation")? == generation, description.0
         for phase in [
             f"{primitives}-describe", f"{primitives}-identify", primitives, f"{primitives}-publish",
@@ -256,16 +257,16 @@ def candidate_wave_trace(
     compiles: list[str],
 ) -> Result[tuple[list[str], list[str]], str]:
     """Read the selected wave's starts and compiler completions in their recorded order."""
-    paths = directory.glob("*.jsonl").map_err((error) => error.message())?
+    paths = io_result(directory.glob("*.jsonl"))?
     assert len(paths) == 1, "the release scheduler must own one trace stream"
-    text = paths[0].read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = read(paths[0])?
     mut starts: list[str] = []
     mut compile_events: list[str] = []
     mut compile_ids: list[str] = []
     for line in text.split("\n"):
         if line == "":
             continue
-        record = JsonValue.parse(line).map_err((error) => error.message())?
+        record = json_result(JsonValue.parse(line))?
         kind = trace_text(record, "kind")?
         if kind == "begin":
             step = trace_text(record, "function")?
@@ -281,4 +282,4 @@ def candidate_wave_trace(
 
 def trace_text(record: JsonValue, key: str) -> Result[str, str]:
     """Read a required string from the scheduler trace."""
-    return record.require(key).and_then((value) => value.expect_str()).map_err((error) => error.message())
+    return required_text(record, key)

@@ -11,6 +11,7 @@ from case_data import CaseOperation, CaseStatus, ExpectedStatus, array, expected
 from fixture_adapter import metadata, record_value
 from corpus import Corpus
 from execute import RunReport
+from error_text import crumb_result, json_result
 
 
 pub def run_writers(corpus: Corpus, inline_descriptions: JsonValue) -> Result[RunReport, str]:
@@ -61,7 +62,7 @@ def check_writer(identity: str, example: JsonValue, inline_descriptions: JsonVal
     mut source = array(example, "supplied_descriptions")?
     mut mode = DescriptionMode.Reference
     if len(source) == 0:
-        source = field(inline_descriptions, identity)?.expect_array().map_err((e) => e.message())?
+        source = json_result(field(inline_descriptions, identity)?.expect_array())?
         mode = DescriptionMode.Inline
     mut descriptions: list[Description] = []
     for item in source:
@@ -70,8 +71,8 @@ def check_writer(identity: str, example: JsonValue, inline_descriptions: JsonVal
     mut records: list[RowRecord] = []
     for record in array(expected, "records")?:
         records.append(RowRecord(key=hex_bytes(text(record, "selector_hex")?)?, value=record_value(record, source)?))
-    sealed = field(expected, "sealed")?.expect_bool().map_err((e) => e.message())?
-    mut budget = Budget.create(bytes=16777216, elements=1048576, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    encoded = write_rows(descriptions, records, registry, sealed, budget).map_err((e) => e.message())?
+    sealed = json_result(field(expected, "sealed")?.expect_bool())?
+    mut budget = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_rows(descriptions, records, registry, sealed, budget))?
     return Ok(hexlify(encoded) == text(example, "input_hex")?)

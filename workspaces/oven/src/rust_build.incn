@@ -33,6 +33,7 @@ from rust_freshness import extern_paths
 from rust_manifest import RustFacet
 from rust_publisher_inputs import PublisherArchive, PublisherRustInputs
 from rust_registry import registry_selection
+from pub::incan_platform.error_text import io_result
 
 
 pub model BuiltUnit:
@@ -254,7 +255,7 @@ pub def select_executable_link(
     Keep the ordinary invocation for an Apple link whose selected tools cannot be certified, without granting
     permission to reuse that binary.
     """
-    compiler = Path(request.rustc).resolve().map_err((error) => error.message())?
+    compiler = io_result(Path(request.rustc).resolve())?
     mut sysroot = compiler.parent().parent()
     mut native = request.native_compiler
     mut observed: Dict[str, str] = {}
@@ -617,7 +618,7 @@ def runtime_library(name: str) -> bool:
 def admitted_runtime_root(rustc: str, runtime: InstalledRuntime) -> Result[Tuple[str, str], str]:
     """Verify the compiler's runtime and record the root generation used for library lookup."""
     root = Path(runtime.root)
-    selected = Path(rustc).resolve().map_err((error) => error.message())?
+    selected = io_result(Path(rustc).resolve())?
     if selected.0 != root.joinpath("bin/rustc").0:
         return Err(f"Rust compiler {selected.0} differs from its admitted runtime root {runtime.root}")
     stamp = link_input_stamp(root)?

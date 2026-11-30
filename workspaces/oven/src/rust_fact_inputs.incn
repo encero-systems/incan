@@ -6,6 +6,7 @@ from files import make_directory
 from rust_fact_out import OutSource, PreparedOut, resolve_link_out, restore_out
 from rust_fact_selection import FactVariableValue, RecordedRustFact, fact_cfg
 from unit_freshness import fingerprint
+from pub::incan_platform.error_text import io_result
 
 
 pub model PreparedRustInputs:
@@ -47,7 +48,7 @@ def output_destination(source: StagedSource, fact: RecordedRustFact) -> Result[P
     )?
     base = source.root.joinpath(".oven-issued-out")
     make_directory(base)?
-    physical = base.resolve().map_err((error) => error.message())?
+    physical = io_result(base.resolve())?
     if physical.0 != base.0:
         return Err(f"{base.0}: issued OUT_DIR staging crosses a symbolic link")
     return Ok(base.joinpath(name))

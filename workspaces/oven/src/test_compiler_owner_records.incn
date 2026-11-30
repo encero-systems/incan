@@ -3,6 +3,7 @@
 from std.io import BytesIO
 from pub::internal_models.records import RecordKey
 from compiler_owner_records import encode_body_frame, encode_eligibility, read_body_frame, read_eligibility
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_selected_kernel_frames_and_owner_decisions() -> Result[None, str]:
@@ -24,9 +25,9 @@ pub def test_selected_kernel_frames_and_owner_decisions() -> Result[None, str]:
             break
     assert at >= 0
     damaged = BytesIO(b"")
-    damaged.write_bytes(encoded[:at]).map_err((error) => error.message())?
-    damaged.write_bytes(b"kernel-frame-1235").map_err((error) => error.message())?
-    damaged.write_bytes(encoded[at + len(frame):]).map_err((error) => error.message())?
+    io_result(damaged.write_bytes(encoded[:at]))?
+    io_result(damaged.write_bytes(b"kernel-frame-1235"))?
+    io_result(damaged.write_bytes(encoded[at + len(frame):]))?
     assert read_body_frame(key, "checking", damaged.getvalue()).is_err()
     eligible = RecordKey(family="eligibility", identity=key.identity, identity_profile=key.identity_profile,
         origin=key.origin, facet="one", context="checker-record")

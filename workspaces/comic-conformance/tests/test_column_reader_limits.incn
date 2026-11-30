@@ -13,36 +13,33 @@ from std.primitives.crumb.encoding_buffer import EncodingBuffer
 from std.primitives.crumb.types import AbsentPolicy, ScalarKind, TypeNode
 from std.primitives.crumb.values import IntegerValue, Value
 from encoding_test_support import backing
+from error_text import column_result, crumb_result
 
 
 def test_expanded_runs_charge_payload_storage() -> Result[None, str]:
     """One stored kilobyte repeated 256 times must not bypass a 64 KiB decoded-byte allowance."""
-    mut setup = Budget.create(bytes=16777216, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = TypeNode.Scalar(ScalarKind.Binary)
     payload: bytes = [1u8 for _ in range(1024)]
-    single = write_block(
-        node,
-        AbsentPolicy.Required,
-        [Value.Binary(payload)],
-        BlockEncoding.Runs,
-        None,
-        dictionary,
-        setup,
-    ).map_err((e) => e.message())?
-    repeated = write_block(
-        node,
-        AbsentPolicy.Required,
-        [Value.Binary(payload) for _ in range(256)],
-        BlockEncoding.Runs,
-        None,
-        dictionary,
-        setup,
-    ).map_err((e) => e.message())?
-    mut enough = Budget.create(bytes=65536, elements=1048576, depth=64).map_err((e) => e.message())?
-    read_block(node, AbsentPolicy.Required, 1, backing(single)?, 0, None, dictionary, enough).map_err((e) => e.message())?
-    mut limited = Budget.create(bytes=65536, elements=1048576, depth=64).map_err((e) => e.message())?
+    single = crumb_result(
+        write_block(node, AbsentPolicy.Required, [Value.Binary(payload)], BlockEncoding.Runs, None, dictionary, setup),
+    )?
+    repeated = crumb_result(
+        write_block(
+            node,
+            AbsentPolicy.Required,
+            [Value.Binary(payload) for _ in range(256)],
+            BlockEncoding.Runs,
+            None,
+            dictionary,
+            setup,
+        ),
+    )?
+    mut enough = crumb_result(Budget.create(bytes=65536, elements=1048576, depth=64))?
+    column_result(read_block(node, AbsentPolicy.Required, 1, backing(single)?, 0, None, dictionary, enough))?
+    mut limited = crumb_result(Budget.create(bytes=65536, elements=1048576, depth=64))?
     match read_block(node, AbsentPolicy.Required, 256, backing(repeated)?, 0, None, dictionary, limited):
         Ok(_) => return Err("expanded repeated payload escaped byte accounting")
         Err(error) =>
@@ -55,16 +52,16 @@ def test_expanded_runs_charge_payload_storage() -> Result[None, str]:
 
 def test_dictionary_lookup_starts_at_its_restart() -> Result[None, str]:
     """Code 299 remains accessible under a budget too small to reconstruct 300 earlier keys."""
-    mut setup = Budget.create(bytes=16777216, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = TypeNode.Scalar(ScalarKind.I16)
     values = [Value.Integer(IntegerValue.Signed(index.wrapping_resize[i128]())) for index in range(300)]
-    built = build_keys(node, values, dictionary, setup).map_err((e) => e.message())?
-    encoded = encode_keys(node, built, dictionary, setup).map_err((e) => e.message())?
-    keys = read_keys(node, backing(encoded)?, 0, dictionary, setup).map_err((e) => e.message())?
-    mut selected = Budget.create(bytes=4096, elements=4096, depth=64).map_err((e) => e.message())?
-    match key_at(keys, 299, dictionary, selected).map_err((e) => e.message())?:
+    built = crumb_result(build_keys(node, values, dictionary, setup))?
+    encoded = crumb_result(encode_keys(node, built, dictionary, setup))?
+    keys = column_result(read_keys(node, backing(encoded)?, 0, dictionary, setup))?
+    mut selected = crumb_result(Budget.create(bytes=4096, elements=4096, depth=64))?
+    match column_result(key_at(keys, 299, dictionary, selected))?:
         Value.Integer(number) =>
             assert number == IntegerValue.Signed(299i128)
         _ => return Err("numeric dictionary lookup lost its type")
@@ -73,21 +70,21 @@ def test_dictionary_lookup_starts_at_its_restart() -> Result[None, str]:
 
 def test_reconstructed_prefix_keys_consume_bytes() -> Result[None, str]:
     """A small encoded suffix does not make its long reconstructed key free."""
-    mut setup = Budget.create(bytes=16777216, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = TypeNode.Scalar(ScalarKind.Binary)
     mut values: list[Value] = []
     for index in range(16):
         prefix: bytes = [1u8 for _ in range(4096)]
         mut raw = EncodingBuffer.create()
-        raw.append(prefix, setup).map_err((e) => e.message())?
-        raw.octet(index, setup).map_err((e) => e.message())?
-        values.append(Value.Binary(raw.finish(setup).map_err((e) => e.message())?))
-    built = build_keys(node, values, dictionary, setup).map_err((e) => e.message())?
-    encoded = encode_keys(node, built, dictionary, setup).map_err((e) => e.message())?
+        crumb_result(raw.append(prefix, setup))?
+        crumb_result(raw.octet(index, setup))?
+        values.append(Value.Binary(crumb_result(raw.finish(setup))?))
+    built = crumb_result(build_keys(node, values, dictionary, setup))?
+    encoded = crumb_result(encode_keys(node, built, dictionary, setup))?
     assert len(encoded) < 8192
-    mut limited = Budget.create(bytes=65536, elements=1048576, depth=64).map_err((e) => e.message())?
+    mut limited = crumb_result(Budget.create(bytes=65536, elements=1048576, depth=64))?
     match read_keys(node, backing(encoded)?, 0, dictionary, limited):
         Ok(_) => return Err("reconstructed dictionary bytes escaped accounting")
         Err(error) =>

@@ -42,6 +42,7 @@ from compiler_namespace_products import (
     projection_value,
 )
 from unit import UnitDescription
+from pub::incan_platform.error_text import io_result
 
 # Where a closed member product's record scalar inputs, as Lowering writes them, carry its body's source file and
 # checked witness.
@@ -325,8 +326,8 @@ pub class PreparedBodyRecordSource with RecordSource:
         marker: str = CHECKED_MEMBER_INSTANCE
         owner = last[len(marker):]
         # The existing scalar inputs carry the body source path and its checked witness.
-        root = Path(unit.project_root).resolve().map_err((error) => error.message())?.0 + "/"
-        file = Path(inputs[SOURCE_FILE_INPUT]).resolve().map_err((error) => error.message())?.0
+        root = io_result(Path(unit.project_root).resolve())?.0 + "/"
+        file = io_result(Path(inputs[SOURCE_FILE_INPUT]).resolve())?.0
         if not file.startswith(root):
             return Err("closed member product names a source outside the selected project")
         module = file[len(root):]

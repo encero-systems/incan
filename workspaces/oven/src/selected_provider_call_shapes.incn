@@ -9,6 +9,7 @@ from compiler_captured_sources import source_origin
 from compiler_graph_records import decode_record_key
 from provider_call_shapes import provider_call_shape_digest, read_provider_call_shapes
 from unit import UnitDescription
+from pub::incan_platform.error_text import store_result
 
 pub const PROVIDER_CALL_SHAPE_FAMILY: str = "provider-call-shape"
 
@@ -85,7 +86,7 @@ pub def stage_provider_call_shapes(
     captured = set([module for module in modules.values()])
     prefix = f"{PROVIDER_CALL_SHAPE_FAMILY}\t{IDENTITY_PROFILE}\t{origin}\t"
     mut changed: list[RecordKey] = []
-    for previous in keys_with_prefix(selected, prefix).map_err((error) => error.message())?:
+    for previous in store_result(keys_with_prefix(selected, prefix))?:
         if previous in shapes.values:
             continue
         witnessed = decode_record_key(previous).map_err(
@@ -109,7 +110,7 @@ pub def stage_provider_call_shapes(
         changed.append(key)
     for slot in shapes.values.keys():
         shape = shapes.values[slot]
-        if get(selected, slot).map_err((error) => error.message())? != Some(shape.digest):
+        if store_result(get(selected, slot))? != Some(shape.digest):
             stage_put(prepared, slot, shape.digest)
             changed.append(shape.key)
     return Ok(changed)

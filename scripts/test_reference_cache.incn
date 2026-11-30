@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import git
+from check_support import git, io_result, make_directory, read, required_text
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from release_support import FAMILIES
 
@@ -64,12 +64,12 @@ def test_the_key_is_every_input_that_decides_an_outcome() -> Result[None, str]:
 
 def test_the_key_ignores_contract_files_that_decide_no_outcome() -> Result[None, str]:
     """The Oven test inventory and the PASS baseline live beside the fixtures but change no census outcome."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     toolchain = root.joinpath("toolchain")
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain)?
     for name in ["incan", "incan-lsp", "toolchain.json"]:
-        toolchain.joinpath(name).write_text(name, "utf-8", "strict", None).map_err((error) => error.message())?
+        io_result(toolchain.joinpath(name).write_text(name, "utf-8", "strict", None))?
     source = root.joinpath("source")
     for relative in [
         "workspaces/contracts/fixtures/behavior/a/a.incn",
@@ -95,27 +95,27 @@ def test_the_key_ignores_contract_files_that_decide_no_outcome() -> Result[None,
 
 def test_only_a_finished_census_is_stored_once_and_read_back_with_its_origin() -> Result[None, str]:
     """An unfinished census is refused; the first finished one is kept, whole, and names the release that measured it."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = reference_cache_root(temporary.path())
     assert root.0 == temporary.path().joinpath("cache/release-reference").0
     origin = CensusOrigin(release="release-C13", source_sha=SHA, census="installed")
     unfinished = temporary.path().joinpath("unfinished.log")
-    unfinished.write_text(COMPLETE_LOG.replace("total: 7 passed, 1 failed, 0 pending\n", ""), "utf-8", "strict", None).map_err(
-        (error) => error.message(),
+    io_result(
+        unfinished.write_text(COMPLETE_LOG.replace("total: 7 passed, 1 failed, 0 pending\n", ""), "utf-8", "strict", None),
     )?
     match store_census(root, inputs(), unfinished, origin):
         Ok(_) => return Err("a census without its final total was stored")
         Err(_) => pass
     assert stored_census(root, inputs())? is None
     finished = temporary.path().joinpath("finished.log")
-    finished.write_text(COMPLETE_LOG, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(finished.write_text(COMPLETE_LOG, "utf-8", "strict", None))?
     assert store_census(root, inputs(), finished, origin)?
     later = CensusOrigin(release="release-C14", source_sha=SHA, census="reference")
     assert not store_census(root, inputs(), finished, later)?
     match stored_census(root, inputs())?:
         None => return Err("the stored census was not found")
         Some((log, found)) =>
-            assert log.read_text("utf-8", "strict").map_err((error) => error.message())? == COMPLETE_LOG
+            assert read(log)? == COMPLETE_LOG
             assert found.release == "release-C13"
             assert found.source_sha == SHA
             assert found.census == "installed"
@@ -130,16 +130,16 @@ def test_a_reused_census_names_the_release_it_came_from() -> Result[None, str]:
     origin = CensusOrigin(release="release-C13", source_sha=SHA, census="installed")
     assert origin.hit_row() == f"reference-cache-hit/release-C13/{SHA}"
     document = origin.json()
-    assert document.require("release").and_then((value) => value.expect_str()).map_err((error) => error.message())? == "release-C13"
-    assert document.require("census").and_then((value) => value.expect_str()).map_err((error) => error.message())? == "installed"
+    assert required_text(document, "release")? == "release-C13"
+    assert required_text(document, "census")? == "installed"
     return Ok(None)
 
 
 def write(root: Path, relative: str, text: str) -> Result[None, str]:
     """Write one file below `root`, creating its directories."""
     path = root.joinpath(relative)
-    path.parent().mkdir(true, true).map_err((error) => error.message())?
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    make_directory(path.parent())?
+    return io_result(path.write_text(text, "utf-8", "strict", None))
 
 
 def commit(root: Path) -> Result[None, str]:

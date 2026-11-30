@@ -2,11 +2,13 @@
 
 from rust::std::process import Command
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from graph_cache import output_text
 from graph_coverage import coverage_facts
 from graph_queries import nested, text
 from unit_freshness import fingerprint
+from error_text import json_result
+from files import parse_json
 
 # Where each count and the path sit in a numstat line `ADDED\tREMOVED\tPATH`.
 const ADDED_COLUMN: int = 0
@@ -164,4 +166,4 @@ def file_observation(
 
 def line_count(value: str) -> Result[int, str]:
     """Require git's numeric line count; binary counts are handled before this conversion."""
-    return parse(value).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return json_result(parse_json(value)?.expect_int())

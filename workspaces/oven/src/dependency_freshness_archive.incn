@@ -8,6 +8,7 @@ from freshness_fixtures import write
 from home_paths import TOOLCHAIN
 from rust_target import decoded
 from toolchain_archive import admit_archive_member, require_rust_components, stage_loaves
+from pub::incan_platform.error_text import io_result
 
 
 pub def verify_archive_members(scratch: Path) -> Result[None, str]:
@@ -60,7 +61,7 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
         else:
             assert "archive toolchain archive-member-probe does not match" in message, message
         assert read(prior)? == "unchanged"
-        for entry in home.joinpath("toolchains").iterdir().map_err((error) => error.message())?:
+        for entry in io_result(home.joinpath("toolchains").iterdir())?:
             assert not entry.name().startswith(".install-"), entry.0
     verify_staged_loaf_artifacts(scratch)?
     verify_rust_prerequisites(scratch)?

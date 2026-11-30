@@ -9,6 +9,7 @@ from observation import file_digest, trace
 from rust_freshness import dependency_inputs
 from rust_link_plan import LinkInvocation, verify_link_reads
 from rust_target import decoded
+from pub::incan_platform.error_text import io_result
 
 
 pub def compile_link_object(invocation: LinkInvocation) -> Result[ArchiveObject, str]:
@@ -47,7 +48,7 @@ def require_output(path: Path) -> Result[Path, str]:
     """Use only the actual completed regular file at the assigned physical output path."""
     if path.is_symlink() or not path.is_file():
         return Err(f"{path.0}: required native compiler output is not a regular file")
-    resolved = path.resolve().map_err((error) => error.message())?
+    resolved = io_result(path.resolve())?
     if path.0 != resolved.0:
         return Err(f"{path.0}: native compiler output crossed a symbolic link")
     return Ok(resolved)

@@ -42,6 +42,7 @@ from rust_build import (
     selected_toolchain,
     toolchain_libraries,
 )
+from pub::incan_platform.error_text import io_result
 
 
 pub def compile_binary(
@@ -78,16 +79,14 @@ pub def compile_binary(
         arguments = arguments + runpath_arguments(selected)
     dependencies = directory.joinpath(f"{output_name}.d")
     # The output guard serializes the dependency scan and both views across producer keys and Bakeries.
-    placement = binary.lock_exclusive().map_err((error) => error.message())?
+    placement = io_result(binary.lock_exclusive())?
     link = select_executable_link(request, environment, libraries)?
     store = rust_store()?
     unit_name = rust_unit_name("binary", output_name, "")
     mut discovery_scratch: Option[TemporaryDirectory] = None
     mut proposed = dependencies
     if link.refusal == "" and not dependencies.is_file():
-        prior = TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)).map_err(
-            (error) => error.message(),
-        )?
+        prior = io_result(TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)))?
         proposed = prior.path().joinpath(f"prior-{dependencies.name()}")
         view_prior_evidence(store, unit_name, prior.path(), proposed, Some(output_name))?
         discovery_scratch = Some(prior)
@@ -100,9 +99,7 @@ pub def compile_binary(
     # Discover into a private file. Failed emits leave the selected binary and its published scan in place.
     discovery = match discovery_scratch:
         Some(prior) => prior
-        None => TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)).map_err(
-            (error) => error.message(),
-        )?
+        None => io_result(TemporaryDirectory.try_new_with(".rust-dependencies-", "", Some(directory)))?
     discovered_dependencies = discovery.path().joinpath(dependencies.name())
     discovered = dependency_arguments(arguments, discovered_dependencies)
     trace_boundary(f"rust-binary.{output_name}.scan")
@@ -245,23 +242,23 @@ def binary_directory(output: Path, libraries: Option[ToolchainLibraries]) -> Res
         if let Some(runtime) = selected.admitted_runtime:
             placement = fingerprint([runtime.digest, runtime.root, runtime.install_scope, selected.runtime_stamp])?
             root = output.joinpath("runtime-views").joinpath(placement)
-            root.mkdir(true, true).map_err((error) => error.message())?
+            io_result(root.mkdir(true, true))?
             bind_binary_sysroot(root, runtime.root)?
     directory = root.joinpath("bin")
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    io_result(directory.mkdir(true, true))?
     return Ok(directory)
 
 
 def bind_binary_sysroot(view: Path, root: str) -> Result[None, str]:
     """Bind this physical view once, leaving earlier compiler generations and their readers in place."""
     alias = view.joinpath("sysroot")
-    binding = alias.lock_exclusive().map_err((error) => error.message())?
+    binding = io_result(alias.lock_exclusive())?
     if alias.is_symlink():
-        pinned = alias.resolve().map_err((error) => error.message())?
+        pinned = io_result(alias.resolve())?
         if pinned.0 == root:
             return Ok(None)
-    elif not alias.try_exists().map_err((error) => error.message())?:
-        return alias.symlink_to(Path(root)).map_err((error) => error.message())
+    elif not io_result(alias.try_exists())?:
+        return io_result(alias.symlink_to(Path(root)))
     return Err(f"{alias.0}: existing Rust runtime view differs from {root}")
 
 
@@ -348,8 +345,8 @@ pub def binary_environment(
             None => load_toolchain()?
         pinned_rustc = rust_compiler(toolchain)
         if rustc != pinned_rustc:
-            invoked = Path(rustc).resolve().map_err((error) => error.message())?
-            pinned = Path(pinned_rustc).resolve().map_err((error) => error.message())?
+            invoked = io_result(Path(rustc).resolve())?
+            pinned = io_result(Path(pinned_rustc).resolve())?
             if invoked.0 != pinned.0:
                 return Err(f"{binary.name} declares toolchain access but does not use the pinned Rust compiler: {rustc}")
         _ = declared_libraries(binary.access, toolchain)?

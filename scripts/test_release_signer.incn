@@ -3,7 +3,7 @@
 from std.encoding.base64 import b64encode
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from check_support import repository_root
+from check_support import io_result, make_directory, read, repository_root, write
 from release_signer import (
     BUNDLE_SUFFIX,
     CARRIED_TRUST,
@@ -25,10 +25,8 @@ def checkout(root: Path, signer: str) -> Result[tuple[Path, Path], str]:
     source = root.joinpath("source")
     toolchain = root.joinpath("toolchain")
     for directory in [source.joinpath("scripts"), source.joinpath(STAMP_MODULE).parent(), toolchain]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
-    committed = repository_root()?.joinpath(STAMP_MODULE).read_text("utf-8", "strict").map_err(
-        (error) => error.message(),
-    )?
+        make_directory(directory)?
+    committed = read(repository_root()?.joinpath(STAMP_MODULE))?
     put(source.joinpath(STAMP_MODULE), committed)?
     put(source.joinpath(RELEASE_SIGNER), signer)?
     return Ok((source, toolchain))
@@ -36,7 +34,7 @@ def checkout(root: Path, signer: str) -> Result[tuple[Path, Path], str]:
 
 def put(path: Path, content: str) -> Result[None, str]:
     """Write one text file."""
-    return path.write_text(content, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, content)
 
 
 def signer_text(root: str) -> str:
@@ -48,7 +46,7 @@ def signer_text(root: str) -> str:
 def bundle_of(root: Path) -> Result[Path, str]:
     """A packed bundle directory holding one stand-in file per signed asset."""
     bundle = root.joinpath("bundle")
-    bundle.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(bundle)?
     for asset in SIGNED_ASSETS:
         put(bundle.joinpath(asset), f"stand-in for {asset}\n")?
     return Ok(bundle)
@@ -72,11 +70,11 @@ def test_a_local_qualification_never_stamps_whatever_the_slot_holds() -> Result[
     Signing is keyless from the release workflow, so any run but its packing invocation is unstamped: with a filled
     slot, the stamp module and the candidate toolchain stay as they were.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     source, toolchain = checkout(scratch.path(), signer_text("{\"mediaType\":\"fixture\"}"))?
-    before = source.joinpath(STAMP_MODULE).read_text("utf-8", "strict").map_err((error) => error.message())?
+    before = read(source.joinpath(STAMP_MODULE))?
     assert not stamp_release_signer(source, toolchain, false)?
-    assert source.joinpath(STAMP_MODULE).read_text("utf-8", "strict").map_err((error) => error.message())? == before
+    assert read(source.joinpath(STAMP_MODULE))? == before
     assert not toolchain.joinpath(CARRIED_TRUST).is_file()
     return Ok(None)
 
@@ -86,17 +84,17 @@ def test_the_packing_invocation_stamps_the_program_and_carries_the_file_into_the
     1. The stamp module the shipped `incan` is built from carries the signer file, whole, in base64.
     2. The candidate toolchain carries the same file, which `toolchain pack` ships.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     signer = signer_text("{\"mediaType\":\"fixture\"}")
     source, toolchain = checkout(scratch.path(), signer)?
     assert stamp_release_signer(source, toolchain, true)?
     # 1. The program's signer is the file, byte for byte.
-    module = source.joinpath(STAMP_MODULE).read_text("utf-8", "strict").map_err((error) => error.message())?
+    module = read(source.joinpath(STAMP_MODULE))?
     stamp = "pub const RELEASE_SIGNER: str = \"" + b64encode(signer.encode("utf-8")) + "\"\n"
     assert module.endswith(stamp), module
     assert module.startswith("\"\"\""), module
     # 2. The archive ships what the program verifies with.
-    shipped = toolchain.joinpath(CARRIED_TRUST).read_text("utf-8", "strict").map_err((error) => error.message())?
+    shipped = read(toolchain.joinpath(CARRIED_TRUST))?
     assert shipped == signer
     return Ok(None)
 
@@ -107,31 +105,31 @@ def test_the_verifying_invocation_takes_each_asset_with_its_signature_or_stops()
     2. The prior job's informational Oven observation follows the bundle without becoming a signed release asset.
     3. A bundle the workflow did not sign completely is refused by the missing file's name, and so is a missing asset.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     signed = bundle_of(scratch.path())?
     for asset in SIGNED_ASSETS:
         put(signed.joinpath(asset + BUNDLE_SUFFIX), f"signature of {asset}\n")?
     put(signed.joinpath(INFORMATIONAL_ASSETS[0]), "candidate Oven observation\n")?
     # 1. The stamped program looks for the signature beside the asset it installs.
     release = scratch.path().joinpath("release/bundle")
-    release.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(release)?
     assert adopt_signed_bundle(signed, release)? == len(SIGNED_ASSETS)
     for asset in SIGNED_ASSETS:
-        taken = release.joinpath(asset).read_text("utf-8", "strict").map_err((error) => error.message())?
+        taken = read(release.joinpath(asset))?
         assert taken == f"stand-in for {asset}\n"
         signature = release.joinpath(asset + BUNDLE_SUFFIX)
-        assert signature.read_text("utf-8", "strict").map_err((error) => error.message())? == f"signature of {asset}\n"
+        assert read(signature)? == f"signature of {asset}\n"
     # 2. The observation is evidence, not a release asset that needs a signing identity.
     observation = release.joinpath(INFORMATIONAL_ASSETS[0])
-    assert observation.read_text("utf-8", "strict").map_err((error) => error.message())? == "candidate Oven observation\n"
+    assert read(observation)? == "candidate Oven observation\n"
     # 3. Nothing passes for a signature, and nothing for an asset.
     unsigned = signed.joinpath(SIGNED_ASSETS[1] + BUNDLE_SUFFIX)
-    unsigned.unlink().map_err((error) => error.message())?
+    io_result(unsigned.unlink())?
     match adopt_signed_bundle(signed, release):
         Ok(_) => return Err("a bundle with an unsigned asset was taken")
         Err(reason) =>
             assert reason.endswith(f" has no {SIGNED_ASSETS[1]}{BUNDLE_SUFFIX}"), reason
-    signed.joinpath(SIGNED_ASSETS[0]).unlink().map_err((error) => error.message())?
+    io_result(signed.joinpath(SIGNED_ASSETS[0]).unlink())?
     match adopt_signed_bundle(signed, release):
         Ok(_) => return Err("a bundle without an asset was taken")
         Err(reason) =>
@@ -141,7 +139,7 @@ def test_the_verifying_invocation_takes_each_asset_with_its_signature_or_stops()
 
 def test_a_signer_file_without_its_workflow_slot_or_trusted_root_stops_a_stamped_release() -> Result[None, str]:
     """A file that names no workflow, no issuer or no slot is refused, and an empty slot cannot be stamped."""
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     damaged = "{\"signer\":{\"workflow\":\"\",\"issuer\":\"x\"},\"trusted_root\":null}"
     source, toolchain = checkout(scratch.path(), damaged)?
     assert stamp_release_signer(source, toolchain, true).is_err()
@@ -184,7 +182,7 @@ def test_only_the_signing_job_can_sign_and_it_runs_nothing_the_release_built() -
     3. The job before it packs with `--stamp-signer`, and the job after it verifies with `--verify-installed`.
     """
     path = repository_root()?.joinpath(".github/workflows/release.yml")
-    jobs = jobs_of(path.read_text("utf-8", "strict").map_err((error) => error.message())?)
+    jobs = jobs_of(read(path)?)
     # 1. The token is in one job.
     for name in jobs.keys():
         assert ("id-token: write" in jobs[name]) == (name == "sign"), name

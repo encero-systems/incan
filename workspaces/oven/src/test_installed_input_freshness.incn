@@ -37,6 +37,8 @@ from toolchain import (
 )
 from trace_adapter import count_work, finish_counting
 from unit_publication import published_identity, record_path, record_payload
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 const DRIVER_CAPABILITY_SCHEMA: str = "incan.driver-capabilities/1"
@@ -181,10 +183,8 @@ def retained_runtime_document(alias: str, scope: str, digest: str) -> Document:
 def verify_provider_count_capability(wire: Path, driver: str, digest: str, observation: str) -> Result[None, str]:
     """Admit the original provider compile tally through the existing installation page framing."""
     mut capability = library_local_capability(digest)
-    capability.set("schema", JsonValue.string("incan.driver-capabilities/3")).map_err((error) => error.message())?
-    capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/2")).map_err(
-        (error) => error.message(),
-    )?
+    json_result(capability.set("schema", JsonValue.string("incan.driver-capabilities/3")))?
+    json_result(capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/2")))?
     proof = Document(path=driver, stamp=observation, value=capability)
     page = driver_capability_page(driver, digest, observation, [proof], FIXTURE_REGISTRY)
     encoded = encode_installation(page)?
@@ -192,9 +192,7 @@ def verify_provider_count_capability(wire: Path, driver: str, digest: str, obser
     assert selected.toolchain.select().supports_library_checked_local
     assert selected.toolchain.select().supports_provider_body_count
     assert encode_installation(selected)? == encoded
-    capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/1")).map_err(
-        (error) => error.message(),
-    )?
+    json_result(capability.set("provider_body_count_profile", JsonValue.string("incan.checked-body-counts/1")))?
     check_only = Document(path=driver, stamp=observation, value=capability)
     invalid = driver_capability_page(driver, digest, observation, [check_only], FIXTURE_REGISTRY)
     return expect_capability_refusal(wire, invalid, "a check-only body count profile")
@@ -335,7 +333,7 @@ def verify_legacy_identity_reader(scratch: Path, original: Path) -> Result[None,
     write_installation(target, original, "temporary compiler", "legacy fixture")?
     manifest = target.joinpath("toolchain.json")
     mut description = read_json(manifest)?
-    description.set("supports_plan_module_selection_digest", JsonValue.bool(true)).map_err((error) => error.message())?
+    json_result(description.set("supports_plan_module_selection_digest", JsonValue.bool(true)))?
     write(manifest, json_text(description)?)?
     driver = target.joinpath("driver")
     usage = "if [ \"$#\" = 4 ]; then printf '%s\\n' 'usage: incan-rustc-driver --identity SYSROOT' >&2; exit 1; fi\n"
@@ -414,8 +412,8 @@ def driver_capability_page(
 
 def decode_page_at(path: Path, bytes: bytes) -> Result[Installation, str]:
     """Exercise the same mapped installation decoder as recall."""
-    path.write_bytes(bytes).map_err((error) => error.message())?
-    mapped = path.map_read().map_err((error) => error.message())?
+    io_result(path.write_bytes(bytes))?
+    mapped = io_result(path.map_read())?
     match mapped.view(0, mapped.len()):
         None => return Err("fixture has no whole mapped range")
         Some(view) => return decode_installation(view)
@@ -536,8 +534,8 @@ def verify_installation_page(directory: Path) -> Result[None, str]:
     assert captured.stats == 0 and captured.reads == 0 and captured.hashes == 0, f"captured installation touched frozen inputs: stats={captured.stats} reads={captured.reads} hashes={captured.hashes}"
     encoded = encode_installation(page)?
     fixture = directory.parent().joinpath("installation-page.bin")
-    fixture.write_bytes(encoded).map_err((error) => error.message())?
-    mapped = fixture.map_read().map_err((error) => error.message())?
+    io_result(fixture.write_bytes(encoded))?
+    mapped = io_result(fixture.map_read())?
     match mapped.view(0, mapped.len()):
         None => return Err("fixture has no whole mapped range")
         Some(view) =>
@@ -553,12 +551,12 @@ def verify_installation_page(directory: Path) -> Result[None, str]:
     verify_page_refusals(fixture, encoded)?
     verify_page_vectors(fixture)?
     canonical = payload_path(installation_catalog()?, fingerprint_page(encoded))
-    canonical.chmod(false).map_err((error) => error.message())?
-    canonical.write_bytes(b"damaged page").map_err((error) => error.message())?
+    io_result(canonical.chmod(false))?
+    io_result(canonical.write_bytes(b"damaged page"))?
     match recall_installation(directory):
         Ok(_) => return Err("damaged installation page was silently reused or reproduced")
         Err(_) => pass
-    canonical.write_bytes(encoded).map_err((error) => error.message())?
+    io_result(canonical.write_bytes(encoded))?
     manifest = directory.joinpath("stdlib/primitives/loaf.toml")
     write(manifest, "[project]\nname='primitives'\nversion='2.0.0'\n")?
     write(directory.joinpath("library.rlib"), "changed frozen payload")?
@@ -595,11 +593,11 @@ def fingerprint_page(data: bytes) -> str:
 def verify_page_refusals(path: Path, data: bytes) -> Result[None, str]:
     """Malformed page scalars, versions, truncation and trailing bytes refuse before they can supply facts."""
     extended = BytesIO(b"")
-    extended.write_bytes(data).map_err((error) => error.message())?
-    extended.write_bytes(b"\x00").map_err((error) => error.message())?
+    io_result(extended.write_bytes(data))?
+    io_result(extended.write_bytes(b"\x00"))?
     for bytes in [b"invalid", data[:16], extended.getvalue()]:
-        path.write_bytes(bytes).map_err((error) => error.message())?
-        mapped = path.map_read().map_err((error) => error.message())?
+        io_result(path.write_bytes(bytes))?
+        mapped = io_result(path.map_read())?
         if let Some(view) = mapped.view(0, mapped.len()):
             match decode_installation(view):
                 Ok(_) => return Err("malformed installation page was accepted")
@@ -612,8 +610,8 @@ def verify_page_vectors(path: Path) -> Result[None, str]:
     for values in [[], [""], ["first", "λ", ""], ["embedded\\x00value", ""]]:
         buffer = BytesIO(b"")
         put_texts(buffer, values)?
-        path.write_bytes(buffer.getvalue()).map_err((error) => error.message())?
-        mapped = path.map_read().map_err((error) => error.message())?
+        io_result(path.write_bytes(buffer.getvalue()))?
+        mapped = io_result(path.map_read())?
         match mapped.view(0, mapped.len()):
             None => return Err("vector fixture has no mapped range")
             Some(view) =>
@@ -648,6 +646,6 @@ def verify_installation_check(scratch: Path) -> Result[None, str]:
             assert false, "installation accepted a failed runtime"
         Err(_) => pass
     assert read(calls)? == "xxx"
-    for path in scratch.iterdir().map_err((error) => error.message())?:
+    for path in io_result(scratch.iterdir())?:
         assert not path.name().startswith(".installation-check-")
     return Ok(None)

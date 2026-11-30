@@ -7,6 +7,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from release_helpers import manifest_string, read_json
 from release_support import append_bytes, digest, tree_bytes, tree_digest, write_json
+from check_support import io_result, json_result, make_directory, read, required_text
 
 
 pub model DriverEvidence:
@@ -86,10 +87,10 @@ pub def retain_driver_evidence(
     manifest_member = f"driver-units/{qualification.identity}/manifest.json"
     manifest = output.joinpath(manifest_member)
     directory = manifest.parent()
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(directory)?
 
     mut units: list[JsonValue] = []
-    for candidate in sorted([entry.0 for entry in target.iterdir().map_err((error) => error.message())?]):
+    for candidate in sorted([entry.0 for entry in io_result(target.iterdir())?]):
         source = Path(candidate)
         if source.is_dir() and source.joinpath("library.d").is_file():
             units.append(retain_library_unit(source, directory)?)
@@ -121,29 +122,24 @@ def retain_library_unit(source: Path, evidence: Path) -> Result[JsonValue, str]:
     portable = source.joinpath("library.portable-inputs")
     if not portable.is_file():
         return Err(f"driver unit has no portable native identity: {source.0}")
-    graphs = source.glob("*.incngraph").map_err((error) => error.message())?
-    publications = source.glob("*.rlib.oven-unit").map_err((error) => error.message())?
+    graphs = io_result(source.glob("*.incngraph"))?
+    publications = io_result(source.glob("*.rlib.oven-unit"))?
     if len(graphs) != 1 or len(publications) != 1:
         return Err(f"driver unit evidence is ambiguous: {source.0}")
 
-    native_identity = portable.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n")[0]
+    native_identity = read(portable)?.split("\n")[0]
     require_identity(native_identity, source)?
-    publication = JsonValue
-        .parse(publications[0].read_text("utf-8", "strict").map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
-    published_identity = publication
-        .require("unit")
-        .and_then((value) => value.expect_str())
-        .map_err((error) => error.message())?
+    publication = json_result(JsonValue.parse(read(publications[0])?))?
+    published_identity = required_text(publication, "unit")?
     require_identity(published_identity, source)?
     if published_identity != native_identity:
         return Err(f"driver unit's published identity disagrees with its portable proof: {source.0}")
 
     name = graphs[0].stem()
     destination = evidence.joinpath(name)
-    destination.mkdir(true, true).map_err((error) => error.message())?
-    _ = dependencies.copy(destination.joinpath("library.d"), true, true).map_err((error) => error.message())?
-    _ = portable.copy(destination.joinpath("library.portable-inputs"), true, true).map_err((error) => error.message())?
+    make_directory(destination)?
+    _ = io_result(dependencies.copy(destination.joinpath("library.d"), true, true))?
+    _ = io_result(portable.copy(destination.joinpath("library.portable-inputs"), true, true))?
     return Ok(
         JsonValue.object(
             {"unit": JsonValue.string(name), "native_identity": JsonValue.string(native_identity), "published_identity": JsonValue.string(
@@ -168,7 +164,7 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, st
     """Retain the selected executable's scan and verify both of its placed payloads."""
     scan = dependency_scan(binary)
     binary_digest = digest(binary)?
-    scan_bytes = scan.read_bytes().map_err((error) => error.message())?
+    scan_bytes = io_result(scan.read_bytes())?
     scan_digest = hexlify(sha256.digest(scan_bytes))
     mut identity = JsonValue.null()
     mut refusal = JsonValue.string("builder did not record a binary unit identity")
@@ -176,9 +172,9 @@ def retain_binary_evidence(binary: Path, evidence: Path) -> Result[JsonValue, st
         identity = JsonValue.string(selected)
         refusal = JsonValue.null()
     destination = evidence.joinpath("binary")
-    destination.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(destination)?
     scan_name = f"{binary.name()}.d"
-    destination.joinpath(scan_name).write_bytes(scan_bytes).map_err((error) => error.message())?
+    io_result(destination.joinpath(scan_name).write_bytes(scan_bytes))?
     return Ok(
         JsonValue.object(
             {
@@ -214,25 +210,25 @@ def publication_exists(record: Path) -> Result[bool, str]:
     """Detect a record even when a symbolic link is dangling, and keep host errors distinct from absence."""
     if record.is_symlink():
         return Ok(true)
-    return record.try_exists().map_err((error) => error.message())
+    return io_result(record.try_exists())
 
 
 def recorded_binary_unit(record: Path, expected_digest: str) -> Result[str, str]:
     """Read one ordinary Oven publication and require its exact payload digest."""
     if record.is_symlink() or not record.is_file():
         return Err(f"driver binary unit record must be a regular file: {record.0}")
-    text = record.read_text("utf-8", "strict").map_err((error) => error.message())?
-    document = JsonValue.parse(text).map_err((error) => error.message())?
-    schema = document.require("schema").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    text = read(record)?
+    document = json_result(JsonValue.parse(text))?
+    schema = required_text(document, "schema")?
     if schema != "incan.oven.unit-publication/1":
         return Err(f"unsupported driver binary unit record: {record.0}")
-    payload = document.require("payload").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    payload = required_text(document, "payload")?
     if payload != expected_digest:
         return Err(f"driver binary unit payload digest disagrees: {record.0}")
-    refusal = document.require("refusal").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    refusal = required_text(document, "refusal")?
     if refusal != "":
         return Err(f"driver binary unit record was refused: {record.0}")
-    identity = document.require("unit").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    identity = required_text(document, "unit")?
     require_identity(identity, record)?
     return Ok(identity)
 

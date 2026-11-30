@@ -26,11 +26,12 @@ from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_wire import Refusal, zero_id
 from features import FeatureRequest
-from files import write
-from json_fields import required_items, required_text
+from files import parse_json, write
+from json_fields import required_int, required_items, required_text
 from scratch import scratch_directory
 from store_path_conversion import store_path
 from unit import describe
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_contract_rechecks_its_callers() -> Result[None, str]:
@@ -42,7 +43,7 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     main = project.joinpath("main.incn")
     write(main, caller_source("println(str(first(box)))"))?
     callee = project.joinpath("scale.incn")
@@ -78,7 +79,7 @@ def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee:
     A resident engine and compiler keep tracing into the directory of the run that started them, so every run shares
     one directory and each edit is measured by what it added."""
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     run(binary, store, main, observations, "cold")?
     before = counts_of(observations)?
     write(callee, callee_source("return item.value * 1"))?
@@ -93,7 +94,7 @@ def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee:
         return Err("checking opened the frame of a namespace no checked module imports")
 
     mut admission = SnapshotAdmission.for_store(store_path(store))
-    graph = admission.open(HOME_VIEW).map_err((error) => error.message())?
+    graph = store_result(admission.open(HOME_VIEW))?
     expected = check_scale_namespace(graph, main)?
 
     # Prime the callee's interface, then select the same frame while a different caller body is checked.
@@ -140,7 +141,7 @@ def check_scale_namespace(graph: Snapshot, main: Path) -> Result[NamespaceRefere
     module = "scale.incn"
     key = namespace_key(source_origin(unit), module)
     written = encode_record_key(key)?
-    extent = match locate_value(graph, written).map_err((error) => error.message())?:
+    extent = match store_result(locate_value(graph, written))?:
         Some(value) => value
         None => return Err("the selected callee namespace has no current frame")
     selected = match reusable_evaluation(graph, key, CHECKER_PROFILE)?:
@@ -253,7 +254,7 @@ def require_prime_native(
     fresh: list[JsonValue], main: Path, output: str, route: str, clock: str,
 ) -> Result[None, str]:
     """Require the actual scale header and installed interface under the one completed frontend activation."""
-    source = main.absolute().map_err((error) => error.message())?
+    source = io_result(main.absolute())?
     mut parents: Dict[str, str] = {}
     mut closed: Dict[str, int] = {}
     mut units: list[str] = []
@@ -348,12 +349,12 @@ def trace_row_key(row: JsonValue) -> str:
 def reason_value(row: JsonValue, prefix: str) -> Result[JsonValue, str]:
     """Parse the compact JSON after the exact existing reason prefix."""
     detail = required_text(row, "key")?
-    return parse(detail[len(prefix):]).map_err((error) => error.message())
+    return parse_json(detail[len(prefix):])
 
 
 def integer_field(row: JsonValue, key: str) -> Result[int, str]:
     """Read one required numeric witness without JSON coercion."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def driver_operations(rows: list[JsonValue], operation: str, key: str, clock: str) -> int:
@@ -429,7 +430,7 @@ def run(
     parts = output.split("\n")
     if len(parts) != 3 or parts[1] != "3" or parts[2] != "":
         return Err(f"{name} did not return one proof and the exact application output")
-    proof = parse(parts[0]).map_err((error) => error.message())?
+    proof = parse_json(parts[0])?
     return Ok(Some(proof))
 
 

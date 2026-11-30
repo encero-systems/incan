@@ -5,7 +5,18 @@ from rust::std::mem import take
 from std.fs import Path
 from std.hash import Sha256Hasher, sha256
 from std.json import JsonValue
-from files import items, json_text, make_directory, optional_text, parse_json, required, required_text, remove, write
+from files import (
+    items,
+    json_text,
+    make_directory,
+    optional_text,
+    parse_json,
+    required,
+    required_text,
+    remove,
+    write,
+    io_result,
+)
 from run import invoke_to_file
 
 static sequence: int = 0
@@ -113,11 +124,11 @@ pub def check_reader(project: Path) -> Result[None, str]:
 
 def read_document(path: Path, format: str) -> Result[GraphDocument, str]:
     """Feed bounded byte chunks so a UTF-8 scalar split across reads is decoded only with its complete record."""
-    file = path.open("rb").map_err((error) => error.message())?
+    file = io_result(path.open("rb"))?
     mut reader = GraphReader.new(array=format == "json")
     reader.begin()
     while true:
-        chunk = file.read_bytes(65536).map_err((error) => error.message())?
+        chunk = io_result(file.read_bytes(65536))?
         if len(chunk) == 0:
             return reader.finish()
         reader.feed(chunk)?

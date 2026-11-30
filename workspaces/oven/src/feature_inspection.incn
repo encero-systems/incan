@@ -10,6 +10,7 @@ from cli_help import refused_option, render
 from features import FeatureRequest, resolve_features
 from intake import LocalProject, intake
 from unit import project_root_of
+from error_text import intake_result, json_result
 
 pub const FEATURES_USAGE: str = "oven inspect features [PATH] [--format text|json] [--features A,B] [--no-default-features] [--all-features]"
 
@@ -60,7 +61,7 @@ pub def parse_features(arguments: list[str]) -> Result[FeatureInspection, str]:
 pub def inspect_features(selected: FeatureInspection) -> Result[i32, str]:
     """Resolve the selection's closure and print each reached package's active features and why."""
     root = selected_root(selected.path)?
-    graph = intake(root).map_err((error) => error.message())?
+    graph = intake_result(intake(root))?
     canonical = root.resolve().map_err((error) => f"{root.0}: {error.message()}")?
     active = resolve_features(graph, canonical.0, selected.request)?
     mut packages: list[JsonValue] = []
@@ -80,7 +81,7 @@ pub def inspect_features(selected: FeatureInspection) -> Result[i32, str]:
         document = JsonValue.object(
             {"schema_version": JsonValue.int(1), "packages": JsonValue.array(packages), "edges": JsonValue.array(edges)},
         )
-        println(document.to_pretty_json().map_err((error) => error.message())?)
+        println(json_result(document.to_pretty_json())?)
         return Ok(0)
     for edge in active.edges:
         requester = name_of(graph.projects, edge.requester_root)

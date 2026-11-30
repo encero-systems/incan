@@ -9,6 +9,7 @@ from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import IntegerValue, Value, ValueField
 from std.primitives.views import MappedView
 from encoding_test_support import description, member, backing, encoded, admitted, require_view
+from error_text import binary_result, crumb_result
 
 
 def retained_field() -> Result[MappedView, str]:
@@ -22,8 +23,8 @@ def retained_field() -> Result[MappedView, str]:
     )
     record = RowRecord(key=b"record\x00", value=Value.Record([value]))
     rows = admitted(encoded([declared], [record], true)?)?
-    mut budget = Budget.create(bytes=64, elements=64, depth=16).map_err((e) => e.message())?
-    view = rows.field_view(0, b"field1", budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=64, elements=64, depth=16))?
+    view = binary_result(rows.field_view(0, b"field1", budget))?
     return require_view(view)
 
 
@@ -50,13 +51,13 @@ def test_selected_field_does_not_decode_large_neighbor() -> Result[None, str]:
         ),
     ]
     rows = admitted(encoded([declared], [RowRecord(key=b"record\x00", value=Value.Record(values))], false)?)?
-    mut tiny = Budget.create(bytes=128, elements=64, depth=16).map_err((e) => e.message())?
-    selected = rows.read_field(0, b"field1", tiny).map_err((e) => e.message())?
+    mut tiny = crumb_result(Budget.create(bytes=128, elements=64, depth=16))?
+    selected = binary_result(rows.read_field(0, b"field1", tiny))?
     match selected:
         Value.Integer(value) =>
             assert value == IntegerValue.Signed(7i128)
         _ => return Err("selected value type changed")
-    mut full = Budget.create(bytes=128, elements=64, depth=16).map_err((e) => e.message())?
+    mut full = crumb_result(Budget.create(bytes=128, elements=64, depth=16))?
     match rows.read_record(0, full):
         Ok(_) => return Err("full record bypassed the materialization budget")
         Err(error) =>
@@ -69,9 +70,9 @@ def test_absence_unknown_field_and_invalid_record_are_distinct() -> Result[None,
     declared = description(b"record\x00", [member(b"field1", "option<i8>", "none")])
     value = ValueField(identity=b"field1", canonical=true, absent=AbsentPolicy.NoneValue, value=Value.NoneValue)
     rows = admitted(encoded([declared], [RowRecord(key=b"record\x00", value=Value.Record([value]))], false)?)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
-    assert rows.field_view(0, b"field1", budget).map_err((e) => e.message())?.is_none()
-    result = rows.read_field(0, b"field1", budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
+    assert binary_result(rows.field_view(0, b"field1", budget))?.is_none()
+    result = binary_result(rows.read_field(0, b"field1", budget))?
     match result:
         Value.NoneValue => pass
         _ => return Err("declared absence was changed")
@@ -92,17 +93,17 @@ def test_stream_prefix_is_explicit_and_preserves_next_envelope() -> Result[None,
     first = b"CRMB\x01\x01\x00\x02\x00\x00"
     joined: bytes = [first[index % len(first)] for index in range(len(first) * 2)]
     view = backing(joined)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     match read_rows(view, [], registry, false, budget):
         Ok(_) => return Err("single envelope accepted trailing data")
         Err(error) =>
             assert error.kind == BinaryFailure.TrailingBytes
-    rows, consumed = read_prefix(view, [], registry, false, budget).map_err((e) => e.message())?
+    rows, consumed = binary_result(read_prefix(view, [], registry, false, budget))?
     assert rows.len() == 0
     assert consumed == len(first)
     remainder = require_view(view.slice(consumed, view.len() - consumed))?
-    second = read_rows(remainder, [], registry, false, budget).map_err((e) => e.message())?
+    second = binary_result(read_rows(remainder, [], registry, false, budget))?
     assert second.len() == 0
     return Ok(None)
 
@@ -122,8 +123,8 @@ def test_bad_unselected_cell_prevents_any_set() -> Result[None, str]:
     original = encoded([declared], [RowRecord(key=b"record\x00", value=Value.Record(values))], false)?
     mut corrupt: list[u8] = [byte.saturating_resize[u8]() for byte in original]
     corrupt[len(corrupt) - 1] = 2u8
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     match read_rows(backing(corrupt)?, [], registry, false, budget):
         Ok(_) => return Err("invalid unselected field exposed a set")
         Err(error) =>
@@ -167,10 +168,10 @@ def test_bitmap_rank_across_bytes_with_interleaved_required_fields() -> Result[N
                 members.append(member(identities[index], "option<i8>", "none"))
     declared = description(b"record\x00", [members[index] for index in range(len(members) - 1, -1, -1)])
     rows = admitted(encoded([declared], [RowRecord(key=b"record\x00", value=Value.Record(values))], false)?)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     for index in range(len(identities)):
         required = index == 4 or index == 9
-        view = rows.field_view(0, identities[index], budget).map_err((e) => e.message())?
+        view = binary_result(rows.field_view(0, identities[index], budget))?
         if required or index % 2 == 0:
             cell = require_view(view)?
             assert cell.len() == 1

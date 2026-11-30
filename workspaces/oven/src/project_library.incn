@@ -11,6 +11,8 @@ from intake import read_project
 from observation import entered, skipped_directory
 from publication import publish
 from unit import UnitDescription, UnitLoaf, project_root_of
+from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 # The suffix that names a project's shared library, as package and dependency key, after the project's package.
 pub const LIBRARY_SUFFIX: str = "_project_library"
@@ -66,7 +68,7 @@ pub def planned_program(
         root = Path(unit.project_root)
         if not root.joinpath("loaf.toml").is_file():
             return Ok(unit)
-        project = read_project(root, unit.manifests).map_err((error) => error.message())?
+        project = intake_result(read_project(root, unit.manifests))?
         scripts = [path for path in project.intent.scripts.values()]
         if not selects_shared_executable(root, unit.source, scripts):
             return Ok(unit)
@@ -148,7 +150,7 @@ def library_root(unit: UnitDescription, key: str) -> Result[Path, str]:
         return Ok(root)
     make_directory(directory)?
     # Concurrent cold programs can share this directory in the same engine process.
-    generation = directory.joinpath("generate").lock_exclusive().map_err((error) => error.message())?
+    generation = io_result(directory.joinpath("generate").lock_exclusive())?
     if not root.is_file() or read(root)? != ROOT_TEXT:
         publish(root, ROOT_TEXT)?
     return Ok(root)

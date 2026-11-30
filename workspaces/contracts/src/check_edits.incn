@@ -10,6 +10,7 @@ from compare import compare
 from fixture import Fixture, fixture_files, materialize_files
 from header import Header
 from run import Outcome, clear_trace, invoke, trace_file, traced_setting, unit_notes
+from files import io_result
 
 const REPLAYED: str = " check: replayed"
 const CHECKED: str = " check: checked"
@@ -48,7 +49,7 @@ pub def compare_check_edits(
     # 3. The record is keyed by content and rendered in the requesting project's paths.
     failures = failures + relocated_check(incan, command, fixture_files(fixture)?)?
     # 4. A fresh directory name makes edited content new even in a bakery populated by earlier contract runs.
-    nonce = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    nonce = io_result(TemporaryDirectory.try_new())?
     edit = f"\n# check-edits {nonce.path().0}\n"
     for item in header.items("check-edits"):
         failures = failures + edited_check(incan, command, project, item, first.outcome, edit)?
@@ -67,10 +68,10 @@ def relocated_check(incan: str, command: list[str], files: Dict[str, bytes]) -> 
     Check a copy of the case project in a new directory: it replays the case's stored report, and shows exactly what
     a fresh check of the copy shows when the copy has a bakery of its own.
     """
-    location = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    location = io_result(TemporaryDirectory.try_new())?
     copy = materialize_files(location.path().joinpath("relocated"), files)?
     replayed = traced(incan, command, copy)?
-    alone = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    alone = io_result(TemporaryDirectory.try_new())?
     fresh = traced(incan, command, copy, [f"INCAN_BAKERY={alone.path().0}"])?
     label = "the check of a copy at another path"
     mut failures = differences(label, fresh.outcome, replayed.outcome)

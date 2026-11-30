@@ -25,6 +25,8 @@ from registry_trust import (
     verify_statement,
 )
 from semver_req import parse_version
+from error_text import encoding_result, json_result
+from files import json_text, parse_json
 
 const AUDIT_SCHEMA: str = "loaves.pub/audit/1"
 const INITIAL_HEAD: str = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -64,13 +66,13 @@ pub def verify_audit_document(
     3. Verify the final checkpoint, freshness and ancestry before releasing any audit facts.
     """
     # 1. The response names the authority selected by configuration and commits to its complete event array.
-    document = parse(text).map_err((error) => error.message())?
+    document = parse_json(text)?
     require_fields(document, ["schema", "registry", "checkpoint", "events"], "audit document")?
     if required_text(document, "schema")? != AUDIT_SCHEMA:
         return Err("unsupported registry audit schema")
     if required_text(document, "registry")? != root.registry:
         return Err("the audit document does not match the pinned registry")
-    header = document.require("checkpoint").map_err((error) => error.message())?
+    header = json_result(document.require("checkpoint"))?
     require_fields(header, ["head", "length", "timestamp", "key", "signature"], "checkpoint")?
     checkpoint = Checkpoint(
         head=required_text(header, "head")?,
@@ -233,7 +235,7 @@ def require_ordinary_event(text: str) -> Result[None, str]:
         return Err(f"unsupported registry JSON event kind {kind}")
     if event.get("id").is_some() or event.get("signature").is_some():
         return Err("the signed registry JSON event must be its body without id or signature")
-    if event.to_json().map_err((error) => error.message())? != text:
+    if json_text(event)? != text:
         return Err("the signed registry JSON event body is not canonical")
     return Ok(None)
 
@@ -247,8 +249,8 @@ def require_fields(value: JsonValue, names: list[str], label: str) -> Result[Non
 
 def integer_field(value: JsonValue, name: str) -> Result[int, str]:
     """Read a nonnegative integral wire number without coercion."""
-    field = value.require(name).map_err((error) => error.message())?
-    number = field.expect_int().map_err((error) => error.message())?
+    field = json_result(value.require(name))?
+    number = json_result(field.expect_int())?
     if number < 0:
         return Err(f"the registry {name} must be nonnegative")
     return Ok(number)
@@ -265,7 +267,7 @@ def key_kind(value: str) -> Result[KeyKind, str]:
 
 def signature_field(value: JsonValue) -> Result[Signature, str]:
     """Read the canonical raw or ECDSA signature fields without changing their signed representation."""
-    signature = value.require("signature").map_err((error) => error.message())?
+    signature = json_result(value.require("signature"))?
     require_fields(signature, ["raw", "r", "s"], "signature")?
     raw = hex_field(signature, "raw")?
     r = hex_field(signature, "r")?
@@ -278,7 +280,7 @@ def signature_field(value: JsonValue) -> Result[Signature, str]:
 def hex_field(value: JsonValue, name: str) -> Result[bytes, str]:
     """Decode one lowercase hexadecimal field without folding case."""
     text = required_text(value, name)?
-    data = unhexlify(text).map_err((error) => error.message())?
+    data = encoding_result(unhexlify(text))?
     if hexlify(data) != text:
         return Err(f"the registry {name} must use lowercase hexadecimal")
     return Ok(data)
@@ -287,7 +289,7 @@ def hex_field(value: JsonValue, name: str) -> Result[bytes, str]:
 def payload_bytes(event: JsonValue) -> Result[bytes, str]:
     """Decode and require the wire spelling of the standard padded base64 event payload."""
     text = required_text(event, "payload")?
-    data = b64decode(text).map_err((error) => error.message())?
+    data = encoding_result(b64decode(text))?
     if b64encode(data) != text:
         return Err("the registry event payload has noncanonical base64")
     return Ok(data)

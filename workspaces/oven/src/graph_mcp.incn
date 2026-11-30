@@ -19,6 +19,10 @@ from graph_queries import display, nested, text
 from graph_memory import TaskMemory
 from home import TOOLCHAIN
 from cli_help import render
+from error_text import json_result
+from files import json_text, parse_json
+from json_fields import array_value, required_text
+from pub::incan_platform.error_text import io_result
 
 pub const USAGE: str = "incan mcp PATH [--profile NAME] [--coverage-report PATH]"
 const PROTOCOL_VERSION: str = "2026-07-28"
@@ -63,7 +67,7 @@ pub def options(arguments: list[str]) -> Result[McpOptions, str]:
                 return Err("--coverage-report needs a path")
             if selected.coverage_report is not None:
                 return Err("--coverage-report can be given only once")
-            path = Path(report).absolute().map_err((error) => error.message())?
+            path = io_result(Path(report).absolute())?
             selected.coverage_report = Some(path.0)
             index += 2
         elif value.startswith("-"):
@@ -106,7 +110,7 @@ pub def serve_graph(selected: McpOptions) -> Result[i32, str]:
             Ok(request) => reply = server.handle(request)
         if not reply.is_null():
             # 3. Flush protocol-only replies.
-            println(reply.to_json().map_err((error) => error.message())?)
+            println(json_text(reply)?)
             match stdout().flush():
                 Ok(_) => pass
                 Err(error) => return Err(f"cannot flush MCP output: {error}")
@@ -186,7 +190,7 @@ model GraphServer:
             return self.record_feedback(arguments)
         if name == "task_memory":
             retained = self.memory.read(text(arguments, "task"), self.current_snapshot()?)
-            return retained.to_json().map_err((error) => error.message())
+            return json_text(retained)
         if name == "process_risk":
             command.extend(["--risk", "--format", "json"])
             if let Some(report) = self.coverage_report:
@@ -194,7 +198,7 @@ model GraphServer:
             document = graph_response(command)?
             records = parse_records(document)?
             observations = JsonValue.array([record for record in records if text(record, "record") == "risk_signal"])
-            return observations.to_json().map_err((error) => error.message())
+            return json_text(observations)
         if name == "snapshot_status":
             return graph_response(command + ["--stale", text(arguments, "snapshot")])
         return self.summary()
@@ -209,7 +213,7 @@ model GraphServer:
     def current_snapshot(self) -> Result[str, str]:
         """Refresh current source inputs without decoding the full graph just to compare a retained snapshot."""
         status = graph_response(self.graph_command() + ["--stale", "snapshot:probe"])?
-        return Ok(text(parse(status).map_err((error) => error.message())?, "snapshot_id"))
+        return Ok(text(parse_json(status)?, "snapshot_id"))
 
     def record_feedback(mut self, arguments: JsonValue) -> Result[str, str]:
         """Accept explicit feedback only for a declaration proved in the client's still-current graph snapshot."""
@@ -228,7 +232,7 @@ model GraphServer:
             return Err("feedback requires a unique proved declaration ID, stable_key or qualified label")
         ttl = nested(arguments, "ttl_seconds").expect_int().map_err((_) => "ttl_seconds must be an integer")?
         retained = self.memory.record(text(arguments, "task"), keys[0], answer.snapshot, ttl)?
-        return retained.to_json().map_err((error) => error.message())
+        return json_text(retained)
 
     def summary(self) -> Result[str, str]:
         """Expose record counts, language/package context, degraded state and the current snapshot."""
@@ -239,7 +243,7 @@ model GraphServer:
             kind = text(record, "record")
             mut count = 0
             if kind in counts:
-                count = counts[kind].expect_int().map_err((error) => error.message())?
+                count = json_result(counts[kind].expect_int())?
             counts[kind] = JsonValue.int(count + 1)
         summary = JsonValue.object(
             {"snapshot_id": nested(records[0], "snapshot_id"), "degraded": nested(records[0], "degraded"), "languages": nested(
@@ -247,7 +251,7 @@ model GraphServer:
                 "languages",
             ), "semantic_contexts": nested(records[0], "semantic_contexts"), "counts": JsonValue.object(counts)},
         )
-        return summary.to_json().map_err((error) => error.message())
+        return json_text(summary)
 
     def graph_command(self) -> list[str]:
         """Return the fixed source and profile selection shared by every request in this session."""
@@ -301,12 +305,10 @@ def tool_content(content: str, error: bool) -> JsonValue:
 
 def definition_content(answer: JsonValue) -> Result[JsonValue, str]:
     """Keep the existing display first and provide the same typed records to text and structured consumers."""
-    display = answer.require("display").map_err((error) => error.message())?.expect_str().map_err(
-        (error) => error.message(),
-    )?
-    records = answer.require("records").map_err((error) => error.message())?
+    display = required_text(answer, "display")?
+    records = json_result(answer.require("records"))?
     typed = JsonValue.object({"records": records})
-    serialized = typed.to_json().map_err((error) => error.message())?
+    serialized = json_text(typed)?
     return Ok(
         JsonValue.object(
             {"content": JsonValue.array([text_block(display), text_block(serialized)]), "isError": JsonValue.bool(false), "structuredContent": typed},
@@ -371,7 +373,7 @@ def resources() -> JsonValue:
 
 def parse_records(document: str) -> Result[list[JsonValue], str]:
     """Decode the shared graph's JSON sequence once at the MCP presentation boundary."""
-    return parse(document).map_err((error) => error.message())?.expect_array().map_err((error) => error.message())
+    return array_value(parse_json(document)?)
 
 
 def tool_names() -> list[str]:

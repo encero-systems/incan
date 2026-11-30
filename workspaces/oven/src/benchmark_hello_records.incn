@@ -10,9 +10,9 @@ from std.json import JsonValue
 from benchmark_body_ranges import BodyDemand, Surface, indexed_surface, needed_ranges, range_key
 from benchmark_graph_frames import GraphFrames, required_graph_frames
 from compiler_record_admission import compiler_record_profile
-from files import parse_json, read, read_json, write
+from files import parse_json, read, read_bytes, read_json, write
 from home_paths import TOOLCHAIN
-from json_fields import array_value, required_items, required_text, string_value
+from json_fields import array_value, required_flag, required_int, required_items, required_text, string_value
 from observation import file_digest
 from sealed_set import (
     MANIFEST_ENTRIES_PART,
@@ -25,6 +25,8 @@ from sealed_set import (
 from sealed_set_types import ENTRY_KEY_PART, ENTRY_REVISION_PART, ENTRY_VALUE_PART
 from unit_transport import descriptor_path, read_unit_document
 from toolchain import located
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 # The lines of the measured build's `identity.txt`, as the module-edit benchmark writes them, that name the digests of
 # the measured Oven, its compiler driver and the toolchain manifest.
@@ -101,7 +103,7 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
         return Err("candidate client, compiler or toolchain pin differs from the measured build")
     selected = sealed_selection(toolchain, manifest)?
     trace = output.joinpath("dependency-trace")
-    trace.mkdir(false, false).map_err((error) => error.message())?
+    io_result(trace.mkdir(false, false))?
     source = hello.joinpath("src/hello.incn")
     if file_digest(source)? != read(hello.joinpath("cold.source.sha256"))?.strip():
         return Err("hello source differs from the measured input")
@@ -119,7 +121,7 @@ def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, P
         return Err("dependency inspection refused; see dependencies.stderr")
     mut typed = false
     if let Some(flag) = manifest.get("unit_descriptor_crumb"):
-        typed = flag.expect_bool().map_err((error) => error.message())?
+        typed = json_result(flag.expect_bool())?
     unit = read_unit_document(descriptor_path(hello.joinpath("src/target/incan/units"), "hello", typed))?
     if required_text(unit, "source")? != source.0 or required_text(unit, "profile")? != "release":
         return Err("dependency inspector selected a different source or profile")
@@ -131,7 +133,7 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
     pin = manifest.require("compiler_records").map_err((error) => "installed compiler record pin missing: " + error.message())?
     directory = toolchain.joinpath(required_text(pin, "root")?)
     path = directory.joinpath("manifest.json")
-    encoded = path.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(path)?
     directory_digest = required_text(pin, "digest")?
     directory_bytes = len(encoded)
     if hexlify(sha256.digest(encoded)) != directory_digest:
@@ -152,7 +154,7 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
     for item in array_value(table[MANIFEST_OBJECTS_PART])?:
         pair = array_value(item)?
         digest = string_value(pair[0])?
-        size = pair[1].expect_int().map_err((error) => error.message())?
+        size = json_result(pair[1].expect_int())?
         if digest in sizes or len(digest) != 64 or size < 0:
             return Err("duplicated or malformed object in the authenticated directory")
         sizes[digest] = size
@@ -319,7 +321,7 @@ model Census:
             if name in directories and directories[name].0 != directory.0:
                 return Err(f"ambiguous installed loaf: {name}")
             directories[name] = directory
-            standard = loaf.require("standard").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?
+            standard = required_flag(loaf, "standard")?
             profile = directory.name()
             if standard and profile in ["release", "debug"]:
                 mut names = profiles.get(profile).unwrap_or(set())
@@ -441,7 +443,7 @@ model Census:
                     if path not in paths:
                         self.problems.append("unverified body range: " + path)
                     if path in sealed:
-                        authenticated = row.require("range_authenticated").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?
+                        authenticated = required_flag(row, "range_authenticated")?
                         if not authenticated:
                             self.problems.append("selected fragment has no range authentication: " + path)
                     key = "body/" + range_key(
@@ -561,7 +563,7 @@ model Census:
 def events(trace: Path) -> Result[list[JsonValue], str]:
     """Read just the source-owned selection and physical I/O event kinds from each compiler trace."""
     mut result: list[JsonValue] = []
-    for name in sorted([path.0 for path in trace.iterdir().map_err((error) => error.message())?]):
+    for name in sorted([path.0 for path in io_result(trace.iterdir())?]):
         path = Path(name)
         if not path.name().startswith("engine-compiler-") or not path.name().endswith(".jsonl"):
             continue
@@ -570,14 +572,14 @@ def events(trace: Path) -> Result[list[JsonValue], str]:
                 continue
             for phase in ["dependency_root", "dependency_roots_complete", "dependency_fact", "dependency_family", "body_surface_open", "body_fragment_read", "record_read", "record_directory_read", "record_directory_pages"]:
                 if f"\"phase\":\"{phase}\"" in line:
-                    result.append(parse_json(line)?.require("fields").map_err((error) => error.message())?)
+                    result.append(json_result(parse_json(line)?.require("fields"))?)
                     break
     return Ok(result)
 
 
 def number(row: JsonValue, key: str) -> Result[int, str]:
     """Integer-valued trace or report field."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def name_hash(name: str) -> str:

@@ -7,6 +7,7 @@ from std.fs import Path
 from files import make_directory, write
 from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_warm_and_copied_programs_replay_cold_diagnostics() -> Result[None, str]:
@@ -29,7 +30,7 @@ pub def test_warm_and_copied_programs_replay_cold_diagnostics() -> Result[None, 
     cold = program_warnings(binary, original, store)?
     warm = program_warnings(binary, original, store)?
     relocated = program_warnings(binary, copied, store)?
-    copied.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(copied.joinpath("target").remove_tree())?
     fresh = program_warnings(binary, copied, independent)?
     stop_example_engine(binary, store)?
     stop_example_engine(binary, independent)?

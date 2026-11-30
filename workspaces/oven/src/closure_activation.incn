@@ -12,6 +12,7 @@ from rust_activation import DependencyDomain, TargetConfiguration
 from rust_fact_selection import recorded_facts
 from rust_source import RustDependencyDeclaration, crate_identifier
 from toml_fields import optional_flag, read_manifest
+from error_text import intake_result
 
 
 pub def activate_locked_units(
@@ -96,7 +97,7 @@ def select_locked_source(
 def locked_demand(unit: LockedUnit, configuration: TargetConfiguration, reader: ManifestReader) -> Result[LocalDemand, str]:
     """Seed recorded or independently admitted legacy boundary requests. Actual edges drive transitive features."""
     root = unit.source.root
-    intent = read_project(root, reader).map_err((error) => error.message())?.intent
+    intent = intake_result(read_project(root, reader))?.intent
     if unit.binding.target != configuration.triple or unit.binding.domain not in ["target", "host"]:
         return Err(f"{root.0}: the resolved dependency graph names another compiler target or domain")
     mut domain = DependencyDomain.Target

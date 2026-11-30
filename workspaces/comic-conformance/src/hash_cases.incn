@@ -8,6 +8,7 @@ from std.primitives.crumb.values import Projection
 from std.primitives.hex import hexlify
 from case_data import HashExpectation, HashKind, array, field, fields, node, text
 from fixture_adapter import logical, logical_items, metadata, record
+from error_text import crumb_result
 
 
 pub def check_preimage(value: JsonValue, mut budget: Budget) -> Result[bool, str]:
@@ -30,20 +31,20 @@ def project(kind: HashKind, value: JsonValue, mut budget: Budget) -> Result[Hash
     """Dispatch domains without feeding expected bytes or test derivation annotations to the implementation."""
     match kind:
         HashKind.Object =>
-            return value_hash(logical(value)?, Projection.Object, budget, true).map_err((e) => e.message())
+            return crumb_result(value_hash(logical(value)?, Projection.Object, budget, true))
         HashKind.Canonical =>
-            return value_hash(logical(value)?, Projection.Canonical, budget, true).map_err((e) => e.message())
-        HashKind.Model => return model_hash(node(field(value, "type")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(value_hash(logical(value)?, Projection.Canonical, budget, true))
+        HashKind.Model => return crumb_result(model_hash(node(field(value, "type")?)?, budget, true))
         HashKind.Description =>
-            return description_hash(metadata(field(value, "description")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(description_hash(metadata(field(value, "description")?)?, budget, true))
         HashKind.Seal =>
-            return seal_hash(logical_items(array(value, "values")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(seal_hash(logical_items(array(value, "values")?)?, budget, true))
 
 
 pub def check_relation(value: JsonValue, mut budget: Budget) -> Result[bool, str]:
     """Equality relations compare independently derived logical object digests."""
-    left = value_hash(logical(field(value, "left")?)?, Projection.Object, budget).map_err((e) => e.message())?
-    right = value_hash(logical(field(value, "right")?)?, Projection.Object, budget).map_err((e) => e.message())?
+    left = crumb_result(value_hash(logical(field(value, "left")?)?, Projection.Object, budget))?
+    right = crumb_result(value_hash(logical(field(value, "right")?)?, Projection.Object, budget))?
     return relation(left, right, expectation(text(value, "expected")?)?)
 
 
@@ -68,12 +69,12 @@ pub def check_projections(value: JsonValue, output: list[JsonValue], mut budget:
     before = record(written, array(value, "values")?)?
     after = record(requested, output)?
     expected = field(field(value, "expected")?, "projections")?
-    left_object = value_hash(before, Projection.Object, budget).map_err((e) => e.message())?
-    right_object = value_hash(after, Projection.Object, budget).map_err((e) => e.message())?
-    left_canonical = value_hash(before, Projection.Canonical, budget).map_err((e) => e.message())?
-    right_canonical = value_hash(after, Projection.Canonical, budget).map_err((e) => e.message())?
-    left_model = model_hash(TypeNode.Record("source", fields(written)?), budget).map_err((e) => e.message())?
-    right_model = model_hash(TypeNode.Record("target", fields(requested)?), budget).map_err((e) => e.message())?
+    left_object = crumb_result(value_hash(before, Projection.Object, budget))?
+    right_object = crumb_result(value_hash(after, Projection.Object, budget))?
+    left_canonical = crumb_result(value_hash(before, Projection.Canonical, budget))?
+    right_canonical = crumb_result(value_hash(after, Projection.Canonical, budget))?
+    left_model = crumb_result(model_hash(TypeNode.Record("source", fields(written)?), budget))?
+    right_model = crumb_result(model_hash(TypeNode.Record("target", fields(requested)?), budget))?
     return Ok(
         relation(left_object, right_object, expectation(text(expected, "object")?)?)? and relation(
             left_canonical,

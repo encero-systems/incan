@@ -16,6 +16,7 @@ from rust_link_records import LinkRecord
 from rust_publisher_inputs import PublisherArchive
 from unit_freshness import fingerprint
 from unit_publication import publication
+from error_text import intake_result
 
 
 model PlannedArchive:
@@ -43,7 +44,7 @@ pub def materialize_archives(
     for position in range(len(fact.links)):
         record = fact.links[position]
         active = target_matches(record.target, target, manifest, ["rust", "facts", "link"])
-        if active.map_err((error) => error.message())?:
+        if intake_result(active)?:
             selected = unit.activation.source.source
             plan = plan_archive(unit.activation.source_root, record, out, work.joinpath(f"link-{position}")).map_err(
                 (reason) => f"{selected.loaf} {selected.version}: {reason}",

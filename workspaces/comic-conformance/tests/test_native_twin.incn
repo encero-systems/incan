@@ -5,6 +5,7 @@ from std.fs import Path
 from case_data import CaseOperation
 from corpus import load
 from native_twin import twin_decode, twin_encode, with_input
+from error_text import json_result
 
 
 def test_native_semantic_codec_covers_all_447_corpus_cases() -> Result[None, str]:
@@ -18,7 +19,7 @@ def test_native_semantic_codec_covers_all_447_corpus_cases() -> Result[None, str
         item = with_input(original, corpus.texts)?
         if item.operation == CaseOperation.BinaryDecode or item.operation == CaseOperation.ColumnCodec:
             binary += 1
-        document = item.document.to_json().map_err((error) => error.message())?
+        document = json_result(item.document.to_json())?
         outcome = evaluate_semantic_case(item.operation.value(), document)
         encoded_nanoseconds += outcome.encode_ns
         decoded_nanoseconds += outcome.decode_ns

@@ -16,6 +16,7 @@ from jec import begin as begin_work, record as record_work, text_size
 from pub::incan_platform.trace import Operation
 
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_documentation, encode_source_text
+from pub::incan_platform.error_text import io_result, store_result
 
 pub model SourceProjectionRecord:
     """One exact source slice, its original coordinates and its digest over only the slice bytes."""
@@ -347,7 +348,7 @@ pub def project_source_file(
     projecting = begin_work()
     source = match captured:
         Some(text) => text
-        None => file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        None => io_result(file.read_text("utf-8", "strict"))?
     projected = project_source(origin, path, source, declared, active)
     if projecting is not None:
         record_work(Operation.EngineGraphStaging, f"source-projection\t{origin}\t{path}", projecting, text_size(source, projecting))
@@ -471,7 +472,7 @@ pub def import_declaration_indexes(
         for path in namespace.dependencies:
             if path not in staged and path not in projected:
                 file = Path(project_root).joinpath(path)
-                source = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+                source = io_result(file.read_text("utf-8", "strict"))?
                 projection = project_source(origin, path, source)?
                 indexes.append(projection.declarations)
                 projected.append(path)
@@ -527,7 +528,7 @@ pub def publish_source_projection(
     doc_key = encode_record_key(projection.documentation_key())?
     transaction = put(transaction, doc_key, projection.encoded_documentation()?)
     published.append(doc_key)
-    snapshot = commit(transaction).map_err((error) => error.message())?
+    snapshot = store_result(commit(transaction))?
     return Ok(PublishedSourceProjection(snapshot=snapshot, keys=published))
 
 

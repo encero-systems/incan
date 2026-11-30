@@ -1,9 +1,9 @@
 """Context packing expectations extend the existing cross-language graph cases."""
 
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from files import make_directory, read_bytes, write, write_bytes
+from files import io_result, json_text, make_directory, parse_json, read_bytes, write, write_bytes
 from graph_mcp_contract import check_mcp, check_mcp_definition_boundary
 from run import invoke
 
@@ -64,8 +64,8 @@ pub def check_context(incan: str, project: Path) -> Result[None, str]:
     fixture = project.joinpath("deps/checked")
     if not fixture.joinpath("loaf.toml").is_file():
         return Ok(None)
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    root = temporary.path().resolve().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
     consumer = root.joinpath("consumer")
     provider = root.joinpath("provider")
     make_directory(consumer.joinpath("src"))?
@@ -144,13 +144,13 @@ def check_context_formats(
     jsonl = invoke(incan, arguments + ["jsonl"], project, environment)?
     if json.code != Some(0) or jsonl.code != Some(0):
         return Err(f"context format refused: {json.stderr}{jsonl.stderr}")
-    value = parse(json.stdout).map_err((error) => error.message())?
+    value = parse_json(json.stdout)?
     mut lines: list[JsonValue] = []
     for line in jsonl.stdout.split("\n"):
         if line != "":
-            lines.append(parse(line).map_err((error) => error.message())?)
-    expected = value.to_json().map_err((error) => error.message())?
-    actual = JsonValue.array(lines).to_json().map_err((error) => error.message())?
+            lines.append(parse_json(line)?)
+    expected = json_text(value)?
+    actual = json_text(JsonValue.array(lines))?
     if expected != actual:
         return Err("JSON and JSONL context records disagree")
     mut exports = false

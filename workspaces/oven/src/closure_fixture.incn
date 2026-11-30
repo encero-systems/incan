@@ -7,9 +7,10 @@ from std.fs import Path
 from std.hash import sha256
 from std.encoding.hex import hexlify
 from std.json import JsonValue
-from files import make_directory, write
+from files import make_directory, read_bytes, write
 from lock_format import LockDependency, LockFeatures, LockLoaf
 from source_archive_codec import TarEntry, write_archive
+from pub::incan_platform.error_text import io_result
 
 # The registry identity of loaves.pub: the digest of its public root.
 pub const LOAVES_PUB: str = "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"
@@ -28,21 +29,21 @@ pub def archived(directory: Path, sources: Path) -> Result[str, str]:
     digest = hexlify(sha256.digest(data))
     blobs = sources.joinpath("blobs/sha256")
     make_directory(blobs)?
-    blobs.joinpath(f"{digest}.tar").write_bytes(data).map_err((error) => error.message())?
+    io_result(blobs.joinpath(f"{digest}.tar").write_bytes(data))?
     return Ok(f"sha256:{digest}")
 
 
 def tree_entries(directory: Path, prefix: str) -> Result[list[TarEntry], str]:
     """The regular files below `directory`, named relative to the archive root."""
     mut entries: list[TarEntry] = []
-    for child in directory.iterdir().map_err((error) => error.message())?:
+    for child in io_result(directory.iterdir())?:
         mut relative = child.name()
         if prefix != "":
             relative = f"{prefix}/{child.name()}"
         if child.is_dir():
             entries = entries + tree_entries(child, relative)?
         else:
-            data = child.read_bytes().map_err((error) => error.message())?
+            data = read_bytes(child)?
             entries.append(TarEntry(path=relative, executable=false, data=data))
     return Ok(entries)
 
@@ -91,7 +92,7 @@ pub def installed_oven() -> Result[Path, str]:
     """The installed `oven` entry point, which is the launcher under test."""
     selected = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
     oven = selected.parent().joinpath("oven")
-    assert oven.resolve().map_err((error) => error.message())?.0 == selected.0
+    assert io_result(oven.resolve())?.0 == selected.0
     return Ok(oven)
 
 

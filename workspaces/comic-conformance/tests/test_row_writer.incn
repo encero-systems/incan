@@ -8,6 +8,7 @@ from std.primitives.crumb.records import RowRecord
 from std.primitives.crumb.row_writer import write_rows
 from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
+from error_text import crumb_result
 
 
 def description(storage: str = "i8", absent: str = "required", kind: str = "Record") -> Description:
@@ -43,8 +44,8 @@ def record(value: Value, absent: AbsentPolicy = AbsentPolicy.Required) -> RowRec
 
 def test_writer_checks_dictionary_before_any_rows() -> Result[None, str]:
     """Duplicate K, unknown kinds and missing nominal dependencies refuse even without a row."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     original = description()
     assert write_rows([original, original], [], registry, false, budget).is_err()
     assert write_rows([description(kind="Unregistered")], [], registry, false, budget).is_err()
@@ -57,8 +58,8 @@ def test_writer_checks_dictionary_before_any_rows() -> Result[None, str]:
 
 def test_writer_refuses_wrong_field_type_and_contract() -> Result[None, str]:
     """Logical validity alone cannot authorize the wrong declared type or alter a stored field contract."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     original = description()
     assert write_rows([original], [record(Value.Text("7"))], registry, false, budget).is_err()
     assert write_rows(
@@ -85,8 +86,8 @@ def test_writer_refuses_wrong_field_type_and_contract() -> Result[None, str]:
 
 def test_empty_absence_cannot_hide_wrong_collection_type() -> Result[None, str]:
     """An empty map is not an absent list; only the exact stored type can omit its cell."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     original = description(storage="list<i8>", absent="empty")
     correct = record(Value.List([]), AbsentPolicy.Empty)
     wrong = record(Value.Map([]), AbsentPolicy.Empty)
@@ -97,9 +98,9 @@ def test_empty_absence_cannot_hide_wrong_collection_type() -> Result[None, str]:
 
 def test_writer_budget_and_depth_fail_without_a_successful_prefix() -> Result[None, str]:
     """A failed complete write has no returned bytes and releases balanced recursion state."""
-    mut setup = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    mut tiny = Budget.create(bytes=8, elements=65536, depth=64).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    mut tiny = crumb_result(Budget.create(bytes=8, elements=65536, depth=64))?
     assert write_rows(
         [description()],
         [record(Value.Integer(IntegerValue.Signed(7i128)))],
@@ -107,7 +108,7 @@ def test_writer_budget_and_depth_fail_without_a_successful_prefix() -> Result[No
         true,
         tiny,
     ).is_err()
-    mut shallow = Budget.create(bytes=65536, elements=65536, depth=1).map_err((e) => e.message())?
+    mut shallow = crumb_result(Budget.create(bytes=65536, elements=65536, depth=1))?
     assert write_rows([description()], [], registry, false, shallow).is_err()
     assert shallow.leave().is_err()
     return Ok(None)
@@ -115,16 +116,10 @@ def test_writer_budget_and_depth_fail_without_a_successful_prefix() -> Result[No
 
 def test_inline_writer_retains_unknown_metadata() -> Result[None, str]:
     """Uninterpreted description properties survive inline encoding rather than disappearing at admission."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    encoded = write_rows(
-        [description()],
-        [record(Value.Integer(IntegerValue.Signed(7i128)))],
-        registry,
-        false,
-        budget,
-    ).map_err(
-        (e) => e.message(),
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(
+        write_rows([description()], [record(Value.Integer(IntegerValue.Signed(7i128)))], registry, false, budget),
     )?
     # Independently literal UTF-8 bytes for the annotation's stored value.
     assert "70726573657276652074686973" in hexlify(encoded)

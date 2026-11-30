@@ -9,6 +9,8 @@ from closure_sources import LockedSource, SourceIndex, archive_digest
 from files import read_json
 from json_fields import required_items, required_text, strings
 from registry_source_lock import BootstrapUnitPin
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def bootstrap_plan() -> Result[BootstrapSources, str]:
@@ -24,7 +26,7 @@ pub def bootstrap_plan() -> Result[BootstrapSources, str]:
         return Err(f"{policy.0}: expected the tracked release registry plan")
     if index.name() != "index" or scope.name() != "archive-writer-bootstrap" or not index.is_dir():
         return Err(f"{index.0}: expected the release transaction's index projection")
-    if index.resolve().map_err((error) => error.message())?.0 != index.0:
+    if io_result(index.resolve())?.0 != index.0:
         return Err(f"{index.0}: expected a physical absolute index projection")
     return decode_plan(read_json(policy)?, index)
 
@@ -112,7 +114,7 @@ def installed_pin(row: JsonValue, upstream: JsonValue, target: str, profile: str
 
 def field(value: JsonValue, name: str) -> Result[JsonValue, str]:
     """Read a required field of the release plan, keeping the JSON diagnostic."""
-    return value.require(name).map_err((error) => error.message())
+    return json_result(value.require(name))
 
 
 def git_digest(value: str) -> bool:

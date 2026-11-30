@@ -7,6 +7,7 @@ values use 24-bit limbs and Montgomery multiplication. Points use extended twist
 
 from std.encoding.hex import unhexlify
 from std.hash import sha512
+from error_text import encoding_result
 
 const LIMB_BITS: int = 24
 const LIMB_MASK: int = 16777215
@@ -109,7 +110,7 @@ def built_domain() -> Result[Domain, str]:
 
 def parameter(text: str) -> Result[list[int], str]:
     """Decode a big-endian hexadecimal domain parameter."""
-    octets = unhexlify(text).map_err((error) => error.message())?
+    octets = encoding_result(unhexlify(text))?
     return Ok(number_big(octets, LIMBS))
 
 

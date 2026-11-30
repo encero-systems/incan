@@ -20,7 +20,16 @@ from rust::std::time import Duration, Instant, SystemTime, UNIX_EPOCH
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.probes import ProcessResource, parse_process_table, process_table
-from check_support import read, repository_root, write_stderr
+from check_support import (
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    repository_root,
+    required_text,
+    write,
+    write_stderr,
+)
 from oven_tests import LOWERING_RESERVATION_BYTES
 
 pub const MIB: int = 1048576
@@ -143,8 +152,8 @@ pub def parse_options(arguments: list[str]) -> Result[Options, str]:
         return Err(f"{pending} needs a positive integer")
     if len(operands) != 2:
         return Err("OVEN and OUT are required")
-    oven = Path(operands[0]).absolute().map_err((error) => error.message())?
-    output = Path(operands[1]).absolute().map_err((error) => error.message())?
+    oven = io_result(Path(operands[0]).absolute())?
+    output = io_result(Path(operands[1]).absolute())?
     runs = requested_runs.unwrap_or(DEFAULT_RUNS)
     budget_mib = requested_budget_mib.unwrap_or(DEFAULT_BUDGET_MIB)
     return Ok(Options(oven=oven.0, output=output, runs=runs, budget_bytes=budget_mib * MIB, reused_oven=reused_oven))
@@ -177,7 +186,7 @@ pub def measure(options: Options) -> Result[str, str]:
     """
     root = repository_root()?
     source = committed_source(root)?
-    options.output.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(options.output)?
     mut results: list[Measurement] = []
     if options.reused_oven != "":
         if options.runs != 1:
@@ -188,11 +197,8 @@ pub def measure(options: Options) -> Result[str, str]:
             results.append(measure_once(options, root, source, planned, run)?)
     tsv = measurements_tsv(results, options.budget_bytes)
     report = measurements_report(results, options.budget_bytes)
-    options.output.joinpath("memory.tsv").write_text(tsv, "utf-8", "strict", None).map_err((error) => error.message())?
-    options.output
-        .joinpath("memory-report.txt")
-        .write_text(report, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(options.output.joinpath("memory.tsv"), tsv)?
+    write(options.output.joinpath("memory-report.txt"), report)?
     return Ok(report)
 
 
@@ -200,13 +206,13 @@ pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     """Build the candidate Oven once while sampling that existing release step for later informational reuse."""
     if len(arguments) != 5:
         return Err("internal Oven observation needs OVEN PROJECT DIRECTORY LOG PREFIX")
-    oven = Path(arguments[OBSERVED_OVEN_ARGUMENT]).absolute().map_err((error) => error.message())?
-    project = Path(arguments[OBSERVED_PROJECT_ARGUMENT]).absolute().map_err((error) => error.message())?
-    directory = Path(arguments[OBSERVED_DIRECTORY_ARGUMENT]).absolute().map_err((error) => error.message())?
-    log_path = Path(arguments[OBSERVED_LOG_ARGUMENT]).absolute().map_err((error) => error.message())?
-    prefix = Path(arguments[OBSERVED_PREFIX_ARGUMENT]).absolute().map_err((error) => error.message())?
-    log_path.parent().mkdir(true, true).map_err((error) => error.message())?
-    prefix.parent().mkdir(true, true).map_err((error) => error.message())?
+    oven = io_result(Path(arguments[OBSERVED_OVEN_ARGUMENT]).absolute())?
+    project = io_result(Path(arguments[OBSERVED_PROJECT_ARGUMENT]).absolute())?
+    directory = io_result(Path(arguments[OBSERVED_DIRECTORY_ARGUMENT]).absolute())?
+    log_path = io_result(Path(arguments[OBSERVED_LOG_ARGUMENT]).absolute())?
+    prefix = io_result(Path(arguments[OBSERVED_PREFIX_ARGUMENT]).absolute())?
+    make_directory(log_path.parent())?
+    make_directory(prefix.parent())?
     log = File.create(log_path.0).map_err((error) => f"{log_path.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
     mut command = Command.new(oven.0)
@@ -249,7 +255,7 @@ pub def shipped_native_inputs(log: Path, target: Path) -> str:
 
 def read_capture(path: Path, limit: int) -> Result[str, str]:
     """Bound diagnostic reads after the child has closed its outputs."""
-    size = path.stat().and_then((metadata) => metadata.size()).map_err((error) => error.message())?
+    size = io_result(path.stat().and_then((metadata) => metadata.size()))?
     if size > limit:
         return Err("oversized capture input")
     return read(path)
@@ -268,7 +274,7 @@ def native_stamp(target: Path, misses: list[str]) -> Result[str, str]:
     if not directory.is_dir():
         return Err(f"missing native stamp directory {directory.0}")
     mut stamp: list[str] = []
-    for unit in directory.glob("internal_models_native-*").map_err((error) => error.message())?:
+    for unit in io_result(directory.glob("internal_models_native-*"))?:
         proof = unit.joinpath("library.portable-inputs")
         if not proof.is_file():
             continue
@@ -299,7 +305,7 @@ def upstream_publication(target: Path, producers: list[str]) -> Result[str, str]
     publication = Path(artifact.0 + ".oven-unit")
     if not artifact.is_file() or not publication.is_file():
         return Err(f"missing producer publication {publication.0}")
-    record = JsonValue.parse(read_capture(publication, MAX_NATIVE_RECORD_BYTES)?).map_err((error) => error.message())?
+    record = json_result(JsonValue.parse(read_capture(publication, MAX_NATIVE_RECORD_BYTES)?))?
     schema = publication_text(record, "schema")?
     refusal = publication_text(record, "refusal")?
     identity = publication_text(record, "unit")?
@@ -315,7 +321,7 @@ def upstream_publication(target: Path, producers: list[str]) -> Result[str, str]
 
 def publication_text(record: JsonValue, field: str) -> Result[str, str]:
     """Read one required text field from the existing producer record."""
-    return record.require(field).and_then((value) => value.expect_str()).map_err((error) => error.message())
+    return required_text(record, field)
 
 
 def sha256_hex(value: str) -> bool:
@@ -378,9 +384,9 @@ def measure_once(
     run_root = options.output.joinpath(f"memory-work/{planned.name}-{run}")
     source = run_root.joinpath("source")
     bakery = run_root.joinpath("bakery")
-    run_root.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(run_root)?
     clone_source(root, source, source_commit)?
-    bakery.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(bakery)?
     prefix = options.output.joinpath(f"memory-{planned.name}-{run}")
     outcome = sample_command(options, planned, run, source, bakery, prefix)
     cleanup = remove_dir_all(run_root.0).map_err((error) => f"cannot remove {run_root.0}: {error}")
@@ -451,7 +457,7 @@ def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix
         sleep(Duration.from_millis(INTERVAL_MS))
     wall_ms = int(started.elapsed().as_millis())
     largest_name, largest_peak = largest_lifetime(seen, order)
-    Path(prefix.0 + ".timeline.tsv").write_text(timeline, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(Path(prefix.0 + ".timeline.tsv"), timeline)?
     write_processes(prefix, seen, order)?
     result = Measurement(
         command=name,
@@ -465,9 +471,7 @@ def sample_child(name: str, run: int, mut child: Child, started: Instant, prefix
         largest_process_peak_bytes=largest_peak,
         wall_ms=wall_ms,
     )
-    Path(prefix.0 + ".summary.txt")
-        .write_text(summary(result), "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(Path(prefix.0 + ".summary.txt"), summary(result))?
     return Ok(result)
 
 
@@ -539,9 +543,7 @@ def write_processes(prefix: Path, seen: Dict[int, SeenProcess], order: list[int]
     for pid in order:
         if let Some(process) = seen.get(pid):
             text += f"{process.pid}\t{process.parent}\t{process.name}\t{process.first_ms}\t{process.last_ms}\t{process.lifetime_peak}\t{process.sampled_peak}\n"
-    return Path(prefix.0 + ".processes.tsv")
-        .write_text(text, "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    return write(Path(prefix.0 + ".processes.tsv"), text)
 
 
 pub def measurements_tsv(results: list[Measurement], budget_bytes: int) -> str:

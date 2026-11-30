@@ -12,6 +12,8 @@ from std.fs import Path
 from std.json import JsonValue
 from files import read_json
 from unit import UnitLoaf
+from error_text import json_result
+from json_fields import array_value
 
 # The checked registry metadata schema this inspection reads and prints.
 const REGISTRY_SCHEMA_VERSION: int = 1
@@ -97,7 +99,7 @@ pub def inspect_registry(name: str, local: JsonValue, loaves: list[UnitLoaf]) ->
         document["package"] = package
     document["registry"] = chosen.registry
     document["entries"] = JsonValue.array(chosen.entries)
-    println(JsonValue.object(document).to_pretty_json().map_err((error) => error.message())?)
+    println(json_result(JsonValue.object(document).to_pretty_json())?)
     return Ok(0)
 
 
@@ -191,7 +193,7 @@ def items(value: Option[JsonValue]) -> Result[list[JsonValue], str]:
     """An optional array field; an absent one is empty."""
     match value:
         None => return Ok([])
-        Some(found) => return found.expect_array().map_err((error) => error.message())
+        Some(found) => return array_value(found)
 
 
 def text(value: JsonValue, key: str) -> str:

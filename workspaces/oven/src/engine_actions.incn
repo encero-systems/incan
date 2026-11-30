@@ -31,6 +31,7 @@ from installation_page import begin_command, end_command
 from trace_adapter import collect_reasons, collected_reasons, count_frozen_work, finish_frozen_counting
 from toolchain import toolchain_directory
 from home import standard_library_dir
+from pub::incan_platform.error_text import store_result
 
 
 pub model Pending:
@@ -172,7 +173,7 @@ def settled_request(
                 observation = run
             if len(group) == 0:
                 group.append(begin_selection(selection.snapshot))
-            published = commit_pinned(group, pending.view).map_err((error) => error.message())?
+            published = store_result(commit_pinned(group, pending.view))?
             drop(warning_claim)
             selected = published.snapshot
             # The commit flushed the baked unit's payloads; only now may the executable be viewed.
@@ -295,7 +296,7 @@ def settled_library(
     captured = after_projection(pending.capture)?
     mut snapshot = captured.snapshot.digest
     if let Some(transaction) = captured.transaction:
-        snapshot = commit(transaction).map_err((error) => error.message())?.digest
+        snapshot = store_result(commit(transaction))?.digest
     mut observation = ""
     mut incomplete = ""
     if pending.proofs:
@@ -361,7 +362,7 @@ def settled_check(store: Path, mut admission: SnapshotAdmission, pending: Pendin
     captured = after_projection(pending.capture)?
     mut snapshot = captured.snapshot.digest
     if let Some(transaction) = captured.transaction:
-        snapshot = commit(transaction).map_err((error) => error.message())?.digest
+        snapshot = store_result(commit(transaction))?.digest
     mut status = CompletionStatus.Success
     if outcome.code != 0:
         status = CompletionStatus.Failed

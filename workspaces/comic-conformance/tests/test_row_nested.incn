@@ -7,6 +7,7 @@ from std.primitives.crumb.encoding_errors import BinaryFailure
 from std.primitives.crumb.types import AbsentPolicy, NominalKind, TypeNode
 from std.primitives.crumb.values import IntegerValue, Value, ValueField, Metadata, MetadataEntry
 from encoding_test_support import description, member, encoded, admitted
+from error_text import binary_result, crumb_result
 
 
 def stored(value: Value) -> Value:
@@ -20,8 +21,8 @@ def test_recursive_nominal_values_are_finite_and_share_depth() -> Result[None, s
     leaf = stored(Value.NoneValue)
     root = stored(Value.Some([leaf]))
     rows = admitted(encoded([declared], [RowRecord(key=b"record\x00", value=root)], true)?)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=16).map_err((e) => e.message())?
-    result = rows.read_field(0, b"field1", budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=16))?
+    result = binary_result(rows.read_field(0, b"field1", budget))?
     match result:
         Value.Some(children) =>
             assert len(children) == 1
@@ -33,7 +34,7 @@ def test_recursive_nominal_values_are_finite_and_share_depth() -> Result[None, s
                         _ => return Err("recursive leaf changed")
                 _ => return Err("recursive nominal record changed")
         _ => return Err("recursive presence changed")
-    mut shallow = Budget.create(bytes=65536, elements=65536, depth=1).map_err((e) => e.message())?
+    mut shallow = crumb_result(Budget.create(bytes=65536, elements=65536, depth=1))?
     match rows.read_field(0, b"field1", shallow):
         Ok(_) => return Err("recursive selection escaped the depth budget")
         Err(error) =>
@@ -53,8 +54,8 @@ def test_nominal_union_discriminator_survives_equal_shapes() -> Result[None, str
     )
     records = [RowRecord(key=b"zzzzzz\x00", value=stored(selected))]
     rows = admitted(encoded([root, right, left], records, true)?)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=32).map_err((e) => e.message())?
-    result = rows.read_field(0, b"field1", budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=32))?
+    result = binary_result(rows.read_field(0, b"field1", budget))?
     match result:
         Value.Union(node, values) =>
             assert len(values) == 1
@@ -102,13 +103,13 @@ def test_enum_projection_retains_known_variant_context() -> Result[None, str]:
         ],
     )
     rows = admitted(encoded([source], [RowRecord(key=b"enumxx\x00", value=value)], true)?)?
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     match rows.field_view(0, b"absent", budget):
         Ok(_) => return Err("unknown enum field accepted")
         Err(error) =>
             assert error.kind == BinaryFailure.MissingField
             assert error.variant == Some(b"tagone")
-    mut tiny = Budget.create(bytes=0, elements=64, depth=64).map_err((e) => e.message())?
+    mut tiny = crumb_result(Budget.create(bytes=0, elements=64, depth=64))?
     match rows.read_field(0, b"field1", tiny):
         Ok(_) => return Err("enum projection escaped the byte budget")
         Err(error) =>

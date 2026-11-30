@@ -21,6 +21,7 @@ from registry_inspection import inspect_registry
 from unit_compiler import crate_name, run_compiler, write_unit
 from unit_rust import prepare_native, toolchain_for
 from toolchain import load_toolchain
+from error_text import json_result
 
 pub const API_USAGE: str = "incan tools metadata api [PATH] [--format json|markdown]"
 pub const MODEL_USAGE: str = "incan tools metadata model PATH MODEL [--format incan|json]"
@@ -131,7 +132,7 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
                     Err(error) => return Err(str(error))
                     Ok(_) => pass
             else:
-                println(api.to_pretty_json().map_err((error) => error.message())?)
+                println(json_result(api.to_pretty_json())?)
             return Ok(0)
 
 
@@ -168,7 +169,7 @@ def declared_bundles(path: Path) -> Result[Path, str]:
     directory = metadata_directory(unit)?
     package = directory.joinpath("model-bundles.json")
     document = JsonValue.object({"schema_version": JsonValue.int(1), "model_bundles": JsonValue.array(bundles)})
-    write(package, document.to_pretty_json().map_err((error) => error.message())?)?
+    write(package, json_result(document.to_pretty_json())?)?
     return Ok(package)
 
 

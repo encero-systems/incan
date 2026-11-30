@@ -11,6 +11,8 @@ from files import parse_json, read
 from lock_format import LockLoaf, OvenLock, read_lock_text
 from observation import file_digest
 from source_archive_stage import extract_source_archive
+from error_text import json_result
+from json_fields import required_flag, required_int
 
 
 @derive(Clone, Eq)
@@ -244,15 +246,15 @@ def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = fa
         if text(value, "vers")? != source.version:
             continue
         version_rows += 1
-        adopted = value.require("adopted").map_err((error) => error.message())?
-        revision = adopted.require("revision").and_then((item) => item.expect_int()).map_err((error) => error.message())?
+        adopted = json_result(value.require("adopted"))?
+        revision = required_int(adopted, "revision")?
         if revision == source.revision:
             found.append(value)
     if len(found) != 1:
         return Err(f"{source.loaf} {source.version}: expected one sparse index row at revision {source.revision}, found {len(found)}")
     line = found[0]
     if fresh:
-        yanked = line.require("yanked").and_then((item) => item.expect_bool()).map_err((error) => error.message())?
+        yanked = required_flag(line, "yanked")?
         if yanked:
             return Err(f"{source.loaf} {source.version}: a new bootstrap lock cannot select a yanked source")
     checksum = text(line, "cksum")?

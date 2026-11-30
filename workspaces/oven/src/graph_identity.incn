@@ -3,15 +3,18 @@
 from std.json import JsonValue
 from graph_queries import nested, text
 from unit_freshness import fingerprint
+from error_text import json_result
+from files import json_text
+from json_fields import array_value
 
 
 pub def keyed(record: JsonValue, package: str) -> Result[JsonValue, str]:
     """Key a proved declaration within its logical package; dependency keys are joined after all units are read."""
-    mut fields = record.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(record.expect_object())?
     stable = nested(record, "stable_identity")
     proved = not stable.is_null() and not nested(stable, "signature").is_null()
     if text(record, "record") == "declaration" and package != "" and proved:
-        logical = stable.to_json().map_err((error) => error.message())?
+        logical = json_text(stable)?
         fields["stable_key"] = JsonValue.string(f"symbol:{fingerprint([package, logical])?}")
     return Ok(JsonValue.object(fields))
 
@@ -41,7 +44,7 @@ class KeyIndex:
             return Ok(None)
         key = text(record, "stable_key")
         self.by_id[text(record, "id")] = key
-        logical = nested(record, "stable_identity").to_json().map_err((error) => error.message())?
+        logical = json_text(nested(record, "stable_identity"))?
         if logical in self.by_identity and self.by_identity[logical] != key:
             self.by_identity[logical] = ""
         else:
@@ -50,7 +53,7 @@ class KeyIndex:
 
     pub def linked(self, record: JsonValue) -> Result[JsonValue, str]:
         """Propagate keys through exact links or unique identities, preserving malformed records as a refusal."""
-        mut fields = record.expect_object().map_err((error) => error.message())?
+        mut fields = json_result(record.expect_object())?
         if text(record, "record") != "declaration":
             mut key = ""
             for field in ["target_id", "declaration_id"]:
@@ -59,13 +62,13 @@ class KeyIndex:
             if text(record, "record") == "export" and text(record, "source_id") in self.by_id:
                 key = self.by_id[text(record, "source_id")]
             if key == "":
-                logical = nested(record, "stable_identity").to_json().map_err((error) => error.message())?
+                logical = json_text(nested(record, "stable_identity"))?
                 key = self.by_identity.get(logical).unwrap_or("")
             if key != "":
                 fields["stable_key"] = JsonValue.string(key)
         if let Some(bindings) = record.get("bindings"):
             mut items: list[JsonValue] = []
-            for binding in bindings.expect_array().map_err((error) => error.message())?:
+            for binding in array_value(bindings)?:
                 items.append(self.linked(binding)?)
             fields["bindings"] = JsonValue.array(items)
         return Ok(JsonValue.object(fields))
@@ -80,8 +83,8 @@ pub def declaration_digests(records: list[JsonValue]) -> Result[JsonValue, str]:
             continue
         value = nested(record, "semantic_digest")
         if key in digests:
-            before = digests[key].to_json().map_err((error) => error.message())?
-            after = value.to_json().map_err((error) => error.message())?
+            before = json_text(digests[key])?
+            after = json_text(value)?
             if before != after:
                 return Err(f"conflicting declaration meanings for {key}")
         digests[key] = value

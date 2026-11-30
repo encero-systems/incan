@@ -1,10 +1,11 @@
 """Read Oven's own prepared unit descriptions at the native publication boundary."""
 
 from std.json import JsonValue
-from json_fields import required_items, required_text, strings
+from json_fields import required_items, required_text, string_value, strings
 from toolchain import NativeCrate
 from toolchain_access import ToolchainAccess
 from unit import UnitDescription, UnitLoaf, UNIT_DESCRIPTION_SCHEMA
+from error_text import json_result
 
 
 pub def read_unit(value: JsonValue) -> Result[UnitDescription, str]:
@@ -79,7 +80,7 @@ def read_loaf(value: JsonValue) -> Result[UnitLoaf, str]:
 
 def texts(value: JsonValue, name: str) -> Result[list[str], str]:
     """Require a prepared string array, preserving malformed input as a publication refusal."""
-    item = value.require(name).map_err((error) => error.message())?
+    item = json_result(value.require(name))?
     return strings(item, [name]).map_err((_) => f"prepared {name} must be a string array")
 
 
@@ -90,13 +91,13 @@ def optional_text(value: JsonValue, name: str) -> Result[Option[str], str]:
         Some(item) =>
             if item.is_null():
                 return Ok(None)
-            return Ok(Some(item.expect_str().map_err((error) => error.message())?))
+            return Ok(Some(string_value(item)?))
 
 
 def flag(value: JsonValue, name: str) -> Result[bool, str]:
     """Require one exact Boolean compilation fact."""
-    item = value.require(name).map_err((error) => error.message())?
-    return item.expect_bool().map_err((error) => error.message())
+    item = json_result(value.require(name))?
+    return json_result(item.expect_bool())
 
 
 def optional_flag(value: JsonValue, name: str) -> Result[bool, str]:
@@ -108,10 +109,8 @@ def optional_flag(value: JsonValue, name: str) -> Result[bool, str]:
 
 def string_map(value: JsonValue, name: str) -> Result[Dict[str, str], str]:
     """Require one string-valued object, preserving its exact Loaf keys and evidence labels."""
-    fields = value.require(name).map_err((error) => error.message())?.expect_object().map_err(
-        (error) => error.message(),
-    )?
+    fields = json_result(json_result(value.require(name))?.expect_object())?
     mut result: Dict[str, str] = {}
     for key in fields.keys():
-        result[key] = fields[key].expect_str().map_err((error) => error.message())?
+        result[key] = string_value(fields[key])?
     return Ok(result)

@@ -6,32 +6,31 @@ from std.primitives.crumb.spelling import selector_spelling, shape_spelling
 from std.primitives.crumb.types import NominalKind, ScalarKind, TypeNode
 from std.primitives.hex import hexlify
 from std.primitives.text import decode_utf8
+from error_text import crumb_result
 
 
 def test_identity_and_closed_arguments() -> Result[None, str]:
     """Member and declaration identities have independent inputs; K retains concrete arguments."""
-    mut budget = Budget.create(bytes=8192, elements=8192, depth=16).map_err((error) => error.message())?
-    assert hexlify(member_identity("email", budget).map_err((error) => error.message())?) == "82244417f956"
-    identity = declaration_identity("registry.example", "example/crm", "customers.Customer", budget).map_err(
-        (error) => error.message(),
-    )?
+    mut budget = crumb_result(Budget.create(bytes=8192, elements=8192, depth=16))?
+    assert hexlify(crumb_result(member_identity("email", budget))?) == "82244417f956"
+    identity = crumb_result(declaration_identity("registry.example", "example/crm", "customers.Customer", budget))?
     assert hexlify(identity) == "1ddb0b3ce6d3"
     node = TypeNode.Nominal(NominalKind.Record, "", Some(identity), [TypeNode.Scalar(ScalarKind.I8)])
-    key = closed_selector(node, budget).map_err((error) => error.message())?
+    key = crumb_result(closed_selector(node, budget))?
     assert hexlify(key) == "1ddb0b3ce6d301026938"
     wrapped = TypeNode.Underlying([node])
-    assert closed_selector(wrapped, budget).map_err((error) => error.message())? == key
+    assert crumb_result(closed_selector(wrapped, budget))? == key
     assert closed_selector(TypeNode.Underlying([]), budget).is_err()
     reference = TypeNode.Reference([node])
-    assert shape_spelling(reference, budget).map_err((error) => error.message())? == "reference"
-    assert selector_spelling(reference, budget).map_err((error) => error.message())? == "ref<record@1ddb0b3ce6d3<i8>>"
+    assert crumb_result(shape_spelling(reference, budget))? == "reference"
+    assert crumb_result(selector_spelling(reference, budget))? == "ref<record@1ddb0b3ce6d3<i8>>"
     assert selector_spelling(TypeNode.Reference([]), budget).is_err()
     return Ok(None)
 
 
 def test_selector_refusals_and_binding_arity() -> Result[None, str]:
     """Closed syntax does not prove the declaration arity, and unresolved arguments never enter K."""
-    mut budget = Budget.create(bytes=8192, elements=8192, depth=16).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=8192, elements=8192, depth=16))?
     identity = b"\x01\x02\x03\x04\x05\x06"
     empty = TypeNode.Nominal(NominalKind.Record, "", Some(identity), [])
     assert check_arity(empty, 1).is_err()
@@ -42,7 +41,7 @@ def test_selector_refusals_and_binding_arity() -> Result[None, str]:
 
 def test_real_nul_is_not_backslash_text() -> Result[None, str]:
     """Decode a real NUL from bytes independently; ordinary backslash characters remain valid UTF-8."""
-    mut budget = Budget.create(bytes=8192, elements=8192, depth=16).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=8192, elements=8192, depth=16))?
     valid, embedded = decode_utf8(b"registry\x00suffix", false)
     assert valid
     assert declaration_identity(embedded, "pkg", "Type", budget).is_err()

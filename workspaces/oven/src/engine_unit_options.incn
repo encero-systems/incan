@@ -9,6 +9,7 @@ from std.json import JsonValue, parse
 from clove_units import C_COMPILER_OVERRIDE
 from features import FeatureRequest
 from unit_options import Options
+from files import json_text
 
 
 pub model UnitOptions:
@@ -51,7 +52,7 @@ pub def unit_options_text(options: Options) -> Result[str, str]:
             "program_entries": JsonValue.array([JsonValue.string(entry) for entry in entries]),
         },
     )
-    return document.to_json().map_err((error) => error.message())
+    return json_text(document)
 
 
 pub def decode_unit_options(text: str) -> Result[UnitOptions, str]:

@@ -4,6 +4,7 @@ from rust::std::env import args
 from std.fs import Path
 from native_build import NativeContext, StandardProfile, build_standard_packages, require_unique_runtime_root
 from oven_tests import host_memory, shared_memory
+from check_support import make_directory
 
 # Where each operand sits on the command line `REPOSITORY LANE HOME BUILDER HELPER EVIDENCE`, after the program.
 const REPOSITORY_ARGUMENT: int = 1
@@ -21,7 +22,7 @@ def main() -> Result[None, str]:
         return Err("expected repository, lane, home, builder, helper and evidence")
     repo = Path(values[REPOSITORY_ARGUMENT])
     evidence = Path(values[EVIDENCE_ARGUMENT])
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(evidence)?
     context = NativeContext(
         repo=repo, lane=Path(values[LANE_ARGUMENT]), home=Path(values[HOME_ARGUMENT]), builder=values[BUILDER_ARGUMENT],
         stdlib=repo.joinpath("loaves/stdlib").0, evidence=evidence, timings=evidence.joinpath("timings.tsv"),

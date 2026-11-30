@@ -4,6 +4,7 @@ from std.json import JsonValue
 from std.mcp import IntegerBounds, ToolSpec, closed_tool_arguments
 from std.serde.json import Deserialize
 from graph_inspection import MAXIMUM_CONTEXT_BUDGET, MINIMUM_CONTEXT_BUDGET
+from files import json_text
 
 pub const GRAPH_TASK_TOOL_NAME: str = "context_for_task"
 
@@ -51,4 +52,4 @@ pub def decode_graph_task(arguments: JsonValue) -> Result[GraphTaskArguments, st
         return Err("a nonempty task or declaration is required")
     if invalid_budget:
         return Err("budget must be an integer")
-    return GraphTaskArguments.from_json(arguments.to_json().map_err((error) => error.message())?)
+    return GraphTaskArguments.from_json(json_text(arguments)?)

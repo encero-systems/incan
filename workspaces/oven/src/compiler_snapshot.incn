@@ -18,6 +18,7 @@ from pub::incan_worker_host.record_snapshot import (
     snapshot_record_key,
 )
 from store_path_conversion import store_path
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub class StagedSnapshot:
@@ -39,8 +40,8 @@ pub def stage_selected_snapshot(
     allowed_roots: list[str], format_profile: str,
 ) -> Result[StagedSnapshot, str]:
     """Bind the worker to this invocation's physical bakery without rebinding the configured home."""
-    selected_path = location.path.resolve().map_err((error) => error.message())?
-    engine_path = store.resolve().map_err((error) => error.message())?
+    selected_path = io_result(location.path.resolve())?
+    engine_path = io_result(store.resolve())?
     if selected_path.0 != engine_path.0:
         return Err("compiler snapshot store differs from the invocation's selected bakery")
     if location.source != BAKERY_OVERRIDE:
@@ -48,7 +49,7 @@ pub def stage_selected_snapshot(
     root = store_path(store)
     if selected.root.placement != root.placement or selected.root.value != root.value:
         return Err("compiler snapshot belongs to another physical store")
-    identity = store_identity(root).map_err((error) => error.message())?
+    identity = store_result(store_identity(root))?
     # A worker authority belongs to one home and one selected physical store. No locator enters activation messages.
     parts = [home.0, engine_path.0, identity]
     key = hexlify(sha256.digest("".join([str(len(part)) + ":" + part for part in parts]).encode("utf-8")))
@@ -78,7 +79,7 @@ pub def stage_snapshot(
     if selected.generation < 1 or selected.index == "" or selected.pin is None:
         return Err("compiler snapshot must name a leased nonempty view")
     roots = canonical_roots(allowed_roots)?
-    identity = store_identity(root).map_err((error) => error.message())?
+    identity = store_result(store_identity(root))?
     handle = SnapshotHandle(
         store_id=identity,
         generation=selected.generation,
@@ -92,8 +93,6 @@ pub def stage_snapshot(
     encoded = encode_snapshot_record(handle)?
     digest = hexlify(sha256.digest(encoded))
     view = home_view(home, store, identity)?
-    home_snapshot = placed_snapshot(root, view).map_err((error) => error.message())?
-    published = commit(put(begin(home_snapshot), snapshot_record_key(digest), encoded)).map_err(
-        (error) => error.message(),
-    )?
+    home_snapshot = store_result(placed_snapshot(root, view))?
+    published = store_result(commit(put(begin(home_snapshot), snapshot_record_key(digest), encoded)))?
     return Ok(StagedSnapshot.retained(digest, home, selected, published))

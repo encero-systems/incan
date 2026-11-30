@@ -10,6 +10,7 @@ from scratch import scratch_directory
 from toolchain import NativeCrate, Toolchain, load_toolchain
 from unit import UnitDescription, describe
 from unit_rust import add_extern, add_rust_root
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_an_owned_rust_facet_is_linked_and_declared_exactly_once() -> Result[None, str]:
@@ -65,7 +66,7 @@ def verify_relocated_incan_closure() -> Result[None, str]:
         assert application_output(project, toolchain)? == "2\n"
     # 2. Targets carry no durable compilation authority.
     first = root.joinpath("one")
-    first.joinpath("app/target").remove_tree().map_err((error) => error.message())?
+    io_result(first.joinpath("app/target").remove_tree())?
     assert application_output(first, toolchain)? == "2\n"
     # 3. Replacing one checkout's provider cannot retarget the other's baked bridge.
     write(first.joinpath("provider/src/lib.incn"), provider.replace("return 1", "return 2"))?

@@ -26,6 +26,7 @@ from intake import ManifestReader, read_project
 from manifest_intent import LocalDependency, ProjectIntent
 from pub::incan_platform.trace import Operation
 from jec import begin, record
+from error_text import intake_result
 
 
 @derive(Eq)
@@ -83,7 +84,7 @@ pub model LocalDemand:
         path = located
             .resolve()
             .map_err((error) => f"{self.project}: dependency `{declaration.alias}` at {located.0}: {error.message()}")?
-        project = read_project(path, reader).map_err((error) => error.message())?
+        project = intake_result(read_project(path, reader))?
         intent = project.intent.clone()
         # 2. The Loaf found is the package the edge asked for, so a path that now holds another Loaf is refused.
         if declaration.identity_declared and intent.name != declaration.package:
@@ -91,7 +92,7 @@ pub model LocalDemand:
         # 3. An edge that states a version accepts only a Loaf of that version.
         if let Some(requirement) = declaration.version_requirement:
             version = intent.version
-            if not version_matches(requirement, version, declaration.alias).map_err((error) => error.message())?:
+            if not intake_result(version_matches(requirement, version, declaration.alias))?:
                 return Err(f"local dependency {declaration.alias} does not satisfy {requirement}")
         # 4. A procedural macro runs in the compiler, so it is built for the host, whatever the edge's own domain.
         mut domain = self.domain.clone()
@@ -107,7 +108,7 @@ pub model LocalDemand:
         """
         if self.domain == DependencyDomain.Host or self.purpose != ActivationPurpose.Normal:
             return Ok(self)
-        project = read_project(Path(self.project), reader).map_err((error) => error.message())?
+        project = intake_result(read_project(Path(self.project), reader))?
         if project.intent.rust_type != "proc-macro":
             return Ok(self)
         mut selected = self
@@ -138,7 +139,7 @@ pub model LocalDemand:
         3. Each active slot becomes an edge with the features and defaults it selects.
         """
         # 1. The authored manifest is the only feature and dependency authority.
-        project = read_project(Path(self.project), reader).map_err((error) => error.message())?
+        project = intake_result(read_project(Path(self.project), reader))?
         intent = project.intent.clone()
         mut environment = ""
         if self.purpose == ActivationPurpose.Test:
@@ -156,7 +157,7 @@ pub model LocalDemand:
             build_unit_present=false,
             explicit_optional_aliases=intent_optional_aliases(intent, environment),
         )
-        activation = activate_unit(inputs, context, self.project).map_err((e) => e.message())?
+        activation = intake_result(activate_unit(inputs, context, self.project))?
         # 3. An active slot becomes an edge with the features and defaults it selects; an inactive one is dropped.
         mut active: list[ActiveEdge] = []
         for slot in activation.slots:

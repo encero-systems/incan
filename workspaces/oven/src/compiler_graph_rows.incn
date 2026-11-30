@@ -10,6 +10,7 @@ from pub::internal_models.graph_crumb_fields import (
 )
 from pub::internal_models import ProducerRank, stage_name
 from pub::internal_models.records import RecordKey, RecordRequest
+from error_text import crumb_result
 
 const EVALUATION: bytes = b"evalua\x00"
 const INCOMING: bytes = b"edginc\x00"
@@ -187,7 +188,7 @@ pub def read_identity(reader_slot: str, edge: OutgoingEdge) -> Result[str, str]:
     stable_request = RecordRequest(key=stable_key, selection=edge.request.selection, byte_limit=edge.request.byte_limit)
     value = Value.Tuple([Value.Text(reader_slot), Value.Text(edge.profile), request_value(stable_request)])
     mut budget = operation_budget(0)?
-    logical = value_hash(value, Projection.Canonical, budget).map_err((error) => error.message())?
+    logical = crumb_result(value_hash(value, Projection.Canonical, budget))?
     return Ok(hexlify(logical.digest))
 
 

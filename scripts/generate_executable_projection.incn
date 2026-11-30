@@ -4,7 +4,7 @@ from std.encoding.hex import hexlify
 from std.environ import args
 from std.fs import Path
 from std.hash import sha256
-from check_support import read, repository_root
+from check_support import environ_result, read, repository_root, write
 
 const PREFIX: str = "incan.graph.executable/1/"
 const HEADER: str = "// Generated from the Incan executable shapes by scripts/generate_executable_projection.incn."
@@ -169,10 +169,10 @@ def run(root: Path, check: bool) -> Result[None, str]:
         return Ok(None)
     if check:
         return Err("native checked executable projection is stale")
-    return target.write_text(expected, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(target, expected)
 
 
 def main() -> Result[None, str]:
     """Run the graph executable projection generator for this checkout."""
-    options = args().map_err((error) => error.message())?
+    options = environ_result(args())?
     return run(repository_root()?, "--check" in options)

@@ -21,13 +21,14 @@ from column_envelope_cases import check_envelope
 from column_read_data import refusal, case_budget, same_values, require_accepted
 from fixture_adapter import logical_items, integer
 from encoding_test_support import backing
+from error_text import column_result, crumb_result, json_result
 
 
 pub def check_columns(example: JsonValue) -> Result[bool, str]:
     """Every proper prefix is a separate decoder invocation with fresh operation budgets."""
     data = hex_bytes(text(example, "input_hex")?)?
     if let Some(transform) = example.get("transform"):
-        match CaseTransform.from_value(transform.expect_str().map_err((e) => e.message())?):
+        match CaseTransform.from_value(json_result(transform.expect_str())?):
             Some(CaseTransform.AllProperPrefixes) => pass
             None => return Err("unknown column transform")
         for length in range(len(data)):
@@ -45,17 +46,17 @@ def check_one(example: JsonValue, data: bytes) -> Result[bool, str]:
 
     if operation == CaseOperation.BinaryDecode:
         return check_envelope(example, data)
-    mut setup = Budget.create(bytes=134217728, elements=8388608, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=134217728, elements=8388608, depth=128))?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     mut name = text(example, "type")?
     # The negative vector's legacy spelling is translated explicitly before shared selector parsing.
     if let Some(alias) = FixtureScalarAlias.from_value(name):
         name = alias.scalar_kind().value()
-    node = parse_type(name, setup).map_err((e) => e.message())?
+    node = crumb_result(parse_type(name, setup))?
     mut absent = AbsentPolicy.Required
     if let Some(value) = example.get("absent"):
-        absent = absence(value.expect_str().map_err((e) => e.message())?)?
+        absent = absence(json_result(value.expect_str())?)?
     match operation:
         CaseOperation.ColumnDictionary => return check_keys(example, data, node, dictionary, setup)
         CaseOperation.ColumnBlock => return check_block(example, data, node, absent, dictionary, setup)
@@ -79,11 +80,11 @@ def check_keys(
             require_accepted(expected)?
             mut values: list[Value] = []
             for code in range(keys.count):
-                values.append(key_at(keys, code, dictionary, setup).map_err((e) => e.message())?)
+                values.append(column_result(key_at(keys, code, dictionary, setup))?)
             wanted = key_values(expected, text(example, "type")?, "keys_hex", "values")?
             same_values(values, wanted, setup)?
-            rebuilt = build_keys(node, values, dictionary, setup).map_err((e) => e.message())?
-            encoded = encode_keys(node, rebuilt, dictionary, setup).map_err((e) => e.message())?
+            rebuilt = crumb_result(build_keys(node, values, dictionary, setup))?
+            encoded = crumb_result(encode_keys(node, rebuilt, dictionary, setup))?
             return compare_bytes(encoded, data)
 
 
@@ -97,7 +98,7 @@ def check_block(
 ) -> Result[bool, str]:
     """The external key context is an input; the block's values and physical encoding must be decoded."""
     expected = field(example, "expected")?
-    stored_type = cell_type(node, absent, setup).map_err((e) => e.message())?
+    stored_type = crumb_result(cell_type(node, absent, setup))?
     input_keys = key_values(example, text(example, "type")?, "dictionary_keys_hex", "dictionary_values")?
     mut writer_keys: Option[ColumnDictionary] = None
     mut keys: Option[ColumnKeys] = None
@@ -107,10 +108,10 @@ def check_block(
             # Invalid block types still receive the independently declared external key context.
             # The reader must reject encoding/type compatibility before using these keys.
             supplied = array(example, "dictionary_values")?
-            key_type = parse_type(text(supplied[0], "type")?, setup).map_err((e) => e.message())?
-        built = build_keys(key_type, input_keys, dictionary, setup).map_err((e) => e.message())?
-        raw = encode_keys(key_type, built, dictionary, setup).map_err((e) => e.message())?
-        keys = Some(read_keys(key_type, backing(raw)?, 0, dictionary, setup).map_err((e) => e.message())?)
+            key_type = crumb_result(parse_type(text(supplied[0], "type")?, setup))?
+        built = crumb_result(build_keys(key_type, input_keys, dictionary, setup))?
+        raw = crumb_result(encode_keys(key_type, built, dictionary, setup))?
+        keys = Some(column_result(read_keys(key_type, backing(raw)?, 0, dictionary, setup))?)
         writer_keys = Some(built)
     mut budget = case_budget(example)?
     decoded = read_block(node, absent, integer(example, "logical_count")?, backing(data)?, 0, keys, dictionary, budget)
@@ -121,9 +122,7 @@ def check_block(
             same_values(values, logical_items(array(expected, "values")?)?, setup)?
             if block.encoding != encoding(integer(expected, "encoding")?)?:
                 return Err("decoded encoding differs")
-            encoded = write_block(node, absent, values, block.encoding, writer_keys, dictionary, setup).map_err(
-                (e) => e.message(),
-            )?
+            encoded = crumb_result(write_block(node, absent, values, block.encoding, writer_keys, dictionary, setup))?
             return compare_bytes(encoded, data)
 
 
@@ -145,7 +144,7 @@ def check_column(
             require_accepted(expected)?
             mut values: list[Value] = []
             for position in range(column.rows):
-                values.append(column_at(column, position, dictionary, setup).map_err((e) => e.message())?)
+                values.append(column_result(column_at(column, position, dictionary, setup))?)
             same_values(values, logical_items(array(expected, "values")?)?, setup)?
             expected_encodings = array(expected, "encodings")?
             if len(column.blocks) != len(expected_encodings):
@@ -153,11 +152,11 @@ def check_column(
             mut choices = ColumnChoice(blocks=[])
             for index in range(len(column.blocks)):
                 if column.blocks[index].encoding != encoding(
-                    expected_encodings[index].expect_int().map_err((e) => e.message())?,
+                    json_result(expected_encodings[index].expect_int())?,
                 )?:
                     return Err("decoded block encoding differs")
                 choices.blocks.append(column.blocks[index].encoding)
-            encoded = write_column(node, absent, values, choices, dictionary, setup).map_err((e) => e.message())?
+            encoded = crumb_result(write_column(node, absent, values, choices, dictionary, setup))?
             return compare_bytes(encoded, data)
 
 

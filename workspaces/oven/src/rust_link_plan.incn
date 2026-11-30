@@ -7,6 +7,7 @@ from rust_link_out import declared_out_reads, generated_link_path
 from rust_link_owner import VerifiedLinkOwner
 from rust_link_records import LinkArgument, LinkInput, LinkObject, LinkRecord, used_sources
 from unit_freshness import fingerprint
+from pub::incan_platform.error_text import io_result
 
 
 pub model LinkInvocation:
@@ -125,7 +126,7 @@ def package_link_path(root: Path, source: LinkInput) -> Result[Path, str]:
         return Ok(path)
     if source.kind != "tree" or not path.is_dir() or path.is_symlink():
         return Err(f"{source.name}: native source does not name a physical package tree")
-    physical = path.resolve().map_err((error) => error.message())?
+    physical = io_result(path.resolve())?
     if physical.0 != path.0 or publisher_tree_digest(source.members)? != source.digest:
         return Err(f"{source.name}: declared package source tree differs from its recorded digest or location")
     for member in source.members:

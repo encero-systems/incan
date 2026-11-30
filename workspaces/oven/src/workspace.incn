@@ -23,6 +23,7 @@ from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
+from error_text import intake_result, json_result, toml_result
 
 pub const INSPECT_USAGE: str = "oven workspace inspect [--format text|json] [--workspace] [--member NAME_OR_PATH]... [--exclude NAME_OR_PATH]..."
 # 0.5.1's workspace capability report: capabilities still apply per member.
@@ -207,7 +208,7 @@ pub model Workspace:
         shared = shared_tables(self.root, self.manifest)?
         for key in sorted([key for key in shared.keys()]):
             fields[key] = shared[key]
-        return JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())
+        return json_result(JsonValue.object(fields).to_pretty_json())
 
 
 pub def selected(selection: Selection) -> bool:
@@ -269,7 +270,7 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
     validate_workspace(root_table, manifest.0).map_err((refusal) => f"invalid workspace: {refusal.message()}")?
     listed = strings(document, "workspace.members", manifest)?
     mut members: list[Member] = []
-    if let Some(name) = document.get_optional[str]("project.name").map_err((error) => error.message())?:
+    if let Some(name) = toml_result(document.get_optional[str]("project.name"))?:
         members.append(Member(name=name, relative=".", root=root, is_root_member=true))
     excluded = [normalized(item) for item in strings(document, "workspace.exclude", manifest)?]
     mut directories: list[str] = []
@@ -294,7 +295,7 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
             .parse(read(member_manifest)?)
             .map_err((error) => f"{member_manifest.0}: {error.message()}")?
         mut name = ""
-        match member_document.get_optional[str]("project.name").map_err((error) => error.message())?:
+        match toml_result(member_document.get_optional[str]("project.name"))?:
             Some(declared) => name = declared
             None => return Err(f"{member_manifest.0}: a workspace member needs [project] name")
         members.append(Member(name=name, relative=relative, root=root.joinpath(relative)))
@@ -416,7 +417,7 @@ def root_origin() -> Result[Option[ScopeOrigin], str]:
     match toml.parse(read(manifest)?):
         Err(_) => return Ok(None)
         Ok(document) =>
-            if "workspace" not in document.as_table().map_err((error) => error.message())?:
+            if "workspace" not in toml_result(document.as_table())?:
                 return Ok(None)
             origin, _members = read_workspace(working, manifest, document)?.implicit_scope()?
             return Ok(Some(origin))
@@ -537,7 +538,7 @@ def member_operand(command: str, member: Member) -> Result[str, str]:
     """The PATH a command takes for a member: its program or checked entry source, else its directory."""
     if command not in ["run", "check"]:
         return Ok(member.root.0)
-    project = read_project(member.root).map_err((error) => error.message())?
+    project = intake_result(read_project(member.root))?
     source_root = Path(source_root_of(project))
     program = source_root.joinpath("main.incn")
     if program.is_file():

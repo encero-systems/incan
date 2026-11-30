@@ -1,7 +1,7 @@
 """Build every Incan benchmark with the selected installed release toolchain."""
 
 from rust::std::process import exit
-from benchmark_support import capture, repository_root, select_toolchain
+from benchmark_support import capture, io_result, repository_root, select_toolchain
 
 
 def main() -> None:
@@ -23,7 +23,7 @@ pub def check_all() -> Result[int, str]:
     toolchain = select_toolchain()?
     mut sources: list[str] = []
     for area in ["compute", "sorting", "collections"]:
-        for source in directory.joinpath(area).rglob("*.incn").map_err((error) => error.message())?:
+        for source in io_result(directory.joinpath(area).rglob("*.incn"))?:
             if "/target/" not in source.0:
                 sources.append(source.0)
     mut failures = 0

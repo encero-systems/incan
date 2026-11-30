@@ -13,6 +13,7 @@ from compiler_body_values import SelectedBodyPage, encode_body_inventory, select
 from compiler_graph_records import reusable_owner_records
 from compiler_plan_values import LOWERING_PROFILE
 from publication import publish_binary
+from files import read_bytes
 
 # Where each operand of a reopened-peer supply sits: the bakery, the request directory, the private output directory and
 # the module, followed by the changed readers.
@@ -38,7 +39,7 @@ pub def supply(arguments: list[str]) -> Result[None, str]:
     destination = Path(arguments[DESTINATION_ARGUMENT])
     source = arguments[MODULE_ARGUMENT]
     changed = set(arguments[FIRST_READER_ARGUMENT:])
-    raw = directory.joinpath(REOPEN_SELECTION).read_bytes().map_err((error) => error.message())?
+    raw = read_bytes(directory.joinpath(REOPEN_SELECTION))?
     selected = reopen_executable_snapshot(bakery.0, raw)?
     origin = selected.origin
     graph = selected.graph
@@ -55,7 +56,7 @@ pub def supply(arguments: list[str]) -> Result[None, str]:
             continue
         if len(offered) != 1:
             return Err("reopened module has conflicting placement pages")
-        if offered[0].read_bytes().map_err((error) => error.message())? != retained.value:
+        if read_bytes(offered[0])? != retained.value:
             return Err("reopened plan module differs from the selected snapshot")
         mut witnessed: set[str] = set()
         for read in retained.receipt.witnesses:

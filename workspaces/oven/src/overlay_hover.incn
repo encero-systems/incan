@@ -8,6 +8,8 @@ from pub::incan_platform.path_components import names_current_directory
 from compiler_source_projection import project_source, signature_key, signature_record
 from intake import ManifestReader, read_project
 from store_path_conversion import snapshot
+from error_text import intake_result
+from pub::incan_platform.error_text import store_result
 
 
 pub def overlay_hover(
@@ -56,7 +58,7 @@ pub def overlay_hover(
         None => return Ok(None)
         Some(found) =>
             path = imported_path(document, found[0])
-            selected = snapshot(store, view).map_err((error) => error.message())?
+            selected = store_result(snapshot(store, view))?
             for facet in declaration_facets(found[1]):
                 signature = signature_key(origin, path, facet)
                 key = encode_record_key(signature)?
@@ -128,7 +130,7 @@ def imported_path(document: str, module: str) -> str:
 def program_origin(program: Path, entry: Path) -> Result[str, str]:
     """The record origin of the program: its package's name, or a manifest-free entry's file stem."""
     if program.joinpath("loaf.toml").is_file():
-        project = read_project(program, ManifestReader()).map_err((error) => error.message())?
+        project = intake_result(read_project(program, ManifestReader()))?
         return Ok(project.intent.name)
     return Ok(entry.stem())
 

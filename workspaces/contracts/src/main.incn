@@ -32,7 +32,7 @@ from cli import compare_cli
 from batch import run_batches, run_separate
 from group_hints import hint_path
 from timing import report as report_time
-from files import make_directory
+from files import io_result, make_directory
 from workers import Background, Invocation, finish_background, invoke_many, start_background
 from protocols import ProtocolRunner, forwarded_lines, protocol_case, run_protocols
 
@@ -405,10 +405,10 @@ def family_work_order(settings: Settings, families: list[str]) -> list[str]:
 def worker_runner(settings: Settings) -> Result[ProtocolRunner, str]:
     """This runner as a family or protocol worker starts it: absolute paths and the flags every worker keeps."""
     executable = current_exe().map_err((error) => str(error))?
-    root = settings.root.resolve().map_err((error) => error.message())?
+    root = io_result(settings.root.resolve())?
     mut incan = settings.incan
     if "/" in incan:
-        incan = Path(incan).absolute().map_err((error) => error.message())?.0
+        incan = io_result(Path(incan).absolute())?.0
     mut flags: list[str] = []
     if settings.isolated:
         flags.append("--isolated")
@@ -445,7 +445,7 @@ def protocol_outcomes(settings: Settings, scratch: Path, selected: list[Fixture]
 def family_requests(settings: Settings, scratch: Path, families: list[str], jobs: int) -> Result[list[Invocation], str]:
     """Prepare independent capture directories while preserving the shared scratch and canonical fixture scope."""
     runner = worker_runner(settings)?
-    retained = scratch.absolute().map_err((error) => error.message())?
+    retained = io_result(scratch.absolute())?
     mut requests: list[Invocation] = []
     for family in families:
         project = retained.joinpath(f"family-worker-{family.replace("/", "-")}")

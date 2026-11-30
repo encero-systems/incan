@@ -12,6 +12,8 @@ from rust_registry import read_registry_units, registry_selection, resolve_regis
 from toolchain import located
 from toolchain_types import Toolchain
 from unit_publication import publication
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub model BootstrapInstalledPin:
@@ -83,7 +85,7 @@ pub def admit_bootstrap_installed(
         return Err("the bootstrap installed dependency disagrees with the admitted registry entry")
     path = Path(sole_library(selected)?)
     verify_transport(document, closure, path, pin)?
-    physical = path.resolve().map_err((error) => error.message())?
+    physical = io_result(path.resolve())?
     admitted = BootstrapInstalled(
         pin=pin, unit=selected, registry=registry, artifact=path, observation=observe(path)?.stamp, physical=physical.0,
         closure=closure, closure_observation=closure_observation, selection=selection,
@@ -112,8 +114,8 @@ def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: Bo
             if required_text(row, "unit")? != pin.native_unit:
                 return Err("the admitted bootstrap entry names another recorded native Unit")
             matching += 1
-    externs = document.require("externs").map_err((error) => error.message())?
-    external = externs.require(pin.entry).map_err((error) => error.message())?
+    externs = json_result(document.require("externs"))?
+    external = json_result(externs.require(pin.entry))?
     path = located(closure.parent(), required_text(external, "path")?)
     if matching != 1 or path != artifact.0 or required_text(external, "payload_digest")? != pin.payload_sha256:
         return Err("the admitted bootstrap entry names another extern or payload digest")
@@ -128,7 +130,7 @@ pub def verify_bootstrap_payload(boundary: BootstrapInstalled) -> Result[None, s
         or current_document_stamp(boundary.selection)? != boundary.selection_observation
     ):
         return Err("the selected bootstrap registry documents changed")
-    physical = path.resolve().map_err((error) => error.message())?
+    physical = io_result(path.resolve())?
     if physical.0 != boundary.physical or not path.is_file() or path.is_symlink() or observe(path)?.stamp != boundary.observation:
         return Err(f"{path.0}: bootstrap installed payload changed")
     identity, payload = publication(path)?

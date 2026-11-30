@@ -18,6 +18,7 @@ from pub::incan_mir_plan import (
 )
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
+from pub::incan_platform.error_text import store_result
 
 pub const LOWERING_PROFILE: str = "incan.lowering-records/12"
 # Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
@@ -127,7 +128,7 @@ pub def carried_lowering_demand(
         evidence = (prior.value_digest, lowering_demand_digest(prior.receipt, demand)?)
     if hexlify(sha256.digest(product)) != evidence[0]:
         return Err("a reused lowering record differs from its selected graph authority")
-    value = match get(graph, encode_record_key(demand)?).map_err((error) => error.message())?:
+    value = match store_result(get(graph, encode_record_key(demand)?))?:
         Some(bytes) => bytes
         None => return Err("a reused lowering record has no selected demand")
     return Ok((value, evidence[1]))
@@ -175,7 +176,7 @@ pub def admitted_plan(graph: Snapshot, module: Borrowed[AdmittedPlanModule]) -> 
     """An admitted module's plan with its functions' events, read from the graph when its selection kept none."""
     if module.events:
         return Ok(module.plan.clone())
-    encoded = match get(graph, encode_record_key(module.key)?).map_err((error) => error.message())?:
+    encoded = match store_result(get(graph, encode_record_key(module.key)?))?:
         Some(value) => value
         None => return Err("an admitted plan module lost its selected value")
     plan = decode_plan_module(encoded).map_err((error) => f"selected plan-module record refused: {error:?}")?
@@ -259,7 +260,7 @@ pub def encode_plan_selection(origin: str, kept: list[SelectedPlanModule]) -> Re
 pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[str, SelectedPlanModule], str]:
     """The kept slots of the origin's recorded plan-module selection, by output-index entry; none when unrecorded."""
     mut kept: Dict[str, SelectedPlanModule] = {}
-    encoded = match get(selected, plan_selection_key(origin)).map_err((error) => error.message())?:
+    encoded = match store_result(get(selected, plan_selection_key(origin)))?:
         Some(value) => value
         None => return Ok(kept)
     fields = decode_graph_row(encoded, PLAN_SELECTION_ROW, plan_selection_description(), 2)?
@@ -368,7 +369,7 @@ pub def value_frame(selected: Snapshot, key: RecordKey) -> Result[Option[ValueFr
     if selected.root.placement.startswith("memory:"):
         return Ok(None)
     value_key = encode_record_key(key)?
-    match locate_value(selected, value_key).map_err((error) => error.message())?:
+    match store_result(locate_value(selected, value_key))?:
         None => return Ok(None)
         Some(location) =>
             if location.tombstone:
@@ -495,7 +496,7 @@ pub def select_plan_modules(
                 page.offset = frame.offset
                 page.length = frame.length
             None =>
-                page.value = match get(selected, entry.output).map_err((error) => error.message())?:
+                page.value = match store_result(get(selected, entry.output))?:
                     Some(value) => value
                     None => return Err("a selected plan module lost its value")
         selection.pages.append(page)

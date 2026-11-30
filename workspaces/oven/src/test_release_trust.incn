@@ -24,11 +24,13 @@ from release_trust import (
     stamp_of,
     stamped,
 )
+from error_text import encoding_result
+from pub::incan_platform.error_text import io_result
 
 
 def raw(encoded: str) -> Result[bytes, str]:
     """Decode one fixture."""
-    return b64decode(encoded).map_err((error) => error.message())
+    return encoding_result(b64decode(encoded))
 
 
 def text(encoded: str) -> Result[str, str]:
@@ -44,7 +46,7 @@ def trust_text(root: str) -> Result[str, str]:
 
 def put(path: Path, content: str) -> Result[None, str]:
     """Write one text file."""
-    return path.write_text(content, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(content, "utf-8", "strict", None))
 
 
 def stamp() -> Result[Carried, str]:
@@ -56,7 +58,7 @@ def stamp() -> Result[Carried, str]:
 
 pub def test_a_stamped_binary_refuses_an_unsigned_archive_in_a_fresh_home() -> Result[None, str]:
     """A fresh home changes nothing: an archive with no signature bundle beside it is refused by name."""
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     asset = scratch.path().joinpath("toolchain.tar.zst")
     put(asset, text(archive())?)?
     match admit_release(asset, Some(stamp()?)):
@@ -71,7 +73,7 @@ pub def test_a_stamped_binary_refuses_an_unsigned_archive_in_a_fresh_home() -> R
 
 pub def test_a_stamped_binary_refuses_a_tampered_archive() -> Result[None, str]:
     """An archive changed after it was signed is refused by its digest, though its bundle is beside it."""
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     asset = scratch.path().joinpath("toolchain.tar.zst")
     put(asset, text(archive())? + "one more member\n")?
     put(Path(asset.0 + BUNDLE_SUFFIX), text(bundle())?)?
@@ -90,11 +92,11 @@ pub def test_a_verified_archive_records_its_signer_and_an_unverified_one_records
     2. The signed archive is admitted against the stamp, and the verification names the signer.
     3. Only then does the home carry the signer file the archive ships.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     home = scratch.path().joinpath("home")
     stage = scratch.path().joinpath("stage")
     for directory in [home, stage]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     put(stage.joinpath(CARRIED_TRUST), trust_text(other_trusted_root())?)?
     # 1. No first archive is trusted for the signer it claims.
     assert not record(None, stage, home)?
@@ -123,9 +125,9 @@ pub def test_an_unstamped_binary_verifies_nothing_and_a_damaged_stamp_refuses() 
     2. A signer file in the home is a record, never a signer: an unstamped binary still verifies nothing.
     3. A stamp that cannot be read as a signer refuses, rather than counting as none.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     home = scratch.path().joinpath("home")
-    home.mkdir(true, true).map_err((error) => error.message())?
+    io_result(home.mkdir(true, true))?
     asset = scratch.path().joinpath("toolchain.tar.zst")
     put(asset, text(archive())?)?
     # 1. Nothing carried, nothing verified.
@@ -148,11 +150,11 @@ pub def test_a_packed_archive_ships_the_signer_its_toolchain_carries() -> Result
     1. Packing an installation that carries a signer stages it; packing one that carries none stages nothing.
     2. An installation whose signer file is damaged does not pack.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     installed = scratch.path().joinpath("installed")
     stage = scratch.path().joinpath("stage")
     for directory in [installed, stage]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     # 1. Only what the installation carries is shipped.
     assert not ship(installed, stage)?
     put(installed.joinpath(CARRIED_TRUST), trust_text(trusted_root())?)?
@@ -171,11 +173,11 @@ pub def test_a_stamped_binary_verifies_with_the_signer_its_home_recorded() -> Re
     1. In a fresh home a stamped binary verifies with its stamp.
     2. Once a verified archive recorded another signer file, the binary verifies with that record.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     home = scratch.path().joinpath("home")
     stage = scratch.path().joinpath("stage")
     for directory in [home, stage]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     asset = scratch.path().joinpath("toolchain.tar.zst")
     put(asset, text(archive())?)?
     put(Path(asset.0 + BUNDLE_SUFFIX), text(bundle())?)?

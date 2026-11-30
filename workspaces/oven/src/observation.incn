@@ -34,6 +34,8 @@ from semantic_text import positioned_source
 from pub::incan_platform.trace import Operation
 from jec import begin, record
 from trace_adapter import reason, relay as relay_observations
+from error_text import encoding_result
+from files import read_bytes
 
 # How old a file's last change must be before its metadata can vouch for its bytes.
 pub const SETTLE_SECONDS: int = 2
@@ -277,7 +279,7 @@ pub model Ledger:
         2. Each file row and each directory row is read in full.
         """
         # 1. Only a ledger of this version, for the same kind of files, can vouch for the files it names.
-        encoded = self.location.read_bytes().map_err((error) => error.message())?
+        encoded = read_bytes(self.location)?
         fields = decode_graph_row(encoded, OBSERVATION_LEDGER, ledger_description(), 3)?
         if text(fields[LEDGER_EXTENSION_FIELD].value)? != self.extension:
             return Err("observation ledger selects a different source extension")
@@ -334,8 +336,8 @@ pub model Ledger:
         for path in sorted([key for key in self.files.keys()]):
             if Path(path).is_file():
                 file = self.files[path]
-                raw = unhexlify(file.digest).map_err((error) => error.message())?
-                code = unhexlify(file.code).map_err((error) => error.message())?
+                raw = encoding_result(unhexlify(file.digest))?
+                code = encoding_result(unhexlify(file.code))?
                 files.append(Value.Tuple([Value.Text(path), Value.Text(file.stamp), Value.Binary(raw), Value.Binary(code)]))
         mut directories: list[Value] = []
         for path in sorted([key for key in self.directories.keys()]):

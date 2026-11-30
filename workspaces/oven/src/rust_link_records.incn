@@ -5,6 +5,7 @@ from pub::incan_platform.path_components import names_no_entry
 from cfg_predicate import parse_selector
 from rust_fact_values import OutFile, fact_digest
 from toml_fields import optional_strings, required_string
+from error_text import toml_result
 
 
 pub enum LinkArgument:
@@ -73,7 +74,7 @@ pub def read_links(values: list[TomlValue]) -> Result[list[LinkRecord], str]:
 pub def refuse_tool_out(values: list[TomlValue]) -> Result[None, str]:
     """The publisher's tool inputs never accept a generated out source."""
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         for input in items(table, "inputs")?:
             if required_string(input, "kind")? == "out":
                 return Err("rust.facts.tool inputs cannot select kind out")
@@ -82,7 +83,7 @@ pub def refuse_tool_out(values: list[TomlValue]) -> Result[None, str]:
 
 def read_link(value: TomlValue) -> Result[LinkRecord, str]:
     """Decode one link record, refusing unknown fields."""
-    table = value.as_table().map_err((error) => error.message())?
+    table = toml_result(value.as_table())?
     closed(table, ["name", "target", "executable", "library", "sources", "objects", "environment"])?
     executable = read_executable(table)?
     library = required_string(value, "library.name")?
@@ -92,7 +93,7 @@ def read_link(value: TomlValue) -> Result[LinkRecord, str]:
     if library == "" or kind not in ["static", "dynamic"]:
         return Err("rust.facts.link library must name a static or dynamic carrier")
     if "library" in table:
-        closed(table["library"].as_table().map_err((error) => error.message())?, ["name", "kind"])?
+        closed(toml_result(table["library"].as_table())?, ["name", "kind"])?
     sources = read_sources(items(table, "sources")?)?
     names = set([source.name for source in sources])
     objects = read_objects(items(table, "objects")?, names)?
@@ -110,7 +111,7 @@ def read_executable(table: Dict[str, TomlValue]) -> Result[LinkExecutable, str]:
     if "executable" not in table:
         return Err("rust.facts.link requires one selected executable")
     value = table["executable"]
-    closed(value.as_table().map_err((error) => error.message())?, ["name", "owner", "path", "digest"])?
+    closed(toml_result(value.as_table())?, ["name", "owner", "path", "digest"])?
     path = required_string(value, "path")?
     owner = required_string(value, "owner")?
     digest = required_string(value, "digest")?
@@ -124,7 +125,7 @@ def read_sources(values: list[TomlValue]) -> Result[list[LinkInput], str]:
     mut sources: list[LinkInput] = []
     mut prior = ""
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         closed(table, ["name", "kind", "path", "digest", "members"])?
         name = required_string(value, "name")?
         kind = required_string(value, "kind")?
@@ -150,7 +151,7 @@ def read_members(values: list[TomlValue]) -> Result[list[OutFile], str]:
     mut members: list[OutFile] = []
     mut prior = ""
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         closed(table, ["path", "digest"])?
         path = required_string(value, "path")?
         digest = required_string(value, "digest")?
@@ -167,7 +168,7 @@ def read_objects(values: list[TomlValue], sources: set[str]) -> Result[list[Link
     mut reached: set[str] = set()
     mut prior = ""
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         closed(table, ["name", "language", "arguments", "reads"])?
         name = required_string(value, "name")?
         language = required_string(value, "language")?
@@ -215,7 +216,7 @@ def read_arguments(values: list[TomlValue]) -> Result[list[LinkArgument], str]:
     """Decode a compiler argument list, each entry one literal, owner, input or output value."""
     mut arguments: list[LinkArgument] = []
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         keys = [key for key in table.keys()]
         if len(keys) != 1:
             return Err("each link argument needs one literal, owner, input or output value")

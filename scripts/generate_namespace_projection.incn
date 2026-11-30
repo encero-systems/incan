@@ -3,7 +3,7 @@
 from rust::std::process import Command
 from std.environ import args, get_or
 from std.fs import Path
-from check_support import repository_root
+from check_support import environ_result, repository_root
 
 const GENERATOR: str = "scripts/namespace_projection/src/main.incn"
 const TARGET: str = "loaves/compiler/incan_frontend/src/typechecker/dependency_interface/checked_namespace/wire/projection.rs"
@@ -12,7 +12,7 @@ const TARGET: str = "loaves/compiler/incan_frontend/src/typechecker/dependency_i
 def main() -> Result[None, str]:
     """Keep the repository command while loading the schema only for namespace generation."""
     root = repository_root()?
-    options = args().map_err((error) => error.message())?
+    options = environ_result(args())?
     compiler = selected_compiler()
     mut command = Command.new(compiler)
     command.current_dir(root.0)

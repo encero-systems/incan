@@ -12,7 +12,7 @@ from codegen import (
 )
 from codegen import rust_iteration_enabled
 from darwin_executable import normalized_macho
-from files import make_directory, read, write
+from files import make_directory, read, read_bytes, write
 from graph_dependencies import prepare_graph
 from graph_rust import inspect_rust
 from features import FeatureRequest
@@ -29,6 +29,7 @@ from toolchain import Toolchain, load_toolchain, rust_compiler
 from unit_rust import compile_incan_library
 from rust::std::env::consts import OS
 from rust::std::process import Command
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]:
@@ -100,7 +101,7 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     assert build_rust_tests(request)? == programs
     # 3. Source edits invalidate the ordinary executable proof; the evidence that named a removed module is rescanned.
     write(source, rust_tests(7))?
-    removed.unlink().map_err((error) => error.message())?
+    io_result(removed.unlink())?
     rebuilt = build_rust_tests(request)?
     assert rebuilt == programs
     for program in rebuilt:
@@ -112,7 +113,7 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     for program in programs:
         assert run_rust_harness(Path(program), project)? == 0
     write(source, rust_tests(7))?
-    removed.unlink().map_err((error) => error.message())?
+    io_result(removed.unlink())?
     assert build_rust_tests(request)? == programs
     verify_incremental_revert(request, helper, helper_source, project)?
     # 4. A procedural macro retains its crate kind and sysroot proc_macro binding.
@@ -195,7 +196,7 @@ def scheduling_facet(name: str, local: list[LocalEdge] = []) -> LocalFacet:
 
 def verify_native_graph_publication(helper: Path, toolchain: Toolchain) -> Result[None, str]:
     """A cached native preparation returns a complete graph publication, restoring a lost filename binding."""
-    provider = helper.resolve().map_err((error) => error.message())?
+    provider = io_result(helper.resolve())?
     root = provider.parent().joinpath("graph_consumer")
     make_directory(root.joinpath("src"))?
     manifest = "[project]\nname='graph_consumer'\nversion='0.1.0'\n[dependencies]\nhelper={path='../helper'}\n"
@@ -205,14 +206,14 @@ def verify_native_graph_publication(helper: Path, toolchain: Toolchain) -> Resul
     prepared = prepare_graph(root, "debug", FeatureRequest(), {}, toolchain, [], true)?
     unit = prepared.built[facet.key()]
     graph = Path(unit.directory).joinpath("helper.incngraph")
-    original = graph.read_bytes().map_err((error) => error.message())?
+    original = read_bytes(graph)?
     _ = inspect_rust(root, "debug", FeatureRequest(), {}, toolchain, true)?
     # Losing a filename is not losing a fact, and a cached preparation must not return a partial publication.
-    Path(unit.artifact).unlink().map_err((error) => error.message())?
+    io_result(Path(unit.artifact).unlink())?
     restored = inspect_rust(root, "debug", FeatureRequest(), {}, toolchain, true)?
     assert len(restored) > 0
     assert Path(unit.artifact).is_file(), "cached native preparation returned an incomplete library publication"
-    assert graph.read_bytes().map_err((error) => error.message())? == original
+    assert read_bytes(graph)? == original
     return Ok(None)
 
 
@@ -281,7 +282,7 @@ def verify_relocated_harnesses(request: RustBuild, project: Path, relocated: Pat
     write(relocated.joinpath("loaf.toml"), read(project.joinpath("loaf.toml"))?)?
     for directory in ["src", "tests"]:
         make_directory(relocated.joinpath(directory))?
-        for source in project.joinpath(directory).iterdir().map_err((error) => error.message())?:
+        for source in io_result(project.joinpath(directory).iterdir())?:
             destination = relocated.joinpath(directory).joinpath(source.name())
             write(destination, read(source)?)?
     mut selected = request
@@ -380,7 +381,7 @@ def macho_fixture(
 def verify_incremental_revert(request: RustBuild, helper: Path, original: str, project: Path) -> Result[None, str]:
     """A dependency body edit changes executable behavior; reverting restores it through the same scratch cache."""
     if rust_iteration_enabled(request.profile, get_or("INCAN_RUST_INCREMENTAL", "")):
-        root = helper.resolve().map_err((error) => error.message())?
+        root = io_result(helper.resolve())?
         facet = local_facet(root.0, DependencyDomain.Target, "helper")
         slot = facet_slot(facet, request.profile)
         output = rust_output(project, request.profile)
@@ -409,7 +410,7 @@ def verify_macro_domains(macro: Path, helper: Path, request: RustBuild) -> Resul
     # 1. Both fixtures declare version 1.0.0.
     roles = [(macro, DependencyDomain.Host, "macro_fixture"), (helper, DependencyDomain.Target, "helper")]
     for project, domain, name in roles:
-        root = project.resolve().map_err((error) => error.message())?
+        root = io_result(project.resolve())?
         facet = local_facet(root.0, domain, name)
         directory = rust_output(macro, request.profile).joinpath(f"{name}-{facet_slot(facet, request.profile)}")
         assert directory.is_dir(), f"{name} must retain its {domain.value()} producer identity"

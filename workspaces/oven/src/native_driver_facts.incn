@@ -6,12 +6,13 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from bakery import fact_member, find_executable_payload
 from bakery_records import Fact, layout_fact_text
-from files import json_text
+from files import json_text, parse_json
 from home_paths import select_bakery
 from observation import FileMetadata, file_metadata
 from payload_types import PayloadAdmission
 from rust_bakery import rust_unit_name
 from unit_publication import verified_payload
+from pub::incan_platform.error_text import io_result
 
 
 pub def retain_release_driver_facts(
@@ -36,13 +37,11 @@ pub def retain_binary_pair(store: Path, driver: Path, linker: Path, destination:
         "driver": primary,
         "companion": companion,
     })
-    temporary = TemporaryDirectory.try_new_with(".driver-facts-", "", Some(destination.parent())).map_err(
-        (error) => error.message(),
-    )?
+    temporary = io_result(TemporaryDirectory.try_new_with(".driver-facts-", "", Some(destination.parent())))?
     pending = temporary.path().joinpath("pair.json")
-    pending.write_text(json_text(report)? + "\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(pending.write_text(json_text(report)? + "\n", "utf-8", "strict", None))?
     # A reader sees one complete report or no report. An earlier result at the chosen name is never replaced.
-    return destination.hardlink_to(pending).map_err((error) => error.message())
+    return io_result(destination.hardlink_to(pending))
 
 
 def retain_binary_fact(store: Path, binary: Path) -> Result[JsonValue, str]:
@@ -65,7 +64,7 @@ def retain_binary_fact(store: Path, binary: Path) -> Result[JsonValue, str]:
         return Err(f"the producing Bakery names another native binary Fact: {binary.0}")
     require_member(fact, binary.name(), executable, executable_info, true)?
     require_member(fact, scan.name(), dependencies, dependency_info, false)?
-    document = JsonValue.parse(layout_fact_text(fact, "rust binary")?).map_err((error) => error.message())?
+    document = parse_json(layout_fact_text(fact, "rust binary")?)?
     return Ok(JsonValue.object({"fact": document, "mode": JsonValue.int(executable_info.mode % 4096)}))
 
 

@@ -8,6 +8,7 @@ from registry_source_lock import IssuedSourceGraph
 from rust_activation import DependencyDomain, TargetConfiguration, version_matches
 from rust_source import RustDependencyDeclaration
 from semver_req import compare_version_order, parse_version
+from error_text import intake_result
 
 
 pub def activate_bootstrap_sources(
@@ -47,7 +48,7 @@ def source_for(
     for candidate in selection.candidates:
         if candidate.loaf != edge.package:
             continue
-        if not version_matches(requirement, candidate.version, edge.alias).map_err((error) => error.message())?:
+        if not intake_result(version_matches(requirement, candidate.version, edge.alias))?:
             continue
         if candidate.version in versions:
             return Err(f"{edge.package} {candidate.version}: more than one admitted source revision was offered")

@@ -3,16 +3,17 @@
 from std.fs import Path
 from files import make_directory
 from source_archive_codec import TarEntry, read_archive, write_archive
+from pub::incan_platform.error_text import io_result
 
 
 pub def extract_source_archive(
     archive: bytes, root: Path, set_mode: (Path, bool) -> Result[None, str],
 ) -> Result[None, str]:
     """Accept the producer's exact wire, then place only its decoded regular files in an empty physical stage."""
-    physical = root.resolve().map_err((error) => error.message())?
+    physical = io_result(root.resolve())?
     if physical.0 != root.0 or root.is_symlink() or not root.is_dir():
         return Err(f"{root.0}: source archive needs a physical private directory")
-    if len(root.iterdir().map_err((error) => error.message())?) != 0:
+    if len(io_result(root.iterdir())?) != 0:
         return Err(f"{root.0}: source archive stage is not empty")
     entries = read_archive(archive)?
     if write_archive(entries)? != archive:

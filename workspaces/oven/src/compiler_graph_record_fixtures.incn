@@ -2,6 +2,7 @@
 
 from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.records import RecordKey, RecordRequest, RecordSelection
+from pub::incan_platform.error_text import store_result
 
 
 pub def request(identity: str, selection: RecordSelection) -> RecordRequest:
@@ -28,7 +29,7 @@ pub def family_key(family: str, identity: str) -> RecordKey:
 
 pub def required(before: Snapshot, key: str) -> Result[bytes, str]:
     """Read one persisted envelope required by the test."""
-    match get(before, key).map_err((error) => error.message())?:
+    match store_result(get(before, key))?:
         Some(value) => return Ok(value)
         None => return Err(f"missing persisted envelope {key}")
 

@@ -44,6 +44,7 @@ from rust_target import target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit import discovered_project
 from unit_freshness import compiler_fingerprint
+from error_text import intake_result
 
 # The selection under which a root lock's last no-change reconciliation is retained beside the lock.
 const SETTLED_LOCK: str = "incan.oven.settled-lock/2"
@@ -352,7 +353,7 @@ def refuse_unmanaged_providers(projects: list[str], reader: ManifestReader) -> R
     that declares one is refused by name rather than resolved without it.
     """
     for project in unique(projects):
-        intent = read_project(Path(project), reader).map_err((error) => error.message())?.intent
+        intent = intake_result(read_project(Path(project), reader))?.intent
         for wanted in intent.providers:
             manifest = Path(project).joinpath("loaf.toml").0
             return Err(
@@ -424,10 +425,10 @@ def project_interop(root: Path, reader: ManifestReader) -> Result[list[LockInter
     One manifest's `[[interop.c.targets]]` contracts. Only the `[interop]` table is read here, so a project of any
     kind, a Rust facet's included, locks as before.
     """
-    snapshot = read_manifest_snapshot(root, reader).map_err((error) => error.message())?
+    snapshot = intake_result(read_manifest_snapshot(root, reader))?
     manifest = root.joinpath("loaf.toml").0
     table = snapshot.parsed.as_table().map_err((error) => f"{manifest}: {error.message()}")?
-    targets = parse_c_targets(table, manifest).map_err((error) => error.message())?
+    targets = intake_result(parse_c_targets(table, manifest))?
     return locked_interop(root.0, targets)
 
 

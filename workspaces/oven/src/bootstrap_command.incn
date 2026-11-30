@@ -16,6 +16,7 @@ from rust_target import compiler_version, target_configuration
 from toolchain import load_toolchain, rust_compiler
 from unit_freshness import compiler_fingerprint
 from unix_source_mode import set_unix_source_mode
+from pub::incan_platform.error_text import io_result
 
 
 pub model BootstrapSources:
@@ -32,15 +33,15 @@ pub model BootstrapSources:
 
 pub def bootstrap_lock(command: LockCommand, plan: BootstrapSources) -> Result[LockResult, str]:
     """Resolve the staged project with the ordinary lock grammar and current selected Rust target."""
-    requested = Path(command.path).resolve().map_err((error) => error.message())?
+    requested = io_result(Path(command.path).resolve())?
     if requested.0 != plan.project.0:
         return Err(f"{command.path}: the staged launcher locks only its assigned release bootstrap project")
     selected = load_toolchain()?
     identity = compiler_fingerprint(selected)?
     configuration = target_configuration(rust_compiler(selected))?
     installed = admit_bootstrap_installed(plan.installed, selected, configuration.triple, plan.profile)?
-    work = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    root = work.path().resolve().map_err((error) => error.message())?
+    work = io_result(TemporaryDirectory.try_new())?
+    root = io_result(work.path().resolve())?
     manifests = stage_issued_manifests([pin.source for pin in plan.pins], plan.index, root)?
     return lock_issued_project(
         command, LockToolchain(version=TOOLCHAIN, identity=identity), configuration,
@@ -52,10 +53,10 @@ pub def bootstrap_compile(
     options: ClosureOptions, plan: BootstrapSources, producer: ClosureProducer,
 ) -> Result[i32, str]:
     """Compile the exact lock generated in that stage with the existing public argument and result format."""
-    source = Path(options.sources).resolve().map_err((error) => error.message())?
+    source = io_result(Path(options.sources).resolve())?
     if source.0 != plan.archives.0 or options.profile != plan.profile:
         return Err("the staged launcher requires its approved source archive scope and producer profile")
-    output = Path(options.out).absolute().map_err((error) => error.message())?
+    output = io_result(Path(options.out).absolute())?
     if output.0 != plan.result.0:
         return Err("the staged launcher writes only its assigned compiled closure result")
     toolchain = load_toolchain()?

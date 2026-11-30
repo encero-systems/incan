@@ -3,6 +3,8 @@
 from std.io import _BytesIO
 from std.json import JsonKind, JsonValue
 from page_codec import Reader, put_number, put_text
+from error_text import json_result
+from json_fields import array_value, string_value
 
 const MAX_DEPTH: int = 32
 
@@ -43,17 +45,17 @@ pub def write_value(buffer: _BytesIO, value: JsonValue, depth: int = 0) -> Resul
         return put_number(buffer, 0)
     if kind == JsonKind.String:
         put_number(buffer, 1)?
-        return put_text(buffer, value.expect_str().map_err((error) => error.message())?)
+        return put_text(buffer, string_value(value)?)
     if kind == JsonKind.Array:
         put_number(buffer, 2)?
-        values = value.expect_array().map_err((error) => error.message())?
+        values = array_value(value)?
         put_number(buffer, len(values))?
         for item in values:
             write_value(buffer, item, depth + 1)?
         return Ok(None)
     if kind == JsonKind.Object:
         put_number(buffer, 3)?
-        values = value.expect_object().map_err((error) => error.message())?
+        values = json_result(value.expect_object())?
         put_number(buffer, len(values))?
         for key in sorted([key for key in values.keys()]):
             put_text(buffer, key)?
@@ -61,7 +63,7 @@ pub def write_value(buffer: _BytesIO, value: JsonValue, depth: int = 0) -> Resul
         return Ok(None)
     if kind == JsonKind.Bool:
         put_number(buffer, 4)?
-        if value.expect_bool().map_err((error) => error.message())?:
+        if json_result(value.expect_bool())?:
             return put_number(buffer, 1)
         return put_number(buffer, 0)
     return Err("installed linking and publication records cannot contain numeric values")

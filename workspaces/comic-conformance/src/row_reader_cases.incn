@@ -14,6 +14,7 @@ from encoding_test_support import backing
 from case_data import CaseTransform, ExpectedStatus, array, expected_status, field, hex_bytes, text
 from fixture_adapter import metadata, metadata_notation, record_value
 from row_read_data import category
+from error_text import binary_result, crumb_result, json_result
 
 
 pub def check_reader(example: JsonValue) -> Result[bool, str]:
@@ -23,7 +24,7 @@ pub def check_reader(example: JsonValue) -> Result[bool, str]:
     for item in array(example, "supplied_descriptions")?:
         supplied.append(Description(metadata=metadata(item)?, mode=DescriptionMode.Reference))
     if let Some(transform) = example.get("transform"):
-        selected = match CaseTransform.from_value(transform.expect_str().map_err((e) => e.message())?):
+        selected = match CaseTransform.from_value(json_result(transform.expect_str())?):
             Some(value) => value
             None => return Err("unknown binary corpus transform")
 
@@ -42,19 +43,19 @@ def case_budget(example: JsonValue) -> Result[Budget, str]:
     mut depth = 128
     if let Some(limits) = example.get("limits"):
         if let Some(value) = limits.get("elements"):
-            elements = value.expect_int().map_err((e) => e.message())?
+            elements = json_result(value.expect_int())?
         if let Some(value) = limits.get("depth"):
-            depth = value.expect_int().map_err((e) => e.message())?
-    return Budget.create(bytes=16777216, elements=elements, depth=depth).map_err((e) => e.message())
+            depth = json_result(value.expect_int())?
+    return crumb_result(Budget.create(bytes=16777216, elements=elements, depth=depth))
 
 
 def check_one(example: JsonValue, data: bytes, supplied: list[Description]) -> Result[bool, str]:
     """Only a typed production refusal satisfies a negative case; notation/setup errors are failures."""
     mut budget = case_budget(example)?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], budget))?
     mut require_sealed = false
     if let Some(value) = example.get("require_sealed"):
-        require_sealed = value.expect_bool().map_err((e) => e.message())?
+        require_sealed = json_result(value.expect_bool())?
     expected = field(example, "expected")?
     view = backing(data)?
     decoded = read_rows(view, supplied, registry, require_sealed, budget)
@@ -75,26 +76,26 @@ def check_one(example: JsonValue, data: bytes, supplied: list[Description]) -> R
 
 def check_accepted(rows: RowSet, expected: JsonValue, original: bytes) -> Result[bool, str]:
     """Compare expected logical records, then re-encode decoded facts/values rather than echoing input bytes."""
-    sealed = field(expected, "sealed")?.expect_bool().map_err((e) => e.message())?
+    sealed = json_result(field(expected, "sealed")?.expect_bool())?
     records = array(expected, "records")?
     if rows.len() != len(records) or rows.is_sealed() != sealed:
         return Err("decoded count or seal status differs")
-    mut budget = Budget.create(bytes=67108864, elements=4194304, depth=128).map_err((e) => e.message())?
-    descriptions = rows.descriptions(budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=67108864, elements=4194304, depth=128))?
+    descriptions = binary_result(rows.descriptions(budget))?
     notation = [metadata_notation(description.metadata) for description in descriptions]
     mut decoded: list[RowRecord] = []
     for index in range(rows.len()):
-        actual = rows.read_record(index, budget).map_err((e) => e.message())?
+        actual = binary_result(rows.read_record(index, budget))?
         if hexlify(actual.key) != text(records[index], "selector_hex")?:
             return Err("decoded nominal selector differs")
         wanted = record_value(records[index], notation)?
-        actual_hash = value_hash(actual.value, Projection.Object, budget).map_err((e) => e.message())?
-        wanted_hash = value_hash(wanted, Projection.Object, budget).map_err((e) => e.message())?
+        actual_hash = crumb_result(value_hash(actual.value, Projection.Object, budget))?
+        wanted_hash = crumb_result(value_hash(wanted, Projection.Object, budget))?
         if actual_hash.digest != wanted_hash.digest:
             return Err("decoded logical value differs")
         decoded.append(actual)
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    encoded = write_rows(descriptions, decoded, registry, sealed, budget).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_rows(descriptions, decoded, registry, sealed, budget))?
     if encoded != original:
         return Err("actual decoded records/descriptions do not re-encode to the original literal bytes")
     return Ok(true)

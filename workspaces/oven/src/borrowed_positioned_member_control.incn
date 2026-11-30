@@ -3,7 +3,7 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from pub::incan_mir_plan import (
     LoweringRefusal, decode_lowering_event, decode_plan_function_record, decode_plan_module,
     encode_lowering_refusal, product_frame_names,
@@ -12,14 +12,15 @@ from compiler_graph_records import EditCutoff, reusable_evaluation
 from compiler_plan_values import LOWERING_PROFILE, select_plan_modules
 from json_fields import required_text
 from engine_protocol_fixtures import json_text_is
-from files import write
+from files import parse_json, read_bytes, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from store_path_conversion import snapshot as store_snapshot
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def verify_borrowed_gamma_members(store: Path) -> Result[list[str], str]:
     """Read genuine kept gamma identities after beta and before the next compiler request."""
-    graph = store_snapshot(store).map_err((error) => error.message())?
+    graph = store_result(store_snapshot(store))?
     cutoff = EditCutoff(active=true)
     selection = select_plan_modules(graph, "main", ["lone_alpha.incn"], [], cutoff=cutoff)?
     mut matched = 0
@@ -80,14 +81,14 @@ pub def verify_borrowed_gamma_members(store: Path) -> Result[list[str], str]:
 pub def ordinary_member_rows(trace: Path) -> Result[Dict[str, int], str]:
     """Count the existing completed ordinary routes by their exact product-row spelling."""
     mut counts: Dict[str, int] = {}
-    for path in trace.iterdir().map_err((error) => error.message())?:
+    for path in io_result(trace.iterdir())?:
         if not path.name().startswith("engine-compiler-") or not path.name().endswith(".jsonl"):
             continue
-        content = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        content = io_result(path.read_text("utf-8", "strict"))?
         for line in content.split("\n"):
             if '"operation":"lowering_product"' not in line:
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if required_text(row, "kind")? != "line" or required_text(row, "operation")? != "lowering_product":
                 continue
             label = required_text(row, "key")?
@@ -122,7 +123,7 @@ pub def verify_gamma_helper_publication(
     beta_proof: JsonValue, alpha_proof: JsonValue,
 ) -> Result[None, str]:
     """Join the retained helper's actual native definition and the refusal files read by both warm requests."""
-    native = plan.read_text("utf-8", "strict").map_err((error) => error.message())?
+    native = io_result(plan.read_text("utf-8", "strict"))?
     before = warm_refusals(seed, beta)?
     after = warm_refusals(beta, alpha)?
     assert proof_count(beta_proof, "native_interface_evaluations")? == 0
@@ -147,7 +148,7 @@ def warm_refusals(before: Borrowed[Dict[str, str]], after: Borrowed[Dict[str, st
     for work in after.keys():
         if work in before:
             continue
-        row = parse(after[work]).map_err((error) => error.message())?
+        row = parse_json(after[work])?
         if json_text_is(row, "operation", "file_read"):
             path = Path(required_text(row, "key")?)
             name = path.name()
@@ -179,18 +180,18 @@ pub def verify_gamma_removal_and_parity(
     """Check that removing the plain member invalidates its slot and that warm and fresh outputs agree."""
     root = source.parent()
     plan = root.joinpath("native.plan")
-    warm_plan = plan.read_bytes().map_err((error) => error.message())?
+    warm_plan = read_bytes(plan)?
     executable = root.joinpath("target/incan/release/bin/main")
-    warm_executable = executable.read_bytes().map_err((error) => error.message())?
+    warm_executable = read_bytes(executable)?
     verify_removed_gamma_member(binary, source, store, trace, before)?
     stop_example_engine(binary, store)?
     write_gamma_fixture(root)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     _ = lowering_example_run(binary, source, cold_store, "25")?
     stop_example_engine(binary, cold_store)?
-    assert plan.read_bytes().map_err((error) => error.message())? == warm_plan, "warm and fresh native Plans differ"
-    assert executable.read_bytes().map_err((error) => error.message())? == warm_executable, "warm and fresh executables differ"
+    assert read_bytes(plan)? == warm_plan, "warm and fresh native Plans differ"
+    assert read_bytes(executable)? == warm_executable, "warm and fresh executables differ"
     return Ok(None)
 
 
@@ -198,7 +199,7 @@ def verify_removed_gamma_member(
     binary: str, source: Path, store: Path, trace: Path, before: Dict[str, int],
 ) -> Result[None, str]:
     """Remove the unchanged sibling and its call, and refuse its old slot on the real next request."""
-    original = source.read_text("utf-8", "strict").map_err((error) => error.message())?
+    original = io_result(source.read_text("utf-8", "strict"))?
     shortened = original.replace("lone_gamma_one, ", "").replace(" + lone_gamma_one(1)", "")
     assert shortened != original
     write(source, shortened)?
@@ -221,14 +222,14 @@ pub def observed_plan_reconciliations(trace: Path) -> Result[int, str]:
     daemon's trace and require complete containment on the same monotonic clock.
     """
     mut count = 0
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not entry.name().startswith("engine-oven-"):
             continue
         mut reconciliation: Option[tuple[int, int]] = None
-        for line in entry.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
             if "\"operation\":\"engine_graph_staging\"" not in line:
                 continue
-            event = parse(line).map_err((error) => error.message())?
+            event = parse_json(line)?
             key = required_text(event, "key")?
             if key == "plan-module-reconciliation":
                 assert reconciliation is None, "two reconciliations before graph staging completed"

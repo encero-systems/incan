@@ -5,6 +5,7 @@ from std.json import JsonValue
 from registry_checksums import checksummed_closure, is_sha256
 from release_helpers import manifest_string, optional_string, read_json
 from release_support import digest, write_json
+from check_support import io_result, json_result, required_items
 
 pub const ARCHIVE_REGISTRY_GENERATION: str = "registry-archive-writer"
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -55,7 +56,7 @@ pub def prepare_archive_registry(
     active_entries = registry_entries(new, compiled.parent())?
     mut entries = prior_entries.clone()
     mut carried = closure_rows(old, "units")?
-    mut products = new.require("externs").and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    mut products = json_result(new.require("externs").and_then((value) => value.expect_object()))?
     for key in prior_entries.keys():
         if key in active_entries:
             require_same_entry(prior_entries[key], active_entries[key])?
@@ -66,7 +67,7 @@ pub def prepare_archive_registry(
         if entry not in prior_entries:
             carried.append(unit)
             entries[entry] = active_entries[entry]
-    mut closure_fields = old.expect_object().map_err((error) => error.message())?
+    mut closure_fields = json_result(old.expect_object())?
     closure_fields["units"] = JsonValue.array(carried)
     closure_fields["externs"] = JsonValue.object(products)
     closure = checksummed_closure(JsonValue.object(closure_fields), read_json(policy)?)?
@@ -77,7 +78,7 @@ pub def prepare_archive_registry(
     if digest(manifest)? != manifest_digest:
         return Err("the private toolchain manifest changed before preparing the archive registry")
     root = toolchain.joinpath(ARCHIVE_REGISTRY_GENERATION)
-    root.mkdir(false, false).map_err((error) => error.message())?
+    io_result(root.mkdir(false, false))?
     place_registry_entries(root, old_closure.parent(), entries, prior_entries)?
     new_closure = root.joinpath("closure.json")
     new_selection = root.joinpath("selected.json")
@@ -109,7 +110,7 @@ def require_compiled_selection(result: JsonValue, producer: ArchiveProducerSelec
     """Admit only the seal from the ordinary producer of this invocation's exact issued lock."""
     if manifest_string(result, "profile")? != producer.profile:
         return Err("the archive writer producer returned another profile")
-    compiler = result.require("toolchain").map_err((error) => error.message())?
+    compiler = json_result(result.require("toolchain"))?
     if manifest_string(compiler, "target")? != producer.target or manifest_string(compiler, "compiler")? != producer.compiler:
         return Err("the archive writer producer returned another selected compiler or target")
     if manifest_string(compiler, "rustc")? != producer.rustc:
@@ -117,7 +118,7 @@ def require_compiled_selection(result: JsonValue, producer: ArchiveProducerSelec
     locks = closure_rows(result, "locks")?
     if len(locks) != 1:
         return Err("the archive writer producer did not compile exactly one issued lock")
-    lock = locks[0].expect_str().map_err((error) => error.message())?
+    lock = json_result(locks[0].expect_str())?
     if lock != "sha256:" + producer.lock_sha256:
         return Err("the archive writer producer returned another issued lock")
     if len(closure_rows(result, "refused")?) != 0 or len(closure_rows(result, "units")?) == 0:
@@ -129,7 +130,7 @@ def registry_entries(closure: JsonValue, directory: Path) -> Result[Dict[str, Re
     """Join the selected rows to the existing portable layout without resolving another registry."""
     if manifest_string(closure, "schema")? != CLOSURE_SCHEMA:
         return Err(f"{directory.0}: unexpected registry closure schema")
-    externs = closure.require("externs").and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    externs = json_result(closure.require("externs").and_then((value) => value.expect_object()))?
     mut result: Dict[str, RegistryEntry] = {}
     for row in closure_rows(closure, "units")?:
         entry = manifest_string(row, "entry")?
@@ -152,7 +153,7 @@ def registry_entries(closure: JsonValue, directory: Path) -> Result[Dict[str, Re
 
 def require_new_payload(entry: RegistryEntry) -> Result[None, str]:
     """Rejoin the ordinary compiled result to the selected regular native file at the transport boundary."""
-    physical = entry.artifact.resolve().map_err((error) => error.message())?
+    physical = io_result(entry.artifact.resolve())?
     if physical.0 != entry.artifact.0 or digest(physical)? != manifest_string(entry.external, "payload_digest")?:
         return Err(f"{entry.artifact.0}: compiled registry payload disagrees with its producer")
     return Ok(None)
@@ -170,7 +171,7 @@ def require_same_entry(prior: RegistryEntry, current: RegistryEntry) -> Result[N
     new_artifact = current.artifact
     if old_artifact.name() != new_artifact.name() or digest(old_artifact)? != digest(new_artifact)?:
         return Err("an archive writer generation changed the payload of an existing entry")
-    for member in new_artifact.parent().iterdir().map_err((error) => error.message())?:
+    for member in io_result(new_artifact.parent().iterdir())?:
         if member.name() != new_artifact.name():
             if digest(old_artifact.parent().joinpath(member.name()))? != digest(member)?:
                 return Err(f"an archive writer generation changed the {member.name()} companion of an existing entry")
@@ -193,7 +194,7 @@ def merge_registry_selection(
     for entry in sorted([entry for entry in new_entries.keys()]):
         domain = manifest_string(new_entries[entry].row, "domain")?
         selected.append(JsonValue.object({"entry": JsonValue.string(entry), "domain": JsonValue.string(domain)}))
-    mut fields = prior.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(prior.expect_object())?
     fields["units"] = JsonValue.array(selected)
     return Ok(JsonValue.object(fields))
 
@@ -218,7 +219,7 @@ def closure_features(row: JsonValue) -> Result[list[str], str]:
     """Compare the exact enabled feature membership of published registry rows."""
     mut found: list[str] = []
     for value in closure_rows(row, "features")?:
-        found.append(value.expect_str().map_err((error) => error.message())?)
+        found.append(json_result(value.expect_str())?)
     return Ok(sorted(found))
 
 
@@ -227,17 +228,17 @@ def place_registry_entries(
 ) -> Result[None, str]:
     """Keep old entries immutable and move verified new producer directories within this release."""
     root = generation.joinpath("entries")
-    root.mkdir(false, false).map_err((error) => error.message())?
+    io_result(root.mkdir(false, false))?
     for key in sorted([key for key in entries.keys()]):
         source = entries[key].directory
         destination = root.joinpath(source.name())
         if key in old_entries:
-            destination.symlink_to(source).map_err((error) => error.message())?
+            io_result(destination.symlink_to(source))?
         else:
-            _ = source.move(destination).map_err((error) => error.message())?
+            _ = io_result(source.move(destination))?
     sources = prior.joinpath("sources")
     if sources.is_dir():
-        generation.joinpath("sources").symlink_to(sources).map_err((error) => error.message())?
+        io_result(generation.joinpath("sources").symlink_to(sources))?
     return Ok(None)
 
 
@@ -251,4 +252,4 @@ def selected_document(toolchain: Path, manifest: JsonValue, key: str) -> Result[
 
 def closure_rows(document: JsonValue, field: str) -> Result[list[JsonValue], str]:
     """Read one existing registry wire array."""
-    return document.require(field).and_then((value) => value.expect_array()).map_err((error) => error.message())
+    return required_items(document, field)

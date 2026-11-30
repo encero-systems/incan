@@ -6,6 +6,7 @@ from std.fs import Path
 from std.json import parse
 from corpus import load
 from column_writer_cases import run_column_writers
+from error_text import io_result, json_result
 
 # Where each operand sits on the command line `comic-column-writer MANIFEST ENCODING_CHOICES`.
 const MANIFEST_ARGUMENT: int = 1
@@ -15,10 +16,10 @@ const CHOICES_ARGUMENT: int = 2
 def run(manifest: str, choices: str) -> Result[i32, str]:
     """Read immutable expected corpus data and the explicit chosen-encoding input fixture."""
     corpus = load(Path(manifest))?
-    source = Path(choices).read_text("utf-8", "strict").map_err((e) => e.message())?
-    plans = parse(source).map_err((e) => e.message())?
+    source = io_result(Path(choices).read_text("utf-8", "strict"))?
+    plans = json_result(parse(source))?
     report = run_column_writers(corpus, plans)?
-    println(report.document.to_json().map_err((e) => e.message())?)
+    println(json_result(report.document.to_json())?)
     return Ok(report.exit_code)
 
 

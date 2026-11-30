@@ -7,7 +7,7 @@ from std.fs import Path
 from std.json import JsonValue, parse
 from bakery import bakery, claim
 from features import FeatureRequest
-from files import json_text, read
+from files import json_text, parse_json, read
 from graph_cache import (
     GraphUnit,
     cache_file,
@@ -45,13 +45,14 @@ from graph_context_index import ContextIndex, with_author
 from graph_context_items import anchor_root, observe_anchor_root, observed_anchor_root, written_by
 from graph_process import process_facts
 from graph_rust import inspect_rust
-from json_fields import required_items, required_text, string_value
+from json_fields import array_value, required_items, required_text, string_value
 from publication import publish
 from rust_manifest import rust_facet
 from toolchain import Toolchain, load_toolchain
 from unit import project_root_of
 from unit_freshness import artifact_identity, fingerprint
 from cli_help import refused_option, render as render_help
+from error_text import json_result
 
 const QUERY_KINDS: FrozenList[str] = ["defs", "refs", "callers", "callees", "imports"]
 pub const USAGE: str = "incan inspect codegraph PATH [GRAPH OPTIONS]"
@@ -362,7 +363,7 @@ pub def mcp_definitions(arguments: list[str]) -> Result[JsonValue, str]:
     if selected.query != "defs":
         return Err("MCP definition records require a defs query")
     selected.format = MCP_DEFINITIONS_FORMAT
-    return parse(selected_response(selected)?).map_err((error) => error.message())
+    return parse_json(selected_response(selected)?)
 
 
 pub def mcp_relationships(arguments: list[str]) -> Result[str, str]:
@@ -598,7 +599,7 @@ def response(
         files = read_records(paths, root, toolchain, "file", selected.strict, len(notes) > 0, snapshot)?
         process = process_facts(anchor_root(Path(root)), files, snapshot, selected.coverage_report)?
         if len(process) > 0:
-            observed = JsonValue.array(process).to_json().map_err((error) => error.message())?
+            observed = json_text(JsonValue.array(process))?
             snapshot = f"snapshot:{fingerprint([snapshot, observed])?}"
     if selected.stale != "":
         status = json_text(snapshot_status(selected.stale, snapshot))?
@@ -783,9 +784,9 @@ def encode_relationship_hits(hits: list[QueryHit], limit: int) -> Result[Rendere
 
 def present_relationship_hits(encoded: str, authored: bool) -> Result[str, str]:
     """Render the existing CLI or attributed MCP answer from one checked relationship selection."""
-    document = parse(encoded).map_err((error) => error.message())?
-    count = document.require("remaining").map_err((error) => error.message())?
-    remaining = count.expect_int().map_err((error) => error.message())?
+    document = parse_json(encoded)?
+    count = json_result(document.require("remaining"))?
+    remaining = json_result(count.expect_int())?
     if remaining < 0:
         return Err("cached graph relationship count is negative")
     mut hits: list[QueryHit] = []
@@ -793,7 +794,7 @@ def present_relationship_hits(encoded: str, authored: bool) -> Result[str, str]:
         hits.append(QueryHit(
             kind=required_text(entry, "kind")?, label=required_text(entry, "label")?,
             anchor=required_text(entry, "anchor")?, status=required_text(entry, "status")?,
-            author=entry.require("author").map_err((error) => error.message())?,
+            author=json_result(entry.require("author"))?,
         ))
     return Ok(render_selected_hits(hits, remaining, authored)?.text)
 
@@ -937,7 +938,7 @@ def definition_document(
     remaining: int,
 ) -> Result[list[JsonValue], str]:
     """Render digest metadata for exactly the declarations that this response presents."""
-    mut header = header_record.expect_object().map_err((error) => error.message())?
+    mut header = json_result(header_record.expect_object())?
     header["declaration_digests"] = declaration_digests(selected)?
     header["remaining_hits"] = JsonValue.int(remaining)
     return Ok([JsonValue.object(header)] + selected)
@@ -978,11 +979,11 @@ def export_records(
             span = record.get("primary_span").unwrap_or(JsonValue.null())
             if text(span, "file") == "":
                 continue
-            mut fields = record.expect_object().map_err((error) => error.message())?
+            mut fields = json_result(record.expect_object())?
             fields["author"] = author
             records[index] = JsonValue.object(fields)
     # 4. Every dependency keeps one graph; the answer carries only its address and content identity.
-    mut header = records[0].expect_object().map_err((error) => error.message())?
+    mut header = json_result(records[0].expect_object())?
     mut references: list[JsonValue] = []
     mut ledger = artifact_observations(root)
     for unit in dependencies:
@@ -1018,7 +1019,7 @@ def provider_keys(paths: list[GraphUnit], toolchain: Toolchain) -> Result[list[J
         for line in unit.read_graph(toolchain, "declaration", fields)?.split("\n"):
             if line == "":
                 continue
-            record = parse(line).map_err((error) => error.message())?
+            record = parse_json(line)?
             if text(record, "record") == "header":
                 check_identity(unit, record)?
                 package = text(record.get("package").unwrap_or(JsonValue.null()), "name")
@@ -1051,7 +1052,7 @@ def context_index(
             check_identity(unit, header)?
             header_languages(header)?
             if let Some(value) = header.get("semantic_contexts"):
-                value.expect_array().map_err((error) => error.message())?
+                array_value(value)?
     # 2. Payloads remain unread until their ranked node or selected relationship is requested.
     index.join()?
     index.add_process(process, anchor_root(owner).0)?
@@ -1190,12 +1191,12 @@ def read_records(
                 package_name = text(record.get("package").unwrap_or(JsonValue.null()), "name")
                 check_identity(unit, record)?
                 if len(header) == 0 or unit.root.0 == root or root.startswith(f"{unit.root.0}/"):
-                    header = record.expect_object().map_err((error) => error.message())?
+                    header = json_result(record.expect_object())?
                 for name in header_languages(record)?:
                     if name not in languages:
                         languages.append(name)
                 match record.get("semantic_contexts"):
-                    Some(value) => contexts = contexts + value.expect_array().map_err((error) => error.message())?
+                    Some(value) => contexts = contexts + array_value(value)?
                     None => pass
                 continue
             # 3. A fact several units report is kept once, under the first that reported it.

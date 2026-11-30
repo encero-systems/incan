@@ -4,8 +4,8 @@ from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom
 from rust::std::string import String as RustString
 from std.fs import Path
-from std.json import JsonValue, parse
-from files import json_text, read
+from std.json import JsonValue
+from files import json_text, parse_json, read
 from graph_cache import Author, AuthorKind, GraphUnit, cache_file
 from graph_identity import keyed
 from graph_queries import display, nested, text
@@ -14,6 +14,7 @@ from observation import trace
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
 from toolchain import Toolchain
+from error_text import json_result
 
 const INDEX_DOMAIN: str = "incan.context.index/6"
 # Where each column sits in a prepared index row. Every row starts with its record kind and identifier, or with
@@ -274,7 +275,7 @@ pub class ContextIndex:
             return Ok(self.extra[identifier])
         row = self.nodes[identifier]
         record = self.payload(row.position)?
-        mut fields = record.expect_object().map_err((error) => error.message())?
+        mut fields = json_result(record.expect_object())?
         if row.key != "":
             fields["stable_key"] = JsonValue.string(row.key)
         return Ok(JsonValue.object(fields))
@@ -340,7 +341,7 @@ pub class ContextIndex:
 
 pub def with_author(record: JsonValue, author: JsonValue) -> Result[JsonValue, str]:
     """One record with the author of the text it carries."""
-    mut fields = record.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(record.expect_object())?
     fields["author"] = author
     return Ok(JsonValue.object(fields))
 
@@ -448,7 +449,7 @@ pub def context_fields() -> Result[str, str]:
     mut projection: Dict[str, JsonValue] = {}
     for kind in ["call", "reference", "containment", "export"]:
         projection[kind] = JsonValue.array([JsonValue.string(key) for key in kept])
-    return JsonValue.object(projection).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(projection))
 
 
 def index_row(record: JsonValue, offset: int, length: int, root: str) -> Result[str, str]:
@@ -547,12 +548,12 @@ def unescape(value: str) -> str:
 
 def decode(document: str) -> Result[JsonValue, str]:
     """Decode a prepared record through the same JSON contract as ordinary graph inspection."""
-    return parse(document).map_err((error) => error.message())
+    return parse_json(document)
 
 
 def number(value: str) -> Result[int, str]:
     """Require a whole number in a private index byte range or score."""
-    return decode(value)?.expect_int().map_err((error) => error.message())
+    return json_result(decode(value)?.expect_int())
 
 
 def zeros(count: int) -> bytes:

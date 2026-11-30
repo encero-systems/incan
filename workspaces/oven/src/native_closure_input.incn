@@ -8,6 +8,7 @@ from std.json import JsonValue
 from files import read_json
 from observation import observe
 from frozen_inputs import observation as frozen_observation
+from json_fields import array_value, string_value
 
 
 model Reading:
@@ -47,12 +48,12 @@ pub def native_bindings(path: Path, readings: NativeClosureInput) -> Result[list
         None => return Ok([])
         Some(value) =>
             mut result: list[Tuple[str, str]] = []
-            for item in value.expect_array().map_err((error) => error.message())?:
-                binding = item.expect_array().map_err((error) => error.message())?
+            for item in array_value(value)?:
+                binding = array_value(item)?
                 if len(binding) != 2:
                     return Err(f"{path.0}: native extern must contain a name and artifact")
-                name = binding[0].expect_str().map_err((error) => error.message())?
-                artifact = binding[1].expect_str().map_err((error) => error.message())?
+                name = string_value(binding[0])?
+                artifact = string_value(binding[1])?
                 result.append((name, artifact))
             return Ok(result)
 

@@ -8,6 +8,7 @@ fields, so the catalog stays the one source of every explanation.
 from std.json import JsonValue
 from driver_command import driver_command
 from toolchain import Toolchain
+from error_text import json_result
 
 # The catalog's list sections, in the order the compiler prints them, and their document fields.
 const SECTIONS: FrozenList[str] = ["Examples:", "Common causes:", "Fixes:"]
@@ -54,7 +55,7 @@ pub def explained_json(toolchain: Toolchain, code: str) -> Result[i32, str]:
         document = JsonValue.object(
             {"schema_version": JsonValue.int(1), "found": JsonValue.bool(true), "entry": entry_document(stdout)?},
         )
-        println(document.to_pretty_json().map_err((error) => error.message())?)
+        println(json_result(document.to_pretty_json())?)
         return Ok(0)
     marker = "close matches: "
     if marker not in stderr:
@@ -65,7 +66,7 @@ pub def explained_json(toolchain: Toolchain, code: str) -> Result[i32, str]:
             [JsonValue.string(item) for item in matches if item != ""],
         )},
     )
-    println(document.to_pretty_json().map_err((error) => error.message())?)
+    println(json_result(document.to_pretty_json())?)
     return Ok(1)
 
 

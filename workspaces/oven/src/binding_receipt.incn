@@ -15,6 +15,7 @@ from intake import ManifestReader, read_manifest_snapshot
 from interop_lock import interop_fact, locked_interop
 from json_fields import required_items, required_text, string_value
 from lock_format import lock_path, read_lock
+from error_text import intake_result, json_result
 
 const RECEIPT_SCHEMA: int = 2
 
@@ -56,7 +57,7 @@ pub def binding_receipt(export: str, root: str, triple: str) -> Result[JsonValue
         if line == "":
             continue
         record = parse(line).map_err((error) => f"codegraph record: {error.message()}")?
-        kind = string_value(record.require("record").map_err((error) => error.message())?)?
+        kind = string_value(json_result(record.require("record"))?)?
         if kind == "module":
             modules[required_text(record, "id")?] = ".".join(texts(record, "module_path")?)
         elif kind == "declaration":
@@ -105,10 +106,10 @@ def receipt_target(root: str, triple: str) -> Result[ReceiptTarget, str]:
     if not lock_file.is_file():
         return Err(f"`--target {triple}` joins the locked C interop contract, but {lock_file.0} is missing; run `oven lock`")
     lock = read_lock(lock_file)?
-    snapshot = read_manifest_snapshot(Path(root), ManifestReader()).map_err((error) => error.message())?
+    snapshot = intake_result(read_manifest_snapshot(Path(root), ManifestReader()))?
     manifest = Path(root).joinpath("loaf.toml").0
     table = snapshot.parsed.as_table().map_err((error) => f"{manifest}: {error.message()}")?
-    targets = parse_c_targets(table, manifest).map_err((error) => error.message())?
+    targets = intake_result(parse_c_targets(table, manifest))?
     for declared in targets:
         if declared.target != triple:
             continue

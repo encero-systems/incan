@@ -14,6 +14,8 @@ from pub::internal_models.namespace_references import (
 from pub::internal_models.records import ReadScope, RecordRequest
 from compiler_graph_records import EditCutoff, OutputSlots, ReceiptProjectionCache, prepare_evaluation, select_namespace_records
 from compiler_prepared_records import PreparedBodyRecordSource
+from files import read_bytes
+from pub::incan_platform.error_text import io_result
 
 
 pub def select_layout_references(
@@ -61,10 +63,10 @@ pub def read_compiled_layouts(
         path = directory.joinpath(name)
         if not path.exists():
             continue
-        size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+        size = io_result(io_result(path.stat())?.size())?
         if not path.is_file() or size <= 0 or size > 67108864:
             return Err("compiled namespace layout record exceeds its bound")
-        layouts[namespace.module] = path.read_bytes().map_err((error) => error.message())?
+        layouts[namespace.module] = read_bytes(path)?
     return Ok(layouts)
 
 

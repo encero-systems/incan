@@ -3,6 +3,7 @@
 from std.fs import Path
 from pub::incan_platform.directory_retention import retain_directory
 from release_support import same_bytes, tree_digest
+from check_support import io_result, make_directory, write
 
 
 model RustupLayout:
@@ -43,13 +44,12 @@ def stage_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[
     home = Path(directory)
     name = layout.source.name()
     toolchains = home.joinpath("toolchains")
-    toolchains.mkdir(true, true).map_err((error) => error.message())?
-    _ = layout.source.copy(toolchains.joinpath(name), true, true).map_err((error) => error.message())?
+    make_directory(toolchains)?
+    _ = io_result(layout.source.copy(toolchains.joinpath(name), true, true))?
     cached_update = home.joinpath("update-hashes").joinpath(name)
-    cached_update.parent().mkdir(true, true).map_err((error) => error.message())?
-    _ = layout.source_update.copy(cached_update, true, true).map_err((error) => error.message())?
-    return home.joinpath("settings.toml").write_text("version = \"12\"\n\n[overrides]\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    make_directory(cached_update.parent())?
+    _ = io_result(layout.source_update.copy(cached_update, true, true))?
+    return write(home.joinpath("settings.toml"), "version = \"12\"\n\n[overrides]\n")
 
 
 def verify_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[None, str]:

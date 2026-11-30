@@ -37,6 +37,7 @@ from compiler_graph_records import (
     reusable_namespace_records,
     reusable_owner_records,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub model SelectedBodyValues:
@@ -130,7 +131,7 @@ pub def select_namespace_inventory_except(
         if certificate == "compiled-check":
             continue
         if certificate not in orders:
-            page = get(selected, "incan.compiler.namespace-order\t" + certificate).map_err((error) => error.message())?
+            page = store_result(get(selected, "incan.compiler.namespace-order\t" + certificate))?
             match page:
                 None => continue
                 Some(value) =>

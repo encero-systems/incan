@@ -7,7 +7,7 @@ from rust::std::os::unix::fs import MetadataExt
 from rust::std::rc import Rc
 from std.fs import Path
 from std.fs.file import _decode_text
-from files import read_bytes
+from files import io_result, read_bytes
 from header import Header, parse_header
 from timing import work, work_clock
 
@@ -45,7 +45,7 @@ pub model FixtureInput:
 
     pub def text(self, path: Path) -> Result[str, str]:
         """Decode authored bytes with Path.read_text's strict UTF-8 and newline semantics."""
-        return _decode_text(path, self.bytes(path)?, "utf-8", "strict").map_err((error) => error.message())
+        return io_result(_decode_text(path, self.bytes(path)?, "utf-8", "strict"))
 
     pub def program(self, path: Path) -> Result[ProgramInput, str]:
         """
@@ -81,7 +81,7 @@ def program_in(path: Path, mut store: BorrowedMut[Readings]) -> Result[ProgramIn
         Some(known) => return Ok(known)
         None => pass
     # 2. Reuse Path.read_text's decoding, BOM and newline semantics rather than another UTF-8 policy.
-    source = _decode_text(path, input.content, "utf-8", "strict").map_err((error) => error.message())?
+    source = io_result(_decode_text(path, input.content, "utf-8", "strict"))?
     clock = work_clock()
     parsed = parse_header(source)
     work("fixture_header_parse", path.0, clock)

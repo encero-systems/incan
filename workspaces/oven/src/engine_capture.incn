@@ -28,7 +28,7 @@ from rust::std::rc import Rc
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from engine_capture_identity import capture_identity
 from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import parse_document
@@ -42,6 +42,7 @@ from toolchain import Toolchain, installation, toolchain_file
 from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
+from files import parse_json
 
 const EPOCH_SCHEMA: str = "incan.engine.build-epoch/2"
 # How many times a file that changes while it is read is read before it is reported unstable.
@@ -967,7 +968,7 @@ pub def decoded_epoch(text: str) -> Result[BuildEpoch, str]:
     An epoch from its encoding. Anything but a complete epoch of this schema is refused, so a damaged record is never
     taken for an empty one.
     """
-    parts = fields(parse(text).map_err((error) => error.message())?, 8)?
+    parts = fields(parse_json(text)?, 8)?
     if string_of(parts[EPOCH_SCHEMA_PART])? != EPOCH_SCHEMA:
         return Err("not a build epoch of this schema")
     selection = fields(parts[EPOCH_SELECTION_PART], 3)?

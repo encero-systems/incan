@@ -4,7 +4,6 @@ from rust::std::fs import File, FileTimes
 from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
-from std.json import parse
 from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with_prefix, lookup, owned, put
 from engine_capture import BuildEpoch
 from engine_channel import Channel
@@ -15,9 +14,11 @@ from engine_programs import program_handle, selected_program
 from engine_protocol_fixtures import await_exit, await_service, detail, json_text_is, launch_service, release_service_result
 from engine_replies import refusal_code
 from engine_wire import RefusalKind, joined, scalar
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, write
 from scratch import scratch_directory
 from store_path_conversion import snapshot
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result, store_result
 
 
 const VIEW: str = "named-project-capture"
@@ -28,7 +29,7 @@ const EPOCH: str = "incan.engine.build-epoch\t"
 pub def test_first_named_project_capture_uses_the_baked_program_reach() -> Result[None, str]:
     """Prove the cold publication, an unchanged launch, an import edit, and a refused pinned publication."""
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     project = root.joinpath("project")
     source = write_project(project)?
@@ -71,7 +72,7 @@ def check_requests(mut channel: Channel, store: Path, trace: Path, source: Path)
     2. Repeat the request against that generation without compiling or writing a new capture.
     3. Add the omitted helper to the reachable graph and execute the rebuilt result.
     """
-    before = snapshot(store, VIEW).map_err((error) => error.message())?
+    before = store_result(snapshot(store, VIEW))?
     # 1. The first durable epoch must already agree with the reply and the exact prepared graph.
     first_epoch, first = completed_request(channel, store, source, 1, b"cold\n")?
     assert first.generation == before.generation + 1
@@ -145,9 +146,9 @@ def completed_request(
 def check_selected(store: Path, capture_identity: str, complete: Complete, stdout: bytes) -> Result[tuple[BuildEpoch, Snapshot], str]:
     """Authenticate the committed program and execute it while the service holds its lease."""
     assert complete.status == CompletionStatus.Success and complete.binding_outcome == BindingOutcome.Selected
-    selected = snapshot(store, VIEW).map_err((error) => error.message())?
+    selected = store_result(snapshot(store, VIEW))?
     assert complete.snapshot == selected.digest
-    heads = keys_with_prefix(selected, HEAD).map_err((error) => error.message())?
+    heads = store_result(keys_with_prefix(selected, HEAD))?
     assert len(heads) == 1
     revision, identity = read_head(record(selected, heads[0])?)?
     epoch = read_epoch(record(selected, EPOCH + revision)?)?
@@ -165,7 +166,7 @@ def check_selected(store: Path, capture_identity: str, complete: Complete, stdou
 
 def record(selected: Snapshot, key: str) -> Result[bytes, str]:
     """Read one authenticated record in the completed selection."""
-    match lookup(selected, key).map_err((error) => error.message())?:
+    match store_result(lookup(selected, key))?:
         Lookup.Found(found) => return Ok(owned(found))
         _ => return Err(f"selected generation is missing {key}")
 
@@ -174,14 +175,14 @@ def compiler_requests(trace: Path) -> Result[tuple[int, int], str]:
     """Count actual argument-bearing driver requests, excluding mirrored compiler spans."""
     mut graphs = 0
     mut units = 0
-    for file in trace.glob("engine-oven-*.jsonl").map_err((error) => error.message())?:
+    for file in io_result(trace.glob("engine-oven-*.jsonl"))?:
         for line in read(file)?.split("\n"):
             if not "\"operation\":\"driver_request\"" in line:
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if not json_text_is(row, "producer", "oven"):
                 continue
-            key = row.require("key").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())?
+            key = required_text(row, "key")?
             if key.startswith("--rust-imports "):
                 graphs += 1
             elif key.startswith("--unit "):
@@ -210,9 +211,9 @@ def check_fault(binary: str, root: Path) -> Result[None, str]:
     """A fault before pin publication leaves the prior manifest and no partial selected result."""
     source = write_project(root.joinpath("interrupted"))?
     store = root.joinpath("interrupted-bakery")
-    initial = snapshot(store).map_err((error) => error.message())?
-    _ = commit(put(begin(initial), "capture-fault-anchor", b"anchor")).map_err((error) => error.message())?
-    before = snapshot(store, VIEW).map_err((error) => error.message())?
+    initial = store_result(snapshot(store))?
+    _ = store_result(commit(put(begin(initial), "capture-fault-anchor", b"anchor")))?
+    before = store_result(snapshot(store, VIEW))?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
     mut child = launch_service(binary, store, identity, {"INCAN_STORE_CRASH_AFTER": "pin-acquired"})?
@@ -222,9 +223,9 @@ def check_fault(binary: str, root: Path) -> Result[None, str]:
     channel.transport.close()?
     await_exit(child, true)?
     result?
-    after = snapshot(store, VIEW).map_err((error) => error.message())?
+    after = store_result(snapshot(store, VIEW))?
     assert after.digest == before.digest and after.generation == before.generation
-    assert len(keys_with_prefix(after, HEAD).map_err((error) => error.message())?) == 0
+    assert len(store_result(keys_with_prefix(after, HEAD))?) == 0
     println(f"pre-pin refusal preserved generation {after.generation} and wrote no capture head")
     return Ok(None)
 

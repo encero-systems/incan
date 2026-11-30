@@ -15,6 +15,7 @@ from project_library import (
 from scratch import scratch_directory
 from unit import UnitDescription
 from unit_freshness import description_digest
+from pub::incan_platform.error_text import io_result
 
 const MODULES: FrozenList[str] = [
     "main.incn",
@@ -74,7 +75,7 @@ pub def test_a_test_unit_links_its_projects_shared_library() -> Result[None, str
     assert with_project_library(project_unit(root, "reader.incn"))?.project_library == None
     # A source root of tests and entry files alone has nothing to share.
     for name in ["reader.incn", "nested/shape.incn"]:
-        root.joinpath("src").joinpath(name).unlink().map_err((error) => error.message())?
+        io_result(root.joinpath("src").joinpath(name).unlink())?
     assert with_project_library(project_unit(root, "test_reader.incn"))?.project_library == None
     return Ok(None)
 

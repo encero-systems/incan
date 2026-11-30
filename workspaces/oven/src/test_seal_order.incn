@@ -4,13 +4,15 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_wire import zero_id
-from files import write
+from files import parse_json, write
 from scratch import scratch_directory
+from json_fields import required_int
+from pub::incan_platform.error_text import io_result
 
 const SEALS: FrozenList[str] = ["bakery_seal", "engine_fact_seal"]
 
@@ -45,9 +47,9 @@ pub def test_a_baked_executable_is_viewed_after_its_seal_is_flushed() -> Result[
 def bake_twice(root: Path, binary: str) -> Result[None, str]:
     """Run a program and an edit of it in a private store, so two executables are sealed and viewed."""
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     source = project.joinpath("hello.incn")
     for word in ["hello", "hullo"]:
         write(source, f"def main() -> None:\n    println(\"{word}\")\n")?
@@ -86,13 +88,13 @@ def stop_engine(store: Path, binary: str) -> Result[None, str]:
 def trace_spans(directory: Path) -> Result[list[Span], str]:
     """Every seal, full-flush and view span of every trace file in `directory`."""
     mut spans: list[Span] = []
-    for file in directory.iterdir().map_err((error) => error.message())?:
+    for file in io_result(directory.iterdir())?:
         if not file.is_file():
             continue
-        for line in file.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(file.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             operation = optional_text(row, "operation")
             if operation not in SEALS and operation != "store_durable_sync" and operation != "bakery_view":
                 continue
@@ -119,7 +121,7 @@ def optional_text(row: JsonValue, key: str) -> str:
 
 def trace_number(row: JsonValue, key: str) -> Result[int, str]:
     """Read a required nanosecond or process field without coercion."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def check_seal_order(spans: list[Span]) -> Result[None, str]:

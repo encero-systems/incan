@@ -5,7 +5,8 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, items, number, text, tuple_items
-from json_fields import required_text
+from json_fields import required_text, string_value
+from error_text import json_result
 
 pub const DESUGARER: str = "vocab.desugarer_artifact"
 # Every vocabulary a manifest publishes names the unit that registered it, so this field is present exactly when the
@@ -93,29 +94,29 @@ pub enum ReadingKind:
             ReadingKind.Vocabulary =>
                 if sorted(value.keys()) != ["digest", "fields"]:
                     return Err("unexpected retained vocabulary fields: " + ", ".join(sorted(value.keys())))
-                fields = value.require("fields").map_err((error) => error.message())?
-                _ = fields.expect_object().map_err((error) => error.message())?
+                fields = json_result(value.require("fields"))?
+                _ = json_result(fields.expect_object())?
                 for key in fields.keys():
                     if key != DESUGARER and key != VOCABULARY:
                         return Err("unrecognized manifest reading")
                 mut identities: list[Value] = []
                 if let Some(identity) = fields.get(VOCABULARY):
-                    identities.append(Value.Text(identity.expect_str().map_err((error) => error.message())?))
+                    identities.append(Value.Text(string_value(identity)?))
                 mut artifacts: list[Value] = []
                 if let Some(artifact) = fields.get(DESUGARER):
-                    _ = artifact.expect_object().map_err((error) => error.message())?
+                    _ = json_result(artifact.expect_object())?
                     for key in artifact.keys():
                         if key not in ["unit_identity", "artifact_kind", "abi_version", "relative_path", "sha256"]:
                             return Err("unknown desugarer artifact field")
                     mut abi: list[Value] = []
                     if let Some(version) = artifact.get("abi_version"):
-                        abi.append(signed(version.expect_int().map_err((error) => error.message())?))
+                        abi.append(signed(json_result(version.expect_int())?))
                     artifacts.append(Value.Tuple([
                         optional_text(artifact, "unit_identity")?, optional_text(artifact, "artifact_kind")?,
                         Value.List(abi), optional_text(artifact, "relative_path")?, optional_text(artifact, "sha256")?,
                     ]))
                 return Ok(Value.Tuple([Value.Text(required_text(value, "digest")?), Value.List(artifacts), Value.List(identities)]))
-            _ => return Ok(Value.Text(value.expect_str().map_err((error) => error.message())?))
+            _ => return Ok(Value.Text(string_value(value)?))
 
     def public_value(self, value: Value) -> Result[JsonValue, str]:
         """Decode a stored payload, preserving absent worker fields and refusing repeated ones."""
@@ -157,5 +158,5 @@ def optional_text(artifact: JsonValue, key: str) -> Result[Value, str]:
     """Store an absent field as an empty list and a present string as one item."""
     mut result: list[Value] = []
     if let Some(value) = artifact.get(key):
-        result.append(Value.Text(value.expect_str().map_err((error) => error.message())?))
+        result.append(Value.Text(string_value(value)?))
     return Ok(Value.List(result))

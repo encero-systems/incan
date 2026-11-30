@@ -19,6 +19,7 @@ from intake import LocalProject, ManifestReader, intake, resolved_lock_text
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text
 from project_lock import ensure_project_lock
 from unit import discovered_project
+from error_text import intake_result
 
 const MANIFEST_NAME: str = "incan-interop-adapter.json"
 const MANIFEST_SCHEMA: int = 1
@@ -202,7 +203,7 @@ def staged_project(path: Path) -> Result[LocalProject, str]:
             Some(found) => root = found
             None => return Err(f"{path.0}: no owning loaf.toml")
     resolved = root.resolve().map_err((error) => f"{root.0}: {error.message()}")?
-    graph = intake(root).map_err((error) => error.message())?
+    graph = intake_result(intake(root))?
     for project in graph.projects:
         if project.root == resolved.0:
             return Ok(project)

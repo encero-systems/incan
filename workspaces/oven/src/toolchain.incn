@@ -61,6 +61,8 @@ from installation_page import (
     recall as recall_installation,
     retain as retain_installation,
 )
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 pub const TOOLCHAIN_SCHEMA: str = "incan.toolchain/1"
 
@@ -321,11 +323,11 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
     if not source.is_file():
         return Ok([])
     mut paths: list[Path] = []
-    externs = read_json(source)?.require("externs").map_err((error) => error.message())?
+    externs = json_result(read_json(source)?.require("externs"))?
     closure_root = source.parent()
-    physical_root = closure_root.resolve().map_err((error) => error.message())?
+    physical_root = io_result(closure_root.resolve())?
     for identity in externs.keys():
-        native = externs.require(identity).map_err((error) => error.message())?
+        native = json_result(externs.require(identity))?
         declared = required_text(native, "path")?
         artifact = Path(located(closure_root, declared))
         mut expected = ""
@@ -337,8 +339,8 @@ def admit_registry(document: JsonValue, directory: Path) -> Result[list[Path], s
         if physical_root.0 != closure_root.0:
             physical = Path(located(physical_root, declared))
             if physical.0 != artifact.0:
-                selected = artifact.resolve().map_err((error) => error.message())?
-                candidate = physical.resolve().map_err((error) => error.message())?
+                selected = io_result(artifact.resolve())?
+                candidate = io_result(physical.resolve())?
                 if selected.0 == candidate.0:
                     import_payload(physical, identity, expected)?
         paths.append(artifact)

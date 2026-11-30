@@ -65,12 +65,13 @@ from unit_compiler import (
     run_compiler,
     write_unit,
 )
-from files import discard_file
+from files import discard_file, read_bytes
 from unit_freshness import Key, unit_key
 from unit_rust import compile_library_unit, prepare_native
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.error_text import io_result
 
 
 pub model CheckedUnit:
@@ -393,8 +394,8 @@ def bake_executable(
         return Err("unit inputs changed while the native producer ran; no unit record was published")
     mut prepared_warnings: Option[PreparedWarnings] = None
     if warning_file.is_file():
-        warning_bytes = warning_file.read_bytes().map_err((error) => error.message())?
-        warning_file.unlink().map_err((error) => error.message())?
+        warning_bytes = read_bytes(warning_file)?
+        io_result(warning_file.unlink())?
         prepared_warnings = retain_checked_warnings(store, warnings, unit, warning_bytes, defer_publication)?
     # 5. A request may group the record with capture and selection while retaining the producer claim.
 

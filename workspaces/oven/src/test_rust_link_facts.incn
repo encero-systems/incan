@@ -5,14 +5,14 @@ from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue
 from closure_fixture import archived, indexed, installed_oven, items, produce_closure, registry_entry, rooted, text
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, write
 from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
 from observation import file_digest
 from rust_target import compiler_version, host_triple
 from scratch import scratch_directory
 from toolchain import load_toolchain, rust_compiler
+from pub::incan_platform.error_text import io_result
 
 const C_SOURCE: str = "int incan_twice(int value) { return 2 * value; }\n"
 const COMPILER_PATH: str = "bin/cc"
@@ -53,11 +53,11 @@ def stage_link_owner(owner: Path) -> Result[str, str]:
     found = Command.new("xcrun").args(["--find", "clang"]).output().map_err((error) => str(error))?
     assert found.status.success(), "the link fixture needs Clang from `xcrun --find clang`"
     source = Path(str(from_utf8(found.stdout).map_err((error) => str(error))?).strip())
-    physical = source.resolve().map_err((error) => error.message())?
+    physical = io_result(source.resolve())?
     for directory in ["bin", "resource", "sdk"]:
         make_directory(owner.joinpath(directory))?
     candidate = owner.joinpath(COMPILER_PATH)
-    physical.copy(candidate, false, true).map_err((error) => error.message())?
+    io_result(physical.copy(candidate, false, true))?
     return Ok(file_digest(candidate)?)
 
 
@@ -102,7 +102,7 @@ def published(root: Path, loaf: Path, target: str) -> Result[tuple[Path, Path, P
 
 def linked_library(result: Path) -> Result[tuple[Path, str], str]:
     """The compiled Rust library of `crates-io/linked` and its payload digest from the closure document."""
-    document = JsonValue.parse(read(result.joinpath("closure.json"))?).map_err((error) => error.message())?
+    document = parse_json(read(result.joinpath("closure.json"))?)?
     assert len(items(document, "refused")?) == 0, "the producer refused the linked Loaf"
     mut libraries: list[tuple[Path, str]] = []
     for unit in items(document, "units")?:
@@ -126,7 +126,7 @@ pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_com
     3. Refuse the same manifest as a local project: build facts are the registry's to write.
     """
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     rustc = rust_compiler(load_toolchain()?)
     target = host_triple(rustc)?
     owner = root.joinpath("owner")
@@ -155,7 +155,7 @@ pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_com
     assert "crates-io/linked 1.0.0" in absent_stderr and "owner" in absent_stderr, absent_stderr
     assert not absent.exists(), "an absent owner published a closure"
     candidate = owner.joinpath(COMPILER_PATH)
-    candidate.unlink().map_err((error) => error.message())?
+    io_result(candidate.unlink())?
     write(candidate, "other compiler bytes\n")?
     # Keep the inventory valid so this control reaches the independent compiler digest check.
     changed_identity = link_owner_identity(file_digest(candidate)?)

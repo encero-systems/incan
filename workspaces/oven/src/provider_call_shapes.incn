@@ -13,6 +13,7 @@ from bakery import fact_file
 from bakery_records import Fact, FactFile
 from compiler_body_rows import compiled_library_owner_sources, read_compiled_body_outputs
 from publication import publish_binary
+from files import read_bytes
 
 pub const PROVIDER_CALL_SHAPES: str = "provider-call-shapes.crumb"
 pub const LIBRARY_CALL_SHAPES_PROFILE: str = "incan.library.checked-rust-call-shapes/2"
@@ -101,7 +102,7 @@ pub def read_provider_call_shapes(path: Path, member: FactFile) -> Result[Provid
     """Decode one selected library member after its exact bytes match the admitted size and digest."""
     if member.path != PROVIDER_CALL_SHAPES:
         return Err("the selected library member is not a checked call-shape record")
-    encoded = path.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(path)?
     if len(encoded) != member.size or hexlify(sha256.digest(encoded)) != member.digest:
         return Err(f"{path.0}: checked call shapes differ from the selected library Fact")
     return decode_provider_call_shapes(encoded)

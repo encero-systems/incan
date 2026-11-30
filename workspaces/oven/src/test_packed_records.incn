@@ -5,6 +5,7 @@ from std.fs import Path
 from files import make_directory, read, write
 from scratch import scratch_directory
 from toolchain_archive import shipped_manifests
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[None, str]:
@@ -47,7 +48,7 @@ pub def test_a_pack_exports_records_for_the_manifests_it_ships_only() -> Result[
 def manifests(directory: Path, root: Path) -> Result[list[str], str]:
     """Every file below `directory`, named from `root`, sorted."""
     mut found: list[str] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if entry.is_dir():
             found.extend(manifests(entry, root)?)
         else:

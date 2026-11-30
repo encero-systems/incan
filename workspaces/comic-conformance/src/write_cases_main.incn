@@ -6,6 +6,7 @@ from std.fs import Path
 from std.json import parse
 from corpus import load
 from row_writer_cases import run_writers
+from error_text import io_result, json_result
 
 # Where each operand sits on the command line `comic-row-writer MANIFEST INLINE_DESCRIPTIONS`.
 const MANIFEST_ARGUMENT: int = 1
@@ -15,10 +16,10 @@ const DESCRIPTIONS_ARGUMENT: int = 2
 def run(manifest: str, descriptions: str) -> Result[i32, str]:
     """Read the neutral pinned corpus and explicit inline writer inputs, then report every comparison."""
     corpus = load(Path(manifest))?
-    contents = Path(descriptions).read_text("utf-8", "strict").map_err((e) => e.message())?
-    inputs = parse(contents).map_err((e) => e.message())?
+    contents = io_result(Path(descriptions).read_text("utf-8", "strict"))?
+    inputs = json_result(parse(contents))?
     report = run_writers(corpus, inputs)?
-    println(report.document.to_json().map_err((e) => e.message())?)
+    println(json_result(report.document.to_json())?)
     return Ok(report.exit_code)
 
 

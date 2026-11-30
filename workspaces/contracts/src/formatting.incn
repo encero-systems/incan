@@ -3,6 +3,7 @@
 from std.fs import Path
 from header import Header
 from run import invoke
+from files import io_result
 
 
 pub def compare_format(incan: str, project: Path, header: Header, source: str) -> Result[list[str], str]:
@@ -70,9 +71,9 @@ def initial_check_code(header: Header, original: str, expected: str) -> int:
 
 def read(path: Path) -> Result[str, str]:
     """Read a case file as strict UTF-8."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return io_result(path.read_text("utf-8", "strict"))
 
 
 def write(path: Path, text: str) -> Result[None, str]:
     """Write a case file as strict UTF-8."""
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(text, "utf-8", "strict", None))

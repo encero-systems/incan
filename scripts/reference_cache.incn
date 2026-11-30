@@ -17,6 +17,7 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from release_helpers import command_text, read_json
 from release_support import FAMILIES, check_baseline, digest
+from check_support import io_result, json_result, make_directory, read, required_text, write
 
 const LOG: str = "contracts.log"
 const ORIGIN: str = "origin.json"
@@ -128,27 +129,24 @@ pub def store_census(root: Path, inputs: CensusInputs, log: Path, origin: Census
     entry = root.joinpath(inputs.identity())
     if entry.exists():
         return Ok(false)
-    root.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory.try_new_with(".census.", "", Some(root)).map_err((error) => error.message())?
+    make_directory(root)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".census.", "", Some(root)))?
     staged = temporary.path()
-    _ = log.copy(staged.joinpath(LOG), true, true).map_err((error) => error.message())?
-    staged
-        .joinpath(ORIGIN)
-        .write_text(origin.json().to_pretty_json().map_err((error) => error.message())? + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    persisted = temporary.persist().map_err((error) => error.message())?
+    _ = io_result(log.copy(staged.joinpath(LOG), true, true))?
+    write(staged.joinpath(ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")?
+    persisted = io_result(temporary.persist())?
     match persisted.move(entry):
         Ok(_) => return Ok(true)
         Err(error) =>
             if entry.is_dir():
-                persisted.remove_tree().map_err((cleanup) => cleanup.message())?
+                io_result(persisted.remove_tree())?
                 return Ok(false)
             return Err(f"cannot store the census at {entry.0}: {error.message()}")
 
 
 def finished(log: Path) -> Result[None, str]:
     """Require a complete census: one final total that its results match, unique keys and every family."""
-    content = log.read_text("utf-8", "strict").map_err((error) => error.message())?
+    content = read(log)?
     mut passed: list[str] = []
     for line in content.split("\n"):
         fields = line.split(" ")
@@ -160,4 +158,4 @@ def finished(log: Path) -> Result[None, str]:
 
 def text(document: JsonValue, key: str) -> Result[str, str]:
     """One required string field of a stored origin."""
-    return document.require(key).and_then((value) => value.expect_str()).map_err((error) => error.message())
+    return required_text(document, key)

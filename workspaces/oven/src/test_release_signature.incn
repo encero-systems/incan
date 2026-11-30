@@ -18,11 +18,12 @@ from release_signature_fixtures import (
     sigstore_trusted_root,
     trusted_root,
 )
+from error_text import encoding_result
 
 
 def raw(encoded: str) -> Result[bytes, str]:
     """Decode one fixture."""
-    return b64decode(encoded).map_err((error) => error.message())
+    return encoding_result(b64decode(encoded))
 
 
 def text(encoded: str) -> Result[str, str]:

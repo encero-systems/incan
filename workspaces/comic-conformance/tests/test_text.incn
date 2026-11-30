@@ -3,12 +3,13 @@
 from std.primitives.crumb import Budget, TextContext, TextFailure, print_comic, read_comic
 from std.primitives.crumb.identity import member_identity
 from std.primitives.text import decode_utf8, encode_utf8
+from error_text import comic_text_result, crumb_result
 
 
 def test_malformed_utf8_and_raw_bidirectional_controls_are_refused() -> Result[None, str]:
     """Malformed UTF-8 and an unescaped bidirectional control never become inert text data."""
     mut invalid_budget = large_budget()?
-    invalid_context = TextContext.core(invalid_budget).map_err((error) => error.message())?
+    invalid_context = crumb_result(TextContext.core(invalid_budget))?
     match read_comic(b"\xff", invalid_context, invalid_budget):
         Ok(_) => return Err("malformed UTF-8 was accepted")
         Err(error) =>
@@ -20,7 +21,7 @@ def test_malformed_utf8_and_raw_bidirectional_controls_are_refused() -> Result[N
     assert valid
     source = "example.Value = Record { value: string }\n\nexample.Value << (value=\"" + control + "\")\n"
     mut bidi_budget = large_budget()?
-    bidi_context = TextContext.core(bidi_budget).map_err((error) => error.message())?
+    bidi_context = crumb_result(TextContext.core(bidi_budget))?
     match read_comic(encode_utf8(source), bidi_context, bidi_budget):
         Ok(_) => return Err("raw bidirectional control was accepted")
         Err(error) =>
@@ -38,19 +39,17 @@ def test_comments_are_discarded_before_canonical_printing() -> Result[None, str]
         ],
     )
     mut budget = large_budget()?
-    context = TextContext.core(budget).map_err((error) => error.message())?
-    document = read_comic(encode_utf8(source), context, budget).map_err((error) => error.message())?
+    context = crumb_result(TextContext.core(budget))?
+    document = comic_text_result(read_comic(encode_utf8(source), context, budget))?
     expected = encode_utf8("example.Point = Record { x: i64, y: i64 }\n\nexample.Point << (x=1, y=2)\n")
-    assert print_comic(document, context, budget).map_err((error) => error.message())? == expected
+    assert comic_text_result(print_comic(document, context, budget))? == expected
 
     renamed_source = "example.Renamed = Record { current [renamed_from = [original]]: i64 }\n"
-    renamed = read_comic(encode_utf8(renamed_source), context, budget).map_err((error) => error.message())?
+    renamed = comic_text_result(read_comic(encode_utf8(renamed_source), context, budget))?
     assert renamed.descriptions[0].fields[0].name == "current"
     assert renamed.descriptions[0].fields[0].renamed_from == ["original"]
-    assert renamed.descriptions[0].fields[0].identity == member_identity("original", budget).map_err(
-        (error) => error.message(),
-    )?
-    assert print_comic(renamed, context, budget).map_err((error) => error.message())? == encode_utf8(renamed_source)
+    assert renamed.descriptions[0].fields[0].identity == crumb_result(member_identity("original", budget))?
+    assert comic_text_result(print_comic(renamed, context, budget))? == encode_utf8(renamed_source)
     return Ok(None)
 
 
@@ -58,14 +57,14 @@ def test_entry_boundary_cut_is_shorter_but_value_cut_refuses() -> Result[None, s
     """A complete prefix is a shorter document, while an open value is unexpected end."""
     description = "example.Point = Record { x: i64, y: i64 }\n"
     mut prefix_budget = large_budget()?
-    prefix_context = TextContext.core(prefix_budget).map_err((error) => error.message())?
-    prefix = read_comic(encode_utf8(description), prefix_context, prefix_budget).map_err((error) => error.message())?
+    prefix_context = crumb_result(TextContext.core(prefix_budget))?
+    prefix = comic_text_result(read_comic(encode_utf8(description), prefix_context, prefix_budget))?
     assert len(prefix.descriptions) == 1
     assert len(prefix.values) == 0
 
     cut = description + "\nexample.Point << (x=1,"
     mut cut_budget = large_budget()?
-    cut_context = TextContext.core(cut_budget).map_err((error) => error.message())?
+    cut_context = crumb_result(TextContext.core(cut_budget))?
     match read_comic(encode_utf8(cut), cut_context, cut_budget):
         Ok(_) => return Err("truncated value was accepted")
         Err(error) =>
@@ -76,15 +75,15 @@ def test_entry_boundary_cut_is_shorter_but_value_cut_refuses() -> Result[None, s
 def test_input_and_token_allowances_refuse_before_unbounded_work() -> Result[None, str]:
     """The shared budget accounts for input bytes and retained tokens before allocation."""
     source = encode_utf8("example.Point = Record { x: i64 }\n")
-    mut input_budget = Budget.create(bytes=1, elements=1024, depth=32).map_err((error) => error.message())?
-    input_context = TextContext.core(input_budget).map_err((error) => error.message())?
+    mut input_budget = crumb_result(Budget.create(bytes=1, elements=1024, depth=32))?
+    input_context = crumb_result(TextContext.core(input_budget))?
     match read_comic(source, input_context, input_budget):
         Ok(_) => return Err("input byte limit was ignored")
         Err(error) =>
             assert error.kind == TextFailure.Limit
 
-    mut token_budget = Budget.create(bytes=4096, elements=1, depth=32).map_err((error) => error.message())?
-    token_context = TextContext.core(token_budget).map_err((error) => error.message())?
+    mut token_budget = crumb_result(Budget.create(bytes=4096, elements=1, depth=32))?
+    token_context = crumb_result(TextContext.core(token_budget))?
     match read_comic(source, token_context, token_budget):
         Ok(_) => return Err("token element limit was ignored")
         Err(error) =>
@@ -94,4 +93,4 @@ def test_input_and_token_allowances_refuse_before_unbounded_work() -> Result[Non
 
 def large_budget() -> Result[Budget, str]:
     """Create one explicit focused-test allowance without a format-wide default."""
-    return Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())
+    return crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))

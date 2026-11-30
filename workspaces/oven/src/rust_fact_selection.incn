@@ -5,6 +5,7 @@ from pub::incan_platform.path_components import names_no_entry
 from rust_fact_values import RecordedOutFile, fact_digest
 from rust_link_records import LinkRecord, read_links, refuse_tool_out
 from toml_fields import required_string, optional_strings
+from error_text import toml_result
 
 
 @derive(Clone, Eq)
@@ -52,10 +53,10 @@ pub enum SelectedFact:
 
 pub def recorded_facts(document: TomlValue) -> Result[list[RecordedRustFact], str]:
     """Read from the ordinary admitted manifest's existing TOML projection."""
-    root = document.as_table().map_err((error) => error.message())?
+    root = toml_result(document.as_table())?
     if "rust" not in root:
         return Ok([])
-    facet = root["rust"].as_table().map_err((error) => error.message())?
+    facet = toml_result(root["rust"].as_table())?
     mut facts: list[RecordedRustFact] = []
     for entry in items(facet, "facts")?:
         facts.append(read_fact(entry)?)
@@ -96,7 +97,7 @@ pub def fact_cfg(fact: RecordedRustFact) -> list[str]:
 
 def read_fact(record: TomlValue) -> Result[RecordedRustFact, str]:
     """Decode the registry's current projected fact vocabulary, excluding harvested evidence from execution authority."""
-    table = record.as_table().map_err((error) => error.message())?
+    table = toml_result(record.as_table())?
     allowed = ["toolchain", "target", "profile", "features", "cfg", "out", "environment", "link", "tool", "harvested-from"]
     closed_fields(table, allowed, "rust.facts")?
     profile = required_string(record, "profile")?
@@ -136,7 +137,7 @@ def read_outputs(values: list[TomlValue]) -> Result[list[RecordedOutFile], str]:
     """Read a fact's out files, each with its name, path and digest."""
     mut files: list[RecordedOutFile] = []
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         closed_fields(table, ["name", "path", "digest"], "rust.facts.out")?
         name = required_string(value, "name")?
         path = required_string(value, "path")?
@@ -152,7 +153,7 @@ def read_environment(values: list[TomlValue]) -> Result[list[FactVariable], str]
     mut variables: list[FactVariable] = []
     mut prior = ""
     for value in values:
-        table = value.as_table().map_err((error) => error.message())?
+        table = toml_result(value.as_table())?
         closed_fields(table, ["name", "literal", "out"], "rust.facts.environment")?
         name = required_string(value, "name")?
         if name == "" or name <= prior or "=" in name or ("literal" in table) == ("out" in table):

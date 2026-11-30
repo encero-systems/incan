@@ -15,6 +15,7 @@ from records import (
     StoreRecordSource,
     encode_record_key,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub def test_store_record_source_returns_each_authenticated_binding_kind() -> Result[None, str]:
@@ -25,13 +26,13 @@ pub def test_store_record_source_returns_each_authenticated_binding_kind() -> Re
     deleted = key("deleted")
     missing = key("missing")
     group = key("group")
-    mut selected = store_snapshot(root).map_err((error) => error.message())?
+    mut selected = store_result(store_snapshot(root))?
     mut transaction = put(begin(selected), encode_record_key(present)?, b"value")
     transaction = put(transaction, encode_record_key(deleted)?, b"old")
     transaction = put(transaction, encode_record_key(group)? + "\tone", b"one")
     transaction = put(transaction, encode_record_key(group)? + "\ttwo", b"two")
-    selected = commit(transaction).map_err((error) => error.message())?
-    selected = commit(delete(begin(selected), encode_record_key(deleted)?)).map_err((error) => error.message())?
+    selected = store_result(commit(transaction))?
+    selected = store_result(commit(delete(begin(selected), encode_record_key(deleted)?)))?
     source = StoreRecordSource.open(selected, scope, ["body"])
 
     present_request = field(present)

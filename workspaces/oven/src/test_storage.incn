@@ -24,6 +24,7 @@ from trace_adapter import count_work, finish_counting
 from home_paths import BakeryLocation, select_bakery
 from storage_policy import StoragePolicy, read_policy
 from store_status import STATUS_SCHEMA, status_document, status_text, store_status
+from pub::incan_platform.error_text import io_result
 
 const RESERVE: int = 6442450944
 const DAY: int = 86400
@@ -133,7 +134,7 @@ def entries(directory: Path) -> Result[list[str], str]:
     mut found: list[str] = []
     if not directory.is_dir():
         return Ok(found)
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if entry.name().startswith("."):
             continue
         found.append(entry.0)
@@ -171,7 +172,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
             assert false, "a bake past the free-space reserve was admitted"
         Err(reason) =>
             assert "storage admission refused" in reason, reason
-    staged = staging_root(store).iterdir().map_err((error) => error.message())?
+    staged = io_result(staging_root(store).iterdir())?
     assert len(staged) == 0, "a refused bake staged a directory"
     document = decision()?
     assert text(document, ["schema"]) == DECISION_SCHEMA
@@ -190,7 +191,7 @@ pub def test_a_write_past_the_reserve_stops_with_a_decision_and_removes_nothing(
     assert "wait" not in action_names(document), "a wait was advertised with no concurrent reservation"
     # 3. A refusal never removes reusable content or retires a registration.
     assert baked(store, tool)?, "admission pressure removed a reusable unit"
-    assert len(store.joinpath("roots").iterdir().map_err((error) => error.message())?) == 1
+    assert len(io_result(store.joinpath("roots").iterdir())?) == 1
     observe_free_space(store, RESERVE + 5000)
     admitted = staging(store, identity, 4000)?
     assert admitted.is_dir()
