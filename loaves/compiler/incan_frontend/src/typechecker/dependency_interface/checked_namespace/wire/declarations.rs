@@ -16,6 +16,22 @@ use incan_semantics_core::{
     SymbolOrigin,
 };
 
+/// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity.
+///
+/// `tuple_model!(Wrapper, 0x1)` expands to:
+///
+/// ```ignore
+/// impl Project for Wrapper {
+///     fn project(&self) -> Cell { Cell::Record(vec![(0x1, self.0.project())]) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected namespace Wrapper".into()) };
+///         let [value] = read_fields(fields, [0x1])?;
+///         Ok(Self(Project::restore(value)?))
+///     }
+/// }
+/// ```
+///
+/// `tuple_record!` in the executable codec is the same shape with its own error text.
 macro_rules! tuple_model {
     ($model:ident, $id:literal) => {
         impl Project for $model {

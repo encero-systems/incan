@@ -1,5 +1,7 @@
 //! Typed carrier operands at call, return and collection boundaries, and retained reference values.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
@@ -186,17 +188,13 @@ fn native_copy_type(builder: &Builder, ty: &PlanType) -> bool {
     match ty {
         PlanType::Model(owner, _) => match builder.nominals().get(table_position(*owner)) {
             Some(declaration) => {
-                *owner >= 0
-                    && !declaration.native_item.is_empty()
-                    && declaration.derives.iter().any(|derive| derive == "Copy")
+                *owner >= 0 && !declaration.native_item.is_empty() && has_derive(&declaration.derives, DeriveId::Copy)
             }
             None => false,
         },
         PlanType::Enum(owner, _) => match builder.enums().get(table_position(*owner)) {
             Some(declaration) => {
-                *owner >= 0
-                    && !declaration.native_item.is_empty()
-                    && declaration.derives.iter().any(|derive| derive == "Copy")
+                *owner >= 0 && !declaration.native_item.is_empty() && has_derive(&declaration.derives, DeriveId::Copy)
             }
             None => false,
         },

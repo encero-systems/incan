@@ -4,6 +4,7 @@
 //! as `Result[Option[bytes], str]`: the two `Option` spellings are distinct carriers with the same payload layout, so
 //! the inner `Option` converts at the boundary where the source reads it.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -47,7 +48,7 @@ fn carrier(position: i64, kind: Carrier, variants: [(&str, Vec<PlanType>); 2]) -
         format!("__IncanCarrier{position}"),
         false,
         variants,
-        vec!["Clone".into()],
+        vec![derives::as_str(DeriveId::Clone).into()],
         source_span("nested_carriers.incn", 1, 1),
     );
     declaration.carrier = kind;

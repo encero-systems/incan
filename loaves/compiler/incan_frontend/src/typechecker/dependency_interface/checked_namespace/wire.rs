@@ -54,6 +54,23 @@ pub(crate) trait Project: Sized {
     }
 }
 
+/// Implement [`Project`] for a scalar type that is one `Cell` variant holding a clone of itself.
+///
+/// `scalar!(String, Text)` expands to:
+///
+/// ```ignore
+/// impl Project for String {
+///     fn project(&self) -> Cell { Cell::Text(self.clone()) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         match value {
+///             Cell::Text(value) => Ok(value),
+///             _ => Err("expected namespace String".into()),
+///         }
+///     }
+/// }
+/// ```
+///
+/// The impls differ only in type and variant, so a generic impl would need a per-type `Cell` conversion trait first.
 macro_rules! scalar {
     ($ty:ty, $tag:ident) => {
         impl Project for $ty {
@@ -104,6 +121,19 @@ impl Project for u128 {
         }
     }
 }
+/// Implement [`Project`] for an unsigned integer narrower than `u64`, carried as `Cell::Unsigned` and refused on
+/// restore when the stored value does not fit.
+///
+/// `unsigned!(u32)` expands to:
+///
+/// ```ignore
+/// impl Project for u32 {
+///     fn project(&self) -> Cell { Cell::Unsigned(*self as u64) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         u64::restore(value)?.try_into().map_err(|_| "namespace integer exceeds u32".into())
+///     }
+/// }
+/// ```
 macro_rules! unsigned {
     ($ty:ty) => {
         impl Project for $ty {
@@ -266,12 +296,61 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
     Ok(fields.map(|(_, value)| value))
 }
 
+/// Implement [`Project`] for a model whose fields are each projected under a fixed member identity.
+///
+/// `model!(Point { x: 0x1, y: 0x2 })` expands to:
+///
+/// ```ignore
+/// impl Project for Point {
+///     fn project(&self) -> Cell {
+///         let Self { x, y } = self;
+///         Cell::Record(vec![(0x1, x.project()), (0x2, y.project())])
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected namespace model Point".into()) };
+///         let [x, y] = read_fields(fields, [0x1, 0x2])?;
+///         Ok(Self { x: Project::restore(x)?, y: Project::restore(y)? })
+///     }
+/// }
+/// ```
+///
+/// Naming every field in the destructuring makes adding a field to the model a compile error here, which a generic
+/// impl over field lists could not give.
 macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
     /// Project the model as a record cell of its fields under their member identities.
     fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
     /// Restore the model from a record cell carrying exactly its member identities, in any order.
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
+/// Implement [`Project`] for a sum type: each variant is a tagged `Cell::Variant` whose payload fields, positional
+/// or named, travel under fixed member identities.
+///
+/// `sum!(Shape { Circle = 1 { radius: 0x1 }, Pair = 2 (left: 0x1, right: 0x2) })` expands to:
+///
+/// ```ignore
+/// impl Project for Shape {
+///     fn project(&self) -> Cell {
+///         match self {
+///             Self::Circle { radius } => Cell::Variant(1, vec![(0x1, radius.project())]),
+///             Self::Pair(left, right) => Cell::Variant(2, vec![(0x1, left.project()), (0x2, right.project())]),
+///         }
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Variant(tag, fields) = value else { return Err("expected namespace sum Shape".into()) };
+///         match tag {
+///             1 => {
+///                 let [radius] = read_fields(fields, [0x1])?;
+///                 Ok(Self::Circle { radius: Project::restore(radius)? })
+///             }
+///             2 => {
+///                 let [left, right] = read_fields(fields, [0x1, 0x2])?;
+///                 Ok(Self::Pair(Project::restore(left)?, Project::restore(right)?))
+///             }
+///             _ => Err("unknown namespace alternative for Shape".into()),
+///         }
+///     }
+/// }
+/// ```
 macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:literal),* ) )? $( { $($f:ident : $fid:literal),* } )? ),* $(,)? }) => {impl Project for $ty {
     /// Project the alternative as a variant cell: its tag, and its payload fields under their member identities.
     fn project(&self)->Cell { match self {$(Self::$v $( ( $($p),* ) )? $( { $($f),* } )? => Cell::Variant($tag,vec![$($(( $pid, $p.project() )),*)? $($(( $fid, $f.project() )),*)?]),)*} }

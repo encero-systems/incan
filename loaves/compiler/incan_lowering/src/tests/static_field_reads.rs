@@ -1,6 +1,7 @@
 //! A read of one field of a guarded static copies only that field under the storage guard, and a read-only dictionary
 //! call on a static's dictionary reads under the guard without copying the dictionary. No read loads the whole value.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::sync::Arc;
 
 use incan_lang::lang::surface::dict_methods::DictMethodId;
@@ -82,7 +83,7 @@ fn model(name: &str, start: usize, fields: &[(&str, IncanType)]) -> NominalDecla
         field_default_body: None,
         validated_constructor: None,
         method_partial_defaults: Vec::new(),
-        derives: vec!["Clone".into()],
+        derives: vec![derives::as_str(DeriveId::Clone).into()],
         named_type_identities: Default::default(),
         type_parameters: Vec::new(),
         type_parameter_count: 0,

@@ -11,6 +11,7 @@ type = "lib"
 edition = "2024"
 
 [dependencies]
+incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
 internal_models_native = { loaf = "internal_models_native", path = "../internal_models_native" }
 internal_models_bindings = { path = "../internal_models_bindings" }

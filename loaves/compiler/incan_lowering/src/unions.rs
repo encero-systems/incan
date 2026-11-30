@@ -1,5 +1,6 @@
 //! Anonymous unions reuse native enum layouts and legacy's normalized payload order and names.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -403,7 +404,13 @@ pub fn lower_union_declaration(
             .collect();
     }
     let member_debug = native_item.is_empty() && !members.iter().any(|member| matches!(member, PlanType::Closure(_)));
-    let mut declaration = EnumDeclaration::new(name, true, variants, vec!["Clone".into()], source_span(file, 1, 1));
+    let mut declaration = EnumDeclaration::new(
+        name,
+        true,
+        variants,
+        vec![derives::as_str(DeriveId::Clone).into()],
+        source_span(file, 1, 1),
+    );
     declaration.library_item = native_item;
     declaration.source_type = ty.to_string();
     declaration.semantic_key = Some(authored_plan_checked_type(

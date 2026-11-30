@@ -355,6 +355,7 @@ impl TypeChecker {
 
     /// Check constants before other declarations, then settle argument ownership and deferred dictionary refusals.
     /// Source-name validation is active across both passes and remains active until native declarations are checked.
+    /// A settled diagnostic that cannot be stored or published fails the check with an internal compiler error.
     pub(super) fn check_program_declaration_bodies(&mut self, program: &Program) {
         // Second pass: check consts first so their resolved types are available to later checks.
         self.validate_source_type_names = true;
@@ -380,14 +381,23 @@ impl TypeChecker {
             }
         }
         #[cfg(test)]
-        if self.legacy_body_checking {
+        let settled = if self.legacy_body_checking {
             self.legacy_resolve_mut_arguments();
             self.refuse_copying_dict_lookups_of_uncopyable_values();
+            Ok(())
         } else {
-            self.settle_body_checks(program);
-        }
+            self.settle_body_checks(program)
+        };
         #[cfg(not(test))]
-        self.settle_body_checks(program);
+        let settled = self.settle_body_checks(program);
+        // A diagnostic that cannot be stored or published is the compiler's own inconsistency, never the program's,
+        // so it fails the check as an internal compiler error instead of a source diagnostic.
+        if let Err(fault) = settled {
+            self.errors.push(
+                CompileError::new(format!("internal compiler error: {fault}"), Span::default())
+                    .with_note("this is a defect in the compiler, not an error in the program"),
+            );
+        }
     }
 
     /// Keep a retained scalar body only at its original physical lexical scope. Earlier unsupported bodies may

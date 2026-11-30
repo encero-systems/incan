@@ -1,5 +1,6 @@
 //! Concrete standard Option and Result layouts shared with native enum operations.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::mem::size_of;
 use std::sync::Arc;
@@ -679,7 +680,7 @@ fn retain_carrier_with_inventory(
                 format!("__IncanCarrier{}", declarations.len()),
                 false,
                 variants,
-                vec!["Clone".into()],
+                vec![derives::as_str(DeriveId::Clone).into()],
                 source_span(file, 1, 1),
             );
             declaration.carrier = carrier;

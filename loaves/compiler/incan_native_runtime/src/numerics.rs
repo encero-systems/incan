@@ -14,6 +14,22 @@ use incan_std_primitives::strings::float_to_string;
 
 use crate::integer_helpers::integer_power;
 
+/// Define the free functions the native backend calls for one exact integer carrier, under the names the invocation
+/// gives: its text form, the integer and float casts, modulo, floor division and power, with the carrier's own
+/// signed or unsigned Python-semantics helpers behind modulo and floor division.
+///
+/// `integer_carrier!(i8, format_i8, int_i8, float_i8, py_mod_i8, py_floor_div_i8, power_i8, py_mod_signed,
+/// py_floor_div_signed)` expands to seven functions, among them:
+///
+/// ```ignore
+/// pub fn format_i8(value: i8) -> String { value.to_string() }
+/// pub fn int_i8(value: i8) -> i64 { value as i64 }
+/// pub fn py_mod_i8(left: i8, right: i8) -> i8 { py_mod_signed(left, right) }
+/// pub fn power_i8(left: i8, right: i64) -> i8 { integer_power(left, right, 1) }
+/// ```
+///
+/// The backend calls each function by its per-carrier name, which is why a single generic function would not
+/// replace the macro.
 macro_rules! integer_carrier {
     ($carrier:ty, $format:ident, $int:ident, $float:ident, $modulo:ident, $floor:ident, $power:ident, $py_mod:ident, $py_floor:ident) => {
         /// Format the exact carrier with its native integer spelling.
@@ -48,6 +64,17 @@ macro_rules! integer_carrier {
     };
 }
 
+/// Define a wrapping negation function for each listed carrier.
+///
+/// `negation!(i8 => negate_i8)` expands to:
+///
+/// ```ignore
+/// pub fn negate_i8(value: i8) -> i8 {
+///     value.wrapping_neg()
+/// }
+/// ```
+///
+/// The backend calls each function by its per-carrier name, so a generic function would not replace the macro.
 macro_rules! negation {
     ($($carrier:ty => $negate:ident),*) => {
         $(

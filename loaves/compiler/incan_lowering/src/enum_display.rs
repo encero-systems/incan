@@ -1,11 +1,12 @@
 //! Native Rust enum formatting and checked derived Display for source enums.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::Operand as SourceOperand;
 
 use crate::checked_values::scalar_place;
-use crate::decls::library_enum_item;
+use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
 use crate::formatting::native_format_text;
 use crate::frame::{Builder, place_type, read_place, temporary};
@@ -37,7 +38,7 @@ pub fn display_enum_operand(
         let argument = enum_reference(builder, place, owner, &name, span);
         return Ok(Some(native_format_text(builder, argument, false, span)?));
     }
-    if !declaration.derives.iter().any(|derive| derive == "Display") {
+    if !has_derive(&declaration.derives, DeriveId::Display) {
         return Ok(None);
     }
     Ok(Some(borrowed_enum_debug(builder, place, owner, &name, span)?))

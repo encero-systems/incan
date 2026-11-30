@@ -999,7 +999,10 @@ const SIGNATURE_BLOCK_CHECKED_CASES: &[SourceRow<TypeChecker>] = &[
                         )
                 })
                 .ok_or("missing selected builtin Clone call")?;
-            assert_eq!(operation.owner(), "Clone");
+            assert_eq!(
+                operation.owner(),
+                incan_lang::lang::traits::as_str(incan_lang::lang::traits::TraitId::Clone)
+            );
             let call = checker
                 .type_info
                 .protocols

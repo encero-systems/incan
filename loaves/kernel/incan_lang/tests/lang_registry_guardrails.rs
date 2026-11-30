@@ -391,6 +391,7 @@ fn no_builtin_trait_string_literals_in_compiler_layers() -> Result<(), String> {
     let files = compiler_layer_rs_files()?;
 
     let trait_literals = [
+        "Copy",
         "Debug",
         "Display",
         "Eq",
@@ -415,6 +416,48 @@ fn no_builtin_trait_string_literals_in_compiler_layers() -> Result<(), String> {
     assert!(
         hits.is_empty(),
         "Incan trait/derive choices must come from incan_lang registries; physical Rust symbols must name their owners; found:\n{}",
+        hits.join("\n")
+    );
+    Ok(())
+}
+
+/// Lowering and the native plan read derive lists through `incan_lang::lang::derives`, never by spelling a trait name.
+///
+/// The wire-shape descriptions under `records/schema_*` name plan record variants, one of which is spelled `Copy`;
+/// those are data about the plan's own records rather than derive decisions, so the scan leaves them out.
+#[test]
+fn no_derive_name_string_literals_in_lowering_and_native_plan() -> Result<(), String> {
+    let root = repo_root()?;
+    let mut files = Vec::new();
+    for dir in [
+        "loaves/compiler/incan_lowering/src",
+        "loaves/compiler/incan_mir_plan_native/src",
+    ] {
+        files.extend(collect_rs_files(&root.join(dir)));
+    }
+    files.retain(|path| {
+        !path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with("schema_"))
+    });
+    let derive_literals = [
+        "Clone",
+        "Copy",
+        "Debug",
+        "Default",
+        "Display",
+        "Eq",
+        "PartialEq",
+        "Ord",
+        "PartialOrd",
+        "Hash",
+    ];
+
+    let hits = find_string_literals(&files, &derive_literals);
+    assert!(
+        hits.is_empty(),
+        "derive and trait names must come from incan_lang::lang::derives; found:\n{}",
         hits.join("\n")
     );
     Ok(())

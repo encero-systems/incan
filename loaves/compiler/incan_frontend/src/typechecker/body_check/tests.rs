@@ -2,7 +2,7 @@
 
 use super::super::canonical_nodes::{NodeBindingError, SemanticNodeBindings};
 use super::baseline_compare::canonical_debug;
-use super::{AnchorFault, BodyLocal, CheckedBodyView, DiagnosticPositions, TypeChecker};
+use super::{AnchorFault, BodyLocal, CheckedBodyView, DiagnosticPositions, DiagnosticValueFault, TypeChecker};
 use crate::ast::Span;
 
 #[test]
@@ -360,7 +360,7 @@ impl TypeChecker {
         expected_finalizations: usize,
         expected_reuses: usize,
     ) -> Result<usize, Box<dyn std::error::Error>> {
-        self.settle_body_checks(edited);
+        self.settle_body_checks(edited)?;
         self.record_program_lowering_facts(edited);
         let result = self.finish_program_check(edited);
         let mut legacy = TypeChecker::new();
@@ -502,7 +502,8 @@ impl TypeChecker {
     /// BE-34 on settled production storage. A comment above a refused body, or above its refused statement, leaves
     /// every stored diagnostic value equal: local refusals, an advisory with a related range, a deferred mutation
     /// decision and a dictionary decision. The earlier revision's stored values render the edited revision's fresh
-    /// diagnostics, so the reported line moves. A changed or removed owner refuses the binding instead.
+    /// diagnostics, so the reported line moves. A changed or removed owner refuses the binding instead, and
+    /// publishing such a value returns the compiler's own fault rather than panicking.
     pub(in crate::typechecker) fn assert_stored_diagnostics_follow_comment_edits()
     -> Result<(), Box<dyn std::error::Error>> {
         let program = |above: &str, inside: &str, value: &str| {
@@ -589,6 +590,12 @@ impl TypeChecker {
             renamed.positions().render(stored).err(),
             Some(AnchorFault::MissingOwner)
         );
+        // Publication assumes the binding was established, so a value that does not bind is the compiler's own
+        // fault: it returns as an internal compiler error the caller reports, not a panic.
+        assert_eq!(
+            renamed.positions().publish(stored).err(),
+            Some(DiagnosticValueFault::Unbound(AnchorFault::MissingOwner))
+        );
         Ok(())
     }
 }
@@ -614,7 +621,7 @@ fn assert_warning_only_inputs(
         crate::diagnostics::ErrorKind::Lint,
     ] {
         warning.kind = kind;
-        warning_only.diagnostics = vec![positions.store(warning.clone())];
+        warning_only.diagnostics = vec![positions.store(warning.clone())?];
         assert!(
             !warning_only.is_refused(),
             "non-fatal diagnostics keep an accepted predecessor readable"

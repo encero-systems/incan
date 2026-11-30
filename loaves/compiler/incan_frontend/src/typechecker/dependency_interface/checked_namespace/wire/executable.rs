@@ -43,6 +43,24 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::record_identity::RecordPackageIdentity;
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
+/// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their
+/// member identities, and the `default [...]` fields are not written and restored as `Default::default()`.
+///
+/// `model_with_omissions!(Frame { name: 0x1 } default [cache])` expands to:
+///
+/// ```ignore
+/// impl Project for Frame {
+///     fn project(&self) -> Cell {
+///         let Self { name, cache: _ } = self;
+///         Cell::Record(vec![(0x1, name.project())])
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected checked executable Frame".into()) };
+///         let [name] = read_fields(fields, [0x1])?;
+///         Ok(Self { name: Project::restore(name)?, cache: Default::default() })
+///     }
+/// }
+/// ```
 macro_rules! model_with_omissions {
     ($ty:ty { $($field:ident : $id:literal),* $(,)? } default [$($omitted:ident),+]) => {
         impl Project for $ty {
@@ -64,6 +82,23 @@ macro_rules! model_with_omissions {
     };
 }
 
+/// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity, keeping
+/// the wrapper distinct from its field's own storage type.
+///
+/// `tuple_record!(Handle, 0x1)` expands to:
+///
+/// ```ignore
+/// impl Project for Handle {
+///     fn project(&self) -> Cell { Cell::Record(vec![(0x1, self.0.project())]) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected checked executable Handle".into()) };
+///         let [inner] = read_fields(fields, [0x1])?;
+///         Ok(Self(Project::restore(inner)?))
+///     }
+/// }
+/// ```
+///
+/// Same shape as `tuple_model!` in the declarations codec; only the refusal text differs.
 macro_rules! tuple_record {
     ($ty:ident, $id:literal) => {
         impl Project for $ty {

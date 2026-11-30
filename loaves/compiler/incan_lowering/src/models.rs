@@ -1,5 +1,7 @@
 //! Scalar, collection, and nominal layout admission from canonical frontend records.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, FieldProjection, ListLeaf, Local, Place, PlanType, Projection, SourceSpan,
     carrier_position, is_carrier_index, tuple_element_type,
@@ -192,7 +194,7 @@ pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Re
         for (index, declaration) in declarations.iter().enumerate() {
             if declaration.name == *name
                 && model_equality(declaration)
-                && declaration.derives.iter().any(|derive| derive == "Hash")
+                && has_derive(&declaration.derives, DeriveId::Hash)
             {
                 return Ok(ListLeaf::Model(plan_index(index), name.clone()));
             }
@@ -203,7 +205,7 @@ pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Re
 
 /// Require a checked derive or the explicit canonical source equality witness before hashed carrier admission.
 fn model_equality(declaration: &NominalDeclaration) -> bool {
-    declaration.derives.iter().any(|derive| derive == "Eq") || declaration.comparison_equality.is_some()
+    has_derive(&declaration.derives, DeriveId::Eq) || declaration.comparison_equality.is_some()
 }
 
 /// The declaration tables a checked place projects through.

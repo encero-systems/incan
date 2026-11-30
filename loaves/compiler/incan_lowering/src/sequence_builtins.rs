@@ -1,5 +1,6 @@
 //! Lower sequence builtins: sorting, repetition, concatenation, truth, powers, and text splitting and joining.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     BinaryOp, Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
     tuple_element_type,
@@ -16,7 +17,7 @@ use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
 use crate::collections::{borrow_collection, collection_call, collection_reference, is_collection};
 use crate::computed_statics::has_native_static_cell;
-use crate::decls::static_slot;
+use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, external_call, literal, place_type, read_place, temporary, value_type};
 use crate::list_iteration::shared_sequence_receiver;
@@ -163,7 +164,7 @@ fn require_sort_order(builder: &Builder, element: &PlanType) -> Result<(), Strin
         PlanType::Model(owner, _) => {
             let owner = table_position(*owner);
             let ordered = owner < builder.nominals().len()
-                && (builder.nominals()[owner].derives.iter().any(|name| name == "Ord")
+                && (has_derive(&builder.nominals()[owner].derives, DeriveId::Ord)
                     || builder.program.comparison_functions[owner].len() == 5);
             if !ordered {
                 return Err("unsupported Body IR Sorted nominal without a retained Ord derive".into());

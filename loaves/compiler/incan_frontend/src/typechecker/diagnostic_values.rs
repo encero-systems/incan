@@ -110,6 +110,19 @@ pub(crate) enum AnchorFault {
     Encoding(String),
 }
 
+/// A diagnostic of the checked revision that cannot be stored, or a stored one that cannot be published to the
+/// revision that stored it or validated its reuse. Either is an inconsistency inside the compiler, never a source
+/// refusal: the checker reports it as an internal compiler error and the check fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DiagnosticValueFault {
+    /// Capture found no structural anchor for a range of a diagnostic of the checked syntax.
+    #[error("a checked diagnostic has no structural anchor: {0:?}")]
+    Unanchored(AnchorFault),
+    /// A stored value whose applicability was established does not bind to the current revision's ranges.
+    #[error("a stored diagnostic does not bind to its revision: {0:?}")]
+    Unbound(AnchorFault),
+}
+
 /// Revision-bound positions of one checked program: owner keys for every declaration and, built on first use, each
 /// owner's normalized root and structural range inventory.
 pub(crate) struct DiagnosticPositions<'program> {
@@ -241,18 +254,18 @@ impl<'program> DiagnosticPositions<'program> {
     }
 
     /// Store a diagnostic of the checked revision. Capture is total over this revision's syntax, so a fault means
-    /// the checked syntax cannot be serialized: an internal inconsistency, never a source refusal.
-    pub(crate) fn store(&mut self, error: CompileError) -> AnchoredDiagnostic {
+    /// the checked syntax cannot be serialized: an internal inconsistency, never a source refusal, which the caller
+    /// returns as [`DiagnosticValueFault::Unanchored`].
+    pub(crate) fn store(&mut self, error: CompileError) -> Result<AnchoredDiagnostic, DiagnosticValueFault> {
         self.stored += 1;
-        self.capture(error)
-            .unwrap_or_else(|fault| panic!("a checked diagnostic has no structural anchor: {fault:?}"))
+        self.capture(error).map_err(DiagnosticValueFault::Unanchored)
     }
 
     /// Publish a stored value whose applicability to this revision is established: it was stored from this revision,
-    /// or its caller validated the reuse. A fault is an internal inconsistency, never a source refusal.
-    pub(crate) fn publish(&mut self, value: &AnchoredDiagnostic) -> CompileError {
-        self.render(value)
-            .unwrap_or_else(|fault| panic!("a stored diagnostic does not bind to its revision: {fault:?}"))
+    /// or its caller validated the reuse. A fault is an internal inconsistency, never a source refusal, which the
+    /// caller returns as [`DiagnosticValueFault::Unbound`].
+    pub(crate) fn publish(&mut self, value: &AnchoredDiagnostic) -> Result<CompileError, DiagnosticValueFault> {
+        self.render(value).map_err(DiagnosticValueFault::Unbound)
     }
 
     // ---- Anchors ----

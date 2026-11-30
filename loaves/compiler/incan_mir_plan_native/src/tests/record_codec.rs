@@ -10,6 +10,7 @@ use crate::records::codec::{
 use crate::records::function::encode_product;
 use crate::types::{ListLeaf, PlanType, source_span};
 use crate::wire::read_wire;
+use incan_lang::lang::derives::{self, DeriveId};
 
 /// Concrete collection fields and typed enum witnesses survive the exact complete-plan loss check.
 #[test]
@@ -27,7 +28,7 @@ fn complete_plan_round_trip() -> Result<(), String> {
             span: span.clone(),
         }],
         vec![true],
-        vec!["Clone".to_owned()],
+        vec![derives::as_str(DeriveId::Clone).to_owned()],
         span.clone(),
     );
     model.source_name = "SDKRecord".to_owned();

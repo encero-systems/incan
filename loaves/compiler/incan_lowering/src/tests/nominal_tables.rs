@@ -1,6 +1,7 @@
 //! A unit's product nominal table describes each declaration once per planning: when its tables grow, only the new
 //! rows are described, and the table equals one described afresh from the grown tables.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::sync::Arc;
 
 use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
@@ -98,7 +99,7 @@ fn verify_carrier_growth(program: &mut ProgramContext, module: &BodyIrModule) {
     let rolled_back = product_nominal_table(program, &carriers[..1], Some("products"));
     let rollback = computed_carrier_descriptions() - before_rollback;
     assert!(same_table(&rolled_back, &first));
-    carriers[1].derives.push("Debug".into());
+    carriers[1].derives.push(derives::as_str(DeriveId::Debug).into());
     let before_replacement = computed_carrier_descriptions();
     let replaced = product_nominal_table(program, &carriers, Some("products"));
     let replacements = computed_carrier_descriptions() - before_replacement;

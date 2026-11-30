@@ -6,6 +6,7 @@
 //! shared guard, as every guarded accessor's are, and its result is an owned local of the reading frame, so a later
 //! write of the static cannot change a value already read.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     Callee, CalleeKind, ExternalFunction, FieldProjection, Function, Local, Operand, Parameter, Place, PlanType,
     Projection, RvalueKind, SourceSpan, TerminatorKind, Unwind, assign as plan_assign, block as plan_block,
@@ -20,7 +21,7 @@ use crate::collections::{
 use crate::computed_statics::{
     guarded_static_call, has_native_static_cell, initialize_module_statics, is_computed_static, static_owner,
 };
-use crate::decls::static_slot;
+use crate::decls::{has_derive, static_slot};
 use crate::frame::{Builder, read_place, temporary, terminate_call};
 use crate::lists::list_element;
 use crate::models::field_path;
@@ -43,7 +44,7 @@ pub fn uncloned_enum(builder: &Builder, ty: &PlanType) -> bool {
     !usize::try_from(*index)
         .ok()
         .and_then(|slot| builder.enums().get(slot))
-        .is_some_and(|declaration| declaration.derives.iter().any(|derive| derive == "Clone"))
+        .is_some_and(|declaration| has_derive(&declaration.derives, DeriveId::Clone))
 }
 
 /// Select how a field of type `result` is copied under the guard, declaring the runtime clone it calls; None for a

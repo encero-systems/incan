@@ -9,6 +9,18 @@ pub(crate) trait WrappingFactor: Copy {
     fn wrapping_factor(self, other: Self) -> Self;
 }
 
+/// Implement [`WrappingFactor`] for each listed integer carrier through its native `wrapping_mul`.
+///
+/// `wrapping_factor!(i8, u8)` expands to:
+///
+/// ```ignore
+/// impl WrappingFactor for i8 {
+///     fn wrapping_factor(self, other: Self) -> Self {
+///         self.wrapping_mul(other)
+///     }
+/// }
+/// // ... and the same for u8
+/// ```
 macro_rules! wrapping_factor {
     ($($carrier:ty),*) => {
         $(impl WrappingFactor for $carrier {

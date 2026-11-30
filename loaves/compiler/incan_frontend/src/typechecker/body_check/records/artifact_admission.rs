@@ -173,6 +173,24 @@ fn read_constructor_binding<'a>(
     })
 }
 
+/// Define the projection and restoration functions for one constructor-binding artifact map, under the names the
+/// invocation gives and tagged with its artifact selector.
+///
+/// `constructor_binding_codec!(project_bindings, restore_bindings, "bindings")` expands to:
+///
+/// ```ignore
+/// pub(super) fn project_bindings(positions: &Positions, values: &HashMap<..>, fields: &mut Fields)
+///     -> Result<(), NodeBindingError> {
+///     project_constructor_bindings(positions, values, "bindings", fields)
+/// }
+/// pub(super) fn restore_bindings<'a>(positions: &Positions, target: &mut HashMap<..>, span: Span,
+///     values: &mut std::slice::Iter<'a, String>) -> Result<(), NodeBindingError> {
+///     // Read the owner and the binding, then insert them at `span`, refusing a span that appears twice.
+/// }
+/// ```
+///
+/// The projection half differs between invocations only in the selector, so a plain function taking the selector
+/// could replace it.
 macro_rules! constructor_binding_codec {
     ($project:ident, $restore:ident, $selector:literal) => {
         pub(super) fn $project(

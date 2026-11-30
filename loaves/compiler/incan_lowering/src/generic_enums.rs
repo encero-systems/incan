@@ -5,6 +5,8 @@
 //! arguments, so a consumer that names `Pair[int]` reaches the provider's storage rather than a second copy of the
 //! type.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
     EnumDeclaration, GenericEnumDeclaration, GenericEnumVariant, PlanType, source_span as plan_span,
 };
@@ -113,7 +115,7 @@ fn alias_instances(
     let mut derives: Vec<String> = declaration
         .derives
         .iter()
-        .filter(|derive| *derive != "Display")
+        .filter(|derive| derives::from_str(derive) != Some(DeriveId::Display))
         .cloned()
         .collect();
     for instance in closed_instances(declaration, closed) {
@@ -131,8 +133,8 @@ fn alias_instances(
             }
             layout.library_item = format!("crate::{}", declaration.carrier_name());
             layout.library_type_arguments = arguments.clone();
-            layout.derives = if own.iter().any(|derive| derive == "Copy") {
-                vec!["Copy".to_string()]
+            layout.derives = if has_derive(&own, DeriveId::Copy) {
+                vec![derives::as_str(DeriveId::Copy).to_string()]
             } else {
                 Vec::new()
             };

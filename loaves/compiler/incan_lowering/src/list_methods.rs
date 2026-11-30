@@ -1,5 +1,6 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
@@ -19,7 +20,7 @@ use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::is_collection;
-use crate::decls::library_item;
+use crate::decls::{has_derive, library_item};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
@@ -732,7 +733,7 @@ fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), S
     match leaf {
         ListLeaf::Model(owner, _) => {
             let declaration = &builder.nominals()[table_position(*owner)];
-            if library_item(declaration).is_empty() && !declaration.derives.iter().any(|name| name == "PartialEq") {
+            if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::PartialEq) {
                 return Err("unsupported Body IR list membership nominal equality".into());
             }
             Ok(())

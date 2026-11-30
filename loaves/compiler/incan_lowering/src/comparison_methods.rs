@@ -1,5 +1,6 @@
 //! Native comparison bridge symbols selected exclusively from checked standard trait implementations.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, MethodTarget};
 use incan_semantics_core::{
@@ -251,9 +252,12 @@ pub fn attach_enum_comparisons(
     for owner in 0..module.enum_declarations.len() {
         declarations[owner].comparison_methods = selected[owner].clone();
         if !selected[owner].is_empty() {
-            declarations[owner]
-                .derives
-                .retain(|derive| !matches!(derive.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord"));
+            declarations[owner].derives.retain(|derive| {
+                !matches!(
+                    derives::from_str(derive),
+                    Some(DeriveId::PartialEq | DeriveId::Eq | DeriveId::PartialOrd | DeriveId::Ord)
+                )
+            });
         }
     }
     Ok(())

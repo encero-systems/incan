@@ -1,5 +1,6 @@
 //! Generic native ADTs published by their declaring Loaf, without consumer-owned replacement structs.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{GenericLayoutField, GenericLayoutType, GenericModelDeclaration, source_span as plan_span};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, NominalDeclaration, StaticInitializer};
@@ -78,22 +79,26 @@ pub fn generic_models(
 fn generic_derives(declaration: &NominalDeclaration) -> Result<Vec<String>, String> {
     let mut derives = Vec::new();
     for derive in &declaration.derives {
-        if ["Default", "Validate", "FieldInfo", "IncanClass"].contains(&derive.as_str()) {
+        let compiler_only = matches!(derives::from_str(derive), Some(DeriveId::Default | DeriveId::Validate))
+            || [derives::FIELD_INFO_DERIVE_NAME, derives::INCAN_CLASS_DERIVE_NAME].contains(&derive.as_str());
+        if compiler_only {
             continue;
         }
-        let native = [
-            "Clone",
-            "Debug",
-            "Display",
-            "PartialEq",
-            "Eq",
-            "PartialOrd",
-            "Ord",
-            "Hash",
-            "serde::Serialize",
-            "serde::Deserialize",
-        ];
-        if !native.contains(&derive.as_str()) {
+        let native = matches!(
+            derives::from_str(derive),
+            Some(
+                DeriveId::Clone
+                    | DeriveId::Debug
+                    | DeriveId::Display
+                    | DeriveId::PartialEq
+                    | DeriveId::Eq
+                    | DeriveId::PartialOrd
+                    | DeriveId::Ord
+                    | DeriveId::Hash
+            )
+        ) || derive == "serde::Serialize"
+            || derive == "serde::Deserialize";
+        if !native {
             return Err(format!("unsupported Body IR generic Loaf derive {derive}"));
         }
         derives.push(derive.clone());

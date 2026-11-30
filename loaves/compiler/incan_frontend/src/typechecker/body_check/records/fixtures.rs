@@ -292,7 +292,7 @@ pub(crate) fn produce_closed_declaration(
     let _frame =
         checker.check_declaration_owner(owner, |checker| checker.prepare_function_declaration(function, owner));
     checker.visibility_point = super::super::VisibilityPoint::AfterDeclaration(owner);
-    checker.settle_body_checks(&program);
+    checker.settle_body_checks(&program)?;
     if checker.check_work().function_bodies != 0 || !checker.errors.is_empty() {
         return Ok(None);
     }
@@ -469,7 +469,7 @@ pub(crate) fn produce_final_record(
     let positions = Positions::for_decoded_local(&checker, &program, owner, nodes, &local, false)?;
     let restored = restore_pending(&mut checker, &program, &positions, owner, &local)?;
     checker.body_checks.push(BodyCheckInput::Local(restored));
-    checker.settle_body_checks(&program);
+    checker.settle_body_checks(&program)?;
     let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
     encode_final(&checker, &program, owner, view, &positions)
 }

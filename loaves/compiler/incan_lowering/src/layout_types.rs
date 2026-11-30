@@ -1,5 +1,6 @@
 //! Resolve complete checked carrier and collection types against one retained native layout context.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::{CollectionTypeId, as_str as collection_name, from_str as collection_type};
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
 use incan_mir_plan_native::{
@@ -13,7 +14,7 @@ use incan_semantics_core::{
 
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
-use crate::decls::{library_enum_item, library_item};
+use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::enums::enum_type;
 use crate::lists::{exclusive_reference, list_parameter_type};
 use crate::models::{hashed_element, model_type};
@@ -572,8 +573,8 @@ fn hashed_leaf(
                 if !library_enum_item(declaration).is_empty() {
                     return Err(format!("unsupported Body IR stdlib enum hashed key {name}"));
                 }
-                let derived = |derive: &str| declaration.derives.iter().any(|retained| retained == derive);
-                if !derived("Eq") || !derived("Hash") {
+                let derived = |id: DeriveId| has_derive(&declaration.derives, id);
+                if !derived(DeriveId::Eq) || !derived(DeriveId::Hash) {
                     return Err(format!(
                         "unsupported Body IR enum hashed key {name} without derived Eq and Hash"
                     ));

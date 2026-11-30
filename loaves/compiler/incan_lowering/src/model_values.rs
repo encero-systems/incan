@@ -1,5 +1,6 @@
 //! Derived nominal formatting and comparisons over the retained source field layout.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
     CalleeKind, Carrier, ExternalFunction, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -11,7 +12,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::scalar_place;
-use crate::decls::library_item;
+use crate::decls::{has_derive, library_item};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::formatting::native_format_text;
 use crate::frame::{Builder, external_call, place_type, read_place, temporary, terminate_call};
@@ -141,14 +142,19 @@ fn compare_places(
         return Err("unsupported Body IR model comparison carrier".into());
     };
     let equality = matches!(operator, BinOp::Eq | BinOp::Ne);
-    let (required, count) = if equality { ("PartialEq", 1) } else { ("PartialOrd", 5) };
+    let (required, count) = if equality {
+        (DeriveId::PartialEq, 1)
+    } else {
+        (DeriveId::PartialOrd, 5)
+    };
     let declaration = &builder.nominals()[table_position(*owner)];
     if library_item(declaration).is_empty()
-        && !declaration.derives.iter().any(|derive| derive == required)
+        && !has_derive(&declaration.derives, required)
         && builder.program.comparison_functions[table_position(*owner)].len() < count
     {
         return Err(format!(
-            "unsupported Body IR model comparison without derived {required}"
+            "unsupported Body IR model comparison without derived {}",
+            derives::as_str(required)
         ));
     }
     let arguments = vec![
@@ -192,7 +198,7 @@ pub fn display_model_operand(
     if declaration.display_method.is_some() {
         return Ok(Some(display_checked_model(builder, *owner, place, span)?));
     }
-    if library_item(declaration).is_empty() && !declaration.derives.iter().any(|derive| derive == "Display") {
+    if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::Display) {
         return Err("unsupported Body IR model display without derived Display".into());
     }
     let argument = borrow_model(builder, place, &ty, span)?;

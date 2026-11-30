@@ -1,5 +1,6 @@
 //! Standard derive methods: Clone of any admitted carrier, Display and comparison dunders.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     CalleeKind, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -11,7 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::assignments::lower_assignment;
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::scalar_place;
-use crate::decls::library_enum_item;
+use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves};
 use crate::list_methods::materialized_receiver;
@@ -120,7 +121,7 @@ fn clone_place(
             if !library_enum_item(declaration).is_empty() {
                 return clone_builtin_place(builder, source, destination, span);
             }
-            if !declaration.derives.iter().any(|derive| derive == "Clone") {
+            if !has_derive(&declaration.derives, DeriveId::Clone) {
                 return Err("unsupported Body IR enum Clone without a derived Clone".into());
             }
             let reference = PlanType::EnumRef(*index, name.clone());

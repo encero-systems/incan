@@ -4,6 +4,8 @@
 //! declares none takes its type's own default. The direct route builds that same value at the call, so no native
 //! struct derives Default and no field default is ever replaced by a zero value.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{Constant, Operand, OperandKind, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 use incan_semantics_core::body_ir::{
     BodyIrModule, CallableParamDefault, NamedCallableTarget, Place as SourcePlace, nominal_carrier_key,
@@ -123,11 +125,7 @@ fn default_value(
     let PlanType::Model(owner, _) = ty else {
         return Err("unsupported Body IR derived Default receiver".into());
     };
-    if !builder.nominals()[table_position(*owner)]
-        .derives
-        .iter()
-        .any(|derive| derive == "Default")
-    {
+    if !has_derive(&builder.nominals()[table_position(*owner)].derives, DeriveId::Default) {
         return Err("unsupported Body IR Default of a model that does not derive it".into());
     }
     let operands = default_fields(module, builder, *owner, span)?;

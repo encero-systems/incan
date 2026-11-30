@@ -1,5 +1,7 @@
 //! Scalar operators, comparisons and the checked rvalues an ordinary assignment stores.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
     BinaryOp, CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType,
     RvalueKind, SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
@@ -387,7 +389,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         return Ok(None);
     }
     if equality {
-        if !declaration.derives.iter().any(|derive| derive == "PartialEq") {
+        if !has_derive(&declaration.derives, DeriveId::PartialEq) {
             return Err("payload enum comparison requires a checked PartialEq implementation".into());
         }
         return Ok(Some(false));
@@ -396,7 +398,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         if !declaration
             .derives
             .iter()
-            .any(|derive| derive == "PartialOrd" || derive == "Ord")
+            .any(|derive| matches!(derives::from_str(derive), Some(DeriveId::PartialOrd | DeriveId::Ord)))
         {
             return Err("payload enum ordering requires a checked PartialOrd implementation".into());
         }
@@ -753,7 +755,7 @@ fn newtype_equality(
     if declaration.canonical.kind != SemanticSourceTargetKind::Newtype {
         return Ok(None);
     }
-    if !declaration.derives.iter().any(|derive| derive == "PartialEq") {
+    if !has_derive(&declaration.derives, DeriveId::PartialEq) {
         return Err("unsupported Body IR newtype equality without retained PartialEq".into());
     }
     if source_operand_type(builder, right, span)? != ty {

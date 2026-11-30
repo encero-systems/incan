@@ -1,5 +1,7 @@
 //! Lower formatted strings and the display and debug operands they format.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Constant, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     assign as plan_assign, carrier_position, is_carrier_index,
@@ -108,7 +110,7 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
         let declared_debug = builder
             .enums()
             .get(table_position(*owner))
-            .is_some_and(|declaration| declaration.derives.iter().any(|derive| derive == "Debug"));
+            .is_some_and(|declaration| has_derive(&declaration.derives, DeriveId::Debug));
         if native_enum_owner(builder, *owner) || declared_debug {
             return debug_plan_operand(builder, operand, span);
         }
@@ -470,7 +472,7 @@ pub fn lower_string_assignment(
 /// Borrow a source enum's checked Debug implementation; unions and text Options retain their existing rendering.
 fn debug_enum_operand(builder: &mut Builder, place: Place, owner: i64, span: &SourceSpan) -> Result<Place, String> {
     if let Some(declaration) = usize::try_from(owner).ok().and_then(|slot| builder.enums().get(slot))
-        && declaration.derives.iter().any(|derive| derive == "Debug")
+        && has_derive(&declaration.derives, DeriveId::Debug)
     {
         let name = declaration.name.clone();
         return borrowed_enum_debug(builder, place, owner, &name, span);
