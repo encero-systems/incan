@@ -91,7 +91,7 @@ The registry form works when the crate is published. Otherwise commit a `loaf.to
 fancy = { git = "https://github.com/acme/fancy", branch = "main" }
 ```
 
-`oven lock` resolves the branch to its commit and records that commit in `oven.lock`; the branch moving upstream changes nothing until the entry's revision is edited. A `rev` names a commit by its full id, and a `tag` a release. [Project configuration](../reference/project_configuration.md#dependencies) has the rest of the entry's rules.
+`oven lock` resolves the branch to its commit and records that commit in `oven.lock`; the branch moving upstream changes nothing until the entry's revision is edited. A `rev` names a commit by its full id, and a `tag` a release. A Git dependency's compile-time code runs unattended only under a `repository` or `commit` trust entry, which [`oven trust add`](../reference/cli_reference.md#oven-trust) writes. [Project configuration](../reference/project_configuration.md#dependencies) has the rest of the entry's rules.
 
 ### A `Cargo.toml` beside `loaf.toml` is ignored
 
