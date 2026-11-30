@@ -63,6 +63,7 @@ pub struct SemanticCase {
 pub fn evaluate_semantic_case(operation: String, document: String) -> SemanticCase {
     let parsed = match serde_json::from_str::<Value>(&document) {
         Ok(value) => value,
+        // The corpus twin writes this document itself, and an incomplete case already fails the corpus comparison.
         Err(_) => return SemanticCase::unsupported(),
     };
     let encode_started = Instant::now();

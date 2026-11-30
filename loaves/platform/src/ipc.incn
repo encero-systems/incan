@@ -153,7 +153,7 @@ pub class Connection:
         if seconds != 0:
             limit = Some(Duration.from_secs(seconds))
         # A timeout the system refuses leaves the socket unbounded, which only delays a stuck peer's refusal. A closed
-        # connection has no reads left to bound.
+        # connection has no reads left to bound, and the next read reports a poisoned lock.
         match self.stream.lock():
             Err(_) => pass
             Ok(held) =>
@@ -170,7 +170,7 @@ pub class Connection:
     pub def write_at_most(mut self, seconds: u64) -> None:
         """Bound each write by `seconds`."""
         # A timeout the system refuses leaves the socket unbounded, which only delays a stuck peer's refusal. A closed
-        # connection has no writes left to bound.
+        # connection has no writes left to bound, and the next write reports a poisoned lock.
         match self.stream.lock():
             Err(_) => pass
             Ok(held) =>
@@ -331,6 +331,7 @@ pub def stale(path: str) -> bool:
     """Whether connecting to `path` found nothing alive there: no listener, or no socket any more."""
     match dial_live(path):
         Ok(found) => return found is None
+        # A listener that refuses this user may still be alive, so its socket is never taken for stale.
         Err(_) => return false
 
 
@@ -362,6 +363,7 @@ pub def bound(socket: SocketFile) -> bool:
     """Whether the file at the socket's path is still the socket file that was bound there."""
     match symlink_metadata(socket.path):
         Ok(found) => return found.dev() == socket.device and found.ino() == socket.inode
+        # A path that cannot be read no longer leads a client to the bound file.
         Err(_) => return false
 
 
@@ -371,6 +373,7 @@ pub def reachable(socket: SocketFile) -> bool:
         return false
     match symlink_metadata(socket.directory):
         Ok(found) => return found.file_type().is_dir()
+        # A directory that cannot be read no longer reaches the home's clients.
         Err(_) => return false
 
 

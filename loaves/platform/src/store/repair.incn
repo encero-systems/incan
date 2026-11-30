@@ -26,7 +26,7 @@ from crate.store.files import (
 )
 from crate.store.index import entries as index_entries, find as index_find
 from crate.store.path import StorePath as Path
-from crate.store.payloads import payload_intact, payload_path, put_payload
+from crate.store.payloads import checked_payload, payload_path, put_payload
 
 
 pub def repair_current(committed: Snapshot) -> Result[Snapshot, StoreError]:
@@ -109,7 +109,8 @@ pub def quarantine_payload(root: Path, digest: str) -> Result[None, StoreError]:
     Move damaged content out of its canonical name before explicit recomputation or verified re-admission.
 
     This never edits frozen bytes in place. The caller must have already verified complete authoritative replacement
-    inputs; normal lookup and verification never call it. Intact content remains untouched.
+    inputs; normal lookup and verification never call it. Intact content remains untouched, and content that cannot be
+    read is refused with the reason rather than moved.
 
     1. Lock publication and keep intact or already absent content unchanged.
     2. Move damaged content into quarantine and synchronize both directories.
@@ -123,7 +124,7 @@ pub def quarantine_payload(root: Path, digest: str) -> Result[None, StoreError]:
     source = payload_path(root, digest)
     if not source.exists() and not source.is_symlink():
         return Ok(None)
-    if not source.is_symlink() and payload_intact(root, digest):
+    if not source.is_symlink() and checked_payload(root, digest)?:
         return Ok(None)
     # 2. Preserve the damaged inode instead of editing or deleting its bytes.
     target = quarantine_path(root, digest)?

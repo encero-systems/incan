@@ -90,6 +90,7 @@ fn activate(request: &CompileRequest, host: &WorkerHost) -> ActivationOutcome {
         Ok(Ok(ended)) => ended,
         Ok(Err(error)) => ActivationOutcome::Exited(crate::report(error.as_ref()).into()),
         Err(_) => {
+            // The panic hook already wrote the payload to the caller's captured stderr; the protocol answers a fault.
             crate::adapter::recover();
             ActivationOutcome::Panicked
         }

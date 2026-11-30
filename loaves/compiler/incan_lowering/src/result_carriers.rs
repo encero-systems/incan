@@ -148,6 +148,7 @@ pub fn retained_reference_value(
                     return Ok(None);
                 }
             }
+            // A type with no shared reference form is not a retained reference read; the caller lowers it otherwise.
             Err(_) => return Ok(None),
         }
         let reference = temporary(builder, expected.clone(), span);

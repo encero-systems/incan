@@ -155,7 +155,8 @@ fn refusal_bytes(refusal: &Refusal, output: &mut Vec<u8>) {
     }
 }
 
-/// Encode a row case: decode the complete input, then write its descriptions and records back.
+/// Encode a row case: decode the complete input, then write its descriptions and records back. A refusal writes
+/// nothing, as the Incan twin does, and the decode stage compares its category.
 pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
     let (data, supplied) = row_inputs(document)?;
     let mut budget = row_budget(document)?;

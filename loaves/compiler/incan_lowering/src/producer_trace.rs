@@ -42,6 +42,7 @@ impl Origin {
         if self.identity.is_empty() {
             self.identity = match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(epoch) => format!("{}-{}", std::process::id(), epoch.as_nanos()),
+                // A wall clock before the epoch still leaves the uptime, which tells this process's runs apart.
                 Err(_) => format!("{}-{started}", std::process::id()),
             };
         }

@@ -112,6 +112,7 @@ fn observe(paths: &[PathBuf]) -> Option<Inputs> {
                 Some(generation(&metadata)?)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // A file whose metadata cannot be read is never retained: the caller reads it afresh, which reports why.
             Err(_) => return None,
         };
         files.push((path.clone(), state));

@@ -414,12 +414,12 @@ fn initializer_names(plan: &Plan) -> BTreeMap<i64, String> {
     names
 }
 
-/// Each produced module initializer's name by the slot it initializes, read from a produced plan's bytes.
-pub fn produced_initializers(produced: &[u8]) -> BTreeMap<i64, String> {
-    match postcard::from_bytes::<Plan>(produced) {
-        Ok(plan) => initializer_names(&plan),
-        Err(_) => BTreeMap::new(),
-    }
+/// Each produced module initializer's name by the slot it initializes, read from a produced plan's bytes, or why the
+/// bytes are not a plan.
+pub fn produced_initializers(produced: &[u8]) -> Result<BTreeMap<i64, String>, String> {
+    let plan =
+        postcard::from_bytes::<Plan>(produced).map_err(|error| format!("produced plan does not decode: {error}"))?;
+    Ok(initializer_names(&plan))
 }
 
 /// Rename every reference initializer a function's call terminators name.
@@ -529,4 +529,20 @@ pub fn renamed_product(encoded: &[u8], names: &BTreeMap<i64, String>) -> Option<
         rename_calls(frame, names);
     }
     reencoded(&record, &parts, &identities)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Bytes that are not a produced plan are refused with the decode error, never read as a plan without module
+    /// initializers.
+    #[test]
+    fn produced_initializers_refuse_bytes_that_are_not_a_plan() {
+        let refusal = super::produced_initializers(&[0xff, 0xff, 0xff]).err();
+        assert!(
+            refusal
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("produced plan does not decode: ")),
+            "{refusal:?}"
+        );
+    }
 }

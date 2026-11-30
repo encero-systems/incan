@@ -324,6 +324,7 @@ pub def run_separate(
         if fixture.case_name() in outcomes or fixture.family in ["format", "graph"]:
             continue
         match isolated_request(incan, scratch, fixture):
+            # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
             Err(_) => pass
             Ok(None) => pass
             Ok(Some(request)) =>
@@ -461,7 +462,7 @@ def submit(
             if len(entries) < 2:
                 continue
             match prepare_group(discovery.scratch, entries):
-                Err(_) => split_group(entries, again, "combined preparation failed", discovery.parts)
+                Err(reason) => split_group(entries, again, f"combined preparation failed: {reason}", discovery.parts)
                 Ok(group) =>
                     # 2. One build per prepared group.
                     discovery.attempts[base + len(requests)] = group
@@ -476,6 +477,7 @@ def submit(
     for fixture in isolated:
         duration = discovery.costs.duration(fixture.project_path(discovery.scratch))
         match isolated_request(discovery.incan, discovery.scratch, fixture, duration):
+            # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
             Err(_) => pass
             Ok(None) => pass
             Ok(Some(request)) =>
@@ -546,7 +548,7 @@ def dissolved(groups: list[list[Entry]]) -> list[list[Entry]]:
 pub def compilation_refusal(result: Result[Outcome, str]) -> tuple[str, str]:
     """The refusal and its diagnostic evidence; an empty refusal means compilation succeeded without output."""
     match result:
-        Err(_) => return ("combined compilation refused", "")
+        Err(reason) => return (f"combined compilation refused: {reason}", "")
         Ok(outcome) =>
             evidence = outcome.stdout + outcome.stderr
             if "contract invocation timed out" in outcome.stderr:
@@ -675,6 +677,7 @@ def queue_entries(scratch: Path, group: GroupProject, parent: int, mut requests:
     executable = built_program(group.project, "contract_batch")
     for index in range(len(group.entries)):
         fixture = group.entries[index].fixture
+        # A case whose project cannot be prepared gets no outcome here, so it runs on its own later, which reports why.
         match materialize(fixture, scratch):
             Err(_) => pass
             Ok(case_project) =>

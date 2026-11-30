@@ -56,17 +56,22 @@ where
             Ok(value) => value,
             Err(payload) => std::panic::resume_unwind(payload),
         },
-        Err(_) => unreachable_fallback(),
+        Err(error) => unreachable_fallback(&error),
     }
 }
 
-/// Report that a compiler thread could not be spawned.
+/// Report that a compiler thread could not be spawned, with the system's reason.
 ///
 /// Kept separate so the fallback path is explicit: there is no safe way to recover the moved closure once `spawn` has
 /// consumed it, so this aborts with a clear message rather than pretending the build succeeded.
-fn unreachable_fallback() -> ! {
-    eprintln!("incan: could not start the compiler thread; the system refused to create a thread");
+fn unreachable_fallback(error: &std::io::Error) -> ! {
+    eprintln!("{}", spawn_refusal(error));
     std::process::exit(1)
+}
+
+/// The message for a compiler thread the system refused to create, ending with the system's reason.
+fn spawn_refusal(error: &std::io::Error) -> String {
+    format!("incan: could not start the compiler thread; the system refused to create a thread: {error}")
 }
 
 #[cfg(test)]
@@ -107,6 +112,17 @@ mod tests {
         // shape depending on which thread happened to run it.
         let outcome = std::panic::catch_unwind(|| super::run_on_compiler_stack(|| panic!("propagated")));
         assert!(outcome.is_err());
+        Ok(())
+    }
+
+    /// A thread the system refuses to create is reported with the system's own reason.
+    #[test]
+    fn a_refused_compiler_thread_names_the_system_s_reason() -> Result<(), Box<dyn std::error::Error>> {
+        let refusal = super::spawn_refusal(&std::io::Error::other("Resource temporarily unavailable"));
+        assert!(
+            refusal.ends_with("the system refused to create a thread: Resource temporarily unavailable"),
+            "{refusal}"
+        );
         Ok(())
     }
 }

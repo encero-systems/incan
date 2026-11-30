@@ -343,17 +343,16 @@ pub fn event_nodes(positions: &[(i64, i64)]) -> Vec<EventPosition> {
         .collect()
 }
 
-/// Whether this request already reported a product under these inputs, as a retried instance pass does.
-pub fn reported(directory: Option<&str>, inputs: &[String]) -> bool {
+/// Whether this request already reported a product under these inputs, as a retried instance pass does, or why the
+/// inputs have no digest.
+pub fn reported(directory: Option<&str>, inputs: &[String]) -> Result<bool, String> {
     let Some(root) = directory else {
-        return false;
+        return Ok(false);
     };
-    match fingerprint(inputs) {
-        Ok(digest) => Path::new(root)
-            .join(format!("{}.event", digest.replace("sha256:", "")))
-            .is_file(),
-        Err(_) => false,
-    }
+    let digest = fingerprint(inputs)?;
+    Ok(Path::new(root)
+        .join(format!("{}.event", digest.replace("sha256:", "")))
+        .is_file())
 }
 
 /// Authenticate the entire native payload after the codec proves an exact structural round trip.

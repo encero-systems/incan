@@ -58,7 +58,7 @@ def store_payloads(root: Path, sources: list[Path], durable: bool) -> Result[lis
         prepared = pin_payload(root, digest)?
         target = payload_path(root, digest)
         if target.is_file():
-            if not payload_intact(root, digest):
+            if not checked_payload(root, digest)?:
                 return Err(failure("integrity", target.value, "a stored payload does not match its name"))
         else:
             install_payload(source, target)?
@@ -88,16 +88,25 @@ def install_payload(source: Path, target: Path) -> Result[None, StoreError]:
 
 
 pub def payload_intact(root: Path, digest: str) -> bool:
-    """Whether the stored payload of `digest` still has exactly that content, hashed in place."""
+    """
+    Whether the stored payload of `digest` still has exactly that content, hashed in place. A payload that cannot be
+    read is not intact; `checked_payload` says why.
+    """
+    match checked_payload(root, digest):
+        Ok(intact) => return intact
+        # A reader that only chooses between reusing and replacing a payload replaces one it cannot read.
+        Err(_) => return false
+
+
+pub def checked_payload(root: Path, digest: str) -> Result[bool, StoreError]:
+    """Whether the stored payload of `digest` still has exactly that content, or why it cannot be read."""
     target = payload_path(root, digest)
     if not target.is_file():
-        return false
-    match target.store_map_read():
-        Err(_) => return false
-        Ok(mapped) =>
-            match mapped.view(0, mapped.len()):
-                None => return false
-                Some(content) => return hexlify(view_digest(content)) == digest
+        return Ok(false)
+    mapped = target.store_map_read().map_err((error) => io_failure(target, error))?
+    match mapped.view(0, mapped.len()):
+        None => return Ok(false)
+        Some(content) => return Ok(hexlify(view_digest(content)) == digest)
 
 
 # ---- Files ----

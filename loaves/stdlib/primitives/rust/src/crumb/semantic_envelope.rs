@@ -66,7 +66,8 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Encode a column envelope case: decode the complete input, then write it back with its original choices.
+/// Encode a column envelope case: decode the complete input, then write it back with its original choices. A refusal
+/// writes nothing, as the Incan twin does, and the decode stage compares its category.
 pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
     let (data, supplied) = inputs(document)?;
     let mut budget = columns::case_budget(document)?;

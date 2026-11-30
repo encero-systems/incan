@@ -70,6 +70,7 @@ pub model DiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -81,6 +82,7 @@ pub model DiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -256,6 +258,7 @@ pub model Dag[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -267,6 +270,7 @@ pub model Dag[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -319,6 +323,7 @@ pub model Dag[T]:
         for node in active:
             match self.predecessors(node):
                 Ok(nodes) => indegrees[node.to_int()] = len(nodes)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => return []
         stride = len(indegrees)
         mut order: list[NodeId] = []
@@ -342,11 +347,12 @@ pub model Dag[T]:
                             if successor_index <= index:
                                 successor_pass += 1
                             ready_push(ready, successor_pass * stride + successor_index)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => return []
         return order
 
     pub def can_reach(self, start: NodeId, target: NodeId) -> bool:
-        """Return whether `target` is reachable from `start`."""
+        """Return whether `target` is reachable from `start`; an unknown `start` reaches nothing."""
         match self.bfs_nodes(start):
             Ok(nodes) => return contains_node_id(nodes, target)
             Err(_) => return false
@@ -422,6 +428,7 @@ pub model MultiDiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -433,6 +440,7 @@ pub model MultiDiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 

@@ -223,7 +223,7 @@ pub fn reused_instance(
     };
     // A runtime retry drains the instances again. The first pass already reused or retained this product and reported
     // which, so the retry restores the same product and keeps that verdict.
-    let settled = reported(products.report.as_deref(), &inputs);
+    let settled = reported(products.report.as_deref(), &inputs)?;
     let current = location(&body.span, frame.source, frame.file);
     // 2. A missing or stale product, or a generic it requests that is gone, is an ordinary miss.
     let Some((function, runtime, references, frames, encoded)) = retained_scalar(

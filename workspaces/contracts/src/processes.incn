@@ -56,7 +56,8 @@ pub def clear_trace(project: Path) -> Result[None, str]:
 pub def trace_lines(channel: Path) -> list[str]:
     """
     The text a channel's records carry, Oven's reasons and the compiler's text records, file by file in name order
-    and in record order within a file; a file that cannot be read contributes nothing.
+    and in record order within a file. A channel that cannot be listed, a file that cannot be read and a line that is
+    not a record contribute nothing, so a case that expects their text fails its comparison.
     """
     mut lines: list[str] = []
     if not channel.is_dir():

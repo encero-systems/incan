@@ -521,6 +521,14 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 staged_page(&unnamed).is_err(),
                 "a frame whose bytes are not its digest was read"
             );
+            // A copy that exists but cannot be read is refused with the reason, not as a page that is not there.
+            let unreadable = root.join("unreadable.incnmodule.positioned");
+            std::fs::create_dir_all(&unreadable).map_err(|error| error.to_string())?;
+            let prefix = format!("cannot read staged page {}: ", unreadable.display());
+            match staged_page(&unreadable) {
+                Ok(_) => return Err("a directory was read as a staged page".into()),
+                Err(reason) => assert!(reason.starts_with(&prefix), "{reason}"),
+            }
             let _ = std::fs::remove_dir_all(&root);
             Ok(())
         },

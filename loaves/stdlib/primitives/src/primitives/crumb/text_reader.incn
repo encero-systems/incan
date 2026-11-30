@@ -3,6 +3,7 @@
 from rust::std::primitive import i128 as RustI128
 from rust::std::str import FromStr
 from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.errors import CrumbFailure
 from crate.primitives.crumb.text_syntax import last_segment
 from crate.primitives.crumb.text_names import require_name, require_path
 from crate.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens, tokenize
@@ -258,10 +259,16 @@ def registered_shape(
     position: TextPosition,
     mut budget: Budget,
 ) -> Result[NominalKind, TextError]:
-    """Map core kinds directly and every profile kind only through caller-supplied registration."""
+    """
+    Map core kinds directly and every profile kind only through caller-supplied registration. A lookup the budget
+    cannot charge is a limit refusal, never an unknown kind.
+    """
     match context.kinds.shape(kind, budget):
         Ok(shape) => return Ok(shape)
-        Err(_) => return Err(TextError(kind=TextFailure.UnknownKind, position=position))
+        Err(error) =>
+            if error.kind == CrumbFailure.Limit:
+                return Err(limit_error(position))
+            return Err(TextError(kind=TextFailure.UnknownKind, position=position))
 
 
 def refuse_duplicate_property(

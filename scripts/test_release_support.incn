@@ -1,5 +1,7 @@
 """Verify release argument, baseline, receipt, and byte-comparison contracts without native production."""
 
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from rust::std::string import String as RustString
@@ -347,7 +349,7 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
         holders = Command.new("/usr/sbin/lsof").args(["-Fpcn", "--", leases[0].0]).output()
         match holders:
             Ok(report) => println(RustString.from_utf8_lossy(report.stdout).into_owned())
-            Err(_) => pass
+            Err(error) => println(f"cannot list the unit lease holders: {error}")
     assert remaining == 0 and not blocked, f"installed verification left {remaining} processes; unit lease held={blocked}"
     return Ok(None)
 
@@ -745,6 +747,14 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
         Ok(_) => return Err("a damaged shared relocated tree was reused")
         Err(message) =>
             assert message.contains("cached relocated tree digest disagrees"), message
+    # A home whose settings cannot be read is refused with the reason, not as a home with unexpected entries.
+    settings_file = home.joinpath("settings.toml")
+    set_permissions(settings_file.0, Permissions.from_mode(0)).map_err((error) => str(error))?
+    match shared_relocated_sysroot(tree, cache):
+        Ok(_) => return Err("a shared relocated home with unreadable settings was reused")
+        Err(message) =>
+            assert message.contains("cannot read the cached relocated Rust settings"), message
+    set_permissions(settings_file.0, Permissions.from_mode(420)).map_err((error) => str(error))?
     make_tree_writable(cache)?
     return Ok(None)
 

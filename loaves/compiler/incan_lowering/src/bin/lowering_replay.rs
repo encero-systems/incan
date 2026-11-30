@@ -190,7 +190,7 @@ fn prepass_names(corpus: &Corpus, case: &Case, scratch: &Path) -> Result<BTreeMa
     for step in &case.steps {
         let (actual, _) = replay_step(corpus, step, &mut directories, &mut continuation)?;
         if let Outcome::Complete(Some(plan)) = &actual {
-            names = produced_initializers(plan);
+            names = produced_initializers(plan)?;
         }
     }
     Ok(names)
@@ -384,8 +384,7 @@ fn replay_case(
             evidence.recording.as_ref(),
         )?;
     }
-    compare_renamed(name, last_plan.as_deref(), renamed_products, renamed_reports, tally);
-    Ok(())
+    compare_renamed(name, last_plan.as_deref(), renamed_products, renamed_reports, tally)
 }
 
 /// Compare a case's recorded layout runtime requests with those its modules produce now.
@@ -457,15 +456,16 @@ fn union_difference(
 }
 
 /// Require each product and report file that differs from the reference to differ only in the renamed initializers.
+/// A final plan that does not decode fails the case, since its initializer names cannot be read.
 fn compare_renamed(
     name: &str,
     last_plan: Option<&[u8]>,
     renamed_products: Vec<(String, Vec<u8>, Vec<u8>)>,
     renamed_reports: Vec<(String, Vec<u8>, Vec<u8>)>,
     tally: &mut Tally,
-) {
+) -> Result<(), String> {
     // A product the reference wrote with slot-named module initializers must differ in those names alone.
-    let names = last_plan.map(produced_initializers).unwrap_or_default();
+    let names = last_plan.map(produced_initializers).transpose()?.unwrap_or_default();
     for (file, expected, produced) in renamed_products {
         if !names.is_empty() && product_differs_only_by_initializers(&expected, &produced, &names) {
             tally.products_renamed += 1;
@@ -484,6 +484,7 @@ fn compare_renamed(
             ));
         }
     }
+    Ok(())
 }
 
 /// Publish a records case's final plan as the driver does and compare the report with the captured publication, file
@@ -529,7 +530,7 @@ fn compare_publication(
     }
     tally.publication_files += captured.len();
     tally.publication_files_identical += captured.iter().filter(|file| files.contains(file)).count();
-    let names = produced_initializers(produced);
+    let names = produced_initializers(produced)?;
     let renamed_only = !names.is_empty()
         && files.len() == captured.len()
         && files

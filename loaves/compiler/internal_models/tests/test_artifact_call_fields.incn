@@ -54,7 +54,7 @@ def refused_on_node(node: str, selector: str, values: list[str]) -> str:
         Ok(_) => return ""
         Err(CodecFault.Unsupported(name)) => return name
         Err(CodecFault.Malformed) => return "malformed"
-        Err(_) => return "other"
+        Err(fault) => return f"other: {fault:?}"
 
 
 pub def test_named_generic_requires_an_arity_before_its_arguments() -> None:

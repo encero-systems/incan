@@ -77,16 +77,6 @@ pub def natural(text: str) -> Option[int]:
     return Some(int(text))
 
 
-def file_size(path: Path) -> int:
-    """A file's size, zero when it cannot be read."""
-    match path.store_stat():
-        Err(_) => return 0
-        Ok(info) =>
-            match info.store_size():
-                Ok(size) => return size
-                Err(_) => return 0
-
-
 pub def remove_tree(path: Path) -> None:
     """Remove a staging directory; a failure leaves it for recovery and never fails a commit."""
     match path.store_remove_tree():

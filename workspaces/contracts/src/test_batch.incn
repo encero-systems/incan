@@ -36,6 +36,13 @@ def test_an_engine_without_shared_entries_is_not_a_semantic_refusal() -> None:
     assert clean == "" and nothing == ""
 
 
+def test_a_shared_compilation_that_could_not_run_names_why() -> None:
+    """A shared build that never produced an outcome is refused with the reason it could not run."""
+    refusal, evidence = compilation_refusal(Err("cannot start incan: No such file or directory"))
+    assert refusal == "combined compilation refused: cannot start incan: No such file or directory", refusal
+    assert evidence == ""
+
+
 def executable(path: Path, text: str) -> Path:
     """Write `text` to `path` and make it executable."""
     write(path, text).unwrap()

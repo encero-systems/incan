@@ -98,6 +98,7 @@ pub def located(outcome: Outcome, project: Path) -> Outcome:
     expectations are substrings, and the status stay as they were.
     """
     mut spellings: list[str] = []
+    # A spelling that cannot be formed is not replaced, so a case expecting `<project>` there fails its comparison.
     match project.resolve():
         Ok(resolved) => spellings.append(resolved.0)
         Err(_) => pass

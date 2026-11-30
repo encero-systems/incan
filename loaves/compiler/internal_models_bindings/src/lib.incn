@@ -152,6 +152,7 @@ pub def single_row_reference_prefix(prefix: bytes, selector: bytes) -> bool:
     """Identify a complete first reference selector in a bounded row prefix without admitting its body."""
     match referenced_prefix(prefix, selector):
         Ok(declared) => return declared
+        # A prefix that does not decode is not the note: the answer only tells the note apart and never admits a row.
         Err(_) => return false
 
 

@@ -143,6 +143,8 @@ pub fn cached_path_facts(
             &identity,
             || extract(paths),
         ),
+        // An identity that cannot be formed, such as in a read-only home, only bypasses the shared store: a cache is
+        // never a prerequisite for checking.
         Err(_) => encoded_cache(&extract(paths).map_err(CliError::failure)?),
     }
 }

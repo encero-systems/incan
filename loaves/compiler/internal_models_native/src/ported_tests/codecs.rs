@@ -43,7 +43,7 @@ fn refused(family: &str, selector: &str, values: &[&str]) -> String {
         Ok(_) => String::new(),
         Err(CodecFault::Unsupported(name)) => name,
         Err(CodecFault::Malformed) => "malformed".into(),
-        Err(_) => "other".into(),
+        Err(other) => format!("other: {other:?}"),
     }
 }
 

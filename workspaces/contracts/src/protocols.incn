@@ -33,7 +33,10 @@ pub model ProtocolRunner:
 
 
 pub def protocol_case(fixture: Fixture) -> bool:
-    """Whether comparing the case runs a sequence of its own commands rather than one command."""
+    """
+    Whether comparing the case runs a sequence of its own commands rather than one command. An unreadable case is not
+    one, so its ordinary comparison reports why it cannot be read.
+    """
     if fixture.family == "graph":
         return true
     if fixture.family != "project" and fixture.family != "check":

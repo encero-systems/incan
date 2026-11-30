@@ -171,7 +171,7 @@ pub def canonical_record_controls() -> Result[None, str]:
     member_record = match from_native_final_fields(member_rows):
         Ok(record) => record
         Err(CodecFault.Unsupported(name)) => return Err("unsupported member field: " + name)
-        Err(_) => return Err("malformed member field")
+        Err(fault) => return Err(f"refused member field: {fault:?}")
 
     assert len([field for field in member_record.fields if field.family == "identity-context"]) == 6
     verify_fixture(member_source, "edge_order", native_fields(member_record).map_err((_) => "member context fields")?).map_err(
@@ -1104,7 +1104,7 @@ def input_graph_refusals(record: CheckedRecord) -> Result[None, str]:
                 )?
                 assert restored == projection_record
             Err(CodecFault.Malformed) => assert not accepted, f"graph {version} refused {projection} {value}"
-            Err(_) => return Err("wrong input graph projection fault")
+            Err(fault) => return Err(f"wrong input graph projection fault: {fault:?}")
     return Ok(None)
 
 
@@ -1112,12 +1112,12 @@ def input_record(rows: list[list[str]], owner: str) -> Result[CheckedRecord, str
     """Name the exact refused primitive row when the native and Incan grammars disagree."""
     match from_native_final_fields(rows):
         Ok(record) => return Ok(record)
-        Err(_) =>
+        Err(refusal) =>
             for row in rows[1:]:
                 match from_native_final_fields([rows[0], row]):
                     Ok(_) => pass
-                    Err(_) => println(f"input record {owner}: {row}")
-            return Err(f"input fields for {owner}")
+                    Err(fault) => println(f"input record {owner}: {row}: {fault:?}")
+            return Err(f"input fields for {owner}: {refusal:?}")
 
 
 def invocation_evaluation_grammar(record: CheckedRecord) -> Result[None, str]:

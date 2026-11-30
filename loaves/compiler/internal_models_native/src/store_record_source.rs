@@ -146,6 +146,7 @@ impl StoreRecordSource {
                 request: request.clone(),
                 revision: deleted.revision,
             }),
+            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
             Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
         }
     }
@@ -186,6 +187,7 @@ impl StoreRecordSource {
         };
         // Returned evidence outlives the borrowed request and scope, including tombstone and exclusion results.
         match selected {
+            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
             Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
             Ok(BindingLookup::Deleted(deleted)) => RecordRead::Deleted(DeletedFact {
                 scope: scope.clone(),

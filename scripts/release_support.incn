@@ -984,6 +984,7 @@ def confirmed_signals(
     """
     mut signals = [ReleaseSignal(pid=termination.root, group=true)]
     match identities:
+        # Without the process table no member is confirmed, and an unconfirmed pid may name another process by now.
         Err(_) => return signals
         Ok(known) =>
             for member in termination.members:

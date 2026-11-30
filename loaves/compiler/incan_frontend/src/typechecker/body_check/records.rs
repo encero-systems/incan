@@ -1054,6 +1054,7 @@ fn restore_identity_context(
             }
             generated
         }
+        // A member of this module with no position is its owner's generated member; the checks below verify it.
         Err(_) => owner.generated_member(name, kind.clone()),
     };
     if canonical.declaration_name != name

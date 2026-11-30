@@ -60,6 +60,7 @@ model Origin:
                         if self.identity == "":
                             match SystemTime.now().duration_since(UNIX_EPOCH):
                                 Ok(epoch) => self.identity = f"{id()}-{epoch.as_nanos()}"
+                                # A wall clock before the epoch leaves the uptime to tell this process's runs apart.
                                 Err(_) => self.identity = f"{id()}-{started}"
                         return started
 

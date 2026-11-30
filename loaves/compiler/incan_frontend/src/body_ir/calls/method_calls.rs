@@ -199,13 +199,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let resolved_type_args = match self.call_site_type_arguments(span, type_args) {
             Ok(resolved_type_args) => resolved_type_args,
-            Err(_) => {
-                return self.unsupported_operand(
-                    "method call with unresolved explicit type arguments".to_string(),
-                    scope,
-                    hir_span_value,
-                    out,
-                );
+            Err(description) => {
+                return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);
             }
         };
 
@@ -790,13 +785,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .unwrap_or_else(|| self.call_site_type_arguments(span, type_args))
         {
             Ok(resolved_type_args) => resolved_type_args,
-            Err(_) => {
-                return self.unsupported_operand(
-                    "method call with unresolved explicit type arguments".to_string(),
-                    scope,
-                    hir_span_value,
-                    out,
-                );
+            Err(description) => {
+                return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);
             }
         };
         let direct_call_id = self

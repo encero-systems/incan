@@ -38,7 +38,7 @@ pub fn generator_type(ty: &IncanType) -> Option<Result<PlanType, String>> {
     }
     match generator_item(&args[0]) {
         Ok((leaf, depth)) => Some(Ok(PlanType::Generator(leaf, depth))),
-        Err(_) => Some(Err(format!("unsupported Body IR type {}", type_name(ty)))),
+        Err(cause) => Some(Err(format!("unsupported Body IR type {}: {cause}", type_name(ty)))),
     }
 }
 
@@ -492,4 +492,28 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     }
     drop_owned(builder, storage.local, span);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_semantics_core::IncanType;
+
+    /// A generator whose item has no list layout is refused with the item's own refusal, which names the leaf.
+    #[test]
+    fn a_generator_of_an_unsupported_item_names_the_item_s_refusal() -> Result<(), String> {
+        let ty = IncanType::Generic {
+            base: "Generator".into(),
+            args: vec![IncanType::Named("Point".into())],
+        };
+        let refusal = match super::generator_type(&ty) {
+            Some(Err(refusal)) => refusal,
+            other => return Err(format!("an unsupported generator item was admitted: {other:?}")),
+        };
+        assert!(
+            refusal.starts_with("unsupported Body IR type ")
+                && refusal.contains(": unsupported Body IR collection leaf"),
+            "{refusal}"
+        );
+        Ok(())
+    }
 }

@@ -338,6 +338,7 @@ impl FieldExport {
         }
         match hex::decode(&self.record_identity) {
             Ok(identity) => identity,
+            // Validation admits only the hexadecimal spelling of the expected identity, so this yields the same bytes.
             Err(_) => self.expected_record_identity(),
         }
     }

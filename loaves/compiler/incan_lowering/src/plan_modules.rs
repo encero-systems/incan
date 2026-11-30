@@ -102,12 +102,15 @@ fn parse_frame_list(text: &str) -> Option<HashMap<String, ListedFrame>> {
 }
 
 /// A staged page's bytes: its copy, or the store frame range its directory's frame list names. The caller checks them
-/// against the page's content digest.
-fn staged_bytes(path: &Path) -> Option<Vec<u8>> {
+/// against the page's content digest. A page with neither is refused, and a copy that cannot be read is refused with
+/// the reason.
+fn staged_bytes(path: &Path) -> Result<Vec<u8>, String> {
     match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => framed_bytes(&listed_frame(path)?),
-        Err(_) => None,
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => listed_frame(path)
+            .and_then(|frame| framed_bytes(&frame))
+            .ok_or_else(|| format!("cannot read staged page {}", path.display())),
+        Err(error) => Err(format!("cannot read staged page {}: {error}", path.display())),
     }
 }
 
@@ -115,7 +118,7 @@ fn staged_bytes(path: &Path) -> Option<Vec<u8>> {
 /// companion names, which is read only with the content digest the page is named by and only when it matches.
 pub(crate) fn staged_page(path: &Path) -> Result<Vec<u8>, String> {
     count_staged_read(path);
-    let bytes = staged_bytes(path).ok_or_else(|| format!("cannot read staged page {}", path.display()))?;
+    let bytes = staged_bytes(path)?;
     match named_content(path) {
         Some(content) if <[u8; 32]>::from(Sha256::digest(&bytes)) == content => Ok(bytes),
         Some(_) => Err(format!("staged page {} differs from its named digest", path.display())),
@@ -263,10 +266,10 @@ impl ModulePage {
 }
 
 /// Read a page's bytes into `cell` once, from its copy or its store frame, keeping them only when their digest is
-/// `content`.
+/// `content`. A page that cannot be read admits nothing, as [`admitted_page`] describes.
 fn page_bytes<'a>(cell: &'a OnceLock<Option<Vec<u8>>>, path: &Path, content: &[u8; 32]) -> Option<&'a [u8]> {
     cell.get_or_init(|| {
-        let bytes = staged_bytes(path)?;
+        let bytes = staged_bytes(path).ok()?;
         (<[u8; 32]>::from(Sha256::digest(&bytes)) == *content).then_some(bytes)
     })
     .as_deref()
@@ -372,11 +375,11 @@ fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 /// The final events of an admitted module, by the native function name of the body each belongs to.
 ///
-/// Bakery writes the page only for a module whose every witness still validates. No page, or a page that does not
-/// decode or names another module, admits nothing: every body then takes the keyed route. A page is known by the
-/// digest of its bytes: the one Oven names it by when it stages one, else the digest of the bytes read here. A page
-/// this worker already read for that content is the page it kept, with the products it restored from it, and its
-/// bytes are not read again.
+/// Bakery writes the page only for a module whose every witness still validates. No page, or a page that cannot be
+/// read, does not decode or names another module, admits nothing: every body then takes the keyed route. A page is
+/// known by the digest of its bytes: the one Oven names it by when it stages one, else the digest of the bytes read
+/// here. A page this worker already read for that content is the page it kept, with the products it restored from it,
+/// and its bytes are not read again.
 pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&str>) -> ModulePage {
     let (Some(directory), Some(_)) = (products, generation) else {
         return ModulePage::empty();
@@ -387,7 +390,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
     let content = match named_content(&path) {
         Some(content) => content,
         None => {
-            let Some(bytes) = staged_bytes(&path) else {
+            let Ok(bytes) = staged_bytes(&path) else {
                 return ModulePage::empty();
             };
             let content = Sha256::digest(&bytes).into();

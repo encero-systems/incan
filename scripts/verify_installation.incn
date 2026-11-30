@@ -461,7 +461,11 @@ pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, s
                     for builder in builders:
                         if f"{builder}/" in text:
                             return Err(f"installed records name the builder: {builder}")
-                Err(_) => pass
+                # Content that is not UTF-8 text, such as an executable, holds no records; a file that cannot be read
+                # leaves the audit unfinished.
+                Err(error) =>
+                    if error.operation != "decode":
+                        return Err(f"cannot audit installed file: {error.message()}")
     return Ok(None)
 
 
