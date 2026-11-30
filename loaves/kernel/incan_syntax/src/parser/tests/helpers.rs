@@ -8,11 +8,17 @@ pub(super) fn parse_str(source: &str) -> Result<Program, Vec<CompileError>> {
     parse(&tokens)
 }
 
-pub(super) fn parse_str_err(source: &str, context: &str) -> Vec<CompileError> {
+/// Parses `source` and returns the errors the parser reports; the test fails with `context` when the source parses.
+pub(super) fn parse_str_err(source: &str, context: &str) -> Result<Vec<CompileError>, Vec<CompileError>> {
     match parse_str(source) {
-        Err(errs) => errs,
-        Ok(_) => panic!("{context}"),
+        Err(errs) => Ok(errs),
+        Ok(_) => Err(test_failure(context)),
     }
+}
+
+/// The failure a parser test returns when its fixture does not have the expected shape.
+pub(super) fn test_failure(message: impl Into<String>) -> Vec<CompileError> {
+    vec![CompileError::new(message.into(), Span::default())]
 }
 
 /// Return the exact span of one fixture occurrence without introducing a panic path in fallible parser tests.

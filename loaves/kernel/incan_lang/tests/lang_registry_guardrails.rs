@@ -30,7 +30,7 @@ struct RegistryRoundTrip<'a, Id, Info> {
     as_str: fn(Id) -> &'static str,
 }
 
-fn assert_registry_round_trip<Id, Info>(registry: RegistryRoundTrip<'_, Id, Info>)
+fn assert_registry_round_trip<Id, Info>(registry: RegistryRoundTrip<'_, Id, Info>) -> Result<(), String>
 where
     Id: Copy + Eq + std::fmt::Debug,
 {
@@ -60,20 +60,27 @@ where
         assert_eq!(as_str(id), canonical, "{label} as_str mismatch for {:?}", id);
 
         if let Some(prev) = seen.insert(canonical, id) {
-            panic!("duplicate {label} spelling {:?}: {:?} and {:?}", canonical, prev, id);
+            return Err(format!(
+                "duplicate {label} spelling {:?}: {:?} and {:?}",
+                canonical, prev, id
+            ));
         }
 
         for &alias in aliases_of(info) {
             assert_eq!(from_str(alias), Some(id), "{label} alias not resolvable: {alias}");
             if let Some(prev) = seen.insert(alias, id) {
-                panic!("duplicate {label} alias spelling {:?}: {:?} and {:?}", alias, prev, id);
+                return Err(format!(
+                    "duplicate {label} alias spelling {:?}: {:?} and {:?}",
+                    alias, prev, id
+                ));
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn keywords_spellings_unique_and_resolvable() {
+fn keywords_spellings_unique_and_resolvable() -> Result<(), String> {
     let mut seen: HashMap<&'static str, keywords::KeywordId> = HashMap::new();
 
     for info in keywords::KEYWORDS {
@@ -91,10 +98,10 @@ fn keywords_spellings_unique_and_resolvable() {
         );
 
         if let Some(prev) = seen.insert(info.canonical, info.id) {
-            panic!(
+            return Err(format!(
                 "duplicate keyword spelling {:?}: {:?} and {:?}",
                 info.canonical, prev, info.id
-            );
+            ));
         }
 
         for &alias in info.aliases {
@@ -105,13 +112,14 @@ fn keywords_spellings_unique_and_resolvable() {
                 alias
             );
             if let Some(prev) = seen.insert(alias, info.id) {
-                panic!(
+                return Err(format!(
                     "duplicate keyword alias spelling {:?}: {:?} and {:?}",
                     alias, prev, info.id
-                );
+                ));
             }
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -264,15 +272,15 @@ fn surface_types_have_explicit_ownership_metadata() {
 // -------------------------------------------------------------------------------------------------
 
 /// The repository root: the crate lives at `loaves/kernel/incan_lang`, three levels below it.
-fn repo_root() -> PathBuf {
+fn repo_root() -> Result<PathBuf, String> {
     let Some(root) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
     else {
-        panic!("INVARIANT: repo root missing — CARGO_MANIFEST_DIR chain must resolve during tests");
+        return Err("INVARIANT: repo root missing — CARGO_MANIFEST_DIR chain must resolve during tests".to_string());
     };
-    root.to_path_buf()
+    Ok(root.to_path_buf())
 }
 
 /// Collect the production Rust sources beneath one ring directory.
@@ -355,8 +363,8 @@ fn find_string_literals(paths: &[PathBuf], literals: &[&str]) -> Vec<String> {
 }
 
 /// The active Rust compiler layers: checking, native planning, session orchestration, MIR adaptation and the LSP.
-fn compiler_layer_rs_files() -> Vec<PathBuf> {
-    let root = repo_root();
+fn compiler_layer_rs_files() -> Result<Vec<PathBuf>, String> {
+    let root = repo_root()?;
     let targets = [
         root.join("loaves/compiler/incan_frontend/src"),
         root.join("loaves/compiler/incan_mir_plan/src"),
@@ -368,19 +376,19 @@ fn compiler_layer_rs_files() -> Vec<PathBuf> {
     for dir in &targets {
         files.extend(collect_rs_files(dir));
     }
-    files
+    Ok(files)
 }
 
 /// Incan trait/derive decisions use registry identities; physical Rust traits name their ABI owner explicitly.
 #[test]
-fn no_builtin_trait_string_literals_in_compiler_layers() {
+fn no_builtin_trait_string_literals_in_compiler_layers() -> Result<(), String> {
     assert!(is_owned_rust_symbol(
         "const RUST_CLONE_SYMBOL: &str = \"Clone\";",
         "Clone"
     ));
     assert!(!is_owned_rust_symbol("const CLONE_SYMBOL: &str = \"Clone\";", "Clone"));
     assert!(!is_owned_rust_symbol("derive == \"Clone\"", "Clone"));
-    let files = compiler_layer_rs_files();
+    let files = compiler_layer_rs_files()?;
 
     let trait_literals = [
         "Debug",
@@ -409,11 +417,12 @@ fn no_builtin_trait_string_literals_in_compiler_layers() {
         "Incan trait/derive choices must come from incan_lang registries; physical Rust symbols must name their owners; found:\n{}",
         hits.join("\n")
     );
+    Ok(())
 }
 
 /// Constructors come from Incan's registry, while named physical Rust symbols retain their distinct owners.
 #[test]
-fn no_constructor_string_literals_in_compiler_layers() {
+fn no_constructor_string_literals_in_compiler_layers() -> Result<(), String> {
     assert!(is_owned_rust_symbol(
         "const RUST_RESULT_OK_SYMBOL: &str = \"Ok\";",
         "Ok"
@@ -425,7 +434,7 @@ fn no_constructor_string_literals_in_compiler_layers() {
     ));
     assert!(!is_owned_rust_symbol("let name = \"Ok\";", "Ok"));
     assert!(!is_owned_rust_symbol("\"Ok\" => true,", "Ok"));
-    let files = compiler_layer_rs_files();
+    let files = compiler_layer_rs_files()?;
 
     let constructor_literals = ["Ok", "Err", "Some", "None"];
     let hits = find_string_literals(&files, &constructor_literals);
@@ -434,11 +443,12 @@ fn no_constructor_string_literals_in_compiler_layers() {
         "constructor spellings must come from incan_lang::lang::surface::constructors; found:\n{}",
         hits.join("\n")
     );
+    Ok(())
 }
 
 #[test]
-fn no_frozen_collection_string_literals_in_compiler_layers() {
-    let files = compiler_layer_rs_files();
+fn no_frozen_collection_string_literals_in_compiler_layers() -> Result<(), String> {
+    let files = compiler_layer_rs_files()?;
 
     let frozen_literals = ["FrozenList", "FrozenSet", "FrozenDict"];
     let hits = find_string_literals(&files, &frozen_literals);
@@ -447,11 +457,12 @@ fn no_frozen_collection_string_literals_in_compiler_layers() {
         "frozen collection spellings must come from incan_lang::lang::types::collections; found:\n{}",
         hits.join("\n")
     );
+    Ok(())
 }
 
 /// A registry round trip with its identifier and item types erased, so registries of different types share one table.
 trait RoundTrip: Sync {
-    fn check(&self);
+    fn check(&self) -> Result<(), String>;
 }
 
 impl<Id, Info> Clone for RegistryRoundTrip<'_, Id, Info> {
@@ -466,8 +477,8 @@ impl<Id, Info: Sync> RoundTrip for RegistryRoundTrip<'static, Id, Info>
 where
     Id: Copy + Eq + std::fmt::Debug,
 {
-    fn check(&self) {
-        assert_registry_round_trip(*self);
+    fn check(&self) -> Result<(), String> {
+        assert_registry_round_trip(*self)
     }
 }
 
@@ -478,15 +489,16 @@ fn registry_spellings_are_unique_and_resolvable() {
     let failures: Vec<String> = REGISTRIES
         .iter()
         .filter_map(|(name, registry)| {
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.check()));
-            outcome.err().map(|payload| {
-                let problem = payload
+            let problem = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| registry.check())) {
+                Ok(Ok(())) => return None,
+                Ok(Err(problem)) => problem,
+                Err(payload) => payload
                     .downcast_ref::<String>()
                     .cloned()
                     .or_else(|| payload.downcast_ref::<&str>().map(|text| text.to_string()))
-                    .unwrap_or_default();
-                format!("{name}: {problem}")
-            })
+                    .unwrap_or_default(),
+            };
+            Some(format!("{name}: {problem}"))
         })
         .collect();
     assert!(

@@ -5,11 +5,11 @@
 use super::*;
 
 #[test]
-fn test_parse_collection_literal_spread_invalid_markers() {
+fn test_parse_collection_literal_spread_invalid_markers() -> Result<(), Vec<CompileError>> {
     let list_errs = parse_str_err(
         "def f(xs: list[int]) -> None:\n  values = [**xs]\n",
         "list literal should reject dictionary spread marker",
-    );
+    )?;
     assert!(
         list_errs
             .iter()
@@ -20,13 +20,14 @@ fn test_parse_collection_literal_spread_invalid_markers() {
     let dict_errs = parse_str_err(
         "def f(xs: list[int]) -> None:\n  values = {*xs}\n",
         "dict literal should reject list spread marker",
-    );
+    )?;
     assert!(
         dict_errs
             .iter()
             .any(|err| err.message.contains("Invalid dictionary spread marker `*`")),
         "expected invalid dictionary spread marker diagnostic, got: {dict_errs:?}"
     );
+    Ok(())
 }
 
 #[test]
@@ -121,14 +122,14 @@ def f(a: Foo) -> int:
         check: |source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let call_expr = match &func.body[0].node {
                 Statement::Assignment(stmt) => match &stmt.value.node {
                     Expr::Call(_, _, args) => args,
-                    _ => panic!("Expected call expression"),
+                    _ => return Err(test_failure("Expected call expression")),
                 },
-                _ => panic!("Expected assignment statement"),
+                _ => return Err(test_failure("Expected assignment statement")),
             };
             assert!(matches!(call_expr[0], CallArg::Named(ref name, _) if name.node == "type"));
             assert!(matches!(call_expr[1], CallArg::Named(ref name, _) if name.node == "class"));
@@ -144,7 +145,7 @@ def f(a: Foo) -> int:
             assert_eq!(class_label.span, Span::new(class_start, class_start + "class".len()));
             let return_expr = match &func.body[1].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return"),
+                _ => return Err(test_failure("Expected return")),
             };
             assert!(matches!(&return_expr.node, Expr::Field(_, name) if name == "type"));
             Ok(())
@@ -171,9 +172,9 @@ def use(xs: list[int], kw: dict[str, str]) -> int:
             let call_args = match &use_fn.body[0].node {
                 Statement::Return(Some(expr)) => match &expr.node {
                     Expr::Call(_, _, args) => args,
-                    _ => panic!("expected call expression"),
+                    _ => return Err(test_failure("expected call expression")),
                 },
-                _ => panic!("expected return statement"),
+                _ => return Err(test_failure("expected return statement")),
             };
             assert!(matches!(call_args[0], CallArg::Positional(_)));
             assert!(matches!(call_args[1], CallArg::Positional(_)));
@@ -196,9 +197,9 @@ def use(xs: list[int], headers: dict[str, str]) -> None:
             let list_entries = match &use_fn.body[0].node {
                 Statement::Assignment(stmt) => match &stmt.value.node {
                     Expr::List(entries) => entries,
-                    _ => panic!("expected list literal"),
+                    _ => return Err(test_failure("expected list literal")),
                 },
-                _ => panic!("expected assignment statement"),
+                _ => return Err(test_failure("expected assignment statement")),
             };
             assert!(matches!(list_entries[0], ListEntry::Element(_)));
             assert!(matches!(list_entries[1], ListEntry::Spread(_)));
@@ -207,9 +208,9 @@ def use(xs: list[int], headers: dict[str, str]) -> None:
             let dict_entries = match &use_fn.body[1].node {
                 Statement::Assignment(stmt) => match &stmt.value.node {
                     Expr::Dict(entries) => entries,
-                    _ => panic!("expected dict literal"),
+                    _ => return Err(test_failure("expected dict literal")),
                 },
-                _ => panic!("expected assignment statement"),
+                _ => return Err(test_failure("expected assignment statement")),
             };
             assert!(matches!(dict_entries[0], DictEntry::Pair(_, _)));
             assert!(matches!(dict_entries[1], DictEntry::Spread(_)));
@@ -223,10 +224,10 @@ const PRICE = 19.99d
 "#,
         check: |_source, program| {
             let Declaration::Const(c) = &program.declarations[0].node else {
-                panic!("Expected const");
+                return Err(test_failure("Expected const"));
             };
             let Expr::Literal(Literal::Decimal(value)) = &c.value.node else {
-                panic!("Expected decimal literal");
+                return Err(test_failure("Expected decimal literal"));
             };
             assert_eq!(value.body, "19.99");
             assert_eq!(value.repr, "19.99d");
@@ -239,11 +240,11 @@ const PRICE = 19.99d
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return expression"),
+                _ => return Err(test_failure("Expected return expression")),
             };
             match &return_expr.node {
                 Expr::Call(callee, type_args, args) => {
@@ -252,7 +253,7 @@ const PRICE = 19.99d
                     assert!(matches!(type_args[0].node, Type::Simple(ref name) if name == "int"));
                     assert_eq!(args.len(), 1);
                 }
-                other => panic!("Expected explicit-generic call, got {other:?}"),
+                other => return Err(test_failure(format!("Expected explicit-generic call, got {other:?}"))),
             }
             Ok(())
         },
@@ -263,11 +264,11 @@ const PRICE = 19.99d
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return expression"),
+                _ => return Err(test_failure("Expected return expression")),
             };
             match &return_expr.node {
                 Expr::MethodCall(base, method, type_args, args) => {
@@ -277,7 +278,11 @@ const PRICE = 19.99d
                     assert!(matches!(type_args[0].node, Type::Simple(ref name) if name == "int"));
                     assert!(args.is_empty());
                 }
-                other => panic!("Expected explicit-generic method call, got {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected explicit-generic method call, got {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -296,17 +301,23 @@ const PRICE = 19.99d
             let function = require_function_decl(&program.declarations[0])?;
             let assignment = match &function.body[0].node {
                 Statement::Assignment(assign) => assign,
-                other => panic!("Expected assignment, got {other:?}"),
+                other => return Err(test_failure(format!("Expected assignment, got {other:?}"))),
             };
 
             let Expr::MethodCall(first_call, second_method, _, second_args) = &assignment.value.node else {
-                panic!("Expected outer fluent method call, got {:?}", assignment.value.node);
+                return Err(test_failure(format!(
+                    "Expected outer fluent method call, got {:?}",
+                    assignment.value.node
+                )));
             };
             assert_eq!(second_method, "with_column");
             assert_eq!(second_args.len(), 2);
 
             let Expr::MethodCall(root, first_method, _, first_args) = &first_call.node else {
-                panic!("Expected nested fluent method call, got {:?}", first_call.node);
+                return Err(test_failure(format!(
+                    "Expected nested fluent method call, got {:?}",
+                    first_call.node
+                )));
             };
             assert_eq!(first_method, "with_column");
             assert_eq!(first_args.len(), 2);
@@ -314,12 +325,20 @@ const PRICE = 19.99d
 
             match &function.body[1].node {
                 Statement::Assignment(assign) => assert_eq!(assign.name, "paid"),
-                other => panic!("Expected assignment after fluent chain, got {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected assignment after fluent chain, got {other:?}"
+                    )));
+                }
             }
 
             match &function.body[2].node {
                 Statement::Return(Some(expr)) => assert!(matches!(&expr.node, Expr::Ident(name) if name == "paid")),
-                other => panic!("Expected return after fluent chain, got {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected return after fluent chain, got {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -337,16 +356,22 @@ const PRICE = 19.99d
             let function = require_function_decl(&program.declarations[0])?;
             let assignment = match &function.body[0].node {
                 Statement::Assignment(assign) => assign,
-                other => panic!("Expected assignment, got {other:?}"),
+                other => return Err(test_failure(format!("Expected assignment, got {other:?}"))),
             };
 
             let Expr::MethodCall(first_call, second_method, _, _) = &assignment.value.node else {
-                panic!("Expected outer fluent method call, got {:?}", assignment.value.node);
+                return Err(test_failure(format!(
+                    "Expected outer fluent method call, got {:?}",
+                    assignment.value.node
+                )));
             };
             assert_eq!(second_method, "with_column");
 
             let Expr::MethodCall(root, first_method, _, _) = &first_call.node else {
-                panic!("Expected nested fluent method call, got {:?}", first_call.node);
+                return Err(test_failure(format!(
+                    "Expected nested fluent method call, got {:?}",
+                    first_call.node
+                )));
             };
             assert_eq!(first_method, "with_column");
             assert!(matches!(&root.node, Expr::Ident(name) if name == "orders"));
@@ -359,11 +384,11 @@ const PRICE = 19.99d
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return expression"),
+                _ => return Err(test_failure("Expected return expression")),
             };
             match &return_expr.node {
                 Expr::Call(callee, type_args, args) => {
@@ -373,7 +398,11 @@ const PRICE = 19.99d
                     assert!(matches!(type_args[1].node, Type::Infer));
                     assert_eq!(args.len(), 2);
                 }
-                other => panic!("Expected explicit-generic call with infer, got {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected explicit-generic call with infer, got {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -384,11 +413,11 @@ const PRICE = 19.99d
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return expression"),
+                _ => return Err(test_failure("Expected return expression")),
             };
             match &return_expr.node {
                 Expr::MethodCall(base, method, type_args, args) => {
@@ -399,7 +428,11 @@ const PRICE = 19.99d
                     assert!(matches!(type_args[1].node, Type::Infer));
                     assert_eq!(args.len(), 1);
                 }
-                other => panic!("Expected explicit-generic method call with infer, got {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected explicit-generic method call with infer, got {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -508,17 +541,24 @@ def has_name(name: str | None) -> bool:
         check: |_source, program| {
             let function = require_function_decl(&program.declarations[0])?;
             let Statement::If(if_stmt) = &function.body[0].node else {
-                panic!("Expected first statement to be if, got: {:?}", function.body[0].node);
+                return Err(test_failure(format!(
+                    "Expected first statement to be if, got: {:?}",
+                    function.body[0].node
+                )));
             };
             let Condition::Expr(condition) = &if_stmt.condition else {
-                panic!("Expected expression condition");
+                return Err(test_failure("Expected expression condition"));
             };
             match &condition.node {
                 Expr::Binary(left, BinaryOp::IsNot, right) => {
                     assert!(matches!(left.node, Expr::Ident(ref name) if name == "name"));
                     assert!(matches!(right.node, Expr::Literal(Literal::None)));
                 }
-                other => panic!("Expected `is not None` binary expression, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected `is not None` binary expression, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -528,16 +568,16 @@ def has_name(name: str | None) -> bool:
         source: "def names(xs: list[str]) -> list[str]:\n  return [name for idx, name in enumerate(xs)]\n",
         check: |_source, program| {
             let Declaration::Function(function) = &program.declarations[0].node else {
-                panic!("expected function declaration");
+                return Err(test_failure("expected function declaration"));
             };
             let Statement::Return(Some(expr)) = &function.body[0].node else {
-                panic!("expected return statement");
+                return Err(test_failure("expected return statement"));
             };
             let Expr::ListComp(comp) = &expr.node else {
-                panic!("expected list comprehension");
+                return Err(test_failure("expected list comprehension"));
             };
             let Pattern::Tuple(items) = &comp.pattern.node else {
-                panic!("expected tuple binding pattern");
+                return Err(test_failure("expected tuple binding pattern"));
             };
 
             assert_eq!(items.len(), 2);

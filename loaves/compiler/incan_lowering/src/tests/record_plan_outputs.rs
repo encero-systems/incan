@@ -189,7 +189,7 @@ fn reused_keyed_plan_must_equal_whole_program_plan() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
     retain_product(&request, &unit_function("main", 2), true)?;
     match publish_plan_records(&unit, &request.products, &request.report, &request.admissions) {
-        Ok(_) => panic!("a reused keyed plan that differs from the whole-program plan was accepted"),
+        Ok(_) => return Err("a reused keyed plan that differs from the whole-program plan was accepted".to_string()),
         Err(message) => assert!(
             message.contains("plan-function main differs from the whole-program plan"),
             "{message}"

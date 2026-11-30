@@ -378,7 +378,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn all_sixteen_record_kinds_have_distinct_crumb_models() {
+    fn all_sixteen_record_kinds_have_distinct_crumb_models() -> Result<(), String> {
         let kinds = [
             "header",
             "file",
@@ -401,12 +401,13 @@ mod tests {
         let mut models = std::collections::BTreeSet::new();
         for kind in kinds {
             let Some((selector, model)) = crumb_model(kind) else {
-                panic!("missing Crumb model for {kind}");
+                return Err(format!("missing Crumb model for {kind}"));
             };
             assert_eq!(selector.len(), 7);
             assert!(selectors.insert(selector));
             assert!(models.insert(model));
         }
+        Ok(())
     }
 
     #[test]

@@ -724,14 +724,15 @@ mod tests {
     }
 
     #[test]
-    fn retained_product_restores_what_was_retained() {
+    fn retained_product_restores_what_was_retained() -> Result<(), String> {
         let directory = product_directory("restore");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
         let function = returning_unit("main");
         let requests = vec![b"request".to_vec()];
-        retain_scalar(&directory, &inputs, &function, &[], &[], &[], &[], &requests).expect("retain");
-        let path = scalar_path(&directory, &inputs).expect("path");
+        retain_scalar(&directory, &inputs, &function, &[], &[], &[], &[], &requests)
+            .map_err(|error| format!("retain: {error}"))?;
+        let path = scalar_path(&directory, &inputs).map_err(|error| format!("path: {error}"))?;
         assert!(path.is_file(), "the product is one file named by its inputs");
         assert_eq!(
             path.extension().and_then(|extension| extension.to_str()),
@@ -740,26 +741,29 @@ mod tests {
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (restored, runtime, references, frames, encoded) =
             retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[])
-                .expect("a retained product is reused");
+                .ok_or_else(|| "a retained product was not reused".to_string())?;
         assert_eq!(restored, function);
         assert!(runtime.is_empty() && references.is_empty() && frames.is_empty());
         assert_eq!(encoded, requests);
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     #[test]
-    fn changed_inputs_and_damaged_products_are_misses() {
+    fn changed_inputs_and_damaged_products_are_misses() -> Result<(), String> {
         let directory = product_directory("miss");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
-        retain_scalar(&directory, &inputs, &returning_unit("main"), &[], &[], &[], &[], &[]).expect("retain");
+        retain_scalar(&directory, &inputs, &returning_unit("main"), &[], &[], &[], &[], &[])
+            .map_err(|error| format!("retain: {error}"))?;
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let changed = scalar_inputs("sha256:ab", "main", &span, true, "witness");
         assert!(retained_scalar(&directory, &changed, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
-        let path = scalar_path(&directory, &inputs).expect("path");
-        std::fs::write(&path, b"not a product").expect("damage");
+        let path = scalar_path(&directory, &inputs).map_err(|error| format!("path: {error}"))?;
+        std::fs::write(&path, b"not a product").map_err(|error| format!("damage: {error}"))?;
         assert!(retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     /// A unit function whose one call reaches a computed static through `kind`.
@@ -796,7 +800,7 @@ mod tests {
     /// cell by its declaration instead, so a function that reads, writes or forces a static, or calls a method under
     /// its guard, is kept only with each cell described; without a description it is refused and nothing is written.
     #[test]
-    fn a_function_that_touches_an_undescribed_static_is_never_kept_as_a_product() {
+    fn a_function_that_touches_an_undescribed_static_is_never_kept_as_a_product() -> Result<(), String> {
         let directory = product_directory("static");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
@@ -823,11 +827,14 @@ mod tests {
             );
         }
         assert!(
-            !scalar_path(&directory, &inputs).expect("path").is_file(),
+            !scalar_path(&directory, &inputs)
+                .map_err(|error| format!("path: {error}"))?
+                .is_file(),
             "a product holding a static slot was written"
         );
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         assert!(retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 }

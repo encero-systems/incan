@@ -83,10 +83,10 @@ fn test_lcm_i64_matches_python_shape() {
 }
 
 #[test]
-fn test_gcd_i64_reports_unrepresentable_result() {
+fn test_gcd_i64_reports_unrepresentable_result() -> Result<(), String> {
     let result = std::panic::catch_unwind(|| gcd_i64(i64::MIN, 0));
     let panic = match result {
-        Ok(_) => panic!("expected overflow panic"),
+        Ok(_) => return Err("expected overflow panic".to_string()),
         Err(panic) => panic,
     };
     let message = panic
@@ -98,13 +98,14 @@ fn test_gcd_i64_reports_unrepresentable_result() {
         message.contains("ValueError: math.gcd result overflows Incan int"),
         "unexpected panic message: {message}"
     );
+    Ok(())
 }
 
 #[test]
-fn test_lcm_i64_reports_unrepresentable_result() {
+fn test_lcm_i64_reports_unrepresentable_result() -> Result<(), String> {
     let result = std::panic::catch_unwind(|| lcm_i64(i64::MIN, 1));
     let panic = match result {
-        Ok(_) => panic!("expected overflow panic"),
+        Ok(_) => return Err("expected overflow panic".to_string()),
         Err(panic) => panic,
     };
     let message = panic
@@ -116,6 +117,7 @@ fn test_lcm_i64_reports_unrepresentable_result() {
         message.contains("ValueError: math.lcm result overflows Incan int"),
         "unexpected panic message: {message}"
     );
+    Ok(())
 }
 
 #[test]

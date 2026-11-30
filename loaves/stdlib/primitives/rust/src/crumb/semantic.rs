@@ -746,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_preimages_order_sets_and_spell_enum_payload_records() {
+    fn hash_preimages_order_sets_and_spell_enum_payload_records() -> Result<(), String> {
         let cases = [
             (
                 r#"{"projection":"object","input":{"kind":"set","items":[{"kind":"int","type":"i64","value":"128"},{"kind":"int","type":"i64","value":"-1"},{"kind":"int","type":"i64","value":"0"}]}}"#,
@@ -765,13 +765,14 @@ mod tests {
                 .map(|index| u8::from_str_radix(&preimage[index..index + 2], 16).ok())
                 .collect();
             let Some(preimage) = decoded else {
-                panic!("invalid test hexadecimal");
+                return Err("invalid test hexadecimal".to_string());
             };
             assert_eq!(result.encoded[0] as usize, preimage.len());
             assert_eq!(&result.encoded[1..=preimage.len()], preimage.as_slice());
             assert_eq!(result.encoded.len(), 1 + preimage.len() + 32);
             assert_eq!(result.encoded, result.decoded);
         }
+        Ok(())
     }
 
     #[test]

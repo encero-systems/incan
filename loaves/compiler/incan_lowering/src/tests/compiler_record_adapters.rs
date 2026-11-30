@@ -226,10 +226,10 @@ fn expanded_canonical_identity_round_trips() -> Result<(), String> {
 
 /// Keep trait identity and enum carrier meaning typed even when diagnostic source text deliberately disagrees.
 #[test]
-fn plan_facts_use_authored_records() {
+fn plan_facts_use_authored_records() -> Result<(), String> {
     let authored = canonical_symbol_id(&readable(), "src/main.incn", "1.4.0");
     let PlanType::Trait(retained) = PlanType::Trait(authored.clone()) else {
-        panic!("a trait plan type keeps its identity");
+        return Err("a trait plan type keeps its identity".to_string());
     };
     assert!(authored == retained);
     let semantic = CheckedType::Generic(
@@ -249,4 +249,5 @@ fn plan_facts_use_authored_records() {
     declaration.semantic_key = Some(semantic.clone());
     declaration.source_type = "diagnostic text is not identity".into();
     assert!(semantic_type_matches(&declaration, &semantic));
+    Ok(())
 }

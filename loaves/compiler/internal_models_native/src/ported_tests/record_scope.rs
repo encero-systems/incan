@@ -93,7 +93,7 @@ fn refused(result: Result<ReadReceipt, ReadFault>, expected: ReadFault) -> bool 
 /// Found and absent facts in scope are returned and counted, the receipt keeps their witnesses in order, and the closed
 /// scope refuses any later read.
 #[test]
-fn scoped_record_evidence() {
+fn scoped_record_evidence() -> Result<(), String> {
     let scope = scope();
     let request = request(payload("payload", 3, 2), 65_536);
     let found = fact(&scope, &request, "revision", b"ok", "selection");
@@ -113,7 +113,7 @@ fn scoped_record_evidence() {
     );
     assert_eq!((reads.counters().operations, reads.counters().response_bytes), (2, 2));
     let Ok(receipt) = reads.finish() else {
-        panic!("complete reads refused")
+        return Err("complete reads refused".to_string());
     };
     assert_eq!(
         (receipt.witnesses.len(), receipt.operations, receipt.response_bytes),
@@ -130,6 +130,7 @@ fn scoped_record_evidence() {
         RecordRead::Failed(ReadFault::ClosedScope)
     );
     assert!(refused(reads.finish(), ReadFault::ClosedScope));
+    Ok(())
 }
 
 /// A supplier fault poisons later reads and the receipt, and a fact from another snapshot, profile or request, one
@@ -211,13 +212,13 @@ fn fault_and_binding_controls() {
 /// An empty activation and an empty member page yield receipts, while an empty snapshot, missing selector witnesses, an
 /// absent fact without an exclusion digest, a short payload or a changed selection is refused.
 #[test]
-fn empty_invalid_and_selector_controls() {
+fn empty_invalid_and_selector_controls() -> Result<(), String> {
     let scope = scope();
     let request = request(payload("payload", 3, 2), 65_536);
     let found = fact(&scope, &request, "revision", b"ok", "selection");
     let mut empty = RecordReads::start(&scope, &preparation(), &[]);
     let Ok(receipt) = empty.finish() else {
-        panic!("empty activation refused")
+        return Err("empty activation refused".to_string());
     };
     assert_eq!(receipt.schema, "incan.compiler-fact-reads/1");
     assert_eq!(
@@ -248,7 +249,7 @@ fn empty_invalid_and_selector_controls() {
         RecordRead::Found(empty_members)
     );
     let Ok(receipt) = reads.finish() else {
-        panic!("member read refused")
+        return Err("member read refused".to_string());
     };
     assert_eq!(
         (receipt.witnesses.len(), receipt.response_bytes, receipt.operations),
@@ -313,12 +314,13 @@ fn empty_invalid_and_selector_controls() {
         );
         assert!(refused(reads.finish(), ReadFault::SelectionMismatch));
     }
+    Ok(())
 }
 
 /// A field read must fit its byte limit, and a prepared reader admits reads only for its own snapshot, profile and
 /// stage.
 #[test]
-fn field_and_preparation_controls() {
+fn field_and_preparation_controls() -> Result<(), String> {
     let scope = scope();
     let field = request(RecordSelection::Field("return".into()), 2);
     let found = fact(&scope, &field, "revision", b"ok", "field");
@@ -328,7 +330,7 @@ fn field_and_preparation_controls() {
         RecordRead::Found(found.clone())
     );
     let Ok(receipt) = reads.finish() else {
-        panic!("field read refused")
+        return Err("field read refused".to_string());
     };
     assert_eq!(
         (receipt.operations, receipt.response_bytes, receipt.witnesses.len()),
@@ -379,7 +381,7 @@ fn field_and_preparation_controls() {
         profile: profile.clone(),
     };
     let Ok(mut reader) = prepared_reader(&ready, &snapshot, &prepared) else {
-        panic!("prepared reader refused")
+        return Err("prepared reader refused".to_string());
     };
     assert_eq!(
         read(&mut reader, RecordRead::Found(payload_found.clone()), &payload_request),
@@ -414,4 +416,5 @@ fn field_and_preparation_controls() {
         prepared_reader(&wrong_stage, &snapshot, &prepared).err(),
         Some(CompilerFaultKind::InvalidPreparation)
     );
+    Ok(())
 }

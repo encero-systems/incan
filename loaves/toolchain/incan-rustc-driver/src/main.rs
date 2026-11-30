@@ -296,7 +296,15 @@ mod identity_reply_tests {
             )
         );
         let unknown = [sysroot, capability, "incan.driver-capabilities/4".into()];
-        assert!(identity_reply(&unknown, |_| panic!("a malformed request reached verification")).is_err());
+        let verified = std::cell::Cell::new(false);
+        let malformed = identity_reply(&unknown, |_| {
+            verified.set(true);
+            Err(identity::IdentityError::Mismatch(
+                "a malformed request reached verification".into(),
+            ))
+        });
+        assert!(malformed.is_err());
+        assert!(!verified.get(), "a malformed request reached verification");
         let refused = identity_reply(
             &[
                 unknown[0].clone(),
