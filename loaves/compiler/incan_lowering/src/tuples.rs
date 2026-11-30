@@ -11,6 +11,7 @@ use incan_semantics_core::body_ir::{Constant, Operand, PlaceElem};
 
 use crate::frame::{Builder, appended_field, external_call, place_type, read_place, temporary};
 use crate::numerics::{numeric_type, sized_numeric};
+use crate::plan_indices::plan_index;
 use crate::text_plan::format_parts;
 
 /// Name every canonical type kind even when its legacy Display implementation is empty.
@@ -234,13 +235,13 @@ pub fn tuple_fields(value: &Place, ty: &PlanType, span: &SourceSpan) -> Result<V
             if owner.projection == Projection::Whole {
                 fields.push(Place {
                     local: owner.local,
-                    projection: Projection::Field(slot as i64, element),
+                    projection: Projection::Field(plan_index(slot), element),
                     span: span.clone(),
                 });
             } else {
                 fields.push(appended_field(
                     &owner,
-                    FieldProjection::new(slot as i64, element),
+                    FieldProjection::new(plan_index(slot), element),
                     span,
                 )?);
             }

@@ -40,6 +40,7 @@ use crate::native_type_identity::{
 };
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
+use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context};
 use crate::program_entries::{
@@ -487,10 +488,10 @@ impl Finishing {
 
 /// The entry position, refused before any table is indexed by it.
 fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> {
-    if modules.is_empty() || entry < 0 || entry as usize >= modules.len() {
-        return Err("invalid Body IR project entry".into());
+    match usize::try_from(entry) {
+        Ok(position) if position < modules.len() => Ok(position),
+        _ => Err("invalid Body IR project entry".into()),
     }
-    Ok(entry as usize)
 }
 
 include!("runtime_continuation.rs");
@@ -975,7 +976,7 @@ fn completed_plan(
         generic_enums: enum_templates,
     };
     // The inventories were folded when the last carrier was appended; storage and templates are folded here.
-    Ok(Some(fold_carrier_positions(planned, sources as i64)?))
+    Ok(Some(fold_carrier_positions(planned, plan_index(sources))?))
 }
 
 /// Retain closed storage, restore the source inventory, then finalize with its paired index.
@@ -1018,7 +1019,7 @@ fn finalize_plan_layouts(
         &mut inventories.models,
         &mut inventories.enums,
         &mut inventories.externals,
-        sources as i64,
+        plan_index(sources),
     )?;
     if publish {
         publish_local_layouts(&mut inventories.models, &mut inventories.enums);
@@ -1052,10 +1053,10 @@ pub fn plan_contexts(
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate modules");
-    validate_plan_inputs(modules, sources, files, entry, validation_context)?;
+    let entry = validate_plan_inputs(modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated modules");
     trace_lowering(trace, "project context");
-    let (mut context, owners) = project_context(modules, entry as usize)?;
+    let (mut context, owners) = project_context(modules, entry)?;
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -1089,10 +1090,10 @@ fn plan_contexts_parallel(
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate resumed modules");
-    validate_plan_inputs(&modules, sources, files, entry, validation_context)?;
+    let entry = validate_plan_inputs(&modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated resumed modules");
     trace_lowering(trace, "parallel resumed project context");
-    let (mut context, owners) = project_context_parallel(modules, entry as usize)?;
+    let (mut context, owners) = project_context_parallel(modules, entry)?;
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -1180,14 +1181,15 @@ fn trace_lowering_footprint(enabled: bool, boundary: &str) {
     }
 }
 
-/// Validate source provenance and checked authority, including retained continuation facts, before indexing.
+/// Validate source provenance and checked authority, including retained continuation facts, before indexing, and answer
+/// the checked entry position.
 pub fn validate_plan_inputs(
     modules: &[BodyIrModule],
     sources: &[String],
     files: &[String],
     entry: i64,
     retained: &BodyIrModule,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let entry = checked_entry(modules, entry)?;
     if sources.len() != modules.len() || files.len() != modules.len() {
         return Err("invalid Body IR project source provenance".into());
@@ -1197,7 +1199,7 @@ pub fn validate_plan_inputs(
     for module in modules {
         validate_project_module(module, modules, retained)?;
     }
-    Ok(())
+    Ok(entry)
 }
 
 /// Separate the checked program entry from an ordinary declaration merely spelled main.

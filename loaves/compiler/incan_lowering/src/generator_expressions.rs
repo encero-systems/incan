@@ -10,6 +10,7 @@ use crate::closures::closure_capture_type;
 use crate::frame::{Builder, read_place, temporary, terminate_call, value_type};
 use crate::generators::{generator_element, generator_runtime_call, generator_shape};
 use crate::lists::{is_builtin_iteration, is_owned_list, list_element, list_shape};
+use crate::plan_indices::table_position;
 
 /// Return the Body IR local the deferred body polls each first-source item into.
 ///
@@ -35,11 +36,11 @@ fn source_iterator(body: &GeneratorBody) -> Result<i64, String> {
     let StatementKind::Assign { place, rvalue } = &body.stmts[0].kind else {
         return Err(refusal.into());
     };
-    if !place.projection.is_empty() || !reads_local(rvalue, body.source_local.index() as i64) {
+    if !place.projection.is_empty() || !reads_local(rvalue, i64::from(body.source_local.0)) {
         return Err(refusal.into());
     }
     match place.local_id() {
-        Some(local) => Ok(local.index() as i64),
+        Some(local) => Ok(i64::from(local.0)),
         None => Err(refusal.into()),
     }
 }
@@ -56,7 +57,7 @@ fn reads_local(value: &Rvalue, local: i64) -> bool {
 fn operand_reads(value: &SourceOperand, local: i64) -> bool {
     match value {
         SourceOperand::Place(read) => {
-            read.place.projection.is_empty() && read.place.local_id().is_some_and(|found| found.index() as i64 == local)
+            read.place.projection.is_empty() && read.place.local_id().is_some_and(|found| i64::from(found.0) == local)
         }
         SourceOperand::Constant(_) => false,
     }
@@ -77,7 +78,7 @@ fn polled_item(kind: &StatementKind, iterator: i64) -> Result<i64, String> {
         return Err(refusal.into());
     }
     match destination.local_id() {
-        Some(local) => Ok(local.index() as i64),
+        Some(local) => Ok(i64::from(local.0)),
         None => Err(refusal.into()),
     }
 }
@@ -243,7 +244,7 @@ pub fn construct_chain(
 ) -> Result<(), String> {
     let item = source_item(builder, &source)?;
     let family = item_family(&item)?;
-    let result = builder.locals[output.local as usize].ty.clone();
+    let result = builder.locals[table_position(output.local)].ty.clone();
     let callable = value_type(builder, &step)?;
     let source_type = value_type(builder, &source)?;
     let Some((leaf, depth)) = generator_shape(&result) else {

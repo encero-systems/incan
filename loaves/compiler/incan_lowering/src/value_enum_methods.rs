@@ -22,6 +22,7 @@ use crate::layout_types::native_source_type;
 use crate::list_methods::{argument_place, argument_value, call_destination};
 use crate::list_values::value_operand;
 use crate::options::{assign_carrier, carrier_layout};
+use crate::plan_indices::{plan_index, table_position};
 use crate::strings::emit_text_helper;
 use crate::text_plan::owned_literal;
 use crate::value_enums::validate_layout;
@@ -79,11 +80,8 @@ pub fn ordinal_value_owner(builder: &Builder, ty: &PlanType) -> Option<usize> {
         PlanType::Enum(owner, _) | PlanType::EnumRef(owner, _) => *owner,
         _ => return None,
     };
-    if index < 0 || index as usize >= builder.enums().len() {
-        return None;
-    }
+    let layout = builder.enums().get(table_position(index))?;
     // 2. Match its exact retained source identity.
-    let layout = &builder.enums()[index as usize];
     builder
         .value_enums()
         .iter()
@@ -233,7 +231,7 @@ fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &Sourc
     let mut branches = Vec::with_capacity(count);
     for slot in 0..count {
         if slot + 1 == count {
-            branches.push(builder.current as i64);
+            branches.push(plan_index(builder.current));
             continue;
         }
         let selected = builder.new_block(span);
@@ -242,7 +240,7 @@ fn tag_branches(builder: &mut Builder, source: Place, count: usize, span: &Sourc
         let compared = RvalueKind::Binary(
             BinaryOp::Equal,
             read_place(tag.clone(), false, span),
-            literal(Constant::Int(slot as i64), span),
+            literal(Constant::Int(plan_index(slot)), span),
         );
         builder.emit(plan_assign(condition.clone(), compared, span));
         builder.finish(
@@ -281,7 +279,7 @@ pub fn lower_value_enum_from_value(
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
     let (carrier, declaration) = carrier_layout(builder, &place_type(&builder.locals, &output))?;
-    let element = PlanType::Enum(layout as i64, builder.enums()[layout].name.to_string());
+    let element = PlanType::Enum(plan_index(layout), builder.enums()[layout].name.to_string());
     if declaration.carrier != Carrier::Option
         || declaration.variants[1].fields != [element.clone()]
         || builder.owned.contains(&output.local)
@@ -304,7 +302,7 @@ pub fn lower_value_enum_from_value(
         let variant = temporary(builder, element.clone(), span);
         builder.emit(plan_assign(
             variant.clone(),
-            RvalueKind::Enum(layout as i64, slot as i64, Vec::new()),
+            RvalueKind::Enum(plan_index(layout), plan_index(slot), Vec::new()),
             span,
         ));
         assign_carrier(

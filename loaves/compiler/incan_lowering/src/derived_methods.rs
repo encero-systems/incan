@@ -19,6 +19,7 @@ use crate::method_calls::is_std_primitives_method;
 use crate::numerics::numeric_carrier;
 use crate::operators::{binary_operator, scalar_operator_operand};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
+use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::source_operand_type;
 use crate::text_plan::clone_text;
 use crate::trait_links::contains;
@@ -109,13 +110,13 @@ fn clone_place(
             clone_into(builder, source, reference, callee, ty.clone(), destination, span)
         }
         PlanType::Enum(index, name) => {
-            if *index >= builder.enums().len() as i64 {
+            if *index >= plan_index(builder.enums().len()) {
                 return clone_builtin_place(builder, source, destination, span);
             }
             if *index < 0 {
                 return Err("unsupported Body IR enum Clone without a derived Clone".into());
             }
-            let declaration = &builder.enums()[*index as usize];
+            let declaration = &builder.enums()[table_position(*index)];
             if !library_enum_item(declaration).is_empty() {
                 return clone_builtin_place(builder, source, destination, span);
             }
@@ -346,7 +347,7 @@ fn has_native_comparison(
         let functions = builder
             .program
             .comparison_functions
-            .get(owner as usize)
+            .get(table_position(owner))
             .map_or(0, Vec::len);
         return Ok(functions >= count);
     }
@@ -444,7 +445,7 @@ fn declares_own_method(
         return Ok(false);
     }
     match source_operand_type(builder, receiver, span)? {
-        PlanType::Model(index, _) => match builder.nominals().get(index as usize) {
+        PlanType::Model(index, _) => match builder.nominals().get(table_position(index)) {
             Some(declaration) => Ok(owns_method(module, &declaration.canonical, names)),
             None => Err("invalid Body IR receiver model owner".into()),
         },

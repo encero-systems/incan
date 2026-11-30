@@ -9,6 +9,7 @@ use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
 
 use crate::frame::{Builder, place_type};
 use crate::models::{PlaceTables, model_place};
+use crate::plan_indices::table_position;
 
 /// Require both the canonical raw-value member and its identical native unit layout.
 pub fn value_variant(
@@ -83,10 +84,10 @@ pub fn value_method_owner(
 
 /// The value enum whose generated `value()` getter `target` names, for a receiver whose enum layout is `index`.
 pub fn value_getter_owner(module: &BodyIrModule, target: &MethodTarget, index: i64) -> Result<Option<usize>, String> {
-    if target.loaf_trait.is_some() || index < 0 || index as usize >= module.enum_declarations.len() {
+    if target.loaf_trait.is_some() || table_position(index) >= module.enum_declarations.len() {
         return Ok(None);
     }
-    let layout = &module.enum_declarations[index as usize];
+    let layout = &module.enum_declarations[table_position(index)];
     for (owner, declaration) in module.value_enum_declarations.iter().enumerate() {
         if layout.canonical != declaration.canonical {
             continue;
@@ -152,11 +153,11 @@ pub fn enum_message_layout(
     {
         return Ok(None);
     }
-    let index = receiver_layout(module, builder, argument, span)?;
-    if index < 0 || index as usize >= module.enum_declarations.len() {
+    let position = table_position(receiver_layout(module, builder, argument, span)?);
+    let Some(layout) = module.enum_declarations.get(position) else {
         return Ok(None);
-    }
-    let owner = &module.enum_declarations[index as usize].canonical;
+    };
+    let owner = &layout.canonical;
     if identity.origin != owner.origin
         || identity.scope_discriminant != owner.scope_discriminant
         || identity.declaration_span != owner.declaration_span
@@ -166,7 +167,7 @@ pub fn enum_message_layout(
     if !target.type_args.is_empty() {
         return Err("unsupported Body IR generic enum message".into());
     }
-    Ok(Some(index as usize))
+    Ok(Some(position))
 }
 
 /// Read the enum carrier from the receiver place; other carriers keep their ordinary method path.

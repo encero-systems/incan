@@ -6,6 +6,7 @@ use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 use crate::runtime_calls::runtime_body;
 use crate::symbols::model_symbol;
 use crate::tuples::tuple_element;
@@ -62,7 +63,7 @@ fn closed_zip_carriers(
         carriers.push(ZipCarrier {
             left: tuple_element(&first, left)?,
             right: tuple_element(&second, right)?,
-            target: PlanType::Model(index as i64, model_symbol(&declaration.name)),
+            target: PlanType::Model(plan_index(index), model_symbol(&declaration.name)),
         });
     }
     Ok(carriers)

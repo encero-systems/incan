@@ -6,13 +6,14 @@ use incan_mir_plan_native::{
     Unwind, assign as plan_assign, block as plan_block, place as plan_place, tuple_element_type,
 };
 use incan_semantics_core::body_ir::{
-    DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, NominalDeclaration, TraitDefaultInstantiation,
+    DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
 use crate::models::PlaceTables;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
 use crate::type_parameters::Instance;
 
@@ -144,14 +145,14 @@ impl Builder {
     /// Admit an early drop only for a local whose concrete environment construction proves it.
     pub fn closure_releases_only_storage(&self, local: i64) -> bool {
         matches!(
-            &self.locals[local as usize].ty,
+            &self.locals[table_position(local)].ty,
             PlanType::BorrowingClosure(_) | PlanType::ExclusiveClosure(_)
         ) && self.closure_drop.iter().any(|&(slot, proven)| slot == local && proven)
     }
 
     /// Allocate a block before connecting edges, preserving index stability.
     pub fn new_block(&mut self, span: &SourceSpan) -> i64 {
-        let index = self.blocks.len() as i64;
+        let index = plan_index(self.blocks.len());
         self.blocks
             .push(plan_block(Vec::new(), TerminatorKind::Unreachable, span));
         self.closed.push(false);
@@ -174,13 +175,20 @@ impl Builder {
 
     /// Select a block by its plan index.
     pub fn select(&mut self, block: i64) {
-        self.current = block as usize;
+        self.current = table_position(block);
+    }
+
+    /// The plan local that holds a checked body local in this frame. The local offset names the body's return slot
+    /// (plan local 0 in its own frame, a reserved slot when a default computation is lowered into its caller), and
+    /// body local `n` follows it at `offset + n + 1`.
+    pub fn plan_local(&self, local: LocalId) -> i64 {
+        i64::from(local.0) + 1 + self.local_offset
     }
 }
 
 /// Reserve one typed temporary without assuming it is already initialized.
 pub fn temporary(builder: &mut Builder, ty: PlanType, span: &SourceSpan) -> Place {
-    let index = builder.locals.len() as i64;
+    let index = plan_index(builder.locals.len());
     builder.locals.push(Local { ty, span: span.clone() });
     plan_place(index, span)
 }
@@ -206,12 +214,12 @@ fn remaining_owned_places(
         return vec![plan_place(index, span)];
     }
     let mut places = Vec::new();
-    if let PlanType::Tuple(elements) = &locals[index as usize].ty {
+    if let PlanType::Tuple(elements) = &locals[table_position(index)].ty {
         for (slot, element) in elements.iter().enumerate() {
-            if !moved_tuple_fields.contains(&(index, slot as i64)) {
+            if !moved_tuple_fields.contains(&(index, plan_index(slot))) {
                 places.push(Place {
                     local: index,
-                    projection: Projection::Field(slot as i64, tuple_element_type(element)),
+                    projection: Projection::Field(plan_index(slot), tuple_element_type(element)),
                     span: span.clone(),
                 });
             }
@@ -243,7 +251,7 @@ pub fn drop_all_owned(builder: &mut Builder, span: &SourceSpan) {
 
 /// Leave the innermost loop once its iteration is exhausted, as a `break` leaves it.
 pub fn exhaust_loop(builder: &mut Builder, span: &SourceSpan) {
-    let current = builder.current as i64;
+    let current = plan_index(builder.current);
     let owned = builder.owned.clone();
     if let Some(exits) = builder.loop_exit_blocks.last_mut() {
         exits.push(current);
@@ -285,7 +293,7 @@ pub fn forget_moved_arguments(builder: &mut Builder, arguments: &[Operand]) {
         if value.projection == Projection::Whole {
             forget_owned(builder, value.local);
         } else if let Projection::Field(slot, _) = &value.projection
-            && matches!(builder.locals[value.local as usize].ty, PlanType::Tuple(_))
+            && matches!(builder.locals[table_position(value.local)].ty, PlanType::Tuple(_))
         {
             builder.moved_tuple_fields.push((value.local, *slot));
         }
@@ -316,8 +324,8 @@ fn cleanup_chain(
     }
     let Some(newest) = owners.last().copied() else {
         let target = builder.new_block(span);
-        builder.blocks[target as usize].cleanup = true;
-        builder.blocks[target as usize].terminator = Terminator {
+        builder.blocks[table_position(target)].cleanup = true;
+        builder.blocks[table_position(target)].terminator = Terminator {
             kind: TerminatorKind::UnwindResume,
             span: span.clone(),
         };
@@ -338,8 +346,8 @@ fn cleanup_chain(
     let mut target = cleanup_chain(builder, predecessor_owners, predecessor_transfers, span);
     for place in places {
         let current = builder.new_block(span);
-        builder.blocks[current as usize].cleanup = true;
-        builder.blocks[current as usize].terminator = Terminator {
+        builder.blocks[table_position(current)].cleanup = true;
+        builder.blocks[table_position(current)].terminator = Terminator {
             kind: TerminatorKind::Drop(place, target, Unwind::Terminate),
             span: span.clone(),
         };
@@ -475,7 +483,7 @@ pub fn place_type(locals: &[Local], value: &Place) -> PlanType {
         }
         Projection::Value => PlanType::Int,
         Projection::Overflow => PlanType::Bool,
-        Projection::Whole => locals[value.local as usize].ty.clone(),
+        Projection::Whole => locals[table_position(value.local)].ty.clone(),
     }
 }
 

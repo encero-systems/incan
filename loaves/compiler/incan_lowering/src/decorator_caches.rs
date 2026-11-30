@@ -9,6 +9,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, DecoratedBinding, DecoratedIni
 
 use crate::classes::body_module_identity;
 use crate::frame::{Builder, external_call, literal, read_place, temporary, terminate_call};
+use crate::plan_indices::table_position;
 use crate::program_context::ProgramContext;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::text_plan::owned_literal;
@@ -78,7 +79,7 @@ pub fn binding_accessor_name(base: &str) -> String {
 
 /// The pointer signature of the frame being built, read from its parameter slots and then its return slot.
 pub fn builder_signature(builder: &crate::frame::Builder) -> Vec<incan_mir_plan_native::PlanType> {
-    let mut signature: Vec<_> = (1..=builder.parameter_count as usize)
+    let mut signature: Vec<_> = (1..=table_position(builder.parameter_count))
         .map(|index| builder.locals[index].ty.clone())
         .collect();
     signature.push(builder.locals[0].ty.clone());

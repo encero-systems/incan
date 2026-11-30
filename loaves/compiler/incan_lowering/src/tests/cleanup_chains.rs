@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::frame::{Builder, cleanup_exit};
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -42,7 +43,7 @@ fn cleanup_builder() -> Builder {
 
 /// The drop a block ends in: its place's local and projection, its target and its unwind action.
 fn drop_of(builder: &Builder, block: i64) -> Option<(i64, Projection, i64, Unwind)> {
-    match &builder.blocks[block as usize].terminator.kind {
+    match &builder.blocks[table_position(block)].terminator.kind {
         TerminatorKind::Drop(place, target, action) => {
             Some((place.local, place.projection.clone(), *target, action.clone()))
         }
@@ -76,7 +77,7 @@ fn cleanup_chains_share_predecessor_tails() -> Result<(), String> {
         assert!(action == Unwind::Terminate);
         current = target;
     }
-    assert!(builder.blocks[current as usize].terminator.kind == TerminatorKind::UnwindResume);
+    assert!(builder.blocks[table_position(current)].terminator.kind == TerminatorKind::UnwindResume);
 
     builder.locals.push(Local {
         ty: PlanType::Tuple(vec![TupleElement::String, TupleElement::String, TupleElement::String]),

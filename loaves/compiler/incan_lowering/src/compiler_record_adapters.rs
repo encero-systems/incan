@@ -20,6 +20,8 @@ use incan_semantics_core::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::plan_indices::plan_index;
+
 /// Read a plan record as the record model with the same serde form.
 fn as_record_model<From: Serialize, To: DeserializeOwned>(value: &From) -> Option<To> {
     postcard::to_allocvec(value)
@@ -59,7 +61,7 @@ pub fn canonical_symbol_id(
         origin: symbol_origin(&identity.origin, package_version),
         declaration_name: identity.declaration_name.clone(),
         kind: declaration_kind(&identity.kind),
-        scope_discriminant: identity.scope_discriminant.map(|scope| scope.0 as i64),
+        scope_discriminant: identity.scope_discriminant.map(|scope| plan_index(scope.0)),
         declaration_span: hir_source_span(&identity.declaration_span, source_file),
     }
 }
@@ -68,8 +70,8 @@ pub fn canonical_symbol_id(
 pub fn hir_source_span(span: &NativeHirSourceSpan, source_file: &str) -> HirSourceSpan {
     HirSourceSpan {
         file: source_file.to_owned(),
-        start: span.start as i64,
-        end: span.end as i64,
+        start: plan_index(span.start),
+        end: plan_index(span.end),
         expansion: span
             .expansion
             .map(|values| values.iter().map(|value| i64::from(*value)).collect()),
@@ -88,7 +90,12 @@ pub fn native_canonical_symbol_id(identity: &CanonicalSymbolId) -> Result<Native
         kind: native_declaration_kind(&identity.kind),
         scope_discriminant: identity
             .scope_discriminant
-            .map(|value| ScopeDiscriminant(value as usize)),
+            .map(|value| {
+                usize::try_from(value)
+                    .map(ScopeDiscriminant)
+                    .map_err(|_| format!("authored scope discriminant {value} exceeds the native index range"))
+            })
+            .transpose()?,
         declaration_span: native_hir_source_span(&identity.declaration_span)?,
     })
 }
@@ -103,7 +110,11 @@ pub fn native_hir_source_span(span: &HirSourceSpan) -> Result<NativeHirSourceSpa
     let native = NativeHirSourceSpan::new(start, end);
     match &span.expansion {
         Some(expansion) => {
-            let bytes: [u8; 32] = std::array::from_fn(|index| expansion[index] as u8);
+            let mut bytes = [0u8; 32];
+            for (byte, value) in bytes.iter_mut().zip(expansion) {
+                *byte = u8::try_from(*value)
+                    .map_err(|_| format!("authored source span expansion byte {value} exceeds 255"))?;
+            }
             Ok(native.with_expansion(Some(bytes)))
         }
         None => Ok(native),

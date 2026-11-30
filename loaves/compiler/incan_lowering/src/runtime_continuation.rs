@@ -7,14 +7,13 @@ pub fn resume_unit_plan(
     inputs: &UnitInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
 ) -> Result<UnitPlanning, String> {
-    validate_plan_inputs(
+    let entry = validate_plan_inputs(
         modules,
         inputs.sources,
         inputs.files,
         inputs.entry,
         &continuation.context,
     )?;
-    let entry = checked_entry(modules, inputs.entry)?;
     let modules: Vec<_> = modules
         .iter()
         .zip(inputs.sources.iter().zip(inputs.files))
@@ -191,7 +190,7 @@ fn extend_continuation_for_entry(
             additions.modules.clone(),
             &additions.sources,
             &additions.files,
-            additions.entry as i64,
+            plan_index(additions.entry),
             false,
             &addition_source_files,
             package_versions,

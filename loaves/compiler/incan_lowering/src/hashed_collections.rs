@@ -26,6 +26,7 @@ use crate::list_values::{list_base_place, projected_element_read, value_operand}
 use crate::lists::{is_owned_list, list_element, require_list_shape};
 use crate::options::carrier_layout;
 use crate::options::replace_owned_destination;
+use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::argument_type;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
@@ -122,7 +123,7 @@ pub fn collection_assignment(
                 return Err("unsupported Body IR non-set collection Aggregate".into());
             }
             let output = begin_collection(builder, &destination, span)?;
-            let types = collection_arguments(&builder.locals[output.local as usize].ty);
+            let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
             for element in elements {
                 match element.as_one() {
                     Some(value) => {
@@ -143,7 +144,7 @@ pub fn collection_assignment(
         }
         Rvalue::Dict(entries) => {
             let output = begin_collection(builder, &destination, span)?;
-            let types = collection_arguments(&builder.locals[output.local as usize].ty);
+            let types = collection_arguments(&builder.locals[table_position(output.local)].ty);
             for entry in entries {
                 match entry {
                     DictEntry::Pair(key, value) => {
@@ -408,7 +409,7 @@ pub fn dictionary_method(
     if method == DictMethodId::Get && arguments.len() == 2 {
         return optional_dictionary_get(builder, receiver, arguments, destination, span);
     }
-    let (operation, parameters, result) = dictionary_method_signature(&ty, method, arguments.len() as i64)?;
+    let (operation, parameters, result) = dictionary_method_signature(&ty, method, plan_index(arguments.len()))?;
     let mut operands = Vec::with_capacity(parameters.len());
     for slot in 0..parameters.len() {
         operands.push(argument_value(builder, arguments, slot + 1, span)?);
@@ -460,7 +461,7 @@ fn guarded_dictionary_method(
         return Ok(());
     }
     let (operation, parameters, result) =
-        dictionary_method_signature(&guarded.collection, method, arguments.len() as i64)?;
+        dictionary_method_signature(&guarded.collection, method, plan_index(arguments.len()))?;
     let mut operands = Vec::with_capacity(parameters.len());
     for slot in 0..parameters.len() {
         operands.push(argument_value(builder, arguments, slot + 1, span)?);
@@ -599,7 +600,7 @@ fn optional_dictionary_get(
 
 /// The checked Option destination's carrier, required to hold exactly the dictionary's value type.
 fn optional_get_result(builder: &Builder, types: &[PlanType], output: &Place) -> Result<PlanType, String> {
-    let result = builder.locals[output.local as usize].ty.clone();
+    let result = builder.locals[table_position(output.local)].ty.clone();
     let (_, declaration) = carrier_layout(builder, &result)?;
     let carrier = "unsupported Body IR optional dictionary get carrier";
     let Some(value_type) = types.get(1) else {

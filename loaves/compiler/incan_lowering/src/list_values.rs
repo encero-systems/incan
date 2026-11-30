@@ -41,6 +41,7 @@ use crate::model_lists::model_list_read;
 use crate::models::field_steps;
 use crate::numerics::numeric_carrier;
 use crate::options::replace_owned_destination;
+use crate::plan_indices::table_position;
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::strings::emit_text_helper;
@@ -190,7 +191,7 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
         return Ok(item);
     }
     let base = list_base_place(builder, &read.place, span)?;
-    if is_collection(&builder.locals[base.local as usize].ty) {
+    if is_collection(&builder.locals[table_position(base.local)].ty) {
         return collection_value(builder, read, span);
     }
     let place = scalar_place(builder, &read.place, span)?;
@@ -254,7 +255,7 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
             let owned = element_field_is_owned(builder, &selected);
             return Ok(Some(read_place(selected, owned, span)));
         }
-        let root = plan_place(local.index() as i64 + 1 + builder.local_offset, span);
+        let root = plan_place(builder.plan_local(local), span);
         let projected = !source.projection.is_empty();
         match place_type(&builder.locals, &root) {
             PlanType::String | PlanType::FrozenStr | PlanType::FrozenBytes if projected => {
@@ -281,7 +282,7 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
         return Ok(None);
     }
     let base = list_base_place(builder, source, span)?;
-    if is_collection(&builder.locals[base.local as usize].ty) {
+    if is_collection(&builder.locals[table_position(base.local)].ty) {
         return Ok(Some(dictionary_index_read(builder, source, span)?));
     }
     Ok(Some(indexed_read(builder, source, span)?))
@@ -666,7 +667,7 @@ pub fn list_base_place(builder: &mut Builder, source: &SourcePlace, span: &Sourc
     }
     match source.local_id() {
         Some(local) => {
-            let place = plan_place(local.index() as i64 + 1 + builder.local_offset, span);
+            let place = plan_place(builder.plan_local(local), span);
             collection_read_storage(builder, place, span)
         }
         None => Err("unsupported Body IR global list place".into()),
@@ -704,7 +705,7 @@ pub fn list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     if destination.projection == Projection::Whole
-        && let PlanType::ListMutRef(leaf, depth) = &builder.locals[destination.local as usize].ty
+        && let PlanType::ListMutRef(leaf, depth) = &builder.locals[table_position(destination.local)].ty
     {
         // A whole exclusive list input writes through its borrow: the caller's old list drops, then the new value takes
         // its place.
@@ -722,7 +723,7 @@ pub fn list_assignment(
         );
         return Ok(());
     }
-    let declared = builder.locals[destination.local as usize].ty.clone();
+    let declared = builder.locals[table_position(destination.local)].ty.clone();
     let (leaf, depth) = require_list_shape(&declared, "unsupported Body IR non-list assignment")?;
     let ty = PlanType::List(leaf.clone(), depth);
     if declared != ty {

@@ -18,6 +18,7 @@ use incan_mir_plan_native::{
 
 use sha2::{Digest, Sha256};
 
+use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
 
 pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admissions};
@@ -133,7 +134,7 @@ pub(crate) fn admitted_plan_page(path: &Path) -> Result<Arc<PlanModuleValue>, St
     let read = || {
         let bytes = staged_page(path)?;
         let page = decode_plan_module(&bytes).map_err(|error| format!("admitted plan module refused: {error:?}"))?;
-        Ok((page, bytes.len() as u64))
+        Ok((page, recorded_length(bytes.len())))
     };
     match named_content(path) {
         Some(content) => resident_full_page(&content, read),
@@ -349,11 +350,18 @@ fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len()).map_err(|_| {
+        format!(
+            "{} of {} bytes does not fit this target's address space",
+            path.display(),
+            metadata.len()
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
+    if recorded_length(bytes.len()) > limit {
         return Err(format!(
             "{} exceeds the staged selection file limit of {limit} bytes",
             path.display()
@@ -393,7 +401,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
         let page = read_page(bytes, module, inspect)?;
         let kept = without_event_bytes(&page);
         let _ = full.set(Some(page));
-        Some((kept, bytes.len() as u64))
+        Some((kept, recorded_length(bytes.len())))
     });
     let Some(resident) = resident else {
         return ModulePage::empty();

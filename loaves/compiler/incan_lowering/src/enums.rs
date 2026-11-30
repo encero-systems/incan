@@ -10,6 +10,7 @@ use incan_semantics_core::body_ir::{
 use crate::decls::{ViewLifetimeLayout, library_enum_item, serde_propagation, with_serde_derives};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 
 use crate::nominal_instances::nominal_symbol;
 use crate::symbols::model_symbol;
@@ -24,7 +25,7 @@ pub fn enum_type(declarations: &[SourceEnumDeclaration], ty: &IncanType) -> Opti
     declarations
         .iter()
         .position(|declaration| declaration.carrier_name() == name)
-        .map(|index| PlanType::Enum(index as i64, model_symbol(&name)))
+        .map(|index| PlanType::Enum(plan_index(index), model_symbol(&name)))
 }
 
 /// Copy checked source-order variants and derives into the native declaration plan.
@@ -153,7 +154,7 @@ pub fn variant_index(
     for (owner, declaration) in declarations.iter().enumerate() {
         match expected {
             PlanType::Enum(selected, _) => {
-                if owner as i64 != *selected {
+                if plan_index(owner) != *selected {
                     continue;
                 }
             }
@@ -238,7 +239,7 @@ pub fn pattern_variant(declaration: &SourceEnumDeclaration, pattern: &Pattern) -
                         return Err("invalid Body IR enum pattern layout".into());
                     }
                     validate_payload_patterns(fields)?;
-                    return Ok(slot as i64);
+                    return Ok(plan_index(slot));
                 }
             }
         }
@@ -253,7 +254,7 @@ pub fn pattern_variant(declaration: &SourceEnumDeclaration, pattern: &Pattern) -
                     && target.variant_declaration_id == variant.direct_declaration_id
                     && variant.fields.is_empty()
                 {
-                    return Ok(slot as i64);
+                    return Ok(plan_index(slot));
                 }
             }
         }

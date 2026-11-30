@@ -27,6 +27,7 @@ use crate::method_calls::{
 };
 use crate::models::field_path;
 use crate::nominal_instances::instance_arguments;
+use crate::plan_indices::{plan_index, table_position};
 use crate::static_storage::computed_static_type;
 use crate::type_parameters::substitute;
 use crate::types::static_method_result_type;
@@ -79,7 +80,7 @@ pub fn lower_static_sdk_method(
     };
     let index = *index;
     let names: Vec<String> = delegation.type_parameters.clone();
-    let declaration = &builder.nominals()[index as usize];
+    let declaration = &builder.nominals()[table_position(index)];
     let closed = instance_arguments(declaration)?;
     if closed.len() != names.len() {
         return Err(format!(
@@ -267,7 +268,7 @@ fn static_sdk_forwarder(
         });
         locals.push(local(input, span));
         let moved = index != 0 || matches!(input, PlanType::ModelMutRef(..));
-        arguments.push(read_place(plan_place(index as i64 + 1, span), moved, span));
+        arguments.push(read_place(plan_place(plan_index(index) + 1, span), moved, span));
     }
     let invocation = forwarding_call(callee, arguments, span);
     Function::new(
@@ -417,9 +418,9 @@ fn static_projection_forwarder(
             span: span.clone(),
         });
         locals.push(local(input, span));
-        arguments.push(read_place(plan_place(index as i64 + 1, span), true, span));
+        arguments.push(read_place(plan_place(plan_index(index) + 1, span), true, span));
     }
-    let receiver = plan_place(locals.len() as i64, span);
+    let receiver = plan_place(plan_index(locals.len()), span);
     locals.push(local(&inputs[0], span));
     let field = Place {
         local: 1,

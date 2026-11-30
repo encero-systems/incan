@@ -9,6 +9,7 @@ use crate::frame::{Builder, external_call, terminate_call, value_type};
 use crate::generator_adapters::adapter_callable;
 use crate::generators::{generator_element, generator_runtime_call, generator_shape};
 use crate::options::carrier_layout;
+use crate::plan_indices::table_position;
 
 /// Report whether a checker-selected iterator operation drains its receiver into one value.
 pub fn is_generator_consumer(method: IteratorMethodId) -> bool {
@@ -184,7 +185,7 @@ fn int_consumer(
     let callable = adapter_callable(builder, function, signature.clone(), span)?;
     let parameters = vec![generator, PlanType::FunctionPointer(signature)];
     if method == IteratorMethodId::Find {
-        let result = builder.locals[output.local as usize].ty.clone();
+        let result = builder.locals[table_position(output.local)].ty.clone();
         let (_, declaration) = carrier_layout(builder, &result)?;
         if declaration.carrier != Carrier::Option || declaration.variants[1].fields != [PlanType::Int] {
             return Err("unsupported Body IR generator find carrier".into());
@@ -282,7 +283,7 @@ fn consume(
 
 /// Refuse a consumer whose checked destination does not hold the runtime result.
 fn require_result(builder: &Builder, output: &Place, result: &PlanType) -> Result<(), String> {
-    if builder.locals[output.local as usize].ty != *result {
+    if builder.locals[table_position(output.local)].ty != *result {
         return Err("unsupported Body IR generator consumer result type".into());
     }
     Ok(())

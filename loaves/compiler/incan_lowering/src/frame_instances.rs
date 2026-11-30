@@ -25,6 +25,7 @@ use crate::nominal_instances::NominalInstance;
 use crate::nominal_instances::retain_frame_nominals;
 use crate::nominal_records::{product_nominal_table, sync_carriers};
 use crate::options::retain_body_carriers;
+use crate::plan_indices::{plan_index, table_position};
 use crate::program_context::ProgramContext;
 use crate::program_context::retain_nominal_tables;
 use crate::runtime_calls::{
@@ -375,7 +376,7 @@ fn retain_generic_decorator_frames(
             original: original_name,
             initializer: initializer_name,
             signature,
-            slot: (program.statics.len() + cells.len()) as i64,
+            slot: plan_index(program.statics.len() + cells.len()),
             unions,
             intrinsics,
         };
@@ -554,11 +555,9 @@ pub fn entry_result(module: &BodyIrModule, ty: &PlanType, intrinsics: &[EnumDecl
     let PlanType::Enum(owner, _) = ty else {
         return false;
     };
-    let index = carrier_position(*owner);
-    if index < 0 || index as usize >= intrinsics.len() {
+    let Some(declaration) = intrinsics.get(table_position(carrier_position(*owner))) else {
         return false;
-    }
-    let declaration = &intrinsics[index as usize];
+    };
     if declaration.carrier != Carrier::Result || declaration.variants.len() != 2 {
         return false;
     }
@@ -576,11 +575,11 @@ fn entry_error(module: &BodyIrModule, ty: &PlanType) -> bool {
         PlanType::String => true,
         PlanType::Model(index, _) => module
             .nominal_declarations
-            .get(*index as usize)
+            .get(table_position(*index))
             .is_some_and(|declaration| !library_item(declaration).is_empty()),
         PlanType::Enum(index, _) => module
             .enum_declarations
-            .get(*index as usize)
+            .get(table_position(*index))
             .is_some_and(|declaration| !library_enum_item(declaration).is_empty()),
         _ => false,
     }

@@ -17,6 +17,7 @@ use crate::frame::{Builder, read_place, temporary, track_rvalue_moves};
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_methods::call_destination;
 use crate::model_construction::model_field_operand;
+use crate::plan_indices::{plan_index, table_position};
 use crate::type_parameters::substitute;
 
 /// Construct one checked `Validate` model, then return its exact validator body's `Result`.
@@ -37,7 +38,7 @@ pub fn lower_validated_constructor(
     let required = validated_required_operands(builder, owner, &contract, &target.binding, arguments, span)?;
     let fields = validated_model_fields(module, builder, owner, &contract, required, span)?;
     let value = temporary(builder, model_type, span);
-    let construction = RvalueKind::Model(owner as i64, fields);
+    let construction = RvalueKind::Model(plan_index(owner), fields);
     track_rvalue_moves(builder, &construction);
     builder.emit(plan_assign(value.clone(), construction, span));
     builder.owned.push(value.local);
@@ -90,7 +91,7 @@ fn validated_model_owner(builder: &Builder, target: &NamedCallableTarget) -> Res
     let PlanType::Model(owner, _) = &model_type else {
         return Err("invalid Body IR validated constructor receiver type".into());
     };
-    let owner = *owner as usize;
+    let owner = table_position(*owner);
     match &builder.nominals()[owner].validated_constructor {
         Some(contract) => {
             if contract.constructor != *identity {
@@ -263,7 +264,7 @@ fn validated_method_body(
             &builder.intrinsics,
             "",
         ) {
-            Ok(PlanType::ModelRef(candidate, _)) if candidate as usize == owner => {}
+            Ok(PlanType::ModelRef(candidate, _)) if candidate == plan_index(owner) => {}
             _ => continue,
         }
         if selected.is_some() {
@@ -278,7 +279,7 @@ fn validated_method_body(
 fn require_validated_receiver(owner: usize, receiver_type: &PlanType) -> Result<(), String> {
     match receiver_type {
         PlanType::ModelRef(selected, _) => {
-            if *selected as usize == owner {
+            if *selected == plan_index(owner) {
                 Ok(())
             } else {
                 Err("invalid Body IR Validate receiver owner".into())

@@ -14,6 +14,7 @@ use internal_models_bindings::{complete_view, single_row_reference_prefix, take_
 use sha2::{Digest, Sha256};
 
 use super::{FRAME_LIST, ListedFrame, PlanModuleSelection, framed_bytes, parse_frame_list, read_selection_file};
+use crate::plan_indices::recorded_length;
 
 // A row header, maximum encoded payload length, first reference and seven-byte selector fit in this prefix.
 const NOTE_PREFIX_BYTES: usize = 32;
@@ -104,7 +105,7 @@ fn note_prefix(entry: &std::fs::DirEntry) -> Option<Vec<u8>> {
     let mut prefix = Vec::with_capacity(NOTE_PREFIX_BYTES);
     std::fs::File::open(entry.path())
         .ok()?
-        .take(NOTE_PREFIX_BYTES as u64)
+        .take(recorded_length(NOTE_PREFIX_BYTES))
         .read_to_end(&mut prefix)
         .ok()?;
     #[cfg(test)]
@@ -191,14 +192,16 @@ fn selected_module_definitions(
             let frame = offered
                 .get(&basename)
                 .ok_or("selected positioned module has no staged page")?;
-            if hex::encode(frame.content) != selected.digest || frame.length as u64 > MAX_PLAN_MODULE_SELECTION_BYTES {
+            if hex::encode(frame.content) != selected.digest
+                || recorded_length(frame.length) > MAX_PLAN_MODULE_SELECTION_BYTES
+            {
                 return Err("positioned Plan frame does not name a bounded selected page".into());
             }
             let segment = std::fs::metadata(&frame.segment).map_err(|error| error.to_string())?;
             if !segment.is_file()
                 || frame
                     .offset
-                    .checked_add(frame.length as u64)
+                    .checked_add(recorded_length(frame.length))
                     .is_none_or(|end| end > segment.len())
             {
                 return Err("selected positioned Plan frame is outside its segment".into());

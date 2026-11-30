@@ -9,6 +9,7 @@ use crate::decls::library_enum_item;
 use crate::element_places::is_element_place;
 use crate::formatting::native_format_text;
 use crate::frame::{Builder, place_type, read_place, temporary};
+use crate::plan_indices::table_position;
 
 /// Use native Display for foreign layouts and retained derived Display for whole source enums.
 pub fn display_enum_operand(
@@ -29,10 +30,9 @@ pub fn display_enum_operand(
     let PlanType::Enum(owner, name) = place_type(&builder.locals, &place) else {
         return Ok(None);
     };
-    if owner < 0 || owner as usize >= builder.enums().len() {
+    let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return Ok(None);
-    }
-    let declaration = &builder.enums()[owner as usize];
+    };
     if !library_enum_item(declaration).is_empty() {
         let argument = enum_reference(builder, place, owner, &name, span);
         return Ok(Some(native_format_text(builder, argument, false, span)?));
@@ -77,10 +77,9 @@ pub fn native_enum_text(
 
 /// Require an authenticated Rust enum layout, independently of compiled source enum aliases and their derives.
 pub fn native_enum_owner(builder: &Builder, owner: i64) -> bool {
-    if owner < 0 || owner as usize >= builder.enums().len() {
+    let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return false;
-    }
-    let declaration = &builder.enums()[owner as usize];
+    };
     if library_enum_item(declaration).is_empty() {
         return false;
     }

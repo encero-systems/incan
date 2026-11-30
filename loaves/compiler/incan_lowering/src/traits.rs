@@ -12,6 +12,7 @@ use incan_semantics_core::{
 use incan_mir_plan_native::PlanType;
 
 use crate::classes::receiver_mode;
+use crate::plan_indices::table_position;
 use crate::type_parameters::substitute;
 
 /// Instantiate this module's open defaults for every adopter of the project the frontend retained.
@@ -304,12 +305,12 @@ pub fn append_default_type_bindings(
 fn owner_identity(module: &BodyIrModule, owner: &PlanType) -> Result<CanonicalSymbolId, String> {
     match owner {
         PlanType::Model(index, _) => {
-            if let Some(declaration) = module.nominal_declarations.get(*index as usize) {
+            if let Some(declaration) = module.nominal_declarations.get(table_position(*index)) {
                 return Ok(declaration.canonical.clone());
             }
         }
         PlanType::Enum(index, _) => {
-            if let Some(declaration) = module.enum_declarations.get(*index as usize) {
+            if let Some(declaration) = module.enum_declarations.get(table_position(*index)) {
                 return Ok(declaration.canonical.clone());
             }
         }
@@ -330,7 +331,7 @@ pub fn receiver_selects_slot_arguments(
     let PlanType::Model(index, _) = owner else {
         return false;
     };
-    let Some(declaration) = module.nominal_declarations.get(*index as usize) else {
+    let Some(declaration) = module.nominal_declarations.get(table_position(*index)) else {
         return false;
     };
     declaration.trait_adoptions.iter().any(|adoption| {

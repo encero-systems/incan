@@ -34,6 +34,7 @@ use crate::numerics::{integer_carrier, is_float_constant};
 use crate::operand_borrows::borrow_text_operand;
 use crate::optional_text_equality::optional_text_equality;
 use crate::options::carrier_layout;
+use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
 use crate::statements::is_text_or_nominal;
@@ -186,11 +187,11 @@ pub fn scalar_rvalue(
         Rvalue::Dict(_) => Err("unsupported Body IR Dict".into()),
         Rvalue::ValueEnumVariant(target) => {
             let (owner, variant) = value_variant(builder.enums(), builder.value_enums(), target)?;
-            Ok(RvalueKind::Enum(owner as i64, variant as i64, Vec::new()))
+            Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), Vec::new()))
         }
         Rvalue::FieldlessEnumVariant(target) => {
             let (owner, variant) = unit_variant(builder.enums(), target)?;
-            Ok(RvalueKind::Enum(owner as i64, variant as i64, Vec::new()))
+            Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), Vec::new()))
         }
         Rvalue::ResultVariant(_) => Err("unsupported Body IR ResultVariant".into()),
         Rvalue::Format(_) => Err("unsupported Body IR Format".into()),
@@ -365,7 +366,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         return Err("invalid Body IR enum comparison owner".into());
     }
     let equality = operator == BinOp::Eq || operator == BinOp::Ne;
-    let Some(declaration) = builder.enums().get(owner as usize) else {
+    let Some(declaration) = builder.enums().get(table_position(owner)) else {
         let index = carrier_position(owner);
         let Some(intrinsic) = usize::try_from(index)
             .ok()

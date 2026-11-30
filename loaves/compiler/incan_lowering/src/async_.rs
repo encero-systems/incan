@@ -18,6 +18,7 @@ use crate::frame::{
 };
 use crate::layout_types::{mutable_receiver_type, native_source_type, shared_receiver_type};
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::table_position;
 use crate::unions::collect_unions;
 
 /// Validate source coroutine identities and captures before native storage is selected by rustc.
@@ -75,7 +76,7 @@ fn capture_types(
     let mut fields = Vec::with_capacity(body.params.len());
     let mut loans = 0;
     for parameter in &body.params {
-        let local = &body.locals[parameter.local.index() as usize];
+        let local = &body.locals[parameter.local.index()];
         let mut ty = frame_type(
             constructors,
             &module.nominal_declarations,
@@ -201,7 +202,7 @@ pub fn construct_future(
         if destination.projection != Projection::Whole {
             return Err("unsupported Body IR projected async returned view carrier".into());
         }
-        builder.locals[destination.local as usize].ty = PlanType::Future(vec![output.clone()]);
+        builder.locals[table_position(destination.local)].ty = PlanType::Future(vec![output.clone()]);
     }
     construct_boxed_future(
         builder,

@@ -7,6 +7,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType};
 use crate::classes::{frame_type, function_name};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 use crate::program_context::DisplayFunction;
 
 /// Resolve only the retained selected identity with its exact shared receiver and string-returning signature.
@@ -22,7 +23,7 @@ pub fn display_functions(
         let Some(selected) = &declaration.display_method else {
             continue;
         };
-        let receiver_type = PlanType::ModelRef(owner as i64, declaration.name.clone());
+        let receiver_type = PlanType::ModelRef(plan_index(owner), declaration.name.clone());
         for body in &module.bodies {
             if body.canonical.as_ref() != Some(selected) || !body.type_parameters.is_empty() {
                 continue;
@@ -33,14 +34,14 @@ pub fn display_functions(
             if frame_type(constructors, nominals, enums, &body.locals[0], intrinsics, "")? != receiver_type {
                 continue;
             }
-            if functions.iter().any(|retained| retained.owner == owner as i64) {
+            if functions.iter().any(|retained| retained.owner == plan_index(owner)) {
                 return Err(format!(
                     "unsupported Body IR ambiguous checked display body on {}",
                     declaration.name
                 ));
             }
             functions.push(DisplayFunction {
-                owner: owner as i64,
+                owner: plan_index(owner),
                 callee: CalleeKind::Planned(function_name(module, body)),
             });
         }
@@ -79,9 +80,9 @@ pub fn display_functions(
             native_display = true;
             // One selected source body and its published native entry describe the same method. Prefer the checked
             // body, but validate every native entry before choosing either form.
-            if !functions.iter().any(|retained| retained.owner == owner as i64) {
+            if !functions.iter().any(|retained| retained.owner == plan_index(owner)) {
                 functions.push(DisplayFunction {
-                    owner: owner as i64,
+                    owner: plan_index(owner),
                     callee: CalleeKind::External(path),
                 });
             }

@@ -13,6 +13,7 @@ use crate::layout_types::{native_source_type, stored_field_type};
 use crate::models::stored_steps;
 use crate::numerics::numeric_constant;
 use crate::options::{intrinsic_pattern, variant_condition};
+use crate::plan_indices::{plan_index, table_position};
 use crate::text_plan::owned_literal;
 use crate::tuples::{is_tuple_type, tuple_fields};
 use crate::unions::union_pattern_slot;
@@ -124,10 +125,10 @@ pub fn pattern_tests(
 
 /// Select the variant a source enum, union, `Option` or `Result` pattern names; a wildcard names none (-1).
 pub fn carrier_pattern_slot(builder: &Builder, owner: i64, pattern: &Pattern) -> Result<i64, String> {
-    if owner < builder.enums().len() as i64 {
-        return pattern_variant(&builder.enums()[owner as usize], pattern);
+    if owner < plan_index(builder.enums().len()) {
+        return pattern_variant(&builder.enums()[table_position(owner)], pattern);
     }
-    let declaration = &builder.intrinsics[carrier_position(owner) as usize];
+    let declaration = &builder.intrinsics[table_position(carrier_position(owner))];
     if declaration.carrier == Carrier::Declared {
         return union_pattern_slot(builder, owner, pattern);
     }
@@ -136,9 +137,9 @@ pub fn carrier_pattern_slot(builder: &Builder, owner: i64, pattern: &Pattern) ->
 
 /// The declared payload types of one variant of a retained source enum or standard carrier.
 pub fn carrier_payload_types(builder: &Builder, owner: i64, slot: i64) -> Result<Vec<PlanType>, String> {
-    if owner < builder.enums().len() as i64 {
+    if owner < plan_index(builder.enums().len()) {
         let mut types = Vec::new();
-        for ty in &builder.enums()[owner as usize].variants[slot as usize].fields {
+        for ty in &builder.enums()[table_position(owner)].variants[table_position(slot)].fields {
             types.push(native_source_type(
                 builder.constructors(),
                 builder.nominals(),
@@ -152,7 +153,7 @@ pub fn carrier_payload_types(builder: &Builder, owner: i64, slot: i64) -> Result
         return Ok(types);
     }
     Ok(
-        builder.intrinsics[carrier_position(owner) as usize].variants[slot as usize]
+        builder.intrinsics[table_position(carrier_position(owner))].variants[table_position(slot)]
             .fields
             .clone(),
     )
@@ -221,7 +222,7 @@ fn payload_tests(
         return Err("invalid Body IR carrier pattern payload layout".into());
     }
     for (index, (field, ty)) in fields.iter().zip(types).enumerate() {
-        let mut projection = FieldProjection::new(index as i64, ty);
+        let mut projection = FieldProjection::new(plan_index(index), ty);
         projection.variant = slot;
         let payload = appended_field(source, projection, span)?;
         let next_payload = builder.new_block(span);
@@ -278,7 +279,7 @@ pub fn nominal_field(
     let PlanType::Model(owner, _) = place_type(&builder.locals, source) else {
         return Err("invalid Body IR nominal pattern carrier".into());
     };
-    let declaration = &builder.nominals()[owner as usize];
+    let declaration = &builder.nominals()[table_position(owner)];
     if target.direct_declaration_id != declaration.direct_declaration_id || target.canonical != declaration.canonical {
         return Err("invalid Body IR nominal pattern target".into());
     }
@@ -296,7 +297,7 @@ pub fn nominal_field(
             &builder.intrinsics,
         )?;
         let mut field = source.clone();
-        for step in stored_steps(FieldProjection::new(slot as i64, ty)) {
+        for step in stored_steps(FieldProjection::new(plan_index(slot), ty)) {
             field = appended_field(&field, step, span)?;
         }
         return Ok(field);

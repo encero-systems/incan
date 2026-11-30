@@ -18,6 +18,7 @@ use crate::frame::{Builder, external_call, place_type, read_place, temporary, te
 use crate::layout_types::native_source_type;
 use crate::list_methods::materialized_receiver;
 use crate::options::carrier_layout;
+use crate::plan_indices::table_position;
 use crate::sequence_builtins::text_argument;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 use crate::type_parameters::substitute;
@@ -141,10 +142,10 @@ fn compare_places(
     };
     let equality = matches!(operator, BinOp::Eq | BinOp::Ne);
     let (required, count) = if equality { ("PartialEq", 1) } else { ("PartialOrd", 5) };
-    let declaration = &builder.nominals()[*owner as usize];
+    let declaration = &builder.nominals()[table_position(*owner)];
     if library_item(declaration).is_empty()
         && !declaration.derives.iter().any(|derive| derive == required)
-        && builder.program.comparison_functions[*owner as usize].len() < count
+        && builder.program.comparison_functions[table_position(*owner)].len() < count
     {
         return Err(format!(
             "unsupported Body IR model comparison without derived {required}"
@@ -187,7 +188,7 @@ pub fn display_model_operand(
     let PlanType::Model(owner, _) = &ty else {
         return Err("unsupported Body IR model display carrier".into());
     };
-    let declaration = &builder.nominals()[*owner as usize];
+    let declaration = &builder.nominals()[table_position(*owner)];
     if declaration.display_method.is_some() {
         return Ok(Some(display_checked_model(builder, *owner, place, span)?));
     }
@@ -208,7 +209,7 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
         .find(|mapping| mapping.owner == owner)
         .map(|mapping| mapping.callee.clone());
     let Some(callee) = callee else {
-        let name = &builder.nominals()[owner as usize].name;
+        let name = &builder.nominals()[table_position(owner)].name;
         return Err(format!(
             "unsupported Body IR unavailable checked display body on {name}"
         ));
@@ -227,7 +228,7 @@ fn display_checked_model(builder: &mut Builder, owner: i64, place: Place, span: 
             );
         }
         CalleeKind::External(path) => {
-            let reference = PlanType::ModelRef(owner, builder.nominals()[owner as usize].name.to_string());
+            let reference = PlanType::ModelRef(owner, builder.nominals()[table_position(owner)].name.to_string());
             external_call(
                 builder,
                 &path,
@@ -258,7 +259,7 @@ pub fn serialize_model_operand(
     let PlanType::Model(owner, _) = &ty else {
         return Err("unsupported Body IR model JSON carrier".into());
     };
-    if !builder.nominals()[*owner as usize]
+    if !builder.nominals()[table_position(*owner)]
         .derives
         .iter()
         .any(|derive| derive == "serde::Serialize")
@@ -314,7 +315,7 @@ pub fn refuse_overridden_json_default(
     method: &str,
 ) -> Result<(), String> {
     if let PlanType::Model(owner, _) = receiver {
-        let declaration = &builder.nominals()[*owner as usize];
+        let declaration = &builder.nominals()[table_position(*owner)];
         if module
             .bodies
             .iter()
@@ -362,7 +363,7 @@ pub fn lower_model_from_json(
     let PlanType::Model(owner, _) = &ty else {
         return Err("unsupported Body IR JSON deserialization receiver".into());
     };
-    if !builder.nominals()[*owner as usize]
+    if !builder.nominals()[table_position(*owner)]
         .derives
         .iter()
         .any(|derive| derive == "serde::Deserialize")

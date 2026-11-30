@@ -6,6 +6,7 @@ use incan_semantics_core::body_ir::Constant as SourceConstant;
 use crate::frame::{Builder, literal, read_place, temporary};
 use crate::models::constructor_index;
 use crate::numerics::numeric_constant;
+use crate::plan_indices::plan_index;
 
 /// Require one exact canonical owner, physical address, tuple slot and numeric width before producing a value.
 pub fn numeric_newtype_literal(
@@ -32,13 +33,13 @@ pub fn numeric_newtype_literal(
     let Some(found) = found else {
         return Err("unsupported Body IR unretained numeric newtype constant layout".into());
     };
-    let storage = PlanType::Model(found as i64, builder.nominals()[found].name.to_string());
+    let storage = PlanType::Model(plan_index(found), builder.nominals()[found].name.to_string());
     let owner = constructor_index(builder.nominals(), &constant.constructor, 1, &storage)?;
     let payload = literal(numeric_constant(&constant.value)?, span);
     let output = temporary(builder, storage, span);
     builder.emit(plan_assign(
         output.clone(),
-        RvalueKind::Model(owner as i64, vec![payload]),
+        RvalueKind::Model(plan_index(owner), vec![payload]),
         span,
     ));
     Ok(read_place(output, true, span))

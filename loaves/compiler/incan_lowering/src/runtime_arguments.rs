@@ -12,6 +12,7 @@ use crate::collections::is_owned_collection;
 use crate::compiler_record_adapters::{native_canonical_symbol_id, semantic_key_matches_native};
 use crate::layout_types::carrier_name;
 use crate::nominal_instances::{instance_arguments, template_base};
+use crate::plan_indices::table_position;
 
 /// The tables a native argument resolves its owners against.
 pub struct RuntimeTypes<'a> {
@@ -68,7 +69,7 @@ pub fn runtime_argument(types: &RuntimeTypes<'_>, ty: &PlanType) -> Result<Incan
             generic("Awaitable".into(), vec![runtime_argument(types, &outputs[0])?])
         }
         PlanType::Model(owner, _) => {
-            let declaration = &types.module.nominal_declarations[*owner as usize];
+            let declaration = &types.module.nominal_declarations[table_position(*owner)];
             if declaration.type_parameter_count != 0 && declaration.canonical.kind != SemanticSourceTargetKind::RustItem
             {
                 generic(template_base(declaration), instance_arguments(declaration)?)
@@ -183,13 +184,13 @@ fn runtime_enum_argument(types: &RuntimeTypes<'_>, owner: i64, name: &str) -> Re
     if owner < 0 {
         return Err("invalid governed runtime enum owner".into());
     }
-    if let Some(source_enum) = types.module.enum_declarations.get(owner as usize) {
+    if let Some(source_enum) = types.module.enum_declarations.get(table_position(owner)) {
         return Ok(IncanType::Named(source_enum.name.clone()));
     }
     let slot = carrier_position(owner);
     let Some(declaration) = types
         .intrinsics
-        .get(slot as usize)
+        .get(table_position(slot))
         .filter(|declaration| declaration.name == name)
     else {
         return Err("invalid governed runtime intrinsic enum owner".into());

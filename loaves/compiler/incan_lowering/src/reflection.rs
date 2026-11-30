@@ -24,6 +24,7 @@ use crate::option_tests::is_union_carrier;
 use crate::options::{
     assign_carrier, carrier_layout, carrier_payload_value, replace_owned_destination, variant_condition,
 };
+use crate::plan_indices::{plan_index, table_position};
 use crate::reflection_carriers::is_field_metadata_carrier;
 use crate::sequence_builtins::text_argument;
 use crate::text_plan::owned_literal;
@@ -68,7 +69,7 @@ pub fn lower_reflection(
     let PlanType::Model(owner, _) = place_type(&builder.locals, &receiver) else {
         return Err("unsupported Body IR reflection receiver carrier".into());
     };
-    let declaration = &builder.nominals()[owner as usize];
+    let declaration = &builder.nominals()[table_position(owner)];
     let Some(slots) = declaration.reflection_fields.clone() else {
         return Err("unsupported Body IR reflection field policy".into());
     };
@@ -76,7 +77,7 @@ pub fn lower_reflection(
         return Err("unsupported Body IR reflection over generic fields".into());
     }
     // Indexed reads copy Rust's primitive slot; a borrowed loop item cannot be cast by legacy.
-    let fields: Vec<i64> = slots.iter().map(|slot| *slot as i64).collect();
+    let fields: Vec<i64> = slots.iter().map(|slot| plan_index(*slot)).collect();
     let reflected = Reflected {
         owner,
         receiver,
@@ -137,7 +138,7 @@ pub fn lower_field_metadata(
     let Some(identity) = &target.canonical else {
         return Err("unsupported Body IR field metadata identity".into());
     };
-    let declaration = &builder.nominals()[owner as usize];
+    let declaration = &builder.nominals()[table_position(owner)];
     if generic {
         // The generated-operation fact carries the checked binder authority; the substituted receiver must retain its
         // own reflection capability and metadata.
@@ -183,7 +184,7 @@ pub fn lower_static_field_metadata(
     let PlanType::Model(owner, _) = ty else {
         return Err("unsupported Body IR static field metadata owner".into());
     };
-    let declaration = &builder.nominals()[owner as usize].canonical;
+    let declaration = &builder.nominals()[table_position(owner)].canonical;
     if identity.origin != declaration.origin
         || identity.declaration_span != declaration.declaration_span
         || identity.scope_discriminant != declaration.scope_discriminant
@@ -203,14 +204,14 @@ pub fn emit_field_metadata(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    if builder.nominals()[owner as usize].reflection_metadata.is_none() {
+    if builder.nominals()[table_position(owner)].reflection_metadata.is_none() {
         return Err("unsupported Body IR field metadata declaration".into());
     }
     let Some(info) = builder.nominals().iter().position(is_field_metadata_carrier) else {
         return Err("the standard library field metadata layout is unsupported".into());
     };
     let name = builder.nominals()[info].name.to_string();
-    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(info as i64, name)]);
+    let ty = PlanType::FrozenCollection("FrozenList".into(), vec![PlanType::Model(plan_index(info), name)]);
     let mut output = temporary(builder, ty.clone(), span);
     if let Some(place) = destination {
         output = scalar_place(builder, place, span)?;
@@ -220,7 +221,7 @@ pub fn emit_field_metadata(
     }
     terminate_call(
         builder,
-        CalleeKind::FieldMetadata(owner, info as i64),
+        CalleeKind::FieldMetadata(owner, plan_index(info)),
         Vec::new(),
         output,
         span,
@@ -236,8 +237,8 @@ fn reflected_field(
     slot: i64,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    let declaration = &builder.nominals()[owner as usize];
-    if slot < 0 || slot as usize >= declaration.fields.len() {
+    let declaration = &builder.nominals()[table_position(owner)];
+    if table_position(slot) >= declaration.fields.len() {
         return Err("unsupported Body IR reflection field slot".into());
     }
     let ty = native_source_type(
@@ -245,7 +246,7 @@ fn reflected_field(
         builder.nominals(),
         builder.enums(),
         &builder.unions,
-        &declaration.field_types[slot as usize],
+        &declaration.field_types[table_position(slot)],
         &builder.intrinsics,
         "",
     )?;
@@ -264,7 +265,7 @@ fn validate_reflection_fields(
     target: &MethodTarget,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let declaration = &builder.nominals()[reflected.owner as usize];
+    let declaration = &builder.nominals()[table_position(reflected.owner)];
     if !reflected.string {
         let Some(identity) = &target.canonical else {
             return Err("unsupported Body IR reflection generated owner".into());
@@ -411,7 +412,7 @@ fn reflect_items(builder: &mut Builder, reflected: &Reflected, output: Place, sp
     for slot in &reflected.fields {
         let field = reflected_field(builder, reflected.owner, &reflected.receiver, *slot, span)?;
         let value = field_value(builder, field, reflected.string, &expected, span)?;
-        let field_name = builder.nominals()[reflected.owner as usize].fields[*slot as usize].to_string();
+        let field_name = builder.nominals()[table_position(reflected.owner)].fields[table_position(*slot)].to_string();
         let name = owned_literal(builder, &field_name, span);
         let pair = temporary(builder, element.clone(), span);
         let operation = RvalueKind::Tuple(vec![read_place(name, true, span), value]);
@@ -480,10 +481,10 @@ fn reflect_value(
 
 /// A field's lookup names: its declared name, then its alias when it has a distinct one.
 fn field_keys(builder: &Builder, owner: i64, slot: i64) -> Vec<String> {
-    let declaration = &builder.nominals()[owner as usize];
-    let mut keys = vec![declaration.fields[slot as usize].to_string()];
+    let declaration = &builder.nominals()[table_position(owner)];
+    let mut keys = vec![declaration.fields[table_position(slot)].to_string()];
     if declaration.field_aliases.len() == declaration.fields.len()
-        && let Some(alias) = &declaration.field_aliases[slot as usize]
+        && let Some(alias) = &declaration.field_aliases[table_position(slot)]
         && *alias != keys[0]
     {
         keys.push(alias.to_string());

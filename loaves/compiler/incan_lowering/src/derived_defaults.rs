@@ -19,6 +19,7 @@ use crate::layout_types::native_source_type;
 use crate::lists::list_element;
 use crate::numerics::{numeric_carrier, numeric_zero};
 use crate::options::none_operand;
+use crate::plan_indices::table_position;
 use crate::text_plan::owned_literal;
 use crate::type_parameters::substitute;
 
@@ -93,7 +94,7 @@ fn receiver_type(
         let output = scalar_place(builder, place, span)?;
         let result = place_type(&builder.locals, &output);
         if let PlanType::Model(owner, _) = &result {
-            let declaration = &builder.nominals()[*owner as usize];
+            let declaration = &builder.nominals()[table_position(*owner)];
             if declaration.type_parameter_count != 0
                 && nominal_carrier_key(&declaration.canonical).as_deref() == Some(name.to_string().as_str())
             {
@@ -122,7 +123,7 @@ fn default_value(
     let PlanType::Model(owner, _) = ty else {
         return Err("unsupported Body IR derived Default receiver".into());
     };
-    if !builder.nominals()[*owner as usize]
+    if !builder.nominals()[table_position(*owner)]
         .derives
         .iter()
         .any(|derive| derive == "Default")
@@ -147,7 +148,7 @@ fn default_fields(
     owner: i64,
     span: &SourceSpan,
 ) -> Result<Vec<Operand>, String> {
-    let declaration = builder.nominals()[owner as usize].clone();
+    let declaration = builder.nominals()[table_position(owner)].clone();
     let mut operands = Vec::with_capacity(declaration.fields.len());
     for (slot, field_type) in declaration
         .field_types

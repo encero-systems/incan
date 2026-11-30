@@ -17,6 +17,7 @@ use incan_mir_plan_native::{
 };
 use incan_semantics_core::semantic_digest::semantic_digest;
 
+use crate::plan_indices::plan_index;
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, SettledModule, admitted_plan_page, module_page, publish_settled_module_note,
 };
@@ -529,7 +530,7 @@ fn plan_position(plan: &Plan, base: usize, kind: NominalKind, index: i64, name: 
     if kind != NominalKind::Enum || !is_carrier_index(index) {
         return Ok(index);
     }
-    let position = base as i64 + carrier_position(index);
+    let position = plan_index(base) + carrier_position(index);
     let declared = usize::try_from(position).ok().and_then(|at| plan.enums.get(at));
     if declared.is_some_and(|declaration| name.is_empty() || declaration.name == name) {
         return Ok(position);

@@ -26,6 +26,7 @@ use crate::models::model_type;
 use crate::numerics::{integer_carrier, numeric_carrier, numeric_name};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
+use crate::plan_indices::table_position;
 use crate::static_storage::computed_static_type;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 
@@ -158,7 +159,7 @@ pub fn lower_sequence_builtin(
 fn require_sort_order(builder: &Builder, element: &PlanType) -> Result<(), String> {
     match element {
         PlanType::Model(owner, _) => {
-            let owner = *owner as usize;
+            let owner = table_position(*owner);
             let ordered = owner < builder.nominals().len()
                 && (builder.nominals()[owner].derives.iter().any(|name| name == "Ord")
                     || builder.program.comparison_functions[owner].len() == 5);

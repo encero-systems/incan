@@ -26,6 +26,7 @@ use crate::list_values::{checked_list_argument, has_slice_projection, list_borro
 use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::plan_index;
 use crate::static_storage::read_static;
 use crate::strings::{emit_text_helper, text_helper_arity};
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -184,7 +185,7 @@ pub fn lower_text_helper(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if arguments.len() as i64 != text_helper_arity(name) {
+    if plan_index(arguments.len()) != text_helper_arity(name) {
         return Err("invalid Body IR string helper arity".into());
     }
     let incoming = builder.owned.clone();

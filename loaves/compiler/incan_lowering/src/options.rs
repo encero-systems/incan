@@ -35,6 +35,7 @@ use crate::lists::taking_iterator_locals;
 use crate::native_type_identity::{ConstructorIndex, native_owner};
 use crate::nominal_frames::{closed_arguments, closed_type, declaration_storage};
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::{plan_index, table_position};
 use crate::program_entries::frame_label;
 use crate::text_plan::clone_text;
 use crate::trace_channel::{emit, tracing_products};
@@ -411,7 +412,7 @@ impl<'a> CarrierPass<'a> {
                 if let Operand::Place(read) = iterator
                     && let Some(local) = read.place.local_id()
                 {
-                    let index = local.index() as i64 + 1;
+                    let index = i64::from(local.0) + 1;
                     if taking.contains(&index) {
                         let Some(item) = destination.local_id() else {
                             return Err("unsupported Body IR consuming iteration global item".into());
@@ -893,9 +894,9 @@ pub fn variant_condition(builder: &mut Builder, source: &Place, slot: i64, span:
 /// Require a retained concrete Result carrier before reading its variant payload layout.
 pub fn result_layout(builder: &Builder, ty: &PlanType) -> Result<(i64, EnumDeclaration), String> {
     if let PlanType::Enum(owner, _) = ty
-        && *owner >= builder.enums().len() as i64
+        && *owner >= plan_index(builder.enums().len())
     {
-        let declaration = &builder.intrinsics[carrier_position(*owner) as usize];
+        let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
         if declaration.carrier == Carrier::Result {
             return Ok((*owner, declaration.clone()));
         }
@@ -967,9 +968,12 @@ pub fn propagate_result(
 /// Resolve only a retained standard carrier, keeping source enums on their existing canonical path.
 pub fn carrier_layout(builder: &Builder, ty: &PlanType) -> Result<(i64, EnumDeclaration), String> {
     if let PlanType::Enum(owner, _) = ty
-        && *owner >= builder.enums().len() as i64
+        && *owner >= plan_index(builder.enums().len())
     {
-        return Ok((*owner, builder.intrinsics[carrier_position(*owner) as usize].clone()));
+        return Ok((
+            *owner,
+            builder.intrinsics[table_position(carrier_position(*owner))].clone(),
+        ));
     }
     Err("unsupported Body IR intrinsic carrier receiver".into())
 }
@@ -1071,7 +1075,7 @@ fn lower_carrier_unwrap(
     target: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let payload_type = declaration.variants[present as usize].fields[0].clone();
+    let payload_type = declaration.variants[table_position(present)].fields[0].clone();
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let incoming = builder.owned.clone();
@@ -1083,7 +1087,7 @@ fn lower_carrier_unwrap(
     if declaration.carrier == Carrier::Option {
         unwrap_failure(builder, "unwrap_none", Vec::new(), Vec::new(), unit, span);
     } else {
-        let error_type = declaration.variants[(1 - present) as usize].fields[0].clone();
+        let error_type = declaration.variants[table_position(1 - present)].fields[0].clone();
         let error_place = carrier_payload_place(&source, 1 - present, error_type.clone(), span)?;
         let error = carrier_payload_value(builder, error_place, span)?;
         unwrap_failure(builder, "unwrap_err", vec![error_type], vec![error], unit, span);
@@ -1138,7 +1142,7 @@ fn lower_carrier_default(
     fallback: PlanOperand,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let payload_type = declaration.variants[present as usize].fields[0].clone();
+    let payload_type = declaration.variants[table_position(present)].fields[0].clone();
     let selected = builder.new_block(span);
     let missing = builder.new_block(span);
     let join = builder.new_block(span);

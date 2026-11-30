@@ -29,6 +29,7 @@ use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
 use crate::nominal_instances::{instance_arguments, template_base};
 use crate::operand_borrows::lower_display_str;
+use crate::plan_indices::table_position;
 use crate::sdk_generic_callables::{sdk_callable_type, sdk_callable_type_arguments, sdk_owned_callable_bindings};
 use crate::shared_callables::shared_sdk_operands;
 use crate::type_parameters::substitute;
@@ -281,7 +282,7 @@ fn library_receiver_arguments(builder: &Builder, receiver: &Place, names: &[Stri
         PlanType::ModelRef(index, _) | PlanType::ModelMutRef(index, _) => index,
         _ => return Err("the standard library method receiver type arguments are unsupported".into()),
     };
-    let declaration = &builder.nominals()[owner as usize];
+    let declaration = &builder.nominals()[table_position(owner)];
     let arguments = instance_arguments(declaration)?;
     if names.len() == 1 && names[0] == "Self" {
         if arguments.is_empty() {

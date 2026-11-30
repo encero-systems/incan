@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::Operand as SourceOperand;
 
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, place_type, read_place, temporary, terminate_call};
+use crate::plan_indices::table_position;
 
 /// Borrow a whole source enum through its retained Serialize derive; propagated raw-value refusals remain upstream.
 pub fn serialize_enum_operand(
@@ -25,14 +26,10 @@ pub fn serialize_enum_operand(
     let PlanType::Enum(owner, name) = place_type(&builder.locals, &source) else {
         return Ok(false);
     };
-    if owner < 0 || owner as usize >= builder.enums().len() {
+    let Some(declaration) = builder.enums().get(table_position(owner)) else {
         return Ok(false);
-    }
-    if !builder.enums()[owner as usize]
-        .derives
-        .iter()
-        .any(|derive| derive == "serde::Serialize")
-    {
+    };
+    if !declaration.derives.iter().any(|derive| derive == "serde::Serialize") {
         return Err("unsupported Body IR enum JSON serialization without serde::Serialize".into());
     }
     let reference_type = PlanType::EnumRef(owner, name.clone());

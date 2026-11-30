@@ -6,6 +6,7 @@ use incan_semantics_core::body_ir::{ArgumentBinding, ArgumentElement, Body, Boun
 
 use crate::frame::Builder;
 use crate::layout_types::native_source_type;
+use crate::plan_indices::{plan_index, table_position};
 
 /// Select storage from retained generic parameters and evaluated closure facts; method bindings exclude their receiver
 /// slot.
@@ -75,7 +76,7 @@ fn owned_slots_for_bindings(
                     {
                         return Err("unsupported Body IR generic callable signature mismatch".into());
                     }
-                    owned.push(slot as i64);
+                    owned.push(plan_index(slot));
                 }
                 Some(PlanType::ClosureRef(_)) => {
                     return Err("unsupported Body IR borrowed generic callable storage".into());
@@ -91,9 +92,9 @@ fn owned_slots_for_bindings(
 /// Refuse one generic type variable used at incompatible callable ABIs or an unevaluated default.
 fn validate_uniform_storage(original: &Body, owned: &[i64]) -> Result<(), String> {
     for owner in owned {
-        let owner_type = &original.params[*owner as usize].ty;
+        let owner_type = &original.params[table_position(*owner)].ty;
         for (slot, parameter) in original.params.iter().enumerate() {
-            if parameter.ty == *owner_type && !owned.contains(&(slot as i64)) {
+            if parameter.ty == *owner_type && !owned.contains(&plan_index(slot)) {
                 return Err("unsupported Body IR mixed generic callable storage or default".into());
             }
         }
@@ -110,9 +111,5 @@ pub fn argument_storage(builder: &Builder, argument: &ArgumentElement) -> Option
         return None;
     }
     let local = read.place.local_id()?;
-    Some(
-        builder.locals[(local.index() as i64 + builder.local_offset + 1) as usize]
-            .ty
-            .clone(),
-    )
+    Some(builder.locals[table_position(builder.plan_local(local))].ty.clone())
 }

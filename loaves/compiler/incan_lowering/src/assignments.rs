@@ -45,6 +45,7 @@ use crate::numerics::{integer_carrier, numeric_carrier, numeric_zero, sized_nume
 use crate::operators::scalar_rvalue;
 use crate::options::replace_owned_destination;
 use crate::owned_lists::initialize_owned_list_iterator;
+use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{
     frozen_operand, lower_none_assignment, lower_option_construction, lower_result_construction,
     retained_reference_value,
@@ -73,7 +74,7 @@ pub fn lower_assignment(
             return element_assignment(module, builder, destination, value, span);
         }
         let base = list_base_place(builder, destination, span)?;
-        let ty = builder.locals[base.local as usize].ty.clone();
+        let ty = builder.locals[table_position(base.local)].ty.clone();
         if is_collection(&ty) {
             return dictionary_index_assignment(builder, destination, value, span);
         }
@@ -118,7 +119,7 @@ pub fn assignment_place(builder: &mut Builder, destination: &SourcePlace, span: 
     if destination.projection.is_empty()
         && let Some(local) = destination.local_id()
     {
-        let index = local.index() as i64 + 1 + builder.local_offset;
+        let index = builder.plan_local(local);
         if builder.reference_values.contains(&index) {
             return Ok(plan_place(index, span));
         }
@@ -137,7 +138,7 @@ pub fn lower_local_assignment(
     // Replace the borrowed value through its checked projection, never the reference slot itself.
     // A reborrow (`&mut *x`) binds the reference slot itself; any other value replaces what it borrows.
     let reborrow = matches!(value, Rvalue::Use(SourceOperand::Place(read)) if read.fact == OwnershipFact::MutBorrow);
-    if builder.locals[target.local as usize].ty == PlanType::StringMutRef
+    if builder.locals[table_position(target.local)].ty == PlanType::StringMutRef
         && target.projection != Projection::Deref(PlanType::String)
         && !reborrow
     {
@@ -182,7 +183,7 @@ pub fn lower_local_assignment(
                     PlanType::NativeClosure(signature, send, sync) => {
                         let local = target.local;
                         move_closure(builder, target, callable, signature.clone(), false, span, false)?;
-                        builder.locals[local as usize].ty = PlanType::NativeClosure(signature, send, sync);
+                        builder.locals[table_position(local)].ty = PlanType::NativeClosure(signature, send, sync);
                         Ok(())
                     }
                     PlanType::Closure(signature) => {
@@ -211,7 +212,7 @@ fn assign_stored_value(
     value: &Rvalue,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    match &builder.locals[target.local as usize].ty {
+    match &builder.locals[table_position(target.local)].ty {
         PlanType::ListIntoIter(..) => {
             let Rvalue::Use(SourceOperand::Place(read)) = value else {
                 return Err("unsupported Body IR consuming iterator initialization".into());
@@ -375,7 +376,7 @@ fn in_place_iteration_binding(
     }
     // RFC 164: an exclusive borrow bound to one a list stores reborrows what the stored borrow names.
     if let Some(reference) = crate::element_borrows::reborrow_stored_element(builder, &read.place, span)? {
-        builder.locals[destination.local as usize].ty = place_type(&builder.locals, &reference);
+        builder.locals[table_position(destination.local)].ty = place_type(&builder.locals, &reference);
         builder.emit(plan_assign(
             destination.clone(),
             RvalueKind::Use(read_place(reference, true, span)),
@@ -393,7 +394,7 @@ fn in_place_iteration_binding(
     };
     if is_list(&place_type(&builder.locals, &source)) {
         let reference = list_borrow(builder, source, true, span)?;
-        builder.locals[destination.local as usize].ty = value_type(builder, &reference)?;
+        builder.locals[table_position(destination.local)].ty = value_type(builder, &reference)?;
         builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
     } else {
         // An indexed element accessor returns a reference; pattern binding reborrows its retained value.
@@ -447,7 +448,7 @@ fn lower_checked_int_assignment(
     let RvalueKind::Binary(operator, left, right) = operation.clone() else {
         return Err("checked integer lowering expects a binary operation".into());
     };
-    let pair = builder.locals.len() as i64;
+    let pair = plan_index(builder.locals.len());
     let ty = place_type(&builder.locals, &target);
     let (pair_type, projection) = match sized_numeric(&ty) {
         Some(kind) => {
@@ -591,7 +592,7 @@ fn assign_function_item(
         register_callable_item(builder, read_place(held.clone(), false, span), &declaration_name, span)?;
         return assign_callable(builder, target, read_place(held, false, span), false, span);
     }
-    builder.locals[target.local as usize].ty = ty;
+    builder.locals[table_position(target.local)].ty = ty;
     let callee = function_item_callee(builder, &name, span);
     builder.emit(plan_assign(target.clone(), RvalueKind::FunctionItem(callee), span));
     register_callable_item(builder, read_place(target, false, span), &declaration_name, span)

@@ -17,6 +17,7 @@ use incan_mir_plan_native::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::plan_indices::recorded_length;
 use crate::plan_modules::AdmittedPage;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
@@ -92,7 +93,7 @@ impl RestoreInputs {
     pub(crate) fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         for text in [&self.frame, &self.file, &self.reads, &self.generation] {
-            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(recorded_length(text.len()).to_le_bytes());
             hasher.update(text.as_bytes());
         }
         hasher.update(self.line.to_le_bytes());
@@ -101,7 +102,7 @@ impl RestoreInputs {
             None => hasher.update([0]),
             Some(positions) => {
                 hasher.update([1]);
-                hasher.update((positions.len() as u64).to_le_bytes());
+                hasher.update(recorded_length(positions.len()).to_le_bytes());
                 for (node, column) in positions {
                     hasher.update(node.to_le_bytes());
                     hasher.update(column.to_le_bytes());
@@ -221,7 +222,7 @@ pub fn resident_page(
     read: impl FnOnce() -> Option<(AdmittedPage, u64)>,
 ) -> Option<Arc<ResidentPage>> {
     let mut hasher = Sha256::new();
-    hasher.update((module.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(module.len()).to_le_bytes());
     hasher.update(module.as_bytes());
     hasher.update([u8::from(inspect)]);
     hasher.update(content);
@@ -299,7 +300,7 @@ pub fn resident_placed(
         if placements.len() >= MAX_PLACEMENTS {
             placements.clear();
         }
-        placements.insert(key, (placed.clone(), encoded.len() as u64));
+        placements.insert(key, (placed.clone(), recorded_length(encoded.len())));
     }
     Ok((placed, false))
 }
@@ -339,14 +340,14 @@ pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
 /// The digest of everything a placement is a function of: the product bytes, each node position, the file and line.
 fn placement_key(encoded: &[u8], positions: &[(i64, i64)], file: &str, line: i64) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update((encoded.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(encoded.len()).to_le_bytes());
     hasher.update(encoded);
-    hasher.update((positions.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(positions.len()).to_le_bytes());
     for (node, column) in positions {
         hasher.update(node.to_le_bytes());
         hasher.update(column.to_le_bytes());
     }
-    hasher.update((file.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(file.len()).to_le_bytes());
     hasher.update(file.as_bytes());
     hasher.update(line.to_le_bytes());
     hasher.finalize().into()

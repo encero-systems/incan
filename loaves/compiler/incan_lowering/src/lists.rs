@@ -46,7 +46,7 @@ pub fn statement_iterator_locals(kind: &StatementKind) -> Vec<i64> {
                 && let Operand::Place(read) = iterator
                 && let Some(local) = read.place.local_id()
             {
-                result.push(local.index() as i64 + 1);
+                result.push(i64::from(local.0) + 1);
             }
         }
         StatementKind::Assign {
@@ -190,7 +190,7 @@ fn taking_statement_locals(kind: &StatementKind, iterators: &[i64]) -> Vec<i64> 
                 if read.fact == OwnershipFact::Move
                     && let Some(local) = place.local_id()
                 {
-                    let index = local.index() as i64 + 1;
+                    let index = i64::from(local.0) + 1;
                     if iterators.contains(&index) {
                         result.push(index);
                     }

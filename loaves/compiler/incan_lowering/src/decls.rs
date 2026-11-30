@@ -22,6 +22,7 @@ use crate::native_arguments::native_argument_names;
 use crate::native_traits::native_trait_adoptions;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
+use crate::plan_indices::plan_index;
 use crate::reflection_carriers::is_field_metadata_carrier;
 use crate::stored_types::stored_type;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
@@ -219,7 +220,7 @@ fn lower_model_declaration(
     model.string_conversion_root = string_conversion_root;
     model.string_conversion_trait = string_conversion_trait;
     model.native_trait_adoptions = native_trait_adoptions(module, owner)?;
-    model.unavailable_native_fields = unavailable_fields.iter().map(|slot| *slot as i64).collect();
+    model.unavailable_native_fields = unavailable_fields.iter().map(|slot| plan_index(*slot)).collect();
     Ok(model)
 }
 
@@ -540,7 +541,7 @@ fn planned_field_metadata(
                 record_canonical: field.record_canonical,
                 renamed_from: field.renamed_from.clone(),
                 renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                position: field.position as i64,
+                position: plan_index(field.position),
                 default_is_empty: field.default_is_empty,
                 stored_type: declaration
                     .field_types

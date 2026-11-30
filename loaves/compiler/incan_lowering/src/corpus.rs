@@ -21,6 +21,8 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use serde::{Deserialize, Serialize};
 
+use crate::plan_indices::plan_index;
+
 /// The serde-skipped facts of one Body.
 #[derive(Serialize, Deserialize, Default)]
 pub struct BodyExtras {
@@ -485,7 +487,7 @@ fn placeholder_references(identities: &[ProductNominal]) -> Vec<NominalReference
         .enumerate()
         .map(|(index, nominal)| NominalReference {
             kind: nominal.kind.clone(),
-            index: index as i64,
+            index: plan_index(index),
             name: String::new(),
         })
         .collect()

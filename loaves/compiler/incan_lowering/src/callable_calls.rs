@@ -28,6 +28,7 @@ use crate::list_methods::call_destination;
 use crate::method_calls::{nominal_owner, owner_callable_identity};
 use crate::model_values::{is_json_deserialize_method, lower_model_from_json};
 use crate::models::model_type;
+use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
@@ -47,10 +48,10 @@ pub fn carrier_callable_operand(
     let PlanType::Enum(owner, _) = target else {
         return Ok(value);
     };
-    if *owner < builder.enums().len() as i64 {
+    if *owner < plan_index(builder.enums().len()) {
         return Ok(value);
     }
-    let declaration = &builder.intrinsics[carrier_position(*owner) as usize];
+    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     let source = value_type(builder, &value)?;
     if declaration.carrier != Carrier::Declared || !callable_copy_type(&source) {
         return Ok(value);
@@ -319,7 +320,7 @@ pub fn lower_callable_result(
         if output.projection != incan_mir_plan_native::Projection::Whole {
             return Err("unsupported Body IR projected closure result".into());
         }
-        builder.locals[output.local as usize].ty = result_type.clone();
+        builder.locals[table_position(output.local)].ty = result_type.clone();
         owned_closure = true;
     }
     if result_type == PlanType::String

@@ -39,6 +39,7 @@ use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::model_lists::prefix_place;
 use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_helper};
 use crate::options::none_operand;
+use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::static_storage::{persist_static_value, read_static};
 
@@ -168,7 +169,7 @@ pub fn lower_list_iter(
     let element = list_element(&leaf, depth);
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
-    if builder.locals[output.local as usize].ty != result {
+    if builder.locals[table_position(output.local)].ty != result {
         return Err("unsupported Body IR list iter destination".into());
     }
     drop_owned(builder, output.local, span);
@@ -615,7 +616,7 @@ fn indexes_nested_list(builder: &Builder, arguments: &[ArgumentElement]) -> bool
     let Some(local) = read.place.local_id() else {
         return false;
     };
-    let slot = (local.index() as i64 + 1 + builder.local_offset) as usize;
+    let slot = table_position(builder.plan_local(local));
     matches!(list_shape(&builder.locals[slot].ty), Some((_, depth)) if depth > 1)
 }
 
@@ -704,7 +705,7 @@ pub fn lower_list_helper(
 fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
     match leaf {
         ListLeaf::Model(owner, _) => {
-            let declaration = &builder.nominals()[*owner as usize];
+            let declaration = &builder.nominals()[table_position(*owner)];
             if library_item(declaration).is_empty() && !declaration.derives.iter().any(|name| name == "PartialEq") {
                 return Err("unsupported Body IR list membership nominal equality".into());
             }

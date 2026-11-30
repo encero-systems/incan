@@ -61,7 +61,7 @@ pub fn extend_constructor_index(constructors: &mut ConstructorIndex, declaration
             constructors
                 .generic_arities
                 .entry(base)
-                .or_insert(declaration.type_parameter_count as usize);
+                .or_insert(declaration.type_parameter_count);
         }
         constructors
             .named

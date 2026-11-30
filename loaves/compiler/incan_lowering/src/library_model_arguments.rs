@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, NominalDeclaration};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::{NominalInstance, nominal_symbol};
+use crate::plan_indices::plan_index;
 
 /// Select the retained template of a local closed carrier, so its storage aliases the ADT published by this Loaf.
 pub fn local_generic_item(declaration: &NominalDeclaration, instances: &[NominalInstance]) -> Result<String, String> {
@@ -145,7 +146,7 @@ fn stored_argument_type(
     ty: PlanType,
 ) -> Result<PlanType, String> {
     for (slot, field) in template.field_types.iter().enumerate() {
-        if !declaration.owns_callable_field(slot as i64) {
+        if !declaration.owns_callable_field(plan_index(slot)) {
             continue;
         }
         match field {

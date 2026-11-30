@@ -37,6 +37,7 @@ use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
 use crate::operand_borrows::{borrow_str_operand, borrow_text_operand, lower_text_helper};
 use crate::operators::{operand_type, scalar_operator_operand};
 use crate::options::carrier_layout;
+use crate::plan_indices::table_position;
 use crate::ranges::builtin_range_bounds;
 use crate::sequence_builtins::{
     argument_type, lower_join_helper, lower_list_concat, lower_list_repeat, lower_sequence_builtin, lower_split_helper,
@@ -419,7 +420,7 @@ pub fn clone_enum_reference(
     let mut callee = CalleeKind::CloneEnum(index, name.to_string());
     let native = builder
         .enums()
-        .get(index as usize)
+        .get(table_position(index))
         .is_some_and(|declaration| !library_enum_item(declaration).is_empty());
     if index >= 0 && native {
         let owned = PlanType::Enum(index, name.to_string());
@@ -694,7 +695,7 @@ fn lower_zip_builtin(
         return Err("unsupported Body IR zip arity".into());
     }
     let output = call_destination(builder, destination, PlanType::Unit, span)?;
-    let checked = builder.locals[output.local as usize].ty.clone();
+    let checked = builder.locals[table_position(output.local)].ty.clone();
     // The frame lays out zip over two iterators as a generator of pairs, which draws from both lazily.
     if generator_shape(&checked).is_some() {
         let first = argument_value(builder, arguments, 0, span)?;
@@ -860,7 +861,7 @@ fn lower_range_builtin(
         return Err("unsupported Body IR builtin range destination type".into());
     }
     let result = PlanType::Generator(ListLeaf::Int, 0);
-    builder.locals[output.local as usize].ty = result.clone();
+    builder.locals[table_position(output.local)].ty = result.clone();
     let local = output.local;
     external_call(
         builder,

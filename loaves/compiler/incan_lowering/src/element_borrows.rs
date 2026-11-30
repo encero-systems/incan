@@ -26,6 +26,7 @@ use crate::lists::{is_exclusive_borrow, is_list, list_element, require_list_shap
 use crate::model_lists::{prefix_place, structural_prefix};
 use crate::models::field_steps;
 use crate::operand_borrows::list_slice_view;
+use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::is_tuple_type;
 
 /// Reach a checked shared list element loan without copying its owner or requiring Clone.
@@ -118,7 +119,7 @@ pub fn element_method_owner(builder: &Builder, argument: &ArgumentElement) -> Re
     }
     match element_place_type(builder, &read.place)? {
         PlanType::Model(owner, name) => return Ok(Some(PlanType::Model(owner, name))),
-        PlanType::Enum(owner, name) if owner < builder.enums().len() as i64 => {
+        PlanType::Enum(owner, name) if owner < plan_index(builder.enums().len()) => {
             return Ok(Some(PlanType::Enum(owner, name)));
         }
         _ => {}
@@ -336,7 +337,7 @@ fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, Strin
     let Some(local) = source.local_id() else {
         return Err("unsupported Body IR mutable borrow of a static element".into());
     };
-    let root = &builder.locals[(local.index() as i64 + 1 + builder.local_offset) as usize].ty;
+    let root = &builder.locals[table_position(builder.plan_local(local))].ty;
     if is_list(root) || is_collection(root) {
         return Ok(0);
     }
@@ -356,7 +357,7 @@ fn element_start(builder: &Builder, source: &SourcePlace) -> Result<usize, Strin
 /// Map the place's frame local; static storage is a snapshot, so a borrow of it could never change the static.
 fn local_root(builder: &Builder, source: &SourcePlace, span: &SourceSpan) -> Result<Place, String> {
     match source.local_id() {
-        Some(local) => Ok(plan_place(local.index() as i64 + 1 + builder.local_offset, span)),
+        Some(local) => Ok(plan_place(builder.plan_local(local), span)),
         None => Err("unsupported Body IR mutable borrow of a static element".into()),
     }
 }
@@ -438,7 +439,7 @@ fn dereferenced(builder: &Builder, place: Place) -> Place {
     if place.projection != Projection::Whole {
         return place;
     }
-    let referent = match &builder.locals[place.local as usize].ty {
+    let referent = match &builder.locals[table_position(place.local)].ty {
         PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
         PlanType::TupleMutRef(elements) => PlanType::Tuple(elements.clone()),
         _ => return place,

@@ -18,6 +18,7 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
+use crate::plan_indices::plan_index;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
     index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
@@ -216,7 +217,7 @@ pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Resul
         function: event.function.to_owned(),
         product: encoded,
         reused,
-        runtime_requirements: event.runtime as i64,
+        runtime_requirements: plan_index(event.runtime),
         references: event.references.iter().map(event_reference).collect(),
         positions: event_nodes(event.positions),
         ..LoweringEvent::default()

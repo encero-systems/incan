@@ -21,6 +21,7 @@ use crate::model_values::{debug_model_operand, display_model_operand};
 use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
+use crate::plan_indices::{plan_index, table_position};
 use crate::text_plan::{
     clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
 };
@@ -105,7 +106,7 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
     if let PlanType::Enum(owner, _) = &ty {
         let declared_debug = builder
             .enums()
-            .get(*owner as usize)
+            .get(table_position(*owner))
             .is_some_and(|declaration| declaration.derives.iter().any(|derive| derive == "Debug"));
         if native_enum_owner(builder, *owner) || declared_debug {
             return debug_plan_operand(builder, operand, span);
@@ -192,8 +193,8 @@ fn display_value_operand(
                 return display_validation_error(builder, place, span);
             }
             PlanType::Enum(owner, _) => {
-                if *owner >= builder.enums().len() as i64
-                    && builder.intrinsics[carrier_position(*owner) as usize].carrier != Carrier::Declared
+                if *owner >= plan_index(builder.enums().len())
+                    && builder.intrinsics[table_position(carrier_position(*owner))].carrier != Carrier::Declared
                 {
                     let result = format_carrier(builder, place.clone(), span)?;
                     if read.fact == OwnershipFact::Move {
@@ -201,9 +202,8 @@ fn display_value_operand(
                     }
                     return Ok(result);
                 }
-                let value_enum = value_enum_owner(builder, *owner);
-                if value_enum >= 0 {
-                    return display_value_enum(builder, value_enum as usize, place, span);
+                if let Ok(value_enum) = usize::try_from(value_enum_owner(builder, *owner)) {
+                    return display_value_enum(builder, value_enum, place, span);
                 }
             }
             _ => {}
@@ -232,14 +232,14 @@ fn literal_text(value: &SourceConstant) -> Option<&str> {
 
 /// Find the value enum whose retained layout is source enum `index`, or -1 for any other enum.
 fn value_enum_owner(builder: &Builder, index: i64) -> i64 {
-    let Some(declaration) = builder.enums().get(index as usize) else {
+    let Some(declaration) = builder.enums().get(table_position(index)) else {
         return -1;
     };
     builder
         .value_enums()
         .iter()
         .position(|value_enum| declaration.canonical == value_enum.canonical)
-        .map_or(-1, |owner| owner as i64)
+        .map_or(-1, plan_index)
 }
 
 /// Display a value enum as its raw value, as legacy's Display does: the text itself, or the integer's digits.

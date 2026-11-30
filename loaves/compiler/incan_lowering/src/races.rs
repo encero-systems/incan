@@ -12,6 +12,7 @@ use crate::closure_lifting::{adopt_lifted, bind_closure_input, lifted_frame, syn
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::generator_expressions::step_pointer;
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::table_position;
 use crate::statements::{finish_return, lower_statement, return_operand, source_future_place};
 
 /// Run two owned native futures through the SDK's source-order race with planned winner callbacks.
@@ -35,8 +36,8 @@ pub fn lower_native_race(
     let mut callbacks: Vec<Operand> = Vec::with_capacity(2);
     for arm in arms {
         futures.push(source_future_place(builder, &arm.awaitable, span)?);
-        let binding = arm.binding.index() as i64 + 1 + builder.local_offset;
-        let input = builder.locals[binding as usize].ty.clone();
+        let binding = builder.plan_local(arm.binding);
+        let input = builder.locals[table_position(binding)].ty.clone();
         inputs.push(input.clone());
         callbacks.push(race_callback(module, builder, arm, input, &ty, span)?);
     }
@@ -87,8 +88,8 @@ fn race_callback(
 ) -> Result<Operand, String> {
     let name = format!("__incan_race_callback_{}_{}", builder.name, builder.synthesized.len());
     let mut lifted = lifted_frame(builder, &name, std::slice::from_ref(&input), result.clone(), span);
-    let binding = arm.binding.index() as i64 + 2;
-    let root = arm.body.scope.0 as i64;
+    let binding = i64::from(arm.binding.0) + 2;
+    let root = i64::from(arm.body.scope.0);
     let mut forbidden = Vec::new();
     for (local, scope) in &lifted.scoped_locals {
         if *local != binding && !scope_within(&lifted, *scope, root) {

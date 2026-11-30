@@ -122,6 +122,7 @@ mod pair_generators;
 mod parallel_ranges;
 mod partial_callables;
 mod patterns;
+mod plan_indices;
 mod plan_modules;
 mod plan_product_inputs;
 mod primitive_traits;

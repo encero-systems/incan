@@ -36,6 +36,7 @@ use crate::lists::require_list_shape;
 use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::{borrow_text_operand, lower_text_helper};
 use crate::options::{assign_carrier, carrier_layout, replace_owned_destination};
+use crate::plan_indices::table_position;
 use crate::resize::emit_resize;
 use crate::sequence_builtins::{argument_type, text_argument};
 use crate::strings::{emit_text_helper, text_method};
@@ -443,7 +444,7 @@ fn validate_decode_carrier(builder: &Builder, result: &PlanType) -> Result<(), S
     match error {
         PlanType::ValidationError => Ok(()),
         PlanType::Model(owner, _)
-            if builder.nominals()[*owner as usize].native_item
+            if builder.nominals()[table_position(*owner)].native_item
                 == "incan_std_primitives::validation::ValidationError" =>
         {
             Ok(())

@@ -135,7 +135,7 @@ fn reads_pair_slot(value: &Rvalue, pairs: &[i64]) -> bool {
                 return false;
             }
             match read.place.local_id() {
-                Some(local) => pairs.contains(&(local.index() as i64 + 1)),
+                Some(local) => pairs.contains(&(i64::from(local.0) + 1)),
                 None => false,
             }
         }
@@ -149,7 +149,7 @@ fn add_slot(place: &Place, pairs: &mut Vec<i64>) {
         return;
     }
     if let Some(local) = place.local_id() {
-        let slot = local.index() as i64 + 1;
+        let slot = i64::from(local.0) + 1;
         if !pairs.contains(&slot) {
             pairs.push(slot);
         }

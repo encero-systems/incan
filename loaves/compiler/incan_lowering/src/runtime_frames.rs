@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{BodyIrModule, NominalDeclaration};
 
 use crate::frame::read_place;
 use crate::layout_types::{native_alias_boundary, shared_receiver_type};
+use crate::plan_indices::plan_index;
 
 /// Forward a runtime call: 1. Retain its inputs. 2. Adapt declared storage. 3. Clean up borrowed owners.
 ///
@@ -53,14 +54,14 @@ pub fn runtime_frame_adapter(
     let mut operands: Vec<Operand> = Vec::new();
     let mut owners: Vec<Place> = Vec::new();
     for (index, expected) in parameters.iter().enumerate() {
-        let source = plan_place(index as i64 + 1, span);
+        let source = plan_place(plan_index(index) + 1, span);
         let actual = &external.parameters[index];
         if actual == expected {
             operands.push(read_place(source, true, span));
             continue;
         }
         if native_alias_boundary(nominals, actual, expected) {
-            let alias = plan_place(locals.len() as i64, span);
+            let alias = plan_place(plan_index(locals.len()), span);
             locals.push(Local {
                 ty: expected.clone(),
                 span: span.clone(),
@@ -92,13 +93,13 @@ pub fn runtime_frame_adapter(
                 external.path
             ));
         }
-        output = plan_place(locals.len() as i64, span);
+        output = plan_place(plan_index(locals.len()), span);
         locals.push(Local {
             ty: result.clone(),
             span: span.clone(),
         });
         let cleanup = normal;
-        normal = blocks.len() as i64;
+        normal = plan_index(blocks.len());
         let aliased = RvalueKind::NativeAlias(
             read_place(output.clone(), true, span),
             result.clone(),
@@ -151,7 +152,7 @@ fn lend_runtime_argument(
             external.path
         ));
     }
-    let reference = plan_place(locals.len() as i64, span);
+    let reference = plan_place(plan_index(locals.len()), span);
     locals.push(Local {
         ty: borrowed.clone(),
         span: span.clone(),
@@ -159,7 +160,7 @@ fn lend_runtime_argument(
     statements.push(plan_assign(reference.clone(), RvalueKind::Borrow(source.clone()), span));
     let mut argument = reference.clone();
     if borrowed != *expected {
-        argument = plan_place(locals.len() as i64, span);
+        argument = plan_place(plan_index(locals.len()), span);
         locals.push(Local {
             ty: expected.clone(),
             span: span.clone(),
@@ -172,10 +173,10 @@ fn lend_runtime_argument(
 
 /// Release only the owners borrowed by the forwarder; transferred arguments belong to the target frame.
 fn owner_cleanup(blocks: &mut Vec<BasicBlock>, owners: &[Place], unwinding: bool, span: &SourceSpan) -> i64 {
-    let first = blocks.len() as i64;
+    let first = plan_index(blocks.len());
     for owner in owners.iter().rev() {
         let unwind = if unwinding { Unwind::Terminate } else { Unwind::Continue };
-        let next = blocks.len() as i64 + 1;
+        let next = plan_index(blocks.len()) + 1;
         let mut block = plan_block(Vec::new(), TerminatorKind::Drop(owner.clone(), next, unwind), span);
         block.cleanup = unwinding;
         blocks.push(block);

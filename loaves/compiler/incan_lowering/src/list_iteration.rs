@@ -32,6 +32,7 @@ use crate::lists::{
 use crate::models::field_step_type;
 use crate::operand_borrows::borrow_text_operand;
 use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
+use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::statements::{drop_loop_owners, is_nominal_type};
 use crate::static_storage::computed_static_root;
@@ -75,7 +76,7 @@ pub fn inherit_borrowed_item(builder: &mut Builder, target: &Place, value: &Rval
         return;
     }
     if let Some(local) = read.place.local_id() {
-        let root = local.index() as i64 + 1 + builder.local_offset;
+        let root = builder.plan_local(local);
         if builder.borrowed_items.contains(&root) {
             borrow_iteration_item(builder, target.local);
         }
@@ -96,7 +97,7 @@ pub fn initialize_text_iterator(
     };
     let reference = borrow_text_operand(builder, operand, span)?;
     let items = PlanType::List(ListLeaf::Str, 1);
-    builder.locals[target.local as usize].ty = items.clone();
+    builder.locals[table_position(target.local)].ty = items.clone();
     let local = target.local;
     external_call(
         builder,
@@ -634,7 +635,7 @@ fn in_place_item(
     let Some(reference_type) = exclusive_reference(&element) else {
         return Err("unsupported Body IR in-place iteration over tuple or scalar elements".into());
     };
-    builder.locals[item.local as usize].ty = reference_type.clone();
+    builder.locals[table_position(item.local)].ty = reference_type.clone();
     if !builder.in_place_items.contains(&item.local) {
         builder.in_place_items.push(item.local);
     }
@@ -696,7 +697,7 @@ pub fn iterator_assignment(
     }
     let reference = list_borrow(builder, root, exclusive, span)?;
     if exclusive {
-        builder.locals[destination.local as usize].ty = value_type(builder, &reference)?;
+        builder.locals[table_position(destination.local)].ty = value_type(builder, &reference)?;
     }
     builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
     initialize_list_iterator(builder, &destination, value, span);
@@ -737,9 +738,7 @@ pub fn list_root_place(builder: &mut Builder, value: &SourcePlace, span: &Source
     let Some(local) = value.local_id() else {
         return Err("unsupported Body IR global list root projection".into());
     };
-    let mut ty = builder.locals[(local.index() as i64 + 1 + builder.local_offset) as usize]
-        .ty
-        .clone();
+    let mut ty = builder.locals[table_position(builder.plan_local(local))].ty.clone();
     // A receiver reference projects its model's fields.
     ty = match ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),

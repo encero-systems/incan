@@ -24,6 +24,7 @@ use crate::decls::static_slot;
 use crate::frame::{Builder, read_place, temporary, terminate_call};
 use crate::lists::list_element;
 use crate::models::field_path;
+use crate::plan_indices::plan_index;
 use crate::static_storage::{snapshot_owns, static_carrier};
 
 /// How a guarded accessor takes one field's value out of the borrowed static.
@@ -313,7 +314,7 @@ fn collection_accessor(
     let collection = if receiver.fields.is_empty() {
         plan_place(1, span)
     } else {
-        let borrowed = plan_place(locals.len() as i64, span);
+        let borrowed = plan_place(plan_index(locals.len()), span);
         locals.push(local(&reference, span));
         let field = Place {
             local: 1,
@@ -326,7 +327,7 @@ fn collection_accessor(
     let mut arguments = vec![read_place(collection, false, span)];
     for (index, input) in inputs.iter().enumerate() {
         arguments.push(read_place(
-            plan_place(index as i64 + 2, span),
+            plan_place(plan_index(index) + 2, span),
             snapshot_owns(input),
             span,
         ));
@@ -432,7 +433,7 @@ fn insert_accessor(
         parameters.push(parameter(&format!("__incan_argument_{index}"), input, span));
         locals.push(local(input, span));
         arguments.push(read_place(
-            plan_place(index as i64 + 2, span),
+            plan_place(plan_index(index) + 2, span),
             snapshot_owns(input),
             span,
         ));
