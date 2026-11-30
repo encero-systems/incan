@@ -661,10 +661,7 @@ pub def test_editable_dependency_signatures_use_the_captured_projection() -> Res
 
 
 pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[None, str]:
-    """
-    A body edit keeps the module header and sibling owner identities while changing exactly one owner digest; an edit to
-    comments, blank lines or documentation changes none.
-    """
+    """Only a body edit changes its owner digest. The header and sibling identities stay fixed."""
     original = "from std import env\n\ntype Count = int\n\nmodel Item:\n    value: Count\n\ndef first() -> int:\n    return 1\n\ndef second() -> int:\n    return 2\n"
     edited = original.replace("return 1", "return 3")
     before = project_source("package", "src/main.incn", original)?
@@ -703,7 +700,6 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     branches = "def result(first: bool, second: bool) -> int:\n    if first:\n        pass\n    else:\n        pass\n    if second:\n        return 1\n    else:\n        return 2\n"
     branch_projection = project_source("package", "src/branches.incn", branches)?
     assert [owner.key.facet for owner in branch_projection.owners] == ["result"]
-
     projected_bindings = project_source(
         "package",
         "src/bindings.incn",
@@ -756,7 +752,11 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     assert scope_member(before.census, scope_members("first\nfirst\n"), "first").text == "first\nfirst"
     for key in published.keys:
         assert get(published.snapshot, key).map_err((error) => error.message())? is not None
+    return verify_model_member_projections(published.snapshot)
 
+
+def verify_model_member_projections(graph: Snapshot) -> Result[None, str]:
+    """Check model member ownership and which edits invalidate the published default body."""
     default_source = "@derive(Eq)\npub model RecordKey:\n    \"\"\"One decorated record with independently witnessed fields.\"\"\"\n\n    pub context: str = \"base\"\n    pub other: int\n\n    pub def rendered(self) -> str:\n        return self.context\n"
     default_projection = project_source("package", "src/default.incn", default_source)?
     default_owner = projected_owner(default_projection, "default:model:RecordKey:context")?
@@ -821,7 +821,7 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
         Ok(_) => return Err("identity-less repeated field unexpectedly selected one declaration")
         Err(reason) =>
             assert reason == "compiled field body has no stable declaration identity: src/store.incn:pin", reason
-    projected_default = publish_source_projection(published.snapshot, default_projection)?
+    projected_default = publish_source_projection(graph, default_projection)?
     declaration = family_key("declaration", "model-record-key")
     declared_default = commit(
         put(begin(projected_default.snapshot), encode_record_key(declaration)?, b"record key declaration"),

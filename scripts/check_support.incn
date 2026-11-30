@@ -5,7 +5,7 @@ from rust::std::io import Write, stderr
 from rust::std::path import Path as RustPath
 from rust::std::process import Command
 from rust::std::string import String as RustString
-from std.fs import Path
+from std.fs import IoError, Path
 from std.regex import Regex
 
 
@@ -31,7 +31,17 @@ pub def repository_above(start: Path) -> Result[Path, str]:
 
 pub def read(path: Path) -> Result[str, str]:
     """Read a repository file as strict UTF-8."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return path.read_text("utf-8", "strict").map_err(filesystem_error)
+
+
+pub def filesystem_error(error: IoError) -> str:
+    """Keep the operation, path, and detail when reporting a filesystem failure."""
+    return error.message()
+
+
+pub def compile_pattern(pattern: str) -> Result[Regex, str]:
+    """Compile a checker pattern while retaining the standard regex diagnostic."""
+    return Regex(pattern).map_err((error) => error.message())
 
 
 pub def git(root: Path, arguments: list[str]) -> Result[str, str]:
@@ -58,8 +68,7 @@ pub def source_lines(source: str) -> Result[list[str], str]:
     """Split Python-compatible Unicode line boundaries without an artificial final empty line."""
     if source == "":
         return Ok([])
-    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")
-        .map_err((error) => error.message())?
+    separator = compile_pattern("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")?
     mut lines: list[str] = [line for line in separator.split(source)]
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         lines = lines[:-1]

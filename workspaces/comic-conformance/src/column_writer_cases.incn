@@ -21,16 +21,18 @@ from execute import RunReport
 from fixture_adapter import integer, logical_items, metadata, record_value
 
 
-pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> RunReport:
-    """Only accepted cases are writer inputs; all negative decoder cases remain unexecuted here."""
+pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> Result[RunReport, str]:
+    """Compare accepted column vectors and report malformed expected outcomes by case ID."""
     mut results: list[JsonValue] = []
     mut passed = 0
     mut failed = 0
     for example in corpus.cases:
         if not example.id.startswith("columns-"):
             continue
-        expected = example.document.get("expected")
-        if not is_accepted(expected):
+        status = field(example.document, "expected")
+            .and_then((value) => expected_status(value))
+            .map_err((error) => f"{example.id}: {error}")?
+        if status != ExpectedStatus.Accepted:
             continue
         mut result: dict[str, JsonValue] = {}
         result["id"] = JsonValue.string(example.id)
@@ -58,17 +60,7 @@ pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> RunReport:
     mut code: i32 = 0
     if failed != 0 or passed != 52:
         code = 1
-    return RunReport(document=JsonValue.object(report), exit_code=code)
-
-
-def is_accepted(expected: Option[JsonValue]) -> bool:
-    """Select an explicit accepted case; malformed expected data cannot masquerade as a success."""
-    match expected:
-        Some(value) =>
-            match expected_status(value):
-                Ok(status) => return status == ExpectedStatus.Accepted
-                Err(_) => return false
-        None => return false
+    return Ok(RunReport(document=JsonValue.object(report), exit_code=code))
 
 
 def check_writer(example: JsonValue, plans: JsonValue) -> Result[bool, str]:

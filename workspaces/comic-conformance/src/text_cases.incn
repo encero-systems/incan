@@ -5,7 +5,7 @@ from std.primitives.crumb import Budget
 from std.primitives.crumb.registrations import KindRegistration, PropertyGroupOrder
 from std.primitives.crumb.text_printer import print_comic
 from std.primitives.crumb.text_reader import read_comic
-from std.primitives.crumb.text_syntax import parse_type, type_spelling
+from std.primitives.crumb.text_syntax import type_spelling
 from std.primitives.crumb.text_tokens import TextTokenKind, tokenize
 from std.primitives.crumb.text_types import TextContext, TextDescription, TextDocument, TextRootValue
 from std.primitives.crumb.identity import member_identity
@@ -196,7 +196,7 @@ def corpus_field(value: JsonValue, mut budget: Budget) -> Result[FieldShape, str
 def corpus_type(spelling: str, mut budget: Budget) -> Result[TypeNode, str]:
     """Use the production type grammar for independent corpus type spellings."""
     mut tokens = tokenize(spelling, budget).map_err((error) => error.message())?
-    value = parse_type(tokens, budget).map_err((error) => error.message())?
+    value = tokens.parse_type(budget).map_err((error) => error.message())?
     if tokens.peek().map_err((error) => error.message())?.kind != TextTokenKind.End:
         return Err("trailing corpus type tokens")
     return Ok(value)

@@ -16,6 +16,7 @@ f = float("3.14")
 """
 
 def main() -> None:
+    """Convert between textual and numeric values and print the results."""
     num_str = "42"
     num = int(num_str)
     println(f"String '{num_str}' -> int {num}")

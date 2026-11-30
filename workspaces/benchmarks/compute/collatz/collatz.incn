@@ -2,6 +2,7 @@
 # Count total steps for all numbers 1 to N
 
 def collatz_steps(n: int) -> int:
+    """Count the Collatz steps from a positive integer to one."""
     mut count = 0
     mut num = n
     while num != 1:
@@ -13,6 +14,7 @@ def collatz_steps(n: int) -> int:
     return count
 
 def main() -> None:
+    """Print the total Collatz steps for the benchmark's input range."""
     limit = 1_000_000
     mut total_steps = 0
     

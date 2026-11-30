@@ -6,6 +6,7 @@ from scratch import scratch_directory
 
 
 pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
+    """Reuse unchanged typed observations and refresh them after damage, a filter change, or a source edit."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("project")
     make_directory(root)?

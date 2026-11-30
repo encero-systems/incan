@@ -12,6 +12,7 @@ const ELIGIBILITY: bytes = b"eligib\x00"
 
 
 def body_description() -> Description:
+    """Describe the kernel frame, digest, producer profile, and graph key used to verify its owner."""
     return model_description(BODY_FRAME, "incan.graph.executable-owner/2", [
         ModelField(identity=b"digest", name="frame_sha256", storage="binary"),
         ModelField(identity=b"frame_", name="kernel_frame", storage="binary"),
@@ -44,6 +45,7 @@ pub def read_body_frame(key: RecordKey, profile: str, encoded: bytes) -> Result[
 
 
 def eligibility_description() -> Description:
+    """Describe the selection key and optional reason to require full-source checking."""
     return model_description(ELIGIBILITY, "incan.graph.checking-eligibility/1", [
         ModelField(identity=b"key___", name="record_key", storage=KEY_TYPE),
         ModelField(identity=b"reason", name="full_source_reason", storage="option<string>"),
@@ -61,6 +63,7 @@ pub def encode_eligibility(key: RecordKey, reason: Option[str]) -> Result[bytes,
 
 
 pub def read_eligibility(key: RecordKey, encoded: bytes) -> Result[Option[str], str]:
+    """Read the full-source reason, if any, after confirming the decision belongs to the selected owner."""
     fields = decode_graph_row(encoded, ELIGIBILITY, eligibility_description(), 2)?
     if read_key(fields[0].value.clone())? != key:
         return Err("eligibility belongs to another owner")

@@ -31,12 +31,15 @@ def area(shape: Shape) -> float:
 """
 
 enum Shape:
+    """Give each shape variant the dimensions it needs."""
+
     Circle(int)
     Rectangle(int, int)
     Triangle(int, int, int)
 
 
 def area(shape: Shape) -> int:
+    """Match each shape and use its dimensions in the example calculation."""
     match shape:
         case Shape.Circle(radius):
             return 3 * radius * radius
@@ -47,12 +50,15 @@ def area(shape: Shape) -> int:
 
 
 enum LoadResult:
+    """Distinguish loaded data, a missing resource, and an error message."""
+
     Success(str)
     NotFound
     Error(str)
 
 
 def describe_result(result: LoadResult) -> str:
+    """Turn each load outcome and its payload into a display message."""
     match result:
         case LoadResult.Success(data):
             return f"Loaded: {data}"
@@ -63,6 +69,7 @@ def describe_result(result: LoadResult) -> str:
 
 
 def main() -> None:
+    """Match shape dimensions and print descriptions of load outcomes."""
     circle = Shape.Circle(5)
     rect = Shape.Rectangle(4, 6)
     tri = Shape.Triangle(3, 4, 5)

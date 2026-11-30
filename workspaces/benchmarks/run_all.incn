@@ -47,8 +47,8 @@ pub model BuildRow:
 
 def main() -> None:
     """Parse selected workload names, run them, and replace the two benchmark result tables."""
-    arguments = args().unwrap_or([])
-    match run(arguments[1:]):
+    result = args().map_err((error) => error.message()).and_then((arguments) => run(arguments[1:]))
+    match result:
         Ok(_) => exit(0)
         Err(message) =>
             println(f"benchmarks: {message}")

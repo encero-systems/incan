@@ -11,6 +11,7 @@ from benchmark_body_ranges import BodyDemand, Surface, indexed_surface, needed_r
 from benchmark_graph_frames import GraphFrames, required_graph_frames
 from compiler_record_admission import compiler_record_profile
 from files import parse_json, read, read_json, write
+from home_paths import TOOLCHAIN
 from json_fields import array_value, required_items, required_text, string_value
 from observation import file_digest
 from unit_transport import descriptor_path, read_unit_document
@@ -58,10 +59,27 @@ def main() -> None:
 
 
 def compare(hello: Path, output: Path) -> Result[None, str]:
-    """Use a separate dependency inspection and bakery after the timed cold build has finished."""
+    """
+    Compare the measured cold build with evidence collected by a separate dependency inspection.
+
+    1. Authenticate the installed toolchain and inspect the pinned source.
+    2. Compute the required reads from the inspected dependency trace.
+    3. Compare those requirements with the measured reads and write the verdict.
+    """
+    # 1. Run inspection only after checking the measured input's identity.
+    selected, trace, source, unit = inspect_dependencies(hello, output)?
+    # 2. Resolve requirements from the independent trace and published artifact ranges.
+    mut census = Census()
+    expected, surfaces = expected_reads(selected, trace, source, unit, census)?
+    # 3. Join the independent requirements to the measurements of the cold build.
+    return write_comparison(hello, output, selected, surfaces, expected, census)
+
+
+def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, Path, Path, JsonValue], str]:
+    """Check the measured pins, then inspect the same source with a separate Bakery."""
     oven = Path(get_or("INCAN", ""))
     home = Path(get_or("INCAN_HOME", ""))
-    toolchain = home.joinpath("toolchains/0.6.0-dev.11")
+    toolchain = home.joinpath("toolchains").joinpath(TOOLCHAIN)
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     provenance = read(hello.parent().joinpath("identity.txt"))?.split("\n")
     if len(provenance) < 6 or provenance[2] != file_digest(oven)? or provenance[4] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))? or provenance[5] != file_digest(toolchain.joinpath("toolchain.json"))?:
@@ -90,36 +108,19 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
     unit = read_unit_document(descriptor_path(hello.joinpath("src/target/incan/units"), "hello", typed))?
     if required_text(unit, "source")? != source.0 or required_text(unit, "profile")? != "release":
         return Err("dependency inspector selected a different source or profile")
-    mut profiles: Dict[str, set[str]] = {}
-    mut directories: Dict[str, Path] = {}
-    for loaf in required_items(unit, "loaves")?:
-        name = required_text(loaf, "name")?
-        directory = Path(required_text(loaf, "dir")?)
-        if name in directories and directories[name].0 != directory.0:
-            return Err(f"ambiguous installed loaf: {name}")
-        directories[name] = directory
-        standard = loaf.require("standard").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?
-        profile = directory.name()
-        if standard and profile in ["release", "debug"]:
-            mut names = profiles.get(profile).unwrap_or(set())
-            names.add(name)
-            profiles[profile] = names
+    return Ok((selected, trace, source, unit))
+
+
+def expected_reads(
+    selected: Selection, trace: Path, source: Path, unit: JsonValue, mut census: Census,
+) -> Result[tuple[Dict[str, int], Dict[str, Surface]], str]:
+    """Resolve the compiler, runtime binding, and body fragment reads required by the inspected source."""
+    mut expected: Dict[str, int] = {}
+    directories = admitted_reads(unit, selected, expected, census)?
     mut roots: list[BodyDemand] = []
     mut surfaces: Dict[str, Surface] = {}
     mut fragment_digests: Dict[str, str] = {}
-    mut expected: Dict[str, int] = {}
-    mut census = Census()
     mut runtime: set[str] = set()
-    for profile in sorted([key for key in profiles.keys()]):
-        names = profiles[profile]
-        roster = "\n".join(sorted([name for name in names]))
-        selector = f"loaf/{profile}/@compiler/capabilities/" + name_hash(roster)
-        records = selected.facets.get(selector, [])
-        if len(records) > 1:
-            return Err("ambiguous capabilities for the unit's admitted package names")
-        for key in records:
-            expected[key] = selected.lengths[key]
-            census.rows.append(f"required-global-capabilities\t1\t{selected.lengths[key]}\t{key}")
     mut reached: set[str] = set()
     mut declared = -1
     for row in events(trace)?:
@@ -228,6 +229,45 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
             census.rows.append(f"selected-runtime-binding\t1\t{selected.lengths[key]}\t{binding}")
     for key in ranges.keys():
         expected["body/" + key] = ranges[key]
+    return Ok((expected, surfaces))
+
+
+def admitted_reads(
+    unit: JsonValue, selected: Selection, mut expected: Dict[str, int], mut census: Census,
+) -> Result[Dict[str, Path], str]:
+    """Index the admitted Loaves and record capabilities for each standard profile."""
+    mut profiles: Dict[str, set[str]] = {}
+    mut directories: Dict[str, Path] = {}
+    for loaf in required_items(unit, "loaves")?:
+        name = required_text(loaf, "name")?
+        directory = Path(required_text(loaf, "dir")?)
+        if name in directories and directories[name].0 != directory.0:
+            return Err(f"ambiguous installed loaf: {name}")
+        directories[name] = directory
+        standard = loaf.require("standard").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?
+        profile = directory.name()
+        if standard and profile in ["release", "debug"]:
+            mut names = profiles.get(profile).unwrap_or(set())
+            names.add(name)
+            profiles[profile] = names
+    for profile in sorted([key for key in profiles.keys()]):
+        names = profiles[profile]
+        roster = "\n".join(sorted([name for name in names]))
+        selector = f"loaf/{profile}/@compiler/capabilities/" + name_hash(roster)
+        records = selected.facets.get(selector, [])
+        if len(records) > 1:
+            return Err("ambiguous capabilities for the unit's admitted package names")
+        for key in records:
+            expected[key] = selected.lengths[key]
+            census.rows.append(f"required-global-capabilities\t1\t{selected.lengths[key]}\t{key}")
+    return Ok(directories)
+
+
+def write_comparison(
+    hello: Path, output: Path, selected: Selection,
+    surfaces: Dict[str, Surface], expected: Dict[str, int], mut census: Census,
+) -> Result[None, str]:
+    """Compare the cold trace and graph frames with the required reads, then write the result."""
     observed(hello.joinpath("cold-trace"), selected, surfaces, census)?
     reconcile(expected, census)
     frames(hello.joinpath("cold.stdout"), hello.joinpath("cold-store"), census)?

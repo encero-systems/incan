@@ -21,9 +21,11 @@ pub class LoweringOrders:
 
     @staticmethod
     pub def new(origin: str, current: Dict[str, NamespaceOrder]) -> LoweringOrders:
+        """Start with the current import closures for one checked source origin."""
         return LoweringOrders(origin=origin, current=current)
 
     pub def fresh(self, module: str) -> LoweringOrder:
+        """Use the current module rank and certificate, or the default compiled-check order."""
         if module in self.current:
             order = self.current[module]
             return LoweringOrder(rank=order.rank, evidence=order.evidence)

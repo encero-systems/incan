@@ -3,10 +3,14 @@ Database models
 """
 
 pub model User:
+    """Export the name and contact fields used by the nested project."""
+
     pub name: str
     pub email: str
 
 
 pub model Product:
+    """Export a product with its name and unit price."""
+
     pub name: str
     pub price: float

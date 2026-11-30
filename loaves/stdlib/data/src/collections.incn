@@ -444,7 +444,18 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
             ordinal = _read_compact_int(ordinal_section, index * ordinal_width, ordinal_width)
             pairs.append((records[index], ordinal))
         decoded = OrdinalMap.from_pairs(pairs)?
-        if decoded.ordinal_width != ordinal_width:
+        decoded._validate_encoded_sections(ordinal_width, key_section, lookup_section, metadata_section)?
+        return Ok(decoded)
+
+    def _validate_encoded_sections(
+        self,
+        ordinal_width: int,
+        key_section: bytes,
+        lookup_section: bytes,
+        metadata_section: bytes,
+    ) -> Result[None, OrdinalMapError]:
+        """Require the stored width and sections to match the canonical encoding of this map."""
+        if self.ordinal_width != ordinal_width:
             return Err(
                 _ordinal_map_error(
                     OrdinalMapErrorKind.NonCanonicalOrdinalWidth,
@@ -452,7 +463,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        expected_key_section = _ordinal_key_section(decoded.key_offset_width, decoded.key_offsets, decoded.key_records)
+        expected_key_section = _ordinal_key_section(self.key_offset_width, self.key_offsets, self.key_records)
         if key_section != expected_key_section:
             return Err(
                 _ordinal_map_error(
@@ -461,7 +472,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        expected_lookup_section = _ordinal_lookup_section(decoded.slot_width, decoded.slot_count_value, decoded.slots)
+        expected_lookup_section = _ordinal_lookup_section(self.slot_width, self.slot_count_value, self.slots)
         if lookup_section != expected_lookup_section:
             return Err(
                 _ordinal_map_error(
@@ -470,7 +481,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        if metadata_section != decoded.metadata:
+        if metadata_section != self.metadata:
             return Err(
                 _ordinal_map_error(
                     OrdinalMapErrorKind.UnsupportedMetadata,
@@ -478,7 +489,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        return Ok(decoded)
+        return Ok(None)
 
     def __len__(self) -> int:
         """Return the number of keys."""

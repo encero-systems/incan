@@ -1,2 +1,3 @@
 pub def studiokit_name() -> str:
+    """Return the library name used by the StudioKit example."""
     return "studiokit"

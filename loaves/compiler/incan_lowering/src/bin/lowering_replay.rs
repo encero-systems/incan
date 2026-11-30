@@ -295,19 +295,7 @@ fn replay_case(
             .mismatches
             .push(format!("{name}: capture faults {:?}", case.faults));
     }
-    if !case.layout_modules.is_empty() {
-        tally.layouts += 1;
-        let modules = corpus.modules(&case.layout_modules)?;
-        let actual: Vec<Requirement> = layout_runtime_requirements(&modules, case.layout_file.clone())
-            .iter()
-            .map(requirement)
-            .collect();
-        if actual == case.layout {
-            tally.layouts_identical += 1;
-        } else {
-            tally.mismatches.push(format!("{name}: layout requests differ"));
-        }
-    }
+    replay_layouts(corpus, name, case, tally)?;
     let mut continuation = None;
     let mut directories = case_directories(scratch)?;
     // A case restoring reference products written with slot-named module initializers is lowered once first, to learn
@@ -330,19 +318,7 @@ fn replay_case(
             report_reuse(corpus, name, index, step, &cursor.take(), evidence.base.as_ref())?;
         }
         // The reference named module static initializers by slot; this lowering names them by module identity.
-        let expected_outcome = match (&step.outcome, &actual) {
-            (Outcome::Complete(Some(expected)), Outcome::Complete(Some(produced))) => {
-                match renamed_initializers(expected, produced) {
-                    Some((renamed, count)) => {
-                        tally.renamed_plans += 1;
-                        tally.renamed_names += count;
-                        Outcome::Complete(Some(renamed))
-                    }
-                    None => step.outcome.clone(),
-                }
-            }
-            _ => step.outcome.clone(),
-        };
+        let expected_outcome = renamed_outcome(step, &actual, tally);
         let identical = actual == expected_outcome && unions == step.unions;
         if let (Some(recording), Some(copy)) = (evidence.recording.as_ref(), recorded.as_deref_mut()) {
             record_step(recording, copy, index, step, &directories)?;
@@ -368,31 +344,7 @@ fn replay_case(
             entry.1 += 1;
             tally.steps_identical += 1;
         } else {
-            let union_note = if unions == step.unions {
-                String::new()
-            } else {
-                let first = unions.iter().zip(&step.unions).position(|(left, right)| left != right);
-                format!(
-                    "; unions expected {} ({} distinct) got {}, first difference at {first:?}: expected {:?} got {:?}",
-                    step.unions.len(),
-                    step.unions
-                        .iter()
-                        .map(|union| format!("{:?}", union.ty))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len(),
-                    unions.len(),
-                    step.unions
-                        .iter()
-                        .take(4)
-                        .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
-                        .collect::<Vec<_>>(),
-                    unions
-                        .iter()
-                        .take(4)
-                        .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
-                        .collect::<Vec<_>>()
-                )
-            };
+            let union_note = union_difference(&step.unions, &unions);
             tally.mismatches.push(format!(
                 "{name} step {index} ({}): expected {}; got {}{union_note}",
                 step.call,
@@ -432,8 +384,88 @@ fn replay_case(
             evidence.recording.as_ref(),
         )?;
     }
+    compare_renamed(name, last_plan.as_deref(), renamed_products, renamed_reports, tally);
+    Ok(())
+}
+
+/// Compare a case's recorded layout runtime requests with those its modules produce now.
+fn replay_layouts(corpus: &Corpus, name: &str, case: &Case, tally: &mut Tally) -> Result<(), String> {
+    if case.layout_modules.is_empty() {
+        return Ok(());
+    }
+    tally.layouts += 1;
+    let modules = corpus.modules(&case.layout_modules)?;
+    let actual: Vec<Requirement> = layout_runtime_requirements(&modules, case.layout_file.clone())
+        .iter()
+        .map(requirement)
+        .collect();
+    if actual == case.layout {
+        tally.layouts_identical += 1;
+    } else {
+        tally.mismatches.push(format!("{name}: layout requests differ"));
+    }
+    Ok(())
+}
+
+/// The reference outcome with its slot-named module initializers renamed to the produced module identities.
+fn renamed_outcome(step: &Step, actual: &Outcome, tally: &mut Tally) -> Outcome {
+    match (&step.outcome, actual) {
+        (Outcome::Complete(Some(expected)), Outcome::Complete(Some(produced))) => {
+            match renamed_initializers(expected, produced) {
+                Some((renamed, count)) => {
+                    tally.renamed_plans += 1;
+                    tally.renamed_names += count;
+                    Outcome::Complete(Some(renamed))
+                }
+                None => step.outcome.clone(),
+            }
+        }
+        _ => step.outcome.clone(),
+    }
+}
+
+/// How a step's produced native unions differ from the expected ones, for its mismatch line; empty when they agree.
+fn union_difference(
+    expected: &[incan_semantics_core::body_ir::NativeUnionDeclaration],
+    unions: &[incan_semantics_core::body_ir::NativeUnionDeclaration],
+) -> String {
+    if unions == expected {
+        String::new()
+    } else {
+        let first = unions.iter().zip(expected).position(|(left, right)| left != right);
+        format!(
+            "; unions expected {} ({} distinct) got {}, first difference at {first:?}: expected {:?} got {:?}",
+            expected.len(),
+            expected
+                .iter()
+                .map(|union| format!("{:?}", union.ty))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            unions.len(),
+            expected
+                .iter()
+                .take(4)
+                .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
+                .collect::<Vec<_>>(),
+            unions
+                .iter()
+                .take(4)
+                .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+/// Require each product and report file that differs from the reference to differ only in the renamed initializers.
+fn compare_renamed(
+    name: &str,
+    last_plan: Option<&[u8]>,
+    renamed_products: Vec<(String, Vec<u8>, Vec<u8>)>,
+    renamed_reports: Vec<(String, Vec<u8>, Vec<u8>)>,
+    tally: &mut Tally,
+) {
     // A product the reference wrote with slot-named module initializers must differ in those names alone.
-    let names = last_plan.as_deref().map(produced_initializers).unwrap_or_default();
+    let names = last_plan.map(produced_initializers).unwrap_or_default();
     for (file, expected, produced) in renamed_products {
         if !names.is_empty() && product_differs_only_by_initializers(&expected, &produced, &names) {
             tally.products_renamed += 1;
@@ -452,7 +484,6 @@ fn replay_case(
             ));
         }
     }
-    Ok(())
 }
 
 /// Publish a records case's final plan as the driver does and compare the report with the captured publication, file
@@ -858,6 +889,59 @@ fn print_tally(tally: &Tally, show: usize) {
     }
 }
 
+/// Run one of the inspection modes on a case instead of replaying it; returns whether a mode was selected.
+fn inspected(
+    corpus: &Corpus,
+    path: &Path,
+    name: &str,
+    dump: Option<&Path>,
+    records_keys: bool,
+    describe: bool,
+    scratch: &Path,
+) -> bool {
+    if let Some(directory) = dump {
+        if let Err(error) = corpus
+            .case(path)
+            .and_then(|case| dump_case(corpus, &case, &directory.join(name)))
+        {
+            eprintln!("{name}: {error}");
+        }
+        return true;
+    }
+    if records_keys {
+        if let Err(error) = corpus
+            .case(path)
+            .and_then(|case| check_case_records_keys(corpus, name, &case, scratch))
+        {
+            eprintln!("{name}: {error}");
+        }
+        return true;
+    }
+    if describe {
+        if let Ok(case) = corpus.case(path) {
+            describe_case(corpus, name, &case);
+        }
+        return true;
+    }
+    false
+}
+
+/// Write the recorded cases when every replay agreed; returns the process status.
+fn write_recording(recording: &Recording, differences: &[String], recorded: &[(String, Case)]) -> i32 {
+    if let Err(refusal) = recordable(differences) {
+        eprintln!("{refusal}");
+        return 1;
+    }
+    for (file, case) in recorded {
+        if let Err(error) = recording.write_case(file, case) {
+            eprintln!("{file}: {error}");
+            return 1;
+        }
+    }
+    println!("recorded {} cases", recorded.len());
+    0
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     let Some(root) = arguments.get(1) else {
@@ -920,28 +1004,7 @@ fn main() {
         if !name.starts_with(&prefix) {
             continue;
         }
-        if let Some(directory) = &dump {
-            if let Err(error) = corpus
-                .case(&path)
-                .and_then(|case| dump_case(&corpus, &case, &directory.join(&name)))
-            {
-                eprintln!("{name}: {error}");
-            }
-            continue;
-        }
-        if records_keys {
-            if let Err(error) = corpus
-                .case(&path)
-                .and_then(|case| check_case_records_keys(&corpus, &name, &case, &scratch))
-            {
-                eprintln!("{name}: {error}");
-            }
-            continue;
-        }
-        if describe {
-            if let Ok(case) = corpus.case(&path) {
-                describe_case(&corpus, &name, &case);
-            }
+        if inspected(&corpus, &path, &name, dump.as_deref(), records_keys, describe, &scratch) {
             continue;
         }
         let mut copy = if evidence.recording.is_some() {
@@ -976,18 +1039,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&scratch);
     print_tally(&tally, show);
     if let Some(recording) = evidence.recording.as_ref() {
-        if let Err(refusal) = recordable(&differences) {
-            eprintln!("{refusal}");
-            std::process::exit(1);
-        }
-        for (file, case) in &recorded {
-            if let Err(error) = recording.write_case(file, case) {
-                eprintln!("{file}: {error}");
-                std::process::exit(1);
-            }
-        }
-        println!("recorded {} cases", recorded.len());
-        std::process::exit(0);
+        std::process::exit(write_recording(recording, &differences, &recorded));
     }
     let complete = tally.mismatches.is_empty()
         && tally.products_identical + tally.products_renamed == tally.products

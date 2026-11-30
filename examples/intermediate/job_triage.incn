@@ -10,6 +10,8 @@ from std.collections import Counter, Deque, PriorityQueue
 
 
 model Job:
+    """Keep the job name and the severity parsed from its marker count."""
+
     name: str
     severity: int
 
@@ -41,6 +43,7 @@ def is_positive(value: int) -> bool:
 
 
 def main() -> None:
+    """Read example jobs and compare filtered severities with ranked valid jobs."""
     values = ["deploy:!!!", "backup:!", "audit:!!!", "malformed"]
 
     # An iterator pipeline: read each line's severity, drop the unreadable ones, and collect once at the end. The

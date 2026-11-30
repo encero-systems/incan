@@ -8,6 +8,7 @@ This example demonstrates:
 """
 
 def main() -> None:
+    """Create byte strings from text and from hexadecimal escape sequences."""
     _data = b"Hello, bytes!"
     println("Created byte string")
     _binary_data = b"\x00\x01\x02\xff"

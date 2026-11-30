@@ -77,6 +77,7 @@ def readable_temperatures(rows: list[dict[str, str]]) -> list[str]:
 
 
 def main() -> None:
+    """Decode sensor text with the Reading schema and show a short-line refusal."""
     println(f"Reading columns: {", ".join(column_names[Reading]())}")
 
     lines = ["S1,12.5", "S2,-3.25", "S3,warm"]
@@ -98,12 +99,15 @@ module tests:
 
     @parametrize("raw, expected", [("12.5", true), ("1e3", true), ("warm", false)])
     def test_only_numeric_text_reads_as_a_temperature(raw: str, expected: bool) -> None:
+        """Accept decimal and exponent text and reject a nonnumeric reading."""
         assert_eq(math.is_float_like(raw), expected)
 
     def test_columns_come_from_the_wire_names() -> None:
+        """Keep the model's wire names in the CSV column order."""
         assert_eq(column_names[Reading](), ["station_id", "temp_c"])
 
     def test_a_short_line_names_the_schema_it_failed() -> None:
+        """Name the Reading schema when input has too few cells."""
         match decode_rows[Reading](["S4"]):
             Ok(_rows) => assert false, "a one-cell line is not a Reading row"
             Err(reason) => assert "Reading" in reason

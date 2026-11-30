@@ -7,45 +7,45 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 - Run every search from the repository root with ripgrep 14. A search whose count needs structure that a regular expression cannot see (fenced code, docstrings, scopes) names an awk program from [Structural searches](#structural-searches).
 - Incan scope is every `*.incn` file outside a `fixtures` directory, and Rust scope is every `*.rs` file outside one. Contract and Loaf fixtures keep the shape their cases assert, so they are not counted.
 - **Before** is the count at `dd3ee72d8` (the `queue/square-1` head this inventory was built from). **Now** is the count at the commit that last changed this file. A clearing commit updates its own rule's **Now**.
-- **Real** separates the hits that violate the rule from those the search over-approximates (comments, user-facing advice text, generated pages), as the notes under each rule list them.
+- **Real** counts the **Now** hits that violate the rule, leaving out those the search over-approximates (comments, user-facing advice text, generated pages), as the notes under each rule list them. A rule whose count changed without a review of its hits reads "pending review".
 - Some hits sit in paths other lanes were rewriting when this was built: `workspaces/oven/src/compiler_body_publication.incn`, `loaves/compiler/internal_models/src/compiled_body_rows.incn`, `loaves/platform/src/store/index.incn` and `loaves/toolchain/incan-lsp/`. They are counted, and listed as lane hits, but not cleared here.
 
 ## Summary
 
 | ID | Rule | Before | Real | Now |
 | --- | --- | ---: | ---: | ---: |
-| RS1 | `.unwrap()` / `.expect("…")` in Rust | 6 | 5 | 6 |
+| RS1 | `.unwrap()` / `.expect("…")` in Rust | 6 | 25 | 26 |
 | RS2 | `.expect()` spelled `unwrap_or_else(\|…\| panic!(…))` | 11 | 11 | 11 |
-| RS3 | `panic!` control flow (tests and production) | 284 | 284 | 284 |
-| RS4 | Wildcard `use …::*;` | 644 | 644 | 644 |
-| RS5 | `&String`, `&Vec<T>`, `&Box<T>` parameters | 6 | 6 | 6 |
-| RS6 | Numeric `as` casts | 290 | 290 | 290 |
-| RS7 | `pub fn … -> Result<_, String>` | 32 | 32 | 32 |
+| RS3 | `panic!` control flow (tests and production) | 284 | pending review | 270 |
+| RS4 | Wildcard `use …::*;` | 644 | pending review | 725 |
+| RS5 | `&String`, `&Vec<T>`, `&Box<T>` parameters | 6 | pending review | 92 |
+| RS6 | Numeric `as` casts | 290 | pending review | 974 |
+| RS7 | `pub fn … -> Result<_, String>` | 32 | pending review | 443 |
 | RS8 | `Rc<RefCell<_>>` | 0 | 0 | 0 |
-| RS9 | `macro_rules!` outside `incan_derive` | 22 | 22 | 22 |
+| RS9 | `macro_rules!` outside `incan_derive` | 22 | pending review | 37 |
 | RS10 | `collect::<Vec<_>>()` only to iterate again | 0 | 0 | 0 |
-| RS11 | Builtin trait names as string literals in compiler layers | 3 | 2 | 3 |
-| RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | 47 | 47 |
-| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 106 | 106 |
-| IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | 2589 | 2589 |
-| IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 172 | 172 |
-| IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | 46 | 46 |
+| RS11 | Builtin trait names as string literals in compiler layers | 3 | pending review | 55 |
+| RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | pending review | 70 |
+| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | pending review | 345 |
+| IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | pending review | 3920 |
+| IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | pending review | 184 |
+| IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | pending review | 44 |
 | IN4 | Imports after the first declaration | 1 | 5 | 5 |
-| IN5 | Incan lines over 120 characters | 1252 | 1252 | 1252 |
-| IN6 | `Err(e) => return Err(e)` where `?` reads directly | 32 | 32 | 32 |
-| IN7 | `str("literal")` wrappers | 8 | 8 | 8 |
+| IN5 | Incan lines over 120 characters | 1252 | 2040 | 2040 |
+| IN6 | `Err(e) => return Err(e)` where `?` reads directly | 32 | pending review | 25 |
+| IN7 | `str("literal")` wrappers | 8 | 7 | 7 |
 | IN8 | `== true` / `== false` comparisons | 0 | 0 | 0 |
-| IN9 | Ceremony helpers `empty_*` / `clone_*` | 26 | 26 | 26 |
-| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | 407 | 407 |
+| IN9 | Ceremony helpers `empty_*` / `clone_*` | 26 | pending review | 6 |
+| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | pending review | 384 |
 | IN11 | Stale Python script names in Incan programs | 13 | 0 | 1 |
-| IN12 | Declarations without a docstring | 529 | 529 | 529 |
+| IN12 | Declarations without a docstring | 529 | pending review | 106 |
 | IN13 | Helpers nested inside function bodies | 0 | 0 | 0 |
-| IN14 | Positional magic numbers (`parts[3]`) | 257 | 257 | 257 |
-| IN15 | The toolchain version spelled again where its constant exists | 11 | 7 | 11 |
-| IN16 | Failure messages that name no subject | 341 | 341 | 341 |
-| MD1 | Hard-wrapped Markdown prose | 34 | 30 | 4 |
-| MD2 | RFC references in user-facing docs | 12 | 12 | 0 |
-| MD3 | Workstation paths in committed text | 8 | 0 | 8 |
+| IN14 | Positional magic numbers (`parts[3]`) | 257 | pending review | 399 |
+| IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 4 |
+| IN16 | Failure messages that name no subject | 341 | pending review | 148 |
+| MD1 | Hard-wrapped Markdown prose | 34 | 0 | 0 |
+| MD2 | RFC references in user-facing docs | 12 | 0 | 0 |
+| MD3 | Workstation paths in committed text | 8 | 0 | 9 |
 | PR1 | Production Python outside the allowed uses | 0 | 0 | 0 |
 | PR2 | Oven tests missing from `workspaces/contracts/oven-tests.txt` | 0 | 0 | 0 |
 
@@ -56,8 +56,8 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 ### RS1 `.unwrap()` / `.expect("…")`
 
 - Source: `AGENTS.md`, "CRITICAL — NO `.unwrap()` / `.expect()` ANYWHERE"; `.agents/skills/review/SKILL.md`, Checklist 1.
-- Search: `rg -n '^\s*[^/\s].*(\.unwrap\(\)|\.expect\(")' -g '*.rs' -g '!**/fixtures/**'`
-- Real: the five `.expect("…")` calls in the tests of `loaves/compiler/incan_frontend/src/rust_abi_cache/strings.rs` (lines 707–724). The sixth hit is user-facing advice text in `loaves/kernel/incan_syntax/src/diagnostics/catalog/errors/types/mismatches_and_functions.rs:147` about Incan's own `.unwrap()`. The parser's `self.expect(&TokenKind…)` is its own `Result`-returning method and is not matched.
+- Search: `git grep -n -P '^\s*(?![/\s]).*(?:\.unwrap\(\)|\.expect\(")' -- '*.rs' ':(exclude,glob)**/fixtures/**'`. The lookahead leaves a leading dot available to match a call on a continuation line.
+- Real: 25 test calls in Lowering's `record_codec_parity.rs` and `scalar_store.rs`, the old record codec that the one-graph issue deletes, so they are not cleared first. The ABI string codec tests, `plan_modules/tests.rs` and `producer_trace.rs` return their errors. One extra hit is the advice string about Incan's `.unwrap()` in `loaves/kernel/incan_syntax/src/diagnostics/catalog/errors/types/mismatches_and_functions.rs`. The parser's `self.expect(&TokenKind…)` returns a `Result` and has a different argument shape.
 
 ### RS2 `.expect()` spelled as `unwrap_or_else(|…| panic!(…))`
 
@@ -133,7 +133,13 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 
 - Source: `readable-incan.md`, "Helpers" ("Repeated plumbing is written once … not `.map_err((error) => error.message())` at every call"), which `AGENTS.md` makes binding for all Incan code.
 - Search: `rg -n -P 'map_err\(\((\w+)\) => \1\.message\(\)\)' -g '*.incn' -g '!**/fixtures/**'`
-- Split: 1287 in sources, 1302 in tests. Lane hits: 27. `std.fs` errors already render `"{operation} {path}: {detail}"`, so these hits repeat plumbing; they do not lose context.
+- The original inventory found 1287 in sources and 1302 in tests. `std.fs` errors already render `"{operation} {path}: {detail}"`, so these hits repeat plumbing without losing context.
+- The native Crumb row fixture reuses one named renderer per error type across its seven existing cases.
+- The Markdown table utility shares its filesystem error renderer across six operations.
+- Documentation contract checks compile search and capture patterns through one helper.
+- Repository checkers and their fixtures share typed filesystem diagnostics and regex compilation.
+- The US English checker uses the shared renderers for filesystem operations and the letter-run pattern.
+- The development-loop benchmark and its retained-report command share the typed filesystem diagnostic.
 
 ### IN2 String-literal `match` arms
 
@@ -157,7 +163,7 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 
 - Source: `readable-incan.md`, "Lines and names".
 - Search: `rg -n '^.{121,}' -g '*.incn' -g '!**/fixtures/**'`
-- Lane hits: 30.
+- Real: all. `incan fmt` removes 828 and keeps 1,212 it does not wrap; 311 are generated by `scripts/generate_executable_projection.incn`. #3575 tracks wrapping them, with the 1,391 Rust lines over 120 that rustfmt leaves.
 
 ### IN6 Rewrapping an error that `?` would propagate
 
@@ -168,7 +174,7 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 
 - Source: `.agents/learnings.md`, "String literal wrappers are showcase noise".
 - Search: `rg -n '(?:^|[^.\w])str\("' -g '*.incn' -g '!**/fixtures/**'`
-- Hits: `loaves/stdlib/data/src/json.incn:642` and seven lines of `loaves/stdlib/data/src/math.incn`.
+- Hits: seven lines in the JSON numeric classifier in `loaves/stdlib/data/src/math.incn`.
 
 ### IN8 Boolean equality
 
@@ -186,18 +192,46 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 - Source: `.agents/skills/review-incan-source-quality/SKILL.md` ("safety over silence"); `readable-maintainable-rust.md`, "Clear error handling".
 - Search: `rg -n 'Err\(_\)\s*=>' -g '*.incn' -g '!**/fixtures/**'`
 - Lane hits: 2.
+- The adjacency benchmark propagates failed graph operations and reports the workload and graph error. Its timing rows require complete results.
+- Benchmark entry points reject unreadable arguments before selecting workloads. The examples runner reports a failure to start timeout lookup.
+- The Comic writer checks report malformed expected outcomes by case ID. Valid decoder refusals stay outside the writer comparison.
+- The hexadecimal speed test includes the codec error when valid input is refused.
+- The Rust regex example handles the fallible constructor and reports which pattern failed.
 
 ### IN11 Stale Python script names
 
 - Source: `AGENTS.md`, "No Python in production logic" (the checks are Incan programs, so a `.py` name in their usage text is a stale fact).
-- Search: `rg -n -P '\b[a-z_]+\.py\b' scripts -g '*.incn'`
-- Hits: one line in the spelling scan's ignore list names two historical paths so `--root` can still audit older checkouts. All four checkers report the Incan invocation in help and option errors.
+- Search: `rg -n -P '\b[a-z_]+\.py\b' scripts workspaces/docs-site/utils -g '*.incn'`
+- Hits: one line in the spelling scan's ignore list names two historical paths so `--root` can still audit older checkouts. The four checkers and the Markdown table utility report their Incan invocations in help and option errors.
 
 ### IN12 Declarations without a docstring
 
 - Source: `.agents/skills/review-incan-source-quality/SKILL.md` ("docstrings on every authored declaration, including private/internal helpers"); `.agents/skills/review/SKILL.md`, Checklist 5.
 - Search: the `nodoc` findings of [`incan_structure.awk`](#incan_structureawk).
-- Split: 522 in sources, 7 in tests.
+- The search skips bodyless method signatures. Correcting header handling recovered six concrete declarations that followed abstract signatures.
+- The seven advanced async examples have no missing declaration docstrings.
+- The core hash module documents each incremental operation and one-shot namespace method.
+- The six class and trait examples document their concrete declarations, including override behavior and required adopter fields.
+- The simple, intermediate and advanced examples have one remaining candidate in the Hello memory-budget input.
+- The three Rust interop examples document their checked conversions, native adapters and example entry points.
+- The Hello Web example and three verified web tutorial snippets document their response models, route handlers, and startup functions.
+- The verified Errors and Models and Classes solutions document their exercise helpers and entry points.
+- The eight compute and sorting benchmarks document their inputs, algorithms, and reported results.
+- The vocabulary examples document their entry points and exported names. The constants example and Codegraph importer tests document their remaining concrete functions.
+- System's typed byte streams document cursor and byte-order behavior, and the temporary-file helpers document path and error handling.
+- The async error methods document their messages, unsent values, and lack of a chained error.
+- The checked-namespace generator documents how it validates selectors and when it writes the native projection.
+- The compiler record tests document the checking basis, compiled scope, overload membership, and fixed read source.
+- The compiler model fixtures document namespace identities, manifest evidence, and unit-document validation.
+- The civil interval, offset, and calendar helpers document their normalization, rendering, and month-end rules.
+- The Oven evidence fixtures document producer replacement, store view recovery, typed observations, sealed index membership, and owner record selection.
+- Oven's capture, sealed membership, and compiler owner records document their stored fields and reader checks.
+- The executable declaration schemas document their retained identities, bindings, and initialization contracts.
+- The executable body schemas document the fields and variants retained for checked execution.
+- Oven's source graph records document retained fields, identity agreement, and reads limited to reachable records.
+- Graph demand records document request capture and snapshot selection. Retained reading records document the value families and their publication generations.
+- Unit publication helpers document the admitted producer, transported record, and stored refusal.
+- Producer trace methods document the attempt clock and event writer. Lowering orders document their current namespace evidence and default order. The comparison defaults describe their reverse ordering and equality checks.
 
 ### IN13 Helpers nested in function bodies
 
@@ -214,12 +248,13 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
 - Search: `rg -n -F '0.6.0-dev.11' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
-- Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; one hit is a rustdoc example. Real: the seven spellings beside a home, in `scripts/release_support.incn` (`TOOLCHAIN_DIRECTORY`), `workspaces/benchmarks/dev_loop/report.incn`, `workspaces/benchmarks/dev_loop/run.incn`, `workspaces/oven/src/dependency_freshness_archive.incn`, `workspaces/oven/src/test_engine_capture.incn` and twice in `workspaces/oven/src/test_source_loaf.incn`.
+- Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the fourth hit is a rustdoc example. Real: none; the spellings beside the homes now read them.
 
 ### IN16 Failure messages that name no subject
 
 - Source: `readable-maintainable-rust.md`, "Clear error handling" ("keep error messages actionable"); repository rule: an error names its path or operation.
 - Search: `rg -n 'Err\("(cannot|could not|failed to|unable to|invalid|malformed|missing|unexpected|corrupt)[^"{]*"\)' -g '*.incn' -g '!**/fixtures/**'`
+- The benchmark commands identify the executable when source discovery fails. The benchmark and report commands identify invalid manifest files and fields, missing selected toolchain members, and malformed timing files.
 
 ## Markdown and process rules
 
@@ -249,15 +284,15 @@ IN15 counts candidates, and IN16 counts a superset to review one by one: a messa
 ### PR2 Unlisted Oven tests
 
 - Source: `scripts/oven_tests.incn` (the passing ids must equal `workspaces/contracts/oven-tests.txt`).
-- Search: the `test_` definitions of `workspaces/oven/src/test_*.incn` and `loaves/*/*/tests/test_*.incn`, spelled `<file>::<name>`, compared with the registry: `for f in $(git ls-files 'workspaces/oven/src/test_*.incn' 'loaves/*/*/tests/test_*.incn'); do grep -oE '^ *(pub )?(async )?def test_[A-Za-z0-9_]+' "$f" | sed -E "s/^ *(pub )?(async )?def /$(basename "$f")::/"; done | sort | diff - <(sort workspaces/contracts/oven-tests.txt)`
+- Search: the `test_` definitions of `workspaces/oven/src/test_*.incn` and `loaves/*/*/tests/test_*.incn`, spelled `<file>::<name>`, compared with the registry: `for f in $(git ls-files 'workspaces/oven/src/test_*.incn' 'loaves/*/*/tests/test_*.incn'); do sed -nE "s/^ *(pub )?(async )?(def|fn) (test_[A-Za-z0-9_]+)\\(.*/$(basename "$f")::\\4/p" "$f"; done | LC_ALL=C sort | diff - <(LC_ALL=C sort workspaces/contracts/oven-tests.txt)`
 
-## Recorded for other lanes
+## Sizes and methods
 
-These hits belong to T9.4 (sizes) and T8.3 (methods) and are not cleared here.
+`incan run scripts/check_source_shape.incn` runs the size scan and the methods scan (T9.4 and T8.3) at every dev line's boundary, beside the searches above.
 
-- Files over 1,300 lines: `loaves/compiler/incan_frontend/src/typechecker/body_check/records.rs` (1349), `loaves/compiler/internal_models/src/checker_records.incn` (1352), `workspaces/oven/src/compiler_body_publication.incn` (1337), `workspaces/oven/src/test_dependency_freshness.incn` (1301).
-- Functions over 120 lines: 9 Incan, 58 Rust (counted from each definition to the end of its body).
-- Free functions threading state: 418 Incan functions whose first parameter is `mut` (`rg -n '^(pub )?def \w+\(mut \w+:' -g '*.incn' -g '!**/fixtures/**'`), and 306 with a later `mut` parameter.
+- Files over 1,300 lines: 0. Functions over 120 lines: 0 (counted from each definition to the last line of its body).
+- State-threading families: 42 of three or more top-level functions in one file threading a `mut` parameter of one type. 26 thread Crumb's `Budget` meter, which stays a parameter; the rest are candidates for methods on their type.
+- Free functions threading state: 133 Incan functions whose first parameter is `mut` (`rg -n '^(pub )?def \w+\(mut \w+:' -g '*.incn' -g '!**/fixtures/**'`), and 226 with a later `mut` parameter.
 
 ## Structural searches
 
@@ -306,6 +341,10 @@ function multiline_quote(text, active,    i, quote, following) {
 }
 function code_after(text, position) { return substr(text, position) !~ /^[ \t]*(#.*)?$/ }
 # Pending documentation: 1 is the header, 2 the first statement, 3 a multiline literal.
+function documentation_after_header(text) {
+  if (text ~ /^[^#]*:[ \t]*\.\.\.[ \t]*(#.*)?$/) return 0
+  return text ~ /:[ \t]*(#.*)?$/ ? 2 : 1
+}
 FNR == 1 { depth = 0; seen = 0; multiline = ""; pending = 0 }
 {
   line = $0
@@ -337,22 +376,28 @@ FNR == 1 { depth = 0; seen = 0; multiline = ""; pending = 0 }
     pending = 0
   }
   multiline = multiline_quote(line, "")
+  is_def = (line ~ /^[ ]*(pub(\([a-z]+\))? )?(async )?(def|fn) [A-Za-z_]/)
+  is_type = (line ~ /^[ ]*(pub(\([a-z]+\))? )?(model|class|enum|trait|newtype) [A-Za-z_]/)
   if (pending == 1) {
-    if (line ~ /:[ ]*(#.*)?$/) pending = 2
-    next
+    # A bare abstract method has no colon. Let the next declaration or dedent end its header.
+    starts_declaration = is_def || is_type || line ~ /^[ ]*@/
+    ends_header = ind < sind[depth] || (ind == sind[depth] && starts_declaration)
+    if (!ends_header) {
+      pending = documentation_after_header(line)
+      next
+    }
+    pending = 0
   }
   while (depth > 0 && ind <= sind[depth]) depth--
-  is_def = (line ~ /^[ ]*(pub(\([a-z]+\))? )?(async )?def [A-Za-z_]/)
-  is_type = (line ~ /^[ ]*(pub(\([a-z]+\))? )?(model|class|enum|trait|newtype) [A-Za-z_]/)
   if (is_def && depth > 0 && kind[depth] == "def") print "nested\t" FILENAME ":" FNR ":" line
   if (ind == 0) {
     if (line ~ /^(pub(\([a-z]+\))? )?(from [^ ]+ import |import [^ ])/ && seen) print "lateimport\t" FILENAME ":" FNR ":" line
-    if (line ~ /^(pub(\([a-z]+\))? )?(async )?(def|model|class|enum|trait|newtype|const|static|type|module) / || line ~ /^@/) seen = 1
+    if (is_def || line ~ /^(pub(\([a-z]+\))? )?(async )?(model|class|enum|trait|newtype|const|static|type|module) / || line ~ /^@/) seen = 1
   }
   if (is_def || is_type) {
     depth++; sind[depth] = ind; kind[depth] = (is_def ? "def" : "type")
     at = FILENAME ":" FNR ":" line
-    pending = (line ~ /:[ ]*(#.*)?$/) ? 2 : 1
+    pending = documentation_after_header(line)
     next
   }
   if (line ~ /^[ ]*module [A-Za-z_]+:/) { depth++; sind[depth] = ind; kind[depth] = "module"; next }

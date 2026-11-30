@@ -1,12 +1,52 @@
 """Reproduce the exhaustive native projections from the graph's authored executable schemas."""
 
+from std.encoding.hex import hexlify
 from std.environ import args
 from std.fs import Path
+from std.hash import sha256
 from check_support import read, repository_root
-from generate_namespace_projection import fields, hex_literal, label_id
 
 const PREFIX: str = "incan.graph.executable/1/"
 const HEADER: str = "// Generated from the Incan executable shapes by scripts/generate_executable_projection.incn."
+
+
+def label_id(name: str) -> str:
+    """Derive the stable six-byte member identity from its schema label."""
+    return hexlify(sha256.digest(name.encode()))[:12]
+
+
+def hex_literal(source: str, width: int) -> Result[str, str]:
+    """Read one fixed-width selector in the generator's literal byte spelling."""
+    if len(source) != width * 4:
+        return Err("unexpected namespace selector width: " + source)
+    mut result = ""
+    for i in range(width):
+        offset = i * 4
+        pair = source[offset + 2:offset + 4]
+        if source[offset:offset + 2] != "\\x" or pair[0] not in "0123456789abcdef" or pair[1] not in "0123456789abcdef":
+            return Err("invalid namespace selector: " + source)
+        result += pair
+    return Ok(result)
+
+
+def fields(line: str) -> Result[list[str], str]:
+    """Validate each authored field selector and format its native projection member."""
+    mut output: list[str] = []
+    mut selected: set[str] = set()
+    for part in line.split("ModelField(identity=b\"")[1:]:
+        pieces = part.split("\"")
+        if len(pieces) < 6 or pieces[1] != ", name=" or pieces[3] != ", storage=":
+            return Err("unrecognized namespace field: " + part)
+        name = pieces[2].clone()
+        mut label = name.clone()
+        if pieces[5].startswith(", canonical=false)"):
+            label = "checked_namespace.presentation." + name
+        identity = hex_literal(pieces[0], 6)?
+        if identity != label_id(label) or identity in selected:
+            return Err("invalid or repeated namespace field: " + name)
+        selected.add(identity)
+        output.append(name + ": 0x" + identity)
+    return Ok(output)
 
 
 def omitted_fields(name: str) -> str:

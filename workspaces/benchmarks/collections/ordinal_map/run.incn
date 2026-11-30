@@ -9,8 +9,8 @@ from std.fs import Path
 
 def main() -> None:
     """Parse positive corpus counts, run each available implementation, and preserve optional skip status 77."""
-    arguments = args().unwrap_or([])
-    match run(arguments[1:]):
+    result = args().map_err((error) => error.message()).and_then((arguments) => run(arguments[1:]))
+    match result:
         Ok(_) => exit(0)
         Err(message) =>
             println(f"ordinal map benchmark: {message}")
@@ -82,14 +82,15 @@ def positive(value: str) -> Result[int, str]:
 def source_directory() -> Result[Path, str]:
     """Find the OrdinalMap benchmark sources above this program's output path."""
     binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
+    executable = Path(binary.to_string_lossy().into_owned())
+    mut directory = executable.parent()
     while true:
         candidate = directory.joinpath("workspaces/benchmarks/collections/ordinal_map")
         if candidate.joinpath("ordinal_map.incn").is_file():
             return Ok(candidate)
         parent = directory.parent()
         if parent.0 in [directory.0, "", "."]:
-            return Err("cannot find the OrdinalMap benchmark sources")
+            return Err(f"cannot find the OrdinalMap benchmark sources above {executable.0}")
         directory = parent
 
 

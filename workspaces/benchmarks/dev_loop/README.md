@@ -1,6 +1,6 @@
 # Development-loop benchmarks
 
-Measure #1675 on an installed dev.8 toolchain freshly installed from a pack of the source being evaluated. Select `INCAN`, `INCAN_HOME`, and matching `INCAN_STDLIB`, then run `incan run workspaces/benchmarks/dev_loop/run.incn`. Set `BENCH_SCRATCH` to a local scratch directory and optionally `DEV_LOOP_REPORT` to a report path. The installed toolchain is required. `SAMPLES` defaults to 15 and cannot be lower.
+Measure #1675 on a toolchain freshly installed from a pack of the source being evaluated. Select `INCAN`, `INCAN_HOME`, and matching `INCAN_STDLIB`, then run `incan run workspaces/benchmarks/dev_loop/run.incn`. Set `BENCH_SCRATCH` to a local scratch directory and optionally `DEV_LOOP_REPORT` to a report path. The installed toolchain is required. `SAMPLES` defaults to 15 and cannot be lower.
 
 The harness creates three subjects: one application source file, two application modules, and an application with a path-dependency library. Each has one test exercising the editable value function. Every edit changes that function's returned generation; run samples verify the exact printed generation. Tests must execute and report a passing outcome. Unchanged operations are conditioned immediately before measurement.
 

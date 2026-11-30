@@ -10,6 +10,7 @@ from scratch import scratch_directory
 
 
 pub def test_store_view_transport() -> Result[None, str]:
+    """Recover the selected view from its portable descriptor and require that descriptor to be valid."""
     scratch = scratch_directory()?
     root = scratch.path()
     first = root.joinpath("first")

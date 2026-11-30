@@ -3,4 +3,5 @@ Shared utilities
 """
 
 pub def format_date(year: int, month: int, day: int) -> str:
+    """Join the supplied date components with hyphens."""
     return f"{year}-{month}-{day}"

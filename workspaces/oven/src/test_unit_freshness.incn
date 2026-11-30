@@ -199,6 +199,7 @@ def ordinary_unit() -> UnitDescription:
 
 
 pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_reports() -> Result[None, str]:
+    """Keep separate witness and report paths for both formats and recover a damaged typed descriptor."""
     scratch = scratch_directory()?
     mut unit = ordinary_unit()
     unit.project_root = scratch.path().0

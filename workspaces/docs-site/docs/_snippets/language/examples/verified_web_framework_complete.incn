@@ -6,6 +6,8 @@ from std.serde import json
 
 @derive(Clone, json)
 model Item:
+    """Describe a catalog item with its identifier, name, and price."""
+
     id: int
     name: str
     price: float
@@ -13,19 +15,23 @@ model Item:
 
 @route("/api/items", methods=[GET])
 async def list_items() -> Json[list[Item]]:
+    """Return two sample items as a JSON list."""
     return Json([Item(id=1, name="Keyboard", price=79.0), Item(id=2, name="Mouse", price=39.0)])
 
 
 @route("/api/items/{id}", methods=[GET])
 async def get_item(id: int) -> Json[Item]:
+    """Construct a sample item from the identifier in the URL."""
     return Json(Item(id=id, name=f"Item {id}", price=9.99))
 
 
 @route("/health", methods=[GET])
 async def health() -> Response:
+    """Return a successful health response."""
     return Response.ok()
 
 
 def main() -> None:
+    """Serve the sample catalog on the local loopback address."""
     println("Starting API server at http://localhost:8080")
     App.run(host="127.0.0.1", port=8080)

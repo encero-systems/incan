@@ -37,25 +37,33 @@ if __name__ == "__main__":
 
 
 trait Describable:
+    """Require adopters to supply a description for display."""
+
     def describe(self) -> str
 
 
 class Animal with Describable:
+    """Use a name and the current age to fulfill the description contract."""
+
     name: str
     age: int
 
     @staticmethod
     pub def new(name: str, age: int) -> Animal:
+        """Create an animal with its initial name and age."""
         return Animal(name=name, age=age)
 
     def describe(self) -> str:
+        """Report the animal's name and current age."""
         return f"{self.name} is {self.age} years old"
 
     pub def have_birthday(mut self) -> None:
+        """Advance the animal's age by one year."""
         self.age = self.age + 1
 
 
 def main() -> None:
+    """Print the same pet's description before and after a birthday."""
     mut pet = Animal.new(name="Buddy", age=3)
     println(pet.describe())
     pet.have_birthday()

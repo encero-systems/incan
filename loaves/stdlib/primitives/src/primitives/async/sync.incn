@@ -51,9 +51,11 @@ pub model SemaphoreAcquireError with Error:
     """
 
     def message(self) -> str:
+        """Explain why closing the semaphore prevented acquisition."""
         return "failed to acquire semaphore permit: semaphore closed"
 
     def source(self) -> Option[str]:
+        """Return no chained error for a closed semaphore."""
         return None
 
 

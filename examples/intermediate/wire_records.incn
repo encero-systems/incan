@@ -48,6 +48,7 @@ def report_decode(label: str, token: str, original: bytes) -> None:
 
 
 def main() -> None:
+    """Inspect wire field names and demonstrate strict token decoding with a checksum."""
     user = User(user_id=17, full_name="Ada Lovelace", email_address="ada@example.com")
 
     # The alias is metadata on the model, so the mapping can be read back rather than restated in a serializer.

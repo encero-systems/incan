@@ -6,6 +6,7 @@ from compiler_owner_records import encode_body_frame, encode_eligibility, read_b
 
 
 pub def test_selected_kernel_frames_and_owner_decisions() -> Result[None, str]:
+    """Bind body bytes and eligibility decisions to the selected record identity and reject altered frames."""
     key = RecordKey(family="body-ir", identity="function:one", identity_profile="incan.stable-declaration/1",
         origin="example", facet="checked", context="selected-final")
     other = RecordKey(family="body-ir", identity="function:two", identity_profile="incan.stable-declaration/1",

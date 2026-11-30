@@ -3,7 +3,7 @@
 from rust::std::process import Command, exit
 from std.environ import args, get_or
 from std.fs import Path
-from check_support import repository_root, write_stderr
+from check_support import filesystem_error, repository_root, write_stderr
 
 const SOURCE_VERIFIED_PROJECTS: FrozenList[str] = [
     "examples/advanced/async_worker_pipeline.incn",
@@ -97,7 +97,7 @@ pub def verify(root: Path, compiler: str, options: DocsExampleOptions) -> Result
 
 def verified_paths(directory: Path, pattern: str) -> Result[list[str], str]:
     """Return sorted paths for one verified snippet pattern, preserving traversal errors."""
-    paths = directory.rglob(pattern).map_err((error) => error.message())?
+    paths = directory.rglob(pattern).map_err(filesystem_error)?
     return Ok(sorted([path.0 for path in paths]))
 
 

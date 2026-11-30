@@ -4,6 +4,7 @@
 import std.math
 
 def main() -> None:
+    """Print the sum of greatest common divisors for deterministic pairs."""
     iterations = 10_000_000
     mut total = 0
     

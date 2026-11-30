@@ -10,10 +10,9 @@ use incan_lang::lang::decorators;
 use incan_lang::lang::keywords::KeywordId;
 use incan_lang::lang::stdlib;
 use incan_semantics_core::{
-    AssertShape, DecoratorFeature, RuntimeRequirement, SurfaceCallTarget, SurfaceExprLoweringAction,
-    SurfaceExprPayloadKind, SurfaceExprTypeCheck, SurfaceFeatureKey, SurfaceModifierKind, SurfaceModifierTypeCheck,
-    SurfaceSemanticsPack, SurfaceStmtLoweringAction, SurfaceStmtPayloadKind, SurfaceStmtTypeCheck,
-    decorator_feature_from_id,
+    AssertShape, DecoratorFeature, SurfaceCallTarget, SurfaceExprLoweringAction, SurfaceExprPayloadKind,
+    SurfaceExprTypeCheck, SurfaceFeatureKey, SurfaceModifierKind, SurfaceModifierTypeCheck, SurfaceSemanticsPack,
+    SurfaceStmtLoweringAction, SurfaceStmtPayloadKind, SurfaceStmtTypeCheck, decorator_feature_from_id,
 };
 
 /// Stdlib semantics pack implementation.
@@ -131,27 +130,6 @@ impl SurfaceSemanticsPack for StdlibSemanticsPack {
             return Some(SurfaceExprLoweringAction::RaceFor);
         }
         None
-    }
-
-    // ---- Runtime requirement scanning ----
-
-    /// Require the async runtime for checked async and await constructs.
-    fn modifier_runtime_requirement(&self, key: &SurfaceFeatureKey) -> RuntimeRequirement {
-        if matches!(
-            key,
-            SurfaceFeatureKey::SoftKeyword(KeywordId::Async) | SurfaceFeatureKey::SoftKeyword(KeywordId::Await)
-        ) {
-            return RuntimeRequirement::AsyncRuntime;
-        }
-        RuntimeRequirement::None
-    }
-
-    /// Require the async runtime when the async standard module is imported.
-    fn import_runtime_requirement(&self, module: &str) -> RuntimeRequirement {
-        if module == "async" {
-            return RuntimeRequirement::AsyncRuntime;
-        }
-        RuntimeRequirement::None
     }
 }
 

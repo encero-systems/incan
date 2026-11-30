@@ -117,6 +117,18 @@ pub(crate) fn run_panic_rows(rows: &[PanicRow]) {
     );
 }
 
+/// Sets up each row's subject with a fallible `setup` and runs the row's check on it; a failed setup fails its row.
+pub(crate) fn run_fallible_source_mut_rows<S, E: Debug>(
+    rows: &[SourceMutRow<S, E>],
+    setup: impl Fn(&str) -> Result<S, String>,
+) {
+    run_rows(
+        rows,
+        |row| row.name,
+        |row| (row.check)(row.source, setup(row.source)?).map_err(|error| format!("{error:?}")),
+    );
+}
+
 /// Sets up each row's subject from its source with `setup` and runs the row's check on it.
 pub(crate) fn run_source_mut_rows<S, E: Debug>(rows: &[SourceMutRow<S, E>], setup: impl Fn(&str) -> S) {
     run_rows(

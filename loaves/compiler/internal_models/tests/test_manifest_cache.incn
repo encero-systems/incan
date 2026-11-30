@@ -8,6 +8,7 @@ from manifest_cache import (
 
 
 pub def test_retained_manifest_evidence() -> Result[None, str]:
+    """Round-trip manifest summaries and reject evidence with a changed guard, kind or facts payload."""
     guard = sha256.digest(b"observed source and compiler")
     other = sha256.digest(b"changed source or compiler")
     digest = sha256.digest(b"public manifest")

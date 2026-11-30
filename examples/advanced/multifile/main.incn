@@ -17,6 +17,7 @@ import utils::is_valid_email
 
 
 def main() -> None:
+    """Use imported models and helpers to print a greeting and product totals."""
     println("=== Multi-file Import Example ===")
     println("")
     user = User(name="Alice", email="alice@example.com", age=30)

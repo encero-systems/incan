@@ -6,7 +6,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_test_support import Outcome, run_check, write
-from check_support import git, read, repository_root
+from check_support import filesystem_error, git, read, repository_root
 
 
 def test_missing_file_and_directory_report_document_and_line() -> Result[None, str]:
@@ -174,7 +174,7 @@ def fixture_launcher() -> str:
     return '''from rust::std::process import Command, exit
 from std.environ import args, get_or
 from std.fs import Path
-from check_support import write_stderr
+from check_support import filesystem_error, write_stderr
 
 
 def main() -> None:
@@ -196,7 +196,7 @@ def run(arguments: list[str]) -> Result[i32, str]:
         return Ok(status.code().unwrap_or(1))
     if arguments == ["run", "scripts/check_reference_contract.incn", "--", "--all"]:
         sentinel = Path("checks-started")
-        sentinel.write_text("reference check reached", "utf-8", "strict", None).map_err((error) => error.message())?
+        sentinel.write_text("reference check reached", "utf-8", "strict", None).map_err(filesystem_error)?
         return Ok(0)
     if arguments in [
         ["run", "scripts/check_us_english.incn"],
@@ -212,7 +212,7 @@ def run(arguments: list[str]) -> Result[i32, str]:
 
 def fixture() -> Result[TemporaryDirectory, str]:
     """Create an isolated tree with its mandatory empty exception file."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     write(temporary.path(), "scripts/check_doc_paths.allow", "")?
     return Ok(temporary)
 
@@ -225,7 +225,7 @@ def require_archive_command_match(root: Path, repository: Path) -> Result[None, 
     for name in ["check_learning_journey.incn", "docs_check_support.incn"]:
         write(site, f"scripts/{name}", read(source_site.joinpath(f"scripts/{name}"))?)?
     for name in ["docs", "mkdocs.yml"]:
-        site.joinpath(name).symlink_to(source_site.joinpath(name)).map_err((error) => error.message())?
+        site.joinpath(name).symlink_to(source_site.joinpath(name)).map_err(filesystem_error)?
     manifest = "workspaces/oven/loaf.toml"
     write(root, manifest, read(repository.joinpath(manifest))?)?
 
@@ -255,7 +255,7 @@ def require_component_manifest_diagnostic(root: Path, repository: Path) -> Resul
         write(site, f"scripts/{name}", read(source_site.joinpath(f"scripts/{name}"))?)?
     relative = "docs/shared/incapunk/incus-library/manifest.json"
     write(site, relative, "{")?
-    canonical_site = site.resolve().map_err((error) => error.message())?
+    canonical_site = site.resolve().map_err(filesystem_error)?
     manifest = canonical_site.joinpath(relative)
 
     executable: str = var("INCAN").unwrap_or("incan")

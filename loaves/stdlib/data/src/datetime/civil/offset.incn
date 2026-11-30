@@ -215,8 +215,10 @@ pub model DateTimeOffset with OrdinalKey:
             )
 
     def _utc_seconds(self) -> int:
+        """Shift the civil second count to UTC so different fixed offsets can be compared."""
         return self.datetime._epoch_seconds() - self.offset.seconds
 
 
 def _strftime_datetime_offset(datetime: DateTimeOffset, format: str) -> Result[str, DateTimeError]:
+    """Render civil date and time fields with numeric UTC offset directives enabled."""
     return _strftime_datetime_inner(datetime.datetime, datetime.offset, true, format)

@@ -4,18 +4,23 @@ from std.serde import json
 
 @derive(json)
 model Greeting:
+    """Carry the greeting message returned as JSON."""
+
     message: str
 
 
 @route("/")
 async def index() -> Response:
+    """Return the example home page as HTML."""
     return Response.html("<h1>Hello from Incan!</h1>")
 
 
 @route("/api/greet/{name}")
 async def greet(name: str) -> Json[Greeting]:
+    """Use the name from the URL to build a JSON greeting."""
     return Json(Greeting(message=f"Hello, {name}!"))
 
 
 def main() -> None:
+    """Start the example server on port 8080."""
     App.run(port=8080)

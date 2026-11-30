@@ -9,5 +9,6 @@ from pub::reporting import report_json, report_value
 
 
 def main() -> None:
+    """Print the base report value and the JSON API enabled on the dependency."""
     println(f"value: {report_value()}")
     println(f"json:  {report_json('report')}")

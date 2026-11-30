@@ -224,67 +224,83 @@ pub(super) fn project(positions: &Positions, graph: &Graph, fields: &mut Vec<Str
     for (span, invocation) in &graph.invocations {
         let mut row = vec![anchor(positions, *span)?];
         let key = canonical_key(&row);
-        row.push(positions.identity(&invocation.callee)?);
-        match &invocation.result_requirement {
-            Some(ty) => {
-                row.push("some".into());
-                super::types::type_fields(ty, &mut row)?;
-            }
-            None => row.push("none".into()),
-        }
-        loan_option(invocation.receiver, &mut row);
-        row.push(invocation.receiver_owned.to_string());
-        match &invocation.receiver_source {
-            Some(source) => {
-                row.push("some".into());
-                place(positions, source, &mut row)?;
-            }
-            None => row.push("none".into()),
-        }
-        row.push(invocation.receiver_dependencies.len().to_string());
-        row.extend(invocation.receiver_dependencies.iter().map(|loan| loan.0.to_string()));
-        row.push(invocation.arguments.len().to_string());
-        for argument in &invocation.arguments {
-            row.extend([
-                anchor(positions, argument.span)?,
-                argument.slot.to_string(),
-                argument.written_position.to_string(),
-                match argument.access {
-                    IncanInputAccess::Inferred => "inferred",
-                    IncanInputAccess::InferredShared => "inferred_shared",
-                    IncanInputAccess::Shared => "shared",
-                    IncanInputAccess::Exclusive => "exclusive",
-                    IncanInputAccess::Owned => "owned",
-                }
-                .into(),
-            ]);
-            loan_option(argument.loan, &mut row);
-            match &argument.source {
-                Some(source) => {
-                    row.push("some".into());
-                    place(positions, source, &mut row)?;
-                }
-                None => row.push("none".into()),
-            }
-            row.push(argument.closed_enum_parameter_observer.to_string());
-            input_evaluation(&argument.evaluation, &mut row);
-        }
-        match &invocation.receiver_evaluation {
-            Some(evaluation) => {
-                row.push("some".into());
-                input_evaluation(evaluation, &mut row);
-            }
-            None => row.push("none".into()),
-        }
-        row.push(invocation.completion_node.to_string());
-        row.push(invocation.final_accesses.len().to_string());
-        row.extend(invocation.final_accesses.iter().map(usize::to_string));
+        invocation_fields(positions, invocation, &mut row)?;
         invocations.push((key, row));
     }
     ordered_fields(invocations, fields)?;
     closures(positions, graph, fields)?;
     fields.push(graph.nodes.len().to_string());
-    for node in &graph.nodes {
+    node_fields(positions, &graph.nodes, fields)?;
+    Ok(())
+}
+
+/// One invocation's callee, result requirement, receiver, arguments and completion, after its span.
+fn invocation_fields(
+    positions: &Positions,
+    invocation: &Invocation,
+    row: &mut Vec<String>,
+) -> Result<(), NodeBindingError> {
+    row.push(positions.identity(&invocation.callee)?);
+    match &invocation.result_requirement {
+        Some(ty) => {
+            row.push("some".into());
+            super::types::type_fields(ty, row)?;
+        }
+        None => row.push("none".into()),
+    }
+    loan_option(invocation.receiver, row);
+    row.push(invocation.receiver_owned.to_string());
+    match &invocation.receiver_source {
+        Some(source) => {
+            row.push("some".into());
+            place(positions, source, row)?;
+        }
+        None => row.push("none".into()),
+    }
+    row.push(invocation.receiver_dependencies.len().to_string());
+    row.extend(invocation.receiver_dependencies.iter().map(|loan| loan.0.to_string()));
+    row.push(invocation.arguments.len().to_string());
+    for argument in &invocation.arguments {
+        row.extend([
+            anchor(positions, argument.span)?,
+            argument.slot.to_string(),
+            argument.written_position.to_string(),
+            match argument.access {
+                IncanInputAccess::Inferred => "inferred",
+                IncanInputAccess::InferredShared => "inferred_shared",
+                IncanInputAccess::Shared => "shared",
+                IncanInputAccess::Exclusive => "exclusive",
+                IncanInputAccess::Owned => "owned",
+            }
+            .into(),
+        ]);
+        loan_option(argument.loan, row);
+        match &argument.source {
+            Some(source) => {
+                row.push("some".into());
+                place(positions, source, row)?;
+            }
+            None => row.push("none".into()),
+        }
+        row.push(argument.closed_enum_parameter_observer.to_string());
+        input_evaluation(&argument.evaluation, row);
+    }
+    match &invocation.receiver_evaluation {
+        Some(evaluation) => {
+            row.push("some".into());
+            input_evaluation(evaluation, row);
+        }
+        None => row.push("none".into()),
+    }
+    row.push(invocation.completion_node.to_string());
+    row.push(invocation.final_accesses.len().to_string());
+    row.extend(invocation.final_accesses.iter().map(usize::to_string));
+    Ok(())
+}
+
+/// Each flow node's event, successors and anchor.
+fn node_fields(positions: &Positions, nodes: &[Node], fields: &mut Vec<String>) -> Result<(), NodeBindingError> {
+    for node in nodes {
         match &node.event {
             Event::Nothing => fields.push("nothing".into()),
             Event::Borrow(loan) => fields.extend(["borrow".into(), loan.0.to_string()]),

@@ -307,19 +307,8 @@ pub type Path = newtype str:
             `file = Path("report.txt").open("w")?`
         """
         _validate_open_options(self, mode, buffering, encoding, errors, newline)?
-        match _open_file(self, mode):
-            Ok(handle) =>
-                return Ok(
-                    File(
-                        path=self,
-                        mode=mode,
-                        handle=handle,
-                        encoding=encoding,
-                        errors=errors,
-                        newline=newline,
-                    ),
-                )
-            Err(err) => return Err(err)
+        handle = _open_file(self, mode)?
+        return Ok(File(path=self, mode=mode, handle=handle, encoding=encoding, errors=errors, newline=newline))
 
     pub def iterdir(self) -> Result[list[Path], IoError]:
         """

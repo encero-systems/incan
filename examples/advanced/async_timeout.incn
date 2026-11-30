@@ -11,15 +11,18 @@ from std.async.time import sleep, timeout
 
 
 async def quick_value() -> int:
+    """Return a sample value after a delay shorter than the caller's timeout."""
     await sleep(0.01)
     return 7
 
 
 def blocking_value() -> int:
+    """Supply a synchronous callable for the blocking task API."""
     return 42
 
 
 async def main() -> None:
+    """Print the results of a blocking task and a call with a timeout."""
     # ---- blocking wrapper ----
     match await spawn_blocking(blocking_value):
         Ok(value) => println(f"blocking value: {value}")

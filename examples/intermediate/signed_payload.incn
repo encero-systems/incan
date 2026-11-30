@@ -44,6 +44,7 @@ def describe(label: str, key: bytes, envelope: Envelope) -> None:
 
 
 def main() -> None:
+    """Compare verification results for the original and modified envelopes."""
     key = b"a key only the sender holds"
     original = seal(key, b"transfer 10 to alice")
 

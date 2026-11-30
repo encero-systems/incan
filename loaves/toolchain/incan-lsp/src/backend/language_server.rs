@@ -239,29 +239,22 @@ impl LanguageServer for IncanLanguageServer {
             }
 
             if let Some(preview) = api_metadata_preview_at_offset(&doc.api_metadata_previews, offset) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: preview.markdown.clone(),
-                    }),
-                    range: Some(span_to_range(&doc.source, preview.span.start, preview.span.end)),
-                }));
+                return Ok(Some(source_markdown_hover(
+                    &doc.source,
+                    preview.markdown.clone(),
+                    Some(preview.span),
+                )));
             }
 
             if let Some(scoped_symbol) =
                 scoped_symbol_at_offset(ast, &doc.source, &doc.library_imported_dsl_surfaces, offset)
             {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: scoped_symbol_hover_markdown(scoped_symbol.dependency_key, scoped_symbol.descriptor),
-                    }),
-                    range: Some(span_to_range(
-                        &doc.source,
-                        scoped_symbol.symbol_span.start,
-                        scoped_symbol.symbol_span.end,
-                    )),
-                }));
+                let markdown = scoped_symbol_hover_markdown(scoped_symbol.dependency_key, scoped_symbol.descriptor);
+                return Ok(Some(source_markdown_hover(
+                    &doc.source,
+                    markdown,
+                    Some(scoped_symbol.symbol_span),
+                )));
             }
         }
 
@@ -294,13 +287,7 @@ impl LanguageServer for IncanLanguageServer {
                 markdown.push_str(&format!("\n\n**Package feature state:** {note}"));
             }
 
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: markdown,
-                }),
-                range: Some(span_to_range(&doc.source, info.span.start, info.span.end)),
-            }));
+            return Ok(Some(source_markdown_hover(&doc.source, markdown, Some(info.span))));
         }
 
         Ok(None)

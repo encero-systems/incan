@@ -16,6 +16,7 @@ const MEMBER: str = "tuple<string,string,string,list<string>,list<string>,list<t
 
 
 def envelope_description() -> Description:
+    """Describe one admitted revision and the objects and references it retains."""
     return model_description(ENVELOPE, "incan.sealed.revision/1", [
         ModelField(identity=b"extern", name="external_revisions", storage="list<tuple<string,string,string>>"),
         ModelField(identity=b"key___", name="record_key", storage="string"),
@@ -28,6 +29,7 @@ def envelope_description() -> Description:
 
 
 def receipt_description() -> Description:
+    """Describe the verified membership and transport identifiers retained for a sealed set."""
     return model_description(RECEIPT, "incan.sealed.receipt/1", [
         ModelField(identity=b"deps__", name="set_dependencies", storage=STRINGS),
         ModelField(identity=b"entrie", name="entries", storage=f"list<{MEMBER}>"),
@@ -43,10 +45,12 @@ def receipt_description() -> Description:
 
 
 def strings(values: list[str]) -> Value:
+    """Encode an ordered receipt or envelope field as a list of Crumb text values."""
     return Value.List([Value.Text(item) for item in values])
 
 
 def read_strings(value: Value) -> Result[list[str], str]:
+    """Restore the ordered field and reject entries that are not text."""
     mut found: list[str] = []
     for item in items(value)?:
         found.append(text(item)?)
@@ -54,6 +58,7 @@ def read_strings(value: Value) -> Result[list[str], str]:
 
 
 def profile_value(profile: Profile) -> Value:
+    """Store the profile identity, schema, and codec in reader order."""
     return Value.Tuple([Value.Text(profile.identity), Value.Text(profile.schema), Value.Text(profile.codec)])
 
 
@@ -79,6 +84,7 @@ pub def local_envelope_objects(data: bytes) -> Result[list[str], str]:
 
 
 def member(item: Entry) -> Value:
+    """Encode one receipt member with its payloads, references, and external supplying sets."""
     mut references: list[Value] = []
     for reference in item.record.external:
         references.append(Value.Tuple([Value.Text(reference.set_root), Value.Text(reference.key), Value.Text(reference.revision), Value.Text(reference.value)]))

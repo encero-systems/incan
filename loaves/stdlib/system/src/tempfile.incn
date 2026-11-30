@@ -569,16 +569,19 @@ pub def SpooledTemporaryFile(max_size: int = 0) -> _SpooledTemporaryFile:
 
 
 def _dir_to_string(dir: Option[Path]) -> Option[str]:
+    """Pass through an explicit parent directory, or let the host choose its default."""
     match dir:
         Some(path) => return Some(path.0)
         None => return None
 
 
 def _parent_path(dir: Option[Path]) -> Path:
+    """Name the requested parent in errors, using a relative placeholder for the host default."""
     match _dir_to_string(dir):
         Some(value) => return Path(value)
         None => return Path(".")
 
 
 def _io_error(path: Path, operation: str, detail: str) -> IoError:
+    """Attach the temporary path and operation to the shared filesystem I/O error."""
     return _fs_io_error(path, operation, detail)

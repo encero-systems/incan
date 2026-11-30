@@ -5,6 +5,7 @@ from unit_document import decode_unit_document, encode_unit_document
 
 
 pub def test_unit_document() -> Result[None, str]:
+    """Verify the compiler unit's typed round trip and reject truncated, untyped or unexpected fields."""
     document = parse("""{
         "active_features": [],
         "c_abi_target": {"api_level": 34, "definitions": [], "deployment_target": "17", "sdk": {"capability": "sdk", "version": "latest"}, "target": "android", "toolchain": {"capability": "clang", "version": "9"}},

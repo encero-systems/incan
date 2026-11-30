@@ -13,6 +13,8 @@ pub const DESUGARER: str = "vocab.desugarer_artifact"
 pub const VOCABULARY: str = "vocab.unit_identity"
 
 pub enum ReadingKind:
+    """Identify the source fact and the format used to retain it for reuse."""
+
     Digest
     SearchPath
     RustProbe
@@ -21,6 +23,7 @@ pub enum ReadingKind:
     Vocabulary
 
     def family(self) -> tuple[bytes, str, str]:
+        """Return the family selector, schema name, and stored value type."""
         match self:
             ReadingKind.Digest => return (b"digest\x00", "installed-digest", "string")
             ReadingKind.SearchPath => return (b"search\x00", "search-index-path", "string")
@@ -39,6 +42,7 @@ pub enum ReadingKind:
             _ => return 1
 
     def contract(self) -> tuple[bytes, Description]:
+        """Describe the current record version and its selection, source, stamp, and value fields."""
         selector, name, storage = self.family()
         description = model_description(selector, f"incan.oven.retained-reading/{name}/{self.generation()}", [
             ModelField(identity=b"select", name="selection", storage="string"),
@@ -67,6 +71,7 @@ pub enum ReadingKind:
         return Ok(Some(self.public_value(fields[3].value)?))
 
     def stored_value(self, value: JsonValue) -> Result[Value, str]:
+        """Validate the JSON payload and encode it in the value type assigned to this family."""
         match self:
             ReadingKind.ProjectLock =>
                 if sorted(value.keys()) != ["digest", "manifest"]:
@@ -100,6 +105,7 @@ pub enum ReadingKind:
             _ => return Ok(Value.Text(value.expect_str().map_err((error) => error.message())?))
 
     def public_value(self, value: Value) -> Result[JsonValue, str]:
+        """Decode a stored payload, preserving absent worker fields and refusing repeated ones."""
         match self:
             ReadingKind.ProjectLock =>
                 pair = tuple_items(value, 2)?
@@ -134,6 +140,7 @@ pub enum ReadingKind:
 
 
 def optional_text(artifact: JsonValue, key: str) -> Result[Value, str]:
+    """Store an absent field as an empty list and a present string as one item."""
     mut result: list[Value] = []
     if let Some(value) = artifact.get(key):
         result.append(Value.Text(value.expect_str().map_err((error) => error.message())?))

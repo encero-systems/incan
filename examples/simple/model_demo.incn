@@ -3,15 +3,19 @@ Model and class demonstration
 """
 
 model User:
+    """Store the name and age used by the greeting example."""
+
     name: str
     age: int
 
 
 def greet_user(user: User) -> str:
+    """Build a greeting from the user's name."""
     return f"Hello, {user.name}!"
 
 
 def main() -> None:
+    """Construct a user and print its greeting."""
     println("Model demo")
     incan_user = User(name="Incan", age=42)
     println(greet_user(incan_user))

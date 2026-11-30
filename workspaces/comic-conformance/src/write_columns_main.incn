@@ -13,7 +13,7 @@ def run(manifest: str, choices: str) -> Result[i32, str]:
     corpus = load(Path(manifest))?
     source = Path(choices).read_text("utf-8", "strict").map_err((e) => e.message())?
     plans = parse(source).map_err((e) => e.message())?
-    report = run_column_writers(corpus, plans)
+    report = run_column_writers(corpus, plans)?
     println(report.document.to_json().map_err((e) => e.message())?)
     return Ok(report.exit_code)
 

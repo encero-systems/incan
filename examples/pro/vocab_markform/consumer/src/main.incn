@@ -15,6 +15,7 @@ def render_card(title: str, image_url: str) -> None:
 
 
 def main() -> None:
+    """Print the Markform library name and render a card with a title and preview image."""
     let name = markform_name()
     print(name)
     render_card("Welcome", "preview.png")

@@ -1,7 +1,7 @@
 """Count direct Rust panic helpers in the four Crumb codec sources under review."""
 
 from std.regex import Regex
-from check_support import read, repository_root, write_stderr
+from check_support import compile_pattern, read, repository_root, write_stderr
 
 const CRUMB: str = "loaves/stdlib/primitives/rust/src/crumb"
 
@@ -30,7 +30,7 @@ def rust_scan() -> Result[Regex, str]:
     character = "'(?:\\\\.|[^'\\\\])'"
     comments = "//[^\\n]*|/\\*.*?\\*/"
     calls = f"\\.\\s*(?:unwrap\\s*\\(\\s*\\)|expect\\s*\\(\\s*{quoted})"
-    return Regex(f"(?s){comments}|{raw}|{quoted}|{character}|{calls}").map_err((error) => error.message())
+    return compile_pattern(f"(?s){comments}|{raw}|{quoted}|{character}|{calls}")
 
 
 def call_sites(path: str, source: str, scan: Borrowed[Regex]) -> list[str]:

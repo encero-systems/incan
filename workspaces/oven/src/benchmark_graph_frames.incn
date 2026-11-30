@@ -188,4 +188,5 @@ def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
 
 
 def add_frame(mut result: GraphFrames, key: str, location: Location) -> None:
+    """Record the selected frame's byte length once per value digest and record key."""
     result.lengths[hexlify(location.digest) + "\t" + key] = location.length

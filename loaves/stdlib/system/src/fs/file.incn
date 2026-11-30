@@ -311,7 +311,7 @@ pub class OpenOptions:
         p = _as_path(path)
         mode = _mode_from_flags(self.readable, self.writable, self.appendable, self.truncating, self.creating_new)
 
-        match _open_primitive_file(
+        handle = _open_primitive_file(
             p,
             self.readable,
             self.writable,
@@ -319,9 +319,8 @@ pub class OpenOptions:
             self.truncating,
             self.creating,
             self.creating_new,
-        ):
-            Ok(handle) => return Ok(File(path=p, mode=mode, handle=handle, encoding=None, errors=None, newline=None))
-            Err(error) => return Err(error)
+        )?
+        return Ok(File(path=p, mode=mode, handle=handle, encoding=None, errors=None, newline=None))
 
 
 pub enum OpenFileMode(str):

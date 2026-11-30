@@ -2,6 +2,7 @@ from pub::studiokit import studiokit_name
 
 
 def main() -> None:
+    """Print the library name and demonstrate the workflow block's scoped operators."""
     let name = studiokit_name()
     print(name)
 

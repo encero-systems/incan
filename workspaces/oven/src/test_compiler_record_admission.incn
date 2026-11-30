@@ -160,6 +160,7 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
 
 
 pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membership() -> Result[None, str]:
+    """Require equivalent indexes to seal the same membership and a damaged typed index to fail admission."""
     scratch = scratch_directory()?
     before = scratch.path().joinpath("legacy")
     current = scratch.path().joinpath("current")

@@ -3,17 +3,27 @@
 from rust::incan_std_primitives::crumb import RowRequest, twin_row_reads, twin_row_writes
 from crate.primitives.crumb.budget import Budget
 from crate.primitives.crumb.descriptions import Description, DescriptionMode
-from crate.primitives.crumb.errors import CrumbFailure
+from crate.primitives.crumb.errors import CrumbError, CrumbFailure
 from crate.primitives.crumb.metadata_values import encode
 from crate.primitives.crumb.records import RowRecord
 from crate.primitives.crumb.registrations import KindRegistry
-from crate.primitives.crumb.encoding_errors import BinaryFailure
+from crate.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
 from crate.primitives.crumb.row_reader import read_prefix, read_rows
 from crate.primitives.crumb.row_twin import read_twin_rows
 from crate.primitives.crumb.row_writer import write_rows
 from crate.primitives.crumb.types import AbsentPolicy
 from crate.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
 from crate.primitives.views import MappedFile
+
+
+def crumb_failure_message(error: CrumbError) -> str:
+    """Render the original budget, metadata, or write failure for the test runner."""
+    return error.message()
+
+
+def binary_failure_message(error: BinaryError) -> str:
+    """Render the original row reader failure for the test runner."""
+    return error.message()
 
 
 def stored() -> Description:
@@ -52,17 +62,17 @@ def test_the_public_read_path_does_not_run_the_incan_twin() -> Result[None, str]
             value=Value.Integer(IntegerValue.Signed(7i128)),
         ),
     ]
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
     records = [RowRecord(key=b"record\x00", value=Value.Record(values))]
-    envelope = write_rows([stored()], records, registry, true, budget).map_err((e) => e.message())?
+    envelope = write_rows([stored()], records, registry, true, budget).map_err(crumb_failure_message)?
     owner = MappedFile.owned(envelope)?
     match owner.view(0, owner.len()):
         None => return Err("missing test view")
         Some(view) =>
             before = twin_row_reads()
-            rows = read_rows(view, [], registry, true, budget).map_err((e) => e.message())?
-            record = rows.read_record(0, budget).map_err((e) => e.message())?
+            rows = read_rows(view, [], registry, true, budget).map_err(binary_failure_message)?
+            record = rows.read_record(0, budget).map_err(binary_failure_message)?
             assert record.key == b"record\x00"
             assert rows.is_sealed()
             ran = twin_row_reads() - before
@@ -85,10 +95,10 @@ def one_record() -> list[RowRecord]:
 
 def test_the_public_write_path_does_not_run_the_incan_twin() -> Result[None, str]:
     """Writing an envelope through the public API does not run the retained Incan writer."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
     before = twin_row_writes()
-    _ = write_rows([stored()], one_record(), registry, true, budget).map_err((e) => e.message())?
+    _ = write_rows([stored()], one_record(), registry, true, budget).map_err(crumb_failure_message)?
     ran = twin_row_writes() - before
     assert ran == 0u64, f"the public write path encoded {ran} envelope(s) in the Incan twin"
     return Ok(None)
@@ -114,9 +124,9 @@ def admission(envelope: bytes, exact: bool, bytes_left: int, elements_left: int)
 
 def test_the_native_entry_admits_from_the_public_api_inputs() -> Result[None, str]:
     """The entry reports the count, seal and length of an envelope, and positions trailing bytes and a bad seal."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    envelope = write_rows([stored()], one_record(), registry, true, budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
+    envelope = write_rows([stored()], one_record(), registry, true, budget).map_err(crumb_failure_message)?
     admitted = admission(envelope, true, 1048576, 1048576).admit()
     assert admitted.admitted(), f"the native entry refused a written envelope: {admitted.category}"
     assert admitted.records == 1
@@ -139,9 +149,9 @@ def test_the_native_entry_admits_from_the_public_api_inputs() -> Result[None, st
 
 def test_the_native_entry_charges_exactly_the_allowance_it_reports() -> Result[None, str]:
     """An allowance of exactly the reported charges admits the envelope again; one element less refuses it."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    envelope = write_rows([stored()], one_record(), registry, false, budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
+    envelope = write_rows([stored()], one_record(), registry, false, budget).map_err(crumb_failure_message)?
     first = admission(envelope, true, 1048576, 1048576).admit()
     assert first.admitted()
     again = admission(envelope, true, first.bytes_charged, first.elements_charged).admit()
@@ -153,9 +163,9 @@ def test_the_native_entry_charges_exactly_the_allowance_it_reports() -> Result[N
 
 def test_native_budget_refusals_preserve_the_twins_primitive_cause() -> Result[None, str]:
     """The public native route retains the same typed exhausted-resource cause as the Incan twin."""
-    mut setup = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    envelope = write_rows([stored()], one_record(), registry, false, setup).map_err((e) => e.message())?
+    mut setup = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], setup).map_err(crumb_failure_message)?
+    envelope = write_rows([stored()], one_record(), registry, false, setup).map_err(crumb_failure_message)?
     measured = admission(envelope, true, 1048576, 1048576).admit()
     assert measured.admitted()
     owner = MappedFile.owned(envelope)?
@@ -164,10 +174,10 @@ def test_native_budget_refusals_preserve_the_twins_primitive_cause() -> Result[N
         Some(view) =>
             mut native_budget = Budget
                 .create(bytes=measured.bytes_charged, elements=measured.elements_charged - 1, depth=64)
-                .map_err((e) => e.message())?
+                .map_err(crumb_failure_message)?
             mut twin_budget = Budget
                 .create(bytes=measured.bytes_charged, elements=measured.elements_charged - 1, depth=64)
-                .map_err((e) => e.message())?
+                .map_err(crumb_failure_message)?
             native = match read_rows(view, [], registry, false, native_budget):
                 Ok(_) => return Err("the short native allowance was admitted")
                 Err(error) => error
@@ -191,14 +201,14 @@ def test_native_budget_refusals_preserve_the_twins_primitive_cause() -> Result[N
 
 def test_the_native_entry_admits_a_supplied_description_by_its_d_encoding() -> Result[None, str]:
     """A reference envelope refuses without its description and admits it supplied in its D encoding."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
     reference = Description(metadata=stored().metadata, mode=DescriptionMode.Reference)
-    envelope = write_rows([reference], one_record(), registry, false, budget).map_err((e) => e.message())?
+    envelope = write_rows([reference], one_record(), registry, false, budget).map_err(crumb_failure_message)?
     missing = admission(envelope, true, 1048576, 1048576).admit()
     assert missing.category == "missing_description"
     mut supplied = admission(envelope, true, 1048576, 1048576)
-    supplied.supply(encode(stored().metadata, budget).map_err((e) => e.message())?)
+    supplied.supply(encode(stored().metadata, budget).map_err(crumb_failure_message)?)
     admitted = supplied.admit()
     assert admitted.admitted(), f"the supplied description was not admitted: {admitted.category}"
     assert admitted.records == 1
@@ -207,23 +217,23 @@ def test_the_native_entry_admits_a_supplied_description_by_its_d_encoding() -> R
 
 def test_the_public_row_set_reads_fields_and_descriptions_natively() -> Result[None, str]:
     """A field's cell, its value and the written description come from the native set, with the reader's refusals."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    envelope = write_rows([stored()], one_record(), registry, false, budget).map_err((e) => e.message())?
+    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err(crumb_failure_message)?
+    registry = KindRegistry.create([], budget).map_err(crumb_failure_message)?
+    envelope = write_rows([stored()], one_record(), registry, false, budget).map_err(crumb_failure_message)?
     owner = MappedFile.owned(envelope)?
     match owner.view(0, owner.len()):
         None => return Err("missing test view")
         Some(view) =>
             before = twin_row_reads()
-            rows, consumed = read_prefix(view, [], registry, false, budget).map_err((e) => e.message())?
+            rows, consumed = read_prefix(view, [], registry, false, budget).map_err(binary_failure_message)?
             assert consumed == len(envelope)
             assert rows.len() == 1
-            match rows.field_view(0, b"field1", budget).map_err((e) => e.message())?:
+            match rows.field_view(0, b"field1", budget).map_err(binary_failure_message)?:
                 None => return Err("a required field had no cell")
                 Some(cell) =>
                     assert cell.len() == 1
                     assert cell.read_u8(0) == Some(7u8)
-            match rows.read_field(0, b"field1", budget).map_err((e) => e.message())?:
+            match rows.read_field(0, b"field1", budget).map_err(binary_failure_message)?:
                 Value.Integer(number) =>
                     assert number == IntegerValue.Signed(7i128)
                 _ => return Err("the selected field's value changed")
@@ -235,10 +245,10 @@ def test_the_public_row_set_reads_fields_and_descriptions_natively() -> Result[N
                 Ok(_) => return Err("a record past the set was read")
                 Err(error) =>
                     assert error.kind == BinaryFailure.RecordIndex
-            written = rows.descriptions(budget).map_err((e) => e.message())?
+            written = rows.descriptions(budget).map_err(binary_failure_message)?
             assert len(written) == 1
             assert written[0].mode == DescriptionMode.Inline
-            read_back = encode(written[0].metadata, budget).map_err((e) => e.message())?
-            assert read_back == encode(stored().metadata, budget).map_err((e) => e.message())?
+            read_back = encode(written[0].metadata, budget).map_err(crumb_failure_message)?
+            assert read_back == encode(stored().metadata, budget).map_err(crumb_failure_message)?
             assert twin_row_reads() == before, "the public row set ran the Incan twin"
     return Ok(None)

@@ -149,6 +149,7 @@ pub def test_a_selected_registry_entry_is_named_from_its_admission_without_an_ob
 
 
 pub def test_replacing_a_staged_payload_rechecks_its_new_transport_proof() -> Result[None, str]:
+    """Require a replacement payload to prove its new producer even when its bytes match the old payload."""
     scratch = scratch_directory()?
     staged = scratch.path().joinpath("standard.incnbody")
     incoming = scratch.path().joinpath("incoming.incnbody")
@@ -188,6 +189,7 @@ pub def test_service_generation_follows_binary_bytes_not_its_path() -> Result[No
 
 
 def write_portable_producer(path: Path, identity: str, digest: str) -> Result[None, str]:
+    """Write a producer claim for the staged payload before the import verifies the claim."""
     record = JsonValue.object({
         "schema": JsonValue.string(PUBLICATION_SCHEMA),
         "unit": JsonValue.string(identity),

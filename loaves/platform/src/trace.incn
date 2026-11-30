@@ -340,9 +340,11 @@ pub model ProducerAttempt:
 
     @staticmethod
     pub def opened(clock: Clock, channel: str, producer: str, address: str) -> Self:
+        """Bind the attempt's clock and producer address to its trace channel."""
         return ProducerAttempt(clock=clock, channel=channel, producer=producer, address=address)
 
     pub def event(self, kind: str, outcome: str) -> None:
+        """Append and flush an event for this attempt when its trace writer is available."""
         work = f"{id()}:{self.clock.span}"
         span = complete(self.clock, self.producer, kind, self.address, work=work, outcome=outcome)
         # Preserve the entrance even if the evaluator exits or rejects its inputs before it reports a result.

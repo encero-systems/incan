@@ -7,7 +7,7 @@ from rust::std::string import String as RustString
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
 from std.environ import args
-from std.fs import Path
+from std.fs import IoError, Path
 from std.hash import file_digest
 from std.json import JsonValue
 
@@ -36,8 +36,8 @@ pub model Sample:
 
 def main() -> None:
     """Parse the historical operands, write the Markdown report, and refuse any failed sample."""
-    arguments = args().unwrap_or([])
-    match parse(arguments[1:]):
+    parsed = args().map_err((error) => error.message()).and_then((arguments) => parse(arguments[1:]))
+    match parsed:
         Ok(settings) =>
             match render(settings):
                 Ok(path) =>
@@ -74,22 +74,28 @@ pub def render(settings: Settings) -> Result[Path, str]:
     """
     Render one development-loop report.
 
+    The retained manifest identifies the measured toolchain for both live and standalone reports.
+
     1. Read and group retained TSV samples without changing them.
     2. Identify the exact harness, driver, Oven, and host.
     3. Write medians, spread, target counts, and successful sample counts.
     4. Refuse the run after publishing its report when any measured command failed.
     """
     # 1. The retained table is the only timing authority.
-    samples = parse_samples(read(settings.table)?)?
+    samples = parse_samples(read(settings.table)?).map_err((error) => f"{settings.table.0}: {error}")?
     groups = grouped(samples)
 
     # 2. Report identities make independently rendered corrections auditable.
     root = repository_root()?
-    manifest = JsonValue.parse(read(settings.samples.joinpath("toolchain.json"))?).map_err((error) => error.message())?
-    driver_value = required_text(manifest, "driver")?
+    manifest_path = settings.samples.joinpath("toolchain.json")
+    manifest = JsonValue
+        .parse(read(manifest_path)?)
+        .map_err((error) => f"invalid retained toolchain manifest {manifest_path.0}: {error.message()}")?
+    driver_value = required_text(manifest, manifest_path, "driver")?
     mut driver = Path(driver_value)
     if not driver_value.startswith("/"):
-        driver = settings.home.joinpath(f"toolchains/0.6.0-dev.11/{driver_value}")
+        version = required_text(manifest, manifest_path, "name")?
+        driver = toolchain_directory(settings.home, version)?.joinpath(driver_value)
     driver_digest = hexlify(file_digest(driver, "sha256").map_err((error) => error.message())?)
     oven_digest = hexlify(file_digest(settings.oven, "sha256").map_err((error) => error.message())?)
     commit = require("git", ["rev-parse", "HEAD"], root)?.stdout.strip()
@@ -120,8 +126,8 @@ pub def render(settings: Settings) -> Result[Path, str]:
     lines.append("| --- | --- | ---: | --- | ---: | --- | --- | --- |")
     for key in sorted([key for key in groups.keys()]):
         lines.append(render_group(groups[key]))
-    settings.report.parent().mkdir(true, true).map_err((error) => error.message())?
-    settings.report.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    settings.report.parent().mkdir(true, true).map_err(filesystem_error)?
+    settings.report.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err(filesystem_error)?
 
     # 4. The report remains useful evidence even when one or more commands refused.
     failed = [sample for sample in samples if sample.status != 0]
@@ -259,14 +265,37 @@ def thousandths(value: float) -> str:
     return f"{scaled // 1000}.{fraction}"
 
 
+pub def filesystem_error(error: IoError) -> str:
+    """Report the failed filesystem operation with its path and detail."""
+    return error.message()
+
+
 def read(path: Path) -> Result[str, str]:
     """Read one strict UTF-8 retained artifact."""
     return path.read_text("utf-8", "strict").map_err((error) => f"{path.0}: {error.message()}")
 
 
-def required_text(value: JsonValue, key: str) -> Result[str, str]:
-    """Read one required JSON string field without leaking the JSON error type."""
-    return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => error.message())
+def required_text(value: JsonValue, path: Path, key: str) -> Result[str, str]:
+    """Read one required manifest string field and identify its file if invalid."""
+    return value
+        .require(key)
+        .and_then((entry) => entry.expect_str())
+        .map_err((error) => f"{path.0}, field {key}: {error.message()}")
+
+
+pub def selected_toolchain(oven: Path, home: Path, working_directory: Path) -> Result[Path, str]:
+    """Locate the installed toolchain selected by the benchmark's Oven binary."""
+    version_fields = require(oven.0, ["--version"], working_directory)?.stdout.strip().split(" ")
+    if len(version_fields) != 2 or version_fields[0] not in ["incan", "oven"]:
+        return Err(f"unexpected version output from {oven.0}")
+    return toolchain_directory(home, version_fields[1])
+
+
+def toolchain_directory(home: Path, version: str) -> Result[Path, str]:
+    """Join a single installed version component under the toolchains directory."""
+    if version in ["", ".", ".."] or Path(version).name() != version or "\\" in version:
+        return Err(f"invalid toolchain version {version} for {home.0}")
+    return Ok(home.joinpath("toolchains").joinpath(version))
 
 
 pub model Captured:
@@ -292,11 +321,12 @@ def require(command: str, arguments: list[str], directory: Path) -> Result[Captu
 def repository_root() -> Result[Path, str]:
     """Find the repository above this report program's output directory."""
     binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
+    executable = Path(binary.to_string_lossy().into_owned())
+    mut directory = executable.parent()
     while true:
         if directory.joinpath("AGENTS.md").is_file() and directory.joinpath("workspaces/benchmarks").is_dir():
             return Ok(directory)
         parent = directory.parent()
         if parent.0 in [directory.0, "", "."]:
-            return Err("cannot find the repository above the dev-loop report program")
+            return Err(f"cannot find the dev-loop report repository above {executable.0}")
         directory = parent

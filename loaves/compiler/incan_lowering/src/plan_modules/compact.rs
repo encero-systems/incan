@@ -439,7 +439,7 @@ mod tests {
     /// Require the current staged positioned bytes and independent note, preserving an old scalar in the same scan.
     #[test]
     fn compact_notes_resolve_one_exact_positioned_page() -> Result<(), String> {
-        let root = directory("compact-positioned");
+        let root = directory("compact-positioned")?;
         let admissions = root.join("admissions");
         fs::create_dir_all(&admissions).map_err(|error| error.to_string())?;
         let (encoded, definition) = positioned_fixture()?;

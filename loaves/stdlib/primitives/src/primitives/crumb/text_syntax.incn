@@ -1,14 +1,7 @@
-"""Shared COMIC type parsing, spelling and description lookup."""
+"""Shared COMIC type spelling and description lookup."""
 
-from crate.primitives.crumb.budget import Budget
-from crate.primitives.crumb.text_tokens import TextTokens
 from crate.primitives.crumb.text_types import TextDescription, TextError, TextFailure, TextPosition
 from crate.primitives.crumb.types import ContainerKind, NominalKind, TypeNode
-
-
-pub def parse_type(mut tokens: TextTokens, mut budget: Budget) -> Result[TypeNode, TextError]:
-    """Parse one type through the caller's single streaming token object."""
-    return tokens.parse_type(budget)
 
 
 pub def type_spelling(value: TypeNode) -> str:
@@ -47,7 +40,10 @@ pub def description_at(
     """Require exactly one value-bearing declaration at a path."""
     mut found: list[TextDescription] = []
     for description in descriptions:
-        if description.path == path and (description.shape == NominalKind.Record or description.shape == NominalKind.Enum):
+        if (
+            description.path == path
+            and (description.shape == NominalKind.Record or description.shape == NominalKind.Enum)
+        ):
             found.append(description)
     if len(found) == 0:
         return Err(TextError(kind=TextFailure.UnknownDescription, position=position))

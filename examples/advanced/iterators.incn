@@ -17,6 +17,7 @@ for name, score in zip(names, scores):
 """
 
 def main() -> None:
+    """Show indexed, paired, and generated values through iterator operations."""
     println("Counting to 5:")
     for i in range(5):
         println(f"  {i}")

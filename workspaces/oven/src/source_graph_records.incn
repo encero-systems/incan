@@ -13,6 +13,7 @@ const REQUESTS: str = "list<tuple<string,option<string>,list<string>,string>>"
 
 
 def graph_description() -> Description:
+    """Describe the parallel per-scope fields for import requests, path witnesses, and surface digests."""
     return model_description(SOURCES, "incan.oven.source-graph/4", [
         ModelField(identity=b"import", name="imports_by_scope", storage=f"list<option<{REQUESTS}>>"),
         ModelField(identity=b"reach_", name="reach_by_scope", storage="list<tuple<string,list<tuple<string,string>>,list<string>>>"),
@@ -21,6 +22,7 @@ def graph_description() -> Description:
 
 
 def imports_description() -> Description:
+    """Describe a Rust import request list keyed by the source identity that produced it."""
     return model_description(IMPORTS, "incan.oven.rust-imports/2", [
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"import", name="imports", storage=REQUESTS),
@@ -28,6 +30,7 @@ def imports_description() -> Description:
 
 
 def text_list(values: list[JsonValue]) -> Result[Value, str]:
+    """Encode a JSON list of strings as a Crumb list, preserving its order and rejecting non-string entries."""
     mut result: list[Value] = []
     for value in values:
         result.append(Value.Text(value.expect_str().map_err((error) => error.message())?))
@@ -35,6 +38,7 @@ def text_list(values: list[JsonValue]) -> Result[Value, str]:
 
 
 def read_text_list(value: Value) -> Result[JsonValue, str]:
+    """Read a typed Crumb string list back into a JSON array in its stored order."""
     mut result: list[JsonValue] = []
     for item in items(value)?:
         result.append(JsonValue.string(text(item)?))
@@ -42,6 +46,7 @@ def read_text_list(value: Value) -> Result[JsonValue, str]:
 
 
 def requests(values: list[JsonValue]) -> Result[Value, str]:
+    """Encode each Rust import as a crate, optional version, feature list, and source tuple."""
     mut rows: list[Value] = []
     for item in values:
         if len(item.keys()) != 4:
@@ -56,6 +61,7 @@ def requests(values: list[JsonValue]) -> Result[Value, str]:
 
 
 def read_requests(value: Value) -> Result[list[JsonValue], str]:
+    """Decode Rust import tuples into JSON objects, representing an absent version as null."""
     mut result: list[JsonValue] = []
     for item in items(value)?:
         row = tuple_items(item, 4)?
@@ -73,12 +79,14 @@ def read_requests(value: Value) -> Result[list[JsonValue], str]:
 
 
 pub def encode_imports(identity: str, records: list[JsonValue]) -> Result[bytes, str]:
+    """Persist Rust import requests with the source identity required to reuse them."""
     return encode_graph_row(IMPORTS, imports_description(), [
         required_value(b"ident_", Value.Text(identity)), required_value(b"import", requests(records)?),
     ])
 
 
 pub def decode_imports(encoded: bytes, identity: str) -> Result[Option[list[JsonValue]], str]:
+    """Read the cached Rust import requests or return None when the stored source identity differs."""
     fields = decode_graph_row(encoded, IMPORTS, imports_description(), 2)?
     if text(fields[0].value)? != identity:
         return Ok(None)
@@ -86,6 +94,7 @@ pub def decode_imports(encoded: bytes, identity: str) -> Result[Option[list[Json
 
 
 pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
+    """Write import requests, path witnesses, and surfaces in matching scope order for independent reads."""
     mut reach: list[Value] = []
     mut imports: list[Value] = []
     mut surfaces: list[Value] = []
@@ -109,6 +118,7 @@ pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
 
 
 pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[JsonValue], str]:
+    """Read path witnesses alone or reconstruct scopes with Rust import requests and surface digests."""
     mut reach: list[Value] = []
     mut imports: list[Value] = []
     mut surfaces: list[Value] = []

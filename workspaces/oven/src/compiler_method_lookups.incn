@@ -17,6 +17,7 @@ from unit import UnitDescription
 
 
 def bind_members(mut prepared: Transaction, mut source: PreparedBodyRecordSource, key: RecordKey, page: bytes) -> Result[None, str]:
+    """Stage a membership page once and reject different bytes for the same key."""
     encoded = encode_record_key(key)?
     if source.holds(encoded):
         if not source.matches(encoded, page):
@@ -28,6 +29,7 @@ def bind_members(mut prepared: Transaction, mut source: PreparedBodyRecordSource
 
 
 def receiver_source(projection: Borrowed[SourceProjection], receiver: str) -> Result[SourceProjectionRecord, str]:
+    """Find the receiver's owning declaration among the selected module's type facets."""
     for owner in projection.owners:
         if owner.key.facet in ["model:" + receiver, "class:" + receiver, "enum:" + receiver, "newtype:" + receiver, "trait:" + receiver]:
             return Ok(owner)
@@ -39,6 +41,11 @@ pub def method_inputs(
     methods: Borrowed[MethodReads], local: RecordKey, value: bytes, mut projections: Dict[str, SourceProjection],
     unit: UnitDescription,
 ) -> Result[list[RecordRequest], str]:
+    """
+    Stage receiver and overload records and return the requests that select both.
+
+    For restored lookups, reuse the selected membership only if the caller and receiver still match.
+    """
     mut reads: list[RecordRequest] = []
     if local.identity in methods.groups:
         for lookup in methods.groups[local.identity]:

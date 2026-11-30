@@ -9,26 +9,36 @@ This example demonstrates:
 
 @requires(name: str)
 trait Loggable:
+    """Use an adopter's required name to label log messages."""
+
     def log(self, msg: str) -> None:
+        """Print a message prefixed by the adopter's name."""
         println(f"[{self.name}] {msg}")
 
 
 @requires(count: int)
 trait Counter:
+    """Provide a default update for an adopter's required integer count."""
+
     def bump(mut self) -> None:
+        """Increment the adopter's count by one."""
         self.count += 1
 
 
 class Service with Loggable, Counter:
+    """Supply the name and count used by both inherited trait methods."""
+
     name: str
     pub count: int = 0
 
     @staticmethod
     pub def new(name: str) -> Service:
+        """Create a named service with the default count of zero."""
         return Service(name=name)
 
 
 def main() -> None:
+    """Log a service's start and show its count after one increment."""
     mut s = Service.new(name="svc")
     s.log("starting")
     s.bump()

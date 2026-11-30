@@ -14,7 +14,7 @@ use super::{
 use crate::record_positions::{indexed_product, placed_record};
 use crate::resident_products::RestoreInputs;
 use crate::scalar_store::AdmittedPayload;
-use crate::tests::test_rows::{SourceMutRow, run_source_mut_rows};
+use crate::tests::test_rows::{SourceMutRow, run_fallible_source_mut_rows};
 use sha2::{Digest, Sha256};
 
 /// Offer the page at `path` by a frame range of `segment` in its directory's frame list, named by `digest`,
@@ -40,11 +40,11 @@ fn list_frame(path: &Path, segment: &Path, offset: usize, length: usize, digest:
 }
 
 /// A fresh directory for one test.
-pub(super) fn directory(test: &str) -> PathBuf {
+pub(super) fn directory(test: &str) -> Result<PathBuf, String> {
     let path = std::env::temp_dir().join(format!("incan-plan-modules-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("directory");
-    path
+    std::fs::create_dir_all(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    Ok(path)
 }
 
 fn restored(function: &str, placed: bool) -> AdmittedFunction {
@@ -86,8 +86,8 @@ fn names(directory: &Path) -> Vec<String> {
 }
 
 #[test]
-fn only_a_profiled_page_of_the_same_module_admits() {
-    let root = directory("pages");
+fn only_a_profiled_page_of_the_same_module_admits() -> Result<(), String> {
+    let root = directory("pages")?;
     let products = root.to_string_lossy().into_owned();
     let page = PlanModuleValue {
         module: "lone_alpha".into(),
@@ -99,9 +99,10 @@ fn only_a_profiled_page_of_the_same_module_admits() {
             event: vec![1],
         }],
     };
-    let encoded = encode_plan_module(&page).expect("page");
+    let encoded = encode_plan_module(&page)?;
     let basename = hex::encode("lone_alpha");
-    std::fs::write(root.join(format!("{basename}.incnmodule.reposition")), &encoded).expect("write");
+    std::fs::write(root.join(format!("{basename}.incnmodule.reposition")), &encoded)
+        .map_err(|error| error.to_string())?;
     assert!(admitted_page(Some(&products), "lone_alpha", None).events.is_empty());
     let admitted = admitted_page(Some(&products), "lone_alpha", Some("profile"));
     assert!(admitted.inspect_placement);
@@ -109,16 +110,18 @@ fn only_a_profiled_page_of_the_same_module_admits() {
         admitted.event("a").map(|event| event.key.clone()),
         Some("ef".repeat(32))
     );
-    std::fs::write(root.join(format!("{basename}.incnmodule.positioned")), &encoded).expect("write");
+    std::fs::write(root.join(format!("{basename}.incnmodule.positioned")), &encoded)
+        .map_err(|error| error.to_string())?;
     assert!(!admitted_page(Some(&products), "lone_alpha", Some("profile")).inspect_placement);
     let other = hex::encode("lone_beta");
-    std::fs::write(root.join(format!("{other}.incnmodule.positioned")), &encoded).expect("write");
+    std::fs::write(root.join(format!("{other}.incnmodule.positioned")), &encoded).map_err(|error| error.to_string())?;
     assert!(
         admitted_page(Some(&products), "lone_beta", Some("profile"))
             .events
             .is_empty()
     );
     let _ = std::fs::remove_dir_all(&root);
+    Ok(())
 }
 
 /// A placed product for a restored page entry, its requests and the event it came from.
@@ -158,7 +161,7 @@ fn restored_payload() -> Result<AdmittedPayload, String> {
 
 #[test]
 fn plan_module_directory_cases() {
-    run_source_mut_rows(PLAN_MODULE_DIRECTORY_CASES, directory);
+    run_fallible_source_mut_rows(PLAN_MODULE_DIRECTORY_CASES, directory);
 }
 
 const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[

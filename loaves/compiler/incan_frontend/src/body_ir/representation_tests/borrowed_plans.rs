@@ -33,9 +33,9 @@ fn spelled(template: &str, (shared, exclusive): (&str, &str)) -> String {
     out
 }
 
-/// Check, build and lower one library module, returning each named function's rendered locals and plan. A refused
-/// Rust reference spelling is set aside, so the plans of both spellings can be compared.
-fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+/// Check and build one library module's Body IR. A refused Rust reference spelling is set aside, so the plans of both
+/// spellings can be compared.
+fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
@@ -57,7 +57,12 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
         library_package: None,
         include_inline_tests: false,
     };
-    let module = crate::body_ir::build_body_ir_module(&program, &[], &facts, &context);
+    Ok(crate::body_ir::build_body_ir_module(&program, &[], &facts, &context))
+}
+
+/// Check, build and lower one library module, returning each named function's rendered locals and plan.
+fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error::Error>> {
+    let module = body_ir_module(source)?;
     let inputs = incan_lowering::SourceInputs {
         sources: vec![source.to_owned()],
         files: vec!["app.incn".to_owned()],
@@ -166,6 +171,30 @@ async def observe(mut cart: Cart) -> int:
         .find(|(name, _)| name.starts_with("__incan_future_ctor_") && name.contains("observe"))
         .ok_or("missing ordinary caller's tally future constructor")?;
     assert!(future.contains("ModelMutRef("), "{future}");
+    // The async runtime requirement is read off the bodies that need it: every async body records it, and an ordinary
+    // function records none.
+    let module = body_ir_module(&format!(
+        "{source}\ndef count(cart: Cart) -> int:\n    return len(cart.items)\n"
+    ))?;
+    let records_async = |body: &bir::Body| {
+        body.runtime_requirements
+            .contains(&AbiV0RuntimeRequirement::AsyncRuntime)
+    };
+    let async_bodies: Vec<&bir::Body> = module
+        .bodies
+        .iter()
+        .filter(|body| body.name.contains("tally"))
+        .collect();
+    assert!(
+        !async_bodies.is_empty() && async_bodies.iter().all(|body| records_async(body)),
+        "{async_bodies:?}"
+    );
+    let count = module
+        .bodies
+        .iter()
+        .find(|body| body.name == "count")
+        .ok_or("missing ordinary body")?;
+    assert!(!records_async(count), "{:?}", count.runtime_requirements);
     Ok(())
 }
 

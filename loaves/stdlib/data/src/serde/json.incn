@@ -53,6 +53,7 @@ pub trait Serialize:
     ```
     """
     def to_json(self) -> str:
+        """Encode the value as JSON using the representation defined by its serde implementation."""
         return json_stringify(self)
 
 

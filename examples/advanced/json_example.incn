@@ -14,6 +14,8 @@ from std.serde import json
 
 @derive(Debug, Clone, json)
 model Address:
+    """Represent the street, city, and postal code in a nested JSON object."""
+
     street: str
     city: str
     zip: str
@@ -21,6 +23,8 @@ model Address:
 
 @derive(Debug, Clone, json)
 model User:
+    """Include a structured address alongside the user's contact details."""
+
     name: str
     age: int
     email: str
@@ -29,12 +33,15 @@ model User:
 
 @derive(Debug, Clone, json)
 model ApiResponse:
+    """Wrap a user record with a success flag and response message."""
+
     success: bool
     data: User
     message: str
 
 
 def main() -> None:
+    """Serialize nested records and parse a second user from JSON text."""
     println("=== JSON Serialization ===")
     
     # Create nested structure

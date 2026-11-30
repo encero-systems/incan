@@ -8,6 +8,7 @@ This example demonstrates:
 """
 
 def demo_slicing() -> None:
+    """Print the sizes and starting values of several list slices."""
     println("=== Slicing Demo ===")
     numbers = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]
     first_five = numbers[0:5]
@@ -21,20 +22,27 @@ def demo_slicing() -> None:
 
 
 model Multiplier:
+    """Store the factor used by each call."""
+
     factor: int
 
     def call(self, x: int) -> int:
+        """Multiply an input by this model's factor."""
         return x * self.factor
 
 
 model Adder:
+    """Store the offset used by each call."""
+
     offset: int
 
     def call(self, x: int) -> int:
+        """Add this model's offset to an input."""
         return x + self.offset
 
 
 def demo_callable() -> None:
+    """Call arithmetic models with different settings and compose two calls."""
     println("\n=== Callable Pattern Demo ===")
     double = Multiplier(factor=2)
     triple = Multiplier(factor=3)
@@ -49,14 +57,18 @@ def demo_callable() -> None:
 
 
 model FieldValidationError:
+    """Keep the field name and the reason a value failed validation."""
+
     field: str
     message: str
 
     def error_message(self) -> str:
+        """Format a validation message that identifies the failing field."""
         return f"Validation failed for '{self.field}': {self.message}"
 
 
 def validate_age(age: int) -> Result[int, FieldValidationError]:
+    """Accept ages from zero through 150 and identify rejected age values."""
     if age < 0:
         return Err(FieldValidationError(field="age", message="cannot be negative"))
     if age > 150:
@@ -65,6 +77,7 @@ def validate_age(age: int) -> Result[int, FieldValidationError]:
 
 
 def validate_score(score: int) -> Result[int, FieldValidationError]:
+    """Accept scores from zero through 100 and identify rejected score values."""
     if score < 0:
         return Err(FieldValidationError(field="score", message="cannot be negative"))
     if score > 100:
@@ -73,6 +86,7 @@ def validate_score(score: int) -> Result[int, FieldValidationError]:
 
 
 def demo_custom_errors() -> None:
+    """Print validation results for accepted and rejected ages and scores."""
     println("\n=== Custom Errors Demo ===")
     match validate_age(25):
         Ok(age) => println(f"Valid age: {age}")
@@ -100,6 +114,7 @@ def demo_custom_errors() -> None:
 
 
 def main() -> None:
+    """Run the slicing, callable model, and validation demonstrations."""
     demo_slicing()
     demo_callable()
     demo_custom_errors()

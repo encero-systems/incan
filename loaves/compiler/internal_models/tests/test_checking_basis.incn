@@ -8,6 +8,7 @@ from records import RecordKey
 
 
 pub def test_checking_basis_requires_the_matching_output_and_digest() -> Result[None, str]:
+    """Accept a full digest for its exact output key and refuse mismatched or malformed evidence."""
     local = RecordKey(family="local", identity_profile="stable", origin="project", identity="owner", facet="checked", context="first")
     final = RecordKey(family="final", identity_profile="stable", origin="project", identity="owner", facet="checked", context="first")
     root = hexlify(sha256.digest(b"completed receipt"))

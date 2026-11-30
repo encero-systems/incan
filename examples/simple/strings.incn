@@ -18,6 +18,7 @@ upper_text = text.upper()
 """
 
 def main() -> None:
+    """Show case, length, and other string operations on the sample text."""
     text = "hello, world"
     upper_text = text.upper()
     lower_text = text.lower()

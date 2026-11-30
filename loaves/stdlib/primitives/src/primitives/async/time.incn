@@ -47,9 +47,11 @@ pub model TimeoutError with Error:
     """
 
     def message(self) -> str:
+        """Describe the expired deadline in a form suitable for display."""
         return "operation timed out"
 
     def source(self) -> Option[str]:
+        """Return no chained error for an expired deadline."""
         return None
 
 

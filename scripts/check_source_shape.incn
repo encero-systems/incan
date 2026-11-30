@@ -1,0 +1,165 @@
+"""
+Check tracked Incan and Rust sources against the file and function size limits, and report state-threading families.
+
+The size scan fails on any tracked source over 1,300 lines or any function over 120 lines, counted from its definition
+line to the last line of its body. The methods scan lists each family of three or more top-level Incan functions in
+one file that thread a `mut` parameter of the same type, as candidates for methods on that type; a meter such as
+Crumb's `Budget`, which every reader charges, stays a parameter.
+"""
+
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.regex import Regex
+from check_support import compile_pattern, git, read, repository_root, source_lines, write_stderr
+
+const FILE_LIMIT: int = 1300
+const FUNCTION_LIMIT: int = 120
+const FAMILY_SIZE: int = 3
+
+
+def main() -> Result[None, str]:
+    """Fail on oversized sources or functions and print the state-threading families."""
+    root = repository_root()?
+    mut scan = ShapeScan(patterns=ShapePatterns.compile()?, oversized=[], families={})
+    for path in tracked_sources(root)?:
+        scan.measure(path, source_lines(read(root.joinpath(path))?)?)
+    scan.report_families()
+    if len(scan.oversized) != 0:
+        write_stderr("\n".join(scan.oversized) + "\n")
+        return Err(f"{len(scan.oversized)} sources or functions over the size limits")
+    println(f"0 files over {FILE_LIMIT} lines and 0 functions over {FUNCTION_LIMIT} lines")
+    return Ok(None)
+
+
+def tracked_sources(root: Path) -> Result[list[str], str]:
+    """List the tracked Incan and Rust sources outside fixture trees that the working tree still holds."""
+    nul = RustString.from_utf8(b"\x00").map_err((error) => f"cannot spell the path separator: {error}")?
+    mut paths: list[str] = []
+    for path in git(root, ["ls-files", "-z", "--", "*.incn", "*.rs"])?.split(nul):
+        fixture = "/fixtures/" in path or path.startswith("fixtures/")
+        if path != "" and not fixture and root.joinpath(path).is_file():
+            paths.append(path)
+    return Ok(paths)
+
+
+class ShapePatterns:
+    """The definition spellings the scans read, compiled once."""
+
+    pub incan_def: Regex
+    pub rust_fn: Regex
+    pub threaded: Regex
+    pub rust_text: Regex
+
+    @staticmethod
+    pub def compile() -> Result[ShapePatterns, str]:
+        """Compile the Incan and Rust definition spellings and the Rust text the brace count skips."""
+        return Ok(
+            ShapePatterns(
+                incan_def=compile_pattern("^(?P<indent> *)(?:pub\\s+)?(?:async\\s+)?def\\s+(?P<name>\\w+)")?,
+                rust_fn=compile_pattern(
+                    "^\\s*(?:pub\\S*\\s+)?(?:(?:const|async|unsafe|extern\\s+\"[^\"]+\")\\s+)*fn\\s+(?P<name>\\w+)",
+                )?,
+                threaded=compile_pattern(
+                    "^(?:pub\\s+)?(?:async\\s+)?def\\s+(?P<name>\\w+)\\(.*\\bmut\\s+\\w+:\\s*(?P<type>\\w+)",
+                )?,
+                rust_text=compile_pattern("\"(?:\\\\.|[^\"\\\\])*\"|'(?:\\\\.|[^'\\\\])'|//.*$")?,
+            ),
+        )
+
+    pub def incan_oversized(self, path: str, lines: list[str]) -> list[str]:
+        """Measure each Incan function from its `def` line to its last indented body line."""
+        mut found: list[str] = []
+        for index in range(len(lines)):
+            if let Some(capture) = self.incan_def.captures(lines[index]):
+                length = incan_body_end(lines, index, len(capture.group("indent").unwrap_or(""))) - index + 1
+                if length > FUNCTION_LIMIT:
+                    found.append(f"{path}:{index + 1}: def {capture.group("name").unwrap_or("")} is {length} lines")
+        return found
+
+    pub def rust_oversized(self, path: str, lines: list[str]) -> list[str]:
+        """Measure each Rust function by its braces, skipping string, character and line-comment text."""
+        mut found: list[str] = []
+        for index in range(len(lines)):
+            if let Some(capture) = self.rust_fn.captures(lines[index]):
+                if let Some(end) = self.rust_body_end(lines, index):
+                    length = end - index + 1
+                    if length > FUNCTION_LIMIT:
+                        found.append(f"{path}:{index + 1}: fn {capture.group("name").unwrap_or("")} is {length} lines")
+        return found
+
+    def rust_body_end(self, lines: list[str], start: int) -> Option[int]:
+        """Find the line that closes a Rust function body, or nothing for a bodyless signature."""
+        mut depth = 0
+        mut opened = false
+        for index in range(start, len(lines)):
+            code = self.rust_text.replace_all(lines[index], "")
+            if not opened and code.strip().endswith(";") and "{" not in code:
+                return None
+            for character in code:
+                if character == "{":
+                    depth += 1
+                    opened = true
+                elif character == "}":
+                    depth -= 1
+            if opened and depth <= 0:
+                return Some(index)
+        return None
+
+
+class ShapeScan:
+    """One pass over the tracked sources: the size findings and the threaded-parameter groups."""
+
+    pub patterns: ShapePatterns
+    pub oversized: list[str]
+    pub families: dict[str, list[str]]
+
+    pub def measure(mut self, path: str, lines: list[str]) -> None:
+        """Record a source's size findings and, for Incan, its threaded-parameter functions."""
+        if len(lines) > FILE_LIMIT:
+            self.oversized.append(f"{path}: {len(lines)} lines (limit {FILE_LIMIT})")
+        if path.endswith(".incn"):
+            self.oversized.extend(self.patterns.incan_oversized(path, lines))
+            self.record_threaded(path, lines)
+        else:
+            self.oversized.extend(self.patterns.rust_oversized(path, lines))
+
+    def record_threaded(mut self, path: str, lines: list[str]) -> None:
+        """Group a file's top-level functions by the type of the `mut` parameter they thread."""
+        for line in lines:
+            if let Some(capture) = self.patterns.threaded.captures(line):
+                key = f"{path} mut {capture.group("type").unwrap_or("")}"
+                if key not in self.families:
+                    self.families[key] = []
+                self.families[key].append(capture.group("name").unwrap_or(""))
+
+    pub def report_families(self) -> None:
+        """Print each family large enough to belong on its threaded type."""
+        mut count = 0
+        for key in sorted([key for key in self.families.keys()]):
+            if len(self.families[key]) >= FAMILY_SIZE:
+                count += 1
+                println(f"{key}: {len(self.families[key])} functions ({", ".join(self.families[key])})")
+        println(f"{count} state-threading families of {FAMILY_SIZE} or more")
+
+
+def incan_body_end(lines: list[str], start: int, depth: int) -> int:
+    """Find the last nonblank line indented deeper than a definition at `depth`."""
+    mut end = -1
+    for line in range(start + 1, len(lines)):
+        if lines[line].strip() != "":
+            if indentation(lines[line]) <= depth:
+                break
+            end = line
+    if end < 0:
+        return start
+    return end
+
+
+def indentation(line: str) -> int:
+    """Count a line's leading spaces."""
+    mut count = 0
+    for character in line:
+        if character != " ":
+            return count
+        count += 1
+    return count

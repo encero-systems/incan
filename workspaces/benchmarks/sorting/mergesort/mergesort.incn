@@ -2,6 +2,7 @@
 # Sort 1,000,000 random integers (with allocation)
 
 def mergesort(arr: List[int]) -> List[int]:
+    """Return the sorted list using one reusable merge buffer."""
     n = len(arr)
     if n <= 1:
         return arr
@@ -25,6 +26,7 @@ def mergesort(arr: List[int]) -> List[int]:
     return out
 
 def mergesort_range(mut arr: List[int], mut temp: List[int], lo: int, hi: int) -> None:
+    """Sort the half-open range in place using the caller's scratch buffer."""
     # Sorts arr[lo:hi) *in place* by overwriting elements of `arr`.
     # This returns None because the result is the side effect on `arr`.
     if hi - lo <= 1:
@@ -36,6 +38,7 @@ def mergesort_range(mut arr: List[int], mut temp: List[int], lo: int, hi: int) -
     merge_range(arr, temp, lo, mid, hi)
 
 def merge_range(mut arr: List[int], mut temp: List[int], lo: int, mid: int, hi: int) -> None:
+    """Merge two sorted halves through scratch, keeping equal items in order."""
     # Merge arr[lo:mid) and arr[mid:hi) into temp[lo:hi), then copy back.
     # (So `arr` is what ends up sorted.)
     mut i = lo
@@ -65,6 +68,7 @@ def merge_range(mut arr: List[int], mut temp: List[int], lo: int, mid: int, hi: 
         arr[idx] = temp[idx]
         
 def generate_random_array(size: int, seed: int) -> List[int]:
+    """Generate reproducible sort input from a fixed size and seed."""
     mut arr: List[int] = []
     mut state = seed
     for _ in range(size):
@@ -73,6 +77,7 @@ def generate_random_array(size: int, seed: int) -> List[int]:
     return arr
 
 def main() -> None:
+    """Merge-sort the sample and print the first five sorted items."""
     size = 1_000_000
     arr = generate_random_array(size, 42)
     sorted_arr = mergesort(arr)

@@ -70,10 +70,12 @@ def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-hea
 
 
 def texts(values: list[str]) -> Value:
+    """Encode an ordered list of captured names as Crumb text elements."""
     return Value.List([Value.Text(item) for item in values])
 
 
 def read_texts(value: Value) -> Result[list[str], str]:
+    """Read the capture's text elements in order and reject values of any other type."""
     mut found: list[str] = []
     for item in items(value)?:
         found.append(text(item)?)
@@ -81,12 +83,14 @@ def read_texts(value: Value) -> Result[list[str], str]:
 
 
 def flag(value: Value) -> Result[bool, str]:
+    """Read a capture flag only from a boolean value."""
     match value:
         Value.Boolean(found) => return Ok(found)
         _ => return Err("expected capture flag")
 
 
 def metadata(value: FileMetadata) -> Value:
+    """Encode the physical file observations retained by this epoch revision."""
     return Value.Tuple(
         [
             signed(value.device),
@@ -100,6 +104,7 @@ def metadata(value: FileMetadata) -> Value:
 
 
 def read_metadata(value: Value) -> Result[FileMetadata, str]:
+    """Restore device, inode, size, mode and both timestamps from the fixed-width metadata tuple."""
     p = tuple_items(value, 6)?
     return Ok(
         FileMetadata(
@@ -114,10 +119,12 @@ def read_metadata(value: Value) -> Result[FileMetadata, str]:
 
 
 def paths(values: list[InputPath]) -> Value:
+    """Encode declared or absent input paths alongside their roles."""
     return Value.List([Value.Tuple([Value.Text(p.path), Value.Text(p.role.value())]) for p in values])
 
 
 def read_paths(value: Value) -> Result[list[InputPath], str]:
+    """Restore input paths and require a recognized role for each entry."""
     mut found: list[InputPath] = []
     for item in items(value)?:
         p = tuple_items(item, 2)?
@@ -251,6 +258,7 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
 
 
 pub def encode_head(revision: str, identity: str) -> Result[bytes, str]:
+    """Write the current capture head with separate physical revision and semantic identity fields."""
     return encode_graph_row(
         HEAD,
         head_description(),

@@ -119,6 +119,27 @@ pub fn publish_plan_records(
         .and_then(|member| *member)
         .and_then(PublicationMember::event)
         .ok_or("plan-function(entry) has no unique witnessed main function")?;
+    let key = publish_entry_record(plan, products, report_path, &main, selected)?;
+    let interface = NativeInterface {
+        entry: key,
+        plan: encoded,
+    };
+    write(
+        &report_path.join(INTERFACE_REPORT),
+        &encode_native_interface(&interface)?,
+    )?;
+    Ok(publication.compact)
+}
+
+/// Write the unit's ordinary entry record and its lowering event, reusing a record already placed under the same
+/// key, and return that key.
+fn publish_entry_record(
+    plan: &Plan,
+    products: &str,
+    report_path: &Path,
+    main: &str,
+    selected: &LoweringEvent,
+) -> Result<String, String> {
     let generation =
         std::fs::read_to_string(Path::new(products).join("producer-profile")).map_err(|error| error.to_string())?;
     let selection = if plan.programs.is_empty() {
@@ -126,7 +147,7 @@ pub fn publish_plan_records(
     } else {
         "selected-main"
     };
-    let inputs: Vec<String> = ["incan.plan-entry/2", &generation, &main, selection, &selected.key]
+    let inputs: Vec<String> = ["incan.plan-entry/2", &generation, main, selection, &selected.key]
         .iter()
         .map(|input| (*input).to_owned())
         .collect();
@@ -137,11 +158,11 @@ pub fn publish_plan_records(
     let reused = path.is_file();
     let value = if reused {
         let value = std::fs::read(&path).map_err(|error| error.to_string())?;
-        verify_entry_record(&value, &main, &inputs)?;
+        verify_entry_record(&value, main, &inputs)?;
         value
     } else {
         let entry_attempt = enter_producer("compiler", "plan-function", &selected.identity, "entry");
-        let value = encode_entry_record(&main, &inputs)?;
+        let value = encode_entry_record(main, &inputs)?;
         finish_producer(entry_attempt, "produced");
         std::fs::write(&path, &value).map_err(|error| error.to_string())?;
         value
@@ -161,15 +182,7 @@ pub fn publish_plan_records(
         &report_path.join(format!("{key}.event")),
         &encode_lowering_event(&entry)?,
     )?;
-    let interface = NativeInterface {
-        entry: key,
-        plan: encoded,
-    };
-    write(
-        &report_path.join(INTERFACE_REPORT),
-        &encode_native_interface(&interface)?,
-    )?;
-    Ok(publication.compact)
+    Ok(key)
 }
 
 /// Name a native input for every plan function no event names, so native incremental reuse can track every definition

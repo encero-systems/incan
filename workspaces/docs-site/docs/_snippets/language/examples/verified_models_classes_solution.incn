@@ -1,12 +1,17 @@
 model Product:
+    """Pair a product name with its price."""
+
     name: str
     price: float
 
 
 class Cart:
+    """Hold the products whose prices make up a cart total."""
+
     pub items: list[Product]
 
     pub def total(self) -> float:
+        """Add the prices of every product in the cart."""
         mut total = 0.0
         for item in self.items:
             total += item.price
@@ -14,5 +19,6 @@ class Cart:
 
 
 def main() -> None:
+    """Build the sample cart and print its total."""
     cart = Cart(items=[Product(name="Book", price=10.0), Product(name="Pen", price=2.5)])
     println(f"total={cart.total()}")

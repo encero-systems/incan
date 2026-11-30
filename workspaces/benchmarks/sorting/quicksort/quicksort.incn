@@ -2,12 +2,14 @@
 # Sort 1,000,000 random integers in-place
 
 def quicksort(mut arr: List[int], low: int, high: int) -> None:
+    """Sort the inclusive range in place around each partition's pivot."""
     if low < high:
         pivot_idx = partition(arr, low, high)
         quicksort(arr, low, pivot_idx - 1)
         quicksort(arr, pivot_idx + 1, high)
 
 def partition(mut arr: List[int], low: int, high: int) -> int:
+    """Use the last item as the pivot and return its final index."""
     pivot = arr[high]
     mut i = low - 1
 
@@ -20,6 +22,7 @@ def partition(mut arr: List[int], low: int, high: int) -> int:
     return i + 1
 
 def generate_random_array(size: int, seed: int) -> List[int]:
+    """Generate reproducible sort input from a fixed size and seed."""
     # Simple LCG random number generator for reproducibility
     mut arr: List[int] = []
     mut state = seed
@@ -29,6 +32,7 @@ def generate_random_array(size: int, seed: int) -> List[int]:
     return arr
 
 def main() -> None:
+    """Quicksort the sample and print the first five sorted items."""
     size = 1_000_000
     mut arr = generate_random_array(size, 42)
 

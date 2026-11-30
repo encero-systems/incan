@@ -387,6 +387,7 @@ pub model Counts:
     pub installed_frames: int = 0
 
     pub def since(self, earlier: Counts) -> Counts:
+        """Subtract the earlier totals to isolate work observed between the two trace snapshots."""
         return Counts(
             checked_callers=self.checked_callers - earlier.checked_callers,
             header_admissions=self.header_admissions - earlier.header_admissions,

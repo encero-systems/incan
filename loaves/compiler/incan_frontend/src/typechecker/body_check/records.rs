@@ -197,20 +197,7 @@ impl Positions {
                 slot.get_or_insert(canonical);
             }
             if matches!(canonical.origin, incan_semantics_core::SymbolOrigin::RustCrate(_)) {
-                // The checked import owns this lexical read. Equal leaf spellings from different crates retain
-                // different full paths. A stable key with conflicting physical handles cannot be rebound.
-                if canonical.kind == SemanticSourceTargetKind::RustItem
-                    && let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None)
-                {
-                    rust_reads
-                        .entry(stable.render_compact())
-                        .and_modify(|value| {
-                            if value.as_ref() != Some(canonical) {
-                                *value = None;
-                            }
-                        })
-                        .or_insert_with(|| Some(canonical.clone()));
-                }
+                Self::bind_rust_read(canonical, &mut rust_reads);
                 continue;
             }
             if !matches!(
@@ -289,6 +276,22 @@ impl Positions {
             type_identities,
             origin,
         })
+    }
+
+    /// Retain a checked Rust import's full lexical identity and refuse ambiguous stable keys during rebinding.
+    fn bind_rust_read(canonical: &CanonicalSymbolId, rust_reads: &mut BTreeMap<String, Option<CanonicalSymbolId>>) {
+        if canonical.kind == SemanticSourceTargetKind::RustItem
+            && let Some(stable) = StableDeclarationId::from_canonical(canonical, None, None)
+        {
+            rust_reads
+                .entry(stable.render_compact())
+                .and_modify(|value| {
+                    if value.as_ref() != Some(canonical) {
+                        *value = None;
+                    }
+                })
+                .or_insert_with(|| Some(canonical.clone()));
+        }
     }
 
     /// Bind one fresh local output's lexical identities without publishing it into the checker's pending queue.

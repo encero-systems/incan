@@ -2,6 +2,7 @@ from pub::querykit import querykit_name
 
 
 def main() -> None:
+    """Print the QueryKit library name and demonstrate field access, filters, and a pipeline."""
     let name = querykit_name()
     print(name)
 

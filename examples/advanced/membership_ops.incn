@@ -10,6 +10,7 @@ For Dict key checking, use dict.contains_key(key) method.
 """
 
 def main() -> None:
+    """Check for present and absent values in the example collections."""
     numbers = [1, 2, 3, 4, 5]
     if 3 in numbers:
         println("3 is in the list")

@@ -11,6 +11,7 @@ const IDENTITY: bytes = b"capids\x00"
 
 
 def description() -> Description:
+    """Describe the selected input digests, absent lookups, roots, and command settings hashed by a capture."""
     return model_description(IDENTITY, "incan.engine.capture-identity/1", [
         ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
         ModelField(identity=b"inputs", name="inputs", storage="list<tuple<string,string,string>>"),

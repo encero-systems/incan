@@ -21,6 +21,7 @@ def main():
 """
 
 def main() -> None:
+    """Build lists from expressions and filters and print selected results."""
     numbers = [1, 2, 3, 4, 5]
     squares = [x * x for x in numbers]
     first_square = squares[0]

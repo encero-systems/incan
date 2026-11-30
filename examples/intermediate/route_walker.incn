@@ -123,6 +123,7 @@ def describe[T with Labeled](item: T) -> str:
 
 
 def main() -> None:
+    """Describe each leg, count unsettled ones, and reverse a failed heading."""
     route = [
         Leg(heading=Direction.North, status=Status.Delivered),
         Leg(heading=Direction.East, status=Status.Retrying),

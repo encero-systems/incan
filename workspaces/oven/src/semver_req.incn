@@ -16,6 +16,8 @@ pub model Version:
 
 @derive(Eq)
 pub enum Operator:
+    """Determine how a comparator uses its version components, including partial versions."""
+
     Exact
     Greater
     GreaterEqual

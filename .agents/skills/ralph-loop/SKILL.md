@@ -147,7 +147,7 @@ Each issue is its own loop:
 The boundary, once every remaining sub-issue has a PR:
 
 1. Take the top of the stack as the line's tree.
-2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; and any check that the parent issue's `Done when` names.
+2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; the three scans, `incan run scripts/check_source_shape.incn` (file and function sizes, state-threading families) and the searches in `.agents/anti-patterns.md`, with the inventory's counts brought up to date; and any check that the parent issue's `Done when` names.
 3. Record the timings of the fixed Oven edit and the hello edit.
 4. Open the line's PR, `<version>-dev.N` into `main`, with the proof's results and a closing keyword for every sub-issue it delivers.
 5. Stop there. The user reviews the line once, as that merge. Publish a release only after the user approves it.

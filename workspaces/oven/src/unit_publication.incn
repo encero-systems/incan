@@ -164,6 +164,7 @@ pub def published_identity(path: Path) -> Result[str, str]:
 
 
 def accepted_identity(proof: PayloadAdmission) -> Result[str, str]:
+    """Return the admitted producer identity or surface the refusal stored with it."""
     if proof.refusal != "":
         return Err(proof.refusal)
     return Ok(proof.identity)
@@ -320,12 +321,14 @@ def available_record(path: Path) -> Result[Path, str]:
 
 
 def write_imported(path: Path, proof: PayloadAdmission) -> Result[None, str]:
+    """Publish the transported producer's admission in the current home's cache."""
     destination = imported_record(path)?
     destination.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     return publish_binary(destination, encode_unit_admission(path.0, proof)?)
 
 
 def read_evidence(location: Path, path: Path) -> Result[PayloadAdmission, str]:
+    """Read an admission from its home cache or the producer's portable publication record."""
     if location.name().endswith(".crumb"):
         raw = location.read_bytes().map_err((error) => error.message())?
         return decode_unit_admission(raw, path.0)
@@ -407,6 +410,7 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
 
 
 pub def recorded_refusal(document: JsonValue) -> Result[str, str]:
+    """Read the refusal in a publication record, using empty text when the field is absent."""
     match document.get("refusal"):
         None => return Ok("")
         Some(value) => return value.expect_str().map_err((error) => error.message())

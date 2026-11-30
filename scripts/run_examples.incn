@@ -4,7 +4,7 @@ from rust::std::process import Command, Output, exit
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
-from check_support import read, repository_root, write_stderr
+from check_support import filesystem_error, read, repository_root, write_stderr
 
 const CODEGRAPH_IMPORTER: str = "examples/pro/codegraph_importer/src/main.incn"
 
@@ -78,7 +78,7 @@ pub def plans(root: Path) -> Result[list[ExamplePlan], str]:
     check_only = check_only_entries(root)?
     mut entries: list[str] = []
     examples = root.joinpath("examples")
-    for source in examples.rglob("*.incn").map_err((error) => error.message())?:
+    for source in examples.rglob("*.incn").map_err(filesystem_error)?:
         path = repository_path(root, source)?
         if "/target/" in f"/{path}" or not source.is_file():
             continue
@@ -107,7 +107,7 @@ pub def run_gate(root: Path, settings: Settings) -> Result[bool, str]:
     2. Retain each completed outcome immediately in the tabular receipt.
     3. Fail closed when the selection names no entry.
     """
-    settings.output.mkdir(true, true).map_err((error) => error.message())?
+    settings.output.mkdir(true, true).map_err(filesystem_error)?
     mut rows: list[str] = ["example\tmode\tstatus\texit\tlog"]
     mut passed = 0
     mut failed = 0
@@ -140,7 +140,7 @@ pub def invoke(root: Path, settings: Settings, plan: ExamplePlan) -> Result[Exam
     importer from running against missing evidence.
     """
     log = settings.output.joinpath(plan.path.replace("/", "_") + ".log")
-    log.write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    log.write_text("", "utf-8", "strict", None).map_err(filesystem_error)?
     if plan.path == CODEGRAPH_IMPORTER:
         snapshot = settings.output.joinpath("codegraph.jsonl")
         code = capture_snapshot(root, settings, plan, snapshot, log)?
@@ -222,7 +222,7 @@ def capture_snapshot(root: Path, settings: Settings, plan: ExamplePlan, snapshot
     """Export the hello program's real codegraph input and retain inspection diagnostics in the example log."""
     arguments = ["inspect", "codegraph", root.joinpath("examples/simple/hello.incn").0, "--format", "jsonl"]
     output = timed_output(settings, plan.directory, arguments)?
-    snapshot.write_bytes(output.stdout).map_err((error) => error.message())?
+    snapshot.write_bytes(output.stdout).map_err(filesystem_error)?
     append_output(log, b"", output.stderr)?
     return Ok(int(output.status.code().unwrap_or(-1)))
 
@@ -251,13 +251,13 @@ def append_output(log: Path, stdout: bytes, stderr: bytes) -> Result[None, str]:
     """Append lossy process streams to one diagnostic log without discarding an earlier snapshot diagnostic."""
     previous = read(log)?
     text = previous + str(RustString.from_utf8_lossy(stdout)) + str(RustString.from_utf8_lossy(stderr))
-    return log.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return log.write_text(text, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def write_receipt(output: Path, rows: list[str]) -> Result[None, str]:
     """Replace the receipt after each completed command so an interrupted run retains completed evidence."""
     text = "\n".join(rows) + "\n"
-    return output.joinpath("examples.tsv").write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return output.joinpath("examples.tsv").write_text(text, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def timeout_executable(configured: str) -> Result[str, str]:
@@ -265,13 +265,11 @@ def timeout_executable(configured: str) -> Result[str, str]:
     if configured != "":
         return Ok(configured)
     for candidate in ["timeout", "gtimeout"]:
-        match Command.new("which").arg(candidate).output():
-            Ok(output) =>
-                if output.status.success():
-                    found = str(RustString.from_utf8_lossy(output.stdout)).strip()
-                    if found != "":
-                        return Ok(found)
-            Err(_) => pass
+        output = Command.new("which").arg(candidate).output().map_err((error) => f"cannot look up {candidate}: {error}")?
+        if output.status.success():
+            found = str(RustString.from_utf8_lossy(output.stdout)).strip()
+            if found != "":
+                return Ok(found)
     return Err("install GNU timeout (coreutils), or set INCAN_EXAMPLES_TIMEOUT_BIN")
 
 

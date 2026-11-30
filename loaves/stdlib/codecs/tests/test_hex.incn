@@ -17,8 +17,8 @@ pub def test_hex_decode_is_linear_and_preserves_errors() -> None:
     match unhexlify(text):
         Ok(decoded) =>
             assert decoded == octets, "decoded bytes changed"
-        Err(_) =>
-            assert false, "valid multi-megabyte hex text was refused"
+        Err(error) =>
+            assert false, f"valid multi-megabyte hex text was refused: {error.message()}"
     assert int(started.elapsed().as_millis()) < 5000, "multi-megabyte decode exceeded five seconds"
 
     match unhexlify("0z"):

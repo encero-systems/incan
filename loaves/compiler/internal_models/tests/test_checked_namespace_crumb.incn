@@ -13,6 +13,7 @@ from namespace_rows import NamespaceAtom, NamespaceField, NamespaceEntry, prepar
 
 
 def identity(name: str) -> u64:
+    """Derive the fixture identity from the first six bytes of the field name's SHA-256 digest."""
     digest = sha256.digest(name.encode())
     mut result = 0u64
     for i in range(6):
@@ -21,6 +22,7 @@ def identity(name: str) -> u64:
 
 
 def field(name: str, value: NamespaceAtom) -> NamespaceField:
+    """Give docstrings and span endpoints their presentation identities before encoding a field."""
     mut key = name.clone()
     if name in ["docstring", "docstring_sections", "start", "end"]:
         key = "checked_namespace.presentation." + name
@@ -28,10 +30,12 @@ def field(name: str, value: NamespaceAtom) -> NamespaceField:
 
 
 def record(fields: list[NamespaceField]) -> NamespaceAtom:
+    """Represent named fields as one namespace atom for the typed row codec."""
     return NamespaceAtom.Fields(fields)
 
 
 def alternative(name: str, fields: list[NamespaceField]) -> NamespaceAtom:
+    """Tag an atom with the stable identity of its alternative and retain the payload fields."""
     return NamespaceAtom.Alternative(identity(name), fields)
 
 
@@ -45,6 +49,7 @@ def checked_identity(name: str, owner: NamespaceAtom, span: NamespaceAtom) -> Na
 
 
 def namespace(return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64) -> NamespaceAtom:
+    """Build a checked function with independently variable return type, docs and ending source offset."""
     path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
     span = record([field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)), field("expansion", NamespaceAtom.Missing)])
     function = record([
@@ -67,6 +72,7 @@ def namespace(return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 3
 
 
 pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Result[None, str]:
+    """Check the typed round trip, presentation and semantic identities, and reuse of an unchanged scope."""
     text = alternative("Named", [field("name", NamespaceAtom.Text("str")), field("origin", NamespaceAtom.Missing)])
     result_type = alternative("Applied", [field("name", NamespaceAtom.Text("List")), field("args", NamespaceAtom.Items([text])), field("origin", NamespaceAtom.Missing)])
     encoded = encode_namespace_interface(namespace(result_type))?

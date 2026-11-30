@@ -22,17 +22,22 @@ class Point:
 
 @derive(Debug, Clone)
 model Point:
+    """Store two coordinates for the derive decorator example."""
+
     x: int
     y: int
 
 
 @derive(Debug, Clone, Eq)
 model Person:
+    """Include a name and age in the derived record equality check."""
+
     name: str
     age: int
 
 
 def main() -> None:
+    """Construct points and compare people using their derived methods."""
     p1 = Point(x=10, y=20)
     p2 = Point(x=30, y=40)
     println(f"Point p1: x={p1.x}, y={p1.y}")

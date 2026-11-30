@@ -5,7 +5,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_std_reexports import check, defined_functions, reexports
-from check_support import read, repository_root
+from check_support import filesystem_error, read, repository_root
 from check_test_support import write
 
 
@@ -79,7 +79,7 @@ def test_reads_function_names_and_import_lists() -> Result[None, str]:
 
 def package() -> Result[TemporaryDirectory, str]:
     """A standard package `system` whose `fs.locking` module declares two functions and a model."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     write(root, "loaves/stdlib/system/loaf.toml", "[project]\nname = \"incan_stdlib_system\"\nversion = \"0.5.0\"\n")?
     mut locking = "pub model FileLock:\n    pub path: str\n\n\npub def exclusive(path: str) -> FileLock:\n"
@@ -92,7 +92,7 @@ def package() -> Result[TemporaryDirectory, str]:
 def require_structural_inventory() -> Result[None, str]:
     """The inventory distinguishes late imports, standalone docstrings and string expressions."""
     repository = repository_root()?
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     guide = read(repository.joinpath(".agents/anti-patterns.md"))?
     sections = guide.split("### incan_structure.awk\n")

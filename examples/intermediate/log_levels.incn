@@ -36,6 +36,8 @@ def triage(raw: str) -> str:
 
 
 enum Level(str):
+    """Map the four supported log levels to their wire spellings."""
+
     DEBUG = "DEBUG"
     INFO = "INFO"
     WARN = "WARN"
@@ -85,6 +87,7 @@ def first_error_index(lines: list[str]) -> int:
 
 
 def main() -> None:
+    """Classify raw levels and report the index of the first error."""
     lines = ["INFO", "WARN", "nonsense", "ERROR", "DEBUG"]
     for raw in lines:
         println(triage(raw))

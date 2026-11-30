@@ -118,6 +118,7 @@ def frame_prefix(key: bytes) -> Result[bytes, StoreError]:
 
 
 def frame_digest(prefix: bytes, write: Borrowed[Write]) -> bytes:
+    """Return the SHA-256 digest of the frame prefix and, for a value frame, its payload."""
     mut hasher = sha256.new()
     hasher.update(prefix)
     if write.kind == KIND_VALUE:

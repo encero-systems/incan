@@ -33,6 +33,7 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
 
 
 def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
+    """Verify that the typed Crumb value round-trips only for the same source, selector, and stamp."""
     encoded = kind.encode("file", "selector", "stamp", value)?
     assert encoded[:4] == b"CRMB"
     match kind.decode(encoded, "file", "selector", "stamp")?:

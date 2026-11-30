@@ -100,6 +100,7 @@ model Playlist:
 
 
 def main() -> None:
+    """Build a sample playlist and demonstrate its track and duration operations."""
     playlist = Playlist(
         name="Late shift",
         tracks=[

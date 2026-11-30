@@ -29,6 +29,7 @@ def render_all(handler: Callable[int, str]) -> None:
 
 
 def main() -> None:
+    """Calculate with fixed-width counts and decimal prices and compare renderers."""
     # Exact types: a count with a declared width, and money that is not a float.
     count: u32 = 1
     price: decimal[12, 2] = 19.99d
