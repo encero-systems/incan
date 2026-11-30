@@ -14,7 +14,7 @@ oven lock [--versions lowest|lowest-direct|newest] [--target TRIPLE] [PATH]
 oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
-oven trust list | add publisher|loaf|project VALUE | remove publisher|loaf|project VALUE
+oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
 oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
@@ -228,7 +228,9 @@ A Loaf whose build fact for the selected binding has `[[rust.facts.link]]` recor
 
 ## `oven trust`
 
-`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf` or `project`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
+`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf`, `project`, `repository` or `commit`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
+
+A [Git dependency](project_configuration.md#dependencies) has no registry publisher, so publisher, Loaf and project entries do not cover it. `oven trust add repository URL` covers every commit a lock pins from that repository, and `oven trust add commit URL COMMIT` covers that full commit id alone: a lock that moves to another commit leaves the entry behind, and the code is untrusted until an entry covers the new commit. The URL is stored as a Git dependency's lock entry spells it, without a trailing slash. `config.toml` records them under `[trust]` as `repositories = ["URL"]` and `commits = [{ git = "URL", rev = "COMMIT" }]`, and `oven trust list` prints them as `repository URL` and `commit URL COMMIT`. A stop for untrusted compile-time code from a Git dependency offers both entries.
 
 The installed toolchain may carry default publisher entries; a release toolchain carries `incan` and `encero-systems`. They apply only while neither the user's nor the organization's `config.toml` has a `publishers` key in `[trust]`; that key, even an empty array, replaces them. They are listed as `toolchain VERSION` entries and are removable like other entries. A publisher entry in 0.6 matches the scope name; binding it to the registry-recorded publisher identity requires signed scope-claim records.
 
