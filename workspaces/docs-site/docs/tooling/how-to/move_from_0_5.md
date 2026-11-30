@@ -79,6 +79,10 @@ The crate's own Cargo dependencies move into `native/loaf.toml`'s `[dependencies
 incan check: /path/to/app/loaf.toml: ["rust-dependencies"]: unsupported: use [dependencies] fancy = { loaf = "crates-io/fancy", version = "*" }
 ```
 
+### A `Cargo.toml` beside `loaf.toml` is ignored
+
+A project directory may keep its `Cargo.toml` beside `loaf.toml`, but Oven never reads it: `loaf.toml` is authoritative. Each command that selects the project warns that the Cargo configuration was ignored, naming the file.
+
 ### Test-only crates move to the `test` environment
 
 `[rust-dev-dependencies]`, and `[rust.dev-dependencies]`, become `[envs.test.dependencies]`:
