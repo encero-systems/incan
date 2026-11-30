@@ -2,7 +2,8 @@
 
 from rust::std::env import args
 from importer import GraphSummary, import_jsonl
-from std.fs import Path
+from std.fs import IoError, Path
+from std.json import JsonError
 
 
 def main() -> Result[None, str]:
@@ -34,5 +35,19 @@ def input_path() -> Result[Path, str]:
 
 def load_summary(path: Path) -> Result[GraphSummary, str]:
     """Read and import one codegraph snapshot, normalizing boundary errors for CLI presentation."""
-    source = path.read_text("utf-8", "strict").map_err((error) => error.message())?
-    return import_jsonl(source).map_err((error) => error.message())
+    source = io_result(path.read_text("utf-8", "strict"))?
+    return json_result(import_jsonl(source))
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a snapshot validation failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

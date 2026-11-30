@@ -6,9 +6,9 @@ from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
-from std.environ import args
+from std.environ import EnvironError, args
 from std.fs import IoError, Path
-from std.hash import file_digest
+from std.hash import HashError, file_digest
 from std.json import JsonValue
 
 # Where each operand sits on the command line `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`.
@@ -51,7 +51,7 @@ pub model Sample:
 
 def main() -> None:
     """Parse the historical operands, write the Markdown report, and refuse any failed sample."""
-    parsed = args().map_err((error) => error.message()).and_then((arguments) => parse(arguments[1:]))
+    parsed = environ_result(args()).and_then((arguments) => parse(arguments[1:]))
     match parsed:
         Ok(settings) =>
             match render(settings):
@@ -111,8 +111,8 @@ pub def render(settings: Settings) -> Result[Path, str]:
     if not driver_value.startswith("/"):
         version = required_text(manifest, manifest_path, "name")?
         driver = toolchain_directory(settings.home, version)?.joinpath(driver_value)
-    driver_digest = hexlify(file_digest(driver, "sha256").map_err((error) => error.message())?)
-    oven_digest = hexlify(file_digest(settings.oven, "sha256").map_err((error) => error.message())?)
+    driver_digest = hexlify(hash_result(file_digest(driver, "sha256"))?)
+    oven_digest = hexlify(hash_result(file_digest(settings.oven, "sha256"))?)
     commit = require("git", ["rev-parse", "HEAD"], root)?.stdout.strip()
 
     # 3. Each row uses passing samples for timing and every sample for its success denominator.
@@ -345,3 +345,17 @@ def repository_root() -> Result[Path, str]:
         if parent.0 in [directory.0, "", "."]:
             return Err(f"cannot find the dev-loop report repository above {executable.0}")
         directory = parent
+
+
+def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """`result` with a digest failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

@@ -27,6 +27,7 @@ from std.primitives.crumb.encoding_index import read_index, selected
 pub from std.primitives.crumb.errors import CrumbError
 pub from std.fs import Path
 pub from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
 
 
 pub def create_budget(octets: int, elements: int, depth: int) -> Result[Budget, CrumbError]:
@@ -194,17 +195,17 @@ pub def path_is_file(path: Path) -> bool:
 
 pub def path_read(path: Path) -> Result[bytes, str]:
     """Read a whole file with the standard error text."""
-    return path.read_bytes().map_err((error) => error.message())
+    return io_result(path.read_bytes())
 
 
 pub def path_write(path: Path, data: bytes) -> Result[None, str]:
     """Replace a file's bytes with the standard error text."""
-    return path.write_bytes(data).map_err((error) => error.message())
+    return io_result(path.write_bytes(data))
 
 
 pub def path_unlink(path: Path) -> Result[None, str]:
     """Remove a file with the standard error text."""
-    return path.unlink().map_err((error) => error.message())
+    return io_result(path.unlink())
 
 
 pub def path_suffixed(path: Path, suffix: str) -> Path:

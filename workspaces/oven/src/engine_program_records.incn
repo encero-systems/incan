@@ -164,3 +164,8 @@ pub def program_view(handle: str) -> Result[str, str]:
         if character not in "0123456789abcdef":
             return Err(f"invalid native program identity in handle {handle}")
     return Ok(handle[73:])
+
+
+pub def program_key(handle: str) -> str:
+    """The one record family that maps captured program inputs to a finalized native descriptor."""
+    return f"incan.engine.native-unit\t{handle}"

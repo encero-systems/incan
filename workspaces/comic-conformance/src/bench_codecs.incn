@@ -93,7 +93,7 @@ pub def binary(codec: str, workload: str, count: int, sealed: bool, choice: str)
         mut scan_budget = budget()?
         scanned_at = Instant.now()
         for index in range(count):
-            record = decoded.read_record(index, scan_budget).map_err((e) => e.message())?
+            record = binary_result(decoded.read_record(index, scan_budget))?
             checksum += value_sum(record.value)?
         report("decode_scan_checksum", scanned_at.elapsed().as_secs_f64(), count, size, checksum)
     else:
@@ -104,7 +104,7 @@ pub def binary(codec: str, workload: str, count: int, sealed: bool, choice: str)
         mut scan_budget = budget()?
         scanned_at = Instant.now()
         for index in range(count):
-            record = decoded.read_record(index, scan_budget).map_err((e) => e.message())?
+            record = column_result(decoded.read_record(index, scan_budget))?
             checksum += value_sum(record.value)?
         report("decode_scan_checksum", scanned_at.elapsed().as_secs_f64(), count, size, checksum)
     return Ok(checksum)

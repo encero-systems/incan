@@ -3,13 +3,13 @@
 from rust::std::env import current_exe
 from rust::std::process import Command, exit
 from rust::std::string import String as RustString
-from std.environ import args, get_or
+from std.environ import EnvironError, args, get_or
 from std.fs import Path
 
 
 def main() -> None:
     """Parse positive corpus counts, run each available implementation, and preserve optional skip status 77."""
-    result = args().map_err((error) => error.message()).and_then((arguments) => run(arguments[1:]))
+    result = environ_result(args()).and_then((arguments) => run(arguments[1:]))
     match result:
         Ok(_) => exit(0)
         Err(message) =>
@@ -116,3 +116,10 @@ def invoke(command: str, arguments: list[str], directory: Path) -> Result[int, s
     match output.status.code():
         Some(code) => return Ok(int(code))
         None => return Ok(128)
+
+
+def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

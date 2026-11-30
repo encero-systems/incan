@@ -69,11 +69,11 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     stop_example_engine(binary, store)?
     diagnostic = json_text(warm)?
     cold_diagnostic = json_text(cold)?
-    assert proof_count(cold, "all_declarations")? == 8, cold_diagnostic
-    assert proof_count(cold, "reusable_declarations")? == 8, cold_diagnostic
-    assert len(cold_checks) == 6, f"cold statement checks: {cold_checks:?}"
+    assert proof_count(cold, "all_declarations")? == 10, cold_diagnostic
+    assert proof_count(cold, "reusable_declarations")? == 10, cold_diagnostic
+    assert len(cold_checks) == 8, f"cold statement checks: {cold_checks:?}"
     cold_statements = importer_physical_statement_count(trace)?
-    assert cold_statements == 8, f"cold physical statements: {cold_statements}"
+    assert cold_statements == 10, f"cold physical statements: {cold_statements}"
     assert importer_physical_statement_count(warm_trace)? == 2, diagnostic
     assert proof_count(warm, "lowering_demand_evaluations")? == 1, diagnostic
     assert proof_count(warm, "plan_function_evaluations")? == 1, diagnostic
@@ -93,12 +93,12 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     control_proof = report_fixture_build(binary, project, control, Some(control_trace))?
     stop_example_engine(binary, control)?
     control_diagnostic = json_text(control_proof)?
-    assert proof_count(control_proof, "body_evaluations")? == 8, control_diagnostic
-    assert proof_count(control_proof, "reusable_declarations")? == 8, control_diagnostic
+    assert proof_count(control_proof, "body_evaluations")? == 10, control_diagnostic
+    assert proof_count(control_proof, "reusable_declarations")? == 10, control_diagnostic
     control_checks = sorted(importer_statement_checks(control_trace)?)
     assert control_checks == sorted(cold_checks), f"fresh statement checks {control_checks:?}, cold {cold_checks:?}"
     control_statements = importer_physical_statement_count(control_trace)?
-    assert control_statements == 8, f"fresh physical statements: {control_statements}"
+    assert control_statements == 10, f"fresh physical statements: {control_statements}"
     control_completions = importer_ranked_completions(control_trace)?
     assert len(control_completions) == 0, f"a fresh build completed ranked work: {control_completions:?}"
     assert importer_checked_values(control)? == warm_values, "the warm checked values differ from a fresh build's"
@@ -270,16 +270,16 @@ def importer_checked_values(store: Path) -> Result[Dict[str, list[bytes]], str]:
                             root = record_root(value).map_err((error) => f"invalid importer declaration: {error:?}")?
                             assert root == key.context, f"the declaration of {key.identity} has another root"
                             declarations[key.identity] = value
-    assert len(declarations) == 8, f"{len(declarations)} importer declarations were published"
+    assert len(declarations) == 10, f"{len(declarations)} importer declarations were published"
     mut values: Dict[str, list[bytes]] = {}
     for row in select_body_inventory_except(selected, CHECKER_PROFILE, origin, [])?:
         assert row.identity in declarations and row.identity not in values, f"an unmatched body row: {row.identity}"
         values[row.identity] = [declarations[row.identity], row.local, row.final, row.body_ir]
     owners = sorted([owner for owner in values.keys()])
-    assert len([owner for owner in owners if owner.startswith("function:")]) == 6, f"checked owners: {owners:?}"
+    assert len([owner for owner in owners if owner.startswith("function:")]) == 8, f"checked owners: {owners:?}"
     assert "member/method:importer::empty#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
     assert "member/method:importer::add_fact#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
-    assert len(values) == 8, f"checked owners: {owners:?}"
+    assert len(values) == 10, f"checked owners: {owners:?}"
     return Ok(values)
 
 

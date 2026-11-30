@@ -5,7 +5,7 @@ from rust::std::process import exit
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
 from std.fs import IoError, Path
-from std.regex import Regex
+from std.regex import Regex, RegexError
 
 const COMMAND: str = "incan run workspaces/docs-site/utils/align_markdown_tables.incn --"
 const USAGE: str = "usage: " + COMMAND + " [-h] [--exclude EXCLUDE] paths [paths ...]"
@@ -149,6 +149,11 @@ pub def process_file(path: Path) -> Result[bool, str]:
 
 def filesystem_error(error: IoError) -> str:
     """Keep the filesystem operation, path, and detail in the command diagnostic."""
+    return error.message()
+
+
+def pattern_error(error: RegexError) -> str:
+    """Keep the regex engine's diagnostic for a line-boundary pattern."""
     return error.message()
 
 
@@ -308,8 +313,7 @@ def source_lines(source: str) -> Result[list[str], str]:
     """Split the same Unicode line boundaries as Python, without a final empty line."""
     if source == "":
         return Ok([])
-    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")
-        .map_err((error) => error.message())?
+    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]").map_err(pattern_error)?
     mut lines: list[str] = [line for line in separator.split(source)]
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         lines = lines[:-1]

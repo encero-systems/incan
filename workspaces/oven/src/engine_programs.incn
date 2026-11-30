@@ -1,7 +1,6 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
-from pub::incan_platform.store import stage_put
-from pub::incan_platform.store import FrameRead
+from pub::incan_platform.store import FrameRead, stage_put
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -48,7 +47,8 @@ from graph_read_demands import GraphDemand, note_graph_demand
 from engine_epochs import load_epoch
 pub from engine_program_records import NativeUnit
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_view, selected_program_handle,
+    RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_key, program_view,
+    selected_program_handle,
 )
 from features import FeatureRequest
 from home import StandardPackage, configured_stdlib, dependency_artifact_dir
@@ -1176,12 +1176,6 @@ def executable_payload(fact: Fact, name: str) -> Result[str, str]:
         if file.path == name and file.program:
             return Ok(file.digest)
     return Err("unit record does not contain the selected executable")
-
-
-def program_key(handle: str) -> str:
-    """The one record family that maps captured program inputs to a finalized native descriptor."""
-    return f"incan.engine.native-unit\t{handle}"
-
 
 def captured_file_current(path: Path, recorded: FileMetadata) -> bool:
     """Refuse a file replaced while compilation ran; this observation never enters compilation identity."""
