@@ -13,14 +13,14 @@ use internal_models_bindings::{
 const MAX_WIRE_BYTES: i64 = 67_108_864;
 
 /// Write a schema-checked row under the same byte, element and nesting limits as other graph records.
-pub fn write_wire(key: &[u8], descriptions: &Vec<Description>, value: Value) -> Result<Vec<u8>, String> {
+pub fn write_wire(key: &[u8], descriptions: &[Description], value: Value) -> Result<Vec<u8>, String> {
     write_wire_with_budget(key, descriptions, value, &mut graph_read_budget()?)
 }
 
 /// Write a compiler record using the depth and work limits selected by its format.
 pub(crate) fn write_wire_with_budget(
     key: &[u8],
-    descriptions: &Vec<Description>,
+    descriptions: &[Description],
     value: Value,
     budget: &mut Budget,
 ) -> Result<Vec<u8>, String> {

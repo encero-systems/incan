@@ -163,6 +163,7 @@ def store_registry_admission(registry: KindRegistry, cached: CachedAdmission) ->
 
 
 def cache_fields(fields: list[StoredField]) -> list[CachedAdmissionField]:
+    """Copy admitted fields, in order and member for member, into the registry's cache shape."""
     mut result: list[CachedAdmissionField] = []
     for field in fields:
         result.append(
@@ -178,6 +179,7 @@ def cache_fields(fields: list[StoredField]) -> list[CachedAdmissionField]:
 
 
 def restore_fields(fields: list[CachedAdmissionField]) -> list[StoredField]:
+    """Rebuild admitted fields, in order, from their registry cache copies; the inverse of `cache_fields`."""
     mut result: list[StoredField] = []
     for field in fields:
         result.append(
@@ -193,6 +195,7 @@ def restore_fields(fields: list[CachedAdmissionField]) -> list[StoredField]:
 
 
 def cache_variants(variants: list[StoredVariant]) -> list[CachedAdmissionVariant]:
+    """Copy admitted enum variants, with their payload fields, into the registry's cache shape."""
     mut result: list[CachedAdmissionVariant] = []
     for variant in variants:
         result.append(
@@ -207,6 +210,7 @@ def cache_variants(variants: list[StoredVariant]) -> list[CachedAdmissionVariant
 
 
 def restore_variants(variants: list[CachedAdmissionVariant]) -> list[StoredVariant]:
+    """Rebuild admitted enum variants and their payload fields from the cache; the inverse of `cache_variants`."""
     mut result: list[StoredVariant] = []
     for variant in variants:
         result.append(

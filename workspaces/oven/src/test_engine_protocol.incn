@@ -500,7 +500,8 @@ def check_worker_residency_case(inject_failure: bool) -> Result[None, str]:
 
 def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> Result[None, str]:
     """Exercise the resident worker; the caller owns unconditional engine retirement."""
-    mut runtime = root.joinpath("var/folders/yd/1lgl20914vn4nhg0hgpjd4gr0000gn/T")
+    # A per-user temporary directory of macOS's shape, deepened past the length a socket path may have.
+    mut runtime = root.joinpath("var/folders/xx/per-user-temporary-directory/T")
     while len(runtime.0) <= 100:
         runtime = runtime.joinpath("a-runtime-directory-deeper-than-a-socket-path-may-be")
     runtime.mkdir(true, true).map_err((error) => error.message())?

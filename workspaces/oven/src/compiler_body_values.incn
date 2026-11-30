@@ -181,6 +181,7 @@ pub model CoveredBodyOwners:
     pub symbols: Dict[str, str] = {}
 
     pub def include(mut self, module: str, owner: str, symbol: str) -> Result[None, str]:
+        """Record `owner` under `module` and `symbol`; refuses a symbol or owner that another plan module claims."""
         if symbol in self.symbols and self.symbols[symbol] != owner:
             return Err("overlapping plan modules disagree on the owner of a native symbol")
         self.symbols[symbol] = owner

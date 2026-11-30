@@ -23,6 +23,7 @@ pub def proof_description() -> Description:
 
 
 def read_counts(value: Value) -> Result[Dict[str, JsonValue], str]:
+    """Read `(name, count)` pairs as JSON integers keyed by name, refusing a repeated name."""
     mut result: Dict[str, JsonValue] = {}
     for entry in items(value)?:
         pair = tuple_items(entry, 2)?
@@ -34,11 +35,14 @@ def read_counts(value: Value) -> Result[Dict[str, JsonValue], str]:
 
 
 pub model ProofEvidence:
+    """A proof's store reads and graph demands as report objects, gathered in captured order across its pages."""
+
     pub frames: list[JsonValue] = []
     pub demands: list[JsonValue] = []
 
 
 pub def report_json(encoded: bytes, run: str) -> Result[str, str]:
+    """Render the public report of an unpaged proof record, whose reads and demands travel inline."""
     mut evidence = ProofEvidence()
     return render_report(encoded, run, evidence)
 

@@ -525,6 +525,7 @@ def check_retained_body_pair(
 
 
 pub def test_executable_reads_require_the_current_callee_contract() -> Result[None, str]:
+    """A call read links its owner to the callee's staged contract; a stale digest or missing contract is refused."""
     graph = store_snapshot(memory_root()).map_err((error) => error.message())?
     mut tx = begin(graph)
     mut source = PreparedBodyRecordSource.open(ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE))

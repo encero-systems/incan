@@ -377,6 +377,7 @@ def ledger_description() -> Description:
 
 
 def read_names(value: Value) -> Result[list[str], str]:
+    """Read a ledger list of child names in stored order, refusing an item that is not text."""
     mut names: list[str] = []
     for item in items(value)?:
         names.append(text(item)?)
@@ -384,6 +385,7 @@ def read_names(value: Value) -> Result[list[str], str]:
 
 
 def read_digest(value: Value, optional: bool) -> Result[str, str]:
+    """Return a 32-byte ledger digest as hex, or empty text for empty bytes when `optional`; others are refused."""
     match value:
         Value.Binary(raw) =>
             if len(raw) == 32 or (optional and len(raw) == 0):

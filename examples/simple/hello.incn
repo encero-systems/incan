@@ -1,2 +1,3 @@
 def main() -> None:
+    """Print one greeting line."""
     println("Hello from Incan!")

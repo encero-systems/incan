@@ -40,10 +40,8 @@ Under the hood it chooses one of two paths:
    - consume the merged findings with `/fix`,
    - then run a final review pass appropriate to the remaining scope.
 6. Treat `.agents/state/review-report.md` as a live structured artifact, not a final prose summary.
-7. For orchestrated runs, treat slice reports as the primary evidence and the canonical report as a thin merged
-   findings index. Preserve findings by default; do not over-prune them during merge.
-8. Each new `/review-and-fix` invocation starts with a fresh report scaffold. Do not reuse an older run's findings or
-   activity log.
+7. For orchestrated runs, treat slice reports as the primary evidence and the canonical report as a thin merged findings index. Preserve findings by default; do not over-prune them during merge.
+8. Each new `/review-and-fix` invocation starts with a fresh report scaffold. Do not reuse an older run's findings or activity log.
 
 ## Routing rule
 

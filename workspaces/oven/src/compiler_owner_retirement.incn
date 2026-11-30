@@ -95,6 +95,7 @@ pub def retire_missing_functions(
 
 
 def name_counts(names: list[str]) -> Dict[str, int]:
+    """Map each spelling to its number of occurrences in `names`, so overloads that share a name all count."""
     mut counts: Dict[str, int] = {}
     for name in names:
         counts[name] = counts.get(name, 0) + 1

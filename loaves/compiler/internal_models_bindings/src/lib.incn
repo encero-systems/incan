@@ -156,6 +156,7 @@ pub def single_row_reference_prefix(prefix: bytes, selector: bytes) -> bool:
 
 
 def referenced_prefix(prefix: bytes, selector: bytes) -> Result[bool, BinaryError]:
+    """Decide whether `prefix` opens a row envelope whose only description references `selector`; a short read fails."""
     owner = MappedFile.owned(prefix).map_err((_) => failure(BinaryFailure.Truncated, 0))?
     view = match complete_view(owner):
         Some(value) => value

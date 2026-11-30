@@ -170,9 +170,16 @@ class AdmittedPlanDigests with RecordSource:
 
     @staticmethod
     pub def open(scope: ReadScope, digests: Dict[str, str]) -> AdmittedPlanDigests:
+        """Serve the admitted payload `digests`, keyed by encoded record key, to reads in `scope` only."""
         return AdmittedPlanDigests(scope=scope, digests=digests)
 
     def read(self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest]) -> RecordRead:
+        """
+        Witness an admitted plan product by its payload digest alone, with no value bytes.
+
+        Another scope, a non-plan family or a non-canonical request is invalid evidence; a plan product this
+        publication did not admit is outside the preparation.
+        """
         if scope != self.scope or not plan_product(request.key) or request != prepared_product_request(request.key):
             return RecordRead.Failed(ReadFault.InvalidEvidence)
         key = match encode_record_key(request.key):

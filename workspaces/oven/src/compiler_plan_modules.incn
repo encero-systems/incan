@@ -74,6 +74,7 @@ def ordered_plans(plans: list[StagedPlan]) -> Result[list[StagedPlan], str]:
 
 
 def module_value(plans: list[StagedPlan]) -> Result[bytes, str]:
+    """Encode the plan-module record of non-empty, already ordered `plans`, named by the first plan's module."""
     functions = [plan.function for plan in plans]
     return encode_plan_module(PlanModuleValue(module=plans[0].module, functions=functions)).map_err(
         (error) => f"plan-module record refused: {error:?}",
@@ -149,6 +150,14 @@ def read_admission_notes(
     authority: Option[str],
     whole_only: bool = false,
 ) -> Result[PlanModuleAdmissions, str]:
+    """
+    Collect the scalar and compact module admission notes in `report`, keyed by module.
+
+    `whole_only` skips partial notes, and a missing directory has none. With `authority`, the dispatched selection
+    must be present, every note must be an ordinary file, and a compact whole-module note must match that selection,
+    its filename and its selected module's current graph page. Every note must agree with its filename, and a module
+    may have only one.
+    """
     mut modules = PlanModuleAdmissions()
     mut positions: Dict[str, int] = {}
     mut snapshot = ""

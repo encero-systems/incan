@@ -92,6 +92,7 @@ pub def prepare_report(
 def encode_proof(
     run: str, checker: str, counts: Dict[str, int], refusals: Dict[str, int], frames: list[Value], demands: list[Value],
 ) -> Result[bytes, str]:
+    """Encode one proof-report row for `run`; a paged proof's summary row carries no frames or demands."""
     return encode_graph_row(PROOF, proof_description(), [
         required_value(b"checks", Value.Text(checker)),
         required_value(b"counts", integer_map(counts)),
@@ -103,6 +104,7 @@ def encode_proof(
 
 
 def integer_map(values: Dict[str, int]) -> Value:
+    """Convert named counts into the name-sorted `(name, count)` list that proof rows store."""
     return Value.List([Value.Tuple([Value.Text(name), signed(values[name])]) for name in sorted([key for key in values.keys()])])
 
 

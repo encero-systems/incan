@@ -163,17 +163,20 @@ def append_value(mut request: RowWriteRequest, value: Value) -> None:
 
 
 def append_values(mut request: RowWriteRequest, values: list[Value]) -> None:
+    """Append each value in list order as a complete pre-order subtree."""
     for value in values:
         append_value(request, value)
 
 
 def append_entries(mut request: RowWriteRequest, entries: list[MapEntry]) -> None:
+    """Append each map entry in order as its key subtree followed by its value subtree."""
     for entry in entries:
         append_value(request, entry.key)
         append_value(request, entry.value)
 
 
 def append_fields(mut request: RowWriteRequest, fields: list[ValueField]) -> None:
+    """Append each field as a node with its canonical flag, identity and absence policy, then its value subtree."""
     for field in fields:
         node(request, 18, flag=field.canonical, data=field.identity, text=field.absent.value())
         append_value(request, field.value)
@@ -200,6 +203,7 @@ def append_selector(mut request: RowWriteRequest, selector: TypeNode) -> None:
 
 
 def append_selectors(mut request: RowWriteRequest, selectors: list[TypeNode]) -> None:
+    """Append each selector argument in order; a form outside the row ABI's subset becomes a node the reader refuses."""
     for selector in selectors:
         append_selector(request, selector)
 

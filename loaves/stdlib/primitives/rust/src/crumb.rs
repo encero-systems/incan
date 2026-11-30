@@ -243,7 +243,7 @@ fn hex_digit(value: u8) -> char {
 }
 
 /// Decode exactly one UTF-8 scalar without validating unrelated following input.
-pub fn decode_scalar(data: &Vec<u8>, index: i64) -> DecodedScalar {
+pub fn decode_scalar(data: &[u8], index: i64) -> DecodedScalar {
     let invalid = || DecodedScalar {
         kind: 1,
         text: String::new(),
@@ -285,7 +285,7 @@ pub fn scalar_text(value: i64) -> Option<String> {
 }
 
 /// Decode source once so Incan token scanning does not cross the native boundary per scalar.
-pub fn decode_text(data: &Vec<u8>) -> DecodedText {
+pub fn decode_text(data: &[u8]) -> DecodedText {
     let text = match std::str::from_utf8(data) {
         Ok(value) => value,
         Err(error) => {

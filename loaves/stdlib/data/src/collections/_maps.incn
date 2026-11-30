@@ -10,6 +10,8 @@ from rust::incan_std_primitives::collections import list_get
 
 @derive(Clone)
 pub model _MapEntry[K with Clone, V with Clone]:
+    """One key and its value, the element of the entry list behind each map in this module."""
+
     pub key: K
     pub value: V
 
@@ -291,6 +293,7 @@ pub model Counter[T with (Clone, Eq)]:
         return out
 
     pub def index_of(self, key: T) -> int:
+        """Return the position of `key` in `entries`, or -1 when it has no positive count."""
         return _entry_index(self.entries, key)
 
 
@@ -464,6 +467,12 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
         return _entry_items(self.entries)
 
     pub def make_default(self) -> V:
+        """
+        Produce the value for a missing key.
+
+        The factory wins when both are configured; otherwise the stored default is copied. With neither configured,
+        this raises `KeyError`.
+        """
         match self.default_factory:
             Some(factory) => return factory()
             None => pass
@@ -472,6 +481,7 @@ pub model DefaultDict[K with (Clone, Eq), V with Clone]:
             None => return raise_key_error("DefaultDict key is not present")
 
     pub def index_of(self, key: K) -> int:
+        """Return the position of `key` among the materialized entries, or -1 when it is absent."""
         return _entry_index(self.entries, key)
 
 
@@ -641,6 +651,7 @@ pub model OrderedDict[K with (Clone, Eq), V with Clone]:
         return _entry_items(self.entries)
 
     pub def index_of(self, key: K) -> int:
+        """Return the insertion position of `key`, or -1 when it is absent."""
         return _entry_index(self.entries, key)
 
 
@@ -837,12 +848,14 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
         return _entry_range_items(self.entries, start, end)
 
     pub def index_of(self, key: K) -> int:
+        """Return the sorted position of `key`, found by a linear scan, or -1 when it is absent."""
         for index in range(len(self.entries)):
             if self.entries[index].key == key:
                 return index
         return -1
 
     pub def bubble_entry_left(mut self, start: int) -> None:
+        """Move the entry at `start` left past every entry with a greater key, restoring order after an append."""
         mut index = start
         while index > 0 and self.entries[index].key < self.entries[index - 1].key:
             self.entries.swap(index, index - 1)
@@ -850,6 +863,7 @@ pub model SortedDict[K with (Clone, Ord), V with Clone]:
 
 
 def _highest_count_index[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> int:
+    """Return the index of the first entry with the highest count; `entries` must not be empty."""
     mut best_index = 0
     mut best_count = entries[0].value
     for index in range(len(entries)):
@@ -860,6 +874,7 @@ def _highest_count_index[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -
 
 
 def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> list[T]:
+    """Repeat each entry's key by its count, keeping first-seen order."""
     mut out: list[T] = []
     for entry in entries:
         for _ in range(entry.value):
@@ -868,6 +883,7 @@ def _counter_elements[T with (Clone, Eq)](entries: list[_MapEntry[T, int]]) -> l
 
 
 def _counter_most_common[T with (Clone, Eq)](source: list[_MapEntry[T, int]], n: int) -> list[Tuple[T, int]]:
+    """Return up to `n` pairs, every pair when `n` is negative, highest count first and ties in first-seen order."""
     mut entries: list[_MapEntry[T, int]] = source
     mut out: list[Tuple[T, int]] = []
     while len(entries) > 0 and (n < 0 or len(out) < n):
@@ -884,6 +900,7 @@ def _counter_most_common[T with (Clone, Eq)](source: list[_MapEntry[T, int]], n:
 
 
 def _entry_index[K with (Clone, Eq), V with Clone](entries: list[_MapEntry[K, V]], key: K) -> int:
+    """Return the position of the first entry whose key equals `key`, or -1 when none does."""
     for index in range(len(entries)):
         if entries[index].key == key:
             return index
@@ -918,6 +935,7 @@ def _entry_items[K with Clone, V with Clone](entries: Borrowed[list[_MapEntry[K,
 
 
 def _entry_range_keys[K with (Clone, Ord), V with Clone](entries: list[_MapEntry[K, V]], start: K, end: K) -> list[K]:
+    """Return the keys with `start <= key < end`, in entry order."""
     mut out: list[K] = []
     for entry in entries:
         if entry.key >= start and entry.key < end:
@@ -930,6 +948,7 @@ def _entry_range_items[K with (Clone, Ord), V with Clone](
     start: K,
     end: K,
 ) -> list[Tuple[K, V]]:
+    """Return the `(key, value)` pairs with `start <= key < end`, in entry order."""
     mut out: list[Tuple[K, V]] = []
     for entry in entries:
         if entry.key >= start and entry.key < end:

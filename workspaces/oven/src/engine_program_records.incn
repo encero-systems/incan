@@ -53,6 +53,7 @@ pub model RestoredProgramSelection:
 
 
 def descriptor_description() -> Description:
+    """The current native descriptor: its binary, unit identity, retrieval key, payload and checked warnings."""
     return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/3", [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
@@ -93,6 +94,7 @@ pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
 
 
 def selection_description() -> Description:
+    """The typed native selection: a program handle bound to the selection key and its project view."""
     return model_description(SELECTION_ROW, "incan.engine.selected-native-unit/3", [
         ModelField(identity=b"handle", name="handle", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),

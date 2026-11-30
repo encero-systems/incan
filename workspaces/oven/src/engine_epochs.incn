@@ -364,6 +364,7 @@ pub def load_epoch(store: Path, revision: str, view: str) -> Result[BuildEpoch, 
 
 
 def record_bytes(view: Snapshot, key: str) -> Result[Option[bytes], str]:
+    """Return an owned copy of one selected record, or `None` when the key is absent or deleted in `view`."""
     match lookup(view, key).map_err((error) => error.message())?:
         Lookup.Found(value) => return Ok(Some(owned(value)))
         Lookup.Absent => return Ok(None)

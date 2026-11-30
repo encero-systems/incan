@@ -52,6 +52,10 @@ from compiler_source_projection import (
 
 
 pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_slots() -> Result[None, str]:
+    """
+    A removed function loses its source records. Its outputs and a re-signed function's outputs leave selection and the
+    reverse index, keeping their values only at their slots; an owner without a stable identity keeps its outputs.
+    """
     origin = "app"
     module = "main.incn"
     before = project_source(origin, module, "def gone():\n    pass\ndef same():\n    pass\ndef unknown():\n    pass\n")?
@@ -104,6 +108,10 @@ pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_sl
 
 
 pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result[None, str]:
+    """
+    A scope-name record survives retiring one of two readers and a transfer to a new reader, which writes one reverse
+    edge and no forward copy, and leaves the current view only when its last reader is retired.
+    """
     empty = store_snapshot(memory_root()).map_err((error) => error.message())?
     projection = project_source("app", "main.incn", "def f():\n    pass\n")?
     binding = scope_member(projection.census, scope_members(projection.census.text), "str")
@@ -157,6 +165,10 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
 
 
 pub def test_checked_declaration_slots_separate_actual_receivers_and_signature_reads() -> None:
+    """
+    A declaration slot changes when a signature digest is added but not when the digest changes, separates members of
+    different receivers, and keys a receiver that carries a signature by its whole symbol.
+    """
     bare = "function:apple_sdk::selected_sdk"
     first = "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
     next = "|incan.source-signature/2:sha256:1afbf05e3e945151320b9294edf7fc24ac471db805ece1c9c010f3c3669ca4c5"

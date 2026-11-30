@@ -178,7 +178,7 @@ pub fn admit_record(payload: &[u8], generation: &str) -> RecordAdmission {
 
 /// The kind and fields of one message's JSON document.
 fn message_fields(message: &RecordMessage) -> (RecordMessageKind, Vec<(&'static str, Field)>) {
-    let text = |value: &String| Field::Text(value.clone());
+    let text = |value: &str| Field::Text(value.to_owned());
     match message {
         RecordMessage::Prepare(value) => (
             RecordMessageKind::Prepare,
@@ -353,7 +353,7 @@ pub fn record_frame(message: &RecordMessage, generation: &str) -> Result<Vec<u8>
     if !generation.starts_with(PREFIX) {
         return Ok(encode_record_message(message, generation));
     }
-    let text = |value: &String| Value::Text(value.clone());
+    let text = |value: &str| Value::Text(value.to_owned());
     let (key, fields) = match message {
         RecordMessage::Prepare(value) => (
             PREPARE,

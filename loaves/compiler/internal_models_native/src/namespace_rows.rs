@@ -389,7 +389,7 @@ pub fn decode_namespace_interface(encoded: &[u8]) -> Result<NamespaceAtom, Strin
 /// Encode compiler logical cells using the caller's exact Crumb root and reference closure.
 pub fn encode_checked_projection(
     root: &[u8],
-    descriptions: &Vec<internal_models_bindings::Description>,
+    descriptions: &[internal_models_bindings::Description],
     value: &NamespaceAtom,
 ) -> Result<Vec<u8>, String> {
     write_wire_with_budget(
@@ -403,7 +403,7 @@ pub fn encode_checked_projection(
 /// Admit the exact authored root and reference closure before restoring the compiler's logical cells.
 pub fn decode_checked_projection(
     root: &[u8],
-    descriptions: &Vec<internal_models_bindings::Description>,
+    descriptions: &[internal_models_bindings::Description],
     encoded: &[u8],
 ) -> Result<NamespaceAtom, String> {
     let reader = PreparedWireReader::create(root, descriptions, "checked executable")?;

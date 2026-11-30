@@ -398,8 +398,7 @@ Each worker must perform this loop inside its slice:
 5. Repeat until:
    - no actionable in-scope items remain,
    - the slice tasks are complete,
-   - and `scope.md` is honestly satisfied,
-   or report a concrete blocker with its classification.
+   - and `scope.md` is honestly satisfied, or report a concrete blocker with its classification.
 
 The slice's `.agents/state/review-report.md` must be kept current throughout this loop. The slice folder under `STATE_ROOT/<slice-id>/` must also stay current throughout this loop.
 

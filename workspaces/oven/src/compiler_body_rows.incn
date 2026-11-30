@@ -57,6 +57,7 @@ def compiled_import_closures(path: Path) -> Result[Dict[str, list[str]], str]:
 
 
 pub def compiled_method_reads(path: Path) -> Result[MethodReads, str]:
+    """Return the method lookups a member-lookup output published, else none; an empty or oversized page fails."""
     page = path.joinpath(LOOKUP_FILE)
     if not path.0.endswith(method_lookup_suffix()) or not page.exists():
         return Ok(MethodReads(groups={}, retained=set()))

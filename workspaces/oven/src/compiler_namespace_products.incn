@@ -174,6 +174,7 @@ def stage_product(mut transaction: Transaction, mut source: PreparedBodyRecordSo
 
 
 def projection_value(key: RecordKey, semantic: bytes) -> Result[bytes, str]:
+    """Encode the namespace-product row that pairs `key` with the opaque compiler-authored `semantic` bytes."""
     description = model_description(PROJECTION, "incan.compiler.namespace-product/1", [
         ModelField(identity=b"key___", name="key", storage=KEY_TYPE),
         ModelField(identity=b"value_", name="value", storage="binary"),
@@ -235,4 +236,5 @@ pub def stage_call_contracts(mut transaction: Transaction, mut source: PreparedB
 
 
 pub def contract_key(origin: str, target: str) -> RecordKey:
+    """Name the record that holds the settled call contract of `target` within `origin`."""
     return body_key("settled-call-contract", origin, target, "parameters", "access/1")

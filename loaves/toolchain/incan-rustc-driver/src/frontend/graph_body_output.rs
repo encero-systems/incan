@@ -559,7 +559,7 @@ impl GraphBodyOutput {
         self.values
             .into_iter()
             .map(|value| {
-                let fields = |bytes: &Vec<u8>| {
+                let fields = |bytes: &[u8]| {
                     internal_models::decode_owned_record(bytes, &profile, &value.identity)
                         .and_then(|record| internal_models::native_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))

@@ -56,6 +56,7 @@ pub model SourceProjection:
             origin=self.header.key.origin, identity=self.header.key.identity, facet="module", context="")
 
     pub def encoded_documentation(self) -> Result[bytes, str]:
+        """Encode the `(owner, docstring)` inventory stored at `documentation_key()`; the module's owner is empty."""
         return encode_documentation(self.documentation)
 
 
@@ -255,6 +256,7 @@ pub def scope_members(census: str) -> Dict[str, list[str]]:
 
 
 def add_scope_binding(mut bindings: Dict[str, list[str]], facet: str) -> None:
+    """Append `facet` to the facets bound at its declared name, starting that name's list when it is new."""
     name = scope_name(facet)
     if name not in bindings:
         bindings[name] = []
@@ -262,6 +264,7 @@ def add_scope_binding(mut bindings: Dict[str, list[str]], facet: str) -> None:
 
 
 def scope_name(facet: str) -> str:
+    """Return a census facet's declared name: the text after its last `:`, or the whole facet without a kind."""
     parts = facet.split(":")
     return parts[len(parts) - 1]
 
