@@ -1,0 +1,12 @@
+"""A strict read, a write and a directory before `?`, on one line each."""
+
+from std.fs import Path
+from plumbing import json_text
+
+
+def copy_text(source: Path, target: Path) -> Result[None, str]:
+    """Copy a text file into a new directory."""
+    text = source.read_text("utf-8", "strict").map_err((error) => error.message())?
+    target.parent().mkdir(true, true).map_err((error) => error.message())?
+    target.write_text(text, "utf-8", "strict", None).map_err((failure) => failure.message())?
+    return Ok(None)

@@ -11,6 +11,7 @@ from std.hash import HashError
 from std.json import JsonError
 from std.primitives.crumb.errors import CrumbError
 from std.toml import TomlError
+from pub::incan_worker_host.record_snapshot import ResolvedSnapshot, SnapshotFault, StagedCompilerOutputs
 from manifest_errors import IntakeError
 
 
@@ -51,6 +52,34 @@ pub def intake_result[T](result: Result[T, IntakeError]) -> Result[T, str]:
 
 pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
     """`result` with a COMIC failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def snapshot_result(result: Result[ResolvedSnapshot, SnapshotFault]) -> Result[ResolvedSnapshot, str]:
+    """
+    A resolved worker-host snapshot, or its fault as its own message.
+
+    The snapshot is a native value with no `Clone`, which a generic converter cannot take, so each native result type
+    the worker host returns has its own converter.
+    """
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def snapshot_value_result(result: Result[Option[bytes], SnapshotFault]) -> Result[Option[bytes], str]:
+    """A value read from a resolved worker-host snapshot, or the read's fault as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def staged_outputs_result(
+    result: Result[StagedCompilerOutputs, SnapshotFault],
+) -> Result[StagedCompilerOutputs, str]:
+    """A worker host's staged compiler outputs, or the staging fault as its own message."""
     match result:
         Ok(value) => return Ok(value)
         Err(error) => return Err(error.message())

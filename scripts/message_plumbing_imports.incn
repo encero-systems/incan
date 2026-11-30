@@ -1,0 +1,306 @@
+"""Read an Incan source's top-level imports and definitions, and rewrite its imports to name the helpers it uses."""
+
+from message_plumbing_source import Source
+
+const LINE_LIMIT: int = 120
+const IDENTIFIER: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+const DIGITS: str = "0123456789"
+const DECLARATIONS: FrozenList[str] = ["def ", "model ", "class ", "enum ", "trait ", "const ", "static ", "type "]
+const METHOD_PREFIXES: FrozenList[str] = ["def", "pub def", "async def", "pub async def"]
+
+
+pub model Statement:
+    """One top-level `from … import …` statement: its first and last line, keyword, module and entries."""
+
+    pub first: int
+    pub last: int
+    pub keyword: str
+    pub module: str
+    pub entries: list[str]
+
+    pub def bound(self, entry: str) -> str:
+        """The name `entry` binds: its alias when it has one."""
+        parts = entry.split(" as ")
+        return parts[len(parts) - 1].strip()
+
+    pub def rendered(self) -> list[str]:
+        """The statement's lines: one line when it fits, otherwise one entry per line in parentheses."""
+        single = f"{self.keyword} {self.module} import {", ".join(self.entries)}"
+        if len(single) <= LINE_LIMIT:
+            return [single]
+        return [f"{self.keyword} {self.module} import ("] + [f"    {entry}," for entry in self.entries] + [")"]
+
+
+pub class Imports:
+    """A source's lines, its top-level import statements and the names it declares at its top level."""
+
+    pub lines: list[str]
+    pub statements: list[Statement]
+    pub definitions: list[str]
+
+    @staticmethod
+    pub def read(text: str) -> Imports:
+        """Find the import statements and top-level declarations of `text`, skipping lines inside strings."""
+        lines = text.split("\n")
+        code = code_lines(text)
+        mut statements: list[Statement] = []
+        mut definitions: list[str] = []
+        mut index = 0
+        while index < len(lines):
+            line = lines[index]
+            if not code[index]:
+                index += 1
+                continue
+            if line.startswith("from ") or line.startswith("pub from "):
+                last = statement_end(lines, index)
+                statements.append(parsed(lines, index, last))
+                index = last + 1
+                continue
+            name = declared_name(line)
+            if name != "":
+                definitions.append(name)
+            index += 1
+        return Imports(lines=lines, statements=statements, definitions=definitions)
+
+    pub def imports(self, name: str, module: str) -> bool:
+        """Whether a statement imports `name` from `module` under its own name."""
+        for statement in self.statements:
+            if statement.module == module and name in statement.entries:
+                return true
+        return false
+
+    pub def defines(self, name: str) -> bool:
+        """Whether the file declares `name` at its top level."""
+        return name in self.definitions
+
+    pub def free_names(self, source: Source) -> dict[str, bool]:
+        """
+        The names the file's code uses or binds, outside its import statements.
+
+        Attribute names after `.` and method names declared inside a type are not free names. Every other
+        identifier is: a local, a parameter, a call, a keyword argument's name.
+        """
+        skipped = self.statement_lines()
+        mut names: dict[str, bool] = {}
+        mut line = 0
+        mut index = 0
+        while index < len(source.chars):
+            character = source.chars[index]
+            if character == "\n":
+                line += 1
+                index += 1
+            elif source.is_code(index) and character in IDENTIFIER and not starts_inside_word(source, index):
+                word = source.word_at(index)
+                if not (line in skipped) and not (character in DIGITS) and not attribute(source, index):
+                    if not method_name(source, index):
+                        names[word] = true
+                index += len(word)
+            else:
+                index += 1
+        return names
+
+    pub def updated(self, used: dict[str, str], before: dict[str, bool]) -> str:
+        """
+        The source with `used` helpers imported from their modules and the imports it no longer uses dropped.
+
+        `used` maps each helper the rewrite named to its module. An entry is dropped when the original file used its
+        name and the rewritten file no longer does. A new statement follows the last import statement.
+        """
+        after = self.free_names(Source.read("\n".join(self.lines)))
+        mut statements: list[Statement] = []
+        for statement in self.statements:
+            statements.append(self.trimmed(statement, before, after, used))
+        mut added: list[Statement] = []
+        for module in sorted(unique([used[name] for name in used if used[name] != ""])):
+            names = sorted([name for name in used if used[name] == module])
+            position = self.statement_index(module)
+            if position < 0:
+                added.append(Statement(first=-1, last=-1, keyword="from", module=module, entries=names))
+            else:
+                statements[position] = extended(statements[position], names)
+        return self.rendered_lines(statements, added)
+
+    def trimmed(
+        self, statement: Statement, before: dict[str, bool], after: dict[str, bool], used: dict[str, str],
+    ) -> Statement:
+        """`statement` without the entries the rewrite left unused; re-exports are kept whole."""
+        if statement.keyword != "from":
+            return statement
+        mut entries: list[str] = []
+        for entry in statement.entries:
+            name = statement.bound(entry)
+            if name in used or not (name in before) or name in after:
+                entries.append(entry)
+        return Statement(
+            first=statement.first,
+            last=statement.last,
+            keyword=statement.keyword,
+            module=statement.module,
+            entries=entries,
+        )
+
+    def statement_index(self, module: str) -> int:
+        """The index of the first plain `from` statement for `module`, or -1."""
+        for index in range(len(self.statements)):
+            if self.statements[index].keyword == "from" and self.statements[index].module == module:
+                return index
+        return -1
+
+    def rendered_lines(self, statements: list[Statement], added: list[Statement]) -> str:
+        """
+        The lines with each changed statement rendered again and the added statements after the last import.
+
+        A file without imports receives its new statements after the module docstring, or first.
+        """
+        insertion = self.insertion_line()
+        mut output: list[str] = []
+        if insertion < 0:
+            for statement in added:
+                output.extend(statement.rendered())
+        mut index = 0
+        while index < len(self.lines):
+            statement = self.statement_at(statements, index)
+            if statement.first == index:
+                original = self.statements[self.statement_position(index)]
+                if statement.entries == original.entries:
+                    output.extend(self.lines[statement.first:statement.last + 1])
+                elif len(statement.entries) > 0:
+                    output.extend(statement.rendered())
+                index = statement.last + 1
+            else:
+                output.append(self.lines[index])
+                index += 1
+            if index - 1 == insertion:
+                if len(self.statements) == 0 and len(added) > 0:
+                    output.append("")
+                for statement in added:
+                    output.extend(statement.rendered())
+        return "\n".join(output)
+
+    def insertion_line(self) -> int:
+        """The line after which new statements go: the last import's last line, or the docstring's last line."""
+        if len(self.statements) > 0:
+            return self.statements[len(self.statements) - 1].last
+        if len(self.lines) == 0 or not self.lines[0].startswith("\"\"\""):
+            return -1
+        if len(self.lines[0]) >= 6 and self.lines[0].endswith("\"\"\""):
+            return 0
+        for index in range(1, len(self.lines)):
+            if "\"\"\"" in self.lines[index]:
+                return index
+        return -1
+
+    def statement_at(self, statements: list[Statement], line: int) -> Statement:
+        """The statement that begins on `line`, or an empty statement that begins nowhere."""
+        for statement in statements:
+            if statement.first == line:
+                return statement
+        return Statement(first=-1, last=-1, keyword="", module="", entries=[])
+
+    def statement_position(self, line: int) -> int:
+        """The index of the original statement that begins on `line`."""
+        for index in range(len(self.statements)):
+            if self.statements[index].first == line:
+                return index
+        return -1
+
+    def statement_lines(self) -> dict[int, bool]:
+        """Every line an import statement occupies."""
+        mut lines: dict[int, bool] = {}
+        for statement in self.statements:
+            for line in range(statement.first, statement.last + 1):
+                lines[line] = true
+        return lines
+
+
+def statement_end(lines: list[str], first: int) -> int:
+    """The last line of the import statement on `first`: the closing parenthesis's line for a grouped one."""
+    if not lines[first].strip().endswith("("):
+        return first
+    for index in range(first + 1, len(lines)):
+        if lines[index].strip().startswith(")"):
+            return index
+    return first
+
+
+def parsed(lines: list[str], first: int, last: int) -> Statement:
+    """The statement written on lines `first` to `last`."""
+    text = " ".join([line.strip() for line in lines[first:last + 1]])
+    mut keyword = "from"
+    if text.startswith("pub from "):
+        keyword = "pub from"
+    parts = text[len(keyword) + 1:].split(" import ")
+    mut names = ""
+    if len(parts) > 1:
+        names = parts[1].replace("(", "").replace(")", "")
+    entries = [entry.strip() for entry in names.split(",") if entry.strip() != ""]
+    return Statement(first=first, last=last, keyword=keyword, module=parts[0].strip(), entries=entries)
+
+
+def extended(statement: Statement, names: list[str]) -> Statement:
+    """`statement` importing `names` too: merged in order when its entries are sorted, appended otherwise."""
+    missing = [name for name in names if not (name in statement.entries)]
+    mut entries = statement.entries + missing
+    if statement.entries == sorted(statement.entries):
+        entries = sorted(entries)
+    return Statement(
+        first=statement.first,
+        last=statement.last,
+        keyword=statement.keyword,
+        module=statement.module,
+        entries=entries,
+    )
+
+
+def declared_name(line: str) -> str:
+    """The name a top-level declaration on `line` introduces, or empty."""
+    mut rest = line
+    if rest.startswith("pub "):
+        rest = rest[4:]
+    for keyword in DECLARATIONS:
+        if rest.startswith(keyword):
+            mut name: list[str] = []
+            for character in rest[len(keyword):]:
+                if not (character in IDENTIFIER):
+                    break
+                name.append(character)
+            return "".join(name)
+    return ""
+
+
+def unique(values: list[str]) -> list[str]:
+    """`values` without repeats, in first-seen order."""
+    mut seen: list[str] = []
+    for value in values:
+        if not (value in seen):
+            seen.append(value)
+    return seen
+
+
+def starts_inside_word(source: Source, index: int) -> bool:
+    """Whether the character before `index` continues the same identifier."""
+    return index > 0 and source.chars[index - 1] in IDENTIFIER and source.is_code(index - 1)
+
+
+def attribute(source: Source, index: int) -> bool:
+    """Whether the identifier at `index` follows a `.`, as an attribute or method name does."""
+    previous = source.before_blank(index)
+    return previous > 0 and source.chars[previous - 1] == "." and source.is_code(previous - 1)
+
+
+def method_name(source: Source, index: int) -> bool:
+    """Whether the identifier at `index` is the name of a function declared on an indented line, a method."""
+    start = source.line_start(index)
+    if index == start or source.chars[start] != " ":
+        return false
+    return source.text(start, index).strip() in METHOD_PREFIXES
+
+
+def code_lines(text: str) -> list[bool]:
+    """For each line of `text`, whether it begins in code rather than inside a string."""
+    source = Source.read(text)
+    mut lines: list[bool] = [source.is_code(0) or len(source.chars) == 0]
+    for index in range(len(source.chars)):
+        if source.chars[index] == "\n":
+            lines.append(index + 1 >= len(source.chars) or source.is_code(index + 1))
+    return lines

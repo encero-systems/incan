@@ -1,0 +1,402 @@
+"""
+Rewrite inline `map_err` calls that render an error as its message onto each project's shared helpers.
+
+Run from the repository root:
+
+    incan run scripts/rewrite_message_plumbing.incn -- [--check] [PROJECT ...]
+
+`projects()` in `message_plumbing_projects.incn` names each project's directories, the modules that hold its
+helpers and the call shapes those helpers perform. A site whose call has such a shape becomes the helper's call. Any
+other site becomes a call of the project's converter for its failure type, such as `io_result(…)` of the same
+expression; `message_plumbing_failures.json` names the failure type of each call by its key. Both render exactly the
+message the inline closure rendered. The rewrite adds or extends the file's helper imports and drops the imports it
+left unused. A site whose expression it cannot read, or whose call the table does not name, stays as written and is
+listed. `--check` reports without writing. PROJECT limits the run to the named projects. The output depends only on
+the sources and the table, so a second run changes nothing.
+"""
+
+from rust::std::env import args
+from rust::std::process import exit
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+from check_support import json_result, read, repository_root, write, write_stderr
+from message_plumbing_imports import Imports
+from message_plumbing_projects import ANY, Failures, Form, Operation, Project, converters, projects
+from message_plumbing_source import Call, Site, Source, spaces
+
+const LINE_LIMIT: int = 120
+const INDENT: int = 4
+const FAILURES: str = "scripts/message_plumbing_failures.json"
+
+
+pub model Rewrite:
+    """A file's rewritten text, how many sites it rewrote, and the line of each site it kept as written."""
+
+    pub text: str
+    pub rewritten: int
+    pub kept: list[int]
+
+
+model Edit:
+    """The text that replaces the characters from `start` up to `end`."""
+
+    pub start: int
+    pub end: int
+    pub text: str
+
+
+def main() -> None:
+    """Rewrite the selected projects and report every kept site."""
+    match run():
+        Ok(_) => exit(0)
+        Err(message) =>
+            write_stderr(f"rewrite_message_plumbing: {message}\n")
+            exit(2)
+
+
+def run() -> Result[None, str]:
+    """
+    Rewrite every file of the selected projects.
+
+    1. Read the options, the repository root and the failure table.
+    2. Rewrite each project's files in path order, writing the changed ones unless checking.
+    3. Report the kept sites and the totals.
+    """
+    # 1. Options select checking and projects.
+    arguments: list[str] = [str(argument) for argument in args()][1:]
+    checking = "--check" in arguments
+    selected = [argument for argument in arguments if argument != "--check"]
+    root = repository_root()?
+    failures = Failures.read(json_result(JsonValue.parse(read(root.joinpath(FAILURES))?))?)
+    mut sites = 0
+    mut files = 0
+    mut kept: list[str] = []
+
+    # 2. Each file is rewritten from its own text alone.
+    for project in projects():
+        if len(selected) > 0 and not (project.name in selected):
+            continue
+        for relative in project_files(root, project)?:
+            path = root.joinpath(relative)
+            original = read(path)?
+            result = rewrite(original, project, failures, relative)
+            kept.extend([f"{relative}:{line}" for line in result.kept])
+            if result.text != original:
+                files += 1
+                sites += result.rewritten
+                if not checking:
+                    write(path, result.text)?
+
+    # 3. Kept sites need a hand edit or a table entry; the totals summarize the run.
+    for site in kept:
+        println(f"kept {site}")
+    mut verb = "rewrote"
+    if checking:
+        verb = "would rewrite"
+    println(f"{verb} {sites} sites in {files} files; kept {len(kept)}")
+    return Ok(None)
+
+
+pub def project_files(root: Path, project: Project) -> Result[list[str], str]:
+    """The project's Incan sources, relative to `root`, in path order and without its helper files."""
+    mut found: list[str] = []
+    for directory in project.directories:
+        for entry in io_result(root.joinpath(directory).iterdir())?:
+            relative = f"{directory}/{entry.name()}"
+            if relative.endswith(".incn") and entry.is_file() and not (relative in project.helper_files):
+                found.append(relative)
+    return Ok(sorted(found))
+
+
+pub def rewrite(text: str, project: Project, failures: Failures, path: str) -> Rewrite:
+    """
+    Rewrite every message rendering in `text`, the file `path` of `project`, onto the project's helpers.
+
+    1. Decide which helpers the file can name without shadowing or being shadowed.
+    2. Rewrite the innermost sites, pass by pass, until a pass changes nothing.
+    3. Import the helpers the rewrite used and drop the imports it left unused.
+    """
+    # 1. A helper is usable when its name is free in the file or already imported from its module.
+    original = Source.read(text)
+    imports = Imports.read(text)
+    free = imports.free_names(original)
+    mut rewriter = Rewriter(
+        project=project,
+        failures=failures,
+        path=path,
+        converters=converters(),
+        imports=imports,
+        usable=usable_helpers(free, imports, project),
+        source=original,
+        used={},
+        rewritten=0,
+        enclosing="",
+    )
+
+    # 2. Inner sites go first, so an outer site sees its inner expressions already rewritten.
+    rewritten = rewriter.rewrite_all()
+    kept = [rewriter.source.line_number(site.call) for site in rewriter.source.sites()]
+    if rewriter.rewritten == 0:
+        return Rewrite(text=text, rewritten=0, kept=kept)
+
+    # 3. Imports name exactly what the rewritten file uses.
+    final = Imports.read(rewritten).updated(rewriter.used, free)
+    return Rewrite(text=final, rewritten=rewriter.rewritten, kept=kept)
+
+
+def usable_helpers(free: dict[str, bool], imports: Imports, project: Project) -> list[str]:
+    """
+    The helper names this file may call.
+
+    A self-contained program calls the helpers it defines at its top level. Any other file calls a helper whose
+    name it does not otherwise bind or use, or one it already imports from the helper's module.
+    """
+    mut helpers: dict[str, str] = {}
+    table = converters()
+    for failure in table:
+        helpers[table[failure]] = project.converter_module(failure)
+    for operation in project.operations:
+        helpers[operation.helper] = operation.module
+    for member in project.members:
+        helpers[member.helper] = member.module
+    mut usable: list[str] = []
+    for name in sorted([name for name in helpers]):
+        if project.converter == "":
+            if imports.defines(name):
+                usable.append(name)
+        elif imports.imports(name, helpers[name]) or not (name in free):
+            usable.append(name)
+    return usable
+
+
+class Rewriter:
+    """Rewrites one file's sites pass by pass and records which helper each rewrite named, by module."""
+
+    pub project: Project
+    pub failures: Failures
+    pub path: str
+    pub converters: dict[str, str]
+    pub imports: Imports
+    pub usable: list[str]
+    pub source: Source
+    pub used: dict[str, str]
+    pub rewritten: int
+    pub enclosing: str
+
+    pub def rewrite_all(mut self) -> str:
+        """Rewrite innermost sites until a pass changes nothing, and return the final text."""
+        while true:
+            sites = self.source.sites()
+            mut pieces: list[str] = []
+            mut cursor = 0
+            mut changed = 0
+            for site in sites:
+                if site.start < cursor or not innermost(site, sites):
+                    continue
+                if let Some(edit) = self.edit(site):
+                    pieces.append(self.source.text(cursor, edit.start))
+                    pieces.append(edit.text)
+                    cursor = edit.end
+                    changed += 1
+            if changed == 0:
+                return self.source.text(0, len(self.source.chars))
+            pieces.append(self.source.text(cursor, len(self.source.chars)))
+            self.rewritten += changed
+            self.source = Source.read("".join(pieces))
+        return ""
+
+    def edit(mut self, site: Site) -> Option[Edit]:
+        """
+        The edit for one site: a member helper, an operation helper, or the converter for its failure type.
+
+        A site inside a helper's own definition never calls that helper. A site whose failure type the table does
+        not name has no edit.
+        """
+        self.enclosing = self.source.enclosing_function(site.start)
+        if let Some(call) = self.source.last_call(site.start, site.expression_end):
+            if let Some(edit) = self.member_edit(site, call):
+                return Some(edit)
+            if let Some(edit) = self.operation_edit(site, call):
+                return Some(edit)
+        key = failure_key(self.source, site.start, site.expression_end)
+        failure = self.failures.of(self.project.name, self.path, self.enclosing, key)
+        if not (failure in self.converters):
+            return None
+        converter = self.converters[failure]
+        if not self.callable(converter):
+            return None
+        self.used[converter] = self.project.converter_module(failure)
+        return Some(self.layout(converter, [(site.start, site.expression_end)], site.start, site.end))
+
+
+    def member_edit(mut self, site: Site, call: Call) -> Option[Edit]:
+        """
+        A member helper's edit for `value.require(key)` followed by its kind check, in either spelling.
+
+        The check is chained as `.and_then((item) => item.expect_<kind>())` before this rendering, or follows this
+        rendering's `?` with a rendering of its own.
+        """
+        if call.name == "and_then" and len(call.arguments) == 1:
+            argument = call.arguments[0]
+            accessor = closure_accessor(self.source.text(argument[0], argument[1]))
+            if let Some(lookup) = self.source.last_call(site.start, call.receiver_end):
+                return self.member_call(lookup, accessor, site.start, site.end)
+            return None
+        if call.name != "require" or self.source.at(site.end) != "?":
+            return None
+        dot = self.source.after_blank(site.end + 1)
+        accessor = self.source.word_at(dot + 1)
+        check_end = dot + 1 + len(accessor)
+        if self.source.at(dot) != "." or accessor == "" or self.source.text(check_end, check_end + 2) != "()":
+            return None
+        rendering = self.source.after_blank(check_end + 2)
+        if self.source.at(rendering) != "." or self.source.word_at(rendering + 1) != "map_err":
+            return None
+        end = self.source.rendering_end(rendering + 8)
+        if end < 0:
+            return None
+        return self.member_call(call, accessor, site.start, end)
+
+    def member_call(mut self, lookup: Call, accessor: str, start: int, end: int) -> Option[Edit]:
+        """The member helper's call for the `require(key)` call `lookup` checked by `accessor`, when there is one."""
+        if lookup.name != "require" or len(lookup.arguments) != 1 or lookup.receiver_end < 0:
+            return None
+        for member in self.project.members:
+            if member.accessor == accessor and self.callable(member.helper):
+                self.used[member.helper] = member.module
+                spans = [(start, lookup.receiver_end), lookup.arguments[0]]
+                return Some(self.layout(member.helper, spans, start, end))
+        return None
+
+    def operation_edit(mut self, site: Site, call: Call) -> Option[Edit]:
+        """An operation helper's edit when the site's last call has that operation's shape."""
+        for operation in self.project.operations:
+            if operation.name == call.name and self.callable(operation.helper):
+                if let Some(spans) = self.operation_arguments(operation, site, call):
+                    self.used[operation.helper] = operation.module
+                    return Some(self.layout(operation.helper, spans, site.start, site.end))
+        return None
+
+    def operation_arguments(self, operation: Operation, site: Site, call: Call) -> Option[list[tuple[int, int]]]:
+        """The helper's argument spans when `call` has `operation`'s form and fixed arguments."""
+        if call.generic or len(call.arguments) != len(operation.arguments):
+            return None
+        mut spans: list[tuple[int, int]] = []
+        match operation.form:
+            Form.Method =>
+                if call.receiver_end < 0 or self.source.text(site.start, call.receiver_end) == "JsonValue":
+                    return None
+                spans.append((site.start, call.receiver_end))
+            Form.Static =>
+                if call.receiver_end < 0 or self.source.text(site.start, call.receiver_end) != operation.owner:
+                    return None
+            Form.Function =>
+                if call.receiver_end >= 0 or not self.imports.imports(operation.name, operation.owner):
+                    return None
+        for index in range(len(operation.arguments)):
+            span = call.arguments[index]
+            spelling = self.source.text(span[0], span[1])
+            if operation.arguments[index] == ANY:
+                spans.append(span)
+            elif spelling != operation.arguments[index]:
+                return None
+        return Some(spans)
+
+    def callable(self, helper: str) -> bool:
+        """Whether the current site may call `helper`: the file can name it and the site is not inside it."""
+        return helper in self.usable and helper != self.enclosing
+
+    def layout(self, name: str, spans: list[tuple[int, int]], start: int, end: int) -> Edit:
+        """
+        The call `name(arguments)` that replaces the text from `start` to `end`.
+
+        The call stays on one line when it fits; otherwise each argument takes its own line, as the formatter
+        writes a long call, and keeps its own line breaks one indentation deeper.
+        """
+        flats = [self.source.flat(span[0], span[1]) for span in spans]
+        prefix = start - self.source.line_start(start)
+        suffix = self.source.line_end(end) - end
+        if all_present(flats):
+            single = f"{name}({", ".join([flat.unwrap_or("") for flat in flats])})"
+            if prefix + len(single) + suffix <= LINE_LIMIT:
+                return Edit(start=start, end=end, text=single)
+        indent = self.source.indentation(start)
+        margin = spaces(indent + INDENT)
+        mut lines: list[str] = [f"{name}("]
+        for index in range(len(spans)):
+            span = spans[index]
+            flat = flats[index].unwrap_or("")
+            if flats[index].is_some() and indent + INDENT + len(flat) + 1 <= LINE_LIMIT:
+                lines.append(f"{margin}{flat},")
+            else:
+                lines.append(f"{margin}{self.source.indented(span[0], span[1], INDENT)},")
+        lines.append(f"{spaces(indent)})")
+        return Edit(start=start, end=end, text="\n".join(lines))
+
+
+def innermost(site: Site, sites: list[Site]) -> bool:
+    """Whether no other rendering lies inside the expression `site` renders."""
+    if site.start < 0:
+        return false
+    for other in sites:
+        if other.call >= site.start and other.call < site.call:
+            return false
+    return true
+
+
+def all_present(values: list[Option[str]]) -> bool:
+    """Whether every value is present."""
+    for value in values:
+        if value.is_none():
+            return false
+    return true
+
+
+pub def closure_accessor(text: str) -> str:
+    """The accessor `name` of a closure spelled `(item) => item.name()`, or empty for any other closure."""
+    parts = text.split(" => ")
+    if len(parts) != 2 or not parts[0].startswith("(") or not parts[0].endswith(")"):
+        return ""
+    parameter = parts[0][1:-1].strip()
+    if parameter == "" or not parts[1].startswith(f"{parameter}.") or not parts[1].endswith("()"):
+        return ""
+    accessor = parts[1][len(parameter) + 1:-2]
+    if accessor == "" or "(" in accessor or "." in accessor:
+        return ""
+    return accessor
+
+
+pub def failure_key(source: Source, start: int, end: int) -> str:
+    """
+    The name the failure of the expression from `start` to `end` is known by.
+
+    A call on a type is keyed `Type.name`, a method call `.name` and a function call `name`. `and_then` keeps its
+    receiver's failure, so its key is the receiver's. A local result is keyed `@name`; any other expression that does
+    not end with a call has no key.
+    """
+    match source.last_call(start, end):
+        None =>
+            text = source.text(start, end)
+            if source.word_at(start) == text:
+                return f"@{text}"
+            return ""
+        Some(call) =>
+            if call.name == "and_then" and call.receiver_end >= 0:
+                return failure_key(source, start, call.receiver_end)
+            if call.receiver_end < 0:
+                return call.name
+            receiver = source.text(start, call.receiver_end)
+            if type_name(receiver):
+                return f"{receiver}.{call.name}"
+            return f".{call.name}"
+
+
+def type_name(text: str) -> bool:
+    """Whether `text` is a capitalized name, as a type's is."""
+    if text == "" or not (text[0:1] in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"):
+        return false
+    for character in text:
+        if not (character in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"):
+            return false
+    return true

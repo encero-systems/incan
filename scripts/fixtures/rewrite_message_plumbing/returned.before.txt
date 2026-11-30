@@ -1,0 +1,23 @@
+"""Renderings returned directly, a parse that leaves its import unused, and a long call that must wrap."""
+
+from std.json import JsonValue, parse
+
+
+def manifest(text: str) -> Result[JsonValue, str]:
+    """A parsed manifest."""
+    return parse(text).map_err((error) => error.message())
+
+
+def budget() -> Result[Budget, str]:
+    """A budget for one document."""
+    return Budget.create(bytes=1048576, elements=1048576, depth=128).map_err((error) => error.message())
+
+
+def document(value: JsonValue) -> Result[str, str]:
+    """A document as compact text."""
+    return value.to_json().map_err((error) => error.message())
+
+
+def hashed(value: Value, projection: Projection, budget: Budget) -> Result[HashResult, str]:
+    """The value's digest, with its preimage captured for comparison with the twin."""
+    return value_hash(logical_value(value, projection, budget), Projection.Canonical, budget, true, retained_preimage).map_err((e) => e.message())

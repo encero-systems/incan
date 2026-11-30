@@ -124,7 +124,8 @@ def selector_twin(document: JsonValue) -> Result[bytes, str]:
         check_arity(selector, len(parameters.expect_array().map_err((error) => error.message())?)).map_err(
             (error) => error.message(),
         )?
-    spelling = encode_utf8(selector_spelling(selector, budget).map_err((error) => error.message())?)
+    spelled = selector_spelling(selector, budget).map_err((error) => error.message())?
+    spelling = encode_utf8(spelled)
     key = closed_selector(selector, budget).map_err((error) => error.message())?
     mut output = EncodingBuffer.create()
     output

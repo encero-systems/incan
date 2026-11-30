@@ -1,0 +1,474 @@
+"""
+Read Incan source for the message-plumbing rewrite: which characters are code, string or comment text, where each
+inline `map_err` that renders an error as its message sits, and which postfix expression it applies to.
+"""
+
+const IDENTIFIER: str = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_"
+const BLANK: str = " \t\r\n"
+const STRING_PREFIXES: str = "fFbBrRuU"
+const OPENINGS: str = "([{"
+const CLOSINGS: str = ")]}"
+const KEYWORDS: FrozenList[str] = [
+    "and",
+    "assert",
+    "await",
+    "case",
+    "elif",
+    "else",
+    "for",
+    "if",
+    "in",
+    "is",
+    "match",
+    "not",
+    "or",
+    "return",
+    "while",
+    "yield",
+]
+
+
+pub enum Region:
+    """What a source character belongs to."""
+
+    Code
+    Text
+    Comment
+
+
+pub model Site:
+    """
+    One inline message rendering.
+
+    `start` and `expression_end` bound the postfix expression the `map_err` applies to; `start` is -1 when no
+    expression could be read. `call` is the `.` of `.map_err` and `end` is just past its closing parenthesis.
+    """
+
+    pub start: int
+    pub expression_end: int
+    pub call: int
+    pub end: int
+
+
+pub model Call:
+    """
+    The last call of a postfix expression.
+
+    `receiver_end` is -1 for a plain function call; otherwise the receiver spans from the expression's start to it.
+    `arguments` hold each top-level argument's span as a pair of positions. `generic` marks a call with type
+    arguments, such as `get[str](key)`.
+    """
+
+    pub name: str
+    pub receiver_end: int
+    pub arguments: list[tuple[int, int]]
+    pub end: int
+    pub generic: bool = false
+
+
+pub class Source:
+    """One file's characters and the region each belongs to."""
+
+    pub chars: list[str]
+    pub regions: list[Region]
+    pub literal_starts: dict[int, int]
+
+    @staticmethod
+    pub def read(text: str) -> Source:
+        """Classify every character of `text` as code, string text or comment."""
+        chars: list[str] = [character for character in text]
+        mut scanner = Scanner(chars=chars, regions=[Region.Text for _ in chars], literal_starts={}, position=0)
+        scanner.code_until("")
+        return Source(chars=scanner.chars, regions=scanner.regions, literal_starts=scanner.literal_starts)
+
+    pub def at(self, index: int) -> str:
+        """The character at `index`, or empty outside the text."""
+        if index < 0 or index >= len(self.chars):
+            return ""
+        return self.chars[index]
+
+    pub def is_code(self, index: int) -> bool:
+        """Whether `index` holds code, not string text or a comment."""
+        return index >= 0 and index < len(self.chars) and self.regions[index] == Region.Code
+
+    pub def text(self, start: int, end: int) -> str:
+        """The characters from `start` up to `end`."""
+        return "".join(self.chars[start:end])
+
+    pub def sites(self) -> list[Site]:
+        """Every inline message rendering in code, in source order."""
+        mut found: list[Site] = []
+        for index in range(len(self.chars)):
+            if self.chars[index] == "." and self.is_code(index) and self.word_at(index + 1) == "map_err":
+                end = self.rendering_end(index + 8)
+                if end > 0:
+                    expression_end = self.before_blank(index)
+                    start = self.expression_start(expression_end)
+                    found.append(Site(start=start, expression_end=expression_end, call=index, end=end))
+        return found
+
+    pub def rendering_end(self, position: int) -> int:
+        """
+        Just past `((name) => name.message())` when it begins at `position`, or -1.
+
+        The closure may sit on its own lines and keep a trailing comma, as the formatter writes a long call.
+        """
+        if self.at(position) != "(":
+            return -1
+        mut cursor = self.after_blank(position + 1)
+        if self.at(cursor) != "(":
+            return -1
+        name = self.word_at(cursor + 1)
+        if name == "":
+            return -1
+        cursor += 1 + len(name)
+        for expected in [")", "=>", name, ".message()"]:
+            cursor = self.after_blank(cursor)
+            if self.text(cursor, cursor + len(expected)) != expected or not self.is_code(cursor):
+                return -1
+            cursor += len(expected)
+        cursor = self.after_blank(cursor)
+        if self.at(cursor) == ",":
+            cursor = self.after_blank(cursor + 1)
+        if self.at(cursor) != ")":
+            return -1
+        return cursor + 1
+
+    pub def expression_start(self, end: int) -> int:
+        """
+        The first character of the postfix expression that ends at `end`, or -1 when none does.
+
+        The expression is a primary followed by attribute names, calls, indexing and `?`, possibly continued on lines
+        that begin with `.`. A primary is a name, a string literal, or a parenthesized or bracketed group.
+        """
+        mut position = end
+        while position > 0:
+            previous = position - 1
+            if self.regions[previous] == Region.Text:
+                return self.literal_starts.get(previous).unwrap_or(-1)
+            if self.regions[previous] != Region.Code:
+                break
+            character = self.chars[previous]
+            if character == ")" or character == "]":
+                opening = self.opening(previous)
+                if opening < 0:
+                    return -1
+                position = opening
+                if not self.continues(opening):
+                    break
+            elif character == "?":
+                position = previous
+            elif character in IDENTIFIER:
+                position = self.identifier_start(previous)
+                if self.text(position, previous + 1) in KEYWORDS:
+                    return -1
+                if self.at(position - 1) != "." or not self.is_code(position - 1):
+                    break
+                position = self.before_blank(position - 1)
+            else:
+                break
+        if position >= end:
+            return -1
+        return position
+
+    pub def last_call(self, start: int, end: int) -> Option[Call]:
+        """The call that ends the expression from `start` to `end`, when it ends with a call by name."""
+        if self.at(end - 1) != ")" or not self.is_code(end - 1):
+            return None
+        opening = self.opening(end - 1)
+        if opening <= start:
+            return None
+        mut name_end = opening
+        if self.at(opening - 1) == "]" and self.is_code(opening - 1):
+            name_end = self.opening(opening - 1)
+        if name_end <= start or not (self.at(name_end - 1) in IDENTIFIER):
+            return None
+        name_start = self.identifier_start(name_end - 1)
+        name = self.text(name_start, name_end)
+        arguments = self.arguments(opening + 1, end - 1)
+        generic = name_end != opening
+        if name_start == start:
+            return Some(Call(name=name, receiver_end=-1, arguments=arguments, end=end, generic=generic))
+        if name_start > start and self.at(name_start - 1) == "." and self.is_code(name_start - 1):
+            receiver_end = self.before_blank(name_start - 1)
+            return Some(Call(name=name, receiver_end=receiver_end, arguments=arguments, end=end, generic=generic))
+        return None
+
+    pub def arguments(self, start: int, end: int) -> list[tuple[int, int]]:
+        """The spans of the top-level comma-separated arguments between `start` and `end`, trimmed of blanks."""
+        mut spans: list[tuple[int, int]] = []
+        mut depth = 0
+        mut first = start
+        for index in range(start, end + 1):
+            if index == end or (depth == 0 and self.chars[index] == "," and self.is_code(index)):
+                left = self.after_blank(first)
+                right = self.before_blank(index)
+                if right > left:
+                    spans.append((left, right))
+                first = index + 1
+            elif self.is_code(index) and self.chars[index] in OPENINGS:
+                depth += 1
+            elif self.is_code(index) and self.chars[index] in CLOSINGS:
+                depth -= 1
+        return spans
+
+    pub def word_at(self, index: int) -> str:
+        """The identifier that begins at `index`, or empty."""
+        mut end = index
+        while end < len(self.chars) and self.chars[end] in IDENTIFIER and self.is_code(end):
+            end += 1
+        return self.text(index, end)
+
+    pub def before_blank(self, index: int) -> int:
+        """Just past the last character before `index` that is neither blank nor comment."""
+        mut position = index
+        while position > 0 and (self.chars[position - 1] in BLANK or self.regions[position - 1] == Region.Comment):
+            position -= 1
+        return position
+
+    pub def after_blank(self, index: int) -> int:
+        """The first position from `index` that is not blank."""
+        mut position = index
+        while position < len(self.chars) and self.chars[position] in BLANK:
+            position += 1
+        return position
+
+    pub def line_start(self, index: int) -> int:
+        """The first position of the line that holds `index`."""
+        mut position = index
+        while position > 0 and self.chars[position - 1] != "\n":
+            position -= 1
+        return position
+
+    pub def line_end(self, index: int) -> int:
+        """The position of the line break that ends the line holding `index`, or the end of the text."""
+        mut position = index
+        while position < len(self.chars) and self.chars[position] != "\n":
+            position += 1
+        return position
+
+    pub def indentation(self, index: int) -> int:
+        """The number of spaces that begin the line holding `index`."""
+        start = self.line_start(index)
+        mut position = start
+        while position < len(self.chars) and self.chars[position] == " ":
+            position += 1
+        return position - start
+
+    pub def enclosing_function(self, index: int) -> str:
+        """The name of the innermost function whose body holds `index`, or empty outside every function."""
+        mut indent = self.indentation(index)
+        mut position = self.line_start(index)
+        while position > 0 and indent > 0:
+            position = self.line_start(position - 1)
+            first = position + self.indentation(position)
+            if first >= len(self.chars) or self.chars[first] == "\n" or not self.is_code(first):
+                continue
+            if first - position >= indent:
+                continue
+            indent = first - position
+            mut word = first
+            for modifier in ["pub", "async"]:
+                if self.word_at(word) == modifier:
+                    word = self.after_blank(word + len(modifier))
+            if self.word_at(word) == "def":
+                return self.word_at(self.after_blank(word + 3))
+        return ""
+
+    pub def line_number(self, index: int) -> int:
+        """The one-based line number of `index`."""
+        mut lines = 1
+        mut last = index
+        if last > len(self.chars):
+            last = len(self.chars)
+        for position in range(last):
+            if self.chars[position] == "\n":
+                lines += 1
+        return lines
+
+    pub def flat(self, start: int, end: int) -> Option[str]:
+        """
+        The span from `start` to `end` joined onto one line, as the formatter joins a call that fits.
+
+        A line break before a `.` continuation or a closing bracket, or after an opening bracket, joins without a
+        space; any other line break joins with one, and a trailing comma before a closing bracket goes. A line break
+        in a string or a comment keeps the span on its lines.
+        """
+        mut pieces: list[str] = []
+        mut position = start
+        while position < end:
+            character = self.chars[position]
+            if self.regions[position] == Region.Comment:
+                return None
+            if character != "\n":
+                pieces.append(character)
+                position += 1
+                continue
+            following = self.after_blank(position)
+            if not self.is_code(position) or following >= end:
+                return None
+            upcoming = self.chars[following]
+            mut previous = ""
+            if len(pieces) > 0:
+                previous = pieces[len(pieces) - 1]
+            if upcoming in CLOSINGS and previous == "," and self.drops_comma(following):
+                _ = pieces.pop()
+            elif not (upcoming == "." or upcoming in CLOSINGS or previous in OPENINGS):
+                pieces.append(" ")
+            position = following
+        return Some("".join(pieces))
+
+    pub def indented(self, start: int, end: int, extra: int) -> str:
+        """The span from `start` to `end` with every code line after its first indented by `extra` more spaces."""
+        mut pieces: list[str] = []
+        margin = spaces(extra)
+        for position in range(start, end):
+            pieces.append(self.chars[position])
+            if self.chars[position] == "\n" and self.is_code(position) and self.at(position + 1) != "\n":
+                pieces.append(margin)
+        return "".join(pieces)
+
+    def opening(self, closing: int) -> int:
+        """The bracket that `closing` matches, counting only code brackets, or -1."""
+        mut depth = 0
+        mut position = closing
+        while position >= 0:
+            if self.is_code(position):
+                character = self.chars[position]
+                if character in CLOSINGS:
+                    depth += 1
+                elif character in OPENINGS:
+                    depth -= 1
+                    if depth == 0:
+                        return position
+            position -= 1
+        return -1
+
+    def drops_comma(self, closing: int) -> bool:
+        """Whether a trailing comma before the bracket at `closing` can go: not the comma of a one-element tuple."""
+        if self.chars[closing] != ")":
+            return true
+        return self.continues(self.opening(closing))
+
+    def continues(self, opening: int) -> bool:
+        """Whether the bracket at `opening` calls or indexes the expression before it rather than starting one."""
+        previous = opening - 1
+        if previous < 0:
+            return false
+        if self.regions[previous] == Region.Text:
+            return true
+        if not self.is_code(previous):
+            return false
+        character = self.chars[previous]
+        if character in ")]?":
+            return true
+        if character in IDENTIFIER:
+            return not (self.text(self.identifier_start(previous), opening) in KEYWORDS)
+        return false
+
+    def identifier_start(self, last: int) -> int:
+        """The first character of the identifier whose last character is at `last`."""
+        mut position = last
+        while position > 0 and self.chars[position - 1] in IDENTIFIER and self.is_code(position - 1):
+            position -= 1
+        return position
+
+
+class Scanner:
+    """Classifies characters while walking the text once, descending into f-string replacement fields."""
+
+    pub chars: list[str]
+    pub regions: list[Region]
+    pub literal_starts: dict[int, int]
+    pub position: int
+
+    pub def code_until(mut self, closing: str) -> None:
+        """Mark code up to the unmatched `closing` character, or to the end when `closing` is empty."""
+        mut depth = 0
+        while self.position < len(self.chars):
+            character = self.chars[self.position]
+            if closing != "" and depth == 0 and character == closing:
+                return
+            if character == "#" and closing == "":
+                self.comment()
+            elif character == "\"" or character == "'":
+                self.literal()
+            else:
+                if character in OPENINGS:
+                    depth += 1
+                elif character in CLOSINGS:
+                    depth -= 1
+                self.regions[self.position] = Region.Code
+                self.position += 1
+
+    def comment(mut self) -> None:
+        """Mark a comment up to its line break."""
+        while self.position < len(self.chars) and self.chars[self.position] != "\n":
+            self.regions[self.position] = Region.Comment
+            self.position += 1
+
+    def literal(mut self) -> None:
+        """Mark one string literal, with its prefix letters, and the code of its replacement fields."""
+        opening = self.position
+        prefix = self.prefix_start(opening)
+        flags = "".join(self.chars[prefix:opening]).lower()
+        raw = "r" in flags
+        formatted = "f" in flags
+        quote = self.chars[opening]
+        triple = self.at(opening + 1) == quote and self.at(opening + 2) == quote
+        mut width = 1
+        if triple:
+            width = 3
+        for index in range(prefix, opening + width):
+            self.regions[index] = Region.Text
+        self.position = opening + width
+        while self.position < len(self.chars):
+            character = self.chars[self.position]
+            if character == "\\" and not raw:
+                self.text_to(self.position + 2)
+            elif self.closes(quote, triple):
+                self.text_to(self.position + width)
+                self.literal_starts[self.position - 1] = prefix
+                return
+            elif character == "\n" and not triple:
+                return
+            elif formatted and character == "{" and self.at(self.position + 1) == "{":
+                self.text_to(self.position + 2)
+            elif formatted and character == "{":
+                self.text_to(self.position + 1)
+                self.code_until("}")
+                self.text_to(self.position + 1)
+            else:
+                self.text_to(self.position + 1)
+
+    def closes(self, quote: str, triple: bool) -> bool:
+        """Whether the literal's closing quote begins at the current position."""
+        if self.chars[self.position] != quote:
+            return false
+        return not triple or (self.at(self.position + 1) == quote and self.at(self.position + 2) == quote)
+
+    def text_to(mut self, end: int) -> None:
+        """Mark string text up to `end` and move there."""
+        while self.position < end and self.position < len(self.chars):
+            self.regions[self.position] = Region.Text
+            self.position += 1
+
+    def prefix_start(self, opening: int) -> int:
+        """The first prefix letter of the literal whose quote is at `opening`, such as the `f` of `f"…"`."""
+        mut start = opening
+        while start > 0 and opening - start < 2 and self.chars[start - 1] in STRING_PREFIXES:
+            start -= 1
+        if start > 0 and self.chars[start - 1] in IDENTIFIER:
+            return opening
+        return start
+
+    def at(self, index: int) -> str:
+        """The character at `index`, or empty outside the text."""
+        if index < 0 or index >= len(self.chars):
+            return ""
+        return self.chars[index]
+
+
+pub def spaces(count: int) -> str:
+    """`count` spaces."""
+    return "".join([" " for _ in range(count)])

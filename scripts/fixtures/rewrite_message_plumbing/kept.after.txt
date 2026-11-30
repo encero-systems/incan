@@ -1,0 +1,23 @@
+"""Text that only looks like a rendering, and a local helper whose name the rewrite must not take."""
+
+from std.fs import Path
+from plumbing import io_result
+
+const GENERATED: str = "    return path.unlink().map_err((error) => error.message())\n"
+const PROGRAM: str = """
+from std.json import parse
+
+def main() -> None:
+    pass
+"""
+
+
+def read(path: Path) -> Result[str, str]:
+    """This file's own strict read."""
+    # A comment may mention path.unlink().map_err((error) => error.message()) without being a call.
+    return io_result(path.read_text("utf-8", "strict"))
+
+
+def generated(path: Path) -> str:
+    """Generated source keeps its text."""
+    return f"{GENERATED}{path.0}"

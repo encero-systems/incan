@@ -9,11 +9,13 @@ from compiler_snapshot import stage_selected_snapshot, stage_snapshot
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from pub::incan_platform.store import begin, commit, fork, put
 from pub::incan_worker_host.record_snapshot import SNAPSHOT_FORMAT_PROFILE, SnapshotFaultKind, resolve_snapshot
+from pub::incan_worker_host.record_snapshot import SnapshotFault, StagedCompilerOutputs
 from pub::incan_worker_host.record_snapshot import (
     SnapshotHandle, encode_snapshot_handle, encode_snapshot_record, read_snapshot_record, snapshot_handle_digest,
 )
 from scratch import scratch_directory
 from store_path_conversion import snapshot
+from error_text import snapshot_result, snapshot_value_result, staged_outputs_result
 
 
 def text(value: Option[bytes]) -> Result[str, str]:
@@ -183,3 +185,31 @@ pub def test_snapshot_record_authenticates_current_and_predecessor_bytes() -> Re
     padded = (encode_snapshot_handle(handle)? + " ").encode("utf-8")
     assert read_snapshot_record(padded, hexlify(sha256.digest(padded))).is_err()
     return Ok(None)
+
+
+pub def test_snapshot_converters_carry_the_fault_message() -> Result[None, str]:
+    """Each worker-host snapshot converter refuses with exactly the fault's own message."""
+    scratch = scratch_directory()?
+    home = scratch.path().joinpath("home")
+    missing = "0000000000000000000000000000000000000000000000000000000000000000"
+    match resolve_snapshot(home.0, missing):
+        Ok(_) => return Err("an empty home resolved a descriptor")
+        Err(fault) =>
+            expected = fault.message()
+            assert refusal(snapshot_result(resolve_snapshot(home.0, missing))) == expected
+            value: Result[Option[bytes], SnapshotFault] = Err(fault)
+            assert refusal(snapshot_value_result(value)) == expected
+    match resolve_snapshot(home.0, missing):
+        Ok(_) => return Err("an empty home resolved a descriptor")
+        Err(fault) =>
+            expected = fault.message()
+            staged: Result[StagedCompilerOutputs, SnapshotFault] = Err(fault)
+            assert refusal(staged_outputs_result(staged)) == expected
+    return Ok(None)
+
+
+def refusal[T](result: Result[T, str]) -> str:
+    """The text of a refused result; a success fails the test."""
+    match result:
+        Ok(_) => return "the operation unexpectedly succeeded"
+        Err(reason) => return reason

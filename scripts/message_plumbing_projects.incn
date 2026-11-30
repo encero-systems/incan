@@ -1,0 +1,311 @@
+"""The projects whose sources the message-plumbing rewrite edits, with the helpers each project shares."""
+
+from std.json import JsonValue
+
+pub const ANY: str = "*"
+
+
+pub enum Form:
+    """How a call names the value an operation acts on."""
+
+    Method
+    Static
+    Function
+
+
+pub model Operation:
+    """
+    A call shape that one helper performs.
+
+    A `Method` operation's receiver becomes the helper's first argument. A `Static` operation is called on the type
+    named by `owner`, which the helper drops. A `Function` operation must be imported from the module `owner` names.
+    Each entry of `arguments` is the exact spelling the call must pass, or `ANY` for one the helper takes on.
+    """
+
+    pub form: Form
+    pub name: str
+    pub owner: str = ""
+    pub arguments: list[str] = []
+    pub helper: str
+    pub module: str
+
+
+pub model Member:
+    """A JSON member read, `value.require(key)`, and its kind check `accessor()` that one helper performs."""
+
+    pub accessor: str
+    pub helper: str
+    pub module: str
+
+
+pub model Project:
+    """
+    Sources that share one set of message helpers.
+
+    `directories` are read without descending. `helper_files` hold the helpers and are left alone. `converter` is
+    the module that defines the project's converters, one per failure type; it is empty for self-contained programs,
+    which define their helpers in the file itself. `shared` names, by failure type, the module of a converter the
+    project shares with others instead.
+    """
+
+    pub name: str
+    pub directories: list[str]
+    pub helper_files: list[str]
+    pub converter: str
+    pub shared: dict[str, str] = {}
+    pub operations: list[Operation] = []
+    pub members: list[Member] = []
+
+    pub def converter_module(self, failure: str) -> str:
+        """The module that holds the converter for `failure` in this project."""
+        if failure in self.shared:
+            return self.shared[failure]
+        return self.converter
+
+
+pub model Failures:
+    """
+    The failure type each call returns, keyed as `failure_key` spells a call.
+
+    `calls` hold the keys that mean one failure type everywhere. `projects` and `files` hold the keys whose failure
+    differs by project or by file, and take precedence in that order: file, project, everywhere.
+    """
+
+    pub calls: dict[str, str]
+    pub projects: dict[str, dict[str, str]]
+    pub files: dict[str, dict[str, str]]
+
+    @staticmethod
+    pub def read(document: JsonValue) -> Failures:
+        """The table a `message_plumbing_failures.json` document holds; a missing section is empty."""
+        return Failures(
+            calls=strings(document.get("calls")),
+            projects=sections(document.get("projects")),
+            files=sections(document.get("files")),
+        )
+
+    pub def of(self, project: str, path: str, function: str, key: str) -> str:
+        """
+        The failure type of the call `key` inside `function` of the file `path` of `project`, or empty when unknown.
+
+        A file's entry `function::key` names a key whose failure differs between the functions of one file.
+        """
+        scoped = f"{function}::{key}"
+        if path in self.files and scoped in self.files[path]:
+            return self.files[path][scoped]
+        if path in self.files and key in self.files[path]:
+            return self.files[path][key]
+        if project in self.projects and key in self.projects[project]:
+            return self.projects[project][key]
+        if key in self.calls:
+            return self.calls[key]
+        return ""
+
+
+pub def converters() -> dict[str, str]:
+    """
+    The converter each failure type has, in every project that meets it: `io_result` for `IoError`.
+
+    A native result whose value has no `Clone` takes a converter of its own, keyed by its whole result type.
+    """
+    return {
+        "IoError": "io_result",
+        "JsonError": "json_result",
+        "TomlError": "toml_result",
+        "RegexError": "regex_result",
+        "EnvironError": "environ_result",
+        "EncodingError": "encoding_result",
+        "HashError": "hash_result",
+        "StoreError": "store_result",
+        "StoreIoError": "store_io_result",
+        "IntakeError": "intake_result",
+        "CrumbError": "crumb_result",
+        "BinaryError": "binary_result",
+        "ColumnError": "column_result",
+        "TextError": "comic_text_result",
+        "AdmissionError": "admission_result",
+        "Result[ResolvedSnapshot, SnapshotFault]": "snapshot_result",
+        "Result[Option[bytes], SnapshotFault]": "snapshot_value_result",
+        "Result[StagedCompilerOutputs, SnapshotFault]": "staged_outputs_result",
+    }
+
+
+def strings(value: Option[JsonValue]) -> dict[str, str]:
+    """An object of strings as a dictionary; anything else is empty."""
+    mut found: dict[str, str] = {}
+    if let Some(object) = value:
+        for entry in object.items():
+            if let Some(text) = entry[1].as_str():
+                found[entry[0]] = text
+    return found
+
+
+def sections(value: Option[JsonValue]) -> dict[str, dict[str, str]]:
+    """An object of string objects as nested dictionaries; anything else is empty."""
+    mut found: dict[str, dict[str, str]] = {}
+    if let Some(object) = value:
+        for entry in object.items():
+            found[entry[0]] = strings(Some(entry[1]))
+    return found
+
+
+pub def projects() -> list[Project]:
+    """Every project the rewrite edits, in the order it reports them."""
+    return [
+        oven(),
+        scripts(),
+        contracts(),
+        Project(
+            name="comic-conformance",
+            directories=["workspaces/comic-conformance/src", "workspaces/comic-conformance/tests"],
+            helper_files=["workspaces/comic-conformance/src/error_text.incn"],
+            converter="error_text",
+        ),
+        Project(
+            name="internal-models",
+            directories=["loaves/compiler/internal_models/src", "loaves/compiler/internal_models/tests"],
+            helper_files=["loaves/compiler/internal_models/src/error_text.incn"],
+            converter="error_text",
+            shared=platform_converters(),
+        ),
+        Project(
+            name="benchmarks",
+            directories=["workspaces/benchmarks"],
+            helper_files=["workspaces/benchmarks/benchmark_support.incn"],
+            converter="benchmark_support",
+        ),
+        Project(
+            name="docs-site",
+            directories=["workspaces/docs-site/scripts"],
+            helper_files=["workspaces/docs-site/scripts/docs_check_support.incn"],
+            converter="docs_check_support",
+            operations=[
+                Operation(form=Form.Method, name="read_text", arguments=["\"utf-8\"", "\"strict\""], helper="read",
+                    module="docs_check_support"),
+                Operation(form=Form.Function, name="Regex", owner="std.regex", arguments=[ANY],
+                    helper="compile_pattern", module="docs_check_support"),
+            ],
+        ),
+        Project(
+            name="platform",
+            directories=["loaves/platform/src"],
+            helper_files=["loaves/platform/src/error_text.incn"],
+            converter="crate.error_text",
+        ),
+        Project(
+            name="rustc-driver-programs",
+            directories=["loaves/toolchain/incan-rustc-driver/tests"],
+            helper_files=[],
+            converter="",
+            operations=file_operations(""),
+            members=[Member(accessor="expect_str", helper="json_text", module="")],
+        ),
+    ]
+
+
+def oven() -> Project:
+    """Oven: the plain byte read and JSON helpers of `files` and `json_fields`; every other call takes a converter."""
+    return Project(
+        name="oven",
+        directories=["workspaces/oven/src"],
+        helper_files=[
+            "workspaces/oven/src/error_text.incn",
+            "workspaces/oven/src/files.incn",
+            "workspaces/oven/src/json_fields.incn",
+        ],
+        converter="error_text",
+        shared=platform_converters(),
+        operations=[
+            Operation(form=Form.Method, name="read_bytes", helper="read_bytes", module="files"),
+            Operation(form=Form.Static, name="parse", owner="JsonValue", arguments=[ANY], helper="parse_json",
+                module="files"),
+            Operation(form=Form.Function, name="parse", owner="std.json", arguments=[ANY], helper="parse_json",
+                module="files"),
+            Operation(form=Form.Method, name="to_json", helper="json_text", module="files"),
+            Operation(form=Form.Method, name="expect_str", helper="string_value", module="json_fields"),
+            Operation(form=Form.Method, name="expect_array", helper="array_value", module="json_fields"),
+        ],
+        members=member_helpers("json_fields"),
+    )
+
+
+def scripts() -> Project:
+    """
+    The repository scripts: the shared filesystem and JSON helpers of `check_support`.
+
+    Checker tests copy `check_support` beside a checker into a scratch repository, so the scripts take no converter
+    from the platform.
+    """
+    return Project(
+        name="scripts",
+        directories=["scripts"],
+        helper_files=["scripts/check_support.incn"],
+        converter="check_support",
+        operations=file_operations("check_support") + [
+            Operation(form=Form.Function, name="Regex", owner="std.regex", arguments=[ANY], helper="compile_pattern",
+                module="check_support"),
+        ],
+        members=member_helpers("check_support"),
+    )
+
+
+def contracts() -> Project:
+    """
+    The contract runner: the case-file and JSON helpers of its `files` module.
+
+    Its `read` also records a runner file-read trace span, which the inline reads never did, so they keep `io_result`.
+    """
+    return Project(
+        name="contracts",
+        directories=["workspaces/contracts/src"],
+        helper_files=["workspaces/contracts/src/files.incn"],
+        converter="files",
+        operations=write_operations("files") + [
+            Operation(form=Form.Method, name="unlink", helper="remove", module="files"),
+            Operation(form=Form.Static, name="parse", owner="JsonValue", arguments=[ANY], helper="parse_json",
+                module="files"),
+            Operation(form=Form.Function, name="parse", owner="std.json", arguments=[ANY], helper="parse_json",
+                module="files"),
+            Operation(form=Form.Method, name="to_json", helper="json_text", module="files"),
+            Operation(form=Form.Method, name="require", arguments=[ANY], helper="required", module="files"),
+            Operation(form=Form.Method, name="expect_array", helper="items", module="files"),
+            Operation(form=Form.Method, name="expect_str", helper="string_of", module="files"),
+        ],
+        members=[Member(accessor="expect_str", helper="required_text", module="files")],
+    )
+
+
+pub def file_operations(module: str) -> list[Operation]:
+    """Strict UTF-8 reads and writes and directory creation with parents: `read`, `write` and `make_directory`."""
+    return [
+        Operation(form=Form.Method, name="read_text", arguments=["\"utf-8\"", "\"strict\""], helper="read",
+            module=module),
+    ] + write_operations(module)
+
+
+pub def write_operations(module: str) -> list[Operation]:
+    """Strict UTF-8 writes and directory creation with parents: `write` and `make_directory`."""
+    return [
+        Operation(form=Form.Method, name="write_text", arguments=[ANY, "\"utf-8\"", "\"strict\"", "None"],
+            helper="write", module=module),
+        Operation(form=Form.Method, name="mkdir", arguments=["true", "true"], helper="make_directory", module=module),
+    ]
+
+
+pub def member_helpers(module: str) -> list[Member]:
+    """The required JSON members of one kind: text, array, integer and flag."""
+    return [
+        Member(accessor="expect_str", helper="required_text", module=module),
+        Member(accessor="expect_array", helper="required_items", module=module),
+        Member(accessor="expect_int", helper="required_int", module=module),
+        Member(accessor="expect_bool", helper="required_flag", module=module),
+    ]
+
+
+pub def platform_converters() -> dict[str, str]:
+    """The converters the platform holds for the store's consumers: filesystem, store and store placement failures."""
+    return {
+        "IoError": "pub::incan_platform.error_text",
+        "StoreError": "pub::incan_platform.error_text",
+        "StoreIoError": "pub::incan_platform.error_text",
+    }

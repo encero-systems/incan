@@ -1,0 +1,13 @@
+"""Member reads with their kind checks, and renderings nested inside other renderings."""
+
+from std.json import JsonValue
+from plumbing import binary_result, crumb_result, required_int, required_text
+
+
+def describe(document: JsonValue, output: Buffer, budget: Budget) -> Result[str, str]:
+    """A document's name and version, framed."""
+    name = required_text(document, "name")?
+    version = required_text(document, "version")?
+    count = required_int(document, "count")?
+    binary_result(output.append(crumb_result(frame(name, budget))?, budget))?
+    return Ok(f"{name} {version} {count}")

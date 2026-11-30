@@ -1,0 +1,14 @@
+"""Renderings on their own continuation lines, after fluent chains and a formatter-wrapped closure."""
+
+from std.fs import Path
+from plumbing import crumb_result, hash_result, io_result, read
+
+
+def install(root: Path, target: Path) -> Result[Path, str]:
+    """Copy the installed program and read it back."""
+    _ = io_result(root.joinpath("bin").joinpath("program").copy(target, true, true))?
+    data = io_result(target.read_bytes())?
+    digest = hash_result(file_digest(target, "sha256", data, "a long argument that keeps the call wide enough"))?
+    notes = read(root.joinpath("share/notes.txt"))?
+    pair = crumb_result(Pair.of((data,), [notes]))?
+    return Ok(target)
