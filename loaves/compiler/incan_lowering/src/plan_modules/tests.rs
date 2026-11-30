@@ -11,6 +11,7 @@ use super::{
     AdmittedProduct, FRAME_LIST, PlanAdmissions, PlanModuleSelection, admitted_page, admitted_plan_page, read_admitted,
     report_admitted, staged_page, staged_page_reads,
 };
+use crate::LoweringError;
 use crate::file_access;
 use crate::record_positions::{indexed_product, placed_record};
 use crate::resident_products::RestoreInputs;
@@ -37,7 +38,7 @@ fn list_frame(path: &Path, segment: &Path, offset: usize, length: usize, digest:
         segment.display(),
         hex::encode(digest)
     ));
-    file_access::write_file(&list, lines.join("\n") + "\n")
+    Ok(file_access::write_file(&list, lines.join("\n") + "\n")?)
 }
 
 /// A fresh directory for one test.
@@ -480,13 +481,13 @@ const PLAN_MODULE_DIRECTORY_CASES: &[SourceMutRow<PathBuf, String>] = &[
                 .map_err(|error| format!("cannot resize {}: {error}", path.display()))?;
             assert!(matches!(
                 PlanModuleSelection::read(&root, expected),
-                Err(reason) if reason.contains(&format!("limit of {MAX_PLAN_MODULE_SELECTION_BYTES} bytes"))
+                Err(LoweringError::Admission(reason)) if reason.contains(&format!("limit of {MAX_PLAN_MODULE_SELECTION_BYTES} bytes"))
             ));
             file_access::write_file(&path, b"incomplete descriptor")?;
             file_access::write_file(&companion, &[b'5'; 65])?;
             assert!(matches!(
                 PlanModuleSelection::read(&root, expected),
-                Err(reason) if reason.contains("limit of 64 bytes")
+                Err(LoweringError::Admission(reason)) if reason.contains("limit of 64 bytes")
             ));
             let _ = std::fs::remove_dir_all(&root);
             Ok(())

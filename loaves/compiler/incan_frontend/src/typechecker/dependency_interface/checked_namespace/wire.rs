@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::SharedIdentities;
+use incan_semantics_core::executable_representation::ExecutableRepresentationError;
 
 use crate::numeric_conversions::recorded_length;
 
@@ -35,6 +36,32 @@ pub trait NamespaceCrumb {
     fn write(&self, root: NamespaceCell) -> Result<Vec<u8>, String>;
     /// Decode Crumb wire bytes into a namespace root cell.
     fn read(&self, encoded: &[u8]) -> Result<NamespaceCell, String>;
+}
+
+/// Why a checked namespace or executable value cannot be projected, written, read or installed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CheckedNamespaceError {
+    /// The compiler-record Crumb codec refused the bytes or the value; the message is the codec's own.
+    #[error("{0}")]
+    Codec(String),
+    /// A namespace cell or record does not restore to the checked value its projection expects: a cell of the
+    /// wrong shape, or restored fields that disagree with their own provenance.
+    #[error("{0}")]
+    Restore(String),
+    /// Checked values disagree with each other, with their provider, with their digest or with their provenance, so
+    /// they cannot be published or installed.
+    #[error("{0}")]
+    Invalid(String),
+    /// A restored module's executable representation fails its portable admission checks.
+    #[error("{0}")]
+    Representation(#[from] ExecutableRepresentationError),
+}
+
+impl From<CheckedNamespaceError> for String {
+    /// Render a checked namespace failure as the message a String-reporting compiler stage carries.
+    fn from(error: CheckedNamespaceError) -> Self {
+        error.to_string()
+    }
 }
 
 type Cell = NamespaceCell;
@@ -369,10 +396,31 @@ pub use executable::{
     executable_body_value, executable_module_value, restore_executable_body_value, restore_executable_module_value,
 };
 
-/// Project a checked namespace interface into its root namespace cell.
-pub(super) fn project(value: &super::CheckedNamespaceInterface) -> NamespaceCell {
-    value.project()
+impl super::CheckedNamespaceInterface {
+    /// Project the checked declarations into their compiler-owned Crumb schemas.
+    pub fn to_bytes(&self, codec: &impl NamespaceCrumb) -> Result<Vec<u8>, CheckedNamespaceError> {
+        codec.write(self.wire_value()?).map_err(CheckedNamespaceError::Codec)
+    }
+
+    /// The complete checked value, before selecting its stored or semantic projection.
+    pub fn wire_value(&self) -> Result<NamespaceCell, CheckedNamespaceError> {
+        self.validate().map_err(CheckedNamespaceError::Invalid)?;
+        Ok(self.project())
+    }
+
+    /// Admit the bounded typed Crumb before installing any identities or checked tables in a consumer.
+    pub fn from_bytes(bytes: &[u8], codec: &impl NamespaceCrumb) -> Result<Self, CheckedNamespaceError> {
+        Self::from_wire_value(codec.read(bytes).map_err(CheckedNamespaceError::Codec)?)
+    }
+
+    /// Validate and hydrate an already decoded compiler-owned Crumb projection.
+    pub fn from_wire_value(root: NamespaceCell) -> Result<Self, CheckedNamespaceError> {
+        let value = restore(root).map_err(CheckedNamespaceError::Restore)?;
+        value.validate().map_err(CheckedNamespaceError::Invalid)?;
+        Ok(value)
+    }
 }
+
 /// Restore a checked namespace interface from its root namespace cell.
 pub(super) fn restore(value: NamespaceCell) -> Result<super::CheckedNamespaceInterface, String> {
     super::CheckedNamespaceInterface::restore(value)
@@ -384,6 +432,6 @@ pub fn executable_scope_value(scope: &SharedIdentities) -> NamespaceCell {
 }
 
 /// Restore one authenticated nominal map as a single shared handle for its executable owners.
-pub fn restore_executable_scope_value(value: NamespaceCell) -> Result<SharedIdentities, String> {
-    SharedIdentities::restore(value)
+pub fn restore_executable_scope_value(value: NamespaceCell) -> Result<SharedIdentities, CheckedNamespaceError> {
+    SharedIdentities::restore(value).map_err(CheckedNamespaceError::Restore)
 }

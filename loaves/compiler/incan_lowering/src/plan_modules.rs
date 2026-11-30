@@ -18,6 +18,7 @@ use incan_mir_plan_native::{
 
 use sha2::{Digest, Sha256};
 
+use crate::LoweringError;
 use crate::file_access;
 use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
@@ -305,22 +306,28 @@ impl PlanModuleSelection {
         Self { record, digest }
     }
 
-    /// Read the canonical staged descriptor under the current activation's independent selection authority.
-    pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, String> {
+    /// Read the canonical staged descriptor under the current activation's independent selection authority. A
+    /// descriptor that cannot be read, decoded or authenticated against `expected` is an admission failure.
+    pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, LoweringError> {
+        let refused = LoweringError::Admission;
         let path = products.join(PLAN_MODULE_SELECTION_PAGE);
         let mut companion = path.as_os_str().to_os_string();
         companion.push(".digest");
-        if read_selection_file(Path::new(&companion), 64)? != hex::encode(expected).as_bytes() {
-            return Err("staged plan-module selection does not name the accepted digest".into());
+        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
+            return Err(refused(
+                "staged plan-module selection does not name the accepted digest".into(),
+            ));
         }
         // Oven forms this descriptor for the activation, so it has no retained store frame to read here.
-        let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES)?;
+        let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES).map_err(refused)?;
         if <[u8; 32]>::from(Sha256::digest(&encoded)) != expected {
-            return Err("staged plan-module selection differs from the accepted digest".into());
+            return Err(refused(
+                "staged plan-module selection differs from the accepted digest".into(),
+            ));
         }
         Ok(Self {
             digest: expected,
-            record: decode_plan_module_selection(&encoded)?,
+            record: decode_plan_module_selection(&encoded).map_err(refused)?,
         })
     }
 
@@ -682,7 +689,7 @@ fn prepare_note_directory(path: &Path) -> Result<(), String> {
 /// Preserve the exact request-private bytes in the public diagnostic copy.
 fn write_note_bytes(path: &Path, diagnostic: &Path, encoded: &[u8]) -> Result<(), String> {
     file_access::write_file(path, encoded)?;
-    file_access::write_file(diagnostic, encoded)
+    Ok(file_access::write_file(diagnostic, encoded)?)
 }
 
 /// The coordinates beside the note Oven reads.

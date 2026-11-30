@@ -1,6 +1,6 @@
 //! Shared compiler-graph logical cells for declaration and executable records.
 
-use super::NamespaceCell as Cell;
+use super::{CheckedNamespaceError, NamespaceCell as Cell};
 use internal_models::{NamespaceAtom as Atom, NamespaceEntry, NamespaceField};
 
 /// Convert the existing identity-addressed fields while moving their logical values.
@@ -14,7 +14,7 @@ fn atom_fields(fields: Vec<(u64, Cell)>) -> Vec<NamespaceField> {
         .collect()
 }
 /// Restore identity-addressed fields from a checked wire value.
-fn cell_fields(fields: Vec<NamespaceField>) -> Result<Vec<(u64, Cell)>, String> {
+fn cell_fields(fields: Vec<NamespaceField>) -> Result<Vec<(u64, Cell)>, CheckedNamespaceError> {
     fields
         .into_iter()
         .map(|field| Ok((field.identity, to_cell(field.value)?)))
@@ -49,7 +49,7 @@ pub fn to_atom(value: Cell) -> Atom {
     }
 }
 /// Restore native compiler cells from an admitted record ABI value.
-pub fn to_cell(value: Atom) -> Result<Cell, String> {
+pub fn to_cell(value: Atom) -> Result<Cell, CheckedNamespaceError> {
     Ok(match value {
         Atom::Text(s) => Cell::Text(s),
         Atom::Binary(v) => Cell::Binary(v),
@@ -63,7 +63,7 @@ pub fn to_cell(value: Atom) -> Result<Cell, String> {
         Atom::Present(items) => {
             let [item] = items
                 .try_into()
-                .map_err(|_| "checked namespace option requires one value")?;
+                .map_err(|_| CheckedNamespaceError::Restore("checked namespace option requires one value".into()))?;
             Cell::Some(Box::new(to_cell(item)?))
         }
         Atom::Items(items) => Cell::List(items.into_iter().map(to_cell).collect::<Result<_, _>>()?),
@@ -72,7 +72,7 @@ pub fn to_cell(value: Atom) -> Result<Cell, String> {
             items
                 .into_iter()
                 .map(|entry| Ok((to_cell(entry.key)?, to_cell(entry.value)?)))
-                .collect::<Result<_, String>>()?,
+                .collect::<Result<_, CheckedNamespaceError>>()?,
         ),
         Atom::Fields(fields) => Cell::Record(cell_fields(fields)?),
         Atom::Alternative(id, fields) => Cell::Variant(id, cell_fields(fields)?),

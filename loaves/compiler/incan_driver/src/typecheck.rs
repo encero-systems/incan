@@ -605,9 +605,9 @@ fn verify_checked_c_bindings(
     };
     let plan = match declared {
         Some(Ok(plan)) => Some(plan),
-        Some(Err(message)) => {
+        Some(Err(refusal)) => {
             for (_, module, binding) in bindings {
-                diagnostics_out.push(binding_refusal(module, binding.span, message.clone()));
+                diagnostics_out.push(binding_refusal(module, binding.span, refusal.message.clone()));
             }
             return;
         }

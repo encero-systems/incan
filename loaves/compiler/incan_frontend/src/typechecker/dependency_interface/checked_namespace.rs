@@ -9,8 +9,9 @@ use crate::numeric_conversions::table_position;
 mod wire;
 pub use wire::executable_frames;
 pub use wire::{
-    NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value, executable_scope_value,
-    restore_executable_body_value, restore_executable_module_value, restore_executable_scope_value, to_atom, to_cell,
+    CheckedNamespaceError, NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value,
+    executable_scope_value, restore_executable_body_value, restore_executable_module_value,
+    restore_executable_scope_value, to_atom, to_cell,
 };
 pub(crate) use wire::{Project as CheckedCellProjection, callable_fields as callable_projection};
 
@@ -82,7 +83,7 @@ impl CheckedNamespaceInterface {
         module_path: &[String],
         program: &Program,
         checker: &TypeChecker,
-    ) -> Result<Option<Self>, String> {
+    ) -> Result<Option<Self>, CheckedNamespaceError> {
         if program.declarations.iter().any(|declaration| {
             !matches!(
                 declaration.node,
@@ -130,9 +131,12 @@ impl CheckedNamespaceInterface {
         {
             let name = declaration.name();
             let Some(symbol_id) = checker.symbols.lookup(name) else {
-                return Err(format!("checked namespace declaration `{name}` has no symbol"));
+                return Err(CheckedNamespaceError::Invalid(format!(
+                    "checked namespace declaration `{name}` has no symbol"
+                )));
             };
-            let identity = declared_identity(checker, symbol_id, declaration, &key)?;
+            let identity =
+                declared_identity(checker, symbol_id, declaration, &key).map_err(CheckedNamespaceError::Invalid)?;
             if identities.insert(key, identity).is_some() {
                 return Ok(None);
             }
@@ -159,7 +163,8 @@ impl CheckedNamespaceInterface {
             .collect();
         constructor_defaults.sort_by(|(left, _), (right, _)| left.cmp(right));
         let compiled_libraries = checker.cached_pub_libraries.iter().cloned().collect();
-        let (compiled_providers, compiled_types) = Self::capture_compiled_types(checker, &nominal_scope)?;
+        let (compiled_providers, compiled_types) =
+            Self::capture_compiled_types(checker, &nominal_scope).map_err(CheckedNamespaceError::Invalid)?;
         let retained = Self {
             schema: Self::SCHEMA,
             constructor_defaults,
@@ -189,16 +194,21 @@ impl CheckedNamespaceInterface {
 
     /// Use the declaration interface chosen by ordinary dependency checking, including an import component's
     /// public declaration frontier. The lexical scope of the completed body check may contain private types.
-    pub fn bind_provider_carriers(&mut self, provider: &ModuleDependencyInterface) -> Result<(), String> {
+    pub fn bind_provider_carriers(
+        &mut self,
+        provider: &ModuleDependencyInterface,
+    ) -> Result<(), CheckedNamespaceError> {
         if provider.module_path != self.module_path {
-            return Err("checked namespace carrier provider disagrees with its module".into());
+            return Err(CheckedNamespaceError::Invalid(
+                "checked namespace carrier provider disagrees with its module".into(),
+            ));
         }
         let mut keys = Vec::with_capacity(provider.retained_nominal_carriers.len());
         for (identity, key) in provider.retained_nominal_carriers.iter() {
             if self.nominal_scope.get(key) != Some(identity) {
-                return Err(format!(
+                return Err(CheckedNamespaceError::Invalid(format!(
                     "checked namespace carrier {key} is missing from its declaration scope"
-                ));
+                )));
             }
             keys.push(key.clone());
         }
@@ -290,29 +300,6 @@ impl CheckedNamespaceInterface {
             .collect()
     }
 
-    /// Project the checked declarations into their compiler-owned Crumb schemas.
-    pub fn to_bytes(&self, codec: &impl NamespaceCrumb) -> Result<Vec<u8>, String> {
-        codec.write(self.wire_value()?)
-    }
-
-    /// The complete checked value, before selecting its stored or semantic projection.
-    pub fn wire_value(&self) -> Result<NamespaceCell, String> {
-        self.validate()?;
-        Ok(wire::project(self))
-    }
-
-    /// Admit the bounded typed Crumb before installing any identities or checked tables in a consumer.
-    pub fn from_bytes(bytes: &[u8], codec: &impl NamespaceCrumb) -> Result<Self, String> {
-        Self::from_wire_value(codec.read(bytes)?)
-    }
-
-    /// Validate and hydrate an already decoded compiler-owned Crumb projection.
-    pub fn from_wire_value(root: NamespaceCell) -> Result<Self, String> {
-        let value = wire::restore(root)?;
-        value.validate()?;
-        Ok(value)
-    }
-
     /// Join an exact emitted method to its position-independent declaration under the checked enclosing nominal.
     /// Same-name overloads require an independently proved binding ordinal and stay on full namespace admission.
     pub fn lowering_member_owners(&self) -> std::collections::BTreeMap<CanonicalSymbolId, String> {
@@ -376,7 +363,12 @@ impl CheckedNamespaceInterface {
     }
 
     /// Rebuild the exact immutable dependency tables consumed by downstream editable modules.
-    pub fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
+    pub fn installable(&self) -> Result<Arc<ModuleDependencyInterface>, CheckedNamespaceError> {
+        self.install().map_err(CheckedNamespaceError::Invalid)
+    }
+
+    /// Rebuild the dependency tables, refusing a declaration whose identity, symbol or alias target is missing.
+    fn install(&self) -> Result<Arc<ModuleDependencyInterface>, String> {
         self.validate()?;
         let mut converter = TypeChecker::new();
         let foreign_aliases = checked_namespace_foreign_nominal_remapping(&self.api);

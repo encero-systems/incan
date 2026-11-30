@@ -50,7 +50,7 @@ fn products(test: &str) -> Result<PathBuf, String> {
 fn only_product(products: &Path) -> Result<Vec<u8>, String> {
     for path in file_access::read_dir(products)? {
         if path.to_string_lossy().ends_with(".incnfunction") {
-            return file_access::read_file(path);
+            return Ok(file_access::read_file(path)?);
         }
     }
     Err("no plan product was retained".into())

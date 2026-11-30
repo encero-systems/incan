@@ -61,6 +61,14 @@ impl Anchor {
     }
 }
 
+/// A native closure input that cannot be published because its path is not UTF-8.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("native closure path {} is not UTF-8", path.display())]
+pub struct NonUtf8NativePath {
+    /// The path as the closure holds it, relative to its anchor.
+    pub path: PathBuf,
+}
+
 /// A native closure as `<name>.native.json` spells it: anchored references in place of paths.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PublishedNativeClosure {
@@ -80,13 +88,17 @@ impl LoafNativeClosure {
     /// The closure as the Loaf in `directory` publishes it. A path under the selected toolchain or the bakery is
     /// anchored there; a path under the directory's grandparent, the artifact root its sibling Loaves share, is
     /// anchored at the Loaf; any other absolute path is written as it is.
-    pub fn published(&self, directory: &Path, anchors: &NativeAnchors) -> Result<PublishedNativeClosure, String> {
+    pub fn published(
+        &self,
+        directory: &Path,
+        anchors: &NativeAnchors,
+    ) -> Result<PublishedNativeClosure, NonUtf8NativePath> {
         let roots = Roots::new(directory, anchors);
         let pairs = |items: &[(String, PathBuf)]| {
             items
                 .iter()
                 .map(|(name, path)| Ok((name.clone(), roots.reference(path)?)))
-                .collect::<Result<Vec<_>, String>>()
+                .collect::<Result<Vec<_>, NonUtf8NativePath>>()
         };
         Ok(PublishedNativeClosure {
             schema: Some(NATIVE_CLOSURE_SCHEMA.to_owned()),
@@ -162,7 +174,7 @@ impl<'a> Roots<'a> {
     }
 
     /// The reference naming `path` from the most specific anchor it is under.
-    fn reference(&self, path: &Path) -> Result<String, String> {
+    fn reference(&self, path: &Path) -> Result<String, NonUtf8NativePath> {
         for (anchor, root) in [(Anchor::Toolchain, &self.toolchain), (Anchor::Bakery, &self.bakery)] {
             if let Some(relative) = root
                 .as_ref()
@@ -193,10 +205,10 @@ fn beneath(path: &Path, root: &Path, canonical: &Option<PathBuf>) -> Option<Path
 }
 
 /// The text of one anchored reference; a non-UTF-8 path cannot be published.
-fn spelled(anchor: Anchor, path: &Path) -> Result<String, String> {
-    let text = path
-        .to_str()
-        .ok_or_else(|| format!("native closure path {} is not UTF-8", path.display()))?;
+fn spelled(anchor: Anchor, path: &Path) -> Result<String, NonUtf8NativePath> {
+    let text = path.to_str().ok_or_else(|| NonUtf8NativePath {
+        path: path.to_path_buf(),
+    })?;
     Ok(format!("{}:{text}", anchor.name()))
 }
 
@@ -268,7 +280,9 @@ mod tests {
             search: vec![PathBuf::from("/homes/a/toolchains/t/loaves/std/debug")],
             macro_externs: Vec::new(),
         };
-        let published = closure.published(directory, &first)?;
+        let published = closure
+            .published(directory, &first)
+            .map_err(|error| format!("cannot publish the closure: {error}"))?;
         let text = serde_json::to_string(&published)
             .map_err(|error| format!("cannot encode the published native closure: {error}"))?;
         assert!(!text.contains("/homes/a"), "{text}");

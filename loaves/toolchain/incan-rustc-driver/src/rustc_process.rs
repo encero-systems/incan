@@ -42,6 +42,7 @@ impl PlanRecordProducts {
         self.selection
             .map(|digest| PlanModuleSelection::read(&self.root, digest))
             .transpose()
+            .map_err(String::from)
     }
 }
 

@@ -65,7 +65,7 @@ pub use nominal_carriers::{linked_enum_item, linked_model_item, publish_linked_l
 pub(crate) use nominal_carriers::{retain_published_frame, retain_published_module};
 pub use primitive_adapter_requirements::required as required_primitive_adapters;
 pub use settled_call_inputs::needs_call_witness;
-pub use settled_call_inputs::{SettledCallInputs, SettledCallRead};
+pub use settled_call_inputs::{SettledCallError, SettledCallInputs, SettledCallRead};
 pub use source_comparison::required_published_defaults as required_comparison_defaults;
 
 use incan_lang::lang::keywords::KeywordId;
@@ -705,8 +705,8 @@ use bodies::*;
 use collect::*;
 pub use direct_replacement::*;
 use module_seed::*;
-pub use provider_ops::ProviderOperationCatalog;
 use provider_ops::ProviderOperationRecord;
+pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
 use reads::*;
 
 #[cfg(test)]

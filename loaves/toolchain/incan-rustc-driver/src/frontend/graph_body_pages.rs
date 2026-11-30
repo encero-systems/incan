@@ -15,7 +15,27 @@ struct GraphBodyRecordPages {
     root: PathBuf,
     bakery: Option<PathBuf>,
     namespaces: Arc<namespace_pages::NamespacePages>,
-    reopened: std::sync::OnceLock<Result<tempfile::TempDir, String>>,
+    reopened: std::sync::OnceLock<Result<tempfile::TempDir, Arc<std::io::Error>>>,
+}
+
+/// Why the selected graph reader cannot reopen the checked peers of a namespace.
+#[derive(Debug, thiserror::Error)]
+enum PeerReopenError {
+    /// The request's reopen snapshot cannot be inspected.
+    #[error("cannot inspect {}: {source}", path.display())]
+    Inspect { path: PathBuf, source: std::io::Error },
+    /// The directory the reopened peers are written to cannot be created; the failure is kept for the request.
+    #[error("cannot create the reopened peers directory: {0}")]
+    Directory(Arc<std::io::Error>),
+    /// The selected graph reader cannot be started.
+    #[error("cannot start the selected graph reader: {0}")]
+    Start(std::io::Error),
+    /// The selected graph reader refused the reopened namespace.
+    #[error("graph reader refused reopened namespace {namespace} ({status})")]
+    Refused {
+        namespace: String,
+        status: std::process::ExitStatus,
+    },
 }
 
 impl GraphBodyRecordPages {
@@ -120,7 +140,9 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             let (frame, scope_digest) = if typed {
                 let opened =
                     incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
-                        .map_err(incan_frontend::checker_records::RecordAdapterFault::InvalidField)?;
+                        .map_err(|error| {
+                            incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string())
+                        })?;
                 (opened.frame, opened.scope_digest)
             } else {
                 let frame = incan_semantics_core::executable_representation::decode_owner(&record.body_ir).map_err(
@@ -150,13 +172,16 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.bind_executable_scope(page).map(Some)
     }
 
-    fn reopen_namespace_peers(&self, source: &str, changed: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    fn reopen_namespace_peers(
+        &self,
+        source: &str,
+        changed: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(bakery) = &self.bakery else { return Ok(()) };
-        if !self.root.join("reopen-snapshot.crumb").try_exists().map_err(|error| {
-            format!(
-                "cannot inspect {}: {error}",
-                self.root.join("reopen-snapshot.crumb").display()
-            )
+        let snapshot = self.root.join("reopen-snapshot.crumb");
+        if !snapshot.try_exists().map_err(|error| PeerReopenError::Inspect {
+            path: snapshot.clone(),
+            source: error,
         })? {
             return Ok(());
         }
@@ -169,10 +194,10 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
                 tempfile::Builder::new()
                     .prefix("incan-reopened-peers-")
                     .tempdir()
-                    .map_err(|error| format!("cannot create the reopened peers directory: {error}"))
+                    .map_err(Arc::new)
             })
             .as_ref()
-            .map_err(Clone::clone)?;
+            .map_err(|error| PeerReopenError::Directory(Arc::clone(error)))?;
         let _trace = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::reopen_namespace_peers", module = source).entered();
         let status = std::process::Command::new(oven)
             .arg("--internal-reopened-peers")
@@ -182,9 +207,13 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             .arg(source)
             .args(changed)
             .status()
-            .map_err(|error| format!("cannot start the selected graph reader: {error}"))?;
+            .map_err(PeerReopenError::Start)?;
         if !status.success() {
-            return Err(format!("graph reader refused reopened namespace {source} ({status})"));
+            return Err(PeerReopenError::Refused {
+                namespace: source.to_owned(),
+                status,
+            }
+            .into());
         }
         Ok(())
     }

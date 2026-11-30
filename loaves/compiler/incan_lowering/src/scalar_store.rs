@@ -282,7 +282,7 @@ fn write_report(path: &Path, encoded: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         file_access::create_dir(parent)?;
     }
-    file_access::write_file(path, encoded)
+    Ok(file_access::write_file(path, encoded)?)
 }
 
 /// Keep one resolved declaration position in an event or a module note.

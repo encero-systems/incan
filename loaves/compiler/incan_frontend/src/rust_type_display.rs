@@ -32,12 +32,12 @@ struct Qualification<'a> {
 }
 
 /// Validate the syntax of every Rust display without inventing an emission spelling.
-pub fn validate_emission_display(ty: &ResolvedType) -> Result<(), String> {
+pub(crate) fn validate_emission_display(ty: &ResolvedType) -> Result<(), String> {
     public_bridge_roots(ty, &[]).map(|_| ())
 }
 
 /// Qualify provider-owned Rust displays so a compiled subclass can republish them through its own dependency bridge.
-pub fn qualify_for_manifest(
+pub(crate) fn qualify_for_manifest(
     ty: &ResolvedType,
     provider: Option<&str>,
     type_params: &[String],
@@ -50,7 +50,7 @@ pub fn qualify_for_manifest(
 }
 
 /// Return direct crate roots required by Rust displays in one local public class field.
-pub fn public_bridge_roots(ty: &ResolvedType, type_params: &[String]) -> Result<BTreeSet<String>, String> {
+pub(crate) fn public_bridge_roots(ty: &ResolvedType, type_params: &[String]) -> Result<BTreeSet<String>, String> {
     let mut roots = BTreeSet::new();
     collect_resolved_type_roots(ty, type_params, &mut roots)?;
     Ok(roots)

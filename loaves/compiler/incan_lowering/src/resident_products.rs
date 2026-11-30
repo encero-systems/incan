@@ -256,11 +256,12 @@ pub fn resident_page(
 
 /// The page with its events this worker read and checked for `content`, the SHA-256 digest of its bytes, or the one
 /// `read` makes now with the number of bytes it read. A worker restoring every unchanged module of an edit then reads,
-/// hashes and decodes only the pages whose content changed. A page `read` refuses is not kept.
-pub fn resident_full_page(
+/// hashes and decodes only the pages whose content changed. A page `read` refuses is not kept, and its refusal is
+/// returned as `read` gave it.
+pub fn resident_full_page<E>(
     content: &[u8; 32],
-    read: impl FnOnce() -> Result<(PlanModuleValue, u64), String>,
-) -> Result<Arc<PlanModuleValue>, String> {
+    read: impl FnOnce() -> Result<(PlanModuleValue, u64), E>,
+) -> Result<Arc<PlanModuleValue>, E> {
     if let Ok(guard) = FULL_PAGES.lock()
         && let Some(kept) = guard.as_ref().and_then(|(pages, _)| pages.get(content))
     {
@@ -281,8 +282,9 @@ pub fn resident_full_page(
 }
 
 /// Place a product's bytes at `positions` in `file` from `line`, or read the placement this worker already made of
-/// the same bytes at the same nodes; the flag says whether the worker kept it.
-pub fn resident_placed(
+/// the same bytes at the same nodes; the flag says whether the worker kept it. Only Lowering's own product reads place
+/// products, so this stays inside the crate.
+pub(crate) fn resident_placed(
     encoded: &[u8],
     positions: &[(i64, i64)],
     file: &str,

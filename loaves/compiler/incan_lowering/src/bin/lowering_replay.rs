@@ -22,8 +22,8 @@ use incan_lowering::corpus_recording::{Recording, recordable};
 use incan_lowering::file_access;
 use incan_lowering::reuse_proof::{FrameOutcomes, FrameTrace, changed_bodies, check_records_keys};
 use incan_lowering::{
-    Plan, PlanAdmissions, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitContinuation, UnitPlanning,
-    layout_runtime_requirements, program_refusals, publish_plan_records, resume_unit_plan, unit_plan,
+    LoweringError, Plan, PlanAdmissions, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitContinuation,
+    UnitPlanning, layout_runtime_requirements, program_refusals, publish_plan_records, resume_unit_plan, unit_plan,
 };
 use sha2::{Digest, Sha256};
 
@@ -75,11 +75,12 @@ fn requirement(value: &RuntimeRequirement) -> Requirement {
     }
 }
 
-/// Convert a planning answer to its comparable corpus outcome, keeping a complete plan as postcard bytes and storing
-/// the retained continuation in `continuation` when the unit asks for runtime declarations.
-fn outcome(result: Result<UnitPlanning, String>, continuation: &mut Option<UnitContinuation>) -> Outcome {
+/// Convert a planning answer to its comparable corpus outcome, keeping a refusal as the text Lowering refused with and
+/// a complete plan as postcard bytes, and storing the retained continuation in `continuation` when the unit asks for
+/// runtime declarations.
+fn outcome(result: Result<UnitPlanning, LoweringError>, continuation: &mut Option<UnitContinuation>) -> Outcome {
     match result {
-        Err(message) => Outcome::Refused(message),
+        Err(refusal) => Outcome::Refused(refusal.to_string()),
         Ok(UnitPlanning::NeedsRuntime(retained, requirements)) => {
             *continuation = Some(retained);
             Outcome::NeedsRuntime(requirements.iter().map(requirement).collect())
@@ -907,6 +908,7 @@ fn inspected(
     if let Some(directory) = dump {
         if let Err(error) = corpus
             .case(path)
+            .map_err(String::from)
             .and_then(|case| dump_case(corpus, &case, &directory.join(name)))
         {
             eprintln!("{name}: {error}");
@@ -916,6 +918,7 @@ fn inspected(
     if records_keys {
         if let Err(error) = corpus
             .case(path)
+            .map_err(String::from)
             .and_then(|case| check_case_records_keys(corpus, name, &case, scratch))
         {
             eprintln!("{name}: {error}");
@@ -1020,7 +1023,7 @@ fn main() {
         if evidence.recording.is_some() && copy.is_none() {
             differences.push(format!("{name}: case does not decode"));
         }
-        let result = corpus.case(&path).and_then(|case| {
+        let result = corpus.case(&path).map_err(String::from).and_then(|case| {
             replay_case(
                 &corpus,
                 &name,

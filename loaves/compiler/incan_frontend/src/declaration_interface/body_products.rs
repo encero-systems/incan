@@ -8,7 +8,7 @@
 //! never grants a hit.
 
 mod wire;
-pub use wire::{CallableCheckerRows, CallableRowFamily};
+pub use wire::{CallableCheckerRows, CallableProductsError, CallableRowFamily};
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};

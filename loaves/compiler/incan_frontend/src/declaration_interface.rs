@@ -23,7 +23,8 @@ mod body_products;
 mod callable_module;
 
 pub use body_products::{
-    CallableBodyInputs, CallableBodyProducts, CallableCheckerRows, CallableRowFamily, ValidatedCallableBodies,
+    CallableBodyInputs, CallableBodyProducts, CallableCheckerRows, CallableProductsError, CallableRowFamily,
+    ValidatedCallableBodies,
 };
 pub use callable_module::{CallableLookupWitness, CheckedCallableModule};
 

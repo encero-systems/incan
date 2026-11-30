@@ -1,6 +1,6 @@
 //! Graph executable provenance and nominal-scope attachments around the shared checked Body IR.
 
-use super::{Cell, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
+use super::{Cell, CheckedNamespaceError, Project, read_fields, restore_executable_module_value, to_atom, to_cell};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, SharedIdentities};
 use incan_semantics_core::executable_representation::{
     EXECUTABLE_REPRESENTATION_VERSION, EncodedOwnerRepresentation, MAX_OWNER_COORDINATES, executable_owner_scopes,
@@ -52,7 +52,7 @@ pub struct ExecutableScopeRecords {
 
 impl ExecutableScopeRecords {
     /// Serialize each distinct nonempty map once for the matching namespace and standalone owners.
-    pub fn pack(source: &str, module: &mut BodyIrModule) -> Result<Self, String> {
+    pub fn pack(source: &str, module: &mut BodyIrModule) -> Result<Self, CheckedNamespaceError> {
         let source = source.to_owned();
         let (maps, slots) = executable_scope_directory(module);
         let mut digests = Vec::with_capacity(maps.len());
@@ -63,12 +63,17 @@ impl ExecutableScopeRecords {
                 continue;
             }
             let NamespaceAtom::Mapping(entries) = to_atom(map.project()) else {
-                return Err("expected checked executable scope mapping".into());
+                return Err(CheckedNamespaceError::Restore(
+                    "expected checked executable scope mapping".into(),
+                ));
             };
-            let encoded = internal_models::encode_executable_scope(&source, &entries)?;
+            let encoded =
+                internal_models::encode_executable_scope(&source, &entries).map_err(CheckedNamespaceError::Codec)?;
             let digest = hex::encode(Sha256::digest(&encoded));
             if values.insert(digest.clone(), encoded).is_some() {
-                return Err("distinct executable scopes share an encoded identity".into());
+                return Err(CheckedNamespaceError::Invalid(
+                    "distinct executable scopes share an encoded identity".into(),
+                ));
             }
             digests.push(Some(digest));
         }
@@ -82,11 +87,16 @@ impl ExecutableScopeRecords {
 }
 
 /// Bind a selected scope value to its exact digest and owning module before restoring its immutable map.
-pub fn open_graph_executable_scope(encoded: &[u8], source: &str, digest: &str) -> Result<SharedIdentities, String> {
+pub fn open_graph_executable_scope(
+    encoded: &[u8],
+    source: &str,
+    digest: &str,
+) -> Result<SharedIdentities, CheckedNamespaceError> {
     if hex::encode(Sha256::digest(encoded)) != digest {
-        return Err("checked executable scope disagrees with its selected digest".into());
+        return Err(scope_digest_mismatch());
     }
-    let entries = internal_models::decode_executable_scope(&encoded.to_vec(), &source.to_owned())?;
+    let entries = internal_models::decode_executable_scope(&encoded.to_vec(), &source.to_owned())
+        .map_err(CheckedNamespaceError::Codec)?;
     restore_executable_scope_entries(entries)
 }
 
@@ -96,19 +106,30 @@ pub fn open_mapped_graph_executable_scope(
     view: &internal_models::MappedView,
     source: &str,
     digest: &str,
-) -> Result<SharedIdentities, String> {
+) -> Result<SharedIdentities, CheckedNamespaceError> {
     if hex::encode(Sha256::digest(view.0.as_bytes())) != digest {
-        return Err("checked executable scope disagrees with its selected digest".into());
+        return Err(scope_digest_mismatch());
     }
-    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())?;
+    let entries = internal_models::decode_executable_scope_view(reader, view, &source.to_owned())
+        .map_err(CheckedNamespaceError::Codec)?;
     restore_executable_scope_entries(entries)
 }
 
+/// The refusal of a scope value whose bytes are not the ones its selected digest names.
+fn scope_digest_mismatch() -> CheckedNamespaceError {
+    CheckedNamespaceError::Invalid("checked executable scope disagrees with its selected digest".into())
+}
+
 /// Restore only a nonempty nominal map because an empty map has no independent scope record.
-fn restore_executable_scope_entries(entries: Vec<internal_models::NamespaceEntry>) -> Result<SharedIdentities, String> {
-    let scope = SharedIdentities::restore(to_cell(NamespaceAtom::Mapping(entries))?)?;
+fn restore_executable_scope_entries(
+    entries: Vec<internal_models::NamespaceEntry>,
+) -> Result<SharedIdentities, CheckedNamespaceError> {
+    let scope =
+        SharedIdentities::restore(to_cell(NamespaceAtom::Mapping(entries))?).map_err(CheckedNamespaceError::Restore)?;
     if scope.is_empty() {
-        return Err("the empty executable scope does not have a separate record".into());
+        return Err(CheckedNamespaceError::Invalid(
+            "the empty executable scope does not have a separate record".into(),
+        ));
     }
     Ok(scope)
 }
@@ -169,19 +190,24 @@ fn validate_owner_provenance(input: &ExecutableOwnerInputs<'_>, body: &Body) -> 
 }
 
 /// Encode an owner and its physical attachments. Only the outer scope is moved out of the body for projection.
-pub fn encode_graph_executable_owner(input: ExecutableOwnerInputs<'_>, body: &mut Body) -> Result<Vec<u8>, String> {
-    validate_owner_provenance(&input, body)?;
+pub fn encode_graph_executable_owner(
+    input: ExecutableOwnerInputs<'_>,
+    body: &mut Body,
+) -> Result<Vec<u8>, CheckedNamespaceError> {
+    validate_owner_provenance(&input, body).map_err(CheckedNamespaceError::Invalid)?;
     let scope_present = !body.named_type_identities.is_empty();
     if input.scope_digest.is_some() != scope_present
         || input.scope_digest.is_some_and(|digest| !valid_scope_digest(digest))
     {
-        return Err("checked executable owner scope disagrees with its digest".into());
+        return Err(CheckedNamespaceError::Invalid(
+            "checked executable owner scope disagrees with its digest".into(),
+        ));
     }
-    validate_coordinates(input.physical_inputs, input.coordinates)?;
+    validate_coordinates(input.physical_inputs, input.coordinates).map_err(CheckedNamespaceError::Invalid)?;
     let scope = std::mem::take(&mut body.named_type_identities);
     let body_value = body.project();
     body.named_type_identities = scope;
-    encode_owner_projection(input, body, body_value)
+    encode_owner_projection(input, body, body_value).map_err(CheckedNamespaceError::Codec)
 }
 
 /// Project the private callable's checked nominal bindings inline through the existing authored owner codec.
@@ -231,11 +257,10 @@ enum OwnerScope {
 }
 
 /// Admit one full checked owner, including its settled call witness, without looking up unselected scope values.
-pub fn open_graph_executable_owner(encoded: &[u8]) -> Result<OpenExecutableOwner, String> {
-    decode_owner_projection(
-        internal_models::decode_executable_owner_frame(&encoded.to_vec())?,
-        OwnerScope::Graph,
-    )
+pub fn open_graph_executable_owner(encoded: &[u8]) -> Result<OpenExecutableOwner, CheckedNamespaceError> {
+    let frame =
+        internal_models::decode_executable_owner_frame(&encoded.to_vec()).map_err(CheckedNamespaceError::Codec)?;
+    decode_owner_projection(frame, OwnerScope::Graph).map_err(CheckedNamespaceError::Restore)
 }
 
 /// Admit the caller's standalone value and refuse graph-only attachments, even for an empty inline scope.
@@ -346,8 +371,8 @@ pub fn encode_graph_executable_namespace(
     module: &mut BodyIrModule,
     scopes: &[Option<String>],
     slots: &[usize],
-) -> Result<Vec<u8>, String> {
-    validate_scope_slots(scopes, slots)?;
+) -> Result<Vec<u8>, CheckedNamespaceError> {
+    validate_scope_slots(scopes, slots).map_err(CheckedNamespaceError::Invalid)?;
     let empty = SharedIdentities::default();
     let original: Vec<_> = executable_owner_scopes(module)
         .map(|scope| std::mem::replace(scope, Arc::clone(&empty)))
@@ -362,7 +387,9 @@ pub fn encode_graph_executable_namespace(
     for (scope, original) in executable_owner_scopes(module).zip(original) {
         *scope = original;
     }
-    let body = body.ok_or("executable namespace scope directory does not cover its exact owners")?;
+    let body = body.ok_or_else(|| {
+        CheckedNamespaceError::Invalid("executable namespace scope directory does not cover its exact owners".into())
+    })?;
     let values = [
         body,
         Option::<String>::project_list(scopes),
@@ -372,31 +399,17 @@ pub fn encode_graph_executable_namespace(
     internal_models::encode_executable_namespace_frame(&to_atom(Cell::Record(
         NAMESPACE_FIELDS.into_iter().zip(values).collect(),
     )))
+    .map_err(CheckedNamespaceError::Codec)
 }
 
-/// Install the exact namespace's independently admitted scope map into each checked owner before lowering.
-pub fn restore_graph_executable_namespace(
+/// Install the exact namespace's independently admitted scope map into each checked owner before lowering. The
+/// resolver's error is the caller's own; a namespace that does not restore converts into it.
+pub fn restore_graph_executable_namespace<E: From<CheckedNamespaceError>>(
     value: NamespaceAtom,
     expected_source: &str,
-    mut resolve: impl FnMut(&str) -> Result<SharedIdentities, String>,
-) -> Result<BodyIrModule, String> {
-    let Cell::Record(fields) = to_cell(value)? else {
-        return Err("expected checked executable namespace".into());
-    };
-    let [body, scopes, slots, source] = read_fields(fields, NAMESPACE_FIELDS)?;
-    let source = String::restore(source)?;
-    if source.is_empty() || source != expected_source {
-        return Err("executable namespace belongs to another source module".into());
-    }
-    let mut module = restore_executable_module_value(body)?;
-    let scopes = Vec::<Option<String>>::restore(scopes)?;
-    let slots = Vec::<usize>::restore(slots)?;
-    validate_scope_slots(&scopes, &slots)?;
-    if executable_owner_scopes(&mut module).count() != slots.len()
-        || executable_owner_scopes(&mut module).any(|scope| !scope.is_empty())
-    {
-        return Err("executable namespace has conflicting scope ownership".into());
-    }
+    mut resolve: impl FnMut(&str) -> Result<SharedIdentities, E>,
+) -> Result<BodyIrModule, E> {
+    let (mut module, scopes, slots) = restore_namespace_directory(value, expected_source)?;
     let maps = scopes
         .into_iter()
         .map(|scope| match scope {
@@ -408,6 +421,38 @@ pub fn restore_graph_executable_namespace(
         *scope = Arc::clone(&maps[slot]);
     }
     Ok(module)
+}
+
+/// Restore a namespace's checked module and its validated scope directory, before any scope value is resolved.
+fn restore_namespace_directory(
+    value: NamespaceAtom,
+    expected_source: &str,
+) -> Result<(BodyIrModule, Vec<Option<String>>, Vec<usize>), CheckedNamespaceError> {
+    let Cell::Record(fields) = to_cell(value)? else {
+        return Err(CheckedNamespaceError::Restore(
+            "expected checked executable namespace".into(),
+        ));
+    };
+    let restore = CheckedNamespaceError::Restore;
+    let [body, scopes, slots, source] = read_fields(fields, NAMESPACE_FIELDS).map_err(restore)?;
+    let source = String::restore(source).map_err(restore)?;
+    if source.is_empty() || source != expected_source {
+        return Err(CheckedNamespaceError::Invalid(
+            "executable namespace belongs to another source module".into(),
+        ));
+    }
+    let mut module = restore_executable_module_value(body)?;
+    let scopes = Vec::<Option<String>>::restore(scopes).map_err(restore)?;
+    let slots = Vec::<usize>::restore(slots).map_err(restore)?;
+    validate_scope_slots(&scopes, &slots).map_err(CheckedNamespaceError::Invalid)?;
+    if executable_owner_scopes(&mut module).count() != slots.len()
+        || executable_owner_scopes(&mut module).any(|scope| !scope.is_empty())
+    {
+        return Err(CheckedNamespaceError::Invalid(
+            "executable namespace has conflicting scope ownership".into(),
+        ));
+    }
+    Ok((module, scopes, slots))
 }
 
 /// Check scoped owner and namespace restoration using the same checked input as the codec and package controls.
@@ -454,7 +499,10 @@ pub(super) fn verify_executable_frames(mut module: BodyIrModule) -> Result<(), S
     let mut reads = BTreeSet::new();
     let restored = restore_graph_executable_namespace(value, source, |digest| {
         assert!(reads.insert(digest.to_owned()));
-        let bytes = packed.values.get(digest).ok_or("missing namespace test scope")?;
+        let bytes = packed
+            .values
+            .get(digest)
+            .ok_or_else(|| CheckedNamespaceError::Invalid("missing namespace test scope".into()))?;
         open_graph_executable_scope(bytes, source, digest)
     })?;
     assert_eq!(reads.len(), packed.values.len());

@@ -114,8 +114,9 @@ fn semantic(version: &str) -> Option<Version> {
 }
 
 /// Require one declared capability of the selected one, refusing a missing or incompatible capability by name. `kind`
-/// is `toolchain` or `SDK`.
-pub fn require(
+/// is `toolchain` or `SDK`. Only the C ABI verifier requires capabilities, and it reports the refusal
+/// as its own toolchain failure, so this stays inside the crate.
+pub(crate) fn require(
     target: &str,
     kind: &str,
     requirement: &UnitCapabilityRequirement,

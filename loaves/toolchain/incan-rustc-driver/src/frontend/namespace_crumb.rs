@@ -61,7 +61,7 @@ impl GraphNamespaceInterface for RetainedInterface {
                     tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_retained_interface",
                 module = self.checked.module_name())
                     .entered();
-                self.checked.installable()
+                self.checked.installable().map_err(String::from)
             })
             .clone()
     }
@@ -187,7 +187,7 @@ impl EncodedInterface {
                 return Err("checked namespace exceeds its byte limit".into());
             }
             let root = internal_models::decode_prepared_namespace_view(namespace_reader()?, &self.bytes)?;
-            CheckedNamespaceInterface::from_wire_value(to_cell(root)?)
+            Ok(CheckedNamespaceInterface::from_wire_value(to_cell(root)?)?)
         })?;
         if !checked.belongs_to(&self.name, &self.path) {
             return Err("checked namespace identity disagrees with the admitted root".into());
@@ -313,10 +313,10 @@ impl NamespaceCrumb for CheckedNamespaceCrumb {
         if encoded.len() > 64 * 1024 * 1024 {
             return Err("checked namespace exceeds its byte limit".into());
         }
-        to_cell(internal_models::decode_prepared_namespace(
+        Ok(to_cell(internal_models::decode_prepared_namespace(
             namespace_reader()?,
             &encoded.to_vec(),
-        )?)
+        )?)?)
     }
 }
 
@@ -324,7 +324,7 @@ impl NamespaceCrumb for CheckedNamespaceCrumb {
 #[cfg(test)]
 fn restore(bytes: &[u8]) -> Result<Arc<RetainedInterface>, String> {
     restore_digest(bytes.len(), Sha256::digest(bytes).into(), || {
-        CheckedNamespaceInterface::from_bytes(bytes, &CheckedNamespaceCrumb)
+        Ok(CheckedNamespaceInterface::from_bytes(bytes, &CheckedNamespaceCrumb)?)
     })
 }
 

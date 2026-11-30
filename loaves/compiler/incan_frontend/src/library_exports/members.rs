@@ -126,8 +126,9 @@ pub(super) fn map_public_properties(
     entries
 }
 
-/// Rebase one inherited compiled default through the current provider's compiler-owned dependency bridge.
-pub fn qualify_checked_default_for_manifest(
+/// Rebase one inherited compiled default through the current provider's compiler-owned dependency bridge. Only the
+/// frontend's own manifest projection rebases defaults, so this stays inside the crate.
+pub(crate) fn qualify_checked_default_for_manifest(
     default: &CheckedParamDefault,
     provider: &str,
     type_params: &[String],

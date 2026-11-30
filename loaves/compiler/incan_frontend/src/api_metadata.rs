@@ -50,7 +50,7 @@ pub use checked_collection::*;
 use declaration_builders::*;
 use decorator_metadata::*;
 pub use docstrings::*;
-pub use documentation::ApiDocumentation;
+pub use documentation::{ApiDocumentation, ApiDocumentationError};
 pub use export_conversion::*;
 use member_metadata::*;
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
