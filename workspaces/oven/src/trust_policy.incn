@@ -3,7 +3,8 @@ Compile-time trust from Oven-controlled user and organization configuration.
 
 Trust answers only whether unattended preparation may run a Loaf's compile-time code. It does not select or widen
 the execution mode. Publisher entries temporarily match the scope name until registry-signed scope claims provide
-the durable publisher identity required by RFC 117.
+the durable publisher identity required by RFC 117. A Loaf from a Git source is trusted through its repository or
+through the one commit its lock pins.
 """
 
 from rust::std::env::consts import OS
@@ -11,6 +12,8 @@ from std.environ import get_or
 from std.fs import Path
 from std.toml import TomlValue
 from files import read
+from git_sources import commit_id, repository_url
+from git_store import GitOrigin
 from home_paths import TOOLCHAIN, home
 from installation_codec import Installation
 from loaf_identity import is_adopted_scope, validate_loaf_identity
@@ -20,7 +23,12 @@ from toolchain import load_toolchain
 pub const PUBLISHER: str = "publisher"
 pub const LOAF: str = "loaf"
 pub const PROJECT: str = "project"
-const TRUST_KEYS: str = "publishers, loaves and projects"
+# A Git repository, covering every commit a lock pins from it, and one commit of one repository.
+pub const REPOSITORY: str = "repository"
+pub const COMMIT: str = "commit"
+# Every entry kind, the constants above, in the order `oven trust list` prints them.
+pub const KINDS: FrozenList[str] = ["publisher", "loaf", "project", "repository", "commit"]
+const TRUST_KEYS: str = "publishers, loaves, projects, repositories and commits"
 
 
 pub model TrustEntry:
@@ -114,10 +122,10 @@ def read_config(file: Path, project_root: Option[Path]) -> Result[ConfigTrust, s
         return Ok(ConfigTrust())
     table = document["trust"].as_table().map_err((_) => f"{file.0}: `trust` must be a table")?
     for key in table.keys():
-        if key not in ["publishers", "loaves", "projects"]:
+        if key not in ["publishers", "loaves", "projects", "repositories", "commits"]:
             return Err(f"{file.0}: unknown key `trust.{key}`; [trust] accepts {TRUST_KEYS}")
     mut result = ConfigTrust(publishers_explicit="publishers" in table)
-    for kind, key in [(PUBLISHER, "publishers"), (LOAF, "loaves"), (PROJECT, "projects")]:
+    for kind, key in [(PUBLISHER, "publishers"), (LOAF, "loaves"), (PROJECT, "projects"), (REPOSITORY, "repositories")]:
         if key not in table:
             continue
         values = table[key].as_array().map_err((_) => f"{file.0}: `trust.{key}` must be an array of strings")?
@@ -127,7 +135,31 @@ def read_config(file: Path, project_root: Option[Path]) -> Result[ConfigTrust, s
                 text = project_path(file, text)?.0
             validate_entry(kind, text).map_err((reason) => f"{file.0}: `trust.{key}`: {reason}")?
             append_unique(result.entries, TrustEntry(kind=kind, value=text, source=file.0))
+    if "commits" in table:
+        for value in read_commits(table["commits"], file)?:
+            append_unique(result.entries, TrustEntry(kind=COMMIT, value=value, source=file.0))
     return Ok(result)
+
+
+def read_commits(value: TomlValue, file: Path) -> Result[list[str], str]:
+    """The `trust.commits` entries, each `{ git = URL, rev = COMMIT }`, as `commit_entry` spells them."""
+    shape = f"{file.0}: `trust.commits` must be an array of {{ git = URL, rev = COMMIT }} tables"
+    mut entries: list[str] = []
+    for item in value.as_array().map_err((_) => shape)?:
+        entry = item.as_table().map_err((_) => shape)?
+        if len(entry) != 2 or "git" not in entry or "rev" not in entry:
+            return Err(shape)
+        repository = entry["git"].as_str().map_err((_) => shape)?
+        commit = entry["rev"].as_str().map_err((_) => shape)?
+        text = commit_entry(repository, commit)
+        validate_entry(COMMIT, text).map_err((reason) => f"{file.0}: `trust.commits`: {reason}")?
+        entries.append(text)
+    return Ok(entries)
+
+
+pub def commit_entry(repository: str, commit: str) -> str:
+    """One commit entry's value: its repository and its commit, apart by one space, which no URL holds."""
+    return f"{repository} {commit}"
 
 
 pub def refuse_project_config(file: Path, project_root: Option[Path]) -> Result[None, str]:
@@ -174,16 +206,28 @@ pub def normalize_entry(kind: str, value: str, relative_to: Path) -> Result[str,
         selected = project_path(relative_to, value)?.0
         validate_entry(kind, selected)?
         return Ok(selected)
+    # A repository is matched by its canonical URL, as a Git dependency's lock entry records it.
+    if kind == REPOSITORY:
+        return repository_url(value)
+    if kind == COMMIT:
+        parts = value.split(" ")
+        if len(parts) != 2:
+            return Err("a commit entry names a repository URL and a full commit id")
+        selected = commit_entry(repository_url(parts[0])?, parts[1])
+        validate_entry(kind, selected)?
+        return Ok(selected)
     validate_entry(kind, value)?
     return Ok(value)
 
 
 def validate_entry(kind: str, value: str) -> Result[None, str]:
-    """Validate one entry without folding authored publisher or Loaf identities."""
+    """Validate one entry without folding authored publisher or Loaf identities or repository URLs."""
     if kind == PROJECT:
         if not value.startswith("/"):
             return Err("project roots must resolve to absolute paths")
         return Ok(None)
+    if kind == REPOSITORY or kind == COMMIT:
+        return validate_git_entry(kind, value)
     if kind == LOAF:
         return validate_loaf_identity(value)
     if kind != PUBLISHER or "/" in value:
@@ -191,6 +235,18 @@ def validate_entry(kind: str, value: str) -> Result[None, str]:
     validate_loaf_identity(f"{value}/package")?
     if is_adopted_scope(value):
         return Err(f"adopted scope `{value}` accepts only Loaf entries")
+    return Ok(None)
+
+
+def validate_git_entry(kind: str, value: str) -> Result[None, str]:
+    """A repository entry is a canonical repository URL; a commit entry is one, a space and a full commit id."""
+    parts = value.split(" ")
+    if (kind == REPOSITORY and len(parts) != 1) or (kind == COMMIT and len(parts) != 2):
+        return Err(f"`{value}` is not a {kind} entry")
+    if repository_url(parts[0])? != parts[0]:
+        return Err(f"`{parts[0]}` is spelled `{repository_url(parts[0])?}` in a trust entry")
+    if kind == COMMIT:
+        _ = commit_id(parts[1])?
     return Ok(None)
 
 
@@ -208,8 +264,14 @@ pub def coverage(
     source_root: Option[str],
     artifact: Option[Path],
     installed: Option[Installation],
+    git: Option[GitOrigin] = None,
 ) -> Result[Option[str], str]:
-    """The stable evidence label covering `loaf`, or `None` when unattended compile-time code is not trusted."""
+    """
+    The stable evidence label covering `loaf`, or `None` when unattended compile-time code is not trusted. A Loaf from
+    a Git source has no registry publisher: only a repository entry or a commit entry for its commit covers it.
+    """
+    if let Some(origin) = git:
+        return Ok(git_coverage(policy, origin))
     if let Some(path) = artifact:
         if let Some(page) = installed:
             if let Some(digest) = toolchain_digest(path, page)?:
@@ -226,6 +288,20 @@ pub def coverage(
                 if selected.0 == trusted.0 or selected.0.startswith(trusted.0 + "/"):
                     return Ok(Some(f"entry trust.projects.{entry.value}"))
     return Ok(None)
+
+
+def git_coverage(policy: TrustPolicy, origin: GitOrigin) -> Option[str]:
+    """
+    The entry that covers a commit of a repository: one naming the repository, which covers every commit a lock pins
+    from it, or one naming that commit, which covers that commit alone.
+    """
+    pinned = commit_entry(origin.repository, origin.commit)
+    for entry in policy.entries:
+        if entry.kind == REPOSITORY and entry.value == origin.repository:
+            return Some(f"entry trust.repositories.{entry.value}")
+        if entry.kind == COMMIT and entry.value == pinned:
+            return Some(f"entry trust.commits.{origin.repository}@{origin.commit}")
+    return None
 
 
 pub def toolchain_digest(path: Path, installed: Installation) -> Result[Option[str], str]:

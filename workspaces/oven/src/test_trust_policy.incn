@@ -1,14 +1,30 @@
 """Compile-time trust policy, digest exemption and configuration mutation contracts."""
 
+from rust::incan_stdlib::testing import TestEnv
 from std.fs import Path
+from compile_time_trust import TrustDecision, compile_time_loaves, covered
+from features import FeatureRequest
+from git_fixtures import GitFixture, route
 from installation_codec import Installation
 from payload_types import InstalledPayload, PayloadAdmission
+from project_lock import LockCommand, lock_project
 from toolchain_types import InstalledCompiler
 from files import make_directory, read, write
 from observation import file_digest
 from scratch import scratch_directory
 from trust_commands import list_policy, updated_config
-from trust_policy import LOAF, PROJECT, PUBLISHER, coverage, read_policy, toolchain_digest
+from trust_policy import (
+    COMMIT,
+    LOAF,
+    PROJECT,
+    PUBLISHER,
+    REPOSITORY,
+    commit_entry,
+    coverage,
+    read_policy,
+    toolchain_digest,
+)
+from unit import describe
 
 
 def compiler() -> InstalledCompiler:
@@ -146,4 +162,68 @@ pub def test_trust_mutation_preserves_unrelated_configuration() -> Result[None, 
             assert false, "rewrote a dotted trust definition ambiguously"
         Err(reason) =>
             assert "ordinary [trust] table" in reason, reason
+    return Ok(None)
+
+
+def vocabulary_app(root: Path, url: str, commit: str) -> Result[None, str]:
+    """A root Loaf `app` that depends on the vocabulary Loaf `words` from `url` at `commit`."""
+    make_directory(root.joinpath("src"))?
+    project = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    source = f"words = {{ git = \"{url}\", rev = \"{commit}\" }}"
+    write(root.joinpath("loaf.toml"), f"{project}\n[dependencies]\n{source}\n")?
+    return write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")
+
+
+def locked_decision(root: Path, config: Path) -> Result[TrustDecision, str]:
+    """Lock the root, then decide its compile-time Loaves under the trust configuration `config`."""
+    _ = lock_project(LockCommand(path=root.0))?
+    unit = describe(root.joinpath("src/main.incn"), "debug", FeatureRequest())?
+    return covered(compile_time_loaves(unit.facets, unit.manifests)?, read_policy(config, None, [], None)?)
+
+
+pub def test_a_git_loaf_is_trusted_by_its_repository_or_its_pinned_commit(mut env: TestEnv) -> Result[None, str]:
+    """
+    Compile-time code from a Loaf fetched from Git runs unasked only under an entry for its repository, or for the
+    commit the lock pins. Publisher, Loaf and project entries do not cover it, a lock moved to another commit leaves a
+    commit entry behind, and the stop offers both entries. The two kinds round-trip through `config.toml`.
+    """
+    scratch = scratch_directory()?
+    words = GitFixture.init(scratch.path().joinpath("words"))?
+    git_config = scratch.path().joinpath("gitconfig")
+    route([words], git_config)?
+    env.set("GIT_CONFIG_GLOBAL", git_config.0)
+    env.set("GIT_CONFIG_NOSYSTEM", "1")
+    vocabulary = "\n[vocab]\nentry = \"src/lib.incn\"\n"
+    words.loaf("", "words", vocabulary, "pub def word() -> str:\n    return \"one\"\n")?
+    first = words.commit("first")?
+    root = scratch.path().joinpath("app")
+    vocabulary_app(root, words.url(), first)?
+    config = scratch.path().joinpath("config.toml")
+    # 1. Only Git entries cover a Git Loaf.
+    write(config, f"[trust]\npublishers = [\"words\"]\nloaves = [\"words\"]\nprojects = [\"{scratch.path().0}\"]\n")?
+    untrusted = locked_decision(root, config)?
+    assert len(untrusted.missing) == 1 and untrusted.missing[0].loaf == "words", untrusted.stop()
+    write(config, f"[trust]\ncommits = [{{ git = \"{words.url()}\", rev = \"{first}\" }}]\n")?
+    pinned = locked_decision(root, config)?
+    assert pinned.covered_by["words"] == f"entry trust.commits.{words.url()}@{first}", pinned.stop()
+    # 2. A lock moved to another commit leaves the commit entry behind, and the stop offers both entries.
+    words.loaf("", "words", vocabulary, "pub def word() -> str:\n    return \"two\"\n")?
+    second = words.commit("second")?
+    vocabulary_app(root, words.url(), second)?
+    moved = locked_decision(root, config)?
+    stop = moved.stop()
+    assert len(moved.missing) == 1, stop
+    assert f"oven trust add repository {words.url()}" in stop, stop
+    assert f"oven trust add commit {words.url()} {second}" in stop, stop
+    write(config, f"[trust]\nrepositories = [\"{words.url()}/\"]\n")?
+    match read_policy(config, None, [], None):
+        Ok(_) => return Err("a repository entry not spelled canonically was accepted")
+        Err(reason) => assert "is spelled" in reason, reason
+    # 3. A repository entry covers whichever commit the lock pins; both kinds survive `oven trust add`.
+    text = updated_config("", [], [], [], [words.url()], [commit_entry(words.url(), first)])?
+    write(config, text)?
+    policy = read_policy(config, None, [], None)?
+    assert policy.values(REPOSITORY) == [words.url()] and policy.values(COMMIT) == [commit_entry(words.url(), first)]
+    repository = locked_decision(root, config)?
+    assert repository.covered_by["words"] == f"entry trust.repositories.{words.url()}", repository.stop()
     return Ok(None)

@@ -1,13 +1,14 @@
 """Decide whether unattended preparation may run compile-time code from the selected local Loaves."""
 
 from std.fs import Path
+from git_store import GitOrigin, GitStore
 from intake import ManifestReader, read_project
 from loaf_identity import is_adopted_scope
 from loaf_local_graph import LocalFacet
 from lock_format import OvenLock
 from rust_manifest import rust_facet
 from source_loaf import read_source_loaf
-from trust_policy import coverage, load
+from trust_policy import TrustPolicy, coverage, load
 from toolchain import installation, toolchain_directory
 from registry_units import RegistryUnit, RegistryUnits
 from error_text import intake_result
@@ -21,6 +22,29 @@ pub model MissingTrust:
 
     pub loaf: str
     pub project: str
+    # The repository and commit a Loaf from a Git source was read from; such a Loaf has no registry publisher.
+    pub git: Option[GitOrigin] = None
+
+    pub def offers(self) -> list[str]:
+        """The stop's lines for this Loaf: what it is, and the entries that can cover it."""
+        match self.git:
+            # A repository entry covers every commit a lock pins from it; a commit entry covers this one alone.
+            Some(origin) =>
+                return [
+                    f"  Loaf `{self.loaf}` from `{origin.repository}` at commit `{origin.commit}`",
+                    f"  trust with `oven trust add repository {origin.repository}`",
+                    f"  trust with `oven trust add commit {origin.repository} {origin.commit}`",
+                ]
+            None => pass
+        publisher = publisher_of(self.loaf)
+        if publisher != "":
+            return [
+                f"  publisher `{publisher}`, Loaf `{self.loaf}`",
+                f"  trust with `oven trust add publisher {publisher}`",
+            ]
+        if is_adopted_loaf(self.loaf):
+            return [f"  Loaf `{self.loaf}`", f"  trust with `oven trust add loaf {self.loaf}`"]
+        return [f"  Loaf `{self.loaf}` at `{self.project}`", f"  trust with `oven trust add project {self.project}`"]
 
 
 pub model TrustDecision:
@@ -30,21 +54,12 @@ pub model TrustDecision:
     pub missing: list[MissingTrust] = []
 
     pub def stop(self) -> str:
-        """Render one stable stop naming every uncovered Loaf and the entry that can cover it."""
+        """Render one stable stop naming every uncovered Loaf and the entries that can cover it."""
         if len(self.missing) == 0:
             return ""
         mut lines = [f"error[{MISSING_TRUST_CODE}]: unattended preparation stopped before untrusted compile-time code"]
         for missing in self.missing:
-            publisher = publisher_of(missing.loaf)
-            if publisher != "":
-                lines.append(f"  publisher `{publisher}`, Loaf `{missing.loaf}`")
-                lines.append(f"  trust with `oven trust add publisher {publisher}`")
-            elif is_adopted_loaf(missing.loaf):
-                lines.append(f"  Loaf `{missing.loaf}`")
-                lines.append(f"  trust with `oven trust add loaf {missing.loaf}`")
-            else:
-                lines.append(f"  Loaf `{missing.loaf}` at `{missing.project}`")
-                lines.append(f"  trust with `oven trust add project {missing.project}`")
+            lines = lines + missing.offers()
         return "\n".join(lines)
 
 
@@ -75,7 +90,22 @@ pub def decide(
     Explicit requests retain their existing execution and record that authority. Unattended preparation consults
     only Oven-controlled policy, with the consuming root supplied so project-owned configuration is refused.
     """
-    mut result = TrustDecision()
+    selected = compile_time_loaves(facets, reader)?
+    if not unattended:
+        mut result = TrustDecision()
+        for item in selected:
+            result.covered_by[item.loaf] = "explicit-request"
+        return Ok(result)
+    if len(selected) == 0:
+        return Ok(TrustDecision())
+    return covered(selected, load(Some(Path(project_root)))?)
+
+
+pub def compile_time_loaves(facets: list[LocalFacet], reader: ManifestReader) -> Result[list[MissingTrust], str]:
+    """
+    The selected local Loaves that carry compile-time code, once each by name, each with the Git commit it was read
+    from when it comes from a Git source.
+    """
     mut seen: list[str] = []
     mut selected: list[MissingTrust] = []
     for facet in facets:
@@ -87,19 +117,25 @@ pub def decide(
         if loaf in seen:
             continue
         seen.append(loaf)
-        selected.append(MissingTrust(loaf=loaf, project=facet.project))
-    if not unattended:
-        for item in selected:
-            result.covered_by[item.loaf] = "explicit-request"
-        return Ok(result)
-    if len(selected) == 0:
-        return Ok(result)
-    policy = load(Some(Path(project_root)))?
+        selected.append(MissingTrust(loaf=loaf, project=facet.project, git=git_origin(facet.project)?))
+    return Ok(selected)
+
+
+pub def covered(selected: list[MissingTrust], policy: TrustPolicy) -> Result[TrustDecision, str]:
+    """Each selected Loaf's covering entry under `policy`, and the Loaves no entry covers."""
+    mut result = TrustDecision()
     for item in selected:
-        match coverage(policy, item.loaf, Some(item.project), None, None)?:
+        match coverage(policy, item.loaf, Some(item.project), None, None, item.git)?:
             Some(label) => result.covered_by[item.loaf] = label
             None => result.missing.append(item)
     return Ok(result)
+
+
+def git_origin(path: str) -> Result[Option[GitOrigin], str]:
+    """The repository and commit a project or source root was read from, when it lies in the bakery's Git store."""
+    match GitStore.existing()?:
+        None => return Ok(None)
+        Some(store) => return store.origin(path)
 
 
 pub def cover_loaf(
@@ -115,12 +151,20 @@ pub def cover_loaf(
     policy = load(Some(Path(project_root)))?
     directory = toolchain_directory()?.resolve().map_err((error) => f"cannot {error.message()}")?
     installed = installation(directory)?
-    return coverage(policy, loaf, source_root, artifact, Some(installed))
+    mut git: Option[GitOrigin] = None
+    if let Some(root) = source_root:
+        git = git_origin(root)?
+    return coverage(policy, loaf, source_root, artifact, Some(installed), git)
 
 
 pub def missing_stop(loaf: str, project: str) -> str:
     """Render the stable stop for a provider discovered only after its published manifest was read."""
-    return TrustDecision(missing=[MissingTrust(loaf=loaf, project=project)]).stop()
+    mut missing = MissingTrust(loaf=loaf, project=project)
+    match git_origin(project):
+        Ok(found) => missing.git = found
+        # A stop that cannot read the Git store still names the Loaf and its project.
+        Err(_) => pass
+    return TrustDecision(missing=[missing]).stop()
 
 
 pub def decide_registry(

@@ -4,9 +4,12 @@ from std.fs import Path
 from files import make_directory, read
 from publication import publish
 from trust_policy import (
+    COMMIT,
+    KINDS,
     LOAF,
     PROJECT,
     PUBLISHER,
+    REPOSITORY,
     TrustPolicy,
     load,
     normalize_entry,
@@ -15,23 +18,32 @@ from trust_policy import (
     user_config,
 )
 
-# Where each operand sits in `oven trust add|remove KIND VALUE`.
+# Where each operand sits in `oven trust add|remove KIND VALUE`; a commit entry's VALUE is `URL COMMIT`.
 const ACTION_ARGUMENT: int = 0
 const KIND_ARGUMENT: int = 1
 const VALUE_ARGUMENT: int = 2
+const KIND_NAMES: str = "publisher, loaf, project, repository or commit"
+const USAGE: str = "expected `list`, `add KIND VALUE` or `remove KIND VALUE`, where KIND is " + KIND_NAMES
+const COMMIT_USAGE: str = "a commit entry is `add commit URL COMMIT` or `remove commit URL COMMIT`"
 
 
 pub def trust_command(arguments: list[str]) -> Result[str, str]:
     """Run `oven trust list|add|remove`, returning its complete stable stdout text."""
     if len(arguments) == 1 and arguments[ACTION_ARGUMENT] == "list":
         return Ok(list_policy(load()?))
-    if len(arguments) != 3 or arguments[ACTION_ARGUMENT] not in ["add", "remove"]:
-        return Err("expected `list`, `add publisher|loaf|project VALUE`, or `remove publisher|loaf|project VALUE`")
+    if len(arguments) <= VALUE_ARGUMENT or arguments[ACTION_ARGUMENT] not in ["add", "remove"]:
+        return Err(USAGE)
     kind = str(arguments[KIND_ARGUMENT])
-    if kind != PUBLISHER and kind != LOAF and kind != PROJECT:
-        return Err(f"unknown trust entry kind `{kind}`; expected publisher, loaf or project")
+    if kind not in KINDS:
+        return Err(f"unknown trust entry kind `{kind}`; expected {KIND_NAMES}")
+    # A commit entry is a repository and one of its commits; every other entry is one value.
+    operands = len(arguments) - VALUE_ARGUMENT
+    if kind == COMMIT and operands != 2:
+        return Err(COMMIT_USAGE)
+    if kind != COMMIT and operands != 1:
+        return Err(USAGE)
     file = user_config()?
-    selected = normalize(kind, arguments[VALUE_ARGUMENT], file)?
+    selected = normalize(kind, " ".join(arguments[VALUE_ARGUMENT:]), file)?
     effective = load()?
     editable = read_policy(file, None, toolchain_defaults()?, None)?
     mut values = editable.values(kind)
@@ -46,17 +58,12 @@ pub def trust_command(arguments: list[str]) -> Result[str, str]:
         elif selected in effective.values(kind):
             return Err(f"{kind} {selected} is controlled by organization configuration and cannot be removed here")
     # Materialize all effective publisher defaults when changing any kind, so a removed release default stays removed.
-    mut publishers = editable.values(PUBLISHER)
-    mut loaves = editable.values(LOAF)
-    mut projects = editable.values(PROJECT)
-    if kind == PUBLISHER:
-        publishers = values
-    elif kind == LOAF:
-        loaves = values
-    else:
-        projects = values
+    mut entries: Dict[str, list[str]] = {}
+    for listed in KINDS:
+        entries[listed] = editable.values(listed)
+    entries[kind] = values
     if changed:
-        write_user_policy(file, publishers, loaves, projects)?
+        write_user_policy(file, entries)?
     mut action = "removed"
     if arguments[ACTION_ARGUMENT] == "add":
         action = "added"
@@ -73,7 +80,7 @@ def normalize(kind: str, value: str, file: Path) -> Result[str, str]:
 pub def list_policy(policy: TrustPolicy) -> str:
     """Render all effective entries in kind/value order with the source that supplied each one."""
     mut lines: list[str] = []
-    for kind in [PUBLISHER, LOAF, PROJECT]:
+    for kind in KINDS:
         for value in policy.values(kind):
             mut source = ""
             for entry in policy.entries:
@@ -86,20 +93,34 @@ pub def list_policy(policy: TrustPolicy) -> str:
     return "\n".join(lines)
 
 
-def write_user_policy(file: Path, publishers: list[str], loaves: list[str], projects: list[str]) -> Result[None, str]:
+def write_user_policy(file: Path, entries: Dict[str, list[str]]) -> Result[None, str]:
     """Atomically replace only `[trust]`, preserving all unrelated configuration text byte for byte."""
     mut source = ""
     if file.is_file():
         source = read(file)?
-    updated = updated_config(source, publishers, loaves, projects)?
+    updated = updated_config(
+        source,
+        entries[PUBLISHER],
+        entries[LOAF],
+        entries[PROJECT],
+        entries[REPOSITORY],
+        entries[COMMIT],
+    )?
     make_directory(file.parent())?
     return publish(file, updated)
 
 
-pub def updated_config(source: str, publishers: list[str], loaves: list[str], projects: list[str]) -> Result[str, str]:
+pub def updated_config(
+    source: str,
+    publishers: list[str],
+    loaves: list[str],
+    projects: list[str],
+    repositories: list[str] = [],
+    commits: list[str] = [],
+) -> Result[str, str]:
     """Replace one ordinary `[trust]` table, refusing ambiguous repeated definitions and preserving other tables."""
     refuse_dotted_trust(source)?
-    table = render_table(publishers, loaves, projects)
+    table = render_table(publishers, loaves, projects, repositories, commits)
     lines = source.split("\n")
     mut result: list[str] = []
     mut found = false
@@ -138,11 +159,25 @@ def refuse_dotted_trust(source: str) -> Result[None, str]:
     return Ok(None)
 
 
-def render_table(publishers: list[str], loaves: list[str], projects: list[str]) -> str:
-    """Render the complete user table in stable key and value order."""
-    return "[trust]\npublishers = " + array(publishers) + "\nloaves = " + array(loaves) + "\nprojects = " + array(
+def render_table(
+    publishers: list[str], loaves: list[str], projects: list[str], repositories: list[str], commits: list[str],
+) -> str:
+    """
+    Render the complete user table in stable key and value order; the Git keys appear only when they hold entries,
+    so a table without Git trust keeps its layout.
+    """
+    mut table = "[trust]\npublishers = " + array(publishers) + "\nloaves = " + array(loaves) + "\nprojects = " + array(
         projects,
     ) + "\n"
+    if len(repositories) > 0:
+        table += "repositories = " + array(repositories) + "\n"
+    if len(commits) > 0:
+        mut rendered: list[str] = []
+        for value in sorted(commits):
+            parts = value.split(" ")
+            rendered.append("{ git = " + quoted(parts[0]) + ", rev = " + quoted(parts[-1]) + " }")
+        table += "commits = [" + ", ".join(rendered) + "]\n"
+    return table
 
 
 def array(values: list[str]) -> str:
