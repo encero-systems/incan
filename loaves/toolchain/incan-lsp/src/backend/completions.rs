@@ -7,7 +7,7 @@ use super::{
     collect_import_aliases, collection_helpers, collections, constructors, declaration_active_for_lsp, decorators,
     enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label, format_function_signature,
     format_partial_decl_signature, format_property_signature, format_type, keywords, loaves, position_to_offset,
-    resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail, typechecker,
+    resolve_decorator_path, rust_item_kind_label, scoped_symbol_completion_detail,
 };
 use crate::diagnostics::source_index;
 
@@ -215,7 +215,7 @@ pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustSymbol])
                 if !method.name.starts_with(partial) {
                     continue;
                 }
-                if typechecker::TypeChecker::rust_signature_has_receiver(&method.signature) {
+                if incan_syntax::rust_receivers::has_receiver(&method.signature) {
                     continue;
                 }
                 push_completion(

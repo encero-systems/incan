@@ -483,47 +483,6 @@ pub fn enum_value_display(value: &EnumValueExport) -> String {
     }
 }
 
-/// Format parsed value-enum backing metadata using Incan surface spellings.
-pub fn ast_value_enum_type_display(value_type: crate::ast::ValueEnumType) -> &'static str {
-    match value_type {
-        crate::ast::ValueEnumType::Str => "str",
-        crate::ast::ValueEnumType::Int => "int",
-    }
-}
-
-/// Format a parsed value-enum literal as source-like LSP metadata.
-pub fn ast_value_enum_literal_display(value: &crate::ast::ValueEnumLiteral) -> String {
-    match value {
-        crate::ast::ValueEnumLiteral::Str(value) => format!("{value:?}"),
-        crate::ast::ValueEnumLiteral::Int(value) => value.value.to_string(),
-    }
-}
-
-/// Format local enum completion detail, including RFC 032 backing metadata when present.
-pub fn enum_completion_detail(en: &crate::ast::EnumDecl) -> String {
-    match en.value_type.as_ref() {
-        Some(value_type) => format!("enum {}({})", en.name, ast_value_enum_type_display(value_type.node)),
-        None => format!("enum {}", en.name),
-    }
-}
-
-/// Format local enum variant completion labels as qualified enum constructors.
-pub fn enum_variant_completion_label(en: &crate::ast::EnumDecl, variant: &crate::ast::VariantDecl) -> String {
-    format!("{}.{}", en.name, variant.name)
-}
-
-/// Format local enum variant completion detail, including RFC 032 raw value metadata when present.
-pub fn enum_variant_completion_detail(en: &crate::ast::EnumDecl, variant: &crate::ast::VariantDecl) -> String {
-    let mut detail = format!("variant {}.{}", en.name, variant.name);
-    if let Some(value_type) = &en.value_type {
-        detail.push_str(&format!(": {}", ast_value_enum_type_display(value_type.node)));
-    }
-    if let Some(value) = &variant.value {
-        detail.push_str(&format!(" = {}", ast_value_enum_literal_display(&value.node)));
-    }
-    detail
-}
-
 /// Escape a short metadata value as inline markdown code.
 pub fn inline_code(value: &str) -> String {
     let value = incan_syntax::source_security::escape_bidirectional_controls(value);
