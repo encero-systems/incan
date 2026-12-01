@@ -46,6 +46,10 @@ pub class GitPins:
     adopted: bool = false
     # The extracted trees this preparation handed out, each with the key of the pin it was extracted for.
     trees: Dict[str, str] = {}
+    # The revisions `oven update` moves: the lock's pins for them are not adopted, so they resolve again.
+    moving: list[str] = []
+    # Whether the preparation runs locked: a revision the root's lock does not pin is refused, never resolved.
+    locked: bool = false
 
     pub def adopts(mut self) -> bool:
         """Whether the root's lock is still to be adopted; true once, for the first project the preparation reads."""
@@ -54,18 +58,27 @@ pub class GitPins:
         self.adopted = true
         return true
 
+    pub def restrict(mut self, locked: bool, moving: list[str]) -> None:
+        """Run this preparation locked, or move the revisions `oven update` names (RFC 117, Git sources rule 7)."""
+        self.locked = locked
+        self.moving = moving
+
     pub def adopt(mut self, lock: OvenLock) -> None:
-        """Pin every repository revision the root's lock records, keeping the pins this preparation already holds."""
+        """
+        Pin every repository revision the root's lock records, keeping the pins this preparation already holds and
+        leaving out the revisions `oven update` moves.
+        """
         for entry in lock.loaves:
             if let Some(pin) = locked_pin(entry):
-                if pin.key() not in self.pins:
+                if pin.key() not in self.pins and pin.key() not in self.moving:
                     self.pins[pin.key()] = pin
 
     pub def selected(mut self, request: GitRequest) -> Result[GitLoaf, str]:
         """
         The Loaf a Git dependency selects.
 
-        1. The revision's pin: this preparation's, else resolved now and kept for the rest of it.
+        1. The revision's pin: this preparation's, else resolved now and kept for the rest of it. A locked preparation
+           refuses a revision the lock does not pin instead of resolving it.
         2. The pinned commit's tree, which the store extracts only when it holds none.
         3. The Loaf in that tree the entry selects, at a version its requirement accepts.
         """
@@ -73,6 +86,8 @@ pub class GitPins:
         # 1. A locked revision is never resolved again.
         key = request.key()
         if key not in self.pins:
+            if self.locked:
+                return Err(f"{request.spelled()} is not pinned in oven.lock; run `oven lock`")
             self.pins[key] = store.resolved(request)?
         # 2. The tree is verified against the pinned digest.
         tree = store.tree(self.pins[key])?

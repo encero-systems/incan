@@ -214,7 +214,9 @@ Raises registry requirements in the `[dependencies]` table of the root project a
 
 A requirement is raised only when it has exactly one `^`, `~` or `>=` comparator; a bare version is `^`. That comparator's version becomes the newest published version the requirement already admits, so a raise never crosses an incompatible release. The operator stays, and so does the upper bound: a raise that would lower it, such as `~1` to `~1.4.2`, is not made. Only the requirement's quoted value changes. Every other line of `loaf.toml` stays, and the lock keeps every other locked version.
 
-Success prints one `NAME OLD → NEW` line per raised requirement and one `NAME REQUIREMENT: kept, REASON` line per requirement it can't raise, or `nothing to raise`. When `loaf.toml` changed, the lock's report follows. The command then exits `0`. When the lock is refused, `loaf.toml` is restored to its exact text, and the command exits `1` with the lock's reason.
+`oven update` also moves the pins of Git dependencies, which `loaf.toml` does not record. With `NAME` naming a Git dependency of the root project by its key, only that dependency's tag or branch resolves again; without `NAME`, every Git dependency's does. The lock records the commit it names now, and `loaf.toml` is not changed.
+
+Success prints one `NAME OLD → NEW` line per raised requirement, one `NAME REQUIREMENT: kept, REASON` line per requirement it can't raise, or `nothing to raise`, and one `NAME: REPOSITORY KIND REVISION resolved again` line per moved Git pin. When `loaf.toml` changed or a Git pin moved, the lock's report follows. The command then exits `0`. When the lock is refused, `loaf.toml` is restored to its exact text, and the command exits `1` with the lock's reason.
 
 It runs only on a toolchain the project's `requires-incan` admits. This command is available only as `oven update`.
 
