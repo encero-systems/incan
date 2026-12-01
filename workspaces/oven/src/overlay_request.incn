@@ -7,6 +7,7 @@ answers one such request per JSON line on standard input.
 from error_text import json_result
 from files import parse_json
 from json_fields import array_value, required_int, required_text, string_value
+from overlay_graph import GraphAsk, graph_ask
 
 # Where the profile sits in `--overlay-serve --profile PROFILE`.
 const PROFILE_ARGUMENT: int = 2
@@ -32,6 +33,8 @@ pub model OverlayRequest:
     pub hover_column: int = 0
     # The exclusive column of a function name the editor resolved to its checked declaration.
     pub declaration_end_column: Option[int] = None
+    # A navigation ask, answered from the overlay's export instead of a check.
+    pub graph: Option[GraphAsk] = None
 
 
 pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
@@ -61,6 +64,8 @@ pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
         answered.hover_column = json_result(place[1].expect_int())?
         if let Some(end_column) = request.get("declaration_end_column"):
             answered.declaration_end_column = Some(json_result(end_column.expect_int())?)
+    if let Some(ask) = request.get("graph"):
+        answered.graph = Some(graph_ask(ask)?)
     return Ok(answered)
 
 

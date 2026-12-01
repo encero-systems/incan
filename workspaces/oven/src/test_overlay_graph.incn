@@ -1,0 +1,74 @@
+"""Overlay navigation: graph asks answered from an export's records, selected by checked identity."""
+
+from std.json import JsonValue
+from files import json_text, parse_json
+from overlay_graph import checked_identity_key, graph_ask, graph_hits
+
+# The checked identity of `provider::helper`, as the editor document spells it.
+const HELPER: str = "{\"namespace\": \"ordinary_lexical\", \"origin\": {\"module\": [\"provider\"]}, \"declaration_name\": \"helper\", \"kind\": \"function\", \"scope_discriminant\": null, \"declaration_span\": {\"start\": 0, \"end\": 40, \"expansion\": null}}"
+# The same identity as the export spells it.
+const EXPORTED_HELPER: str = "{\"namespace\": \"ordinary_lexical\", \"origin\": {\"kind\": \"module\", \"path\": [\"provider\"]}, \"declaration_name\": \"helper\", \"declaration_kind\": \"function\", \"scope_discriminant\": null, \"declaration_span\": {\"start\": 0, \"end\": 40}}"
+
+
+def span(file: str, start: int, end: int) -> str:
+    """A record's source span in the overlay root."""
+    place = "\"start\": " + str(start) + ", \"end\": " + str(end) + ", \"start_line\": 1, \"start_column\": 1"
+    return "{\"file\": \"/overlay/" + file + "\", " + place + ", \"end_line\": 1, \"end_column\": 1}"
+
+
+def records() -> Result[list[JsonValue], str]:
+    """
+    The export of a two-module program: `helper` declared in `provider`, `main` in `main` calling and naming it, and a
+    reference recovered from a unit that failed checking.
+    """
+    helper = "{\"record\": \"declaration\", \"id\": \"d.helper\", \"name\": \"helper\", \"kind\": \"function\", \"signature\": \"def helper() -> int\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("provider.incn", 0, 40) + "}"
+    main = "{\"record\": \"declaration\", \"id\": \"d.main\", \"name\": \"main\", \"kind\": \"function\", \"degraded\": false, \"canonical_identity\": null, \"span\": " + span("main.incn", 30, 80) + "}"
+    named = "{\"record\": \"reference\", \"id\": \"r.1\", \"name\": \"helper\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 60, 66) + "}"
+    recovered = "{\"record\": \"reference\", \"id\": \"r.2\", \"name\": \"helper\", \"degraded\": true, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 70, 76) + "}"
+    called = "{\"record\": \"call\", \"id\": \"c.1\", \"owner_id\": \"d.main\", \"target_id\": \"d.helper\", \"degraded\": false, \"span\": " + span("main.incn", 60, 68) + "}"
+    mut parsed: list[JsonValue] = []
+    for text in [helper, main, named, recovered, called]:
+        parsed.append(parse_json(text)?)
+    return Ok(parsed)
+
+
+def answered(ask: str) -> Result[str, str]:
+    """The hits of one served ask over the recorded export, as JSON text."""
+    hits = graph_hits(graph_ask(parse_json(ask)?)?, records()?, "/overlay", "/program")?
+    return json_text(JsonValue.array(hits))
+
+
+pub def test_both_spellings_of_an_identity_share_one_key() -> Result[None, str]:
+    """The checker's identity and the export's are one key; another declaration span is another key."""
+    checked = checked_identity_key(parse_json(HELPER)?)?
+    assert checked == "ordinary_lexical|module:provider|helper|function|null|0..40", checked
+    moved = HELPER.replace("\"end\": 40", "\"end\": 41")
+    assert checked_identity_key(parse_json(moved)?)? != checked
+    assert checked_identity_key(JsonValue.string("helper")).is_err(), "a name was taken for an identity"
+    return Ok(None)
+
+
+pub def test_identity_asks_answer_declarations_and_checked_references() -> Result[None, str]:
+    """
+    A definition answers the declaration at its editor path; references answer only checked references, and the
+    declaration too when asked.
+    """
+    definition = answered("{\"query\": \"definition\", \"identity\": " + HELPER + "}")?
+    assert "\"/program/provider.incn\"" in definition and "d.helper" in definition, definition
+    assert "d.main" not in definition and "r.1" not in definition, definition
+    references = answered("{\"query\": \"references\", \"identity\": " + HELPER + "}")?
+    assert "r.1" in references and "r.2" not in references and "d.helper" not in references, references
+    with_declaration = answered("{\"query\": \"references\", \"identity\": " + HELPER + ", \"include_declaration\": true}")?
+    assert "r.1" in with_declaration and "d.helper" in with_declaration, with_declaration
+    return Ok(None)
+
+
+pub def test_item_asks_answer_callers_and_callees_with_their_call_ranges() -> Result[None, str]:
+    """Incoming calls answer each caller once with its call ranges; outgoing calls answer each callee; a stale item none."""
+    incoming = answered("{\"query\": \"incoming\", \"item\": \"d.helper\"}")?
+    assert "\"item\"" in incoming and "d.main" in incoming and "\"ranges\"" in incoming, incoming
+    outgoing = answered("{\"query\": \"outgoing\", \"item\": \"d.main\"}")?
+    assert "d.helper" in outgoing and "def helper() -> int" in outgoing, outgoing
+    assert answered("{\"query\": \"incoming\", \"item\": \"d.gone\"}")? == "[]"
+    assert graph_ask(parse_json("{\"query\": \"rename\", \"item\": \"d.main\"}")?).is_err(), "an unknown ask was read"
+    return Ok(None)
