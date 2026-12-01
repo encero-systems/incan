@@ -226,6 +226,9 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
 
     1. A stream closed before any frame ends the worker without an error.
     2. A frame with a malformed header is returned as its refusal, never taken as the end of the stream.
+    3. A stream the coordinator closed after its last command ends the worker without an error when the worker's reply
+       finds it closed, as when the coordinator retires the worker while its activation completes.
+    4. A command out of order is returned as its refusal, never taken as the end of the stream.
     """
     scratch = scratch_directory()?
     path = scratch.path().joinpath("settlement.sock").0
@@ -244,4 +247,18 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
         Ok(_) => return Err("a malformed settlement frame ended the worker as a closed stream")
         Err(refusal) =>
             assert refusal.kind == RefusalKind.BadMagic, refusal.detail
+    # 3. The coordinator closes the stream before the worker acknowledges its last command.
+    mut retiring = Channel(transport=dial(path)?)
+    _ = retiring.send(zero_id(), Message.Event(Event(status="GraphOrigin", trace_handle="origin"))).map_err(detail)?
+    retiring.transport.close()?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => pass
+        Err(refusal) => return Err(f"a stream closed under the worker's reply was refused: {refusal.detail}")
+    # 4. A command the protocol does not allow, on a stream that stays open.
+    mut confused = Channel(transport=dial(path)?)
+    _ = confused.send(zero_id(), Message.Event(Event(status="Unscheduled", trace_handle=""))).map_err(detail)?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => return Err("a command out of order ended the worker as a closed stream")
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.Schema, refusal.detail
     return Ok(None)
