@@ -32,10 +32,6 @@ use tower_lsp::{Client, LanguageServer};
 use crate::call_site_type_args;
 use crate::diagnostics::{position_to_offset, span_to_range};
 use crate::semantic_tokens;
-use incan_frontend::contract_metadata::{
-    CanonicalModelBundle, read_model_bundles_from_json, read_project_model_bundles,
-};
-use incan_frontend::loaf_index::LIBRARY_MANIFEST_EXTENSION;
 use incan_frontend::typechecker;
 use incan_lang::interop::{RustItemKind, RustModuleChildKind, RustTraitAssoc};
 use incan_lang::lang::decorators;

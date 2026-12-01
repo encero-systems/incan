@@ -16,6 +16,7 @@ const OVERLAY_SCHEMA: &str = "incan.overlay-diagnostics/2";
 const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
 const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
 const GRAPH_SCHEMA: &str = "incan.overlay-graph/1";
+const MODEL_SCHEMA: &str = "incan.overlay-model/1";
 /// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
 /// also owns the persistent Oven, when one is running.
 static REQUESTS: Mutex<Option<OverlayServer>> = Mutex::new(None);
@@ -84,6 +85,20 @@ pub(super) fn graph(
         return Err("overlay graph answer names another schema or document version".into());
     }
     Ok(answer["hits"].as_array().cloned().unwrap_or_default())
+}
+
+/// The contract model the installed compiler selects at `path` (a project, a source in one, a bundle file or a
+/// `.incnlib`) by logical name or stable id, under the editor's profile: an `incan.overlay-model/1` answer.
+pub(super) fn model(path: &Path, name: &str, format: &str, profile: &str) -> Result<serde_json::Value, String> {
+    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let answer = served_answer(&mut server, path, path, 0, profile, Ask::Model { name, format })?;
+    if let Some(reason) = answer["error"].as_str() {
+        return Err(reason.to_string());
+    }
+    if answer["schema"] != MODEL_SCHEMA {
+        return Err("overlay model answer names another schema".into());
+    }
+    Ok(answer)
 }
 
 /// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
@@ -174,6 +189,10 @@ enum Ask<'a> {
     Build,
     Loaves,
     Graph(&'a HashMap<PathBuf, String>, serde_json::Value),
+    Model {
+        name: &'a str,
+        format: &'a str,
+    },
     Hover {
         line: usize,
         column: usize,
@@ -211,6 +230,9 @@ fn served_answer(
         }
         Ask::Build => request["build"] = serde_json::json!(true),
         Ask::Loaves => request["loaves"] = serde_json::json!(true),
+        Ask::Model { name, format } => {
+            request["model"] = serde_json::json!({"path": path, "name": name, "format": format});
+        }
         Ask::Hover {
             line,
             column,
