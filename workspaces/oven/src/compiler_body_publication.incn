@@ -1071,19 +1071,20 @@ def prepare_lowering_records(
         plan_key = body_key("plan-function", origin, identity, "body:" + function, key)
         mut demand_value: bytes = b""
         mut expected_digest = ""
+        mut carried: Option[tuple[bytes, str]] = None
         if event.reused:
-            retained_value, witness_digest = carried_lowering_demand(
-                selected, retained_plans, plan_key, demand_key, product,
-            )?
-            demand_value = retained_value
-            expected_digest = witness_digest
-            work.reuses += 1
-        else:
-            attempt = enter_producer("oven", "lowering-demand", identity, key)
-            record = decode_plan_function_record(product)?
-            demand_value = demands.encode(record.inputs, record.function)?
-            finish_producer(attempt, "produced")
-            work.evaluations += 1
+            carried = carried_lowering_demand(selected, retained_plans, plan_key, demand_key, product)?
+        match carried:
+            Some(value) =>
+                demand_value = value[0]
+                expected_digest = value[1]
+                work.reuses += 1
+            None =>
+                attempt = enter_producer("oven", "lowering-demand", identity, key)
+                record = decode_plan_function_record(product)?
+                demand_value = demands.encode(record.inputs, record.function)?
+                finish_producer(attempt, "produced")
+                work.evaluations += 1
         demand_receipt = source.receipt(scope, demand_key, witness.body_reads, position.evidence)?
         _ = prepare_evaluation(
             prepared,
