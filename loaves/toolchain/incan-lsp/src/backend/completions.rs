@@ -2,7 +2,7 @@
 
 use super::{
     BuiltinCollectionHelperId, CompletionItem, CompletionItemKind, Declaration, DocumentState, HashMap, HashSet,
-    Position, Program, RustItemKind, RustModuleChildKind, RustOriginSymbol, RustTraitAssoc, Span, Spanned,
+    Position, Program, RustItemKind, RustModuleChildKind, RustSymbol, RustTraitAssoc, Span, Spanned,
     active_scoped_symbol_completions, call_site_type_args, classmethod_cls_detail, classmethod_context_at_offset,
     collect_import_aliases, collection_helpers, collections, constructors, declaration_active_for_lsp, decorators,
     enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label, format_function_signature,
@@ -184,10 +184,10 @@ pub(super) fn builtin_list_member_completions(line_prefix: &str) -> Option<Vec<C
 
 /// Return the members of a Rust-imported name before the dot that start with the typed partial: a module's children,
 /// a type's associated functions without a receiver, or a trait's items. Returns `None` when nothing matches.
-pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustOriginSymbol]) -> Option<Vec<CompletionItem>> {
+pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustSymbol]) -> Option<Vec<CompletionItem>> {
     let (base, partial) = rust_member_completion_context(line_prefix)?;
     let rust_symbol = symbols.iter().find(|sym| sym.local_name == base)?;
-    let metadata = rust_symbol.info.metadata.as_ref()?;
+    let metadata = rust_symbol.metadata.as_ref()?;
     let mut items = Vec::new();
     let mut seen = HashSet::new();
 
@@ -204,7 +204,7 @@ pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustOriginSy
                     completion_kind_for_module_child(child.kind_hint),
                     Some(format!(
                         "rust::{}::{} ({})",
-                        rust_symbol.info.path, child.name, rust_symbol.local_name
+                        rust_symbol.path, child.name, rust_symbol.local_name
                     )),
                     Some(format!("0_{}", child.name)),
                 );
@@ -225,7 +225,7 @@ pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustOriginSy
                     CompletionItemKind::FUNCTION,
                     Some(format!(
                         "rust::{}::{} (associated function)",
-                        rust_symbol.info.path, method.name
+                        rust_symbol.path, method.name
                     )),
                     Some(format!("0_{}", method.name)),
                 );
@@ -237,17 +237,17 @@ pub(super) fn rust_member_completions(line_prefix: &str, symbols: &[RustOriginSy
                     RustTraitAssoc::Function { name, .. } => (
                         name.as_str(),
                         CompletionItemKind::FUNCTION,
-                        format!("rust::{}::{} (trait function)", rust_symbol.info.path, name),
+                        format!("rust::{}::{} (trait function)", rust_symbol.path, name),
                     ),
                     RustTraitAssoc::TypeAlias { name } => (
                         name.as_str(),
                         CompletionItemKind::TYPE_PARAMETER,
-                        format!("rust::{}::{} (trait type alias)", rust_symbol.info.path, name),
+                        format!("rust::{}::{} (trait type alias)", rust_symbol.path, name),
                     ),
                     RustTraitAssoc::Constant { name, .. } => (
                         name.as_str(),
                         CompletionItemKind::CONSTANT,
-                        format!("rust::{}::{} (trait constant)", rust_symbol.info.path, name),
+                        format!("rust::{}::{} (trait constant)", rust_symbol.path, name),
                     ),
                 };
                 if !name.starts_with(partial) {
@@ -276,11 +276,13 @@ pub(super) fn specific_completion_items(
     line_prefix: &str,
     position: Position,
 ) -> Option<Vec<CompletionItem>> {
-    if let Some(items) = loaves::import_item_completions(line_prefix, &doc.loaves) {
-        return Some(items);
-    }
-    if let Some(items) = loaves::module_completions(line_prefix, &doc.loaves) {
-        return Some(items);
+    if let Some(loaves) = doc.loaves.as_deref() {
+        if let Some(items) = loaves::import_item_completions(line_prefix, loaves) {
+            return Some(items);
+        }
+        if let Some(items) = loaves::module_completions(line_prefix, loaves) {
+            return Some(items);
+        }
     }
     if let Some(items) = decorator_completions(line_prefix) {
         return Some(items);
@@ -551,7 +553,7 @@ pub(super) fn push_rust_binding_completions(
     seen: &mut HashSet<String>,
 ) {
     for symbol in &doc.rust_origin_symbols {
-        let (kind, detail) = if let Some(metadata) = &symbol.info.metadata {
+        let (kind, detail) = if let Some(metadata) = &symbol.metadata {
             let item_kind = rust_item_kind_label(&metadata.kind);
             (
                 match &metadata.kind {
@@ -563,12 +565,12 @@ pub(super) fn push_rust_binding_completions(
                     RustItemKind::Macro(_) => CompletionItemKind::FUNCTION,
                     RustItemKind::Unsupported { .. } => CompletionItemKind::REFERENCE,
                 },
-                format!("rust::{} ({item_kind})", symbol.info.path),
+                format!("rust::{} ({item_kind})", symbol.path),
             )
         } else {
             (
                 CompletionItemKind::REFERENCE,
-                format!("rust::{} (metadata unavailable)", symbol.info.path),
+                format!("rust::{} (metadata unavailable)", symbol.path),
             )
         };
         push_completion(

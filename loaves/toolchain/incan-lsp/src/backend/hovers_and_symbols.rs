@@ -1,73 +1,19 @@
 //! Rust origin symbols and diagnostics, document symbols, source hovers, and inactive-declaration notes.
 
 use super::{
-    BTreeSet, CheckedIdentityOccurrence, CompileError, Declaration, Diagnostic, DiagnosticPhase, DocumentState,
-    HashMap, Hover, HoverContents, MarkupContent, MarkupKind, Program, RelatedDeclarationSources, RustItemKind,
-    RustOriginSymbol, Span, Spanned, SymbolKind, Url, builtin_list_repeat_hover, c_binding_preview_at_offset,
-    checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail, classmethod_context_at_offset,
-    compile_error_to_diagnostic_with_phase_and_sources, decorators, embedded_dsl_ownership_at_offset,
-    embedded_dsl_ownership_hover_markdown, enum_completion_detail, find_decorator_at_position,
-    format_function_signature, format_partial_decl_signature, format_type, identifier_at_offset,
-    is_private_function_binding, keywords, loaves, registry_preview_at_offset, rust_hover, span_to_range, typechecker,
-    unchecked_lookup_hover,
+    BTreeSet, CheckedIdentityOccurrence, Declaration, DocumentState, HashMap, Hover, HoverContents, MarkupContent,
+    MarkupKind, PreviewKind, Program, RustBinding, RustItemKind, RustSymbol, Span, Spanned, SymbolKind,
+    builtin_list_repeat_hover, checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail,
+    classmethod_context_at_offset, decorators, embedded_dsl_ownership_at_offset, embedded_dsl_ownership_hover_markdown,
+    enum_completion_detail, find_decorator_at_position, format_function_signature, format_partial_decl_signature,
+    format_type, identifier_at_offset, keywords, loaves, preview_at, rust_hover, span_to_range, unchecked_lookup_hover,
 };
 
-/// Every checked symbol that a Rust import bound, with the origin the binding recorded, for the completion and hover
-/// surfaces that present Rust-backed names.
-pub(super) fn collect_rust_origin_symbols(checker: &typechecker::TypeChecker) -> Vec<RustOriginSymbol> {
-    checker
-        .symbols
-        .all_symbols()
-        .iter()
-        .filter_map(|sym| match &sym.kind {
-            incan_frontend::symbols::SymbolKind::RustItem(info) => Some(RustOriginSymbol {
-                local_name: sym.name.clone(),
-                span: sym.span,
-                info: info.clone(),
-            }),
-            _ => None,
-        })
-        .collect()
-}
-
 /// The first Rust import symbol whose span contains `offset`.
-pub(super) fn rust_symbol_at_offset(symbols: &[RustOriginSymbol], offset: usize) -> Option<&RustOriginSymbol> {
+pub(super) fn rust_symbol_at_offset(symbols: &[RustSymbol], offset: usize) -> Option<&RustSymbol> {
     symbols
         .iter()
-        .find(|sym| sym.span.start <= offset && offset < sym.span.end)
-}
-
-/// The first Rust import symbol whose span overlaps `span`, or contains its start when `span` is empty; diagnostics
-/// use it to add a Rust-origin note.
-pub(super) fn rust_symbol_for_span(symbols: &[RustOriginSymbol], span: Span) -> Option<&RustOriginSymbol> {
-    symbols.iter().find(|sym| {
-        let overlaps_start = sym.span.start <= span.start && span.start < sym.span.end;
-        let overlaps_reverse = span.start <= sym.span.start && sym.span.start < span.end;
-        overlaps_start || overlaps_reverse
-    })
-}
-
-/// Convert one compiler diagnostic to LSP output while preserving the compiler phase and adding Rust-origin context
-/// when a Rust import symbol is responsible for the diagnostic span.
-pub(super) fn compile_error_to_diagnostic_with_rust_context(
-    error: &CompileError,
-    source: &str,
-    uri: &Url,
-    phase: DiagnosticPhase,
-    rust_symbols: &[RustOriginSymbol],
-    related_sources: &RelatedDeclarationSources,
-) -> Diagnostic {
-    let mut enriched = error.clone();
-    if let Some(sym) = rust_symbol_for_span(rust_symbols, error.span) {
-        let note = format!(
-            "Rust origin: `{}` resolves to `rust::{}`",
-            sym.local_name, sym.info.path
-        );
-        if !enriched.notes().iter().any(|n| n == &note) {
-            enriched = enriched.with_note(note);
-        }
-    }
-    compile_error_to_diagnostic_with_phase_and_sources(&enriched, source, uri, phase, related_sources)
+        .find(|symbol| symbol.span.start <= offset && offset < symbol.span.end)
 }
 
 /// Return the user-facing LSP label for one inspected Rust item category.
@@ -84,11 +30,11 @@ pub(super) fn rust_item_kind_label(kind: &RustItemKind) -> &'static str {
 }
 
 /// The hover wording for how a Rust name entered scope: a crate root, a rooted path or a `from` import.
-pub(super) fn rust_binding_kind_label(binding: incan_frontend::symbols::RustImportBindingKind) -> &'static str {
+pub(super) fn rust_binding_kind_label(binding: RustBinding) -> &'static str {
     match binding {
-        incan_frontend::symbols::RustImportBindingKind::CrateRoot => "crate root import",
-        incan_frontend::symbols::RustImportBindingKind::RootedPath => "path import",
-        incan_frontend::symbols::RustImportBindingKind::FromImport => "from-import binding",
+        RustBinding::CrateRoot => "crate root import",
+        RustBinding::RootedPath => "path import",
+        RustBinding::FromImport => "from-import binding",
     }
 }
 
@@ -169,14 +115,14 @@ pub(super) fn source_surface_hover(
             Some(ownership.span),
         ));
     }
-    if let Some(preview) = registry_preview_at_offset(&doc.registry_previews, offset) {
+    if let Some(preview) = preview_at(&doc.previews, PreviewKind::Registry, offset) {
         return Some(source_markdown_hover(
             &doc.source,
             preview.markdown.clone(),
-            Some(preview.registration_span),
+            Some(preview.span),
         ));
     }
-    if let Some(preview) = c_binding_preview_at_offset(&doc.c_binding_previews, offset) {
+    if let Some(preview) = preview_at(&doc.previews, PreviewKind::CBinding, offset) {
         return Some(source_markdown_hover(
             &doc.source,
             preview.markdown.clone(),
@@ -188,11 +134,11 @@ pub(super) fn source_surface_hover(
         let markdown = format!("```incan\n@{}\n```\n\n{}", info.canonical, info.description);
         return Some(source_markdown_hover(&doc.source, markdown, None));
     }
-    if let Some((markdown, span)) = loaves::import_item_hover(ast, &doc.source, offset, &doc.loaves) {
+    let loaves = doc.loaves.as_deref()?;
+    if let Some((markdown, span)) = loaves::import_item_hover(ast, &doc.source, offset, loaves) {
         return Some(source_markdown_hover(&doc.source, markdown, Some(span)));
     }
-    loaves::import_module_hover(ast, offset, &doc.loaves)
-        .map(|markdown| source_markdown_hover(&doc.source, markdown, None))
+    loaves::import_module_hover(ast, offset, loaves).map(|markdown| source_markdown_hover(&doc.source, markdown, None))
 }
 
 /// A locally rendered hover or the checked declaration to send through the authored overlay.
@@ -204,7 +150,6 @@ pub(super) enum ResolvedValueHover {
 /// Prefer checked Rust calls and imports, then contextual receivers and retained Incan identities. The source
 /// identifier is scanned once for the remaining immutable lookups; no declaration or document snapshot is needed.
 pub(super) fn resolved_value_hover(
-    uri: &Url,
     doc: &DocumentState,
     ast: &Program,
     offset: usize,
@@ -217,10 +162,10 @@ pub(super) fn resolved_value_hover(
         let mut markdown = format!(
             "```incan\n{}\n```\n\n*rust import* (`{}`)\n\n`rust::{}`",
             rust_symbol.local_name,
-            rust_binding_kind_label(rust_symbol.info.binding),
-            rust_symbol.info.path
+            rust_binding_kind_label(rust_symbol.binding),
+            rust_symbol.path
         );
-        if let Some(metadata) = &rust_symbol.info.metadata {
+        if let Some(metadata) = &rust_symbol.metadata {
             markdown.push_str(&format!(
                 "\n\nresolved kind: `{}`",
                 rust_item_kind_label(&metadata.kind)
@@ -257,8 +202,8 @@ pub(super) fn resolved_value_hover(
             Some(*span),
         )));
     }
-    if let Some(occurrence) = checked_identity_at_offset(uri, ast, &doc.source, &doc.checked_identities, offset) {
-        return Some(if is_private_function_binding(uri, doc, ast, &occurrence) {
+    if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
+        return Some(if occurrence.private_function {
             ResolvedValueHover::PrivateFunction(occurrence)
         } else {
             ResolvedValueHover::Ready(checked_identity_hover(&doc.source, &occurrence, None))

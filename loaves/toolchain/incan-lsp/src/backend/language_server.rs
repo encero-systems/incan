@@ -9,22 +9,22 @@ use super::{
     DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
     EMIT_CONTRACT_MODEL_COMMAND, ExecuteCommandOptions, ExecuteCommandParams, GotoDefinitionParams,
     GotoDefinitionResponse, HashSet, Hover, HoverParams, HoverProviderCapability, IncanLanguageServer,
-    InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, Program,
-    ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
-    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
-    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url, api_metadata_preview_at_offset,
-    c_binding_preview_at_offset, call_site_type_args, checked_identity_at_offset, checked_identity_hover,
-    collect_import_aliases, declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
+    InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, PreviewKind,
+    Program, ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions,
+    SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities,
+    ServerCapabilities, ServerInfo, SignatureHelp, SignatureHelpOptions, SignatureHelpParams,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url,
+    call_site_type_args, checked_identity_at_offset, checked_identity_hover, collect_import_aliases,
+    declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
     embedded_dsl_ownership_at_offset, emit_contract_model_command_payload, engine_overlay,
     find_pub_library_import_span, format_type, graph_navigation, identifier_at_offset,
     inactive_declaration_note_at_offset, json, line_text_before_cursor, local_signature_help_at_offset,
     lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl, parse_emit_contract_model_command_args,
-    path_from_lsp_uri_or_path, position_to_offset, push_builtin_completions, push_completion,
-    push_contextual_completions, push_document_completions, push_rust_binding_completions, registry_preview_at_offset,
-    resolved_value_hover, scoped_symbol_at_offset, scoped_symbol_hover_markdown, semantic_tokens,
-    source_markdown_hover, source_security_code_actions, source_surface_hover, span_to_range,
-    specific_completion_items, trust_code_action,
+    path_from_lsp_uri_or_path, position_to_offset, preview_at, push_builtin_completions, push_completion,
+    push_contextual_completions, push_document_completions, push_rust_binding_completions, resolved_value_hover,
+    scoped_symbol_at_offset, scoped_symbol_hover_markdown, semantic_tokens, source_markdown_hover,
+    source_security_code_actions, source_surface_hover, span_to_range, specific_completion_items, trust_code_action,
+    trust_entries_from_stop,
 };
 
 #[tower_lsp::async_trait]
@@ -149,8 +149,18 @@ impl LanguageServer for IncanLanguageServer {
         };
         let mut actions =
             source_security_code_actions(&params.text_document.uri, &document.source, &params.context.diagnostics);
-        if params.context.diagnostics.iter().any(diagnostic_is_not_trusted) {
-            actions.extend(document.trust_entries.iter().map(trust_code_action));
+        // A trust stop names the exact entries Oven would accept in its message; the editor offers those and no others.
+        for diagnostic in params
+            .context
+            .diagnostics
+            .iter()
+            .filter(|diagnostic| diagnostic_is_not_trusted(diagnostic))
+        {
+            actions.extend(
+                trust_entries_from_stop(&diagnostic.message)
+                    .iter()
+                    .map(trust_code_action),
+            );
         }
         if actions.is_empty() {
             Ok(None)
@@ -236,7 +246,7 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(Some(hover));
             }
 
-            if let Some(hover) = resolved_value_hover(uri, doc, ast, offset, &aliases) {
+            if let Some(hover) = resolved_value_hover(doc, ast, offset, &aliases) {
                 let hover = match hover {
                     ResolvedValueHover::Ready(hover) => Some(hover),
                     ResolvedValueHover::PrivateFunction(occurrence) => {
@@ -263,7 +273,7 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(Some(hover));
             }
 
-            if let Some(preview) = api_metadata_preview_at_offset(&doc.api_metadata_previews, offset) {
+            if let Some(preview) = preview_at(&doc.previews, PreviewKind::Api, offset) {
                 return Ok(Some(source_markdown_hover(
                     &doc.source,
                     preview.markdown.clone(),
@@ -430,22 +440,21 @@ impl LanguageServer for IncanLanguageServer {
         if embedded_dsl_ownership_at_offset(ast, offset).is_some() {
             return Ok(None);
         }
-        if let Some(preview) = registry_preview_at_offset(&doc.registry_previews, offset) {
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri: uri.clone(),
-                range: span_to_range(&doc.source, preview.subject_span.start, preview.subject_span.end),
-            })));
-        }
-        if let Some(preview) = c_binding_preview_at_offset(&doc.c_binding_previews, offset)
-            && preview.span != preview.declaration_span
+        if let Some(target) =
+            preview_at(&doc.previews, PreviewKind::Registry, offset).and_then(|preview| preview.target)
         {
             return Ok(Some(GotoDefinitionResponse::Scalar(Location {
                 uri: uri.clone(),
-                range: span_to_range(
-                    &doc.source,
-                    preview.declaration_span.start,
-                    preview.declaration_span.end,
-                ),
+                range: span_to_range(&doc.source, target.start, target.end),
+            })));
+        }
+        if let Some(preview) = preview_at(&doc.previews, PreviewKind::CBinding, offset)
+            && let Some(target) = preview.target
+            && preview.span != target
+        {
+            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                uri: uri.clone(),
+                range: span_to_range(&doc.source, target.start, target.end),
             })));
         }
 
@@ -460,7 +469,7 @@ impl LanguageServer for IncanLanguageServer {
             })));
         }
 
-        if let Some(occurrence) = checked_identity_at_offset(uri, ast, &doc.source, &doc.checked_identities, offset) {
+        if let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) {
             if doc
                 .graph_navigation
                 .as_ref()
@@ -470,9 +479,11 @@ impl LanguageServer for IncanLanguageServer {
                 return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
             // Published dependencies without a live declaration record retain their checked manifest locations.
-            if let Some(location) =
-                definition_location_for_identity(&occurrence.identity, &doc.checked_identities.declaration_sources)
-            {
+            if let Some(location) = definition_location_for_identity(
+                &occurrence.identity,
+                &doc.checked_identities.declaration_sources,
+                &docs,
+            ) {
                 return Ok(Some(GotoDefinitionResponse::Scalar(location)));
             }
         }
@@ -494,8 +505,7 @@ impl LanguageServer for IncanLanguageServer {
         let Some(offset) = position_to_offset(&doc.source, position) else {
             return Ok(None);
         };
-        let Some(occurrence) = checked_identity_at_offset(uri, ast, &doc.source, &doc.checked_identities, offset)
-        else {
+        let Some(occurrence) = checked_identity_at_offset(&doc.source, &doc.checked_identities, offset) else {
             return Ok(None);
         };
         Ok(graph_navigation::references(

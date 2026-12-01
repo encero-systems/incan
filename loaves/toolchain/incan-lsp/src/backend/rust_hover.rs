@@ -11,13 +11,16 @@ use super::{DocumentState, identifier_at_offset, span_to_range};
 /// calls return no hover; there is no spelling-based fallback that could confuse a shadowing local with an import.
 pub(super) fn checked_call_hover(document: &DocumentState, offset: usize) -> Option<Hover> {
     let (name, token) = identifier_at_offset(&document.source, offset)?;
-    let calls = &document.checked_identities.type_info.rust.checked_calls;
-    let (&span, call) = calls
+    let call = document
+        .checked_identities
+        .rust_calls
         .iter()
-        .filter(|(span, call)| {
+        .filter(|call| {
+            let span = call.span;
             span.expansion == token.expansion && span.start == token.start && token.end < span.end && !call.has_receiver
         })
-        .min_by_key(|(span, _)| span.end)?;
+        .min_by_key(|call| call.span.end)?;
+    let span = call.span;
     let tail = document.source.get(token.end..span.end)?.trim_start();
     if !tail.starts_with('(') && !tail.starts_with('[') {
         return None;
