@@ -129,7 +129,7 @@ pub(crate) fn typecheck_modules(
                 .map(|admitted| (index, modules[index].file_path.as_path(), admitted.interface()))
         })
         .collect::<Vec<_>>();
-    for (index, interface) in restore_dependency_interfaces(&selected).map_err(typecheck_failure)? {
+    for (index, interface) in restore_dependency_interfaces(&selected, loaves).map_err(typecheck_failure)? {
         products.dependency_interfaces[index] = Some(interface);
     }
     for (((idx, module), namespace), dep_indexes) in modules
@@ -802,21 +802,29 @@ type SelectedNamespace<'a> = (
 );
 type InstalledNamespace = (usize, Arc<ModuleDependencyInterface>);
 
-/// Materialize only the sealed namespaces a checked module reads. Disjoint immutable interfaces can be
-/// decoded independently. The requesting checker still installs their tables in source dependency order.
-fn restore_dependency_interfaces(selected: &[SelectedNamespace<'_>]) -> Result<Vec<InstalledNamespace>, String> {
+/// Materialize only the sealed namespaces a checked module reads, admitting the compiled types they name under the
+/// provider instances `loaves` selects. Disjoint immutable interfaces can be decoded independently. The requesting
+/// checker still installs their tables in source dependency order.
+fn restore_dependency_interfaces(
+    selected: &[SelectedNamespace<'_>],
+    loaves: &LoafIndex,
+) -> Result<Vec<InstalledNamespace>, String> {
     /// Decode one contiguous batch in dependency order and retain its original module indexes.
-    fn restore(batch: &[SelectedNamespace<'_>], parent: &tracing::Span) -> Result<Vec<InstalledNamespace>, String> {
+    fn restore(
+        batch: &[SelectedNamespace<'_>],
+        parent: &tracing::Span,
+        loaves: &LoafIndex,
+    ) -> Result<Vec<InstalledNamespace>, String> {
         batch.iter().map(|&(index, path, interface)| {
             let _install = tracing::trace_span!(target: "incan::invocation", parent: parent, "incan_driver::restore_dependency_interface", module = %path.display()).entered();
-            Ok((index, interface.installable()?))
+            Ok((index, interface.installable()?.rebound_to(loaves)))
         }).collect()
     }
 
     const MAX_WORKERS: usize = 4;
     let parent = tracing::Span::current();
     if selected.len() < MAX_WORKERS * 2 {
-        return restore(selected, &parent);
+        return restore(selected, &parent, loaves);
     }
     let available = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     let jobs = std::env::var("INCAN_JOBS")
@@ -825,7 +833,7 @@ fn restore_dependency_interfaces(selected: &[SelectedNamespace<'_>]) -> Result<V
         .unwrap_or(MAX_WORKERS);
     let workers = available.min(jobs).clamp(1, MAX_WORKERS);
     if workers == 1 {
-        return restore(selected, &parent);
+        return restore(selected, &parent, loaves);
     }
     let dispatch = tracing::dispatcher::get_default(Clone::clone);
     std::thread::scope(|scope| {
@@ -837,7 +845,7 @@ fn restore_dependency_interfaces(selected: &[SelectedNamespace<'_>]) -> Result<V
                 .name(format!("incan-namespace-{}", batch[0].0))
                 .stack_size(incan_frontend::compiler_stack::compiler_stack_bytes())
                 .spawn_scoped(scope, move || {
-                    tracing::dispatcher::with_default(dispatch, || restore(batch, parent))
+                    tracing::dispatcher::with_default(dispatch, || restore(batch, parent, loaves))
                 })
                 .map_err(|error| format!("could not start dependency interface worker: {error}"))?;
             tasks.push(task);
