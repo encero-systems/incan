@@ -539,33 +539,6 @@ pub def counts_json(counts: Counts) -> JsonValue:
     )
 
 
-pub def release_receipt(
-    source_sha: str,
-    host: str,
-    outcome: str,
-    phase: str,
-    exit_code: int,
-    elapsed_seconds: int,
-    tree_bytes: JsonValue,
-    artifacts: Dict[str, JsonValue],
-    compiler_build: str,
-    contracts: JsonValue,
-    oven_tests: JsonValue,
-    baseline_parity: JsonValue,
-    reference: JsonValue = JsonValue.null(),
-) -> JsonValue:
-    """Build the stable `incan.release-rehearsal/1` receipt without reading process or filesystem state."""
-    return JsonValue.object(
-        {"schema": JsonValue.string("incan.release-rehearsal/1"), "source_sha": JsonValue.string(source_sha), "host": JsonValue.string(
-            host,
-        ), "outcome": JsonValue.string(outcome), "phase": JsonValue.string(phase), "exit_code": JsonValue.int(exit_code), "elapsed_seconds": JsonValue.int(
-            elapsed_seconds,
-        ), "tree_bytes": tree_bytes, "sha256": JsonValue.object(artifacts), "compiler_build": JsonValue.string(
-            compiler_build,
-        ), "contracts": contracts, "oven_tests": oven_tests, "baseline_parity": baseline_parity, "reference": reference},
-    )
-
-
 pub def digest(path: Path) -> Result[str, str]:
     """Return a file's lowercase SHA-256 digest; a file that cannot be read is named in the refusal."""
     return Ok(hexlify(file_digest(path, "sha256").map_err((error) => f"cannot digest {path.0}: {error.message()}")?))
