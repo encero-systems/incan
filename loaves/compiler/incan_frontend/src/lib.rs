@@ -12,7 +12,9 @@
 //! - `semantics_registry`: the surface-semantics packs both the frontend and the backend consult
 
 // Syntax components are provided by the shared incan_syntax crate.
-pub use incan_syntax::{ast, ast_walk, compiler_stack, diagnostics, editor_document, lexer, parser, source_security};
+pub use incan_syntax::{
+    ast, ast_walk, compiler_stack, diagnostics, editor_document, editor_loaves, lexer, parser, source_security,
+};
 pub use parsed_module::ParsedModule;
 
 // Compiler-specific pieces remain local.

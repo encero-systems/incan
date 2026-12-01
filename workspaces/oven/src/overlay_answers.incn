@@ -28,6 +28,7 @@ from files import json_text, parse_json
 from graph_inspection import GraphOptions, prepare_inspection
 from home_views import selected_home_view
 from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits
+from overlay_loaves import loaf_index
 from overlay_hover import overlay_hover
 from overlay_request import OverlayRequest, parse_served
 from store_path_conversion import snapshot
@@ -36,6 +37,8 @@ from store_path_conversion import snapshot
 const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/2"
 # The schema of the document an overlay hover answers with.
 const OVERLAY_HOVER_SCHEMA: str = "incan.overlay-hover/1"
+# The schema of the document a Loaf index request answers with.
+const OVERLAY_LOAVES_SCHEMA: str = "incan.overlay-loaves/1"
 
 
 pub def execute_overlay(request: OverlayRequest) -> Result[str, str]:
@@ -148,6 +151,8 @@ def answer_overlay(
     # A navigation ask reads the overlay's export, as `incan graph` would, and submits nothing to the engine.
     if let Some(ask) = request.graph:
         return graph_answer(editor, overlay.joinpath(document), ask, overlay, program, request)
+    if request.loaves:
+        return loaves_answer(editor, overlay.joinpath(document), request)
     # 2. The editor view starts from the records every build reads, and nothing it publishes reaches them.
     if store_result(snapshot(store, editor))?.index == "":
         fork_project_view(store, HOME_VIEW, editor)?
@@ -202,6 +207,14 @@ def graph_answer(
     answer = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
         editor,
     ), "hits": JsonValue.array(hits)}
+    return json_text(JsonValue.object(answer))
+
+
+def loaves_answer(editor: str, root: Path, request: OverlayRequest) -> Result[str, str]:
+    """Answer a Loaf index request with the index of the program the overlay's document belongs to."""
+    answer = {"schema": JsonValue.string(OVERLAY_LOAVES_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
+        editor,
+    ), "loaves": loaf_index(root, request.profile)?}
     return json_text(JsonValue.object(answer))
 
 

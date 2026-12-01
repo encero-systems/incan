@@ -1,0 +1,38 @@
+"""
+The editor's Loaf index of a program: the public modules and members of every Loaf its compilation reaches, read by
+the compiler from their artifacts (`incan.editor-loaves/1`). The editor asks once per program, and again when a
+document it receives names another digest.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from features import FeatureRequest
+from files import read_json
+from intake import ManifestReader
+from unit import describe
+from unit_compiler import crate_name, run_compiler, write_unit
+from unit_rust import prepare_native, toolchain_for
+
+
+pub def loaf_index(document: Path, profile: str) -> Result[JsonValue, str]:
+    """
+    The Loaf index of the program a document belongs to.
+
+    1. Describe the document's unit and prepare its Loaves unattended, as an editor check does; a missing trust stops.
+    2. Ask the compiler for the index of the prepared unit.
+    """
+    # 1. Preparation never asks the author anything here; a stop is the answer.
+    unit = describe(document, profile, FeatureRequest(), ManifestReader())?
+    toolchain = toolchain_for(unit)?
+    if not toolchain.editor_document:
+        return Err("the selected toolchain answers no editor Loaf index")
+    ready = prepare_native(unit, toolchain, true)?
+    if ready.trust_stop != "":
+        return Err(ready.trust_stop)
+    # 2. The compiler writes the index beside the unit description it read.
+    description = write_unit(ready, crate_name(ready), typed=toolchain.unit_descriptor_crumb)?
+    output = Path(f"{description.0}.editor-loaves.json")
+    code = run_compiler(toolchain, ["--editor-loaves", description.0, output.0])?
+    if code != 0:
+        return Err(f"{document.0}: the compiler could not read the program's Loaves (exit {code})")
+    return read_json(output)

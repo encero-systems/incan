@@ -3,6 +3,7 @@
 //! editor shows these rather than checking the document itself.
 
 pub mod api_markdown;
+pub mod editor_loaves;
 pub mod occurrences;
 pub mod previews;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub fn editor_document(module: &ParsedModule, checker: &TypeChecker) -> EditorDo
         active_features: Vec::new(),
         parse_context: ParseContext::default(),
         sources: Vec::new(),
+        loaves_digest: String::new(),
         occurrences: occurrences::occurrences(module, type_info),
         values: values(checker),
         consts,

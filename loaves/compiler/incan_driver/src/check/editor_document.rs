@@ -3,11 +3,15 @@
 
 use std::path::{Path, PathBuf};
 
+use incan_frontend::checked_document::editor_loaves::{editor_loaves as loaf_index, loaves_digest};
 use incan_frontend::editor_document::{DeclarationSource, EditorDocument, ParseContext};
+use incan_frontend::editor_loaves::EditorLoaves;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_semantics_core::SymbolOrigin;
 
+use crate::error::{CliError, CliResult};
 use crate::session::CompilationSession;
+use crate::unit::UnitDescription;
 
 /// Complete a captured document from the session that checked it. `failed` says the module's own check reported an
 /// error, so the document is the authored one.
@@ -31,7 +35,19 @@ pub(super) fn complete(
             .collect(),
     };
     document.sources = declaration_sources(session, modules);
+    document.loaves_digest = loaves_digest(session.loaves());
     if failed { document.into_authored() } else { document }
+}
+
+/// The editor's Loaf index of a unit: every Loaf its compilation reaches, with the digest its editor documents name.
+pub fn editor_loaves(unit: &UnitDescription) -> CliResult<EditorLoaves> {
+    let session = CompilationSession::new(unit)?;
+    let loaves = loaf_index(session.loaves());
+    session
+        .loaves()
+        .validate_demands()
+        .map_err(|error| CliError::failure(error.to_string()))?;
+    Ok(loaves)
 }
 
 /// The files identities point into, named as the check's diagnostics name files: every collected module, and every
