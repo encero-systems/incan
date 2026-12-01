@@ -21,8 +21,8 @@ def records() -> Result[list[JsonValue], str]:
     The export of a two-module program: `helper` declared in `provider`, `main` in `main` calling and naming it, and a
     reference recovered from a unit that failed checking.
     """
-    helper = "{\"record\": \"declaration\", \"id\": \"d.helper\", \"name\": \"helper\", \"kind\": \"function\", \"signature\": \"def helper() -> int\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("provider.incn", 0, 40) + "}"
-    main = "{\"record\": \"declaration\", \"id\": \"d.main\", \"name\": \"main\", \"kind\": \"function\", \"degraded\": false, \"canonical_identity\": null, \"span\": " + span("main.incn", 30, 80) + "}"
+    helper = "{\"record\": \"declaration\", \"id\": \"d.helper\", \"name\": \"helper\", \"kind\": \"function\", \"signature\": \"def helper() -> int\", \"visibility\": \"public\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("provider.incn", 0, 40) + "}"
+    main = "{\"record\": \"declaration\", \"id\": \"d.main\", \"name\": \"main\", \"kind\": \"function\", \"visibility\": \"private\", \"degraded\": false, \"canonical_identity\": null, \"span\": " + span("main.incn", 30, 80) + "}"
     named = "{\"record\": \"reference\", \"id\": \"r.1\", \"name\": \"helper\", \"degraded\": false, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 60, 66) + "}"
     recovered = "{\"record\": \"reference\", \"id\": \"r.2\", \"name\": \"helper\", \"degraded\": true, \"canonical_identity\": " + EXPORTED_HELPER + ", \"span\": " + span("main.incn", 70, 76) + "}"
     called = "{\"record\": \"call\", \"id\": \"c.1\", \"owner_id\": \"d.main\", \"target_id\": \"d.helper\", \"degraded\": false, \"span\": " + span("main.incn", 60, 68) + "}"
@@ -71,4 +71,22 @@ pub def test_item_asks_answer_callers_and_callees_with_their_call_ranges() -> Re
     assert "d.helper" in outgoing and "def helper() -> int" in outgoing, outgoing
     assert answered("{\"query\": \"incoming\", \"item\": \"d.gone\"}")? == "[]"
     assert graph_ask(parse_json("{\"query\": \"rename\", \"item\": \"d.main\"}")?).is_err(), "an unknown ask was read"
+    return Ok(None)
+
+
+pub def test_impact_counts_checked_references_callers_and_their_files() -> Result[None, str]:
+    """An impact ask counts checked references, distinct callers and the files they are in, never recovered facts."""
+    impact = answered("{\"query\": \"impact\", \"identity\": " + HELPER + ", \"cached_only\": true}")?
+    assert "\"references\":1" in impact.replace(" ", ""), impact
+    assert "\"callers\":1" in impact.replace(" ", "") and "\"modules\":1" in impact.replace(" ", ""), impact
+    ask = graph_ask(parse_json("{\"query\": \"impact\", \"identity\": " + HELPER + ", \"cached_only\": true}")?)?
+    assert ask.cached_only
+    return Ok(None)
+
+
+pub def test_a_named_ask_answers_public_project_declarations_with_their_module() -> Result[None, str]:
+    """A named ask answers the public declarations of that name with the module an import names; a private one none."""
+    helper = answered("{\"query\": \"named\", \"name\": \"helper\"}")?
+    assert "\"module\"" in helper and "provider" in helper and "/program/provider.incn" in helper, helper
+    assert answered("{\"query\": \"named\", \"name\": \"main\"}")? == "[]"
     return Ok(None)

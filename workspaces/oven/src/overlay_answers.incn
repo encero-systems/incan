@@ -204,7 +204,15 @@ def graph_answer(
 ) -> Result[str, str]:
     """Answer a navigation ask from the export of the overlay's document: the records `incan graph` answers from."""
     selected = GraphOptions(path=root.0, profile=request.profile, format="jsonl", allow_errors=true)
-    exported = prepare_inspection(selected)?.respond()?
+    prepared = prepare_inspection(selected)?
+    # A cached-only ask never starts an export: without a page that answers it, it is pending.
+    if ask.cached_only and prepared.page.is_none():
+        none: list[JsonValue] = []
+        pending = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
+            editor,
+        ), "hits": JsonValue.array(none), "pending": JsonValue.bool(true)}
+        return json_text(JsonValue.object(pending))
+    exported = prepared.respond()?
     mut records: list[JsonValue] = []
     for line in exported.split("\n"):
         if line.strip() != "":

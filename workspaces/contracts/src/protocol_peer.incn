@@ -48,6 +48,8 @@ pub class Peer:
     output: Rc[RefCell[UnixStream]]
     child: Rc[RefCell[Child]]
     framing: str = "lsp"
+    # The messages the server asked the editor to show, in order.
+    shown: list[str] = []
 
     @staticmethod
     pub def start(
@@ -128,6 +130,10 @@ pub class Peer:
                 None => pass
         return Err(f"protocol response did not arrive within {MAX_RESPONSE_MESSAGES} messages")
 
+    pub def shown_messages(self) -> list[str]:
+        """The messages the server asked the editor to show so far, in order, whatever the peer was waiting for."""
+        return self.shown
+
     pub def diagnostics(mut self, uri: str, version: int) -> Result[None, str]:
         """Wait for the LSP's completed checking pass before asking navigation questions."""
         for diagnostic in self.diagnostic_items(uri, Some(version))?:
@@ -186,6 +192,17 @@ pub class Peer:
         return string_of(document)
 
     def receive(mut self) -> Result[JsonValue, str]:
+        """
+        Read one frame and keep any message the server asks the editor to show, whichever reply the caller waits for: a
+        server can write a notification after the response it sent while answering.
+        """
+        frame = self.read_frame()?
+        if string(frame, "method") == "window/showMessage":
+            if let Some(shown) = frame.get("params"):
+                self.shown.append(string(shown, "message"))
+        return Ok(frame)
+
+    def read_frame(mut self) -> Result[JsonValue, str]:
         """Read one frame: a JSONL line, or an LSP header byte by byte and then exactly its `Content-Length` payload."""
         if self.framing == "jsonl":
             return self.receive_line()

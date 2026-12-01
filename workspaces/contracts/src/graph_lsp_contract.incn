@@ -215,6 +215,17 @@ def observe_editor(
     stale = peer.request(8, "callHierarchy/incomingCalls", JsonValue.object({"item": prepared[0]}))?
     if not stale.is_null():
         return Err("LSP reused a hierarchy item from an earlier live snapshot")
+    # The server may write that answer before the warning it sent while answering. Asking again is answered only after
+    # the warning was written, and is not warned about twice.
+    again = peer.request(11, "callHierarchy/incomingCalls", JsonValue.object({"item": prepared[0]}))?
+    if not again.is_null():
+        return Err("LSP reused a hierarchy item from an earlier live snapshot")
+    mut warned = false
+    for message in peer.shown_messages():
+        if "older buffer" in message:
+            warned = true
+    if not warned:
+        return Err("LSP dropped a stale hierarchy item without telling the editor")
     mut invalid = revised + f"\n# Overlay for {project.0}\n"
     invalid += "def overlay_wrong_type() -> int:\n    return \"wrong\"\n"
     peer.change_document(uri, 3, invalid)?
