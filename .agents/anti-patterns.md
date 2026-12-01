@@ -16,7 +16,7 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | RS2 | `.expect()` spelled `unwrap_or_else(\|…\| panic!(…))` | 11 | 0 | 0 |
 | RS3 | `panic!` control flow (tests and production) | 284 | 0 | 7 |
 | RS4 | Wildcard `use …::*;` | 644 | 0 | 0 |
-| RS5 | `&String`, `&Vec<T>`, `&Box<T>` parameters | 6 | 0 | 79 |
+| RS5 | `&String`, `&Vec<T>`, `&Box<T>` parameters | 6 | 0 | 80 |
 | RS6 | Numeric `as` casts | 290 | 0 | 9 |
 | RS7 | `pub fn … -> Result<_, String>` | 32 | 0 | 399 |
 | RS8 | `Rc<RefCell<_>>` | 0 | 0 | 0 |
@@ -82,7 +82,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `AGENTS.md`, "Rust Anti-Patterns to Avoid".
 - Search: `rg -n -P '\w+: &(String\b|Vec<|Box<)' -g '*.rs' -g '!**/fixtures/**'`
-- Review: all 79. Real: none. Not real: 69 operations of `incan_native_runtime`, whose signatures the rustc driver checks against the lowering's call sites; the 5 `internal_models_native` row readers (`decode_rows`, `admit_rows`, `admit_rows_view`, `read_wire`, `admit_wire`), whose `&Vec<Description>` is the call that the dev.10 compiler's lowering emits when a release builds the standard library; the primitives `frozen_list_contains_text` and `frozen_set_contains_text`, which the lowering calls with `&String`; and 3 in `incan_frontend`: a closure whose type an iterator bound fixes, `open_type_params`, whose `&String` feeds `std::slice::from_ref`, and `open_inline_executable_owner`, which forwards to an Incan-lowered `&Vec<u8>`.
+- Review: all 80. Real: none. Not real: 70 operations of `incan_native_runtime`, whose signatures the rustc driver checks against the lowering's call sites; the 5 `internal_models_native` row readers (`decode_rows`, `admit_rows`, `admit_rows_view`, `read_wire`, `admit_wire`), whose `&Vec<Description>` is the call that the dev.10 compiler's lowering emits when a release builds the standard library; the primitives `frozen_list_contains_text` and `frozen_set_contains_text`, which the lowering calls with `&String`; and 3 in `incan_frontend`: a closure whose type an iterator bound fixes, `open_type_params`, whose `&String` feeds `std::slice::from_ref`, and `open_inline_executable_owner`, which forwards to an Incan-lowered `&Vec<u8>`.
 - Fix: Mechanical where the signature is the crate's own; no behavior change. Read-only `list[T]` parameters lower to slices, so the row readers can take slices once a compiler that lowers them that way builds the standard library.
 - `&mut String` and `&mut Vec<T>` are not matched: a callee that pushes needs them.
 

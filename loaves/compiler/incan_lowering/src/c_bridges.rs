@@ -709,7 +709,7 @@ fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &
     let result = PlanType::List(leaf, depth);
     list_call(
         builder,
-        "slice_list",
+        "slice_list_view",
         element,
         parameters,
         result,

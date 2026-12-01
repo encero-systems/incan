@@ -568,7 +568,7 @@ fn read_list_slice(
     operands.extend(bounds);
     list_call(
         builder,
-        "slice_list",
+        "slice_list_view",
         element.clone(),
         vec![
             PlanType::SliceRef(vec![element]),
@@ -686,7 +686,7 @@ fn element_field_is_owned(builder: &Builder, field: &Place) -> bool {
     ty == PlanType::String || is_owned_list(&ty) || is_nominal_type(&ty) || is_owned_collection(&ty)
 }
 
-/// Pass a written slice bound or step as a present int component, presence flag first as `slice_list` takes it.
+/// Pass a written slice bound or step as a present int component, presence flag first as `slice_list_view` takes it.
 fn slice_bound(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Vec<Operand>, String> {
     let operand = scalar_operand(builder, value, span)?;
     if value_type(builder, &operand)? != PlanType::Int {

@@ -516,7 +516,7 @@ def measure(data: bytes) -> int:
     assert!(!function(&plans, "forward")?.contains("AsRef"));
     // Each slice reads the lent view where it lies; copying the whole input per slice made a loop of slices quadratic.
     let windows = function(&plans, "windows")?;
-    assert!(windows.contains("slice_list"), "{windows}");
+    assert!(windows.contains("slice_list_view"), "{windows}");
     assert!(!windows.contains("clone_list"), "{windows}");
     for name in ["keep", "copied", "packed"] {
         let plan = function(&plans, name)?;
