@@ -19,7 +19,9 @@ from dependency_plans import (
     short_name_matches,
 )
 from files import read, write
+from git_sources import GitRequest
 from intake import ManifestReader
+from manifest_intent import parse_document
 from project_lock import LockCommand, lock_project, locked_report, root_project
 from rust_registry import read_registry_units
 from toolchain import load_toolchain
@@ -100,7 +102,8 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
     List the root project's dependencies, or change its `loaf.toml` as planned and lock it; return the lines to print.
 
     1. Find the root project and its manifest's text; a list reads nothing else.
-    2. Plan the change; an unchanged manifest is reported and neither written nor locked.
+    2. Plan the change; an unchanged manifest is reported and neither written nor locked, unless `oven update` moves
+       a Git revision, which changes only the lock.
     3. Write it and lock; a failed lock restores the manifest's exact text and refuses with the lock's reason.
     """
     # 1. The root project at or above PATH.
@@ -112,16 +115,52 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
             if request.verb == DependencyVerb.List:
                 return listed_dependencies(original, manifest.0)
             # 2. Only a changed text is written.
-            planned = planned_change(request, original, manifest.0)?
-            if planned.text == original:
+            mut planned = ManifestChange(text=original, report=[])
+            mut moving: list[str] = []
+            if request.verb == DependencyVerb.Update:
+                update = update_plan(request.name, original, manifest.0)?
+                planned = update[0]
+                moving = update[1]
+            else:
+                planned = planned_change(request, original, manifest.0)?
+            if planned.text == original and len(moving) == 0:
                 return Ok(planned.report)
             # 3. The lock decides; a refused lock leaves the manifest as it was.
-            write(manifest, planned.text)?
-            match lock_project(LockCommand(path=root.0)):
+            if planned.text != original:
+                write(manifest, planned.text)?
+            match lock_project(LockCommand(path=root.0, moving=moving)):
                 Ok(locked) => return Ok(planned.report + locked_report(locked))
                 Err(reason) =>
                     write(manifest, original)?
                     return Err(f"{reason}\n{manifest.0} is unchanged")
+
+
+def update_plan(name: str, original: str, manifest: str) -> Result[tuple[ManifestChange, list[str]], str]:
+    """
+    `oven update [NAME]`: a NAME that is a Git dependency moves that dependency's revision alone, which resolves again
+    instead of keeping its lock pin (RFC 117); any other NAME raises that registry requirement. Without a NAME every
+    registry requirement is raised and every Git revision moves.
+    """
+    revisions = git_revisions(original, manifest)?
+    if name in revisions:
+        request = revisions[name]
+        return Ok((ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"]), [request.key()]))
+    planned = planned_change(DependencyRequest(verb=DependencyVerb.Update, name=name), original, manifest)?
+    if name != "":
+        return Ok((planned, []))
+    moved = [f"{alias}: {revisions[alias].spelled()} resolved again" for alias in sorted([key for key in revisions.keys()])]
+    report = planned.report + moved
+    return Ok((ManifestChange(text=planned.text, report=report), [request.key() for request in revisions.values()]))
+
+
+def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:
+    """The root manifest's Git dependencies, by alias, as the revisions they name."""
+    document = parse_document(original.encode("utf-8"), manifest).map_err((error) => error.message())?
+    mut revisions: Dict[str, GitRequest] = {}
+    for dependency in document.intent.dependencies:
+        if let Some(request) = dependency.git:
+            revisions[dependency.alias] = request
+    return Ok(revisions)
 
 
 def planned_change(request: DependencyRequest, original: str, manifest: str) -> Result[ManifestChange, str]:
