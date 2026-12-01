@@ -105,7 +105,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --editor-loaves UNIT OUTPUT | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -114,7 +114,7 @@ const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT 
 /// settled dependency closure (`--dependencies`), or write the ABI cache of Rust crates (`--rust-abi`), format source
 /// with the unit's vocabulary (`--fmt`), discover authored files (`--source-files`), explain a stable diagnostic
 /// (`--explain`), or export and read checked graphs (`--codegraph`, `--read-codegraph`, `--read-codegraph-origins`,
-/// `--rust-codegraph` and `--rust-compile-codegraph`).
+/// `--rust-codegraph` and `--rust-compile-codegraph`), or write the editor's Loaf index (`--editor-loaves`).
 ///
 /// The shared opt-in invocation sink is initialized before dispatch; disabled tracing uses the ordinary logging filter.
 /// A command that fails prints its error as [`report`] does and exits with that status.
@@ -199,9 +199,22 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
         Some("--rust-abi") => rust_abi(&args[1..]),
         Some("--rust-imports") => rust_imports::export(&args[1..]),
         Some("--emit-model") => model_emit::emit(&args[1..]),
+        Some("--editor-loaves") => editor_loaves(&args[1..]),
         Some("--identity") => verify_sysroot(&args[1..]),
         _ => Err(USAGE.into()),
     }
+}
+
+/// Write the editor's Loaf index of a unit (`incan.editor-loaves/1`) to OUTPUT: every Loaf its compilation reaches,
+/// with the public modules and members its imports complete and hover.
+fn editor_loaves(arguments: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let [unit, output] = arguments else {
+        return Err(USAGE.into());
+    };
+    let unit = UnitDescription::read(Path::new(unit)).map_err(|error| error.message)?;
+    let loaves = incan_driver::check::editor_loaves(&unit).map_err(|error| error.message)?;
+    std::fs::write(output, serde_json::to_vec(&loaves)?)?;
+    Ok(())
 }
 
 /// Verify the sysroot's compiler identity and print its host target. An explicit installer query also returns the

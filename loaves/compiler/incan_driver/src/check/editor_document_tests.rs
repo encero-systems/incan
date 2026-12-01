@@ -81,6 +81,7 @@ fn the_root_check_decides_the_document() -> Result<(), String> {
     assert_eq!(document["schema"], json!("incan.editor-document/1"));
     assert_eq!(document["state"], json!("checked"));
     assert_eq!(document["module_path"], json!(["main"]));
+    assert_eq!(document["loaves_digest"].as_str().map(str::len), Some(64));
     assert_eq!(
         document["source_sha256"],
         json!(format!("{:x}", Sha256::digest(CHECKED)))

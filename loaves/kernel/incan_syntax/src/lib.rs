@@ -29,6 +29,7 @@ pub mod compiler_stack;
 pub mod decorator_paths;
 pub mod diagnostics;
 pub mod editor_document;
+pub mod editor_loaves;
 pub mod lexer;
 pub mod parser;
 pub mod source_security;
