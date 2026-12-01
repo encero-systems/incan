@@ -364,6 +364,11 @@ def verify_loaded_library(context: Context, expected: Path) -> Result[None, str]
         loader = "DYLD_LIBRARY_PATH"
     elif OS == "linux":
         loader = "LD_LIBRARY_PATH"
+        # Linux ships LLVM and std as libraries beside rustc_driver, which loads them from its own directory. Links to
+        # them stand beside the copy, so the driver library alone is loaded from the other path.
+        for sibling in io_result(library.parent().iterdir())?:
+            if sibling.name() != library.name() and ".so" in sibling.name():
+                io_result(other.joinpath(sibling.name()).symlink_to(sibling))?
     else:
         return Err("loaded-library test supports macOS and Linux")
     return refused(
