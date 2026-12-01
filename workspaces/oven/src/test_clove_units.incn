@@ -7,7 +7,7 @@ from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
 from c_facet import CCompile, CConfiguration, CFacet
-from c_interop import CArtifactKind, CInteropArtifact, CInteropTarget, LinkedArchive, host_triple, linked_archives
+from c_interop import CArtifactKind, CInteropArtifact, CInteropTarget, LinkedArchive, target_triple, linked_archives
 from clove_units import CloveConfigurationUnit, CloveUnit, clove_unit, entry_applies
 from files import read, write
 from scratch import scratch_directory
@@ -80,7 +80,7 @@ pub def test_a_rebuilt_clove_or_static_archive_rekeys_the_units_that_reach_it() 
     archive = scratch.path().joinpath("libbridge.a")
     write(archive, "first archive generation")?
     artifact = CInteropArtifact(name="bridge", kind=CArtifactKind.Static, path="libbridge.a", link_name="bridge")
-    target = CInteropTarget(target=host_triple(), artifacts=[artifact])
+    target = CInteropTarget(target=target_triple(), artifacts=[artifact])
     first_archive = description_digest(linking([], linked_archives(scratch.path().0, [target])?))?
     write(archive, "second archive generation")?
     assert description_digest(linking([], linked_archives(scratch.path().0, [target])?))? != first_archive
@@ -98,7 +98,7 @@ pub def test_a_compile_entry_selects_the_host_by_exact_triple_or_cfg() -> Result
     # 1. An entry without a target compiles everywhere.
     assert entry_applies(CCompile(sources=["a.c"]))?
     # 2. Exact triples compare whole, so `aarch64-apple-darwin` selects a macOS arm64 host.
-    assert entry_applies(CCompile(sources=["a.c"], target=Some(host_triple())))?
+    assert entry_applies(CCompile(sources=["a.c"], target=Some(target_triple())))?
     assert not entry_applies(CCompile(sources=["a.c"], target=Some("riscv64gc-unknown-none-elf")))?
     # 3. The cfg form reads the host's facts.
     assert entry_applies(CCompile(sources=["a.c"], target=Some(f"cfg(target_arch = \"{ARCH}\")")))?

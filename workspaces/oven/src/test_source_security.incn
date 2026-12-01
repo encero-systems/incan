@@ -23,12 +23,22 @@ pub def test_native_source_security_refuses_controls_before_rust_or_c_compilatio
             assert "\\u{202e}" in error, error
     io_result(rust_source.unlink())?
     c = root.joinpath("src").joinpath("bridge.c")
-    io_result(c.write_bytes(b"//\xc3\xa9\xd8\x9c"))?
+    io_result(c.write_bytes(b"//\xc3\xa9\xe2\x81\xa6"))?
     match validate_native_project(root.0):
         Ok(_) => return Err("raw C control was admitted")
         Err(error) =>
-            assert "ARABIC LETTER MARK" in error, error
+            assert "LEFT-TO-RIGHT ISOLATE" in error, error
             assert "bridge.c:1:4" in error, error
+    return Ok(None)
+
+
+pub def test_native_source_security_admits_the_three_marks() -> Result[None, str]:
+    """Rust and C sources keep the Arabic letter mark and the two directional marks as real right-to-left text."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    io_result(root.joinpath("src").mkdir(true, true))?
+    io_result(root.joinpath("src").joinpath("lib.rs").write_bytes(b"// \xd8\x9c \xe2\x80\x8e \xe2\x80\x8f\n"))?
+    validate_native_project(root.0)?
     return Ok(None)
 
 

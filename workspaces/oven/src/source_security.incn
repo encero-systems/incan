@@ -110,13 +110,11 @@ def skipped_directory(name: str) -> bool:
 
 
 def control_at(data: Borrowed[bytes], index: int) -> Option[tuple[str, str]]:
-    """Decode the closed RFC 175 `Bidi_Control` set from UTF-8 bytes without embedding a raw control in Oven."""
-    if pair(data, index, 216, 156):
-        return Some(("\\u{61c}", "ARABIC LETTER MARK"))
-    if triple(data, index, 226, 128, 142):
-        return Some(("\\u{200e}", "LEFT-TO-RIGHT MARK"))
-    if triple(data, index, 226, 128, 143):
-        return Some(("\\u{200f}", "RIGHT-TO-LEFT MARK"))
+    """
+    Decode the controls RFC 175 refuses in Rust and C sources from UTF-8 bytes without embedding a raw control in
+    Oven: the embeddings, overrides and isolates rustc's text-direction lints refuse. The three marks, U+061C, U+200E
+    and U+200F, are admitted there, as widely used packages hold them as real right-to-left text.
+    """
     names = [
         "LEFT-TO-RIGHT EMBEDDING",
         "RIGHT-TO-LEFT EMBEDDING",
@@ -132,11 +130,6 @@ def control_at(data: Borrowed[bytes], index: int) -> Option[tuple[str, str]]:
         if triple(data, index, 226, 129, 166 + offset):
             return Some((f"\\u{{206{6 + offset}}}", isolates[offset]))
     return None
-
-
-def pair(data: Borrowed[bytes], index: int, first: int, second: int) -> bool:
-    """Compare a two-byte UTF-8 sequence only after proving its bounds."""
-    return index + 1 < len(data) and int(data[index]) == first and int(data[index + 1]) == second
 
 
 def triple(data: Borrowed[bytes], index: int, first: int, second: int, third: int) -> bool:

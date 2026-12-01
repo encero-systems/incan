@@ -40,8 +40,9 @@ from compiler_facts import admit_fact, fact_identity
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from std.environ import get_or
-from rust::std::env::consts import OS
 from error_text import json_result
+from target_link import platform_identity
+from target_selection import output_profile, targets_apple
 
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
@@ -300,7 +301,7 @@ pub def ledger_name(unit: UnitDescription) -> str:
     mut name = unit.package
     if name == "":
         name = Path(unit.source).stem()
-    return f"{unit.profile}-{unit.kind}-{name}"
+    return f"{output_profile(unit.profile).replace("/", "-")}-{unit.kind}-{name}"
 
 
 pub def compiler_fingerprint(toolchain: Toolchain) -> Result[str, str]:
@@ -357,7 +358,13 @@ pub def selected_unit_compiler(unit: UnitDescription, toolchain: Toolchain, comp
 
 
 pub def sdk_content_identity(sysroot: str) -> Result[str, str]:
-    """Identify the selected SDK's declared contents without its installation location or selection observations."""
+    """
+    Identify the selected SDK's declared contents without its installation location or selection observations. In a
+    cross build the target's platform files take the SDK's place.
+    """
+    platform = platform_identity()?
+    if platform != "":
+        return Ok(platform)
     mut sdk = selected_sdk(sysroot)?
     if sdk == "":
         sdk = get_or("SDKROOT", "")
@@ -417,7 +424,7 @@ pub def toolchain_cache_identities(toolchain: Toolchain) -> Result[list[str], st
 pub def description_digest(unit: UnitDescription) -> Result[str, str]:
     """Only facts the compiler observes, excluding source, target and provider locations retained as provenance."""
     mut uuid_salt = ""
-    if OS == "macos":
+    if targets_apple():
         uuid_salt = DARWIN_UUID_SALT
     bindings = [f"{loaf.key}={loaf.name}:{loaf.standard}:{loaf.toolchain_provided}" for loaf in unit.loaves]
     mut flags = native_arguments(unit.profile)

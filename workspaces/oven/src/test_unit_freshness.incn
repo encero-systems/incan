@@ -30,10 +30,20 @@ from unit_publication import admit_payload, published_identity, record_path, rec
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, staleness
 from freshness_fixtures import Fixture, fixture, make_executable, reconcile, unit_key, write
 from error_text import json_result
+from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
 
-# The description digest of `ordinary_unit()` before units could declare rustc-internal access.
+# The description digest of `ordinary_unit()` before units could declare rustc-internal access, for an Apple target,
+# whose descriptions carry the Darwin UUID salt, and for any other target.
 const ORDINARY_DIGEST: str = "11e94de6d5495e1294faa8119ce1552b76aca18fb52cc3d2c42b2726bc9be470"
+const ORDINARY_DIGEST_UNSALTED: str = "8a2ae9bf5e2ee616f003213004d6c948e1fdbe2322832c9a4eae33e814a427e5"
+
+
+def ordinary_digest() -> str:
+    """The recorded description digest of `ordinary_unit()` for the selected target."""
+    if targets_apple():
+        return ORDINARY_DIGEST
+    return ORDINARY_DIGEST_UNSALTED
 
 
 pub def test_unchanged_unit_is_keyed_without_reading_or_listing() -> Result[None, str]:
@@ -242,7 +252,7 @@ def verify_declared_access(setup: Fixture) -> Result[None, str]:
     """
     # 1. The digest was recorded from the description of this unit before declarations existed.
     ordinary = description_digest(ordinary_unit())?
-    assert ordinary == ORDINARY_DIGEST, f"an ordinary unit's description digest is now {ordinary}"
+    assert ordinary == ordinary_digest(), f"an ordinary unit's description digest is now {ordinary}"
     assert "toolchain_access" not in json_text(ordinary_unit().to_json())?, "an ordinary unit names toolchain access"
     # 2. A declaration is identity, and its written order is not.
     first = description_digest(setup.unit)?
@@ -733,9 +743,33 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
     stale = library_key(setup.root, native, dependencies, arguments, environment, [], setup.toolchain)?
     assert stale.digest == "" and "no current dependency scan" in stale.refusal
     assert removed.0 not in compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain)?
-    # A compile-time path can change observable bytes; refusing portability must leave local execution available.
+    verify_location_environment(setup, native, dependencies, escaped, arguments)?
+    # A late source or native-artifact write invalidates publication even after a key was computed.
+    stable = compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain)?
+    _ = library_key(setup.root, native, dependencies, arguments, environment, [], setup.toolchain)?
+    write(Path(setup.toolchain.externs[0].path), "changed while compiling")?
+    assert not inputs_unchanged(dependencies, stable, Some(setup.root), arguments)?
+    io_result(Path(setup.toolchain.externs[0].path).unlink())?
+    match compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain):
+        Err(_) => pass
+        Ok(_) =>
+            assert false, "missing linked artifacts cannot supply compilation observations"
+    return Ok(None)
+
+
+def verify_location_environment(
+    setup: Fixture,
+    native: Path,
+    dependencies: Path,
+    escaped: str,
+    arguments: list[str],
+) -> Result[None, str]:
+    """
+    A compile-time path outside the unit's source root can change observable bytes, so it refuses portable identity
+    while leaving local execution available; one inside the root is keyed relative to it, as the unit's sources are.
+    """
     write(dependencies, f"library: {escaped}\n\n# env-dep:CARGO_MANIFEST_DIR=old\n")?
-    refused = library_key(
+    inside = library_key(
         setup.root,
         native,
         dependencies,
@@ -744,7 +778,18 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
         [],
         setup.toolchain,
     )?
-    assert refused.digest == "" and "CARGO_MANIFEST_DIR" in refused.refusal
+    assert inside.refusal == "" and inside.digest != "", inside.refusal
+    elsewhere = setup.root.parent().joinpath("elsewhere").0
+    refused = library_key(
+        setup.root,
+        native,
+        dependencies,
+        arguments,
+        {"CARGO_MANIFEST_DIR": elsewhere},
+        [],
+        setup.toolchain,
+    )?
+    assert refused.digest == "" and "CARGO_MANIFEST_DIR" in refused.refusal, refused.refusal
     assert linkage_key(refused, true)?.refusal == refused.refusal
     assert staleness([], native.joinpath("absent-stamp"), refused)? == refused.refusal
     refused_output = native.joinpath("refused.rlib")
@@ -757,16 +802,6 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
         Err(reason) =>
             assert "CARGO_MANIFEST_DIR" in reason
     write(dependencies, f"library: {escaped}\n\n# env-dep:CARGO_PKG_NAME=old\n")?
-    # A late source or native-artifact write invalidates publication even after a key was computed.
-    stable = compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain)?
-    _ = library_key(setup.root, native, dependencies, arguments, environment, [], setup.toolchain)?
-    write(Path(setup.toolchain.externs[0].path), "changed while compiling")?
-    assert not inputs_unchanged(dependencies, stable, Some(setup.root), arguments)?
-    io_result(Path(setup.toolchain.externs[0].path).unlink())?
-    match compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain):
-        Err(_) => pass
-        Ok(_) =>
-            assert false, "missing linked artifacts cannot supply compilation observations"
     return Ok(None)
 
 
@@ -907,7 +942,7 @@ def verify_record_identity() -> Result[None, str]:
     """Registry identity changes the compiler request while absent identity preserves existing unit keys."""
     mut unit = ordinary_unit()
     original = description_digest(unit)?
-    assert original == ORDINARY_DIGEST
+    assert original == ordinary_digest()
     assert unit.to_json().get("registry_id") == None
     assert read_unit(unit.to_json())?.registry_id == None
     unit.registry_id = Some("sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0")

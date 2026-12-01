@@ -56,6 +56,7 @@ from engine_protocol_fixtures import (
 from trace_adapter import count_work, finish_counting
 from error_text import json_result
 from json_fields import required_int, required_text, string_value
+from target_selection import targets_apple
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -578,6 +579,10 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
     processes = invocation_processes(observations, "incan_rustc_driver::compile_unit")?
     if processes != 1:
         return Err(f"initial build and one-body edit used {processes} unit compiler processes")
+    # Only a Darwin development link runs the dedicated linker, which gives each object the content-derived store path
+    # the debug map records; elsewhere an executable carries its debug information, and rustc links it as it would.
+    if not targets_apple():
+        return Ok(None)
     # The edited link names the same archives; each was hashed once at its file identity, so none is hashed again.
     mut hashed: list[str] = []
     edited_digests = link_input_digests(observations)?

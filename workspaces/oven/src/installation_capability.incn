@@ -108,7 +108,7 @@ pub def driver_document(driver: str, proof: DriverCapabilityProof) -> Document:
     if proof.provider_body_count:
         fields["schema"] = JsonValue.string(WITH_PROVIDER_COUNT)
         fields["provider_body_count_profile"] = JsonValue.string(provider_body_count_profile())
-    return Document(path=driver, stamp=proof.fact.observation, value=JsonValue.object(fields))
+    return Document(path=driver, stamp=proof.fact.stamp(), value=JsonValue.object(fields))
 
 pub def probe_driver_capability(driver: str, sysroot: str) -> Result[Option[DriverCapabilityProof], str]:
     """Prove the selected driver's identity and accept only an exact supported profile reply."""

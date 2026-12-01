@@ -554,6 +554,11 @@ def check_identity_queries(incan: str, project: Path, document: GraphDocument) -
         short = outcomes[2 * index]?
         if short.stdout == "":
             continue
+        # A name unique in the project can still name a declaration of a Loaf whose graph the registry ships; the
+        # query then lists every declaration it names, so the short name selects no single caller set.
+        named = [line for line in short.stdout.split("\n") if line.startswith("declaration ")]
+        if len(named) > 1:
+            continue
         full = outcomes[2 * index + 1]?
         if short.code != Some(0) or full.code != Some(0) or short.stdout != full.stdout:
             return Err(f"full declaration ID and short name select different callers: {names[index]}")

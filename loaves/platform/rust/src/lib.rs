@@ -240,8 +240,61 @@ pub fn process_table_text() -> io::Result<String> {
     Ok(table)
 }
 
-/// Refuse process-table observation where the platform has no physical-footprint implementation.
-#[cfg(not(target_os = "macos"))]
+/// Return one tab-separated row per live process owned by the current Linux user, read from `/proc`.
+///
+/// The columns are the macOS adapter's. Linux reports no physical footprint, so the current footprint is `VmRSS`, as
+/// [`current_process_footprint`] reads it, the lifetime maximum is `VmHWM`, the process's peak resident set, and the
+/// resident bytes are `VmRSS`. A process that exits while it is read is omitted.
+#[cfg(target_os = "linux")]
+pub fn process_table_text() -> io::Result<String> {
+    // SAFETY: `getuid` has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let mut table = String::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        if let Some(row) = linux_process_row(pid, &status, uid) {
+            table.push_str(&row);
+        }
+    }
+    Ok(table)
+}
+
+/// One process-table row from a `/proc/<pid>/status` record: nothing when another user owns the process, the record
+/// lacks its owner or parent, or the process has exited: a zombie that no parent has reaped yet holds no memory and no
+/// signal reaches it, so it is not live. A process without a user address space, such as a kernel thread, reports zero
+/// bytes.
+#[cfg(any(target_os = "linux", test))]
+fn linux_process_row(pid: u32, status: &str, uid: u32) -> Option<String> {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':').map(str::trim))
+    };
+    let owner: u32 = field("Uid")?.split_whitespace().next()?.parse().ok()?;
+    if owner != uid || field("State").is_some_and(|state| state.starts_with('Z') || state.starts_with('X')) {
+        return None;
+    }
+    let parent: u32 = field("PPid")?.parse().ok()?;
+    let bytes = |name: &str| {
+        field(name)
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    };
+    let resident = bytes("VmRSS");
+    let peak = bytes("VmHWM");
+    let name = field("Name").unwrap_or("").replace(['\t', '\n'], " ");
+    Some(format!("{pid}\t{parent}\t{resident}\t{peak}\t{resident}\t{name}\n"))
+}
+
+/// Refuse process-table observation where the platform has no process-table implementation.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub fn process_table_text() -> io::Result<String> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -340,7 +393,27 @@ pub fn retained_children() -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{reap_retained_children, retain_child, retained_children};
+    use super::{linux_process_row, reap_retained_children, retain_child, retained_children};
+
+    /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
+    /// exited one that no parent has reaped become none.
+    #[test]
+    fn a_linux_status_record_becomes_one_process_row() {
+        let status = "Name:\tincan worker\nUmask:\t0022\nPPid:\t41\nUid:\t501\t501\t501\t501\nVmHWM:\t    2048 kB\n\
+                      VmRSS:\t    1024 kB\n";
+        assert_eq!(
+            linux_process_row(42, status, 501).as_deref(),
+            Some("42\t41\t1048576\t2097152\t1048576\tincan worker\n")
+        );
+        assert_eq!(linux_process_row(42, status, 0), None);
+        let thread = "Name:\tkworker/0:1\nPPid:\t2\nUid:\t0\t0\t0\t0\n";
+        assert_eq!(
+            linux_process_row(7, thread, 0).as_deref(),
+            Some("7\t2\t0\t0\t0\tkworker/0:1\n")
+        );
+        let zombie = "Name:\tincan\nState:\tZ (zombie)\nPPid:\t1\nUid:\t501\t501\t501\t501\n";
+        assert_eq!(linux_process_row(9, zombie, 501), None);
+    }
 
     /// A child this process retains instead of waiting on is reaped once it exits, so no zombie outlives it.
     #[test]
