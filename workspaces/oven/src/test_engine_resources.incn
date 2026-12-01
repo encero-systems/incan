@@ -1,0 +1,120 @@
+"""Children run under an enforced grant and end in one typed terminal, settled once for that same child."""
+
+from rust::std::process import Child, Command
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
+from pub::incan_platform.probes import process_table, process_tree_usage
+from core_process import Process
+
+const GIB: int = 1073741824
+const NS_PER_MS: int = 1000000
+# How long a case waits for a child to reach a state before it fails, in polls of POLL_MS.
+const POLLS: int = 2000
+const POLL_MS: u64 = 5
+# Long enough for a child that was told to exit to have exited, before it is reaped.
+const EXIT_SETTLE_MS: u64 = 300
+
+
+pub def test_a_granted_child_is_ended_at_its_limit() -> Result[None, str]:
+    """
+    A child under a grant is ended at the first reading over it, with every process it started:
+
+    1. A child and the process it started together exceed a memory grant; ending it ends both.
+    2. A busy child is ended once its CPU time passes its grant.
+    3. A child that ends within its grant keeps its own exit, even when it ends as it is read.
+    """
+    # 1. The grant covers the child's process tree.
+    mut tree = Command.new("/bin/sh")
+    tree.args(["-c", "/bin/sleep 30 & wait"])
+    mut owned = OwnedChild.start(tree, ChildGrant(memory_bytes=4096))?
+    descendant = started_descendant(owned.pid)?
+    memory = settled(owned)?
+    assert memory.describe() == "limit memory", memory.describe()
+    assert owned.usage.peak_bytes > 4096 and owned.usage.readings > 0
+    assert ended(descendant), "the grant's process group outlived its leader"
+    # 2. CPU time is counted across readings.
+    mut busy = Command.new("/bin/sh")
+    busy.args(["-c", "while :; do :; done"])
+    mut spinning = OwnedChild.start(busy, ChildGrant(cpu_ns=100 * NS_PER_MS))?
+    cpu = settled(spinning)?
+    assert cpu.describe() == "limit cpu-time", cpu.describe()
+    assert spinning.usage.cpu_ns > 100 * NS_PER_MS
+    # 3. A generous grant leaves the child's own exit as its terminal.
+    mut quick = Command.new("/bin/sh")
+    quick.args(["-c", "exit 3"])
+    mut exiting = OwnedChild.start(quick, ChildGrant(memory_bytes=GIB, cpu_ns=10000 * NS_PER_MS))?
+    own = settled(exiting)?
+    assert own.describe() == "exited 3", own.describe()
+    return Ok(None)
+
+
+pub def test_a_child_terminal_names_how_that_child_ended() -> Result[None, str]:
+    """
+    Each child ends in one typed terminal, settled once for that same child:
+
+    1. Its own exit status, kept by every later poll, wait and cancellation.
+    2. A signal its owner did not send.
+    3. Its owner's cancellation.
+    4. Its own exit when it exits as its owner cancels it.
+    """
+    # 1. An exit is final.
+    mut exiting = Process.from_child(spawn("exit 7")?)
+    exiting.wait()?
+    assert described(exiting.settle()?) == "exited 7"
+    assert exiting.cancel()?.describe() == "exited 7"
+    assert exiting.poll()? == Some(false)
+    # 2. A signal from elsewhere.
+    mut signaled = OwnedChild.adopt(spawn("kill -TERM $$")?)
+    assert signaled.wait()?.describe() == "signal 15"
+    # 3. The owner's cancellation of a running child.
+    mut sleeping = Process.from_child(spawn("exec /bin/sleep 30")?)
+    assert sleeping.settle()? is None
+    assert sleeping.cancel()?.describe() == "cancelled"
+    assert described(sleeping.settle()?) == "cancelled"
+    # 4. A child that exited before its owner's cancellation is not reported as cancelled.
+    mut finished = Process.from_child(spawn("exit 0")?)
+    sleep(Duration.from_millis(EXIT_SETTLE_MS))
+    assert finished.cancel()?.describe() == "exited 0"
+    assert finished.poll()? == Some(true)
+    return Ok(None)
+
+
+def described(terminal: Option[ChildTerminal]) -> str:
+    """A settled terminal as its report phrase, or `running` while the child runs."""
+    match terminal:
+        None => return "running"
+        Some(found) => return found.describe()
+
+
+def spawn(script: str) -> Result[Child, str]:
+    """Start `/bin/sh -c script` as a direct child."""
+    return Command.new("/bin/sh").args(["-c", script]).spawn().map_err((error) => f"cannot start `{script}`: {error}")
+
+
+def started_descendant(parent: int) -> Result[int, str]:
+    """The first process `parent` started, once it is running."""
+    for _poll in range(POLLS):
+        for row in process_table()?:
+            if row.parent == parent:
+                return Ok(row.pid)
+        sleep(Duration.from_millis(POLL_MS))
+    return Err(f"process {parent} started no process")
+
+
+def settled(mut child: OwnedChild) -> Result[ChildTerminal, str]:
+    """Poll a granted child until its terminal is settled."""
+    for _poll in range(POLLS):
+        if let Some(terminal) = child.poll()?:
+            return Ok(terminal)
+        sleep(Duration.from_millis(POLL_MS))
+    return Err(f"child {child.pid} did not end under its grant")
+
+
+def ended(pid: int) -> bool:
+    """Whether the process `pid` has ended, waiting a bounded time for its last parent to reap it."""
+    for _poll in range(POLLS):
+        if process_tree_usage(pid).is_err():
+            return true
+        sleep(Duration.from_millis(POLL_MS))
+    return false

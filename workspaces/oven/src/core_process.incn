@@ -1,44 +1,54 @@
 """Thin OS process facilities with an opaque retained child handle for disposable service startup."""
 
-from rust::std::cell import RefCell
 from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
-from rust::std::rc import Rc
 from std.fs import Path
 from home_paths import home
+from pub::incan_platform.children import ChildTerminal, OwnedChild
 
 
 pub class Process:
-    """A retained child handle, never a PID-based ownership guess or a copied native Child."""
+    """
+    A retained child handle, never a PID-based ownership guess or a copied native Child.
 
-    child: Rc[RefCell[Child]]
+    The child ends in one typed terminal: polling, waiting and cancelling all settle the same one, and a child that
+    exits on its own as it is cancelled keeps its own exit.
+    """
+
+    child: OwnedChild
 
     @staticmethod
     pub def from_child(child: Child) -> Process:
         """Wrap a newly spawned native child in the retained class-owned handle."""
-        return Process(child=Rc.new(RefCell.new(child)))
+        return Process(child=OwnedChild.adopt(child))
 
     pub def pid(self) -> int:
         """The OS identifier belonging to this retained child handle."""
-        return int(self.child.borrow().id())
+        return self.child.pid
 
     pub def poll(mut self) -> Result[Option[bool], str]:
         """Reap a finished child and report its success; None means it is still running."""
-        found = self.child.borrow_mut().try_wait().map_err((error) => str(error))?
-        match found:
+        match self.child.poll()?:
             None => return Ok(None)
-            Some(status) => return Ok(Some(status.success()))
+            Some(terminal) => return Ok(Some(succeeded(terminal)))
+
+    pub def settle(mut self) -> Result[Option[ChildTerminal], str]:
+        """Reap a finished child and return its terminal; None means it is still running."""
+        return self.child.poll()
 
     pub def wait(mut self) -> Result[None, str]:
         """Reap a child after its owner has closed the command stream and asked it to exit."""
-        _ = self.child.borrow_mut().wait().map_err((error) => str(error))?
+        _ = self.child.wait()?
         return Ok(None)
+
+    pub def cancel(mut self) -> Result[ChildTerminal, str]:
+        """End and reap only this caller's child unless it has ended; a child that exited first keeps its exit."""
+        return self.child.cancel()
 
     pub def terminate(mut self) -> Result[None, str]:
         """Kill and reap only this caller's child after a failed startup deadline."""
-        self.child.borrow_mut().kill().map_err((error) => str(error))?
-        self.child.borrow_mut().wait().map_err((error) => str(error))?
+        _ = self.child.cancel()?
         return Ok(None)
 
 
@@ -78,6 +88,13 @@ pub def running(mut child: Process) -> Result[bool, str]:
 pub def terminate(mut child: Process) -> Result[None, str]:
     """Terminate only the retained child this caller started."""
     return child.terminate()
+
+
+def succeeded(terminal: ChildTerminal) -> bool:
+    """Whether a terminal is the child's own successful exit."""
+    match terminal:
+        ChildTerminal.Exited(code) => return code == 0
+        _ => return false
 
 
 pub def status_code(code: int) -> i32:
