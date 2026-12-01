@@ -20,7 +20,6 @@ from pub::internal_models import (
 from files import read_bytes
 from pub::incan_platform.error_text import io_result
 
-const MAX_COMPILED_BODY_ROWS: int = 4096
 const MAX_COMPILED_BODY_ROW_BYTES: int = 67108864
 
 
@@ -70,7 +69,7 @@ pub def compiled_method_reads(path: Path) -> Result[MethodReads, str]:
 
 
 pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, str]:
-    """Read one bounded Crumb row per sidecar file while retaining only decoded semantic values."""
+    """Read every bounded Crumb row the compilation wrote, one sidecar file at a time, keeping only decoded values."""
     if not path.is_dir():
         return Err("compiled body output is not a row directory")
     layout_directory = path.joinpath(namespace_layout_output_directory()).0
@@ -82,15 +81,8 @@ pub def read_compiled_body_outputs(path: Path) -> Result[CompiledBodyOutputs, st
     has_order = order_file in entries and (
         path.0.endswith(ranked_output_suffix()) or path.0.endswith(LIBRARY_OWNER_OUTPUT_SUFFIX)
     )
-    mut row_count = len(entries)
-    if has_order:
-        row_count -= 1
     member_file = path.joinpath(LOOKUP_FILE).0
     has_members = path.0.endswith(method_lookup_suffix()) and member_file in entries
-    if has_members:
-        row_count -= 1
-    if row_count > MAX_COMPILED_BODY_ROWS:
-        return Err("compiled body output contains too many rows")
     mut values: list[CompiledBodyValue] = []
     mut fallbacks: list[CompiledBodyFallback] = []
     mut namespaces: list[CompiledNamespaceValue] = []

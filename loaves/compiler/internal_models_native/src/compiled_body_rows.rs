@@ -39,17 +39,11 @@ pub enum CompiledBodyOutput {
 
 /// Encode a successful compilation as independently bounded Crumb rows.
 ///
-/// The returned list preserves canonical namespace-then-value-then-fallback order, but its aggregate byte length is
-/// deliberately unbounded: the compiler writes and Oven reads one row file at a time.
+/// The returned list preserves canonical namespace-then-value-then-fallback order. Its length is the number of owners
+/// and namespaces the compilation produced, and neither it nor its aggregate byte length is bounded: the compiler
+/// writes and Oven reads one row file at a time, and each row keeps its own bounds.
 pub fn encode_compiled_body_rows(outputs: &CompiledBodyOutputs) -> Result<Vec<Vec<u8>>, CodecFault> {
     let output_count = outputs.namespaces.len() + outputs.values.len() + outputs.fallbacks.len();
-    if output_count > MAX_FIELDS {
-        return Err(LimitExceeded(
-            "compiled-output-row-count".into(),
-            record_length(output_count),
-            record_length(MAX_FIELDS),
-        ));
-    }
     let mut rows = Vec::with_capacity(output_count);
     let mut previous = String::new();
     for namespace in &outputs.namespaces {
