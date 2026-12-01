@@ -60,8 +60,8 @@ pub(super) fn active_imported_dsl_surfaces<'a>(
             continue;
         };
         let library = match &import.kind {
-            incan_frontend::ast::ImportKind::PubLibrary { library, .. }
-            | incan_frontend::ast::ImportKind::PubFrom { library, .. } => library.as_str(),
+            incan_syntax::ast::ImportKind::PubLibrary { library, .. }
+            | incan_syntax::ast::ImportKind::PubFrom { library, .. } => library.as_str(),
             _ => continue,
         };
         let Some(library_surfaces) = surfaces.get(library) else {
@@ -266,13 +266,13 @@ pub(super) fn scoped_symbol_context_in_statement(
         Statement::Expr(expr) => scoped_symbol_context_in_expr(expr, offset, context),
         Statement::Assert(assert_stmt) => {
             match &assert_stmt.kind {
-                incan_frontend::ast::AssertKind::Condition(expr) => {
+                incan_syntax::ast::AssertKind::Condition(expr) => {
                     scoped_symbol_context_in_expr(expr, offset, context);
                 }
-                incan_frontend::ast::AssertKind::IsPattern { value, .. } => {
+                incan_syntax::ast::AssertKind::IsPattern { value, .. } => {
                     scoped_symbol_context_in_expr(value, offset, context);
                 }
-                incan_frontend::ast::AssertKind::Raises { call, .. } => {
+                incan_syntax::ast::AssertKind::Raises { call, .. } => {
                     scoped_symbol_context_in_expr(call, offset, context);
                 }
             }
@@ -411,7 +411,7 @@ pub(super) fn scoped_symbol_context_in_expr(expr: &Spanned<Expr>, offset: usize,
         Expr::Constructor(_, args) => scoped_symbol_context_in_call_args(args, offset, context),
         Expr::FString(parts) => {
             for part in parts {
-                if let incan_frontend::ast::FStringPart::Expr { expr, .. } = part {
+                if let incan_syntax::ast::FStringPart::Expr { expr, .. } = part {
                     scoped_symbol_context_in_expr(expr, offset, context);
                 }
             }
@@ -436,7 +436,7 @@ pub(super) fn scoped_symbol_context_in_expr(expr: &Spanned<Expr>, offset: usize,
 
 /// Update match-arm context in guard/body order after its scrutinee. Each recursive call retains its own cursor guard.
 pub(super) fn scoped_symbol_context_in_match_arms(
-    arms: &[Spanned<incan_frontend::ast::MatchArm>],
+    arms: &[Spanned<incan_syntax::ast::MatchArm>],
     offset: usize,
     context: &mut ScopedSymbolLspContext,
 ) {
@@ -498,7 +498,7 @@ pub(super) fn scoped_symbol_context_in_surface(
 /// Retain a vocabulary frame only when the cursor matches a body statement. Header-only positions restore the
 /// previous stack depth after the same header/body traversal, preserving nested vocabulary completion scope.
 pub(super) fn scoped_symbol_context_in_vocab_block(
-    block: &incan_frontend::ast::VocabBlockStmt,
+    block: &incan_syntax::ast::VocabBlockStmt,
     offset: usize,
     context: &mut ScopedSymbolLspContext,
 ) {
@@ -519,16 +519,16 @@ pub(super) fn scoped_symbol_context_in_vocab_block(
 
 /// Update scoped symbol completion context from comprehension clauses containing the offset.
 pub(super) fn scoped_symbol_context_in_comprehension_clauses(
-    clauses: &[incan_frontend::ast::ComprehensionClause],
+    clauses: &[incan_syntax::ast::ComprehensionClause],
     offset: usize,
     context: &mut ScopedSymbolLspContext,
 ) {
     for clause in clauses {
         match clause {
-            incan_frontend::ast::ComprehensionClause::For { iter, .. } => {
+            incan_syntax::ast::ComprehensionClause::For { iter, .. } => {
                 scoped_symbol_context_in_expr(iter, offset, context);
             }
-            incan_frontend::ast::ComprehensionClause::If(condition) => {
+            incan_syntax::ast::ComprehensionClause::If(condition) => {
                 scoped_symbol_context_in_expr(condition, offset, context);
             }
         }

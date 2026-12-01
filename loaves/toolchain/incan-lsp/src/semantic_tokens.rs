@@ -37,7 +37,7 @@ use incan_syntax::ast::{Declaration, EmbeddedNode, Expr, Param, Program, Spanned
 use incan_syntax::lexer::{self, FStringPart, Token, TokenKind};
 use tower_lsp::lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenType, SemanticTokensLegend};
 
-use incan_frontend::ast_walk::any_expr_in_program;
+use incan_syntax::ast_walk::any_expr_in_program;
 
 use crate::diagnostics::protocol_count;
 

@@ -9,7 +9,7 @@ use crate::diagnostics::protocol_count;
 use incan_lang::lang::types::ownership::OwnershipMode;
 
 /// Format a function signature for display using source-backed default expressions.
-pub(super) fn format_function_signature(func: &incan_frontend::ast::FunctionDecl, source: &str) -> String {
+pub(super) fn format_function_signature(func: &incan_syntax::ast::FunctionDecl, source: &str) -> String {
     let mut sig = String::new();
 
     if func.is_async() {
@@ -44,7 +44,7 @@ pub(super) fn format_function_signature(func: &incan_frontend::ast::FunctionDecl
 }
 
 /// Format a module-level partial declaration for hover, completion detail, and document symbols.
-pub(super) fn format_partial_decl_signature(partial: &incan_frontend::ast::PartialDecl, source: &str) -> String {
+pub(super) fn format_partial_decl_signature(partial: &incan_syntax::ast::PartialDecl, source: &str) -> String {
     let args = partial
         .args
         .iter()
@@ -219,7 +219,7 @@ pub(super) fn local_signature_in_statement(
             })
         }
         Statement::Surface(surface) => match &surface.payload {
-            incan_frontend::ast::SurfaceStmtPayload::KeywordArgs(args) => args
+            incan_syntax::ast::SurfaceStmtPayload::KeywordArgs(args) => args
                 .iter()
                 .find_map(|arg| local_signature_in_expr(arg, ast, source, offset)),
         },
@@ -246,17 +246,15 @@ pub(super) fn local_signature_in_condition(
 
 /// Search an assertion payload for local function calls that can provide signature help.
 pub(super) fn local_signature_in_assert(
-    assert_stmt: &incan_frontend::ast::AssertStmt,
+    assert_stmt: &incan_syntax::ast::AssertStmt,
     ast: &Program,
     source: &str,
     offset: usize,
 ) -> Option<LocalCallSignature> {
     let payload = match &assert_stmt.kind {
-        incan_frontend::ast::AssertKind::Condition(condition) => {
-            local_signature_in_expr(condition, ast, source, offset)
-        }
-        incan_frontend::ast::AssertKind::IsPattern { value, .. } => local_signature_in_expr(value, ast, source, offset),
-        incan_frontend::ast::AssertKind::Raises { call, .. } => local_signature_in_expr(call, ast, source, offset),
+        incan_syntax::ast::AssertKind::Condition(condition) => local_signature_in_expr(condition, ast, source, offset),
+        incan_syntax::ast::AssertKind::IsPattern { value, .. } => local_signature_in_expr(value, ast, source, offset),
+        incan_syntax::ast::AssertKind::Raises { call, .. } => local_signature_in_expr(call, ast, source, offset),
     };
     payload.or_else(|| {
         assert_stmt
@@ -322,10 +320,10 @@ pub(super) fn local_signature_in_expr(
             }),
         Expr::Generator(generator) => local_signature_in_expr(&generator.expr, ast, source, offset).or_else(|| {
             generator.clauses.iter().find_map(|clause| match clause {
-                incan_frontend::ast::ComprehensionClause::For { iter, .. } => {
+                incan_syntax::ast::ComprehensionClause::For { iter, .. } => {
                     local_signature_in_expr(iter, ast, source, offset)
                 }
-                incan_frontend::ast::ComprehensionClause::If(condition) => {
+                incan_syntax::ast::ComprehensionClause::If(condition) => {
                     local_signature_in_expr(condition, ast, source, offset)
                 }
             })
@@ -339,7 +337,7 @@ pub(super) fn local_signature_in_expr(
             .iter()
             .find_map(|item| local_signature_in_expr(item, ast, source, offset)),
         Expr::List(items) => items.iter().find_map(|item| match item {
-            incan_frontend::ast::ListEntry::Element(value) | incan_frontend::ast::ListEntry::Spread(value) => {
+            incan_syntax::ast::ListEntry::Element(value) | incan_syntax::ast::ListEntry::Spread(value) => {
                 local_signature_in_expr(value, ast, source, offset)
             }
         }),
@@ -356,8 +354,8 @@ pub(super) fn local_signature_in_expr(
         }),
         Expr::Constructor(_, args) => local_signature_in_call_args(args, ast, source, offset),
         Expr::FString(parts) => parts.iter().find_map(|part| match part {
-            incan_frontend::ast::FStringPart::Expr { expr, .. } => local_signature_in_expr(expr, ast, source, offset),
-            incan_frontend::ast::FStringPart::Literal(_) => None,
+            incan_syntax::ast::FStringPart::Expr { expr, .. } => local_signature_in_expr(expr, ast, source, offset),
+            incan_syntax::ast::FStringPart::Literal(_) => None,
         }),
         Expr::Yield(Some(value)) => local_signature_in_expr(value, ast, source, offset),
         Expr::Yield(None) => None,
@@ -382,7 +380,7 @@ pub(super) fn local_signature_in_expr(
 
 /// Search optional slice bounds in start/end/step order after the caller has searched the base expression.
 pub(super) fn local_signature_in_slice(
-    slice: &incan_frontend::ast::SliceExpr,
+    slice: &incan_syntax::ast::SliceExpr,
     ast: &Program,
     source: &str,
     offset: usize,
@@ -407,7 +405,7 @@ pub(super) fn local_signature_in_slice(
 
 /// Search match guards before their expression or statement bodies, retaining the first signature in arm order.
 pub(super) fn local_signature_in_match_arms(
-    arms: &[Spanned<incan_frontend::ast::MatchArm>],
+    arms: &[Spanned<incan_syntax::ast::MatchArm>],
     ast: &Program,
     source: &str,
     offset: usize,
@@ -492,7 +490,7 @@ pub(super) fn local_function_call_signature(
 }
 
 /// Return one top-level function declaration by source name.
-pub(super) fn local_function_decl<'a>(ast: &'a Program, name: &str) -> Option<&'a incan_frontend::ast::FunctionDecl> {
+pub(super) fn local_function_decl<'a>(ast: &'a Program, name: &str) -> Option<&'a incan_syntax::ast::FunctionDecl> {
     ast.declarations.iter().find_map(|declaration| match &declaration.node {
         Declaration::Function(function) if function.name == name => Some(function),
         _ => None,
@@ -546,7 +544,7 @@ pub(super) fn active_parameter_index(
 }
 
 /// Format a computed property declaration for hover and completion details.
-pub(super) fn format_property_signature(owner: &str, property: &incan_frontend::ast::PropertyDecl) -> String {
+pub(super) fn format_property_signature(owner: &str, property: &incan_syntax::ast::PropertyDecl) -> String {
     format!(
         "property {}.{} -> {}",
         owner,
@@ -558,7 +556,7 @@ pub(super) fn format_property_signature(owner: &str, property: &incan_frontend::
 /// Return symbol information when an offset falls inside a computed property declaration.
 pub(super) fn find_property_symbol_info(
     owner: &str,
-    properties: &[incan_frontend::ast::Spanned<incan_frontend::ast::PropertyDecl>],
+    properties: &[incan_syntax::ast::Spanned<incan_syntax::ast::PropertyDecl>],
     offset: usize,
 ) -> Option<SymbolInfo> {
     for property in properties {

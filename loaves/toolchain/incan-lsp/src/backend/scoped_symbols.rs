@@ -45,8 +45,8 @@ pub(super) fn scoped_symbol_hover_markdown(
 /// descends through holes, a fragment nested inside another fragment's hole wins over its container, which is the
 /// innermost-descriptor rule RFC 081 states for overlapping claims.
 ///
-/// [`EmbeddedFragmentExpr::holes`]: incan_frontend::ast::EmbeddedFragmentExpr::holes
-/// [`EmbeddedFragmentExpr::ownership_at`]: incan_frontend::ast::EmbeddedFragmentExpr::ownership_at
+/// [`EmbeddedFragmentExpr::holes`]: incan_syntax::ast::EmbeddedFragmentExpr::holes
+/// [`EmbeddedFragmentExpr::ownership_at`]: incan_syntax::ast::EmbeddedFragmentExpr::ownership_at
 pub(super) fn embedded_dsl_ownership_at_offset(ast: &Program, offset: usize) -> Option<EmbeddedDslOwnership> {
     let mut found: Option<EmbeddedDslOwnership> = None;
     ast_walk::any_expr_in_program(ast, |expr| {
@@ -292,13 +292,13 @@ pub(super) fn scoped_symbol_in_statement<'a>(
         Statement::Expr(expr) => scoped_symbol_in_expr(expr, ident, symbol_span, surfaces, found),
         Statement::Assert(assert_stmt) => {
             match &assert_stmt.kind {
-                incan_frontend::ast::AssertKind::Condition(expr) => {
+                incan_syntax::ast::AssertKind::Condition(expr) => {
                     scoped_symbol_in_expr(expr, ident, symbol_span, surfaces, found);
                 }
-                incan_frontend::ast::AssertKind::IsPattern { value, .. } => {
+                incan_syntax::ast::AssertKind::IsPattern { value, .. } => {
                     scoped_symbol_in_expr(value, ident, symbol_span, surfaces, found);
                 }
-                incan_frontend::ast::AssertKind::Raises { call, .. } => {
+                incan_syntax::ast::AssertKind::Raises { call, .. } => {
                     scoped_symbol_in_expr(call, ident, symbol_span, surfaces, found);
                 }
             }
@@ -444,7 +444,7 @@ pub(super) fn scoped_symbol_in_expr<'a>(
         Expr::Constructor(_, args) => scoped_symbol_in_call_args(args, ident, symbol_span, surfaces, found),
         Expr::FString(parts) => {
             for part in parts {
-                if let incan_frontend::ast::FStringPart::Expr { expr, .. } = part {
+                if let incan_syntax::ast::FStringPart::Expr { expr, .. } = part {
                     scoped_symbol_in_expr(expr, ident, symbol_span, surfaces, found);
                 }
             }
@@ -470,7 +470,7 @@ pub(super) fn scoped_symbol_in_expr<'a>(
 /// Search match guards before their bodies after the caller has searched the scrutinee. The shared first-hit slot
 /// keeps later recursive visits from replacing an already resolved source occurrence.
 pub(super) fn scoped_symbol_in_match_arms<'a>(
-    arms: &'a [Spanned<incan_frontend::ast::MatchArm>],
+    arms: &'a [Spanned<incan_syntax::ast::MatchArm>],
     ident: &str,
     symbol_span: Span,
     surfaces: &'a parser::ImportedLibraryDslSurfaces,
@@ -558,7 +558,7 @@ pub(super) fn scoped_symbol_in_surface<'a>(
 
 /// Search vocabulary header arguments before body statements, retaining source-borrowed occurrence metadata.
 pub(super) fn scoped_symbol_in_vocab_block<'a>(
-    block: &'a incan_frontend::ast::VocabBlockStmt,
+    block: &'a incan_syntax::ast::VocabBlockStmt,
     ident: &str,
     symbol_span: Span,
     surfaces: &'a parser::ImportedLibraryDslSurfaces,
@@ -572,7 +572,7 @@ pub(super) fn scoped_symbol_in_vocab_block<'a>(
 
 /// Search comprehension clauses for parsed scoped symbol occurrences.
 pub(super) fn scoped_symbol_in_comprehension_clauses<'a>(
-    clauses: &'a [incan_frontend::ast::ComprehensionClause],
+    clauses: &'a [incan_syntax::ast::ComprehensionClause],
     ident: &str,
     symbol_span: Span,
     surfaces: &'a parser::ImportedLibraryDslSurfaces,
@@ -580,10 +580,10 @@ pub(super) fn scoped_symbol_in_comprehension_clauses<'a>(
 ) {
     for clause in clauses {
         match clause {
-            incan_frontend::ast::ComprehensionClause::For { iter, .. } => {
+            incan_syntax::ast::ComprehensionClause::For { iter, .. } => {
                 scoped_symbol_in_expr(iter, ident, symbol_span, surfaces, found);
             }
-            incan_frontend::ast::ComprehensionClause::If(condition) => {
+            incan_syntax::ast::ComprehensionClause::If(condition) => {
                 scoped_symbol_in_expr(condition, ident, symbol_span, surfaces, found);
             }
         }
@@ -631,8 +631,8 @@ pub(super) fn find_pub_library_import_span(ast: &Program, dependency_key: &str, 
             return None;
         };
         match &import.kind {
-            incan_frontend::ast::ImportKind::PubLibrary { library, .. }
-            | incan_frontend::ast::ImportKind::PubFrom { library, .. }
+            incan_syntax::ast::ImportKind::PubLibrary { library, .. }
+            | incan_syntax::ast::ImportKind::PubFrom { library, .. }
                 if library == dependency_key =>
             {
                 Some(decl.span)

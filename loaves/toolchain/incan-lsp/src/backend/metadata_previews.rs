@@ -175,7 +175,7 @@ pub(super) fn c_binding_previews(artifacts: &CAbiInteropArtifacts, module_path: 
                 raw_call
                     .owner
                     .as_ref()
-                    .map(|owner| format!("`{}` ({})", owner.name, if owner.visibility == incan_frontend::ast::Visibility::Public { "public" } else { "private" }))
+                    .map(|owner| format!("`{}` ({})", owner.name, if owner.visibility == incan_syntax::ast::Visibility::Public { "public" } else { "private" }))
                     .unwrap_or_else(|| "not a named callable".to_string()),
             ),
         });
@@ -329,7 +329,7 @@ pub(super) fn push_enum_variant_previews(
     owner: &str,
     value_type: Option<EnumValueTypeExport>,
     checked_variants: &[incan_frontend::api_metadata::ApiEnumVariant],
-    ast_variants: &[incan_frontend::ast::Spanned<incan_frontend::ast::VariantDecl>],
+    ast_variants: &[incan_syntax::ast::Spanned<incan_syntax::ast::VariantDecl>],
 ) {
     for variant in ast_variants {
         let Some(checked) = checked_variants
@@ -350,7 +350,7 @@ pub(super) fn push_field_previews(
     previews: &mut Vec<ApiMetadataPreview>,
     owner: &str,
     checked_fields: &[FieldExport],
-    ast_fields: &[incan_frontend::ast::Spanned<incan_frontend::ast::FieldDecl>],
+    ast_fields: &[incan_syntax::ast::Spanned<incan_syntax::ast::FieldDecl>],
 ) {
     for field in ast_fields {
         let Some(checked) = checked_fields.iter().find(|checked| checked.name == field.node.name) else {

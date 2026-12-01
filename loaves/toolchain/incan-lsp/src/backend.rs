@@ -42,14 +42,9 @@ use incan_frontend::api_metadata::{
     checked_api_declaration_is_public_namespace_member, checked_api_modules_for_public_namespace,
     checked_api_public_module_paths, collect_checked_api_metadata, validate_checked_api_docstrings,
 };
-use incan_frontend::ast::{
-    CallArg, Condition, Declaration, DictEntry, EmbeddedOwnership, Expr, ListEntry, MatchBody, MethodDecl, Param,
-    ParamKind, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, Type, TypeParam,
-};
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, read_model_bundles_from_json, read_project_model_bundles,
 };
-use incan_frontend::diagnostics::{CompileError, DiagnosticPhase, phase_for_typecheck_span};
 use incan_frontend::library_manifest::{
     EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport, ParamKindExport,
     ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
@@ -58,10 +53,10 @@ use incan_frontend::loaf_index::LIBRARY_MANIFEST_EXTENSION;
 use incan_frontend::loaf_index::{LoafIndex, LoafNamespace};
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::symbols::{ResolvedType, SymbolKind as FrontendSymbolKind, TypeInfo};
+use incan_frontend::typechecker;
 use incan_frontend::typechecker::{
     CAbiInteropArtifacts, CBindingType, COutputMode, CResourceAccess, TypeCheckInfo, c_binding_descriptor_identity,
 };
-use incan_frontend::{ast_walk, lexer, parser, typechecker};
 use incan_lang::interop::{RustItemKind, RustModuleChildKind, RustTraitAssoc};
 use incan_lang::lang::c_abi::{link_capability_as_str, scalar_type_as_str};
 use incan_lang::lang::decorators;
@@ -71,6 +66,12 @@ use incan_lang::lang::surface::collection_helpers::{self, BuiltinCollectionHelpe
 use incan_lang::lang::surface::constructors;
 use incan_lang::lang::types::collections;
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin};
+use incan_syntax::ast::{
+    CallArg, Condition, Declaration, DictEntry, EmbeddedOwnership, Expr, ListEntry, MatchBody, MethodDecl, Param,
+    ParamKind, Program, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, Type, TypeParam,
+};
+use incan_syntax::diagnostics::{CompileError, DiagnosticPhase, phase_for_typecheck_span};
+use incan_syntax::{ast_walk, lexer, parser};
 
 mod analysis;
 mod analysis_cache;
@@ -506,8 +507,8 @@ mod ownership_signature_tests {
     #[test]
     fn checked_source_signature_survives_parameter_rename() -> Result<(), Box<dyn std::error::Error>> {
         let source = "model Page:\n    title: str\npub def view(page: Borrowed[Page]) -> Borrowed[str] from page.title:\n    return page.title\n";
-        let tokens = incan_frontend::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-        let program = incan_frontend::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let tokens = incan_syntax::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = incan_syntax::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
