@@ -32,12 +32,10 @@ use tower_lsp::{Client, LanguageServer};
 use crate::call_site_type_args;
 use crate::diagnostics::{position_to_offset, span_to_range};
 use crate::semantic_tokens;
-use incan_driver::session::CompilationSession;
 use incan_frontend::contract_metadata::{
     CanonicalModelBundle, read_model_bundles_from_json, read_project_model_bundles,
 };
 use incan_frontend::loaf_index::LIBRARY_MANIFEST_EXTENSION;
-use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker;
 use incan_lang::interop::{RustItemKind, RustModuleChildKind, RustTraitAssoc};
 use incan_lang::lang::decorators;
@@ -54,7 +52,6 @@ use incan_syntax::ast::{
 use incan_syntax::{ast_walk, lexer, parser};
 
 mod analysis;
-mod analysis_cache;
 mod completions;
 mod contract_model_command;
 #[cfg(test)]
@@ -94,7 +91,7 @@ use incan_frontend::checked_document::api_markdown::{
     enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label,
 };
 use incan_syntax::editor_document::{
-    EditorDocument, Occurrence, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
+    EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,
 };
 use incan_syntax::editor_loaves::{EditorLoaves, MemberKind};
 use scoped_symbol_contexts::active_scoped_symbol_completions;
@@ -128,8 +125,6 @@ pub struct DocumentState {
     pub version: i32,
     /// The analysis ticket under which these checked identities were published.
     analysis_ticket: Arc<()>,
-    /// Exporter-owned graph records for this live analysis; invalidated before dependent buffers change.
-    graph_navigation: Option<graph_navigation::GraphSnapshot>,
     /// Canonical source identities from the engine's document of the same check as the published diagnostics.
     ///
     /// Navigation consumers fail closed when a reference has no recorded identity; they never recover a target from
@@ -149,6 +144,8 @@ pub struct DocumentState {
     rusttype_info: HashMap<String, String>,
     /// The checked API, registry and C binding previews of a module that checked cleanly; none after an error.
     previews: Vec<Preview>,
+    /// What the parser activates for the document, from its last engine document.
+    parse_context: ParseContext,
     /// Imported DSL surfaces from loaded `pub::` library manifests, used for scoped symbol LSP affordances.
     library_imported_dsl_surfaces: parser::ImportedLibraryDslSurfaces,
     /// The Loaves the document's compilation reaches, whose public modules drive module and member completion.
@@ -201,8 +198,6 @@ pub struct IncanLanguageServer {
     documents: Arc<RwLock<HashMap<Url, DocumentState>>>,
     /// Only the most recently requested analysis may publish, including after a close and reopen.
     analysis_tickets: RwLock<HashMap<Url, Arc<()>>>,
-    /// Sessions hold compiled facts only; each analysis still asks Oven to prepare current dependency artifacts.
-    analysis_sessions: Arc<std::sync::Mutex<analysis_cache::Sessions>>,
     /// Latest text, including edits awaiting the debounce interval or a checking pass.
     pending_sources: RwLock<HashMap<Url, String>>,
     /// The Loaf index of each Loaf closure a document named, by digest; asked of Oven once per digest.
@@ -217,7 +212,6 @@ impl IncanLanguageServer {
             profile,
             documents: Arc::new(RwLock::new(HashMap::new())),
             analysis_tickets: RwLock::new(HashMap::new()),
-            analysis_sessions: Arc::new(std::sync::Mutex::new(analysis_cache::Sessions::default())),
             pending_sources: RwLock::new(HashMap::new()),
             loaf_indexes: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }

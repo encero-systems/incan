@@ -15,6 +15,7 @@ use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Posit
 const OVERLAY_SCHEMA: &str = "incan.overlay-diagnostics/2";
 const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
 const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
+const GRAPH_SCHEMA: &str = "incan.overlay-graph/1";
 /// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
 /// also owns the persistent Oven, when one is running.
 static REQUESTS: Mutex<Option<OverlayServer>> = Mutex::new(None);
@@ -62,6 +63,27 @@ pub(super) fn answered_document(answer: &serde_json::Value) -> Option<EditorDocu
     let document: EditorDocument = serde_json::from_value(answer.get("document")?.clone()).ok()?;
     let same_bytes = answer["source_sha256"].as_str() == Some(document.source_sha256.as_str());
     (document.schema == EDITOR_DOCUMENT_SCHEMA && same_bytes).then_some(document)
+}
+
+/// The hits of one navigation ask over the editor view's export of the document with `source` as its buffer: hits
+/// for a definition, references or prepare ask, and `{item, ranges}` calls for an incoming or outgoing one.
+pub(super) fn graph(
+    path: &Path,
+    source: &str,
+    version: i32,
+    profile: &str,
+    open_sources: &HashMap<PathBuf, String>,
+    ask: serde_json::Value,
+) -> Result<Vec<serde_json::Value>, String> {
+    let version = version.max(0);
+    let answer = buffered_answer(path, source, version, profile, Ask::Graph(open_sources, ask))?;
+    if let Some(reason) = answer["error"].as_str() {
+        return Err(reason.to_string());
+    }
+    if answer["schema"] != GRAPH_SCHEMA || answer["version"] != i64::from(version) {
+        return Err("overlay graph answer names another schema or document version".into());
+    }
+    Ok(answer["hits"].as_array().cloned().unwrap_or_default())
 }
 
 /// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
@@ -151,6 +173,7 @@ enum Ask<'a> {
     Diagnostics(&'a HashMap<PathBuf, String>),
     Build,
     Loaves,
+    Graph(&'a HashMap<PathBuf, String>, serde_json::Value),
     Hover {
         line: usize,
         column: usize,
@@ -176,6 +199,15 @@ fn served_answer(
                 .collect::<HashMap<_, _>>();
             request["open_buffers"] =
                 serde_json::to_value(siblings).map_err(|error| format!("cannot encode editor buffers: {error}"))?;
+        }
+        Ask::Graph(open_sources, ask) => {
+            let siblings = open_sources
+                .iter()
+                .filter(|(open, _)| open.as_path() != path)
+                .collect::<HashMap<_, _>>();
+            request["open_buffers"] =
+                serde_json::to_value(siblings).map_err(|error| format!("cannot encode editor buffers: {error}"))?;
+            request["graph"] = ask;
         }
         Ask::Build => request["build"] = serde_json::json!(true),
         Ask::Loaves => request["loaves"] = serde_json::json!(true),

@@ -107,3 +107,40 @@ fn loaf_imports_complete_and_hover_from_the_engine_index() -> Result<(), Box<dyn
     assert!(module.contains("`stdlib_text` 1.0.0"), "{module}");
     Ok(())
 }
+
+/// Navigation answers map byte ranges to UTF-16 against the open buffer, and a call hierarchy item asks again only at
+/// the document version it was prepared in.
+#[test]
+fn navigation_maps_ranges_and_refuses_stale_items() -> Result<(), Box<dyn std::error::Error>> {
+    use super::graph_navigation::GraphRequest;
+    use std::collections::HashMap;
+    use tower_lsp::lsp_types::Url;
+
+    let path = std::env::temp_dir().join("incan-lsp-navigation-fixture.incn");
+    let uri = Url::from_file_path(&path).map_err(|()| "the fixture path is not absolute")?;
+    let source = "é = helper()\n".to_string();
+    let request = GraphRequest {
+        path: path.clone(),
+        uri: uri.clone(),
+        source: source.clone(),
+        version: 3,
+        open_sources: HashMap::from([(path.clone(), source.clone())]),
+    };
+    let hit = serde_json::json!({"id": "d.helper", "name": "helper", "kind": "function", "path": path, "start": 5, "end": 11});
+    let location = request
+        .definition(std::slice::from_ref(&hit))
+        .ok_or("the hit has no location")?;
+    assert_eq!((location.range.start.character, location.range.end.character), (4, 10));
+    let items = request.items(std::slice::from_ref(&hit));
+    assert_eq!(items.len(), 1);
+    assert!(request.item_ask("incoming", &items[0]).is_some());
+    let edited = GraphRequest {
+        path,
+        uri,
+        source,
+        version: 4,
+        open_sources: HashMap::new(),
+    };
+    assert!(edited.item_ask("incoming", &items[0]).is_none());
+    Ok(())
+}
