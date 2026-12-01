@@ -404,6 +404,7 @@ def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_li
     Start the shared Oven library beside one test from each ready Loaf before repeating a root.
 
     Keep the per-root file order and let the first regular Oven source lead when there is no compile-ahead.
+    A repeated root starts only once its first test has finished, so only that one builds the Loaf in place.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
@@ -424,6 +425,19 @@ def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_li
     without_ahead = [item for item in planned if not item.alone]
     assert admission_order(without_ahead) == [0, 2, 5, 7, 8, 3, 4, 6, 9, 1]
     assert admission_order([]) == []
+    loaf = root.joinpath("one-loaf")
+    repeated_logs = root.joinpath("repeated-logs")
+    make_directory(loaf)?
+    make_directory(repeated_logs)?
+    mut repeated: list[Invocation] = []
+    for index in range(3):
+        # The first marks the Loaf built after a while; the others fail unless they start after it.
+        mut script = "test -e built"
+        if index == 0:
+            script = "sleep 0.3; touch built"
+        log = repeated_logs.joinpath(log_name(index, Path(f"/r/test_{index}.incn")))
+        repeated.append(Invocation(arguments=["-c", script], directory=loaf.0, reservation=GIB, log=log))
+    assert run_all_failures("/bin/sh", repeated, 3, 0)? == []
     remove_worker_projects(planned)?
     return Ok(None)
 
