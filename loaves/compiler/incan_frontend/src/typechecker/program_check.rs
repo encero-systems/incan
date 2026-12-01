@@ -242,6 +242,10 @@ impl TypeChecker {
                 .declarations
                 .ownership_contracts
                 .clone_from(&self.dependency_input_contracts);
+            self.type_info
+                .consts
+                .dependency_const_witnesses
+                .clone_from(&self.dependency_const_witnesses);
         } else {
             self.constructor_defaults.clear();
             self.dependency_input_contracts.clear();

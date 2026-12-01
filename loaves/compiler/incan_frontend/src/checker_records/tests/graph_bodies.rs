@@ -738,6 +738,79 @@ fn physical_owner_frames_follow_foreign_callable_reads() -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// A body folds each const it reads, so its frame follows the const's value. A same-length edit of the const another
+/// const derives from changes no identity the body reads, imported or local, and must still change its frame (#3617).
+#[test]
+fn physical_owner_frames_follow_constant_values() -> Result<(), Box<dyn std::error::Error>> {
+    let fingerprints = |provider: &str, version: &str| -> Result<BTreeMap<String, [u8; 32]>, String> {
+        let provider = program(&format!(
+            "pub const VERSION: str = \"{provider}\"\npub const DIRECTORY: str = \"dir/\" + VERSION\n"
+        ))
+        .map_err(|error| error.to_string())?;
+        let consumer = program(&format!(
+            concat!(
+                "from provider import DIRECTORY\n\n",
+                "const LOCAL_VERSION: str = \"{}\"\n",
+                "const LOCAL_DIRECTORY: str = \"local/\" + LOCAL_VERSION\n\n",
+                "def unrelated() -> int:\n    return 1\n\n",
+                "def imported() -> str:\n    return \"home/\" + DIRECTORY\n\n",
+                "def local() -> str:\n    return \"home/\" + LOCAL_DIRECTORY\n",
+            ),
+            version
+        ))
+        .map_err(|error| error.to_string())?;
+        let path = vec!["provider".to_owned()];
+        let mut declarations = TypeChecker::new();
+        declarations.set_current_module_path(Some(path.clone()));
+        declarations.register_dependency_module_path_segments("provider", path.clone());
+        let interface = declarations
+            .build_dependency_interface_component(
+                &[(
+                    "provider",
+                    &provider,
+                    Arc::from(crate::module::exported_symbols(&provider)),
+                )],
+                &[],
+                true,
+            )
+            .pop()
+            .ok_or("provider interface missing")?;
+        let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(vec!["main".to_owned()]));
+        checker.register_dependency_module_path_segments("provider", path);
+        checker.select_dependency_interfaces(vec![interface]);
+        checker
+            .check_with_imports(&consumer, &[("provider", &provider)])
+            .map_err(|errors| format!("{errors:?}"))?;
+        consumer
+            .declarations
+            .iter()
+            .filter_map(|decl| match &decl.node {
+                crate::ast::Declaration::Function(function) => Some((function.name.clone(), decl.span)),
+                _ => None,
+            })
+            .map(|(name, span)| {
+                checker
+                    .graph_body_physical_inputs(&consumer, span)
+                    .map(|fingerprint| (name.clone(), fingerprint))
+                    .ok_or_else(|| format!("missing physical proof for {name}"))
+            })
+            .collect()
+    };
+    let original = fingerprints("one", "aaa")?;
+    assert_eq!(original.len(), 3);
+    assert_eq!(original, fingerprints("one", "aaa")?);
+    let imported = fingerprints("two", "aaa")?;
+    assert_ne!(original["imported"], imported["imported"]);
+    assert_eq!(original["local"], imported["local"]);
+    assert_eq!(original["unrelated"], imported["unrelated"]);
+    let local = fingerprints("one", "bbb")?;
+    assert_ne!(original["local"], local["local"]);
+    assert_eq!(original["imported"], local["imported"]);
+    assert_eq!(original["unrelated"], local["unrelated"]);
+    Ok(())
+}
+
 /// A loan-free match scrutinee is retained as a reusable owner fact instead of forcing a source fallback.
 #[test]
 fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::error::Error>> {

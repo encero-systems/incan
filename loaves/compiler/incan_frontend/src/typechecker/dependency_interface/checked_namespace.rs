@@ -457,6 +457,7 @@ impl CheckedNamespaceInterface {
             member_type_aliases: Arc::default(),
             registry_definitions: None,
             registry_consts: Arc::default(),
+            const_witnesses: Arc::default(),
             member_partial_projections: Arc::default(),
             direct_member_symbols: symbols,
             direct_member_type_aliases: Arc::default(),
