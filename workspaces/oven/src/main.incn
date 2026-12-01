@@ -37,7 +37,7 @@ from project_lock import ensure_project_lock_with_admission, locked_report, pars
 from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
-from toolchain import load_toolchain, readmit_relinked_installation, rust_compiler
+from toolchain import installed_libraries, load_toolchain, readmit_relinked_installation, rust_compiler
 from home_paths import release_directory
 from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
 from formatting import format_paths, parse_arguments as format_options
@@ -411,7 +411,8 @@ def dispatch_inspection_or_maintenance(command: str, rest: list[str]) -> bool:
             return true
         match parse_bakery(rest):
             Err(reason) => argument_error("bakery", reason)
-            Ok(keep_days) => finish("bakery", bakery_command(keep_days))
+            Ok(keep_days) =>
+                finish("bakery", installed_libraries().and_then((installed) => bakery_command(keep_days, installed)))
         return true
     return false
 
