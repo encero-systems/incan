@@ -7,16 +7,25 @@ use super::{
 
 use std::os::unix::process::CommandExt;
 
+/// The entry kinds that take one operand: a publisher scope, a Loaf identity, a project root or a repository URL.
+const ONE_OPERAND_KINDS: [&str; 4] = ["publisher", "loaf", "project", "repository"];
+/// The entry kind that takes a repository URL and one of its commits.
+const COMMIT_KIND: &str = "commit";
+
 /// One exact trust entry offered by Oven after unattended preparation stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct TrustEntry {
-    /// Oven's entry kind: publisher, Loaf, or project.
+    /// Oven's entry kind: publisher, Loaf, project, repository or commit.
     kind: String,
-    /// The publisher scope, Loaf identity, or absolute project root.
-    value: String,
+    /// The entry's operands: one for every kind but `commit`, which names a repository URL and one of its commits.
+    operands: Vec<String>,
 }
 
 /// Read the machine-invocable command from each stable missing-trust stop without re-deciding policy in the editor.
+///
+/// A commit entry's operands are its repository URL and its commit, split at the last space: a canonical repository
+/// URL holds no space and a commit is hexadecimal. Every other kind keeps the rest of the line as its one operand, so
+/// a project path may hold spaces.
 pub(super) fn trust_entries_from_stop(stop: &str) -> Vec<TrustEntry> {
     let mut entries = Vec::new();
     for line in stop.lines() {
@@ -27,15 +36,25 @@ pub(super) fn trust_entries_from_stop(stop: &str) -> Vec<TrustEntry> {
         else {
             continue;
         };
-        let Some((kind, value)) = command.split_once(' ') else {
+        let Some((kind, rest)) = command.split_once(' ') else {
             continue;
         };
-        if !matches!(kind, "publisher" | "loaf" | "project") || value.is_empty() {
+        let operands = if kind == COMMIT_KIND {
+            match rest.rsplit_once(' ') {
+                Some((url, commit)) => vec![url.to_string(), commit.to_string()],
+                None => continue,
+            }
+        } else if ONE_OPERAND_KINDS.contains(&kind) {
+            vec![rest.to_string()]
+        } else {
+            continue;
+        };
+        if operands.iter().any(String::is_empty) {
             continue;
         }
         let entry = TrustEntry {
             kind: kind.to_string(),
-            value: value.to_string(),
+            operands,
         };
         if !entries.contains(&entry) {
             entries.push(entry);
@@ -54,15 +73,17 @@ pub(super) fn diagnostic_is_not_trusted(diagnostic: &Diagnostic) -> bool {
 
 /// Build the standard LSP quick fix whose command carries only the entry Oven already chose.
 pub(super) fn trust_code_action(entry: &TrustEntry) -> CodeActionOrCommand {
+    let mut arguments = vec![json!(entry.kind)];
+    arguments.extend(entry.operands.iter().map(|operand| json!(operand)));
     CodeActionOrCommand::CodeAction(CodeAction {
-        title: format!("Trust {} {}", entry.kind, entry.value),
+        title: format!("Trust {} {}", entry.kind, entry.operands.join(" ")),
         kind: Some(CodeActionKind::QUICKFIX),
         diagnostics: None,
         edit: None,
         command: Some(Command {
             title: "Add compile-time trust entry".to_string(),
             command: ADD_TRUST_COMMAND.to_string(),
-            arguments: Some(vec![json!(entry.kind), json!(entry.value)]),
+            arguments: Some(arguments),
         }),
         is_preferred: Some(false),
         disabled: None,
@@ -87,7 +108,8 @@ impl IncanLanguageServer {
                 MessageType::WARNING,
                 format!(
                     "Trust {} {} to run its compile-time code during unattended editor analysis?",
-                    entry.kind, entry.value
+                    entry.kind,
+                    entry.operands.join(" ")
                 ),
                 Some(vec![MessageActionItem {
                     title: confirmation.clone(),
@@ -107,22 +129,37 @@ impl IncanLanguageServer {
     }
 }
 
-/// Decode the fixed command arguments and reject callers that try to smuggle Oven options through the value.
+/// Decode the fixed command arguments and reject callers that try to smuggle Oven options through an operand.
+///
+/// The arguments are `[kind, value]` for a publisher, Loaf, project or repository entry, and `[kind, url, commit]`
+/// for a commit entry.
 fn trust_entry_from_arguments(arguments: &[serde_json::Value]) -> std::result::Result<TrustEntry, String> {
-    let [kind, value] = arguments else {
-        return Err(format!("{ADD_TRUST_COMMAND} expects [kind, value]"));
+    let Some((kind, operands)) = arguments.split_first() else {
+        return Err(format!(
+            "{ADD_TRUST_COMMAND} expects [kind, value] or [commit, url, commit]"
+        ));
     };
     let kind = kind
         .as_str()
-        .filter(|kind| matches!(*kind, "publisher" | "loaf" | "project"))
-        .ok_or_else(|| "trust kind must be publisher, loaf, or project".to_string())?;
-    let value = value
-        .as_str()
-        .filter(|value| !value.is_empty() && !value.starts_with('-'))
-        .ok_or_else(|| "trust value must be a non-option string".to_string())?;
+        .filter(|kind| *kind == COMMIT_KIND || ONE_OPERAND_KINDS.contains(kind))
+        .ok_or_else(|| "trust kind must be publisher, loaf, project, repository or commit".to_string())?;
+    let expected = if kind == COMMIT_KIND { 2 } else { 1 };
+    if operands.len() != expected {
+        return Err(format!("trust kind {kind} takes {expected} operand(s)"));
+    }
+    let operands = operands
+        .iter()
+        .map(|operand| {
+            operand
+                .as_str()
+                .filter(|value| !value.is_empty() && !value.starts_with('-'))
+                .map(str::to_string)
+                .ok_or_else(|| "a trust operand must be a non-option string".to_string())
+        })
+        .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(TrustEntry {
         kind: kind.to_string(),
-        value: value.to_string(),
+        operands,
     })
 }
 
@@ -136,7 +173,7 @@ fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
         .arg("trust")
         .arg("add")
         .arg(&entry.kind)
-        .arg(&entry.value)
+        .args(&entry.operands)
         .output()
         .map_err(|error| format!("cannot run {}: {error}", incan.display()))?;
     if !output.status.success() {
@@ -149,29 +186,53 @@ fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
 mod tests {
     use super::{TrustEntry, json, trust_entries_from_stop, trust_entry_from_arguments};
 
-    /// Stable stops yield deduplicated exact entries and ignore unrelated prose.
+    /// One expected entry.
+    fn entry(kind: &str, operands: &[&str]) -> TrustEntry {
+        TrustEntry {
+            kind: kind.to_string(),
+            operands: operands.iter().map(|operand| operand.to_string()).collect(),
+        }
+    }
+
+    /// Stable stops yield deduplicated exact entries, a Git Loaf's repository and commit entries among them, and
+    /// ignore unrelated prose and a commit line without its commit.
     #[test]
     fn parses_offered_trust_entries() {
-        let stop = "error[INCAN-T0134]: stopped\n  trust with `oven trust add publisher acme`\nnoise\n  trust with `oven trust add project /work/demo`\n  trust with `oven trust add publisher acme`";
+        let stop = concat!(
+            "error[INCAN-T0134]: stopped\n",
+            "  trust with `oven trust add publisher acme`\nnoise\n",
+            "  trust with `oven trust add project /work/demo app`\n",
+            "  trust with `oven trust add publisher acme`\n",
+            "  trust with `oven trust add repository https://example.com/acme/words`\n",
+            "  trust with `oven trust add commit https://example.com/acme/words 3f2a9c41d0c8`\n",
+            "  trust with `oven trust add commit https://example.com/acme/words`",
+        );
         assert_eq!(
             trust_entries_from_stop(stop),
             vec![
-                TrustEntry {
-                    kind: "publisher".to_string(),
-                    value: "acme".to_string(),
-                },
-                TrustEntry {
-                    kind: "project".to_string(),
-                    value: "/work/demo".to_string(),
-                },
+                entry("publisher", &["acme"]),
+                entry("project", &["/work/demo app"]),
+                entry("repository", &["https://example.com/acme/words"]),
+                entry("commit", &["https://example.com/acme/words", "3f2a9c41d0c8"]),
             ]
         );
     }
 
-    /// Command arguments admit only the three policy entry kinds and reject option-shaped values.
+    /// Command arguments admit the five policy entry kinds with their operand counts and reject option-shaped
+    /// operands.
     #[test]
     fn validates_trust_command_arguments() {
         assert!(trust_entry_from_arguments(&[json!("loaf"), json!("acme/tools")]).is_ok());
+        assert!(trust_entry_from_arguments(&[json!("repository"), json!("https://example.com/acme/words")]).is_ok());
+        assert_eq!(
+            trust_entry_from_arguments(&[json!("commit"), json!("https://example.com/w"), json!("3f2a")]),
+            Ok(entry("commit", &["https://example.com/w", "3f2a"]))
+        );
+        assert!(trust_entry_from_arguments(&[json!("commit"), json!("https://example.com/w")]).is_err());
+        assert!(
+            trust_entry_from_arguments(&[json!("commit"), json!("https://example.com/w"), json!("--all")]).is_err()
+        );
+        assert!(trust_entry_from_arguments(&[json!("loaf"), json!("acme/tools"), json!("extra")]).is_err());
         assert!(trust_entry_from_arguments(&[json!("publisher"), json!("--help")]).is_err());
         assert!(trust_entry_from_arguments(&[json!("mode"), json!("observe")]).is_err());
     }
