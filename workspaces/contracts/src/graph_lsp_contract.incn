@@ -219,6 +219,7 @@ def observe_editor(
     invalid += "def overlay_wrong_type() -> int:\n    return \"wrong\"\n"
     peer.change_document(uri, 3, invalid)?
     check_live_type_error(peer, uri, invalid, 3, "return \"wrong\"")?
+    check_outline_lists(peer, uri, invalid, "overlay_wrong_type")?
     observed.append(matching_mirrors(root, previous, relative, invalid)?)
     peer.change_document(uri, 4, revised)?
     peer.diagnostics(uri, 4)?
@@ -413,6 +414,22 @@ def check_live_type_error(mut peer: Peer, uri: str, source: str, version: int, s
     ):
         return Err("the unsaved type error did not identify the authored return")
     return Ok(None)
+
+
+def check_outline_lists(mut peer: Peer, uri: str, source: str, name: str) -> Result[None, str]:
+    """Require the outline of the current editor version to list the function `name` on its authored line."""
+    mut expected = -1
+    lines = source.split("\n")
+    for index in range(len(lines)):
+        if lines[index].startswith(f"def {name}("):
+            expected = index
+    document = JsonValue.object({"uri": JsonValue.string(uri)})
+    outline = peer.request(14, "textDocument/documentSymbol", JsonValue.object({"textDocument": document}))?
+    for symbol in json_result(outline.expect_array())?:
+        start = required(required(symbol, "range")?, "start")?
+        if required_text(symbol, "name")? == name and required(start, "line")?.as_int() == Some(expected):
+            return Ok(None)
+    return Err(f"the outline of the edited document does not list `{name}` on its authored line")
 
 
 def check_profile(incan: str, project: Path, source: Path, observed_view: str) -> Result[None, str]:
