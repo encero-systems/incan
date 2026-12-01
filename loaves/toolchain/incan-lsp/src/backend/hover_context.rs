@@ -4,8 +4,11 @@ use super::{
     CanonicalSymbolId, CheckedIdentityOccurrence, CheckedIdentitySnapshot, ClassmethodContext, Declaration,
     DocumentState, HashMap, HashSet, Hover, HoverContents, Location, MarkupContent, MarkupKind, MethodDecl, Program,
     RelatedDeclarationSources, ResolvedType, Span, SymbolOrigin, TypeCheckInfo, TypeParam, Url, ValueTypeFact,
-    ValueTypeKind, decorators, keywords, lexer, span_to_range,
+    ValueTypeKind, decorators, keywords, span_to_range,
 };
+
+pub(super) use incan_syntax::source_tokens::identifier_at_offset;
+use incan_syntax::source_tokens::{declaration_binding_span, first_identifier_span_named, reference_token_span};
 
 /// Collect import aliases visible to LSP decorator resolution.
 pub(super) fn collect_import_aliases(ast: &Program) -> HashMap<String, Vec<String>> {
@@ -113,51 +116,6 @@ pub(super) fn classmethod_context_at_offset(
     None
 }
 
-/// Return the identifier containing or immediately preceding an offset.
-pub(super) fn identifier_at_offset(source: &str, offset: usize) -> Option<(String, Span)> {
-    if source.is_empty() {
-        return None;
-    }
-    let mut cursor = offset.min(source.len().saturating_sub(1));
-    if !source
-        .as_bytes()
-        .get(cursor)
-        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-    {
-        if cursor == 0 {
-            return None;
-        }
-        cursor -= 1;
-        if !source
-            .as_bytes()
-            .get(cursor)
-            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        {
-            return None;
-        }
-    }
-
-    let mut start = cursor;
-    while start > 0 {
-        let prev = source.as_bytes()[start - 1];
-        if !(prev.is_ascii_alphanumeric() || prev == b'_') {
-            break;
-        }
-        start -= 1;
-    }
-
-    let mut end = cursor + 1;
-    while end < source.len() {
-        let next = source.as_bytes()[end];
-        if !(next.is_ascii_alphanumeric() || next == b'_') {
-            break;
-        }
-        end += 1;
-    }
-
-    Some((source[start..end].to_string(), Span::new(start, end)))
-}
-
 /// Resolve the canonical identity under a cursor without guessing from its spelling.
 pub(super) fn checked_identity_at_offset(
     document_uri: &Url,
@@ -174,7 +132,7 @@ pub(super) fn checked_identity_at_offset(
         .resolved_identities
         .iter()
         .filter_map(|(span, identity)| {
-            let reference_span = checked_reference_token_span(source, *span, identity)?;
+            let reference_span = reference_token_span(source, *span, &identity.declaration_name)?;
             (reference_span == token_span).then_some((identity, reference_span))
         })
         .min_by_key(|(_, span)| span.end.saturating_sub(span.start))
@@ -190,8 +148,7 @@ pub(super) fn checked_identity_at_offset(
             if binding.local_name != identifier {
                 continue;
             }
-            let Some(binding_span) = checked_declaration_binding_span(ast, source, declaration_span, &identifier)
-            else {
+            let Some(binding_span) = declaration_binding_span(ast, source, declaration_span, &identifier) else {
                 continue;
             };
             if binding_span == token_span
@@ -261,109 +218,6 @@ pub(super) fn known_checked_identities(type_info: &TypeCheckInfo) -> Vec<Canonic
     identities
 }
 
-/// Find the exact source token which one checked top-level binding introduced.
-pub(super) fn checked_declaration_binding_span(
-    ast: &Program,
-    source: &str,
-    declaration_span: Span,
-    local_name: &str,
-) -> Option<Span> {
-    let declaration = ast
-        .declarations
-        .iter()
-        .find(|declaration| declaration.span == declaration_span)?;
-    let named_spans = identifier_spans(declaration_span, source)
-        .into_iter()
-        .filter(|(name, _)| name == local_name)
-        .map(|(_, span)| span)
-        .collect::<Vec<_>>();
-    match &declaration.node {
-        Declaration::Import(_) => named_spans.last().copied(),
-        Declaration::Alias(_) | Declaration::Partial(_) => named_spans.first().copied(),
-        declaration => {
-            let keyword = declaration_binding_keyword(declaration)?;
-            let keyword_end = identifier_spans(declaration_span, source)
-                .into_iter()
-                .find(|(name, _)| name == keyword)
-                .map(|(_, span)| span.end)?;
-            named_spans.into_iter().find(|span| span.start >= keyword_end)
-        }
-    }
-}
-
-/// Surface keyword immediately preceding a named top-level declaration.
-pub(super) fn declaration_binding_keyword(declaration: &Declaration) -> Option<&'static str> {
-    match declaration {
-        Declaration::Const(_) => Some("const"),
-        Declaration::Static(_) => Some("static"),
-        Declaration::Model(_) => Some("model"),
-        Declaration::Capability(_) => Some("capability"),
-        Declaration::Class(_) => Some("class"),
-        Declaration::Trait(_) => Some("trait"),
-        Declaration::TypeAlias(_) | Declaration::Newtype(_) => Some("type"),
-        Declaration::Enum(_) => Some("enum"),
-        Declaration::Function(_) => Some("def"),
-        Declaration::TestModule(_) => Some("test"),
-        Declaration::Import(_)
-        | Declaration::Alias(_)
-        | Declaration::Partial(_)
-        | Declaration::VocabBlock(_)
-        | Declaration::Docstring(_) => None,
-    }
-}
-
-/// Return every lexer-recognized identifier or keyword token inside a checked source span.
-pub(super) fn identifier_spans(span: Span, source: &str) -> Vec<(String, Span)> {
-    let Some(fragment) = source.get(span.start..span.end) else {
-        return Vec::new();
-    };
-    let Ok(tokens) = lexer::lex(fragment) else {
-        return Vec::new();
-    };
-    tokens
-        .into_iter()
-        .filter_map(|token| {
-            let name = match token.kind {
-                lexer::TokenKind::Ident(name) => name,
-                lexer::TokenKind::Keyword(id) => keywords::as_str(id).to_string(),
-                _ => return None,
-            };
-            Some((
-                name,
-                Span {
-                    start: span.start + token.span.start,
-                    end: span.start + token.span.end,
-                    expansion: span.expansion,
-                },
-            ))
-        })
-        .collect()
-}
-
-/// Return the first identifier token named `name` within a checked source span.
-pub(super) fn first_identifier_span_named(source: &str, span: Span, name: &str) -> Option<Span> {
-    identifier_spans(span, source)
-        .into_iter()
-        .find_map(|(candidate, span)| (candidate == name).then_some(span))
-}
-
-/// Narrow a reference fact that covers a qualified access or call to the token which denotes its target.
-pub(super) fn checked_reference_token_span(source: &str, span: Span, identity: &CanonicalSymbolId) -> Option<Span> {
-    let fragment = source.get(span.start..span.end)?;
-    let target_end = fragment.find('(').map(|offset| span.start + offset).unwrap_or(span.end);
-    let target_span = Span {
-        end: target_end,
-        ..span
-    };
-    let tokens = identifier_spans(target_span, source);
-    tokens
-        .iter()
-        .rev()
-        .find(|(name, _)| name == &identity.declaration_name)
-        .or_else(|| tokens.last())
-        .map(|(_, span)| *span)
-}
-
 /// Project a canonical identity to its genuine source file, if that exact source was retained by the analysis.
 pub(super) fn definition_location_for_identity(
     identity: &CanonicalSymbolId,
@@ -421,7 +275,7 @@ pub(super) fn is_private_function_binding(
                     .iter()
                     .any(|binding| &binding.local_name == name && binding.canonical.as_ref() == Some(identity))
             })
-        && checked_declaration_binding_span(ast, &doc.source, span, name) == Some(occurrence.span)
+        && declaration_binding_span(ast, &doc.source, span, name) == Some(occurrence.span)
 }
 
 /// Render the compiler-owned identity and its authored signature when one was requested.

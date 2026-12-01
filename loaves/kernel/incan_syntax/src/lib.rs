@@ -28,9 +28,11 @@ pub mod ast_walk;
 pub mod compiler_stack;
 pub mod decorator_paths;
 pub mod diagnostics;
+pub mod editor_document;
 pub mod lexer;
 pub mod parser;
 pub mod source_security;
+pub mod source_tokens;
 #[cfg(test)]
 mod test_rows;
 pub mod token_helpers;
