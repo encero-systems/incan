@@ -1,17 +1,54 @@
 //! Checked API metadata, registry and C binding previews at a source offset.
 
-use super::{
-    ApiDeclaration, ApiMetadataPreview, ApiMethod, CAbiInteropArtifacts, CBindingPreview, CBindingType, COutputMode,
-    CResourceAccess, CheckedApiMetadata, Declaration, EnumValueTypeExport, FieldExport, HashMap, Program,
-    RegistryPreview, SourceAnchor, api_class_markdown, api_const_markdown, api_enum_markdown,
-    api_enum_variant_markdown, api_field_markdown, api_function_markdown, api_method_markdown, api_model_markdown,
-    api_newtype_markdown, api_partial_markdown, api_static_markdown, api_trait_markdown, api_type_alias_markdown,
-    c_binding_descriptor_identity, checked_api_markdown, constructors, link_capability_as_str, scalar_type_as_str,
-    typechecker,
+use std::collections::HashMap;
+
+use super::api_markdown::{
+    api_class_markdown, api_const_markdown, api_enum_markdown, api_enum_variant_markdown, api_field_markdown,
+    api_function_markdown, api_method_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown,
+    api_static_markdown, api_trait_markdown, api_type_alias_markdown, checked_api_markdown,
 };
+use crate::api_metadata::{ApiDeclaration, ApiMethod, CheckedApiMetadata, SourceAnchor};
+use crate::ast::{Declaration, Program, Span};
+use crate::library_manifest::{EnumValueTypeExport, FieldExport};
+use crate::typechecker::{
+    self, CAbiInteropArtifacts, CBindingType, COutputMode, CResourceAccess, c_binding_descriptor_identity,
+};
+use incan_lang::lang::c_abi::{link_capability_as_str, scalar_type_as_str};
+use incan_lang::lang::surface::constructors;
+
+/// One checked public API declaration's markdown at the span that names it in the source.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApiMetadataPreview {
+    /// The declaration's name in the source.
+    pub span: Span,
+    /// The rendered checked API markdown.
+    pub markdown: String,
+}
+
+/// One checked RFC 113 registry membership projected into editor affordances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistryPreview {
+    /// The registration that records the membership.
+    pub registration_span: Span,
+    /// The registered subject.
+    pub subject_span: Span,
+    /// The rendered membership markdown.
+    pub markdown: String,
+}
+
+/// One checked C declaration or source call projected into editor affordances.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CBindingPreview {
+    /// The declaration or call the preview is shown on.
+    pub span: Span,
+    /// The C declaration it binds to.
+    pub declaration_span: Span,
+    /// The rendered C binding markdown.
+    pub markdown: String,
+}
 
 /// Build hover-ready checked API snippets for public metadata declarations in an analyzed document.
-pub(super) fn api_metadata_previews(ast: &Program, metadata: &CheckedApiMetadata) -> Vec<ApiMetadataPreview> {
+pub fn api_metadata_previews(ast: &Program, metadata: &CheckedApiMetadata) -> Vec<ApiMetadataPreview> {
     let mut previews = Vec::new();
     for declaration in &metadata.declarations {
         match declaration {
@@ -77,10 +114,7 @@ pub(super) fn api_metadata_previews(ast: &Program, metadata: &CheckedApiMetadata
 }
 
 /// Return the most precise checked API preview containing `offset`.
-pub(super) fn api_metadata_preview_at_offset(
-    previews: &[ApiMetadataPreview],
-    offset: usize,
-) -> Option<&ApiMetadataPreview> {
+pub fn api_metadata_preview_at_offset(previews: &[ApiMetadataPreview], offset: usize) -> Option<&ApiMetadataPreview> {
     previews
         .iter()
         .filter(|preview| preview.span.start <= offset && offset < preview.span.end)
@@ -89,7 +123,7 @@ pub(super) fn api_metadata_preview_at_offset(
 
 /// Build registry-membership hover data from the successful typecheck artifact. The LSP deliberately consumes this
 /// shared checked graph projection rather than resolving `@describe` syntax a second time.
-pub(super) fn registry_previews(artifacts: &typechecker::RegistryArtifacts) -> Vec<RegistryPreview> {
+pub fn registry_previews(artifacts: &typechecker::RegistryArtifacts) -> Vec<RegistryPreview> {
     artifacts
         .descriptions
         .iter()
@@ -111,7 +145,7 @@ pub(super) fn registry_previews(artifacts: &typechecker::RegistryArtifacts) -> V
 }
 
 /// Return the most specific registry membership attached at an editor offset.
-pub(super) fn registry_preview_at_offset(previews: &[RegistryPreview], offset: usize) -> Option<&RegistryPreview> {
+pub fn registry_preview_at_offset(previews: &[RegistryPreview], offset: usize) -> Option<&RegistryPreview> {
     previews
         .iter()
         .filter(|preview| preview.registration_span.start <= offset && offset < preview.registration_span.end)
@@ -128,7 +162,7 @@ pub(super) fn registry_preview_at_offset(previews: &[RegistryPreview], offset: u
 /// This keeps the editor on the declaration-level contract: it does not inspect native output, linker commands, or
 /// a future Oven receipt. A raw-call preview points back to its exact checked declaration so navigation does not have
 /// to infer the binding from source spelling.
-pub(super) fn c_binding_previews(artifacts: &CAbiInteropArtifacts, module_path: &[String]) -> Vec<CBindingPreview> {
+pub fn c_binding_previews(artifacts: &CAbiInteropArtifacts, module_path: &[String]) -> Vec<CBindingPreview> {
     let mut descriptors = artifacts.bindings.values().collect::<Vec<_>>();
     descriptors.sort_by(|left, right| {
         left.span
@@ -175,7 +209,7 @@ pub(super) fn c_binding_previews(artifacts: &CAbiInteropArtifacts, module_path: 
                 raw_call
                     .owner
                     .as_ref()
-                    .map(|owner| format!("`{}` ({})", owner.name, if owner.visibility == incan_syntax::ast::Visibility::Public { "public" } else { "private" }))
+                    .map(|owner| format!("`{}` ({})", owner.name, if owner.visibility == crate::ast::Visibility::Public { "public" } else { "private" }))
                     .unwrap_or_else(|| "not a named callable".to_string()),
             ),
         });
@@ -185,8 +219,8 @@ pub(super) fn c_binding_previews(artifacts: &CAbiInteropArtifacts, module_path: 
 }
 
 /// Render one checked C declaration as source-level contract facts suitable for hover.
-pub(super) fn c_binding_declaration_markdown(
-    descriptor: &incan_frontend::typechecker::CBindingDescriptor,
+pub fn c_binding_declaration_markdown(
+    descriptor: &crate::typechecker::CBindingDescriptor,
     module_path: &[String],
 ) -> String {
     let resources = if descriptor.resources.is_empty() {
@@ -245,7 +279,7 @@ pub(super) fn c_binding_declaration_markdown(
 }
 
 /// Render one checked symbol signature without exposing native carrier types.
-pub(super) fn c_binding_symbol_signature(symbol: &incan_frontend::typechecker::CBindingSymbol) -> String {
+pub fn c_binding_symbol_signature(symbol: &crate::typechecker::CBindingSymbol) -> String {
     let parameters = symbol
         .parameters
         .iter()
@@ -260,7 +294,7 @@ pub(super) fn c_binding_symbol_signature(symbol: &incan_frontend::typechecker::C
 }
 
 /// Render the checked source vocabulary for a structural C type.
-pub(super) fn c_binding_type_spelling(ty: &CBindingType) -> String {
+pub fn c_binding_type_spelling(ty: &CBindingType) -> String {
     match ty {
         CBindingType::Scalar(scalar) => scalar_type_as_str(*scalar).to_string(),
         CBindingType::Pointer { mutable, pointee } => format!(
@@ -291,7 +325,7 @@ pub(super) fn c_binding_type_spelling(ty: &CBindingType) -> String {
 }
 
 /// Return the most precise checked C preview containing an editor offset.
-pub(super) fn c_binding_preview_at_offset(previews: &[CBindingPreview], offset: usize) -> Option<&CBindingPreview> {
+pub fn c_binding_preview_at_offset(previews: &[CBindingPreview], offset: usize) -> Option<&CBindingPreview> {
     previews
         .iter()
         .filter(|preview| preview.span.start <= offset && offset < preview.span.end)
@@ -299,7 +333,7 @@ pub(super) fn c_binding_preview_at_offset(previews: &[CBindingPreview], offset: 
 }
 
 /// Convert a metadata anchor to an LSP preview entry.
-pub(super) fn preview_for_anchor(anchor: &SourceAnchor, markdown: String) -> ApiMetadataPreview {
+pub fn preview_for_anchor(anchor: &SourceAnchor, markdown: String) -> ApiMetadataPreview {
     ApiMetadataPreview {
         span: anchor.span,
         markdown,
@@ -307,7 +341,7 @@ pub(super) fn preview_for_anchor(anchor: &SourceAnchor, markdown: String) -> Api
 }
 
 /// Find a top-level declaration by its exported source name.
-pub(super) fn find_top_level_decl<'a>(ast: &'a Program, name: &str) -> Option<&'a Declaration> {
+pub fn find_top_level_decl<'a>(ast: &'a Program, name: &str) -> Option<&'a Declaration> {
     ast.declarations.iter().find_map(|decl| match &decl.node {
         Declaration::Function(function) if function.name == name => Some(&decl.node),
         Declaration::Model(model) if model.name == name => Some(&decl.node),
@@ -324,12 +358,12 @@ pub(super) fn find_top_level_decl<'a>(ast: &'a Program, name: &str) -> Option<&'
 }
 
 /// Add variant-level previews for checked public enum variants using AST source spans.
-pub(super) fn push_enum_variant_previews(
+pub fn push_enum_variant_previews(
     previews: &mut Vec<ApiMetadataPreview>,
     owner: &str,
     value_type: Option<EnumValueTypeExport>,
-    checked_variants: &[incan_frontend::api_metadata::ApiEnumVariant],
-    ast_variants: &[incan_syntax::ast::Spanned<incan_syntax::ast::VariantDecl>],
+    checked_variants: &[crate::api_metadata::ApiEnumVariant],
+    ast_variants: &[crate::ast::Spanned<crate::ast::VariantDecl>],
 ) {
     for variant in ast_variants {
         let Some(checked) = checked_variants
@@ -346,11 +380,11 @@ pub(super) fn push_enum_variant_previews(
 }
 
 /// Add field-level previews for checked public model/class fields using AST source spans.
-pub(super) fn push_field_previews(
+pub fn push_field_previews(
     previews: &mut Vec<ApiMetadataPreview>,
     owner: &str,
     checked_fields: &[FieldExport],
-    ast_fields: &[incan_syntax::ast::Spanned<incan_syntax::ast::FieldDecl>],
+    ast_fields: &[crate::ast::Spanned<crate::ast::FieldDecl>],
 ) {
     for field in ast_fields {
         let Some(checked) = checked_fields.iter().find(|checked| checked.name == field.node.name) else {
@@ -364,7 +398,7 @@ pub(super) fn push_field_previews(
 }
 
 /// Add method-level previews using checked API metadata method anchors.
-pub(super) fn push_method_previews(previews: &mut Vec<ApiMetadataPreview>, owner: &str, methods: &[ApiMethod]) {
+pub fn push_method_previews(previews: &mut Vec<ApiMetadataPreview>, owner: &str, methods: &[ApiMethod]) {
     for method in methods {
         previews.push(preview_for_anchor(&method.anchor, api_method_markdown(owner, method)));
     }

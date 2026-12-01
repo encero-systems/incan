@@ -1,13 +1,16 @@
 //! Markdown and signature rendering for checked API metadata.
 
-use super::{
+use crate::api_metadata::{
     ApiClass, ApiConst, ApiEnum, ApiFunction, ApiMethod, ApiModel, ApiNewtype, ApiPartial, ApiStatic, ApiTrait,
-    ApiTypeAlias, EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport,
-    ParamKindExport, ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
+    ApiTypeAlias,
+};
+use crate::library_manifest::{
+    EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport, ParamKindExport,
+    ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
 };
 
 /// Format a checked public function preview as hover markdown.
-pub(super) fn api_function_markdown(function: &ApiFunction) -> String {
+pub fn api_function_markdown(function: &ApiFunction) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, function.docstring.as_deref());
     if !function.decorators.is_empty() {
@@ -21,7 +24,7 @@ pub(super) fn api_function_markdown(function: &ApiFunction) -> String {
 }
 
 /// Format a checked public partial callable preset preview as hover markdown.
-pub(super) fn api_partial_markdown(partial: &ApiPartial) -> String {
+pub fn api_partial_markdown(partial: &ApiPartial) -> String {
     let mut facts = Vec::new();
     facts.push(format!("target: `{}`", partial.target_path.join("::")));
     facts.push(format!("target kind: `{:?}`", partial.target_kind));
@@ -50,7 +53,7 @@ pub(super) fn api_partial_markdown(partial: &ApiPartial) -> String {
 }
 
 /// Format a checked public model preview as hover markdown.
-pub(super) fn api_model_markdown(model: &ApiModel) -> String {
+pub fn api_model_markdown(model: &ApiModel) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, model.docstring.as_deref());
     push_list_fact(&mut facts, "derives", &model.derives);
@@ -65,7 +68,7 @@ pub(super) fn api_model_markdown(model: &ApiModel) -> String {
 }
 
 /// Format a checked public class preview as hover markdown.
-pub(super) fn api_class_markdown(class: &ApiClass) -> String {
+pub fn api_class_markdown(class: &ApiClass) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, class.docstring.as_deref());
     if let Some(parent) = &class.extends {
@@ -83,7 +86,7 @@ pub(super) fn api_class_markdown(class: &ApiClass) -> String {
 }
 
 /// Format a checked public trait preview as hover markdown.
-pub(super) fn api_trait_markdown(trait_decl: &ApiTrait) -> String {
+pub fn api_trait_markdown(trait_decl: &ApiTrait) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, trait_decl.docstring.as_deref());
     if !trait_decl.supertraits.is_empty() {
@@ -111,7 +114,7 @@ pub(super) fn api_trait_markdown(trait_decl: &ApiTrait) -> String {
 }
 
 /// Format a checked public enum preview as hover markdown.
-pub(super) fn api_enum_markdown(enum_decl: &ApiEnum) -> String {
+pub fn api_enum_markdown(enum_decl: &ApiEnum) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, enum_decl.docstring.as_deref());
     push_list_fact(&mut facts, "derives", &enum_decl.derives);
@@ -131,10 +134,10 @@ pub(super) fn api_enum_markdown(enum_decl: &ApiEnum) -> String {
 }
 
 /// Format a checked public enum variant preview as hover markdown.
-pub(super) fn api_enum_variant_markdown(
+pub fn api_enum_variant_markdown(
     owner: &str,
     value_type: Option<EnumValueTypeExport>,
-    variant: &incan_frontend::api_metadata::ApiEnumVariant,
+    variant: &crate::api_metadata::ApiEnumVariant,
 ) -> String {
     let mut facts = Vec::new();
     if !variant.fields.is_empty() {
@@ -162,7 +165,7 @@ pub(super) fn api_enum_variant_markdown(
 }
 
 /// Format a checked public newtype or rusttype preview as hover markdown.
-pub(super) fn api_newtype_markdown(newtype: &ApiNewtype) -> String {
+pub fn api_newtype_markdown(newtype: &ApiNewtype) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, newtype.docstring.as_deref());
     facts.push(format!("underlying: `{}`", format_type_ref(&newtype.underlying)));
@@ -181,7 +184,7 @@ pub(super) fn api_newtype_markdown(newtype: &ApiNewtype) -> String {
 }
 
 /// Format a checked public type-alias preview as hover markdown.
-pub(super) fn api_type_alias_markdown(alias: &ApiTypeAlias) -> String {
+pub fn api_type_alias_markdown(alias: &ApiTypeAlias) -> String {
     checked_api_markdown(
         format!(
             "pub type {}{} = {}",
@@ -195,7 +198,7 @@ pub(super) fn api_type_alias_markdown(alias: &ApiTypeAlias) -> String {
 }
 
 /// Format a checked public const preview as hover markdown.
-pub(super) fn api_const_markdown(konst: &ApiConst) -> String {
+pub fn api_const_markdown(konst: &ApiConst) -> String {
     let mut facts = Vec::new();
     if let Some(value) = &konst.value {
         facts.push(format!("safe value: `{value:?}`"));
@@ -208,7 +211,7 @@ pub(super) fn api_const_markdown(konst: &ApiConst) -> String {
 }
 
 /// Format a checked public static preview as hover markdown.
-pub(super) fn api_static_markdown(static_decl: &ApiStatic) -> String {
+pub fn api_static_markdown(static_decl: &ApiStatic) -> String {
     checked_api_markdown(
         format!("pub static {}: {}", static_decl.name, format_type_ref(&static_decl.ty)),
         "public static",
@@ -217,7 +220,7 @@ pub(super) fn api_static_markdown(static_decl: &ApiStatic) -> String {
 }
 
 /// Format a checked field preview on a public model or class as hover markdown.
-pub(super) fn api_field_markdown(owner: &str, field: &FieldExport) -> String {
+pub fn api_field_markdown(owner: &str, field: &FieldExport) -> String {
     let mut facts = Vec::new();
     if field.has_default {
         facts.push("has default: `true`".to_string());
@@ -240,7 +243,7 @@ pub(super) fn api_field_markdown(owner: &str, field: &FieldExport) -> String {
 }
 
 /// Format a checked method preview as hover markdown, naming its recorded visibility (#2570).
-pub(super) fn api_method_markdown(owner: &str, method: &ApiMethod) -> String {
+pub fn api_method_markdown(owner: &str, method: &ApiMethod) -> String {
     let mut facts = Vec::new();
     push_docstring_fact(&mut facts, method.docstring.as_deref());
     if !method.decorators.is_empty() {
@@ -257,7 +260,7 @@ pub(super) fn api_method_markdown(owner: &str, method: &ApiMethod) -> String {
 }
 
 /// Wrap a checked metadata signature and fact list in LSP markdown.
-pub(super) fn checked_api_markdown(signature: String, kind: &str, facts: Vec<String>) -> String {
+pub fn checked_api_markdown(signature: String, kind: &str, facts: Vec<String>) -> String {
     let mut markdown = format!("```incan\n{signature}\n```\n\n*checked API metadata: {kind}*");
     for fact in facts {
         markdown.push_str("\n\n");
@@ -267,14 +270,14 @@ pub(super) fn checked_api_markdown(signature: String, kind: &str, facts: Vec<Str
 }
 
 /// Add a trimmed raw docstring fact when metadata carries one.
-pub(super) fn push_docstring_fact(facts: &mut Vec<String>, docstring: Option<&str>) {
+pub fn push_docstring_fact(facts: &mut Vec<String>, docstring: Option<&str>) {
     if let Some(docstring) = docstring.map(str::trim).filter(|docstring| !docstring.is_empty()) {
         facts.push(format!("docstring: {}", inline_code(docstring)));
     }
 }
 
 /// Add a comma-separated list fact when the list is non-empty.
-pub(super) fn push_list_fact(facts: &mut Vec<String>, label: &str, values: &[String]) {
+pub fn push_list_fact(facts: &mut Vec<String>, label: &str, values: &[String]) {
     if values.is_empty() {
         return;
     }
@@ -289,7 +292,7 @@ pub(super) fn push_list_fact(facts: &mut Vec<String>, label: &str, values: &[Str
 }
 
 /// Format a checked API function signature.
-pub(super) fn format_api_function_signature(function: &ApiFunction) -> String {
+pub fn format_api_function_signature(function: &ApiFunction) -> String {
     let prefix = if function.is_async { "async def" } else { "def" };
     format!(
         "{prefix} {}{}({}) -> {}{}",
@@ -302,7 +305,7 @@ pub(super) fn format_api_function_signature(function: &ApiFunction) -> String {
 }
 
 /// Format a checked API method signature with its owning type.
-pub(super) fn format_api_method_signature(owner: &str, method: &ApiMethod) -> String {
+pub fn format_api_method_signature(owner: &str, method: &ApiMethod) -> String {
     let prefix = if method.is_async { "async def" } else { "def" };
     let mut params = Vec::new();
     if let Some(receiver) = &method.receiver {
@@ -323,12 +326,12 @@ pub(super) fn format_api_method_signature(owner: &str, method: &ApiMethod) -> St
 }
 
 /// Render a retained source from checked slots and field identities, never from stale parameter spelling.
-pub(super) fn format_result_source(
-    ownership: Option<&incan_frontend::library_manifest::OwnershipExport>,
+pub fn format_result_source(
+    ownership: Option<&crate::library_manifest::OwnershipExport>,
     params: &[ParamExport],
 ) -> String {
-    use incan_frontend::library_manifest::OwnershipExport;
-    use incan_frontend::ownership_metadata::SourceSlot;
+    use crate::library_manifest::OwnershipExport;
+    use crate::ownership_metadata::SourceSlot;
     let Some(OwnershipExport::Checked(contract)) = ownership else {
         return String::new();
     };
@@ -351,7 +354,7 @@ pub(super) fn format_result_source(
 }
 
 /// Format checked API type parameters in Incan source-like syntax.
-pub(super) fn format_type_params(type_params: &[TypeParamExport]) -> String {
+pub fn format_type_params(type_params: &[TypeParamExport]) -> String {
     if type_params.is_empty() {
         return String::new();
     }
@@ -381,7 +384,7 @@ pub(super) fn format_type_params(type_params: &[TypeParamExport]) -> String {
 }
 
 /// Format a checked API type bound.
-pub(super) fn format_type_bound(bound: &TypeBoundExport) -> String {
+pub fn format_type_bound(bound: &TypeBoundExport) -> String {
     if bound.type_args.is_empty() {
         return bound.name.clone();
     }
@@ -398,12 +401,12 @@ pub(super) fn format_type_bound(bound: &TypeBoundExport) -> String {
 }
 
 /// Format a checked API parameter list.
-pub(super) fn format_params(params: &[ParamExport]) -> String {
+pub fn format_params(params: &[ParamExport]) -> String {
     params.iter().map(format_param).collect::<Vec<_>>().join(", ")
 }
 
 /// Format one checked API parameter, spelling its `mut` marker when the function type carries one.
-pub(super) fn format_param(param: &ParamExport) -> String {
+pub fn format_param(param: &ParamExport) -> String {
     let prefix = match param.kind {
         ParamKindExport::Normal => "",
         ParamKindExport::RestPositional => "*",
@@ -419,7 +422,7 @@ pub(super) fn format_param(param: &ParamExport) -> String {
 }
 
 /// Format a manifest-level type reference for concise hover display.
-pub(super) fn format_type_ref(ty: &TypeRef) -> String {
+pub fn format_type_ref(ty: &TypeRef) -> String {
     match ty {
         TypeRef::Named { name, .. } => name.clone(),
         TypeRef::Trait { identity } => identity.declaration_name.clone(),
@@ -465,7 +468,7 @@ pub(super) fn format_type_ref(ty: &TypeRef) -> String {
 }
 
 /// Format checked value-enum backing metadata using Incan surface spellings.
-pub(super) fn enum_value_type_display(value_type: EnumValueTypeExport) -> &'static str {
+pub fn enum_value_type_display(value_type: EnumValueTypeExport) -> &'static str {
     match value_type {
         EnumValueTypeExport::Str => "str",
         EnumValueTypeExport::Int => "int",
@@ -473,7 +476,7 @@ pub(super) fn enum_value_type_display(value_type: EnumValueTypeExport) -> &'stat
 }
 
 /// Format a checked value-enum raw value as it appears in source-like LSP metadata.
-pub(super) fn enum_value_display(value: &EnumValueExport) -> String {
+pub fn enum_value_display(value: &EnumValueExport) -> String {
     match value {
         EnumValueExport::Str(value) => format!("{value:?}"),
         EnumValueExport::Int(value) => value.to_string(),
@@ -481,23 +484,23 @@ pub(super) fn enum_value_display(value: &EnumValueExport) -> String {
 }
 
 /// Format parsed value-enum backing metadata using Incan surface spellings.
-pub(super) fn ast_value_enum_type_display(value_type: incan_syntax::ast::ValueEnumType) -> &'static str {
+pub fn ast_value_enum_type_display(value_type: crate::ast::ValueEnumType) -> &'static str {
     match value_type {
-        incan_syntax::ast::ValueEnumType::Str => "str",
-        incan_syntax::ast::ValueEnumType::Int => "int",
+        crate::ast::ValueEnumType::Str => "str",
+        crate::ast::ValueEnumType::Int => "int",
     }
 }
 
 /// Format a parsed value-enum literal as source-like LSP metadata.
-pub(super) fn ast_value_enum_literal_display(value: &incan_syntax::ast::ValueEnumLiteral) -> String {
+pub fn ast_value_enum_literal_display(value: &crate::ast::ValueEnumLiteral) -> String {
     match value {
-        incan_syntax::ast::ValueEnumLiteral::Str(value) => format!("{value:?}"),
-        incan_syntax::ast::ValueEnumLiteral::Int(value) => value.value.to_string(),
+        crate::ast::ValueEnumLiteral::Str(value) => format!("{value:?}"),
+        crate::ast::ValueEnumLiteral::Int(value) => value.value.to_string(),
     }
 }
 
 /// Format local enum completion detail, including RFC 032 backing metadata when present.
-pub(super) fn enum_completion_detail(en: &incan_syntax::ast::EnumDecl) -> String {
+pub fn enum_completion_detail(en: &crate::ast::EnumDecl) -> String {
     match en.value_type.as_ref() {
         Some(value_type) => format!("enum {}({})", en.name, ast_value_enum_type_display(value_type.node)),
         None => format!("enum {}", en.name),
@@ -505,18 +508,12 @@ pub(super) fn enum_completion_detail(en: &incan_syntax::ast::EnumDecl) -> String
 }
 
 /// Format local enum variant completion labels as qualified enum constructors.
-pub(super) fn enum_variant_completion_label(
-    en: &incan_syntax::ast::EnumDecl,
-    variant: &incan_syntax::ast::VariantDecl,
-) -> String {
+pub fn enum_variant_completion_label(en: &crate::ast::EnumDecl, variant: &crate::ast::VariantDecl) -> String {
     format!("{}.{}", en.name, variant.name)
 }
 
 /// Format local enum variant completion detail, including RFC 032 raw value metadata when present.
-pub(super) fn enum_variant_completion_detail(
-    en: &incan_syntax::ast::EnumDecl,
-    variant: &incan_syntax::ast::VariantDecl,
-) -> String {
+pub fn enum_variant_completion_detail(en: &crate::ast::EnumDecl, variant: &crate::ast::VariantDecl) -> String {
     let mut detail = format!("variant {}.{}", en.name, variant.name);
     if let Some(value_type) = &en.value_type {
         detail.push_str(&format!(": {}", ast_value_enum_type_display(value_type.node)));
@@ -528,7 +525,7 @@ pub(super) fn enum_variant_completion_detail(
 }
 
 /// Escape a short metadata value as inline markdown code.
-pub(super) fn inline_code(value: &str) -> String {
+pub fn inline_code(value: &str) -> String {
     let value = incan_syntax::source_security::escape_bidirectional_controls(value);
     if !value.contains('`') {
         return format!("`{value}`");
@@ -557,5 +554,42 @@ mod source_security_tests {
         let rendered = inline_code("left\u{202e}`right`");
         assert_eq!(rendered, "`` left\\u{202e}`right` ``");
         assert!(!rendered.contains('\u{202e}'));
+    }
+}
+
+#[cfg(test)]
+mod ownership_signature_tests {
+    use super::format_api_function_signature;
+    use crate::api_metadata::{ApiDeclaration, collect_checked_api_metadata};
+    use crate::typechecker::TypeChecker;
+
+    /// Imported signatures render the renamed parameter slot and canonical stored fields, not stale source text.
+    #[test]
+    fn checked_source_signature_survives_parameter_rename() -> Result<(), Box<dyn std::error::Error>> {
+        let source = "model Page:\n    title: str\npub def view(page: Borrowed[Page]) -> Borrowed[str] from page.title:\n    return page.title\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker.set_current_package_identity(Some("provider".into()));
+        checker
+            .check_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let api = collect_checked_api_metadata(&program, &checker, vec!["provider".into()]);
+        let mut function = api
+            .declarations
+            .into_iter()
+            .find_map(|declaration| match declaration {
+                ApiDeclaration::Function(function) => Some(function),
+                _ => None,
+            })
+            .ok_or("missing checked public function")?;
+        function.params.first_mut().ok_or("missing parameter")?.name = "document".into();
+        let signature = format_api_function_signature(&function);
+        assert!(signature.contains("document: Borrowed[Page]"), "{signature}");
+        assert!(
+            signature.ends_with("-> Borrowed[str] from document.title"),
+            "{signature}"
+        );
+        Ok(())
     }
 }
