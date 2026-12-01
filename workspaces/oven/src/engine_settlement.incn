@@ -4,11 +4,8 @@ from rust::std::io import stdin
 from rust::std::os::fd import AsFd, OwnedFd
 from rust::std::os::unix::net import UnixStream
 from rust::std::process import Command, Stdio
-from rust::std::thread import sleep
-from rust::std::time import Duration
 from std.encoding.hex import hexlify
 from std.fs import Path
-from pub::incan_platform.children import reap_retained_children
 from pub::incan_platform.ipc import Connection
 from pub::incan_platform.store import SnapshotAdmission
 from pub::incan_platform.trace import Operation, flush as flush_trace
@@ -94,17 +91,14 @@ pub class Settlement:
 
     def serve(mut self) -> Result[None, Refusal]:
         """
-        Read one command at a time and reap every compiler worker that retires while this process is idle.
+        Read one command at a time, blocked in the read between commands, so an idle settlement uses no CPU. Its
+        retired compiler workers are reaped as they exit, whatever it is doing (`retain_child`).
 
         A closed stream ends the worker normally, whether a read or a write finds it: a coordinator that closes the
         stream as an activation completes is retiring this process, and the activation's end is the worker's own exit,
         not a failure. Any other refusal, such as a malformed header or a command out of order, is returned.
         """
         while true:
-            _ = reap_retained_children().map_err(transport)?
-            if not self.channel.transport.readable().map_err(transport)?:
-                sleep(Duration.from_millis(2))
-                continue
             match self.channel.receive():
                 Err(refusal) => return stream_end(refusal)
                 Ok(frame) =>
