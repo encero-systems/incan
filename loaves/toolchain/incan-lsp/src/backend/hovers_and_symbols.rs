@@ -2,7 +2,7 @@
 
 use super::{
     BTreeSet, CheckedIdentityOccurrence, Declaration, DocumentState, HashMap, Hover, HoverContents, MarkupContent,
-    MarkupKind, PreviewKind, Program, RustBinding, RustItemKind, RustSymbol, Span, Spanned, SymbolKind,
+    MarkupKind, PreviewKind, Program, RustBinding, RustItemKind, RustSymbol, Span, Spanned, SymbolKind, SymbolOrigin,
     builtin_list_repeat_hover, checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail,
     classmethod_context_at_offset, decorators, embedded_dsl_ownership_at_offset, embedded_dsl_ownership_hover_markdown,
     enum_completion_detail, find_decorator_at_position, format_function_signature, format_partial_decl_signature,
@@ -145,6 +145,17 @@ pub(super) fn source_surface_hover(
 pub(super) enum ResolvedValueHover {
     Ready(Hover),
     PrivateFunction(CheckedIdentityOccurrence),
+    /// A declaration's own name, whose hover the handler may extend with the declaration's impact.
+    Declaration(Hover, CheckedIdentityOccurrence),
+}
+
+/// Whether an occurrence is the name token of a declaration this document's module declares.
+fn names_own_declaration(doc: &DocumentState, occurrence: &CheckedIdentityOccurrence) -> bool {
+    let identity = &occurrence.identity;
+    let span = identity.declaration_span;
+    identity.origin == SymbolOrigin::Module(doc.checked_identities.module_path.clone())
+        && span.start <= occurrence.span.start
+        && occurrence.span.end <= span.end
 }
 
 /// Prefer checked Rust calls and imports, then contextual receivers and retained Incan identities. The source
@@ -206,7 +217,12 @@ pub(super) fn resolved_value_hover(
         return Some(if occurrence.private_function {
             ResolvedValueHover::PrivateFunction(occurrence)
         } else {
-            ResolvedValueHover::Ready(checked_identity_hover(&doc.source, &occurrence, None))
+            let hover = checked_identity_hover(&doc.source, &occurrence, None);
+            if names_own_declaration(doc, &occurrence) {
+                ResolvedValueHover::Declaration(hover, occurrence)
+            } else {
+                ResolvedValueHover::Ready(hover)
+            }
         });
     }
     if let Some((ident, span)) = &identifier

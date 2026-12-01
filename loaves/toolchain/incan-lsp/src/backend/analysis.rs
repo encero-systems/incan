@@ -180,6 +180,7 @@ impl DocumentFacts {
                 .into_iter()
                 .map(|source| (source.origin, PathBuf::from(source.path)))
                 .collect::<BTreeMap<_, _>>(),
+            module_path: document.module_path,
         };
         state.const_types = document.consts.into_iter().collect();
         state.value_types = document

@@ -53,6 +53,7 @@ mod contract_model_command;
 mod document_tests;
 mod engine_overlay;
 mod enum_details;
+mod graph_actions;
 mod graph_navigation;
 mod hover_context;
 mod hovers_and_symbols;
@@ -157,6 +158,8 @@ struct CheckedIdentitySnapshot {
     rust_calls: Vec<RustCall>,
     /// The file each identity origin names, read only when a definition is asked for.
     declaration_sources: BTreeMap<SymbolOrigin, PathBuf>,
+    /// The document's logical module path, which its own declarations name as their origin.
+    module_path: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -196,6 +199,8 @@ pub struct IncanLanguageServer {
     pending_sources: RwLock<HashMap<Url, String>>,
     /// The Loaf index of each Loaf closure a document named, by digest; asked of Oven once per digest.
     loaf_indexes: Arc<std::sync::Mutex<HashMap<String, Arc<EditorLoaves>>>>,
+    /// The document versions the editor was already told have a stale code graph.
+    stale_warnings: std::sync::Mutex<HashSet<(Url, i32)>>,
 }
 
 impl IncanLanguageServer {
@@ -208,6 +213,7 @@ impl IncanLanguageServer {
             analysis_tickets: RwLock::new(HashMap::new()),
             pending_sources: RwLock::new(HashMap::new()),
             loaf_indexes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            stale_warnings: std::sync::Mutex::new(HashSet::new()),
         }
     }
 

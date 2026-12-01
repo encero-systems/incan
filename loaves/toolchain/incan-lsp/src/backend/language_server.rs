@@ -1,5 +1,6 @@
 //! The `LanguageServer` protocol implementation.
 
+use super::graph_actions;
 use super::graph_navigation::GraphRequest;
 use super::{
     ADD_TRUST_COMMAND, Arc, CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
@@ -9,7 +10,7 @@ use super::{
     ContractModelCommandFormat, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
     DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
     EMIT_CONTRACT_MODEL_COMMAND, ExecuteCommandOptions, ExecuteCommandParams, GotoDefinitionParams,
-    GotoDefinitionResponse, HashSet, Hover, HoverParams, HoverProviderCapability, IncanLanguageServer,
+    GotoDefinitionResponse, HashSet, Hover, HoverContents, HoverParams, HoverProviderCapability, IncanLanguageServer,
     InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, Position,
     PreviewKind, Program, ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions,
     SemanticTokensOptions, SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities,
@@ -141,14 +142,15 @@ impl LanguageServer for IncanLanguageServer {
         }
     }
 
-    /// Offer deterministic source-security edits and reviewed trust commands for compiler-owned diagnostics.
+    /// Offer deterministic source-security edits, reviewed trust commands and graph-backed imports for compiler-owned
+    /// diagnostics.
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
+        let uri = &params.text_document.uri;
         let documents = self.documents.read().await;
-        let Some(document) = documents.get(&params.text_document.uri) else {
+        let Some(document) = documents.get(uri) else {
             return Ok(None);
         };
-        let mut actions =
-            source_security_code_actions(&params.text_document.uri, &document.source, &params.context.diagnostics);
+        let mut actions = source_security_code_actions(uri, &document.source, &params.context.diagnostics);
         // A trust stop names the exact entries Oven would accept in its message; the editor offers those and no others.
         for diagnostic in params
             .context
@@ -161,6 +163,31 @@ impl LanguageServer for IncanLanguageServer {
                     .iter()
                     .map(trust_code_action),
             );
+        }
+        let source = document.source.clone();
+        let ast = document.ast.clone();
+        drop(documents);
+        // An unknown name that exactly one public declaration of a project module has can be imported from it.
+        for diagnostic in &params.context.diagnostics {
+            let Some(name) = graph_actions::unknown_symbol(diagnostic).map(str::to_string) else {
+                continue;
+            };
+            let (uri, diagnostic, source, ast) = (uri.clone(), diagnostic.clone(), source.clone(), ast.clone());
+            let ask = GraphRequest::named_ask(&name);
+            let offered = self
+                .graph_answer(
+                    &uri.clone(),
+                    false,
+                    |_| Some(ask),
+                    move |_, hits| {
+                        graph_actions::import_action(&uri, &diagnostic, &name, hits, |module| {
+                            graph_actions::import_edit(&source, ast.as_ref(), module, &name)
+                        })
+                    },
+                )
+                .await
+                .flatten();
+            actions.extend(offered);
         }
         if actions.is_empty() {
             Ok(None)
@@ -263,6 +290,11 @@ impl LanguageServer for IncanLanguageServer {
                         drop(tickets);
                         self.private_function_hover(uri, ticket, version, source, occurrence)
                             .await
+                    }
+                    ResolvedValueHover::Declaration(hover, occurrence) => {
+                        drop(docs);
+                        drop(tickets);
+                        Some(self.with_impact(uri, hover, &occurrence).await)
                     }
                 };
                 return Ok(hover);
@@ -477,7 +509,7 @@ impl LanguageServer for IncanLanguageServer {
         drop(docs);
         let ask = GraphRequest::identity_ask("definition", &occurrence.identity, false);
         let found = self
-            .graph_answer(uri, |_| Some(ask), |request, hits| request.definition(hits))
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.definition(hits))
             .await
             .flatten();
         Ok(found.or(fallback).map(GotoDefinitionResponse::Scalar))
@@ -492,7 +524,7 @@ impl LanguageServer for IncanLanguageServer {
         };
         let ask = GraphRequest::identity_ask("references", &occurrence.identity, params.context.include_declaration);
         Ok(self
-            .graph_answer(uri, |_| Some(ask), |request, hits| request.references(hits))
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.references(hits))
             .await)
     }
 
@@ -508,7 +540,7 @@ impl LanguageServer for IncanLanguageServer {
         };
         let ask = GraphRequest::identity_ask("prepare", &occurrence.identity, false);
         Ok(self
-            .graph_answer(uri, |_| Some(ask), |request, hits| request.items(hits))
+            .graph_answer(uri, true, |_| Some(ask), |request, hits| request.items(hits))
             .await
             .filter(|items| !items.is_empty()))
     }
@@ -521,9 +553,13 @@ impl LanguageServer for IncanLanguageServer {
         let Some(uri) = item_document(&params.item) else {
             return Ok(None);
         };
+        if self.stale_item(&uri, &params.item).await {
+            return Ok(None);
+        }
         Ok(self
             .graph_answer(
                 &uri,
+                true,
                 |request| request.item_ask("incoming", &params.item),
                 |request, calls| request.incoming(calls),
             )
@@ -538,9 +574,13 @@ impl LanguageServer for IncanLanguageServer {
         let Some(uri) = item_document(&params.item) else {
             return Ok(None);
         };
+        if self.stale_item(&uri, &params.item).await {
+            return Ok(None);
+        }
         Ok(self
             .graph_answer(
                 &uri,
+                true,
                 |request| request.item_ask("outgoing", &params.item),
                 |request, calls| request.outgoing(calls),
             )
@@ -629,10 +669,12 @@ impl IncanLanguageServer {
     }
 
     /// Ask the engine one navigation question for a document, off the async workers, and answer only while the document
-    /// still has the buffer the answer's ranges describe.
+    /// and every open buffer still have the text the answer's ranges describe. A stale answer is dropped; with `warn`,
+    /// the editor is told once for that document version.
     async fn graph_answer<T: Send + 'static>(
         &self,
         uri: &Url,
+        warn: bool,
         ask: impl FnOnce(&GraphRequest) -> Option<serde_json::Value>,
         answer: impl FnOnce(&GraphRequest, &[serde_json::Value]) -> T + Send + 'static,
     ) -> Option<T> {
@@ -654,9 +696,71 @@ impl IncanLanguageServer {
         })
         .await
         .ok()??;
-        let documents = self.documents.read().await;
-        let current = documents.get(uri)?;
-        (current.version == request.version && current.source == request.source).then_some(answered)
+        let current = GraphRequest::for_document(uri, &*self.documents.read().await)?;
+        if current.version == request.version
+            && current.source == request.source
+            && current.open_sources == request.open_sources
+        {
+            return Some(answered);
+        }
+        if warn {
+            self.warn_stale_graph(uri, current.version).await;
+        }
+        None
+    }
+
+    /// A declaration's hover with its impact from an export Oven already holds: its references, callers and the modules
+    /// they are in. A hover never starts an export, so without one it stays as it is.
+    async fn with_impact(&self, uri: &Url, mut hover: Hover, occurrence: &CheckedIdentityOccurrence) -> Hover {
+        let ask = GraphRequest::impact_ask(&occurrence.identity);
+        let counts = self
+            .graph_answer(uri, false, |_| Some(ask), |_, hits| hits.first().cloned())
+            .await
+            .flatten();
+        if let (Some(counts), HoverContents::Markup(markup)) = (counts, &mut hover.contents) {
+            let count = |name: &str| counts[name].as_u64().unwrap_or(0);
+            markup.value.push_str(&format!(
+                "\n\n**Impact:** {} references, {} callers in {} modules",
+                count("references"),
+                count("callers"),
+                count("modules")
+            ));
+        }
+        hover
+    }
+
+    /// Whether a call hierarchy item was prepared at another version of its document; the editor is told once.
+    async fn stale_item(&self, uri: &Url, item: &CallHierarchyItem) -> bool {
+        let prepared = item
+            .data
+            .as_ref()
+            .and_then(|data| data.get("documentVersion"))
+            .and_then(serde_json::Value::as_i64);
+        let current = self.documents.read().await.get(uri).map(|document| document.version);
+        let Some(current) = current else {
+            return false;
+        };
+        if prepared == Some(i64::from(current)) {
+            return false;
+        }
+        self.warn_stale_graph(uri, current).await;
+        true
+    }
+
+    /// Tell the editor, once per document version, that a navigation answer described older text and was dropped.
+    async fn warn_stale_graph(&self, uri: &Url, version: i32) {
+        let first = self
+            .stale_warnings
+            .lock()
+            .map(|mut warned| warned.insert((uri.clone(), version)))
+            .unwrap_or(false);
+        if first {
+            let message = format!(
+                "The code graph for {} describes an older buffer; navigation answers again after the document is checked.",
+                uri.path()
+            );
+            self.client.show_message(MessageType::WARNING, message).await;
+        }
     }
 
     /// Adopt the authored signature only while the exact checked document remains current.

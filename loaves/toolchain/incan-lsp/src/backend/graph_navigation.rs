@@ -56,6 +56,16 @@ impl GraphRequest {
         serde_json::json!({"query": query, "identity": identity, "include_declaration": include_declaration})
     }
 
+    /// The impact ask a hover sends: counts from an export Oven already holds, never one it starts.
+    pub(super) fn impact_ask(identity: &CanonicalSymbolId) -> serde_json::Value {
+        serde_json::json!({"query": "impact", "identity": identity, "cached_only": true})
+    }
+
+    /// The ask for the public project declarations named `name`.
+    pub(super) fn named_ask(name: &str) -> serde_json::Value {
+        serde_json::json!({"query": "named", "name": name})
+    }
+
     /// The ask that starts from a call hierarchy item this request's document prepared at its current version; an
     /// item from another version asks nothing.
     pub(super) fn item_ask(&self, query: &str, item: &CallHierarchyItem) -> Option<serde_json::Value> {

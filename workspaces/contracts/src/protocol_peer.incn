@@ -48,6 +48,8 @@ pub class Peer:
     output: Rc[RefCell[UnixStream]]
     child: Rc[RefCell[Child]]
     framing: str = "lsp"
+    # The messages the server asked the editor to show, in order.
+    shown: list[str] = []
 
     @staticmethod
     pub def start(
@@ -120,6 +122,9 @@ pub class Peer:
         self.send(JsonValue.object(envelope))?
         for attempt in range(MAX_RESPONSE_MESSAGES):
             reply = self.receive()?
+            if string(reply, "method") == "window/showMessage":
+                if let Some(shown) = reply.get("params"):
+                    self.shown.append(string(shown, "message"))
             match reply.get("id"):
                 Some(value) =>
                     if value.as_int() == Some(identifier):
@@ -127,6 +132,10 @@ pub class Peer:
                         return reply.require("result").map_err((_) => reason)
                 None => pass
         return Err(f"protocol response did not arrive within {MAX_RESPONSE_MESSAGES} messages")
+
+    pub def shown_messages(self) -> list[str]:
+        """The messages the server asked the editor to show while it answered requests, in order."""
+        return self.shown
 
     pub def diagnostics(mut self, uri: str, version: int) -> Result[None, str]:
         """Wait for the LSP's completed checking pass before asking navigation questions."""
