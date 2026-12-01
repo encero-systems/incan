@@ -449,9 +449,13 @@ impl<'a> LinkInput<'a> {
         let metadata = file.metadata()?;
         let stamp = file_identity(&metadata);
         let record = identity_record(store, &metadata);
-        let (digest, read) = match recorded_digest(&record, &stamp) {
+        let (digest, recordable) = match recorded_digest(&record, &stamp) {
             Some(digest) => (digest, false),
-            None => (traced_link_digest(path, || digest_bytes(path, &mut file))?, true),
+            None => {
+                // The clock is read before the bytes, so a write it misses carries a newer time than a settled change.
+                let recordable = settled_change(newest_change(&metadata), stamp_clock());
+                (traced_link_digest(path, || digest_bytes(path, &mut file))?, recordable)
+            }
         };
         if expected.is_some_and(|expected| expected != digest) {
             return Err(published_content_error());
@@ -464,7 +468,7 @@ impl<'a> LinkInput<'a> {
             digest,
         };
         input.require_current()?;
-        if read {
+        if recordable {
             record_identity(&record, &format!("{} {}\n", input.stamp, input.digest));
         }
         Ok(input)
@@ -538,7 +542,8 @@ fn copy_object(source: &mut LinkInput<'_>, target: &Path) -> io::Result<()> {
 ///
 /// The store keeps one record per device and inode with the identity it was hashed at. A record whose identity still
 /// matches answers without reading the file; any write changes the identity, so the file is hashed again. A file whose
-/// identity changed while it was hashed is not recorded. `hash` reads the bytes, as the caller traces it.
+/// identity changed while it was hashed is not recorded, nor one whose last change was not yet settled
+/// ([`settled_change`]). `hash` reads the bytes, as the caller traces it.
 pub(crate) fn identified_digest(
     store: &Path,
     path: &Path,
@@ -550,8 +555,10 @@ pub(crate) fn identified_digest(
     if let Some(digest) = recorded_digest(&record, &before) {
         return Ok(digest);
     }
+    // The clock is read before the bytes, so a write it misses carries a newer time than a settled change.
+    let recordable = settled_change(newest_change(&metadata), stamp_clock());
     let digest = hash(path)?;
-    if file_identity(&fs::metadata(path)?) == before {
+    if recordable && file_identity(&fs::metadata(path)?) == before {
         record_identity(&record, &format!("{before} {digest}\n"));
     }
     Ok(digest)
@@ -583,6 +590,34 @@ pub(crate) fn file_identity(metadata: &fs::Metadata) -> String {
         metadata.ctime(),
         metadata.ctime_nsec()
     )
+}
+
+/// The later of a file's modification and status change times, as seconds and nanoseconds.
+fn newest_change(metadata: &fs::Metadata) -> (i64, i64) {
+    (metadata.mtime(), metadata.mtime_nsec()).max((metadata.ctime(), metadata.ctime_nsec()))
+}
+
+/// Whether a file whose last change is `newest` may be recorded by its identity, given `now` read from
+/// [`stamp_clock`] before its bytes: only once the clock has left that change's tick, so any later write carries a
+/// newer change time. Linux stamps file times from a coarse clock that advances once per kernel tick, so a rewrite
+/// within the tick of the last change keeps every time and only the bytes tell it apart. A whole-second time, as a
+/// filesystem without finer times keeps, waits for its second to pass. An unread clock settles nothing.
+fn settled_change(newest: (i64, i64), now: Option<(i64, i64)>) -> bool {
+    now.is_some_and(|now| if newest.1 == 0 { now.0 > newest.0 } else { now > newest })
+}
+
+/// The clock Linux stamps file times from: its coarse realtime clock.
+#[cfg(target_os = "linux")]
+const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME_COARSE;
+/// The clock the kernel stamps file times from: the realtime clock.
+#[cfg(not(target_os = "linux"))]
+const STAMP_CLOCK: libc::clockid_t = libc::CLOCK_REALTIME;
+
+/// The current time of [`STAMP_CLOCK`] as seconds and nanoseconds, or none when it cannot be read.
+fn stamp_clock() -> Option<(i64, i64)> {
+    let mut now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `now` is a valid, writable `timespec` for the whole call.
+    (unsafe { libc::clock_gettime(STAMP_CLOCK, &mut now) } == 0).then_some((now.tv_sec, now.tv_nsec))
 }
 
 /// Replace one identity record atomically; a record that cannot be written only costs the next link a hash.
@@ -634,7 +669,7 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{LAUNCHER, linker, stable_input, verified_content_object};
+    use super::{LAUNCHER, linker, newest_change, settled_change, stable_input, stamp_clock, verified_content_object};
     use std::cell::Cell;
     use std::ffi::OsStr;
     use std::fs;
@@ -789,6 +824,12 @@ mod tests {
         let _ = take_link_work();
         let published = stable_input(&store, &object, "o")?;
         let publication = take_link_work();
+        // A receipt is recorded only once the file clock has left the change's tick (at most one kernel tick on Linux),
+        // so the first use after that may hash; the reuse after it answers from the receipts.
+        settle(&[&object, &published])?;
+        assert!(verified_content_object(&store, &published));
+        assert_eq!(stable_input(&store, &object, "o")?, published);
+        let first_settled = take_link_work();
         assert!(verified_content_object(&store, &published));
         assert_eq!(stable_input(&store, &object, "o")?, published);
         let reuse = take_link_work();
@@ -810,6 +851,9 @@ mod tests {
         assert_eq!(repaired, published);
         assert_ne!(fs::metadata(&repaired)?.ino(), stale.ino());
         assert_eq!(fs::read(&repaired)?, bytes);
+        settle(&[&repaired])?;
+        assert!(verified_content_object(&store, &repaired));
+        let _ = take_link_work();
         assert!(verified_content_object(&store, &repaired));
         let repaired_reuse = take_link_work();
         verify_concurrent_publication(&root, &store)?;
@@ -820,11 +864,40 @@ mod tests {
             publication.hashed() + reuse.hashed() <= length * 2
                 && publication.read + reuse.read <= length * 3
                 && publication.staged + reuse.staged == length
+                && first_settled.staged == 0
+                && first_settled.hashed() <= length * 2
                 && reuse == LinkWork::ZERO
                 && repaired_reuse == LinkWork::ZERO
                 && repair_staged == length,
-            "link work persisted across publication and reuse: {publication:?}, {reuse:?}, repair reuse {repaired_reuse:?}, concurrent repair staging {repair_staged}"
+            "link work persisted across publication and reuse: {publication:?}, first settled use {first_settled:?}, {reuse:?}, repair reuse {repaired_reuse:?}, concurrent repair staging {repair_staged}"
         );
+        Ok(())
+    }
+
+    /// A change settles only once the file clock has left its tick; a whole-second time once its second has passed.
+    #[test]
+    fn a_change_settles_once_the_file_clock_leaves_its_tick() {
+        assert!(!settled_change((10, 5), Some((10, 5))));
+        assert!(settled_change((10, 5), Some((10, 6))));
+        assert!(!settled_change((10, 0), Some((10, 999_999_999))));
+        assert!(settled_change((10, 0), Some((11, 0))));
+        assert!(!settled_change((10, 5), None));
+    }
+
+    /// Wait until the file clock has left the tick of each path's last change, so a receipt for it can be recorded:
+    /// at most one kernel tick on Linux, no wait where file times are fine.
+    fn settle(paths: &[&Path]) -> io::Result<()> {
+        for path in paths {
+            let newest = newest_change(&fs::metadata(path)?);
+            let mut waited = 0;
+            while !settled_change(newest, stamp_clock()) {
+                if waited == 2_000 {
+                    return Err(io::Error::other("the file clock never left a change's tick"));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+                waited += 1;
+            }
+        }
         Ok(())
     }
 

@@ -34,6 +34,8 @@ use item_descriptions::{describe, inherent_methods, note_named, trait_impls};
 pub struct RustFactsRequest<'a> {
     /// The pinned toolchain's sysroot, which supplies `std`, `core` and `alloc`.
     pub sysroot: &'a Path,
+    /// The target whose standard library and crates are read; `None` reads the compiler's host.
+    pub target: Option<&'a str>,
     /// The crates the extraction may name, as `--extern CRATE=RLIB` pairs.
     pub externs: &'a [(String, PathBuf)],
     /// The directories that resolve those crates' own dependencies.
@@ -74,6 +76,8 @@ pub struct RustcFacts {
     pub unit: incan_driver::unit::UnitDescription,
     /// The pinned toolchain's sysroot, which supplies `std`, `core` and `alloc`.
     pub sysroot: PathBuf,
+    /// The target the unit compiles for, when Oven selects one other than the compiler's host.
+    pub target: Option<String>,
     /// The unit's own crates, as `--extern CRATE=RLIB` pairs.
     pub externs: Vec<(String, PathBuf)>,
     /// The directories that resolve those crates' own dependencies.
@@ -102,6 +106,7 @@ impl RustcFacts {
         });
         let mut facts = extract(RustFactsRequest {
             sysroot: &self.sysroot,
+            target: self.target.as_deref(),
             externs: &self.externs,
             search: &self.search,
             scope: RustFactsScope::Paths {
@@ -143,14 +148,26 @@ impl RustcFacts {
 /// Describe what `request.scope` names, keyed by path.
 pub fn extract(request: RustFactsRequest<'_>) -> Result<BTreeMap<String, RustItemMetadata>, String> {
     let roots = request.scope.roots();
+    // A cross extraction names a procedural macro by its host and its target build; any other root has one artifact.
+    let cross = request
+        .target
+        .is_some_and(|target| target != rustc_session::config::host_tuple());
+    let allowed = if cross { 2 } else { 1 };
     for root in &roots {
-        let mut artifacts = request.externs.iter().filter(|(name, _)| name == root);
-        let Some((_, artifact)) = artifacts.next() else {
+        let mut artifacts = request
+            .externs
+            .iter()
+            .filter(|(name, _)| name == root)
+            .map(|(_, artifact)| artifact)
+            .collect::<Vec<_>>();
+        if artifacts.is_empty() {
             return Err(format!(
                 "Rust facts require an exact `{root}` artifact in the unit's native closure"
             ));
-        };
-        if artifacts.any(|(_, other)| other != artifact) {
+        }
+        artifacts.sort();
+        artifacts.dedup();
+        if artifacts.len() > allowed {
             return Err(format!("Rust facts received conflicting --extern artifacts for {root}"));
         }
     }
@@ -172,6 +189,9 @@ pub fn extract(request: RustFactsRequest<'_>) -> Result<BTreeMap<String, RustIte
         "allow".to_owned(),
         "incan_rust_facts.rs".to_owned(),
     ];
+    if let Some(target) = request.target {
+        args.push(format!("--target={target}"));
+    }
     for (name, path) in request.externs {
         args.push("--extern".to_owned());
         args.push(format!("{name}={}", path.display()));
@@ -204,6 +224,7 @@ impl rustc_driver::Callbacks for FactsCallbacks {
             name: FileName::Custom("incan_rust_facts".into()),
             input: self.stub.clone(),
         };
+        crate::cross_target::configure(config);
     }
 
     fn after_expansion(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'_>) -> rustc_driver::Compilation {

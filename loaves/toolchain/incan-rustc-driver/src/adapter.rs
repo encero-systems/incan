@@ -533,10 +533,7 @@ fn compilation_arguments(
     if kind != UnitKind::Library && debuginfo != "0" {
         args.push("-Csplit-debuginfo=unpacked".into());
     }
-    for (name, path) in externs {
-        args.push("--extern".into());
-        args.push(format!("{name}={}", path.display()));
-    }
+    args.extend(crate::cross_target::extern_arguments(externs));
     args
 }
 
