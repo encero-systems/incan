@@ -4,6 +4,7 @@ from pub::incan_platform.store import sync_durable
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
 from archive_decompression import plain_archive
+from rust::std::env::consts import OS
 from rust::std::fs import create_dir, remove_dir_all, rename
 from rust::std::os::unix::fs import symlink
 from rust::std::process import Command, id
@@ -36,6 +37,8 @@ from native_references import (
     native_anchors,
 )
 from rust_registry import read_registry_units
+from target_selection import cross_target
+from toolchain_target_pack import target_installation
 from rust_target import decoded
 from registry_units import RegistryUnit
 from registry_shipping import packed_checkout, ships, ships_search, shipped_entries
@@ -135,18 +138,25 @@ pub def pack_toolchain(output: Path) -> Result[None, str]:
     """
     toolchain = load_toolchain()?
     directory = toolchain_directory()?
+    # A target's support ships as that target's installation; the build host's driver seals its records here.
+    mut shipped = toolchain
+    mut sealing = toolchain.driver
+    if cross_target() != "":
+        installation = target_installation(toolchain)?
+        shipped = installation.shipped
+        sealing = installation.sealing_driver
     # 1. The stage lies beside the installation, on the same filesystem, and is named by this process.
     stage = directory.parent().joinpath(f".pack-{id()}")
     create_dir(f"{stage.0}").map_err((error) => f"cannot create toolchain packing directory {stage.0}: {error}")?
     # 2. Packing is attempted whole, and its outcome is held until the stage is gone.
-    result = pack_staged(toolchain, directory, stage, output)
+    result = pack_staged(shipped, directory, stage, output, sealing)
     # 3. The stage never outlives the command; if packing failed too, its failure is the one reported.
     cleanup = remove_dir_all(stage.0).map_err((error) => f"cannot remove toolchain packing directory {stage.0}: {error}")
     result?
     return cleanup
 
 
-def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path) -> Result[None, str]:
+def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path, sealing: str) -> Result[None, str]:
     """
     Rewrite the three path-bearing documents before tar dereferences the staging links.
 
@@ -168,16 +178,19 @@ def pack_staged(toolchain: Toolchain, directory: Path, stage: Path, output: Path
     search = stage_search([path for path in toolchain.search if ships_search(path, shipped)], stage, "")?
     stage_loaves(directory.joinpath("loaves"), stage)?
     stage_standard_sources(stage)?
-    # The standard Loaves' compiler records ship sealed and admitted, in the store's own format, so installing the
-    # archive converts and copies nothing. The set holds the records of the Loaves the stage ships and no others.
-    manifests = stage.parent().joinpath(f"{stage.name()}-manifests")
-    sealed = sealed_records(toolchain.driver, stage, manifests, toolchain.compiler_record_export_crumb)
-    if manifests.is_dir():
-        remove_dir_all(manifests.0).map_err((error) => f"cannot remove staged manifests {manifests.0}: {error}")?
-    records = sealed?
     # 4. The description names only paths inside the toolchain, so the archive installs wherever it is unpacked.
     mut description = portable_description(driver, abi, externs, search)
-    description = replaced(description, "compiler_records", records.to_json())?
+    # The standard Loaves' compiler records ship sealed and admitted, in the store's own format, so installing the
+    # archive converts and copies nothing. The set holds the records of the Loaves the stage ships and no others.
+    # Records are sealed by the driver the archive ships; a target's installation packed on another host ships
+    # without them, and the target host seals them when it packs the installation again.
+    if sealing != "":
+        manifests = stage.parent().joinpath(f"{stage.name()}-manifests")
+        sealed = sealed_records(sealing, stage, manifests, toolchain.compiler_record_export_crumb)
+        if manifests.is_dir():
+            remove_dir_all(manifests.0).map_err((error) => f"cannot remove staged manifests {manifests.0}: {error}")?
+        records = sealed?
+        description = replaced(description, "compiler_records", records.to_json())?
     for key, relative in c_tools:
         description = replaced(description, key, JsonValue.string(relative))?
     if toolchain.registry_lock != "":
@@ -357,8 +370,14 @@ pub def archive(stage: Path, output: Path) -> Result[None, str]:
 
 
 def tar_arguments(output: Path, pending: Path, stage: Path) -> Result[list[str], str]:
-    """The `tar` options that archive a stage into `pending`, dereferencing its links, compressed as `output` says."""
+    """
+    The `tar` options that archive a stage into `pending`, dereferencing its links, compressed as `output` says. On
+    macOS the archive leaves out the AppleDouble entries macOS `tar` writes for extended attributes, which another
+    host would install as files.
+    """
     mut arguments = ["-chf", pending.0, "-C", stage.0]
+    if OS == "macos":
+        arguments.append("--no-mac-metadata")
     if output.0.endswith(".tar.zst"):
         arguments.append("--zstd")
     elif output.0.endswith(".tar.gz"):

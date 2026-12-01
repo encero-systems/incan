@@ -53,7 +53,8 @@ pub const REFERENCE_SEED_LSP_ARGUMENT: int = 3
 pub const REFERENCE_JOBS_ARGUMENT: int = 4
 pub const REFERENCE_TIMEOUT_ARGUMENT: int = 5
 pub const REFERENCE_CACHE_ARGUMENT: int = 6
-# Where each word sits in the runner's final line `total: N passed, N failed, N pending` once its commas are removed.
+# Where each word sits in the runner's final line `total: N passed, N failed, N pending[, N skipped]` once its commas
+# are removed. A host skips the cases its `# hosts:` header does not name, and the line then ends with their count.
 const TOTAL_LABEL_WORD: int = 0
 const PASSED_COUNT_WORD: int = 1
 const PASSED_LABEL_WORD: int = 2
@@ -61,6 +62,8 @@ const FAILED_COUNT_WORD: int = 3
 const FAILED_LABEL_WORD: int = 4
 const PENDING_COUNT_WORD: int = 5
 const PENDING_LABEL_WORD: int = 6
+const SKIPPED_COUNT_WORD: int = 7
+const SKIPPED_LABEL_WORD: int = 8
 
 
 pub model ReleaseOptions:
@@ -1248,16 +1251,22 @@ def parse_results(text: str, valid: Regex) -> Result[tuple[Dict[str, str], set[s
 
 
 def parse_total(line: str) -> Result[Counts, str]:
-    """Parse the runner's exact `total: N passed, N failed, N pending` spelling."""
+    """
+    Parse the runner's exact `total: N passed, N failed, N pending` spelling, with `, N skipped` when this host
+    skipped cases that run only on other hosts. Skipped cases have no verdict here, so they are not counted.
+    """
     fields = line.replace(",", "").split(" ")
+    skipped = len(fields) == SKIPPED_LABEL_WORD + 1 and fields[SKIPPED_LABEL_WORD] == "skipped"
     if (
-        len(fields) != 7
+        (len(fields) != PENDING_LABEL_WORD + 1 and not skipped)
         or fields[TOTAL_LABEL_WORD] != "total:"
         or fields[PASSED_LABEL_WORD] != "passed"
         or fields[FAILED_LABEL_WORD] != "failed"
         or fields[PENDING_LABEL_WORD] != "pending"
     ):
         return Err(f"invalid final total: {line}")
+    if skipped:
+        _ = positive_or_zero(fields[SKIPPED_COUNT_WORD])?
     return Ok(
         Counts(
             passed=positive_or_zero(fields[PASSED_COUNT_WORD])?,

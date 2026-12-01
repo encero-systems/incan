@@ -29,7 +29,7 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 0 | 169 |
 | IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | 0 | 37 |
 | IN4 | Imports after the first declaration | 1 | 0 | 0 |
-| IN5 | Incan lines over 120 characters | 1252 | 1870 | 1870 |
+| IN5 | Incan lines over 120 characters | 1252 | 1868 | 1868 |
 | IN6 | `Err(e) => return Err(e)` where `?` reads directly | 32 | 0 | 0 |
 | IN7 | `str("literal")` wrappers | 8 | 0 | 0 |
 | IN8 | `== true` / `== false` comparisons | 0 | 0 | 0 |
@@ -175,7 +175,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Lines and names".
 - Search: `rg -n '^.{121,}' -g '*.incn' -g '!**/fixtures/**'`
-- Real: all 1,870. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
+- Real: all 1,868. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
 
 ### IN6 Rewrapping an error that `?` would propagate
 

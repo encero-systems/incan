@@ -1,0 +1,116 @@
+"""
+Build a toolchain for another target from a finished candidate home, without publishing it (RFC 163).
+
+The candidate home already holds the target's support component at `toolchains/<release>/targets/<triple>`: its
+registry closure, the target's builds of the host-domain units and the target's runtime support. This program builds
+the rest of the target's installation with the candidate's own Oven and driver, which compile for the target on this
+host:
+
+    incan run scripts/release_target.incn -- standard SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]
+
+`standard` builds the target's standard Loaves, release and debug, into the target's support, as a release builds the
+host's. `--link-owner` names the explicit non-portable owner of the target's C link facts when no published artifact
+reproduces their recorded owner (RFC 116).
+"""
+
+from rust::std::process import exit
+from std.environ import args
+from std.fs import Path
+from check_support import io_result, write_stderr
+from native_build import NativeContext, StandardProfile, build_standard_packages
+from oven_tests import host_memory, shared_memory
+
+
+model TargetBuild:
+    """One stage of a target build: its source, candidate home, tools, evidence and selected target."""
+
+    stage: str
+    source: Path
+    home: Path
+    oven: Path
+    helper: Path
+    output: Path
+    target: str
+    link_owner: str
+
+    def context(self) -> NativeContext:
+        """The native production context of the candidate home, selecting the target."""
+        return NativeContext(
+            repo=self.source,
+            lane=self.output.joinpath("lane"),
+            home=self.home,
+            builder=self.oven.0,
+            stdlib=self.source.joinpath("loaves/stdlib").0,
+            evidence=self.output,
+            timings=self.output.joinpath("timings.tsv"),
+            jobs=4,
+            memory=shared_memory(host_memory()),
+            timeout_seconds=7200,
+            target=self.target,
+            link_owner=self.link_owner,
+        )
+
+
+const USAGE: str = "usage: release_target.incn -- standard SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]"
+# The named positions of `STAGE SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]`.
+const STAGE: int = 0
+const SOURCE: int = 1
+const HOME: int = 2
+const OVEN: int = 3
+const HELPER: int = 4
+const OUTPUT: int = 5
+const TARGET: int = 6
+const OPTION: int = 7
+const OPTION_VALUE: int = 8
+
+
+def parse(arguments: list[str]) -> Result[TargetBuild, str]:
+    """Read `STAGE SOURCE HOME OVEN HELPER OUT TARGET [--link-owner DIR]`; every input path but OUT must exist."""
+    if len(arguments) not in [OPTION, OPTION_VALUE + 1]:
+        return Err(USAGE)
+    mut owner = ""
+    if len(arguments) > OPTION:
+        if arguments[OPTION] != "--link-owner":
+            return Err(f"unknown option `{arguments[OPTION]}`")
+        owner = arguments[OPTION_VALUE]
+    if arguments[STAGE] != "standard":
+        return Err(f"unknown stage `{arguments[STAGE]}`; stages: standard")
+    for position in [SOURCE, HOME, OVEN, HELPER]:
+        if not Path(arguments[position]).exists():
+            return Err(f"{arguments[position]} does not exist")
+    return Ok(TargetBuild(
+        stage=arguments[STAGE],
+        source=Path(arguments[SOURCE]),
+        home=Path(arguments[HOME]),
+        oven=Path(arguments[OVEN]),
+        helper=Path(arguments[HELPER]),
+        output=Path(arguments[OUTPUT]),
+        target=arguments[TARGET],
+        link_owner=owner,
+    ))
+
+
+def run(build: TargetBuild) -> Result[None, str]:
+    """Run the selected stage."""
+    io_result(build.output.mkdir(true, true))?
+    context = build.context()
+    if not context.toolchain_directory().joinpath("toolchain.json").is_file():
+        return Err(f"the candidate home has no support for {build.target}: {context.toolchain_directory().0}")
+    return build_standard_packages(context, build.helper, "target-", [StandardProfile.Release, StandardProfile.Debug])
+
+
+def main() -> None:
+    """Report argument refusals as status 2 and build refusals as status 1."""
+    arguments = args().unwrap_or([])
+    match parse(arguments[1:]):
+        Err(message) =>
+            write_stderr(message + "\n")
+            exit(2)
+        Ok(build) =>
+            match run(build):
+                Ok(_) =>
+                    println(f"{build.stage} built for {build.target}")
+                    exit(0)
+                Err(message) =>
+                    write_stderr(message + "\n")
+                    exit(1)
