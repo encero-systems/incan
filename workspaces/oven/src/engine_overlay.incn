@@ -21,6 +21,8 @@ from json_fields import array_value, required_items
 
 # The prefix of every editor view, which the producer recognizes to keep the overlay's records in that view.
 pub const EDITOR_VIEW_PREFIX: str = "editor-"
+# The schema of the editor document a check report carries for its root module.
+pub const EDITOR_DOCUMENT_SCHEMA: str = "incan.editor-document/1"
 
 
 pub model OverlayDiagnostic:
@@ -300,6 +302,36 @@ pub def report_diagnostics(
             ),
         )
     return Ok(found)
+
+
+pub def report_document(report: str, overlay: str, program: str, source_sha256: str) -> Result[Option[JsonValue], str]:
+    """
+    The editor document a check report carries, with its sources named as the editor names them, or None when the
+    check never reached the document's checker. A document of other bytes than the mirrored buffer is refused, so an
+    answer never pairs diagnostics with another source generation's document.
+    """
+    parsed = parse(report).map_err((error) => f"the check answered no report ({error.message()})")?
+    if let Some(found) = parsed.get("editor_document"):
+        return Ok(Some(authored_document(found, overlay, program, source_sha256)?))
+    return Ok(None)
+
+
+def authored_document(found: JsonValue, overlay: str, program: str, source_sha256: str) -> Result[JsonValue, str]:
+    """Check one reported document against the buffer and name its sources by the editor's paths."""
+    schema = text_field(found, "schema")
+    if schema != EDITOR_DOCUMENT_SCHEMA:
+        return Err(f"the check answered an editor document of another schema: {schema}")
+    if text_field(found, "source_sha256") != source_sha256:
+        return Err("the check answered an editor document of other bytes than the buffer")
+    mut sources: list[JsonValue] = []
+    for source in array_value(json_result(found.require("sources"))?)?:
+        mut named = source
+        authored = document_path(text_field(source, "path"), overlay, program)
+        json_result(named.set("path", JsonValue.string(authored)))?
+        sources.append(named)
+    mut document = found
+    json_result(document.set("sources", JsonValue.array(sources)))?
+    return Ok(document)
 
 
 def authored_diagnostic(entry: JsonValue, overlay: str, program: str) -> Result[JsonValue, str]:

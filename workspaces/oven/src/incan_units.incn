@@ -46,6 +46,7 @@ from compiler_refusals import (
     PreparedWarnings, check_or_replay, ordinary_compilation, retain_checked_warnings, warning_identity,
 )
 from compiler_worker import relay_console
+from engine_overlay import EDITOR_DOCUMENT_SCHEMA
 from engine_program_records import NativeUnit
 from observation import trace, trace_launch
 from project_library import library_loaf, library_output, shared_library
@@ -110,8 +111,15 @@ pub def check_prepared(
     # 1. An unchanged description is kept as it is.
     key = unit_key(ready, toolchain)?
     path = write_unit(ready, crate_name(ready), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
+    # An editor view's JSON check also reports the editor document of its root module, a product of its own identity.
+    mut document: list[str] = []
+    mut products: list[str] = []
+    if editor and toolchain.editor_document and format == "json":
+        document.append("--editor-document")
+        products.append(EDITOR_DOCUMENT_SCHEMA)
     # 2. The engine keeps a check's pages apart from a build's, which may be selected for the same unit.
     mut options: list[str] = []
+    mut records: list[str] = []
     mut sidecar: Option[Path] = None
     if let Some(directory) = pages:
         mut report = Path(f"{path.0}.checked-bodies")
@@ -123,10 +131,13 @@ pub def check_prepared(
         options = [flag, report.0]
         if editor and toolchain.retain_checked_modules:
             options.append("--retain-checked-modules")
-        options.extend(["--graph-body-records", directory.0])
+        records = ["--graph-body-records", directory.0]
         sidecar = Some(report)
-    # 3. The record's identity covers the key and the report format, so text and JSON reports are kept apart.
-    code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options)?
+    # The compiler reads its check options in this order: body report, retained modules, editor document, records.
+    options.extend(document)
+    options.extend(records)
+    # 3. The record's identity covers the key, the report format and its products, so reports are kept apart.
+    code = check_or_replay(ready, toolchain, path, format, bakery()?, key, options, products)?
     mut bodies = CheckedBodyCounts()
     if let Some(report) = sidecar:
         bodies = checked_body_counts(report)?

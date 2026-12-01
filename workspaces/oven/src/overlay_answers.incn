@@ -5,6 +5,8 @@ from rust::std::io import Write, stdin, stdout
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.environ import get_optional
+from std.encoding.hex import hexlify
+from std.hash import sha256
 from std.json import JsonValue
 from pub::incan_platform.path_components import names_no_entry
 from pub::incan_platform.error_text import io_result, store_result
@@ -20,6 +22,7 @@ from engine_overlay import (
     overlay_entry,
     program_root,
     report_diagnostics,
+    report_document,
 )
 from files import json_text
 from home_views import selected_home_view
@@ -28,7 +31,7 @@ from overlay_request import OverlayRequest, parse_served
 from store_path_conversion import snapshot
 
 # The schema of the document an overlay request answers with.
-const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/1"
+const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/2"
 # The schema of the document an overlay hover answers with.
 const OVERLAY_HOVER_SCHEMA: str = "incan.overlay-hover/1"
 
@@ -47,7 +50,7 @@ pub def serve_overlays(profile: str) -> Result[i32, str]:
     """
     Answer overlay requests, one JSON line each on standard input, over one engine connection.
 
-    Each answer is one `incan.overlay-diagnostics/1` line. A request that fails is answered with its reason, and the
+    Each answer is one `incan.overlay-diagnostics/2` line. A request that fails is answered with its reason, and the
     next request gets a new connection, because the old one may be what failed.
     """
     store = bakery()?
@@ -90,12 +93,13 @@ def answer_overlay(
 ) -> Result[str, str]:
     """
     Answer one overlay request: the diagnostics of its source with its buffer in place of the file, as an
-    `incan.overlay-diagnostics/1` document carrying the editor's document version.
+    `incan.overlay-diagnostics/2` document carrying the editor's document version.
 
     1. Name the program's editor view, and mirror the program with the buffer in place into its overlay root.
     2. Fork the editor view from the store's shared records on its first request.
     3. Check the selected source in the editor view, collecting the compiler's JSON report.
     4. Place each diagnostic on the editor's document path.
+    5. Carry the editor document of the same check, under the same version, source generation and settlement.
     """
     # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
     absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
@@ -163,9 +167,22 @@ def answer_overlay(
     mut fields = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
         checked.passed,
     ), "editor_view": JsonValue.string(editor), "diagnostics": JsonValue.array(entries)}
+    # 5. A check whose root is the document answers with its document too; another root's document is not this one.
+    source_sha256 = hexlify(sha256.digest(text.encode("utf-8")))
+    fields["source_sha256"] = JsonValue.string(source_sha256)
+    fields["settlement"] = JsonValue.string(checked.settlement)
+    if checked_source.0 == overlay.joinpath(document).0:
+        fields["document"] = checked_document(checked.report, overlay, program, source_sha256)?
     if request.report:
         fields["work"] = checked.work
     return json_text(JsonValue.object(fields))
+
+
+def checked_document(report: str, overlay: Path, program: Path, source_sha256: str) -> Result[JsonValue, str]:
+    """The editor document of a check, or null when the check never reached the document's checker."""
+    if let Some(found) = report_document(report, overlay.0, program.0, source_sha256)?:
+        return Ok(found)
+    return Ok(JsonValue.null())
 
 
 def hover_answer(
