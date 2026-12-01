@@ -1,6 +1,7 @@
 """Shared release and installed-verification contracts, evidence models, and process execution."""
 
 from rust::std::cell import RefCell
+from rust::std::env::consts import OS
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
 from rust::std::os::unix::process import CommandExt
@@ -19,6 +20,7 @@ from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
+from proc_identities import linux_identity_rows
 
 pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.12"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
@@ -935,7 +937,9 @@ pub def parse_process_identities(text: str) -> Dict[int, ProcessIdentity]:
 
 
 pub def process_identities() -> Result[Dict[int, ProcessIdentity], str]:
-    """Every live process's group and start time, as the kernel's process table reports them through `ps`."""
+    """Every live process's group and start time: from `/proc` on Linux, elsewhere as `ps` reports them."""
+    if OS == "linux":
+        return Ok(parse_process_identities(linux_identity_rows()?))
     mut command = Command.new("/bin/ps")
     command.arg("-A").arg("-o").arg("pid=,pgid=,lstart=").env("LC_ALL", "C").stdin(Stdio.null())
     output = command.output().map_err((error) => f"cannot run /bin/ps: {error}")?

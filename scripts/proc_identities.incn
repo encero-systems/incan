@@ -1,0 +1,50 @@
+"""Linux process identities read from `/proc`, without starting a process to list them."""
+
+from std.fs import Path
+
+# Where the process group and the start time sit among the `/proc/<pid>/stat` fields after the command's closing
+# parenthesis, which begin with the state: state, parent, group, session, terminal, terminal group, flags, four fault
+# counts, four times, priority, nice, threads, interval timer value, start time.
+const GROUP_FIELD: int = 2
+const START_FIELD: int = 19
+
+
+pub def linux_identity_rows() -> Result[str, str]:
+    """
+    One `PID GROUP START` row per live process, as `ps -o pid=,pgid=,lstart=` gives them on macOS. The start is the
+    kernel's start time in clock ticks after boot, which a later process reusing the pid does not share. A process that
+    exits while it is read is left out.
+    """
+    entries = Path("/proc").iterdir().map_err((error) => f"cannot read the process table: {error.message()}")?
+    mut rows: list[str] = []
+    for entry in entries:
+        name = entry.name()
+        if not decimal(name):
+            continue
+        match entry.joinpath("stat").read_text("utf-8", "strict"):
+            Ok(text) =>
+                if let Some(row) = identity_row(name, text):
+                    rows.append(row)
+            Err(_) => pass
+    return Ok("\n".join(rows))
+
+
+pub def identity_row(pid: str, stat: str) -> Option[str]:
+    """The `PID GROUP START` row of one `/proc/<pid>/stat` record, whose command may hold spaces and parentheses."""
+    parts = stat.split(")")
+    if len(parts) < 2:
+        return None
+    fields = [field for field in parts[len(parts) - 1].strip().split(" ") if field != ""]
+    if len(fields) <= START_FIELD or not decimal(fields[GROUP_FIELD]) or not decimal(fields[START_FIELD]):
+        return None
+    return Some(f"{pid} {fields[GROUP_FIELD]} {fields[START_FIELD]}")
+
+
+def decimal(text: str) -> bool:
+    """Whether a field is a nonempty run of decimal digits."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
