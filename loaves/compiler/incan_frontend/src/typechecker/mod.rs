@@ -879,6 +879,9 @@ pub struct TypeChecker {
     /// naming a local const records its own; a const that is not structural keeps its refusal.
     pub dependency_registry_consts:
         HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>,
+    /// The digest of each dependency source module's const declarations, keyed by each `pub const` it declares. A
+    /// program checked with its dependency semantics publishes it in its const facts (#3617).
+    pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
     /// Exact source-module partial projection metadata collected from dependencies, keyed by canonical module name.
     ///
     /// Source imports must preserve the callable projection, not only the callable signature, so const evaluation and
