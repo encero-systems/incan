@@ -1,9 +1,14 @@
 """Host resource readings used by the build engine and its evidence programs."""
 
+from rust::std::env::consts import OS
+from rust::std::fs import read_to_string
+from rust::std::thread import available_parallelism
 from rust::incan_platform_clock import (
     current_process_footprint as native_current_footprint,
     current_process_live_allocated as native_current_live_allocated,
+    darwin_sysctl_number,
     process_table_text,
+    process_tree_text,
 )
 
 # Where each reading sits in a process row `PID\tPARENT\tFOOTPRINT\tPEAK\tRESIDENT\tNAME` of the platform adapter.
@@ -13,6 +18,29 @@ const FOOTPRINT_COLUMN: int = 2
 const PEAK_COLUMN: int = 3
 const RESIDENT_COLUMN: int = 4
 const NAME_COLUMN: int = 5
+# Where each reading sits in a process-tree row `PID\tFOOTPRINT\tPEAK\tCPU_NS` of the platform adapter.
+const TREE_FOOTPRINT_COLUMN: int = 1
+const TREE_PEAK_COLUMN: int = 2
+const TREE_CPU_COLUMN: int = 3
+const TREE_COLUMNS: int = 4
+# The Darwin readings: the kernel's usable physical memory, and its memory pressure level as the delivery flag it
+# sends pressure observers (1 normal, 2 warning, 4 critical).
+const USABLE_MEMORY_KEY: str = "hw.memsize_usable"
+const PRESSURE_KEY: str = "kern.memorystatus_vm_pressure_level"
+const PRESSURE_NORMAL: int = 1
+const PRESSURE_WARNING: int = 2
+const PRESSURE_CRITICAL: int = 4
+# The Linux readings: total memory, and the memory limit of the process's own cgroup v2 group.
+const MEMINFO: str = "/proc/meminfo"
+const CGROUP: str = "/proc/self/cgroup"
+const CGROUP_ROOT: str = "/sys/fs/cgroup"
+const CGROUP_V2_PREFIX: str = "0::"
+const CGROUP_NO_LIMIT: str = "max"
+# Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
+const MEMINFO_LABEL_WORD: int = 0
+const MEMINFO_VALUE_WORD: int = 1
+const MEMINFO_UNIT_WORD: int = 2
+const KIB: int = 1024
 
 
 pub model ProcessResource:
@@ -24,6 +52,39 @@ pub model ProcessResource:
     pub lifetime_peak: int
     pub resident: int
     pub name: str
+
+
+@derive(Eq)
+pub enum MemoryPressure(str):
+    """The kernel's system-wide memory pressure level at one reading."""
+
+    Normal = "normal"
+    Warning = "warning"
+    Critical = "critical"
+
+
+pub enum DeploymentMemory:
+    """
+    The memory limit the deployment enforces on this process: a byte limit, no limit, or why neither can be read.
+
+    It is separate from the host's usable physical memory and from any working-memory setting of an operator.
+    """
+
+    Limited(int)
+    Unrestricted
+    Unavailable(str)
+
+
+pub model TreeUsage:
+    """One reading of a process and its live descendants: the memory they hold now and the CPU time they used."""
+
+    # The summed current physical footprint of every process read.
+    pub footprint: int
+    # The root's own lifetime maximum footprint; lifetime maxima of several processes never add up to a peak.
+    pub root_peak: int
+    # The summed user and system CPU time of every process read, in nanoseconds.
+    pub cpu_ns: int
+    pub processes: int
 
 
 pub def current_footprint() -> Result[int, str]:
@@ -61,3 +122,136 @@ pub def parse_process_table(text: str) -> list[ProcessResource]:
             ),
         )
     return processes
+
+
+pub def process_tree_usage(root: int) -> Result[TreeUsage, str]:
+    """
+    One reading of the process `root` and its live descendants, summed.
+
+    The root must be live: a root that has ended, a tree too large to read and a platform without per-process readings
+    are errors. A descendant that ends while the tree is read is left out.
+    """
+    text = process_tree_text(root).map_err((error) => f"process tree of {root}: {error}")?
+    mut usage = TreeUsage(footprint=0, root_peak=0, cpu_ns=0, processes=0)
+    for line in text.split("\n"):
+        if line == "":
+            continue
+        fields = line.split("\t")
+        if len(fields) != TREE_COLUMNS:
+            return Err(f"process tree of {root}: malformed row `{line}`")
+        if usage.processes == 0:
+            usage.root_peak = int(fields[TREE_PEAK_COLUMN])
+        usage.footprint += int(fields[TREE_FOOTPRINT_COLUMN])
+        usage.cpu_ns += int(fields[TREE_CPU_COLUMN])
+        usage.processes += 1
+    return Ok(usage)
+
+
+pub def allowed_cpus() -> Result[int, str]:
+    """How many CPUs the operating system lets this process run on at once, or why it cannot say."""
+    return available_parallelism().map((count) => int(count.get())).map_err((error) => f"allowed CPUs: {error}")
+
+
+pub def usable_physical_memory() -> Result[int, str]:
+    """
+    The physical memory the running kernel can use, in bytes: `hw.memsize_usable` on macOS, `MemTotal` on Linux.
+
+    This is the capacity of the host, or of the virtual machine a guest kernel runs in; a limit the deployment enforces
+    on this process is `deployment_memory`. Another platform, a failed read and a nonpositive reading are errors.
+    """
+    if OS == "macos":
+        return positive_bytes(USABLE_MEMORY_KEY, darwin_reading(USABLE_MEMORY_KEY)?)
+    if OS == "linux":
+        return linux_total_memory()
+    return Err(f"usable physical memory: no probe on {OS}")
+
+
+pub def deployment_memory() -> DeploymentMemory:
+    """
+    The memory limit the deployment enforces on this process.
+
+    Linux reads `memory.max` of the process's own cgroup v2 group: `max` is no limit and a byte count is the limit.
+    macOS publishes no such limit for a process, so its reading is unavailable and says so; an unavailable limit is
+    never replaced by an invented one.
+    """
+    if OS == "linux":
+        return linux_cgroup_memory()
+    if OS == "macos":
+        return DeploymentMemory.Unavailable("macOS publishes no deployment memory limit for a process")
+    return DeploymentMemory.Unavailable(f"no deployment memory probe on {OS}")
+
+
+pub def memory_pressure() -> Result[MemoryPressure, str]:
+    """
+    The kernel's current system-wide memory pressure level, read on macOS from `kern.memorystatus_vm_pressure_level`.
+
+    Each reading describes the moment it was taken. Another platform, a failed read and an unknown level are errors,
+    so a caller never takes an unavailable reading for a normal one.
+    """
+    if OS != "macos":
+        return Err(f"memory pressure: no probe on {OS}")
+    level = darwin_reading(PRESSURE_KEY)?
+    if level == PRESSURE_NORMAL:
+        return Ok(MemoryPressure.Normal)
+    if level == PRESSURE_WARNING:
+        return Ok(MemoryPressure.Warning)
+    if level == PRESSURE_CRITICAL:
+        return Ok(MemoryPressure.Critical)
+    return Err(f"{PRESSURE_KEY}: unknown memory pressure level {level}")
+
+
+pub def cgroup_memory_limit(file: str, text: str) -> DeploymentMemory:
+    """A cgroup v2 `memory.max` value read from `file`: `max` is no limit and a positive byte count is the limit."""
+    value = text.strip()
+    if value == CGROUP_NO_LIMIT:
+        return DeploymentMemory.Unrestricted
+    if not decimal(value) or int(value) <= 0:
+        return DeploymentMemory.Unavailable(f"{file}: `{value}` is neither `max` nor a positive byte count")
+    return DeploymentMemory.Limited(int(value))
+
+
+def darwin_reading(key: str) -> Result[int, str]:
+    """One numeric Darwin `sysctl`; the error names the key."""
+    return darwin_sysctl_number(key).map((value) => int(value)).map_err((error) => str(error))
+
+
+def positive_bytes(source: str, bytes: int) -> Result[int, str]:
+    """A memory reading of at least one byte; a zero or negative one names its source."""
+    if bytes <= 0:
+        return Err(f"{source}: no usable memory reported")
+    return Ok(bytes)
+
+
+def linux_total_memory() -> Result[int, str]:
+    """`MemTotal` of `/proc/meminfo`, in bytes."""
+    text = read_to_string(MEMINFO).map_err((error) => f"{MEMINFO}: {error}")?
+    for line in text.split("\n"):
+        fields = [field for field in line.split(" ") if field != ""]
+        if len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:" and fields[MEMINFO_UNIT_WORD] == "kB":
+            if decimal(fields[MEMINFO_VALUE_WORD]):
+                return positive_bytes(MEMINFO, int(fields[MEMINFO_VALUE_WORD]) * KIB)
+    return Err(f"{MEMINFO}: no `MemTotal` in kB")
+
+
+def linux_cgroup_memory() -> DeploymentMemory:
+    """The `memory.max` of this process's own cgroup v2 group, or why it cannot be read."""
+    match read_to_string(CGROUP):
+        Err(error) => return DeploymentMemory.Unavailable(f"{CGROUP}: {error}")
+        Ok(text) =>
+            for line in text.split("\n"):
+                if line.startswith(CGROUP_V2_PREFIX):
+                    file = f"{CGROUP_ROOT}{line[len(CGROUP_V2_PREFIX):]}/memory.max"
+                    match read_to_string(file):
+                        Err(error) => return DeploymentMemory.Unavailable(f"{file}: {error}")
+                        Ok(limit) => return cgroup_memory_limit(file, limit)
+            return DeploymentMemory.Unavailable(f"{CGROUP}: the process is in no cgroup v2 group")
+
+
+def decimal(text: str) -> bool:
+    """Whether `text` is one or more ASCII decimal digits, at most eighteen so it fits an `int`."""
+    if text == "" or len(text) > 18:
+        return false
+    for index in range(len(text)):
+        if text[index] not in "0123456789":
+            return false
+    return true
