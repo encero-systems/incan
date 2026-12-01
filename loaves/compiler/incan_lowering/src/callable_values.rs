@@ -1,6 +1,8 @@
 //! Calls through a held function item, pointer or closure, directly or through a standard callable bound.
 
-use incan_mir_plan_native::{CalleeKind, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
+use incan_mir_plan_native::{
+    CalleeKind, Constant, Operand, Place, PlanType, RvalueKind, SourceSpan, TerminatorKind, assign as plan_assign,
+};
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, LocalCallableTarget, MethodTarget, Operand as SourceOperand, OwnershipFact,
     Place as SourcePlace, PlaceOperand,
@@ -14,15 +16,21 @@ use crate::closures::{
     borrowed_callable_forwarder, callable_copy_type, callable_signature, closure_arguments, closure_constructor,
     pointer_forwarder,
 };
+use crate::computed_statics::unit_operand;
 use crate::frame::{
-    Builder, drop_owned, external_call, forget_owned, place_type, read_place, retain_invocation_loan, temporary,
-    terminate_call, track_rvalue_moves, value_type,
+    Builder, drop_owned, external_call, forget_owned, literal, place_type, read_place, retain_invocation_loan,
+    temporary, terminate_call, track_rvalue_moves, value_type,
 };
 use crate::list_methods::call_destination;
 use crate::list_values::value_operand;
 use crate::method_calls::is_std_primitives_method;
 use crate::partial_callables::partial_call_operands;
 use crate::text_plan::owned_literal;
+use sha2::{Digest, Sha256};
+
+// The unit-keyed static cells that record a function name registration; the native adapter supplies the unit.
+const READ_REGISTRATION: &str = "incan_native_runtime::read_static_bool_in_unit";
+const WRITE_REGISTRATION: &str = "incan_native_runtime::write_static_bool_in_unit";
 
 /// Call an admitted function item or pointer; closure environments retain a distinct named refusal.
 pub fn lower_callable_value(
@@ -215,13 +223,74 @@ pub fn callable_object(
     Ok(read_place(view, exclusive, span))
 }
 
-/// Register an authenticated named read before a decorator or ordinary argument can observe its name.
+/// Register an authenticated named read before a decorator or ordinary argument can observe its name, once per
+/// compiled unit and function: the unit's registration cell for `item` turns every later read, as in a loop, into one
+/// cell lookup instead of two owned strings, the name table's lock and a scan of every registered name.
 pub fn register_callable_item(
     builder: &mut Builder,
     value: Operand,
+    item: &str,
     name: &str,
     span: &SourceSpan,
 ) -> Result<(), String> {
+    let slot = registration_slot(&builder.module_identity, item);
+    let registered = temporary(builder, PlanType::Bool, span);
+    external_call(
+        builder,
+        READ_REGISTRATION,
+        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+        PlanType::Bool,
+        vec![
+            unit_operand(span),
+            literal(Constant::Int(slot), span),
+            literal(Constant::Bool(false), span),
+        ],
+        registered.clone(),
+        span,
+    );
+    let register = builder.new_block(span);
+    let after = builder.new_block(span);
+    builder.finish(
+        TerminatorKind::SwitchBool(read_place(registered, false, span), register, after),
+        span,
+    );
+    builder.select(register);
+    register_callable_name(builder, value, name, span)?;
+    let marked = temporary(builder, PlanType::Unit, span);
+    external_call(
+        builder,
+        WRITE_REGISTRATION,
+        vec![PlanType::U64, PlanType::Int, PlanType::Bool],
+        PlanType::Unit,
+        vec![
+            unit_operand(span),
+            literal(Constant::Int(slot), span),
+            literal(Constant::Bool(true), span),
+        ],
+        marked,
+        span,
+    );
+    builder.finish(TerminatorKind::Goto(after), span);
+    builder.select(after);
+    Ok(())
+}
+
+/// The unit-local static slot that records whether a module's read of function `item` has registered its name.
+/// Declared statics take slots from 0, so a registration takes a negative slot derived from the module and the frame
+/// symbol, which names one function, overload or generic instance of the unit.
+fn registration_slot(module: &str, item: &str) -> i64 {
+    let digest = Sha256::new()
+        .chain_update(module)
+        .chain_update([0u8])
+        .chain_update(item)
+        .finalize();
+    let mut leading = [0u8; 8];
+    leading.copy_from_slice(&digest[..8]);
+    -((u64::from_be_bytes(leading) >> 1) as i64) - 1
+}
+
+/// Record the declaration name of the function `value` points to in its module's name table.
+fn register_callable_name(builder: &mut Builder, value: Operand, name: &str, span: &SourceSpan) -> Result<(), String> {
     let address = callable_address(builder, value, span)?;
     let module_identity = builder.module_identity.clone();
     let module = owned_literal(builder, &module_identity, span);
