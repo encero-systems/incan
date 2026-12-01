@@ -129,8 +129,8 @@ Resolve the line first:
 2. List its sub-issues. Each open sub-issue is one unit of work. A sub-issue that has sub-issues of its own is still one unit: its children are part of its scope.
 3. Read each unit's brief from its issue body: Scope, Acceptance and Depends on. Where the body has a `0.6 plan` section, that section is the brief.
 4. If `.agents/state/dev-lines/` exists, read `github-map.json` there and the story file it names for the issue. Its `Working notes` list existing branches, patches and handoffs. This directory is local and private; work from the issue alone when it is absent.
-5. The line's branch is `<version>-dev.N`. If it does not exist, create it from the previous line's proven head, and push it.
-6. The line's first commit is its version bump. Search the tree for every earlier dev version, not only the previous line's (`git grep -n '0\.6\.0-dev\.'`), and update each mention that names the toolchain in use, keeping historical ones. This includes the learning pages that `workspaces/docs-site/scripts/check_learning_journey.incn` checks: the `Verified` field of each tutorial it lists, and `docs/_snippets/learning/development_toolchain.md`.
+5. The line's branch is `<version>-dev.N`. If it does not exist, create it at the previous line's proven head, and push it. The loop puts no commit of its own on the line's branch.
+6. The line's first PR, at the bottom of its stack, is its version bump: one commit, based on the line's branch. Search the tree for every earlier dev version, not only the previous line's (`git grep -n '0\.6\.0-dev\.'`), and update each mention that names the toolchain in use, keeping historical ones. This includes the learning pages that `workspaces/docs-site/scripts/check_learning_journey.incn` checks: the `Verified` field of each tutorial it lists, and `docs/_snippets/learning/development_toolchain.md`.
 
 What the argument selects:
 
@@ -139,19 +139,20 @@ What the argument selects:
 
 Each issue is its own loop:
 
-- Give it its own `loop_id`, `<repo>-dev<N>-<issue>`, its own worktree and its own installed home. Its base is the line's branch.
+- Give it its own `loop_id`, `<repo>-dev<N>-<issue>`, its own worktree and its own installed home. Its base is the top of the line's open stack.
 - It may edit only the files its Scope names. If it needs a file that another open issue of the line owns, stop and report it instead of editing.
 - Run focused tests only: the cases its Acceptance names, and the existing cases for the code it touches. Do not run the full suites or a release run for one issue. Acceptance items that start with "At the dev line's boundary" are not run here.
-- It ends in one PR with one commit, stacked on the line's branch: the first PR's base is the line's branch, and each later PR's base is the PR before it. The PR names its issue. This replaces the usual consolidation onto one orchestrator branch: the orchestrator does not fold the issues into one PR.
+- It ends in one PR with one commit, stacked on the version bump: the first issue PR's base is the bump PR's branch, and each later PR's base is the PR before it. The PR names its issue and keeps its closing keyword, so the issue closes when the user merges it. This replaces the usual consolidation onto one orchestrator branch: the orchestrator does not fold the issues into one PR.
+- The line's PRs stay open for the user's review. The loop merges no PR and pushes no issue commit to the line's branch: no merge command, no merge through the API, no fast-forward. The user merges the stack into the line's branch from the bottom up, as far as it is ready.
 - An issue that cannot finish is reported with what blocks it. Move it under the next line's parent issue with a note, and carry on with the others.
 
 The boundary, once every remaining sub-issue has a PR:
 
-1. Take the top of the stack as the line's tree.
-2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; the three scans, `incan run scripts/check_source_shape.incn` (file and function sizes, state-threading families) and the searches in `.agents/anti-patterns.md`, with the inventory's counts brought up to date; `make docs` with a home installed from the qualification's bundle on `PATH`, for as long as CI cannot run it; and any check that the parent issue's `Done when` names.
+1. Take the top commit of the open stack as the line's tree. The line's branch does not hold the issues' commits until the user merges the stack.
+2. Run the proof once, on that commit: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <stack top> target/release --prove-fixed-point`; the three scans, `incan run scripts/check_source_shape.incn` (file and function sizes, state-threading families) and the searches in `.agents/anti-patterns.md`, with the inventory's counts brought up to date; `make docs` with a home installed from the qualification's bundle on `PATH`, for as long as CI cannot run it; and any check that the parent issue's `Done when` names.
 3. Record the timings of the fixed Oven edit and the hello edit.
-4. Open the line's PR, `<version>-dev.N` into `main`, with the proof's results and a closing keyword for every sub-issue it delivers.
-5. Stop there. The user reviews the line once, as that merge. Publish a release only after the user approves it.
+4. Report the proof's results and the stack-top commit they were taken on. Open no PR into `main`: the user opens the line's PR when they deploy the line.
+5. Stop there. The user reviews the line as its open stack and merges it. Publish a release only after the user approves it.
 
 If the user set a usage limit for the run, check it before starting each issue, and stop at it.
 
