@@ -17,7 +17,10 @@ from pub::incan_platform.error_text import io_result
 
 
 pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
-    """An unsaved type error is reported from a check: the request plans no function and bakes no native unit."""
+    """
+    An unsaved type error is reported from a check: the request plans no function and bakes no native unit, and the
+    answer carries the authored document of the same check, which an identical request replays byte for byte.
+    """
     scratch = scratch_directory()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     program = scratch.path().joinpath("hello")
@@ -28,6 +31,7 @@ pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
     write(buffer, "def main() -> None:\n    count: int = \"three\"\n    println(\"hello\")\n")?
     store = scratch.path().joinpath("store")
     answered = overlay(binary, source, buffer, store)
+    repeated = overlay(binary, source, buffer, store)
     if store.exists():
         stop_engine(binary, store)?
     answer = answered?
@@ -38,6 +42,14 @@ pub def test_an_overlay_is_answered_by_a_check_alone() -> Result[None, str]:
     diagnostics = required_items(answer, "diagnostics")?
     assert len(diagnostics) == 1, text
     assert count(diagnostics[0], "line")? == 2 and count(diagnostics[0], "column")? == 18, text
+    assert required_text(answer, "schema")? == "incan.overlay-diagnostics/2", text
+    assert required_text(answer, "settlement")? != "", text
+    document = answer.require("document").map_err((error) => f"{error.message()}: {text}")?
+    assert required_text(document, "state")? == "authored", text
+    assert required_text(document, "source_sha256")? == required_text(answer, "source_sha256")?, text
+    replayed = repeated?
+    again = replayed.require("document").map_err((error) => f"{error.message()}: {text}")?
+    assert json_text(again)? == json_text(document)?, text
     return Ok(None)
 
 

@@ -10,7 +10,7 @@ use incan_syntax::ast::Span;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Url};
 
 /// The document an overlay request answers with.
-const OVERLAY_SCHEMA: &str = "incan.overlay-diagnostics/1";
+const OVERLAY_SCHEMA: &str = "incan.overlay-diagnostics/2";
 const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
 /// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
 /// also owns the persistent Oven, when one is running.

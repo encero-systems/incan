@@ -572,6 +572,7 @@ pub def install_driver(
     fields["compiler_record_export_crumb"] = JsonValue.bool(true)
     fields["namespace_references"] = JsonValue.bool(true)
     fields["retain_checked_modules"] = JsonValue.bool(true)
+    fields["editor_document"] = JsonValue.bool(true)
     # The bundle's compiler records describe the Loaves its own compiler built; the relinked compiler keeps no pin to
     # them, as a release candidate home keeps none.
     mut retained: Dict[str, JsonValue] = {}

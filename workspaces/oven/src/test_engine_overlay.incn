@@ -1,7 +1,16 @@
 """Overlay requests: an editor view per project view, a mirrored overlay root and diagnostics in document coordinates."""
 
 from std.fs import Path
-from engine_overlay import OverlayMirror, editor_view_name, mirror_into, mirror_overlay, overlay_entry, report_diagnostics
+from engine_overlay import (
+    OverlayMirror,
+    editor_view_name,
+    mirror_into,
+    mirror_overlay,
+    overlay_entry,
+    report_diagnostics,
+    report_document,
+)
+from files import json_text
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from overlay_request import parse_serve, parse_served
@@ -96,6 +105,29 @@ pub def test_diagnostics_are_projected_into_document_coordinates() -> Result[Non
     assert found[1].severity == "warning" and found[1].path == "/elsewhere/lib.incn"
     assert found[1].line == 2 and found[1].column == 5 and found[1].end_column == 10
     assert report_diagnostics("", "/overlay", "/program").is_err(), "an empty report was read as no diagnostics"
+    return Ok(None)
+
+
+pub def test_a_reported_document_names_the_editors_paths_for_its_buffer_only() -> Result[None, str]:
+    """
+    A check report's editor document names its sources by the editor's paths and is kept only for the bytes of the
+    mirrored buffer; a report without one, such as a preparation stop's, answers none.
+    """
+    main = "{\"origin\": {\"module\": [\"main\"]}, \"path\": \"/overlay/main.incn\"}"
+    loaf = "{\"origin\": {\"module\": [\"words\"]}, \"path\": \"/home/loaves/words.incn\"}"
+    document = "{\"schema\": \"incan.editor-document/1\", \"state\": \"authored\", \"source_sha256\": \"ab12\", "
+    sources = "\"sources\": [" + main + ", " + loaf + "], \"previews\": []}"
+    report = "{\"schema_version\": 2, \"ok\": false, \"diagnostics\": [], \"editor_document\": " + document + sources + "}"
+    mut text = ""
+    if let Some(answer) = report_document(report, "/overlay", "/program", "ab12")?:
+        text = json_text(answer)?
+    assert "/program/main.incn" in text and "/home/loaves/words.incn" in text, text
+    assert "/overlay/" not in text and "authored" in text, text
+    assert report_document(report, "/overlay", "/program", "cd34").is_err(), "a document of other bytes was kept"
+    other = report.replace("incan.editor-document/1", "incan.editor-document/9")
+    assert report_document(other, "/overlay", "/program", "ab12").is_err(), "a document of another schema was kept"
+    stopped = "{\"schema_version\": 2, \"ok\": false, \"diagnostics\": []}"
+    assert report_document(stopped, "/overlay", "/program", "ab12")?.is_none()
     return Ok(None)
 
 

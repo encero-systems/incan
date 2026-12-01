@@ -46,12 +46,16 @@ static console_capture: dict[str, str] = {}
 
 
 pub model CheckAnswer:
-    """One engine check: whether it passed, the compiler's report, its error text and the engine's work counters."""
+    """
+    One engine check: whether it passed, the compiler's report, its error text, the engine's work counters and the
+    snapshot its completion settled.
+    """
 
     pub passed: bool
     pub report: str
     pub errors: str
     pub work: JsonValue
+    pub settlement: str
 
 
 pub def build_overlay(editor: str, target: Path, profile: str) -> Result[i32, str]:
@@ -100,7 +104,13 @@ pub def submit_check(
     if complete.observation_handle != "":
         work = parse_json(report(store, complete.observation_handle)?)?
     return Ok(
-        CheckAnswer(passed=complete.status == CompletionStatus.Success, report=report_text, errors=errors, work=work),
+        CheckAnswer(
+            passed=complete.status == CompletionStatus.Success,
+            report=report_text,
+            errors=errors,
+            work=work,
+            settlement=complete.snapshot,
+        ),
     )
 
 

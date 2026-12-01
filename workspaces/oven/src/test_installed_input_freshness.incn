@@ -53,16 +53,19 @@ pub def test_installation_page_refuses_unbound_driver_capabilities() -> Result[N
     driver = f"/installed/bin/incan-rustc-driver-{digest[:12]}"
     observation = "driver observation"
     good: Document = Document(path=driver, stamp=observation, value=driver_capability(digest, DRIVER_CAPABILITY_SCHEMA))
-    initial: Installation = driver_capability_page(driver, digest, observation, [good], FIXTURE_REGISTRY)
+    mut initial: Installation = driver_capability_page(driver, digest, observation, [good], FIXTURE_REGISTRY)
+    initial.toolchain.editor_document = true
     baseline = encode_installation(initial)?
     confirmed = decode_page_at(wire, baseline)?
     assert encode_installation(confirmed)? == baseline
+    assert confirmed.toolchain.select().editor_document
     assert confirmed.toolchain.select().supports_plan_module_selection_digest
     assert not confirmed.toolchain.select().supports_provider_body_count
     legacy = driver_capability_page(driver, digest, observation, [], FIXTURE_REGISTRY)
     legacy_bytes = encode_installation(legacy)?
     restored = decode_page_at(wire, legacy_bytes)?
     assert encode_installation(restored)? == legacy_bytes
+    assert not restored.toolchain.select().editor_document
     assert not restored.toolchain.select().supports_plan_module_selection_digest
     assert not restored.toolchain.select().supports_provider_body_count
     assert restored.toolchain.select().installed_runtime.is_none()
