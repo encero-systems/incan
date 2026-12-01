@@ -25,7 +25,7 @@ from bakery import (
     repair_derived,
 )
 from bakery_records import Fact, claim_file, decode_fact, layout_fact_text, record_key, staging_root
-from bakery_views import read_view
+from bakery_views import layout_identity, read_view
 from store_selection_records import read_binding
 from bakery_roots import collect, lease_unit, leased_units, register_root
 from pub::incan_platform.process_lease import ProcessLease
@@ -392,7 +392,8 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     """
     Collection expires a record only a superseded or orphaned registration used, with its payload and name entry. A
     record a live registration reaches, directly or through another record, stays, however long ago it was
-    registered, and so does a record no registration ever named.
+    registered, and so does a record no registration ever named, and one whose library the installation links,
+    whichever project registered it.
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
@@ -401,17 +402,20 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     recent = digest_of("c3")
     unrooted = digest_of("e5")
     gone = digest_of("f6")
+    linked = digest_of("a9")
     assert bake(store, shared, "shared")?
     assert bake(store, old, "old", [shared], "app-old")?
     assert bake(store, recent, "recent", [shared], "app")?
     assert bake(store, unrooted, "unrooted")?
     assert bake(store, gone, "gone", [], "tool")?
+    assert bake(store, linked, "linked", [], "linked-tool")?
     project = scratch.path().joinpath("project")
     removed = scratch.path().joinpath("removed")
     make_directory(project)?
     make_directory(removed)?
     register_root(store, project.0, "program\tapp", [old])?
     register_root(store, removed.0, "program\ttool", [gone])?
+    register_root(store, removed.0, "program\tlinked", [linked])?
     old_payload = stored_payload(store, old, "payload")?
     # A live registration keeps what it names; `--keep-days` expires nothing by age.
     kept = collect(store, 0)?
@@ -419,8 +423,13 @@ pub def test_superseded_and_orphaned_registrations_expire() -> Result[None, str]
     # A newer result of the same registration supersedes the earlier one; removing a project orphans its own.
     register_root(store, project.0, "program\tapp", [recent])?
     remove_dir_all(removed.0).map_err((error) => str(error))?
-    collected = collect(store, -1)?
+    linked_fact = match find(store, linked)?:
+        Some(fact) => fact
+        None => return Err("the linked unit was not baked")
+    installed = [store.joinpath("libraries").joinpath(layout_identity(linked_fact, false)?).joinpath("payload")]
+    collected = collect(store, -1, installed)?
     assert collected.removed == 2 and collected.roots_dropped == 1, "expiry removed the wrong records or projects"
+    assert found(find(store, linked)?), "a record whose library the installation links expired with its project"
     assert not found(find(store, old)?), "a record only a superseded registration used was kept"
     assert not found(find(store, gone)?), "a record only an orphaned project used was kept"
     assert not old_payload.exists(), "an expired record's payload was kept"
