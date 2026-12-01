@@ -111,8 +111,13 @@ pub def carried_lowering_demand(
     plan: RecordKey,
     demand: RecordKey,
     product: bytes,
-) -> Result[tuple[bytes, str], str]:
-    """Carry the exact demand witnessed by an admitted plan whose returned product still matches."""
+) -> Result[Option[tuple[bytes, str]], str]:
+    """
+    Carry the exact demand witnessed by an admitted plan whose returned product still matches.
+
+    None when the selected graph has no evaluation of this plan: an edit that moves a declaration gives its plan a new
+    key while the compiler reuses the unchanged product, which is then evaluated as a new one (#3581).
+    """
     graph = match selected:
         Some(value) => value
         None => return Err("a reused lowering record has no selected graph snapshot")
@@ -124,14 +129,14 @@ pub def carried_lowering_demand(
         # Ranked readers can supply exact additional scalar pages after the main selection.
         prior = match reusable_evaluation(graph, plan, LOWERING_PROFILE)?:
             Some(value) => value
-            None => return Err("a reused lowering record has no selected plan evaluation")
+            None => return Ok(None)
         evidence = (prior.value_digest, lowering_demand_digest(prior.receipt, demand)?)
     if hexlify(sha256.digest(product)) != evidence[0]:
         return Err("a reused lowering record differs from its selected graph authority")
     value = match store_result(get(graph, encode_record_key(demand)?))?:
         Some(bytes) => bytes
         None => return Err("a reused lowering record has no selected demand")
-    return Ok((value, evidence[1]))
+    return Ok(Some((value, evidence[1])))
 
 
 def lowering_demand_digest(receipt: Borrowed[ReadReceipt], key: RecordKey) -> Result[str, str]:
