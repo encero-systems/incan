@@ -318,6 +318,14 @@ def collect_plain_tree(root: Path, mut paths: list[tuple[Path, bool]]) -> Result
     return Ok(None)
 
 
+pub def remove_retained_tree(root: str) -> Result[None, str]:
+    """
+    Remove a directory tree that may hold retained generations, such as a test home and the Rust runtime retained in
+    it. Retention leaves their directories read-only, so they are thawed first; links are removed, never followed.
+    """
+    return discard_stage(Path(value=root))
+
+
 def discard_stage(stage: Path) -> Result[None, str]:
     """Remove only this claim's private incomplete directory, restoring writable directories as needed."""
     if stage.is_symlink():
