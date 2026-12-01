@@ -7,7 +7,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
 from std.fs import Path
-from pub::incan_platform.ipc import Listener, listen, session_id, stale
+from pub::incan_platform.ipc import Listener, listen, session_id, stale, wait_for_reads
 from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
@@ -43,8 +43,10 @@ from engine_resources import (
     BudgetSettings,
     CoordinatorResources,
     HostReading,
+    PRESSURE_REFRESH_MS,
     Purpose,
     ReservationEnd,
+    USAGE_SAMPLE_MS,
     WaitReason,
 )
 from engine_wire import Refusal, RefusalKind, zero_id
@@ -254,11 +256,48 @@ class Coordinator:
             self.state.workers = len([slot.identity for slot in self.slots if slot.active is not None])
             if (self.state.stopping and self.state.workers == 0) or self.state.exits(now, idle * 1000):
                 return Ok(None)
-            sleep(Duration.from_millis(2))
+            self.wait_for_work(listener, greetings, idle * 1000)?
 
     def tick(mut self) -> None:
         """Advance the turn's clock."""
         self.now = int(self.started.elapsed().as_millis())
+
+    def wait_for_work(self, listener: Listener, greetings: list[Greeting], idle_ms: int) -> Result[None, Refusal]:
+        """
+        Sleep until a socket of this engine has something to read or its next timed duty is due (`next_wake`), so an
+        engine with nothing to do uses no CPU.
+        """
+        mut descriptors = [listener.descriptor()]
+        for greeting in greetings:
+            descriptors.append(greeting.channel.transport.descriptor())
+        for client in self.clients:
+            descriptors.append(client.channel.transport.descriptor())
+        for slot in self.slots:
+            descriptors.append(slot.channel.transport.descriptor())
+        _ = wait_for_reads(descriptors, self.next_wake(greetings, idle_ms)).map_err(transport)?
+        return Ok(None)
+
+    def next_wake(self, greetings: list[Greeting], idle_ms: int) -> int:
+        """
+        Milliseconds until this engine has something to do that no socket announces, or -1 for none: the next usage
+        sample while an activation runs, the next pressure reading while work waits for its budget, a greeting's
+        handshake bound, a retiring settlement's grace, or its own idle exit once nothing keeps it busy.
+        """
+        mut deadlines: list[int] = []
+        if not self.state.busy():
+            deadlines.append(self.state.last_active + idle_ms)
+        if len([slot for slot in self.slots if slot.active is not None]) > 0:
+            deadlines.append(self.now + USAGE_SAMPLE_MS)
+        if len(self.waiting) > 0 or len(self.releases) > 0:
+            deadlines.append(self.now + PRESSURE_REFRESH_MS)
+        for greeting in greetings:
+            deadlines.append(greeting.accepted + int(HANDSHAKE_SECONDS) * 1000)
+        for slot in self.slots:
+            if slot.retire_by > 0:
+                deadlines.append(slot.retire_by)
+        if len(deadlines) == 0:
+            return -1
+        return max(0, min(deadlines) - self.now)
 
     def shutdown(mut self) -> None:
         """

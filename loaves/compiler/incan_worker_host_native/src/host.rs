@@ -3,16 +3,15 @@
 //!
 //! A retiring worker withdraws its socket before it sends its last reply, so no later request dials it; it then answers
 //! every request that connected before the withdrawal, each reply marked retired, unless the process is unsafe or its
-//! caller required teardown after one activation. Between requests the worker polls its socket and decides for itself:
-//! it retires once it has been idle for its idle period, or once nothing can reach it any more.
+//! caller required teardown after one activation. Between requests the worker waits on its socket without polling and
+//! decides for itself: it retires once it has been idle for its idle period, or once nothing can reach it any more.
 
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use incan_worker_host_bindings::{
     Clock, Connection, Emitter, Listener, SocketFile, bound_reads, bound_writes, close_connection,
     connection_descriptor, dial, emit_activation, listen, open_emitter, peer_uid, poll_listener, reachable,
-    receive_frame, send_frame, socket_file, socket_owner, trace_begin, withdraw,
+    receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller, withdraw,
 };
 
 use crate::endpoint::CallerWatch;
@@ -27,10 +26,7 @@ const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 10;
 /// A test-only setting that lowers, and never raises, the footprint ceiling.
 const FOOTPRINT_SETTING: &str = "INCAN_WORKER_FOOTPRINT_BOUND";
-/// How long a waiting worker sleeps before it looks for a caller again.
-const POLL_MILLIS: u64 = 2;
-/// Wait more quietly after ordinary idleness while an editor still owns the warm state.
-const RETAINED_POLL_MILLIS: u64 = 32;
+/// How often a waiting worker checks that its socket still reaches it.
 const REACHABILITY_MILLIS: u128 = 1000;
 
 /// What a worker host starts with.
@@ -229,12 +225,17 @@ impl WorkerHost {
                     return None;
                 }
             }
-            let pause = if self.policy.past_ordinary_idle() {
-                RETAINED_POLL_MILLIS
-            } else {
-                POLL_MILLIS
-            };
-            sleep(Duration::from_millis(pause));
+            // Sleep until a caller arrives, the next idle boundary or the next reachability check, so a waiting worker
+            // uses no CPU.
+            let to_check = REACHABILITY_MILLIS.saturating_sub(reachability.elapsed().as_millis());
+            let wait = self
+                .policy
+                .until_idle()
+                .min(i64::try_from(to_check).unwrap_or(i64::MAX));
+            if wait_for_caller(&self.listener, wait).is_err() {
+                self.retire(Retirement::Unsafe);
+                return None;
+            }
             if self.policy.idle() {
                 self.retire(Retirement::Idle);
             } else if reachability.elapsed().as_millis() >= REACHABILITY_MILLIS {

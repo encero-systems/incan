@@ -4,7 +4,8 @@
 //! RFC 005 refuses unsafe Rust calls from Incan. This facet contains only the OS calls needed to expose host-aligned
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
-//! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit;
+//! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
+//! and the wait for one of a set of sockets to become readable;
 //! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
 //! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
 //! same host boot.
@@ -509,6 +510,34 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
+/// Wait until one of `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms` passes; a
+/// negative timeout waits without bound. Whether one did: a wait a signal interrupts reports none, so the caller reads
+/// its deadlines again. A negative descriptor is ignored, as a closed connection's is. Nothing is read or consumed.
+pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
+    let mut polled = Vec::with_capacity(descriptors.len());
+    for &descriptor in descriptors {
+        let fd = libc::c_int::try_from(descriptor).unwrap_or(-1);
+        polled.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
+    }
+    let timeout = libc::c_int::try_from(timeout_ms.max(-1)).unwrap_or(libc::c_int::MAX);
+    let count =
+        libc::nfds_t::try_from(polled.len()).map_err(|_| io::Error::other("too many descriptors to wait on"))?;
+    // SAFETY: `polled` holds `count` initialized records that live for the call; poll writes only their `revents`.
+    let ready = unsafe { libc::poll(polled.as_mut_ptr(), count, timeout) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(ready > 0)
+}
+
 /// The stack of a thread that only waits for one child to exit.
 const REAPER_STACK_BYTES: usize = 64 * 1024;
 
@@ -528,7 +557,7 @@ pub fn retain_child(mut child: std::process::Child) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_process_group, linux_process_row, retain_child};
+    use super::{kill_process_group, linux_process_row, retain_child, wait_readable};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
@@ -597,6 +626,31 @@ mod tests {
         let pressure = super::darwin_sysctl_number("kern.memorystatus_vm_pressure_level")?;
         assert!([1, 2, 4].contains(&pressure), "unknown pressure flag {pressure}");
         assert!(super::darwin_sysctl_number("hw.no_such_key").is_err());
+        Ok(())
+    }
+
+    /// A wait reports a socket once a byte or its peer's hang-up is waiting, returns at its timeout while none is, and
+    /// ignores a closed descriptor.
+    #[test]
+    fn a_wait_reports_a_readable_socket_and_otherwise_times_out() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair()?;
+        let descriptors = [-1, i64::from(reader.as_raw_fd())];
+        let started = std::time::Instant::now();
+        assert!(!wait_readable(&descriptors, 50)?, "an empty socket read as readable");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(40),
+            "the wait ended before its timeout"
+        );
+        writer.write_all(b"x")?;
+        assert!(wait_readable(&descriptors, -1)?, "a waiting byte was not reported");
+        let (closing, open) = std::os::unix::net::UnixStream::pair()?;
+        drop(closing);
+        assert!(
+            wait_readable(&[i64::from(open.as_raw_fd())], 1000)?,
+            "a hung-up peer was not reported"
+        );
         Ok(())
     }
 

@@ -3,6 +3,7 @@
 from rust::std::rc import Rc
 
 pub from pub::incan_platform.ipc import Connection, Listener, SocketFile, dial, listen, reachable, socket_file, withdraw
+from pub::incan_platform.ipc import wait_for_reads
 pub from pub::incan_platform.trace import Clock, Emitter, begin as trace_begin
 from pub::incan_platform.trace import Operation, flush as flush_trace
 pub from pub::incan_platform.store import (
@@ -81,6 +82,11 @@ pub def bound_writes(connection: Connection, seconds: u64) -> None:
 pub def poll_listener(mut listener: Listener) -> Result[Option[Connection], str]:
     """The next waiting client of a non-blocking listener, without waiting for one."""
     return listener.poll()
+
+
+pub def wait_for_caller(listener: Listener, milliseconds: int) -> Result[bool, str]:
+    """Wait until a caller waits at `listener` or `milliseconds` pass; whether one does. A negative bound waits for one."""
+    return wait_for_reads([listener.descriptor()], milliseconds)
 
 
 pub def socket_owner(socket: SocketFile) -> u32:
