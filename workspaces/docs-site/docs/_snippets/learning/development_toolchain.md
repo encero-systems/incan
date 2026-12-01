@@ -1,4 +1,4 @@
-For checkout-source verification, use the installed Incan 0.6.0-dev.13 toolchain. Put the matching `incan` executable on `PATH`, install its matching archive, and set `INCAN_STDLIB` to the checkout's `loaves/stdlib` directory.
+For checkout-source verification, use the installed Incan 0.6.0-dev.14 toolchain. Put the matching `incan` executable on `PATH`, install its matching archive, and set `INCAN_STDLIB` to the checkout's `loaves/stdlib` directory.
 
 ```bash
 incan --version
