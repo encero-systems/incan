@@ -168,7 +168,7 @@ pub(super) fn import_item_hover(
 
 /// The import declaration containing `offset` whose module is a Loaf's (`pub::…` or `std.…`), with the items a
 /// `from` import names.
-fn import_at(ast: &Program, offset: usize) -> Option<(Vec<String>, &[incan_frontend::ast::ImportItem])> {
+fn import_at(ast: &Program, offset: usize) -> Option<(Vec<String>, &[incan_syntax::ast::ImportItem])> {
     ast.declarations.iter().find_map(|declaration| {
         let Declaration::Import(import) = &declaration.node else {
             return None;
@@ -176,9 +176,9 @@ fn import_at(ast: &Program, offset: usize) -> Option<(Vec<String>, &[incan_front
         if !(declaration.span.start <= offset && offset < declaration.span.end) {
             return None;
         }
-        let (segments, items): (&[String], &[incan_frontend::ast::ImportItem]) = match &import.kind {
-            incan_frontend::ast::ImportKind::Module(path) => (&path.segments, &[]),
-            incan_frontend::ast::ImportKind::From { module, items } => (&module.segments, items),
+        let (segments, items): (&[String], &[incan_syntax::ast::ImportItem]) = match &import.kind {
+            incan_syntax::ast::ImportKind::Module(path) => (&path.segments, &[]),
+            incan_syntax::ast::ImportKind::From { module, items } => (&module.segments, items),
             _ => return None,
         };
         matches!(

@@ -9,15 +9,15 @@ use super::{
 
 /// Collect import aliases visible to LSP decorator resolution.
 pub(super) fn collect_import_aliases(ast: &Program) -> HashMap<String, Vec<String>> {
-    incan_frontend::decorator_resolution::collect_import_aliases(ast)
+    incan_syntax::decorator_paths::collect_import_aliases(ast)
 }
 
 /// Resolve a decorator path through visible import aliases.
 pub(super) fn resolve_decorator_path(
-    dec: &incan_frontend::ast::Decorator,
+    dec: &incan_syntax::ast::Decorator,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Vec<String> {
-    incan_frontend::decorator_resolution::resolve_decorator_path(dec, aliases)
+    incan_syntax::decorator_paths::resolve_decorator_path(dec, aliases)
 }
 
 /// Return whether a method has the requested decorator after resolving import aliases.
@@ -57,7 +57,7 @@ pub(super) fn method_body_contains_offset(method: &MethodDecl, method_span: Span
 pub(super) fn classmethod_context_for_method(
     owner_name: &str,
     owner_type_params: &[TypeParam],
-    method: &incan_frontend::ast::Spanned<MethodDecl>,
+    method: &incan_syntax::ast::Spanned<MethodDecl>,
     offset: usize,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Option<ClassmethodContext> {
@@ -387,8 +387,8 @@ pub(super) fn is_private_function_binding(
     ast: &Program,
     occurrence: &CheckedIdentityOccurrence,
 ) -> bool {
-    use incan_frontend::ast::Visibility;
     use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace};
+    use incan_syntax::ast::Visibility;
 
     let identity = &occurrence.identity;
     if identity.kind != SemanticSourceTargetKind::Function
