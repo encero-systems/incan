@@ -2,7 +2,7 @@
 
 ## Project input
 
-`[tool.incan.metadata] model-bundles` accepts an array of model-bundle JSON paths. Relative paths are resolved against the project root.
+`[tool.incan.metadata] model-bundles` accepts an array of model-bundle JSON paths. Relative paths are resolved against the project root. Each declared file is validated as written, a package's `schema_version` included, and the declared bundles are validated as one set.
 
 ## Bundle schema
 
