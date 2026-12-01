@@ -7,6 +7,7 @@ from std.json import JsonValue, parse
 from protocol_peer import Peer, decode, start
 from files import io_result, json_result, json_text, optional_text, parse_json, read, required, required_text, write
 from run import invoke
+from graph_mcp_contract import mcp_graph_answers
 
 
 pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
@@ -32,7 +33,7 @@ pub def check_lsp(incan: str, project: Path) -> Result[None, str]:
     root = selected_editor_root(incan, project)?
     previous = editor_views(root)?
     mut peer = start(binary, project, arguments=["--profile", "release"])?
-    observed = observe_editor(peer, project, source, root, previous)
+    observed = observe_editor(incan, peer, project, source, root, previous)
     shutdown = peer.request(9, "shutdown", JsonValue.null())
     exited = peer.notify("exit", JsonValue.null())
     peer.finish()?
@@ -128,6 +129,7 @@ def observe_vocabulary_trust(mut peer: Peer, project: Path, path: Path, source: 
 
 
 def observe_editor(
+    incan: str,
     mut peer: Peer,
     project: Path,
     source: str,
@@ -173,6 +175,7 @@ def observe_editor(
     found = peer.request(3, "textDocument/references", JsonValue.object(references))?
     if len(json_result(found.expect_array())?) < 2:
         return Err("LSP graph references omitted the definition or call site")
+    check_cross_surface(incan, project, definition, found)?
     helper_hierarchy = peer.request(4, "textDocument/prepareCallHierarchy", at_helper)?
     prepared = json_result(helper_hierarchy.expect_array())?
     if len(prepared) != 1:
@@ -421,6 +424,52 @@ def check_live_type_error(mut peer: Peer, uri: str, source: str, version: int, s
     ):
         return Err("the unsaved type error did not identify the authored return")
     return Ok(None)
+
+
+def check_cross_surface(incan: str, project: Path, definition: JsonValue, references: JsonValue) -> Result[None, str]:
+    """
+    One graph fact through the CLI, MCP and the editor, and the editor view's live export against the persisted one: with
+    no unsaved buffer, `helper`'s declaration and references are at the same files and lines through `inspect
+    codegraph`, the MCP graph tool and the editor, which all answer from the same records.
+    """
+    query = ["inspect", "codegraph", "src/main.incn", "--query"]
+    declarations = places(invoke(incan, query + ["defs", "helper"], project)?.stdout, "declaration ")
+    references_seen = places(invoke(incan, query + ["refs", "helper"], project)?.stdout, "reference ")
+    if len(declarations) == 0 or len(references_seen) == 0:
+        return Err("the CLI answered no declaration or reference for `helper`")
+    mcp = mcp_graph_answers(incan, project, [("defs", "helper"), ("refs", "helper")])?
+    mut editor = editor_places([definition])?
+    editor.extend(editor_places(json_result(references.expect_array())?)?)
+    for place in declarations + references_seen:
+        if place not in mcp:
+            return Err(f"the MCP graph tool did not answer {place}")
+        if place not in editor:
+            return Err(f"the editor did not answer {place}: {', '.join(editor)}")
+    return Ok(None)
+
+
+def places(listing: str, prefix: str) -> list[str]:
+    """The `FILE:LINE` anchors of the checked lines of a graph query listing that start with `prefix`."""
+    mut anchors: list[str] = []
+    for line in listing.split("\n"):
+        if line.startswith(prefix) and not line.endswith("(unchecked)"):
+            words = line.split(" ")
+            anchors.append(words[len(words) - 1])
+    return anchors
+
+
+def editor_places(locations: list[JsonValue]) -> Result[list[str], str]:
+    """The `FILE:LINE` anchors of editor locations, with files named from the project's `src` directory."""
+    mut anchors: list[str] = []
+    for location in locations:
+        uri = required_text(location, "uri")?
+        parts = uri.split("/src/")
+        if len(parts) < 2:
+            continue
+        start = required(required(location, "range")?, "start")?
+        line = required(start, "line")?.as_int().unwrap_or(-1) + 1
+        anchors.append(f"src/{parts[len(parts) - 1]}:{line}")
+    return Ok(anchors)
 
 
 def check_model_command(mut peer: Peer, project: Path) -> Result[None, str]:
