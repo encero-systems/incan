@@ -42,7 +42,7 @@ use crate::models::field_steps;
 use crate::numerics::numeric_carrier;
 use crate::options::{clone_tuple_operand, replace_owned_destination};
 use crate::plan_indices::table_position;
-use crate::slice_inputs::{shared_list_view, slice_element_place, slice_list_type, slice_snapshot, slice_view};
+use crate::slice_inputs::{slice_element_place, slice_snapshot, slice_view, snapshot_slice_place};
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::strings::emit_text_helper;
@@ -545,33 +545,30 @@ fn read_sequence_slice(
     ))
 }
 
-/// Copy the selected elements into a new owned list through legacy's Python-style slice helper, which reads the slice
-/// view of a list or of a lent slice where it lies.
+/// Copy the selected elements into a new owned list through legacy's Python-style slice helper.
 fn read_list_slice(
     builder: &mut Builder,
     place: Place,
     projection: &PlaceElem,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    // Only the selected elements are copied, so slicing a lent list in a loop costs each slice's own length.
-    if slice_view(builder, &place, span).is_none() {
-        require_list_shape(
-            &place_type(&builder.locals, &place),
-            "unsupported Body IR slicing non-list",
-        )?;
-    }
-    let (view, element) = shared_list_view(builder, place, span)?;
+    // A lent slice is sliced from a copy of its elements, the vector the runtime's slice helper reads.
+    let place = snapshot_slice_place(builder, place, span)?;
+    let (leaf, depth) = require_list_shape(
+        &place_type(&builder.locals, &place),
+        "unsupported Body IR slicing non-list",
+    )?;
     let bounds = sequence_slice_bounds(builder, projection, span)?;
-    let result = slice_list_type(&element)?;
-    let output = temporary(builder, result.clone(), span);
-    let mut operands = vec![view];
+    let reference = list_borrow(builder, place, false, span)?;
+    let output = temporary(builder, PlanType::List(leaf.clone(), depth), span);
+    let mut operands = vec![reference];
     operands.extend(bounds);
     list_call(
         builder,
-        "slice_list_view",
-        element.clone(),
+        "slice_list",
+        list_element(&leaf, depth),
         vec![
-            PlanType::SliceRef(vec![element]),
+            PlanType::ListRef(leaf.clone(), depth),
             PlanType::Bool,
             PlanType::Int,
             PlanType::Bool,
@@ -579,7 +576,7 @@ fn read_list_slice(
             PlanType::Bool,
             PlanType::Int,
         ],
-        result,
+        PlanType::List(leaf, depth),
         operands,
         output.clone(),
         span,
@@ -686,7 +683,7 @@ fn element_field_is_owned(builder: &Builder, field: &Place) -> bool {
     ty == PlanType::String || is_owned_list(&ty) || is_nominal_type(&ty) || is_owned_collection(&ty)
 }
 
-/// Pass a written slice bound or step as a present int component, presence flag first as `slice_list_view` takes it.
+/// Pass a written slice bound or step as a present int component, presence flag first as `slice_list` takes it.
 fn slice_bound(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Vec<Operand>, String> {
     let operand = scalar_operand(builder, value, span)?;
     if value_type(builder, &operand)? != PlanType::Int {

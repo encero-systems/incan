@@ -125,25 +125,9 @@ pub fn sorted_float(values: &Vec<f64>) -> Vec<f64> {
     owned
 }
 
-/// Copy the selected elements of a whole list with the legacy bounds, steps and errors. A toolchain's seed compiler
-/// still slices through this signature while the toolchain's own standard library is built, so it stays until the
-/// seed slices through [`slice_list_view`] (#3613).
+/// Copy a slice with the legacy bounds, steps and errors, retaining omitted endpoints.
 pub fn slice_list<T: Clone>(
     values: &Vec<T>,
-    has_start: bool,
-    start: i64,
-    has_end: bool,
-    end: i64,
-    has_step: bool,
-    step: i64,
-) -> Vec<T> {
-    slice_list_view(values, has_start, start, has_end, end, has_step, step)
-}
-
-/// Copy the selected elements of a list's slice view with the legacy bounds, steps and errors, retaining omitted
-/// endpoints. Only the selected elements are copied, so a lent slice is sliced where it lies.
-pub fn slice_list_view<T: Clone>(
-    values: &[T],
     has_start: bool,
     start: i64,
     has_end: bool,

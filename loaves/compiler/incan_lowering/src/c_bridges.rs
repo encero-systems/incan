@@ -19,7 +19,6 @@ use crate::lists::{list_element, require_list_shape};
 use crate::operand_borrows::borrow_slice_operand;
 use crate::options::assign_carrier;
 use crate::sequence_builtins::text_argument;
-use crate::slice_inputs::shared_list_view;
 use crate::text_plan::owned_literal;
 use crate::text_primitives::decode_utf8 as primitive_decode_utf8;
 use crate::tuples::tuple_fields;
@@ -686,10 +685,10 @@ fn within_capacity(
 /// Copy the first `written` elements of the span vector into a new owned vector.
 fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &SourceSpan) -> Result<Place, String> {
     let (leaf, depth) = require_list_shape(&place_type(&builder.locals, &buffer), "invalid checked C span storage")?;
-    let (view, element) = shared_list_view(builder, buffer, span)?;
+    let reference = list_borrow(builder, buffer, false, span)?;
     let kept = temporary(builder, PlanType::List(leaf.clone(), depth), span);
     let operands = vec![
-        view,
+        reference,
         literal(Constant::Bool(true), span),
         literal(Constant::Int(0), span),
         literal(Constant::Bool(true), span),
@@ -698,7 +697,7 @@ fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &
         literal(Constant::Int(1), span),
     ];
     let parameters = vec![
-        PlanType::SliceRef(vec![element.clone()]),
+        PlanType::ListRef(leaf.clone(), depth),
         PlanType::Bool,
         PlanType::Int,
         PlanType::Bool,
@@ -706,10 +705,11 @@ fn written_prefix(builder: &mut Builder, buffer: Place, written: &Place, span: &
         PlanType::Bool,
         PlanType::Int,
     ];
+    let element = list_element(&leaf, depth);
     let result = PlanType::List(leaf, depth);
     list_call(
         builder,
-        "slice_list_view",
+        "slice_list",
         element,
         parameters,
         result,
