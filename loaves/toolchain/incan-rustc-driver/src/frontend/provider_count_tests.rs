@@ -1,19 +1,19 @@
 //! The ordinary library compile writes its own checked-body count companion.
 
+use std::fs;
 use std::path::Path;
-use std::{fs, process::Command};
 
 use super::compile_unit;
+use crate::identity::loaded_test_sysroot;
 
 /// Exercise the actual provider compile, including an activation with no concrete callable.
 #[test]
 fn ordinary_provider_writes_actual_body_counts() -> Result<(), Box<dyn std::error::Error>> {
-    let runtime = Command::new("rustc").args(["--print", "sysroot"]).output()?;
-    assert!(
-        runtime.status.success(),
-        "the selected compiler did not report its sysroot"
-    );
-    let sysroot = String::from_utf8(runtime.stdout)?;
+    // The pinned compiler that built this test, never the `rustc` the environment happens to select.
+    let sysroot = loaded_test_sysroot()
+        .map_err(|error| format!("{error:?}"))?
+        .to_string_lossy()
+        .into_owned();
     for (name, source, evaluations) in [
         (
             "provider_with_body",
