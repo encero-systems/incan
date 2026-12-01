@@ -100,6 +100,13 @@ pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
     format!("__incan_body_{}", body_span_symbol(body))
 }
 
+/// The symbol a plan of another module calls `body` by. A frame named by its declaration span takes a new symbol when
+/// an edit moves that span, though its callers' source is unchanged, so the records of those callers witness it.
+pub fn dependency_frame_symbol(module: &BodyIrModule, body: &Body) -> Option<String> {
+    let owner = canonical_module_identity(body.canonical.as_ref()?)?;
+    Some(module_function_symbol(module, &owner, body))
+}
+
 /// Retain authored symbols while distinguishing generated frames by their complete checked declaration identity.
 fn body_span_symbol(body: &Body) -> String {
     let mut symbol = body.span.start.to_string();

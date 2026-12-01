@@ -55,7 +55,7 @@ fn only_direct_readers_see_a_changed_settled_input() -> Result<(), Box<dyn std::
         .find(|b| b.name == "leaf")
         .ok_or("missing leaf")?;
     leaf.params[0].input_access = InferredShared;
-    let first = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&module))?;
+    let first = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&module), |_, _| None)?;
     let prior = first.reads(&mut module);
     assert_eq!(prior.len(), 2);
     assert!(prior.iter().all(|r| first.matches(r)));
@@ -66,7 +66,7 @@ fn only_direct_readers_see_a_changed_settled_input() -> Result<(), Box<dyn std::
         .ok_or("missing leaf")?
         .params[0]
         .input_access = Inferred;
-    let changed = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&module))?;
+    let changed = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&module), |_, _| None)?;
     let stale = prior.iter().filter(|r| !changed.matches(r)).collect::<Vec<_>>();
     assert_eq!(stale.len(), 1);
     let invoke = module
@@ -75,6 +75,42 @@ fn only_direct_readers_see_a_changed_settled_input() -> Result<(), Box<dyn std::
         .find(|b| b.name == "invoke")
         .ok_or("missing invoke")?;
     assert_eq!(stale[0].reader, invoke.direct_call_id.path());
+    Ok(())
+}
+
+/// A method's native symbol carries its declaration span, a plain function's only its name. An edit that moves both,
+/// here a longer docstring above them, leaves their callers' source unchanged; only the reads of the method go stale,
+/// so a reused caller plan never names the method's old symbol (#3581).
+#[test]
+fn a_moved_method_reopens_its_readers() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::body_ir::SettledCallInputs;
+    let source = |doc: &str| {
+        format!(
+            "\"\"\"{doc}\"\"\"\nmodel Key:\n    digest: str\n    pub def replayed(self) -> str:\n        return self.digest\ndef read(key: Key) -> str:\n    return key.replayed()\ndef main() -> None:\n    println(read(Key(digest=\"a\")))\n"
+        )
+    };
+    let (_, _, mut before) = checked_seed(&source("Keys."))?;
+    let (_, _, moved) = checked_seed(&source("Keys, moved down by a longer docstring."))?;
+    let prior =
+        SettledCallInputs::from_modules(std::slice::from_ref(&before), incan_lowering::dependency_frame_symbol)?
+            .reads(&mut before);
+    let current =
+        SettledCallInputs::from_modules(std::slice::from_ref(&moved), incan_lowering::dependency_frame_symbol)?;
+    let reader = |name: &str| {
+        before
+            .bodies
+            .iter()
+            .find(|body| body.name == name)
+            .map(|body| body.direct_call_id.path().to_owned())
+            .ok_or(format!("missing {name}"))
+    };
+    let (method_reader, function_reader) = (reader("read")?, reader("main")?);
+    let (kept, stale): (Vec<_>, Vec<_>) = prior.iter().partition(|read| current.matches(read));
+    assert_eq!(
+        stale.iter().map(|read| &read.reader).collect::<Vec<_>>(),
+        [&method_reader]
+    );
+    assert!(kept.iter().any(|read| read.reader == function_reader));
     Ok(())
 }
 

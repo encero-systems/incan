@@ -58,11 +58,16 @@ pub struct SettledCallInputs {
 
 impl SettledCallInputs {
     /// Index each canonical body of `modules` under its stable locator, with a digest of its parameters' access,
-    /// ownership and mutability. Bodies whose locators collide are keyed by their physical identity instead, and a key
-    /// left with two different digests is ambiguous.
-    pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, SettledCallError> {
+    /// ownership and mutability and of `frame_symbol`, the symbol another module's plan calls it by: a caller's
+    /// reused plan names that symbol, so a moved declaration whose symbol carries its span reopens its callers (#3581).
+    /// Bodies whose locators collide are keyed by their physical identity instead, and a key left with two different
+    /// digests is ambiguous.
+    pub fn from_modules(
+        modules: &[bir::BodyIrModule],
+        frame_symbol: impl Fn(&bir::BodyIrModule, &bir::Body) -> Option<String>,
+    ) -> Result<Self, SettledCallError> {
         let mut entries = BTreeMap::new();
-        for body in modules.iter().flat_map(|m| &m.bodies) {
+        for (module, body) in modules.iter().flat_map(|m| m.bodies.iter().map(move |body| (m, body))) {
             let Some(id) = &body.canonical else { continue };
             let proposed = StableDeclarationId::from_canonical(id, None, None)
                 .map(|s| s.render_compact())
@@ -72,7 +77,7 @@ impl SettledCallInputs {
                 .iter()
                 .map(|p| (p.input_access, p.native_owned, p.mutable))
                 .collect::<Vec<_>>();
-            let digest = semantic_digest(&parameters)?;
+            let digest = semantic_digest(&(parameters, frame_symbol(module, body)))?;
             entries
                 .entry(proposed)
                 .or_insert_with(BTreeSet::new)

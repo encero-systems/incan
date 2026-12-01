@@ -124,7 +124,7 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
     checker.set_current_module_path(Some(module.clone()));
     checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
     let mut lowered = lower_graph_test_module(&parsed, &checker);
-    let access = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&lowered))?;
+    let access = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&lowered), |_, _| None)?;
     let reads = access.reads(&mut lowered);
     let [read] = reads.as_slice() else {
         return Err("expected one project call".into());
@@ -360,7 +360,7 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
     let parsed = program(src)?;
     let first = check(&parsed, Vec::new())?;
     let mut native = lower_graph_test_module(&parsed, &first);
-    let access = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&native))?;
+    let access = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&native), |_, _| None)?;
     let reads = access.reads(&mut native);
     let mut records = Vec::new();
     for output in checked_owner_record_outputs(&parsed, &first, &module)? {
