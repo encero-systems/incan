@@ -51,7 +51,13 @@ pub(crate) enum TypecheckOutput<'a> {
     Full,
     /// Release the module's lowering facts after observation, keeping diagnostics, C binding verification inputs, and
     /// optional editor state.
-    Diagnostics(Option<&'a mut crate::check::RetainedModuleChecks>),
+    Diagnostics {
+        /// The editor's retained module checks, when it keeps them.
+        retained: Option<&'a mut crate::check::RetainedModuleChecks>,
+        /// The module whose own checker the observer must see: neither its namespace header nor a retained check
+        /// stands in for it.
+        observed: Option<usize>,
+    },
 }
 
 /// Typecheck a collected graph in dependency-safe order against the program's Loaves, retaining one result for every
@@ -75,9 +81,9 @@ pub(crate) fn typecheck_modules(
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     output: TypecheckOutput<'_>,
 ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
-    let (diagnostics_only, mut retained) = match output {
-        TypecheckOutput::Full => (false, None),
-        TypecheckOutput::Diagnostics(retained) => (true, retained),
+    let (diagnostics_only, mut retained, observed) = match output {
+        TypecheckOutput::Full => (false, None, None),
+        TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
     let context = CheckContext {
@@ -97,12 +103,17 @@ pub(crate) fn typecheck_modules(
         memory_trace: incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::TypecheckMemory),
     };
     let mut products = CheckProducts::new(modules.len());
-    let namespace_records = context.namespace_records().map_err(typecheck_failure)?;
+    let mut namespace_records = context.namespace_records().map_err(typecheck_failure)?;
+    if let Some(record) = observed.and_then(|index| namespace_records.get_mut(index)) {
+        *record = None;
+    }
     let restored = restored_components(&namespace_records, context.cycle_peers);
     let mut skipped = restored.clone();
     if let Some(cache) = retained.as_deref() {
         for (index, interface) in products.dependency_interfaces.iter_mut().enumerate() {
-            if let Some(entry) = cache.get(index) {
+            if Some(index) != observed
+                && let Some(entry) = cache.get(index)
+            {
                 *interface = Some(Arc::clone(&entry.interface));
                 skipped[index] = true;
             }
@@ -136,7 +147,9 @@ pub(crate) fn typecheck_modules(
             products.admit_namespace(idx, module, admitted);
             continue;
         }
-        if let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx)) {
+        if Some(idx) != observed
+            && let Some(entry) = retained.as_deref().and_then(|cache| cache.get(idx))
+        {
             tracing::trace!(target: "incan::invocation", module = %module.file_path.display(), "editor retained checked module");
             products.reuse_retained(module, &entry.warnings);
             continue;

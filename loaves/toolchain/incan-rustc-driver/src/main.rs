@@ -105,7 +105,7 @@ const CHECK_CERTIFICATE: &str = "incan.compiler-check/1\n";
 
 const USAGE: &str = "usage: incan-rustc-driver --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [OPTIONS] | --rustc-handoff PATH | \
                      --source-interface UNIT SYSROOT DIRECTORY [OPTIONS] | --dependencies UNIT SYSROOT [OPTIONS] | --compiler-records INSTALLED OUTPUT | \
-                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT\n\
+                     --check UNIT SYSROOT [--format text|json] [--certify PATH] [--checked-bodies PATH | --checked-body-counts PATH] [--retain-checked-modules] [--editor-document] [OPTIONS] | --explain CODE | --fmt UNIT PATH [--check] | --source-files PATH | --rust-imports UNIT [--source-graph] | --emit-model PATH MODEL incan|json [LABEL] | --codegraph UNIT SYSROOT OUTPUT [INTERFACE] | --read-codegraph GRAPH ROOT GROUP [FIELDS_JSON] | --read-codegraph-origins GRAPH... | --rust-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-compile-codegraph OUTPUT ROOT RUSTC_ARGS... | --rust-abi SYSROOT OUTPUT CRATE... [--target TRIPLE] [--extern CRATE=RLIB] [--search DIR] | --resident SOCKET GENERATION READY HOME | --identity SYSROOT\n\
                      OPTIONS: --rustc-arg ARG, --library, --no-codegraph, --inspection, --shared-native DIR, --toolchain-root DIR, --bakery-root DIR, --graph-body-records PATH, --graph-body-output PATH (native artifacts and ABI caches come from UNIT)";
 
 /// Compile an Incan unit (`--unit`, or serially from a `--resident` worker, with rustc in a fresh driver process that
@@ -445,6 +445,9 @@ fn checked_bodies_report(
 /// A check reuses the `--graph-body-records` it is given exactly as a build does. With `--checked-bodies PATH` it
 /// writes there which top-level function bodies it restored from them and which it checked afresh.
 ///
+/// With `--editor-document`, which needs `--format json`, the report also carries the editor document of the unit's
+/// root module (`incan.editor-document/1`).
+///
 /// With `--graph-body-output PATH`, a program check publishes the graph bodies and checker report before
 /// certification. This request accepts captured source input and uses the ordinary text result.
 pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn std::error::Error>> {
@@ -471,11 +474,19 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
         [flag, options @ ..] if flag == "--retain-checked-modules" => (true, options),
         options => (false, options),
     };
+    let (editor_document, options) = match options {
+        [flag, options @ ..] if flag == "--editor-document" => (true, options),
+        options => (false, options),
+    };
+    if editor_document && format != DiagnosticOutputFormat::Json {
+        return Err("the editor document travels in the JSON check report; pass --format json".into());
+    }
     let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
     let mut unit = UnitDescription::read(Path::new(path)).map_err(|error| error.message)?;
     let dependencies = frontend::dependencies_with_check_products(&unit, options, true)?;
     if dependencies.requests_graph_body_output() {
-        if format != DiagnosticOutputFormat::Text || bodies_report.is_some() || retain_editor_modules {
+        if format != DiagnosticOutputFormat::Text || bodies_report.is_some() || retain_editor_modules || editor_document
+        {
             return Err("checked graph output is a separate program product from diagnostic and editor reports".into());
         }
         unit.captured_sources = captured_sources.map(Path::to_path_buf);
@@ -499,10 +510,17 @@ pub(crate) fn check(arguments: &[String], resident: bool) -> Result<i32, Box<dyn
                 &rust,
                 dependencies.graph_body_records(),
                 Some(cache),
+                editor_document,
             )
         })
     } else {
-        incan_driver::check::check_unit(&unit, &rust, dependencies.graph_body_records())
+        incan_driver::check::check_unit_with_retained_modules(
+            &unit,
+            &rust,
+            dependencies.graph_body_records(),
+            None,
+            editor_document,
+        )
     };
     let decoded = frontend::decoded_pages::decodes() - decoded_before;
     let checked = checked.and_then(|(output, bodies)| {
@@ -540,5 +558,20 @@ pub(crate) fn certified_options(options: &[String]) -> (Option<&Path>, &[String]
     match options {
         [flag, certificate, options @ ..] if flag == "--certify" => (Some(Path::new(certificate)), options),
         options => (None, options),
+    }
+}
+
+#[cfg(test)]
+mod editor_document_option_tests {
+    /// The editor document travels only in the JSON check report: a text check refuses the flag before it reads its
+    /// unit.
+    #[test]
+    fn the_editor_document_needs_the_json_report() {
+        let arguments = ["missing.unit", "sysroot", "--editor-document"].map(str::to_owned);
+        let refused = super::check(&arguments, false)
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        assert!(refused.contains("--format json"), "{refused}");
     }
 }
