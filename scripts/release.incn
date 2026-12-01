@@ -64,7 +64,6 @@ from release_support import (
     record_tree_sample,
     seed_toolchain_directory,
     require_candidate_census,
-    release_receipt,
     release_rust_cache_root,
     start_background_step,
     finish_background_step,
@@ -101,6 +100,7 @@ from release_run import (
     require_release_step_at,
     timed_release_step_at,
 )
+from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from relink_driver import DriverBuild, Relink, release_seed_manifest, run as relink
@@ -127,8 +127,6 @@ const SEED_ROW_BLOBS_WITH_ENTRY_VERIFICATION: FrozenList[str] = [
     "4db20dca287cb21e8b5eae59606db5e7dc8d6bf3", "eea255210422c60d32935990c55cd20456efc44c",
 ]
 const SEED_BRIDGE_SOURCE: str = "seed-bridge-source"
-# The origin of a reused reference census, kept beside the release evidence and named in the receipt.
-const REFERENCE_ORIGIN: str = "reference-origin.json"
 const SEED_TOOL_SOURCE: str = "seed-tool-source"
 
 
@@ -170,8 +168,17 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
     it signed. A local qualification runs all seven, unstamped.
+
+    While a phase runs, the receipt says so; a refusal makes it that phase's refusal.
     """
-    mut run = prepare_release(options)?
+    run = prepare_release(options)?
+    match qualify(run):
+        Ok(receipt) => return Ok(receipt)
+        Err(message) => return Err(refused(run, message))
+
+
+def qualify(run: ReleaseRun) -> Result[Path, str]:
+    """Run the phases `release` names, each announced by its running receipt before its work starts."""
     signed = run.options.signed_bundle != ""
 
     # 1. A release builds a full committed tree while its orchestration remains this compiled Incan program.
@@ -1156,13 +1163,6 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
     return Ok(destination.joinpath("bin/clang"))
 
 
-def phase(run: ReleaseRun, name: str) -> Result[None, str]:
-    """Publish a refused receipt naming the phase before any of its work starts."""
-    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
-    run.trace.phase(name)?
-    return write_receipt(run, name, "refused", 1, None, JsonValue.null(), JsonValue.null())
-
-
 def generated_source_targets(run: ReleaseRun) -> list[Path]:
     """Name release-produced source and target roots whose binaries have already moved to the lane, home, or bundle."""
     return [
@@ -1207,59 +1207,7 @@ def complete_receipt(
     mut reached = "complete"
     if counts.is_none():
         reached = "packed"
-    return write_receipt(run, reached, "passed", 0, counts, oven_tests, release_tree_bytes_json(retained), verification, Some(driver_evidence))
-
-
-def write_receipt(
-    run: ReleaseRun,
-    phase_name: str,
-    outcome: str,
-    code: int,
-    counts: Option[Counts],
-    oven_tests: JsonValue,
-    measured_bytes: JsonValue,
-    verification: JsonValue = JsonValue.null(),
-    driver_evidence: Option[DriverReceipts] = None,
-) -> Result[None, str]:
-    """Write the stable release rehearsal receipt, retaining partial artifact evidence on refusal."""
-    mut artifacts: Dict[str, JsonValue] = {}
-    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
-        path = run.paths.bundle.joinpath(name)
-        if path.is_file():
-            artifacts[name] = JsonValue.string(digest(path)?)
-    mut contracts = JsonValue.null()
-    if let Some(observed) = counts:
-        contracts = counts_json(observed)
-    mut compiler_build = "native"
-    if run.options.prove_fixed_point:
-        compiler_build = "native-fixed-point"
-    mut parity = JsonValue.null()
-    if outcome == "passed":
-        parity = JsonValue.bool(true)
-    mut reference = JsonValue.null()
-    origin = run.paths.output.joinpath(REFERENCE_ORIGIN)
-    if origin.is_file():
-        reference = JsonValue.object({"reused_from": read_json(origin)?})
-    mut value = release_receipt(
-        run.options.source_sha,
-        run.target,
-        outcome,
-        phase_name,
-        code,
-        run.started.elapsed().as_secs().saturating_resize[int](),
-        measured_bytes,
-        artifacts,
-        compiler_build,
-        contracts,
-        oven_tests,
-        parity,
-        reference,
-    )
-    if not verification.is_null():
-        json_result(value.set("verification", verification))?
-    if let Some(evidence) = driver_evidence:
-        evidence.attach(value)?
-    return write_json(run.paths.output.joinpath("receipt.json"), value)
+    return write_receipt(run, reached, "passed", Some(0), counts, oven_tests, release_tree_bytes_json(retained), verification, Some(driver_evidence))
 
 
 def measure_release_tree_bytes(run: ReleaseRun) -> Result[ReleaseTreeBytes, str]:
