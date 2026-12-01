@@ -113,3 +113,75 @@ fn the_same_bytes_give_the_same_document() -> Result<(), String> {
     assert_eq!(encode(&decoded)?, first);
     Ok(())
 }
+
+/// A Loaf's public modules carry their declarations with the detail and hover markdown an import shows, and the index
+/// names the digest the program's documents name.
+#[test]
+fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn std::error::Error>> {
+    use super::editor_loaves::{editor_loaves, loaves_digest};
+    use crate::api_metadata::{
+        CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, collect_checked_api_metadata,
+        materialize_checked_api_public_namespaces,
+    };
+    use crate::library_exports::collect_checked_public_exports;
+    use crate::library_manifest::LibraryManifest;
+    use crate::loaf_index::LoafIndex;
+    use incan_syntax::editor_loaves::MemberKind;
+
+    let package = "words";
+    let path = vec!["text".to_owned()];
+    let source = "pub def shout(word: str) -> str:\n    return word\n";
+    let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+    let declarations = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut provider = TypeChecker::new();
+    provider.set_current_package_identity(Some(package.into()));
+    provider.set_current_module_path(Some(path.clone()));
+    provider
+        .check_program(&declarations)
+        .map_err(|errors| format!("{errors:?}"))?;
+    let exports = collect_checked_public_exports(&declarations, &provider);
+    let mut api = CheckedApiMetadataPackage {
+        schema_version: CHECKED_API_METADATA_SCHEMA_VERSION,
+        package: None,
+        modules: vec![collect_checked_api_metadata(&declarations, &provider, path.clone())],
+        public_namespaces: Vec::new(),
+    };
+    materialize_checked_api_public_namespaces(&mut api)?;
+    let mut manifest = LibraryManifest::new(package, "1.0.0");
+    manifest
+        .contract_metadata
+        .identity_graph
+        .extend_checked_api_exports(package, &api, &[(path, exports)])?;
+    manifest.contract_metadata.api = Some(api);
+    let directory = tempfile::tempdir()?;
+    std::fs::write(
+        directory.path().join(format!("{package}.incnlib")),
+        manifest.to_json_string()?,
+    )?;
+    let index = LoafIndex::new([LoafIndex::dependency("words", package, directory.path())?])?;
+
+    let loaves = editor_loaves(&index);
+    assert_eq!(loaves.digest, loaves_digest(&index));
+    let module_path = ["pub", "words", "text"].map(str::to_owned);
+    let loaf = loaves
+        .owner_of(&module_path)
+        .ok_or("the dependency owns no `pub::words` path")?;
+    assert_eq!(loaf.binding_root, ["pub", "words"].map(str::to_owned));
+    let module = loaf
+        .module(&["text".to_owned()])
+        .ok_or("the public module is missing")?;
+    let shout = module
+        .members
+        .iter()
+        .find(|member| member.name == "shout")
+        .ok_or("the public function is missing")?;
+    assert_eq!(shout.kind, MemberKind::Function);
+    assert_eq!(shout.detail, "public declaration of pub::words.text");
+    assert!(
+        shout
+            .markdown
+            .as_deref()
+            .is_some_and(|markdown| markdown.contains("shout"))
+    );
+    Ok(())
+}

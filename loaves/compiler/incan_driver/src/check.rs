@@ -23,6 +23,7 @@ use crate::session::{CompilationSession, RustFactsSetup, imported_rust_paths};
 use crate::unit::{UnitDescription, UnitKind};
 
 mod editor_document;
+pub use editor_document::editor_loaves;
 #[cfg(test)]
 mod editor_document_tests;
 mod retained_modules;

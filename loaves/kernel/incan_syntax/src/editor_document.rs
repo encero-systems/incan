@@ -177,6 +177,8 @@ pub struct EditorDocument {
     pub parse_context: ParseContext,
     /// The files the identities point into, by origin.
     pub sources: Vec<DeclarationSource>,
+    /// The identity of the program's Loaf closure, which its Loaf index (`incan.editor-loaves/1`) names too.
+    pub loaves_digest: String,
     /// Every token the checker bound, in span order.
     pub occurrences: Vec<Occurrence>,
     /// Every variable and static the checker declared, in span order.
