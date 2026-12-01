@@ -187,7 +187,6 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
-pub use classes::dependency_frame_symbol;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{UnitContinuation, UnitPlanning};
 pub use nominal_records::RecordedLayouts;

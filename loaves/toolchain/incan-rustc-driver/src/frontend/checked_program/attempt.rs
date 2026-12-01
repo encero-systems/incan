@@ -599,8 +599,7 @@ fn settle_call_reads(
     }
     let _invocation =
         tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::settle_checked_call_inputs").entered();
-    let access =
-        incan_frontend::body_ir::SettledCallInputs::from_modules(own_bodies, incan_lowering::dependency_frame_symbol)?;
+    let access = incan_frontend::body_ir::SettledCallInputs::from_modules(own_bodies)?;
     let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (module, lowered) in modules.iter().zip(own_bodies.iter_mut()) {
         let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
