@@ -14,7 +14,7 @@ from json_fields import array_value, required_text
 # The schema of the document a graph ask answers with.
 pub const OVERLAY_GRAPH_SCHEMA: str = "incan.overlay-graph/1"
 # The queries that start from a checked identity.
-const IDENTITY_QUERIES: FrozenList[str] = ["definition", "references", "prepare"]
+const IDENTITY_QUERIES: FrozenList[str] = ["definition", "references", "prepare", "impact"]
 # The queries that start from a call hierarchy item.
 const ITEM_QUERIES: FrozenList[str] = ["incoming", "outgoing"]
 
@@ -29,20 +29,32 @@ pub model GraphAsk:
     pub item: str = ""
     # Whether references include the declaration itself.
     pub include_declaration: bool = false
+    # A declaration name, for a `named` ask: the public declarations of that name, which an import could name.
+    pub name: str = ""
+    # Whether the ask is answered only from an export Oven already holds, never by starting one; a hover asks this way.
+    pub cached_only: bool = false
 
 
 pub def graph_ask(value: JsonValue) -> Result[GraphAsk, str]:
-    """Read a served graph ask: `{query, identity}` or `{query, item}`, with an optional `include_declaration`."""
+    """
+    Read a served graph ask: `{query, identity}`, `{query, item}` or `{query: named, name}`, with optional
+    `include_declaration` and `cached_only`.
+    """
     query = required_text(value, "query")?
     mut ask = GraphAsk(query=query)
     if query in IDENTITY_QUERIES:
         ask.identity = json_result(value.require("identity"))?
     elif query in ITEM_QUERIES:
         ask.item = required_text(value, "item")?
+    elif query == "named":
+        ask.name = required_text(value, "name")?
     else:
-        return Err(f"a graph ask is definition, references, prepare, incoming or outgoing, got `{query}`")
+        known = "definition, references, prepare, impact, incoming, outgoing or named"
+        return Err(f"a graph ask is {known}, got `{query}`")
     if let Some(flag) = value.get("include_declaration"):
         ask.include_declaration = json_result(flag.expect_bool())?
+    if let Some(flag) = value.get("cached_only"):
+        ask.cached_only = json_result(flag.expect_bool())?
     return Ok(ask)
 
 
@@ -52,11 +64,17 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
     failed checking are never hits.
 
     A definition or prepare ask answers the declarations of the identity; a references ask answers its references, and
-    its declarations when asked; an incoming or outgoing ask answers each caller or callee once, with its call ranges.
+    its declarations when asked; an impact ask answers one count of its references, callers and their modules; an
+    incoming or outgoing ask answers each caller or callee once, with its call ranges; a named ask answers the public
+    declarations of a project module with that name.
     """
     if ask.query in ITEM_QUERIES:
         return calls(ask, records, overlay, program)
+    if ask.query == "named":
+        return named(ask.name, records, overlay, program)
     wanted = checked_identity_key(ask.identity)?
+    if ask.query == "impact":
+        return Ok([impact(wanted, records)])
     mut hits: list[JsonValue] = []
     mut seen: set[str] = set()
     for record in records:
@@ -105,6 +123,53 @@ def calls(ask: GraphAsk, records: list[JsonValue], overlay: str, program: str) -
         if let Some(item) = hit(declarations[identifier], overlay, program):
             answered.append(JsonValue.object({"item": item, "ranges": JsonValue.array(ranges[identifier])}))
     return Ok(answered)
+
+
+def impact(wanted: str, records: list[JsonValue]) -> JsonValue:
+    """
+    How far an edit to a declaration reaches: its checked references, the distinct declarations that call it, and the
+    distinct files those references and calls are in.
+    """
+    mut declarations: set[str] = set()
+    for record in records:
+        if field(record, "record") == "declaration" and not degraded(record):
+            if exported_identity_key(nested(record, "canonical_identity")) == wanted:
+                declarations.add(field(record, "id"))
+    mut references = 0
+    mut callers: set[str] = set()
+    mut files: set[str] = set()
+    for record in records:
+        kind = field(record, "record")
+        if degraded(record):
+            continue
+        if kind == "reference" and exported_identity_key(nested(record, "canonical_identity")) == wanted:
+            references += 1
+            files.add(field(nested(record, "span"), "file"))
+        elif kind == "call" and field(record, "target_id") in declarations:
+            callers.add(field(record, "owner_id"))
+            files.add(field(nested(record, "span"), "file"))
+    mut counts = {"references": JsonValue.int(references), "callers": JsonValue.int(len(callers))}
+    counts["modules"] = JsonValue.int(len(files))
+    return JsonValue.object(counts)
+
+
+def named(name: str, records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
+    """The public, checked declarations of project modules named `name`, each with the module an import names."""
+    mut hits: list[JsonValue] = []
+    for record in records:
+        if field(record, "record") != "declaration" or degraded(record):
+            continue
+        if field(record, "name") != name or field(record, "visibility") != "public":
+            continue
+        origin = nested(nested(record, "canonical_identity"), "origin")
+        if field(origin, "kind") != "module":
+            continue
+        module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
+        if let Some(found) = hit(record, overlay, program):
+            mut entry = found
+            json_result(entry.set("module", JsonValue.string(module)))?
+            hits.append(entry)
+    return Ok(sorted_by_place(hits))
 
 
 def hit(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
