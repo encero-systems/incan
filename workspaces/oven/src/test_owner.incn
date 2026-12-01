@@ -1,6 +1,7 @@
 """
 `oven owner stop` ends the selected home's engines, of every generation, before it returns, and leaves another store's
-engine serving; a resident's socket path stays short however deep its home is.
+engine serving; it withdraws the home's compiler workers wherever they listen; a resident's socket path stays short
+however deep its home is.
 """
 
 from std.fs import Path
@@ -8,14 +9,15 @@ from std.environ import get_or
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
 from rust::std::string import String as RustString
-from pub::incan_platform.ipc import Connection, listen
+from pub::incan_platform.ipc import Connection, Listener, listen
 from files import remove, write
-from resident_endpoints import Endpoint, bindable, socket_prefix
+from resident_endpoints import Endpoint, bindable, record_socket, socket_prefix, worker_record
 from compiler_worker import slot_endpoint
 from engine_client import service_generation, service_identity
 from engine_endpoint import connect_with, endpoint
 from engine_state import Identity
 from scratch import scratch_directory
+from std.tempfile import TemporaryDirectory
 from home import home
 from pub::incan_platform.error_text import io_result
 
@@ -158,3 +160,69 @@ def hello_through_parent(scratch: Path) -> Result[None, str]:
         assert result.status.success(), str(error)
         assert str(output) == "hello\n"
     return Ok(None)
+
+
+pub def test_owner_stop_withdraws_a_worker_that_listens_under_another_runtime_directory() -> Result[None, str]:
+    """
+    A compiler worker whose starter's environment chose another runtime directory than the stopper's is withdrawn by
+    `oven owner stop`, because its starter recorded where it listens: nothing of the home is left listening in either
+    directory. A socket of another home recorded there is not withdrawn.
+    """
+    scratch = scratch_directory()?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{home()?.0}/bin/incan")
+    selected = scratch.path().joinpath("home")
+    owners = selected.joinpath("owners")
+    store = scratch.path().joinpath("store")
+    io_result(owners.mkdir(true, true))?
+    io_result(store.mkdir(true, true))?
+    # Two runtime directories short enough for a socket path: the starter's and the stopper's.
+    started_under = io_result(TemporaryDirectory.try_new_with("oven-started-", "", Some(Path("/tmp"))))?
+    stopped_under = io_result(TemporaryDirectory.try_new_with("oven-stopper-", "", Some(Path("/tmp"))))?
+    named = Path(socket_prefix(owners.0)?).name()
+    worker = recorded_listener(owners, started_under.path().joinpath(f"{named}c-0123456789abcdef.sock"))?
+    other = recorded_listener(owners, started_under.path().joinpath("000000000000-c-0123456789abcdef.sock"))?
+    stopped = Command
+        .new(binary)
+        .arg0("oven")
+        .arg("owner")
+        .arg("stop")
+        .env("INCAN_HOME", selected.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("TMPDIR", stopped_under.path().0)
+        .env_remove("XDG_RUNTIME_DIR")
+        .output()
+        .map_err((error) => str(error))?
+    errors = RustString.from_utf8(stopped.stderr).map_err((error) => str(error))?
+    assert stopped.status.success(), str(errors)
+    printed = str(RustString.from_utf8(stopped.stdout).map_err((error) => str(error))?)
+    assert printed == "stopped 0 engine(s) and 1 compiler worker(s)\n", printed
+    assert not Path(worker.socket).exists(), "the worker's recorded socket outlived `oven owner stop`"
+    assert Path(other.socket).exists(), "`oven owner stop` withdrew another home's socket"
+    assert not listens_under(started_under.path(), named)? and not listens_under(stopped_under.path(), named)?
+    return Ok(None)
+
+
+model RecordedListener:
+    """A socket listening as a worker's would, and the record its starter left in the home."""
+
+    socket: str
+    listener: Listener
+
+
+def recorded_listener(owners: Path, socket: Path) -> Result[RecordedListener, str]:
+    """Listen at `socket` and record it in the home's private directory, as a worker's starter does."""
+    listener = listen(socket.0, true)?
+    recorded = Endpoint(generation="g", directory=owners.0, socket=socket.0, lock="", ready="", mailbox="")
+    record_socket(worker_record(recorded)?, socket.0)?
+    return Ok(RecordedListener(socket=socket.0, listener=listener))
+
+
+def listens_under(root: Path, named: str) -> Result[bool, str]:
+    """Whether a socket after the home's prefix is left in a runtime directory or in its endpoint directories."""
+    for entry in io_result(root.iterdir())?:
+        if entry.is_dir():
+            if listens_under(entry, named)?:
+                return Ok(true)
+        elif entry.name().startswith(named) and entry.name().endswith(".sock"):
+            return Ok(true)
+    return Ok(false)

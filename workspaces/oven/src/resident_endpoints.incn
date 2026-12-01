@@ -3,8 +3,9 @@ Where the home's resident processes listen.
 
 A resident is a compiler worker or an engine. Its lock lives in a private directory of the home; its socket lives in the
 user's private endpoint directory, named after a digest of that directory, so a deep home still has a short socket path.
-A stale socket (nothing listens) is removed; a socket that something refuses, or an ordinary file in its place, is left
-alone.
+Which endpoint directory that is depends on its starter's environment, so each resident's socket is also recorded beside
+its home or store, where a stop from any environment finds it. A stale socket (nothing listens) is removed; a socket
+that something refuses, or an ordinary file in its place, is left alone.
 """
 
 from rust::std::fs import Permissions, metadata, set_permissions, symlink_metadata
@@ -14,6 +15,7 @@ from std.fs import Path
 from pub::incan_platform.ipc import Connection, dial_live
 from files import discard_file
 from home import owners_dir
+from publication import publish
 from unit_freshness import fingerprint
 
 # The longest socket path the system accepts, with room to spare.
@@ -28,6 +30,8 @@ const ENDPOINT_ROOT: str = "/tmp"
 const DIRECTORY_DIGITS: int = 12
 # The longest fixed endpoint name after the directory prefix (`e-` plus 20 digest digits and `.sock`).
 const MAX_ENDPOINT_NAME: int = 27
+# The name prefix of the record, in the home's private directory, of where one compiler worker listens.
+const WORKER_RECORD: str = "endpoint-c-"
 
 
 pub model Endpoint:
@@ -68,19 +72,67 @@ pub model Endpoint:
 
 
 pub def withdraw_worker_sockets() -> Result[int, str]:
-    """Remove each socket after the home's private prefix and count them; a worker retires once nothing reaches it."""
+    """
+    Remove every socket of the home's compiler workers and count them; a worker retires once nothing reaches it.
+
+    1. Each worker's starter recorded where it listens, so a worker under another runtime directory is found as well.
+    2. A worker started before such records listens under this environment's runtime directory.
+    """
     directory = owners_dir()?
     if not directory.is_dir():
         return Ok(0)
     prefix = Path(socket_prefix(directory.0)?)
     named = prefix.name()
     mut withdrawn = 0
+    # 1. A recorded socket goes only when its name carries this home's prefix, whatever directory it is in.
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if not entry.name().startswith(WORKER_RECORD):
+            continue
+        if let Some(socket) = recorded_socket(entry.0):
+            found = Path(socket)
+            if home_socket(found, named) and require_socket(socket).is_ok():
+                discard_file(found)
+                withdrawn += 1
+        discard_file(entry)
+    # 2. The sockets after the home's prefix in this environment's endpoint directory.
     for entry in prefix.parent().iterdir().map_err((error) => f"cannot {error.message()}")?:
-        name = entry.name()
-        if name.startswith(named) and name.endswith(SOCKET_SUFFIX):
+        if home_socket(entry, named):
             discard_file(entry)
             withdrawn += 1
     return Ok(withdrawn)
+
+
+def home_socket(path: Path, named: str) -> bool:
+    """Whether a path names a resident socket after the home's prefix."""
+    name = path.name()
+    return name.startswith(named) and name.endswith(SOCKET_SUFFIX)
+
+
+pub def worker_record(endpoint: Endpoint) -> Result[Path, str]:
+    """
+    Where the starter of one compiler worker records the socket it listens at: in the home's private directory, named
+    after that socket, so a stop from another environment finds it whatever runtime directory the starter selected.
+    """
+    return Ok(Path(endpoint.directory).joinpath(WORKER_RECORD + fingerprint([endpoint.socket])?[0:16]))
+
+
+pub def record_socket(record: Path, socket: str) -> Result[None, str]:
+    """
+    Record where a resident listens, for callers whose runtime directory names another socket path. The socket path
+    depends on its starter's environment; the record depends only on the home, or the store, it belongs to.
+    """
+    return publish(record, socket + "\n")
+
+
+pub def recorded_socket(record: str) -> Option[str]:
+    """The socket a resident recorded, or `None` without a readable record."""
+    match Path(record).read_text("utf-8", "strict"):
+        Ok(text) =>
+            recorded = text.strip()
+            if recorded.startswith("/"):
+                return Some(recorded)
+            return None
+        Err(_) => return None
 
 
 pub def bindable(socket: str) -> Result[None, str]:

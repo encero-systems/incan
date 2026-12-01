@@ -30,7 +30,7 @@ from pub::incan_worker_host.record_protocol import (
 )
 from observation import trace, trace_boundary
 from core_process import executable, resident_directory, status_code
-from resident_endpoints import Endpoint, bindable, prepare_directory, socket_prefix
+from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
@@ -530,6 +530,9 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority: Option[
     record(Operation.DriverSpawn, toolchain.driver, clock)
     waiting = begin()
     started = await_ready(listener, child, endpoint)
+    if started.is_ok():
+        # This environment chose where the worker listens; the record lets a stop from any environment find it.
+        _ = record_socket(worker_record(endpoint)?, endpoint.socket)
     # The worker outlives this request and retires on its own; its handle is kept so it is reaped once it exits (D.9).
     retain_child(child)?
     record(Operation.WorkerReady, toolchain.driver, waiting)
