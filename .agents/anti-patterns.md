@@ -23,28 +23,28 @@ Every anti-pattern the repository's own rules name, with the rule's source, one 
 | RS9 | `macro_rules!` outside `incan_derive` | 22 | 0 | 36 |
 | RS10 | `collect::<Vec<_>>()` only to iterate again | 0 | 0 | 0 |
 | RS11 | Builtin trait names as string literals in compiler layers | 3 | 0 | 2 |
-| RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | 0 | 62 |
-| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 0 | 121 |
+| RS12 | `Err(_) =>` arms that drop the error (Rust) | 47 | 0 | 63 |
+| RS13 | `map_err(\|e\| e.to_string())` that drops the operation | 106 | 0 | 127 |
 | IN1 | Inline `.map_err((error) => error.message())` plumbing | 2589 | 0 | 4 |
 | IN2 | String-literal `match` arms where an `Enum(str)` belongs | 172 | 0 | 169 |
 | IN3 | Repeated `kind == "a" or kind == "b"` chains | 46 | 0 | 37 |
 | IN4 | Imports after the first declaration | 1 | 0 | 0 |
-| IN5 | Incan lines over 120 characters | 1252 | 1868 | 1868 |
+| IN5 | Incan lines over 120 characters | 1252 | 1883 | 1883 |
 | IN6 | `Err(e) => return Err(e)` where `?` reads directly | 32 | 0 | 0 |
 | IN7 | `str("literal")` wrappers | 8 | 0 | 0 |
 | IN8 | `== true` / `== false` comparisons | 0 | 0 | 0 |
 | IN9 | Ceremony helpers `empty_*` / `clone_*` | 26 | 0 | 6 |
-| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | 0 | 309 |
+| IN10 | `Err(_) =>` arms that drop the error (Incan) | 407 | 0 | 319 |
 | IN11 | Stale Python script names in Incan programs | 13 | 0 | 1 |
 | IN12 | Declarations without a docstring | 529 | 0 | 0 |
 | IN13 | Helpers nested inside function bodies | 0 | 0 | 0 |
-| IN14 | Positional magic numbers (`parts[3]`) | 257 | 0 | 79 |
-| IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 4 |
+| IN14 | Positional magic numbers (`parts[3]`) | 257 | 0 | 80 |
+| IN15 | The toolchain version spelled again where its constant exists | 11 | 0 | 6 |
 | IN16 | Failure messages that name no subject | 341 | 0 | 41 |
 | IN17 | Rust `&` borrows spelled in Incan code | 2337 | 0 | 104 |
 | MD1 | Hard-wrapped Markdown prose | 34 | 0 | 31 |
 | MD2 | RFC references in user-facing docs | 12 | 0 | 0 |
-| MD3 | Workstation paths in committed text | 8 | 0 | 9 |
+| MD3 | Workstation paths in committed text | 8 | 0 | 12 |
 | PR1 | Production Python outside the allowed uses | 0 | 0 | 0 |
 | PR2 | Oven tests missing from `workspaces/contracts/oven-tests.txt` | 0 | 0 | 0 |
 
@@ -128,7 +128,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-maintainable-rust.md`, "Clear error handling" ("don't lose context when mapping"); `.agents/skills/review-incan-source-quality/SKILL.md`, "safety over silence".
 - Search: `rg -n 'Err\(_\)\s*=>' -g '*.rs' -g '!**/fixtures/**'`
-- Review: all 62. Real: none. Not real: 9 are Incan source text inside Rust strings, 2 tests assert a rejection, 21 map errors that carry nothing (integer and float conversions, try-lock, closed semaphore and oneshot errors, a poisoned lock, `strip_prefix`, a missing key raised as the same `KeyError`) into the API's own result, 3 keep the input in a typed error, and 27 are deliberate and commented: tolerant lexing, a versioned decode, cache bypasses that read again, protocol replies, a listener retired when it cannot accept, a panic payload already written to stderr, classifications that hand the value to another lowering route, conversions that cannot fail, and COMIC codecs that write nothing on refusal, as their Incan twins do.
+- Review: all 63. Real: none. Not real: 9 are Incan source text inside Rust strings, 2 tests assert a rejection, 21 map errors that carry nothing (integer and float conversions, try-lock, closed semaphore and oneshot errors, a poisoned lock, `strip_prefix`, a missing key raised as the same `KeyError`) into the API's own result, 3 keep the input in a typed error, and 27 are deliberate and commented: tolerant lexing, a versioned decode, cache bypasses that read again, protocol replies, a listener retired when it cannot accept, a panic payload already written to stderr, classifications that hand the value to another lowering route, conversions that cannot fail, and COMIC codecs that write nothing on refusal, as their Incan twins do.
 - Fix: Judgment per site: propagate or carry the cause. Can change behavior, since failures surface instead of empty results.
 - Each hit either swallows a failure or replaces its cause. `unwrap_or` and `unwrap_or_else` are not counted: `.agents/learnings.md` allows them.
 
@@ -136,7 +136,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-maintainable-rust.md`, "Clear error handling" and "Error taxonomy".
 - Search: `rg -n -P 'map_err\(\|\w*\|\s*\w+\.to_string\(\)\)' -g '*.rs' -g '!**/fixtures/**'`
-- Review: all 121. Real: none; filesystem and I/O failures name their operation and path, in Lowering through its `file_access` module. Not real: typed project errors whose text already names the failure (`LibraryManifestError`, `LoafIndexError`, `DigestError`, receipt and driver errors among them), static refusal strings, test helpers whose boxed error carries its message, the primitives `file.rs` and `mapping.rs` host boundary, where `std.fs` adds the operation and path itself, and 4 native runtime builtins whose contract promises the native error's display text.
+- Review: all 127. Real: none; filesystem and I/O failures name their operation and path, in Lowering through its `file_access` module. Not real: typed project errors whose text already names the failure (`LibraryManifestError`, `LoafIndexError`, `DigestError`, receipt and driver errors among them), static refusal strings, test helpers whose boxed error carries its message, the primitives `file.rs` and `mapping.rs` host boundary, where `std.fs` adds the operation and path itself, and 4 native runtime builtins whose contract promises the native error's display text.
 - Fix: Mechanical per site: name the operation and the path. Changes only error text.
 - `std::io::Error` text carries no path, so each hit loses the file and the operation.
 
@@ -175,7 +175,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Lines and names".
 - Search: `rg -n '^.{121,}' -g '*.incn' -g '!**/fixtures/**'`
-- Real: all 1,868. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
+- Real: all 1,883. #3575 tracks wrapping them, with the Rust lines over 120 that rustfmt leaves.
 
 ### IN6 Rewrapping an error that `?` would propagate
 
@@ -207,7 +207,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `.agents/skills/review-incan-source-quality/SKILL.md` ("safety over silence"); `readable-maintainable-rust.md`, "Clear error handling".
 - Search: `rg -n 'Err\(_\)\s*=>' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 309. Real: none. Not real: tests that assert a rejection or count until one, UTF-8 decode errors that only locate a byte while the caller names the subject, integer parse fallbacks, errors that carry nothing (a missing key, an unknown id, a poisoned lock that the next read or write reports), the COMIC text reader's typed refusals, manifest reads that intake already validated, shape probes whose next step reports, versioned or legacy read fallbacks, protocol and security replies, and deliberate recoveries (cache, view and receipt misses that redo the work, documented lossy reads), each with a comment that says why.
+- Review: all 319. Real: none. Not real: tests that assert a rejection or count until one, UTF-8 decode errors that only locate a byte while the caller names the subject, integer parse fallbacks, errors that carry nothing (a missing key, an unknown id, a poisoned lock that the next read or write reports), the COMIC text reader's typed refusals, manifest reads that intake already validated, shape probes whose next step reports, versioned or legacy read fallbacks, protocol and security replies, and deliberate recoveries (cache, view and receipt misses that redo the work, documented lossy reads), each with a comment that says why.
 - Fix: Judgment per site. Can change behavior, since failures surface.
 
 ### IN11 Stale Python script names
@@ -233,14 +233,14 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `readable-incan.md`, "Helpers" ("A decision gets a name … a constant named after the rule, not an inline expression"); `.agents/skills/review/SKILL.md`, Checklist 3 ("magic constants").
 - Search: `rg -n '\w\[([2-9]|[1-9][0-9]+)\]' -g '*.incn' -g '!**/fixtures/**'`
-- Review: all 79. Real: none; record fields, split text and `argv` are read through named positions or decoded models. Not real: tests that check a fixture-list element or a produced layout (argv, output lines, spans, frame bytes), a contract harness's replies keyed by request id, dicts keyed by pid or build ordinal, generated source inside strings, a docstring, place-value digits and byte order, benchmarks that print the first sorted elements, and examples that index their own literal lists.
+- Review: all 80. Real: none; record fields, split text and `argv` are read through named positions or decoded models. Not real: tests that check a fixture-list element or a produced layout (argv, output lines, spans, frame bytes), a contract harness's replies keyed by request id, dicts keyed by pid or build ordinal, generated source inside strings, a docstring, place-value digits and byte order, benchmarks that print the first sorted elements, and examples that index their own literal lists.
 - Fix: Judgment per record shape: named constants or a decoded model. No behavior change.
 
 ### IN15 One fact, one home: the toolchain version
 
 - Source: `.agents/skills/review/SKILL.md`, Checklist 8 ("Single source of truth is preserved"); `.agents/learnings.md`, "Single-source plans prevent split brain".
 - Search: `rg -n -F '0.6.0-dev.13' -g '*.incn' -g '*.rs' -g '!**/fixtures/**'`
-- Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the fourth hit is a rustdoc example. Real: none; the spellings beside the homes now read them.
+- Homes: `TOOLCHAIN` in `workspaces/oven/src/home_paths.incn`, `TOOLCHAIN_VERSION` in `scripts/release_support.incn` and `TOOLCHAIN_NAME` in `workspaces/benchmarks/benchmark_support.incn`; the other three are examples: one in rustdoc and two in a comment and a docstring of `workspaces/contracts/src/compare.incn`. Real: none; the spellings beside the homes now read them.
 
 ### IN16 Failure messages that name no subject
 
@@ -274,7 +274,7 @@ Every remaining hit was reviewed. IN5 is the one rule with real hits; #3575 trac
 
 - Source: `.agents/learnings.md`, "Never expose local paths".
 - Search: `git grep -n -I -E '/Users/[A-Za-z]|/home/[a-z]|/var/folders/[a-z0-9_]' -- ':!workspaces/contracts/fixtures'`
-- Review: all 9. Real: none. Each hit is a placeholder path in a guide or a closed RFC, a synthetic test value, or prose that names a fixture, home and job in one phrase. Oven's engine protocol test builds its macOS-style temporary directory below the test root.
+- Review: all 12. Real: none. Each hit is a placeholder path in a guide or a closed RFC, a synthetic test value, or prose that names a fixture, home and job in one phrase. Oven's engine protocol test builds its macOS-style temporary directory below the test root.
 
 ### PR1 Production Python
 

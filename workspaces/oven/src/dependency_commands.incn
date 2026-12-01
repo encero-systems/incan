@@ -8,6 +8,7 @@ from rust::std::io import IsTerminal, Write, stderr, stdin
 from rust::std::string import String as RustString
 from std.fs import Path
 from cli_help import refused_option
+from error_text import intake_result
 from dependency_plans import (
     ManifestChange,
     chosen_name,
@@ -144,18 +145,20 @@ def update_plan(name: str, original: str, manifest: str) -> Result[tuple[Manifes
     revisions = git_revisions(original, manifest)?
     if name in revisions:
         request = revisions[name]
-        return Ok((ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"]), [request.key()]))
+        change = ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"])
+        return Ok((change, [request.key()]))
     planned = planned_change(DependencyRequest(verb=DependencyVerb.Update, name=name), original, manifest)?
     if name != "":
         return Ok((planned, []))
-    moved = [f"{alias}: {revisions[alias].spelled()} resolved again" for alias in sorted([key for key in revisions.keys()])]
+    aliases = sorted([key for key in revisions.keys()])
+    moved = [f"{alias}: {revisions[alias].spelled()} resolved again" for alias in aliases]
     report = planned.report + moved
     return Ok((ManifestChange(text=planned.text, report=report), [request.key() for request in revisions.values()]))
 
 
 def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:
     """The root manifest's Git dependencies, by alias, as the revisions they name."""
-    document = parse_document(original.encode("utf-8"), manifest).map_err((error) => error.message())?
+    document = intake_result(parse_document(original.encode("utf-8"), manifest))?
     mut revisions: Dict[str, GitRequest] = {}
     for dependency in document.intent.dependencies:
         if let Some(request) = dependency.git:

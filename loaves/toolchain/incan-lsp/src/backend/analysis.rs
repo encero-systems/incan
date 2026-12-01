@@ -229,6 +229,8 @@ fn authored_program(path: &Path, source: &str, context: &ParseContext) -> Option
         Ok(tokens) => {
             parser::parse_with_source(&tokens, Some(&module_path), Some(&vocab), Some(&surfaces), source).ok()
         }
+        // Tolerant lexing collects the same errors again and keeps the tokens around them, so the buffer still
+        // outlines; the engine's answer reports them.
         Err(_) => {
             let (tokens, lex_errors) = lexer::lex_tolerant(source);
             parser::parse_with_source_and_lex_errors(
