@@ -24,8 +24,10 @@ from engine_overlay import (
     report_diagnostics,
     report_document,
 )
-from files import json_text
+from files import json_text, parse_json
+from graph_inspection import GraphOptions, prepare_inspection
 from home_views import selected_home_view
+from overlay_graph import GraphAsk, OVERLAY_GRAPH_SCHEMA, graph_hits
 from overlay_hover import overlay_hover
 from overlay_request import OverlayRequest, parse_served
 from store_path_conversion import snapshot
@@ -143,6 +145,9 @@ def answer_overlay(
     # The overlay root lies beside the store, not in it: capture never re-reads a file under the bakery.
     overlay = store.parent().joinpath("editor").joinpath(editor)
     _ = mirror_into(mirror, program, overlay, document, text, siblings)?
+    # A navigation ask reads the overlay's export, as `incan graph` would, and submits nothing to the engine.
+    if let Some(ask) = request.graph:
+        return graph_answer(editor, overlay.joinpath(document), ask, overlay, program, request)
     # 2. The editor view starts from the records every build reads, and nothing it publishes reaches them.
     if store_result(snapshot(store, editor))?.index == "":
         fork_project_view(store, HOME_VIEW, editor)?
@@ -176,6 +181,28 @@ def answer_overlay(
     if request.report:
         fields["work"] = checked.work
     return json_text(JsonValue.object(fields))
+
+
+def graph_answer(
+    editor: str,
+    root: Path,
+    ask: GraphAsk,
+    overlay: Path,
+    program: Path,
+    request: OverlayRequest,
+) -> Result[str, str]:
+    """Answer a navigation ask from the export of the overlay's document: the records `incan graph` answers from."""
+    selected = GraphOptions(path=root.0, profile=request.profile, format="jsonl", allow_errors=true)
+    exported = prepare_inspection(selected)?.respond()?
+    mut records: list[JsonValue] = []
+    for line in exported.split("\n"):
+        if line.strip() != "":
+            records.append(parse_json(line)?)
+    hits = graph_hits(ask, records, overlay.0, program.0)?
+    answer = {"schema": JsonValue.string(OVERLAY_GRAPH_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
+        editor,
+    ), "hits": JsonValue.array(hits)}
+    return json_text(JsonValue.object(answer))
 
 
 def checked_document(report: str, overlay: Path, program: Path, source_sha256: str) -> Result[JsonValue, str]:

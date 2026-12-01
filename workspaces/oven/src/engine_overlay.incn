@@ -361,7 +361,7 @@ def authored_span(span: JsonValue, overlay: str, program: str) -> Result[JsonVal
     return Ok(rewritten)
 
 
-def document_path(path: str, overlay: str, program: str) -> str:
+pub def document_path(path: str, overlay: str, program: str) -> str:
     """The editor's path of a file the check named under the overlay root."""
     if path.startswith(overlay + "/"):
         return program + path[len(overlay):]
