@@ -3,7 +3,7 @@ description = "The lowering from checked Body IR to native plans"
 license = "Apache-2.0"
 name = "incan_lowering"
 private = true
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 
 [rust]
 edition = "2024"

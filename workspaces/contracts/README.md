@@ -64,7 +64,7 @@ The header is the unbroken run of `#` comment lines at the top of the program.
 | --- | --- |
 | `# behavior: <one line>` | What the case proves. Required, once. |
 | `# retires: <path>.rs::<fn>` | The retired test the case replaces. Repeatable. |
-| `# expect-stdout:` | The whole stdout, one indented line per line. Exact; an empty block means nothing is printed. A line may hold one placeholder: `<duration>` matches a printed number of seconds such as `0.00s`, and `<version>` a release version such as `0.6.0-dev.12`, so a case holds for the seed of a release as well as its candidate. |
+| `# expect-stdout:` | The whole stdout, one indented line per line. Exact; an empty block means nothing is printed. A line may hold one placeholder: `<duration>` matches a printed number of seconds such as `0.00s`, and `<version>` a release version such as `0.6.0-dev.13`, so a case holds for the seed of a release as well as its candidate. |
 | `# expect-stdout-contains:` | Lines that must each appear as a whole stdout line, with the same placeholders. Not with `expect-stdout`. |
 | `# expect-stderr:` | The whole stderr, one indented line per line. Exact; an empty block means nothing is printed. |
 | `# expect-stderr-contains:` | Substrings that must each appear in stderr. |
