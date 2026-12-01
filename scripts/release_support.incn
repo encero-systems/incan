@@ -1026,10 +1026,13 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
+    spared: list[int] = [],
 ) -> Result[None, str]:
-    """Stop and reap one child plus every descendant captured while it ran or still visible at cancellation."""
+    """Stop and reap one child plus every descendant captured while it ran or still visible, except `spared` pids."""
     root = int(child.borrow().id())
-    termination = merge_release_terminations(observed, observe_release_processes(root))
+    merged = merge_release_terminations(observed, observe_release_processes(root))
+    kept = [member for member in merged.members if member.pid not in spared]
+    termination = ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
     signal_release_termination(termination)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None

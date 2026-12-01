@@ -345,7 +345,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
 
 
 def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> Result[None, str]:
-    """Every invocation writes temporary files in the step's own directory, which goes with what its tests sealed."""
+    """Every invocation's tests make their scratch in the step's own directory, which goes with what they sealed."""
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
@@ -354,8 +354,11 @@ def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> R
     directory = scratch.path()
     assert directory.name().startswith("oven-tests-")
     planned = invocations(root, evidence, evidence.joinpath("oven-tests"), 2, "", directory.0)?
-    assert [item.environment["TMPDIR"] for item in planned] == [directory.0 for _ in range(8)]
-    assert [item.environment["TMPDIR"] for item in compile_ahead(planned)] == [directory.0]
+    assert [item.environment["OVEN_TEST_SCRATCH"] for item in planned] == [directory.0 for _ in range(8)]
+    assert [item.environment["OVEN_TEST_SCRATCH"] for item in compile_ahead(planned)] == [directory.0]
+    # The processes they start keep the inherited temporary directory, which outlives the step.
+    for item in planned:
+        assert "TMPDIR" not in item.environment, item.log.0
     remove_worker_projects(planned)?
     # A test home whose retained Rust runtime is sealed read-only, and a link to a sealed directory outside the step.
     write(directory, ".tmpXXXXXX/archive-home/cache/installed-rust/digest/sysroot/bin/rustc", "runtime")?
@@ -561,7 +564,7 @@ def run_scheduler_trace_fixture(root: Path, scenario: str) -> Result[None, str]:
 def check_opening_invocations(root: Path) -> Result[None, str]:
     """Use the existing scheduler, including the compile-ahead and its later settled invocation."""
     protocol = root.joinpath("029-test_engine_protocol.log")
-    arguments = ["-c", "printf '%s\\n' \"$INCAN_RELEASE_INVOCATION\" \"$INCAN_ENGINE_TRACE\" \"$INCAN_NATIVE_TIMING\""]
+    arguments = ["-c", "printf '%s\\n' \"$INCAN_ENGINE_TRACE\" \"$INCAN_NATIVE_TIMING\""]
     mut planned = [
         Invocation(arguments=arguments, directory=root.0, reservation=GIB, log=protocol, alone=true, workers=[root.0]),
     ]
@@ -574,10 +577,10 @@ def check_opening_invocations(root: Path) -> Result[None, str]:
     assert run_planned("/bin/sh", planned, 4, 4 * GIB)?
     opening = [compile_ahead(planned)[0].log] + [item.log for item in planned[1:4]]
     for log in [item.log for item in planned if not item.observe_timing] + [opening[0]]:
-        assert read(log)? == log.0 + "\n\n\n"
+        assert read(log)? == "\n\n"
     selected = root.joinpath("104-test_bakery-trace")
     assert selected.is_dir()
-    assert read(observed)? == observed.0 + "\n" + selected.0 + "\n1\n"
+    assert read(observed)? == selected.0 + "\n1\n"
     return check_opening_trace(root.joinpath("trace"), opening + [observed])
 
 

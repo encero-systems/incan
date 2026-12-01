@@ -1,0 +1,112 @@
+"""Verify that the end of one Oven test invocation leaves the residents its invocations share running."""
+
+from rust::std::env import current_exe
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command, Stdio
+from rust::std::thread import sleep
+from rust::std::time import Duration
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, make_directory, read
+from check_test_support import write
+from pub::incan_platform.probes import process_table
+from oven_tests import Invocation, planned_outcome
+from shared_residents import process_row, shared_places, shared_resident
+
+const GIB: int = 1073741824
+# Set for the copy of this test that one fixture invocation runs to start the store's resident.
+const FIXTURE: str = "INCAN_SHARED_RESIDENT_FIXTURE"
+const FIXTURE_STORE: str = "INCAN_SHARED_RESIDENT_STORE"
+const SCENARIO: str = "test_an_invocation_end_leaves_the_resident_another_invocation_uses"
+
+
+def test_a_resident_is_shared_through_the_store_or_home_it_names() -> Result[None, str]:
+    """An engine or settlement names its store and a compiler worker its directory; those of shared places count."""
+    places = ["/stores/builder", "/homes/verify"]
+    engine = "/homes/verify/bin/incan --internal-engine /stores/builder id profile service compiler 60"
+    settlement = "/homes/verify/bin/incan --internal-engine-settlement /homes/verify/bakery producer records g"
+    worker = "/homes/verify/bin/incan-rustc-driver --resident /run/c.sock g /run/c.ready /homes/verify/owners"
+    assert shared_resident(engine, places)
+    assert shared_resident(settlement, places)
+    assert shared_resident(worker, places)
+    assert not shared_resident("/homes/verify/bin/incan --internal-engine /tmp/home/bakery id p s c 60", places)
+    assert not shared_resident("/homes/verify/bin/incan --internal-engine /stores/builder-2 id p s c 60", places)
+    assert not shared_resident("/homes/verify/bin/incan build /stores/builder/project", places)
+    command = "/bin/incan --internal-engine /a b"
+    match process_row(f"  123   45 {command}"):
+        Some(row) =>
+            assert row.pid == 123 and row.parent == 45 and row.command == command
+        None =>
+            assert false, "a complete process row was not read"
+    assert process_row("header only") is None
+    assert shared_places(["", "/stores/builder"]) == ["/stores/builder"]
+    return Ok(None)
+
+
+def test_an_invocation_end_leaves_the_resident_another_invocation_uses() -> Result[None, str]:
+    """
+    Two invocations share one store's resident. The one that started it ends while the other is still using it: the
+    resident stays up for the other, while the starter's own processes stop. Without the shared place it stops too.
+    """
+    if get_or(FIXTURE, "") != "":
+        return start_resident(Path(get_or(FIXTURE, "")), get_or(FIXTURE_STORE, ""))
+    for shared in [true, false]:
+        temporary = io_result(TemporaryDirectory.try_new())?
+        root = temporary.path()
+        store = root.joinpath("store")
+        make_directory(store)?
+        make_directory(root.joinpath("logs"))?
+        outcome = planned_outcome("/bin/sh", sharing(root, store, shared)?, 2, 0)?
+        assert outcome.succeeded
+        resident = read_pid(root.joinpath("resident.pid"))?
+        private = read_pid(root.joinpath("private.pid"))?
+        assert live_pids([private])? == [], "the starting invocation's own process outlived it"
+        if shared:
+            assert read(root.joinpath("using.out"))? == "alive\n", "the shared resident stopped with its starter"
+            assert live_pids([resident])? == [resident]
+            _ = Command.new("/bin/kill").args(["-TERM", "--", f"-{resident}"]).status()
+        else:
+            assert not root.joinpath("using.out").exists(), "an unshared resident outlived its invocation"
+            assert live_pids([resident])? == []
+    return Ok(None)
+
+
+def sharing(root: Path, store: Path, shared: bool) -> Result[list[Invocation], str]:
+    """The starter runs this test's fixture copy, which starts the resident; the user checks it after the starter ends."""
+    executable = current_exe().map_err((error) => str(error))?.to_string_lossy().into_owned()
+    starter = f"sleep 30 & echo $! > private.pid; '{executable}' --exact {SCENARIO} --nocapture"
+    using = "kill -0 $(cat resident.pid) && echo alive > using.out; exit 0"
+    user = f"while [ ! -e resident.pid ]; do sleep 0.05; done; sleep 4; {using}"
+    mut places: list[str] = []
+    if shared:
+        places = [store.0]
+    logs = root.joinpath("logs")
+    mut first = Invocation(arguments=["-c", starter], directory=root.0, reservation=GIB, log=logs.joinpath("0.log"))
+    first.environment = {FIXTURE: root.0, FIXTURE_STORE: store.0}
+    first.shared = places
+    mut second = Invocation(arguments=["-c", user], directory=root.0, reservation=GIB, log=logs.joinpath("1.log"))
+    second.shared = places
+    return Ok([first, second])
+
+
+def start_resident(root: Path, store: str) -> Result[None, str]:
+    """As the starting invocation: start a resident of `store` in its own group, as an engine starts, then linger."""
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", "sleep 30; :", "--internal-engine", store])
+    command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
+    child = command.spawn().map_err((error) => str(error))?
+    write(root, "resident.pid", str(child.id()))?
+    # Long enough for the scheduler's once-a-second probe to record the resident under this invocation.
+    sleep(Duration.from_millis(2500))
+    return Ok(None)
+
+
+def read_pid(path: Path) -> Result[int, str]:
+    """Read one decimal process identity written by a fixture."""
+    return Ok(int(read(path)?.strip()))
+
+
+def live_pids(wanted: list[int]) -> Result[list[int], str]:
+    """The fixture process identities still in the operating system's process table."""
+    return Ok([row.pid for row in process_table()? if row.pid in wanted])

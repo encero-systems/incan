@@ -1,17 +1,22 @@
 """Temporary directories for the contracts that write files."""
 
 from rust::std::env import temp_dir
+from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+
+# A test step's own directory for its tests' scratch, which it removes when they have exited.
+const STEP_SCRATCH: str = "OVEN_TEST_SCRATCH"
 
 
 pub def scratch_directory() -> Result[TemporaryDirectory, str]:
     """
     A fresh temporary directory, removed when the returned value goes out of scope.
 
-    It is made under the resolved temporary root, so every path built on it has the one spelling Oven records, also
-    where the root is reached through a link, as macOS's `/var` is through `/private/var`.
+    It is made under the directory `OVEN_TEST_SCRATCH` names, where a test step collects its tests' scratch, else under
+    the temporary root. The root is resolved, so every path built on it has the one spelling Oven records, also where
+    it is reached through a link, as macOS's `/var` is through `/private/var`.
     """
-    root = Path(str(temp_dir().display()))
-    resolved = root.resolve().map_err((error) => f"cannot resolve the temporary directory {root.0}: {error.message()}")?
+    root = Path(get_or(STEP_SCRATCH, str(temp_dir().display())))
+    resolved = root.resolve().map_err((error) => f"cannot resolve the scratch root {root.0}: {error.message()}")?
     return TemporaryDirectory.try_new_with(".tmp", "", Some(resolved)).map_err((error) => f"cannot {error.message()}")
