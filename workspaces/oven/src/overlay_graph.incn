@@ -1,0 +1,220 @@
+"""
+Editor navigation from the export of a program's overlay: the declaration a checked identity names, its references,
+and the calls into and out of a declaration, read from the records `incan graph` and the MCP server answer from.
+
+An identity comes from the editor document the editor already holds, in the checker's spelling; the export spells the
+same identity with a tagged origin. Both reduce to one key, so a hit is selected by identity and never by a name.
+"""
+
+from std.json import JsonValue
+from engine_overlay import document_path
+from error_text import json_result
+from json_fields import array_value, required_text
+
+# The schema of the document a graph ask answers with.
+pub const OVERLAY_GRAPH_SCHEMA: str = "incan.overlay-graph/1"
+# The queries that start from a checked identity.
+const IDENTITY_QUERIES: FrozenList[str] = ["definition", "references", "prepare"]
+# The queries that start from a call hierarchy item.
+const ITEM_QUERIES: FrozenList[str] = ["incoming", "outgoing"]
+
+
+pub model GraphAsk:
+    """One navigation question: its query and the checked identity, or call hierarchy item, it starts from."""
+
+    pub query: str
+    # The checked identity of the occurrence under the editor's cursor, for a definition, references or prepare ask.
+    pub identity: JsonValue = JsonValue.null()
+    # A declaration id an earlier prepare answered, for an incoming or outgoing ask.
+    pub item: str = ""
+    # Whether references include the declaration itself.
+    pub include_declaration: bool = false
+
+
+pub def graph_ask(value: JsonValue) -> Result[GraphAsk, str]:
+    """Read a served graph ask: `{query, identity}` or `{query, item}`, with an optional `include_declaration`."""
+    query = required_text(value, "query")?
+    mut ask = GraphAsk(query=query)
+    if query in IDENTITY_QUERIES:
+        ask.identity = json_result(value.require("identity"))?
+    elif query in ITEM_QUERIES:
+        ask.item = required_text(value, "item")?
+    else:
+        return Err(f"a graph ask is definition, references, prepare, incoming or outgoing, got `{query}`")
+    if let Some(flag) = value.get("include_declaration"):
+        ask.include_declaration = json_result(flag.expect_bool())?
+    return Ok(ask)
+
+
+pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
+    """
+    The hits of one ask over an export's records, each naming the editor's path; facts recovered from a unit that
+    failed checking are never hits.
+
+    A definition or prepare ask answers the declarations of the identity; a references ask answers its references, and
+    its declarations when asked; an incoming or outgoing ask answers each caller or callee once, with its call ranges.
+    """
+    if ask.query in ITEM_QUERIES:
+        return calls(ask, records, overlay, program)
+    wanted = checked_identity_key(ask.identity)?
+    mut hits: list[JsonValue] = []
+    mut seen: set[str] = set()
+    for record in records:
+        kind = field(record, "record")
+        if degraded(record) or kind not in ["declaration", "reference"] or field(record, "id") in seen:
+            continue
+        if kind == "reference" and ask.query != "references":
+            continue
+        if kind == "declaration" and ask.query == "references" and not ask.include_declaration:
+            continue
+        if exported_identity_key(nested(record, "canonical_identity")) != wanted:
+            continue
+        if let Some(found) = hit(record, overlay, program):
+            seen.add(field(record, "id"))
+            hits.append(found)
+    return Ok(sorted_by_place(hits))
+
+
+def calls(ask: GraphAsk, records: list[JsonValue], overlay: str, program: str) -> Result[list[JsonValue], str]:
+    """Each caller of the item (incoming) or callee of it (outgoing), once, with the ranges of its calls."""
+    mut declarations: Dict[str, JsonValue] = {}
+    for record in records:
+        if field(record, "record") == "declaration" and not degraded(record):
+            declarations[field(record, "id")] = record
+    if ask.item not in declarations:
+        return Ok([])
+    mut ranges: Dict[str, list[JsonValue]] = {}
+    for record in records:
+        if field(record, "record") != "call" or degraded(record):
+            continue
+        mut other = field(record, "owner_id")
+        if ask.query == "incoming" and field(record, "target_id") != ask.item:
+            continue
+        if ask.query == "outgoing":
+            if field(record, "owner_id") != ask.item:
+                continue
+            other = field(record, "target_id")
+        if other not in declarations:
+            continue
+        if let Some(place) = range_of(record, overlay, program):
+            if other not in ranges:
+                ranges[other] = []
+            ranges[other].append(place)
+    mut answered: list[JsonValue] = []
+    for identifier in sorted([key for key in ranges.keys()]):
+        if let Some(item) = hit(declarations[identifier], overlay, program):
+            answered.append(JsonValue.object({"item": item, "ranges": JsonValue.array(ranges[identifier])}))
+    return Ok(answered)
+
+
+def hit(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
+    """A record as a hit: its id, name, kind and signature, at its editor path and byte range."""
+    if let Some(place) = range_of(record, overlay, program):
+        mut fields = {"id": JsonValue.string(field(record, "id")), "name": JsonValue.string(field(record, "name"))}
+        fields["kind"] = JsonValue.string(field(record, "kind"))
+        signature = field(record, "signature")
+        if signature != "":
+            fields["signature"] = JsonValue.string(signature)
+        fields["path"] = nested(place, "path")
+        fields["start"] = nested(place, "start")
+        fields["end"] = nested(place, "end")
+        return Some(JsonValue.object(fields))
+    return None
+
+
+def range_of(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
+    """A record's editor path and byte range, or None for a record without a source span."""
+    span = nested(record, "span")
+    file = field(span, "file")
+    if file == "":
+        return None
+    mut path = document_path(file, overlay, program)
+    if not file.startswith("/"):
+        path = f"{program}/{file}"
+    return Some(
+        JsonValue.object(
+            {"path": JsonValue.string(path), "start": nested(span, "start"), "end": nested(span, "end")},
+        ),
+    )
+
+
+def sorted_by_place(hits: list[JsonValue]) -> list[JsonValue]:
+    """Hits ordered by path and start, as the editor lists locations."""
+    mut keyed: list[tuple[str, int, int]] = []
+    for position in range(len(hits)):
+        start = nested(hits[position], "start").as_int().unwrap_or(0)
+        keyed.append((field(hits[position], "path"), start, position))
+    return [hits[entry[2]] for entry in sorted(keyed)]
+
+
+pub def checked_identity_key(identity: JsonValue) -> Result[str, str]:
+    """The key of an identity in the checker's spelling, as the editor document carries it."""
+    if identity.as_object().is_none():
+        return Err("a graph ask names a checked identity object")
+    origin = nested(identity, "origin")
+    mut place = origin.as_str().unwrap_or("")
+    if let Some(path) = origin.get("module"):
+        place = "module:" + joined(path)?
+    if let Some(package) = origin.get("package"):
+        library = field(package, "library")
+        place = f"package:{library}:" + joined(nested(package, "module_path"))?
+    if let Some(path) = origin.get("rust_crate"):
+        place = "rust_crate:" + joined(path)?
+    kind = nested(identity, "kind")
+    mut spelled = field(identity, "kind")
+    if let Some(other) = kind.get("other"):
+        spelled = other.as_str().unwrap_or("")
+    return Ok(identity_key(identity, place, spelled))
+
+
+def exported_identity_key(identity: JsonValue) -> str:
+    """The key of an identity in the export's spelling, or an empty key when the record carries none."""
+    if identity.as_object().is_none():
+        return ""
+    origin = nested(identity, "origin")
+    tag = field(origin, "kind")
+    mut place = tag
+    if tag in ["module", "rust_crate"]:
+        place = f"{tag}:" + joined(nested(origin, "path")).unwrap_or("")
+    elif tag == "package":
+        library = field(origin, "library")
+        place = f"package:{library}:" + joined(nested(origin, "module_path")).unwrap_or("")
+    return identity_key(identity, place, field(identity, "declaration_kind"))
+
+
+def identity_key(identity: JsonValue, place: str, kind: str) -> str:
+    """One identity's namespace, origin, name, kind, scope and declaration span, in one comparable key."""
+    span = nested(identity, "declaration_span")
+    scope = nested(identity, "scope_discriminant").to_json().unwrap_or("null")
+    start = nested(span, "start").to_json().unwrap_or("")
+    end = nested(span, "end").to_json().unwrap_or("")
+    namespace = field(identity, "namespace")
+    name = field(identity, "declaration_name")
+    return f"{namespace}|{place}|{name}|{kind}|{scope}|{start}..{end}"
+
+
+def joined(path: JsonValue) -> Result[str, str]:
+    """A module or item path's segments, joined by `::`."""
+    mut segments: list[str] = []
+    for segment in array_value(path)?:
+        segments.append(json_result(segment.expect_str())?)
+    return Ok("::".join(segments))
+
+
+def degraded(record: JsonValue) -> bool:
+    """Whether a record was recovered from a unit that failed checking."""
+    return nested(record, "degraded").as_bool().unwrap_or(false)
+
+
+def field(value: JsonValue, name: str) -> str:
+    """One string field, or an empty string."""
+    match value.get(name):
+        Some(item) => return item.as_str().unwrap_or("")
+        None => return ""
+
+
+def nested(value: JsonValue, name: str) -> JsonValue:
+    """One field, or null."""
+    match value.get(name):
+        Some(item) => return item
+        None => return JsonValue.null()
