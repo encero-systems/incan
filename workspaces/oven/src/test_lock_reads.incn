@@ -6,6 +6,7 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from features import FeatureRequest
+from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from files import make_directory, read, write
 from git_fixtures import GitFixture, route
 from incan_units import make_unit
@@ -260,9 +261,10 @@ pub def test_a_git_dependency_locks_builds_and_rebuilds_without_fetching(mut env
 pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env: TestEnv) -> Result[None, str]:
     """
     A dependency on a branch locks the commit the branch names then. When the branch moves upstream, every command
-    reads the locked commit's tree and `oven lock` leaves the lock byte-identical; an edit of the entry's revision moves
-    it. A lock whose digest the tree does not have is refused. Two revisions that select two commits of one Loaf are
-    refused, naming both.
+    reads the locked commit's tree and `oven lock` leaves the lock byte-identical; `oven update` and an edit of the
+    entry's revision move it. A locked command refuses a revision the lock does not pin without resolving it, and a
+    lock whose digest the tree does not have is refused. Two revisions that select two commits of one Loaf are refused,
+    naming both.
     """
     scratch = scratch_directory()?
     repository = GitFixture.init(scratch.path().joinpath("helper"))?
@@ -282,6 +284,16 @@ pub def test_a_branch_that_moved_upstream_does_not_change_a_locked_build(mut env
     _ = lock_project(LockCommand(path=root.0))?
     assert read(lock_path(root))? == before, "oven lock followed a moved branch"
     assert built_output(root)? == "first\n"
+    # A locked command resolves no revision; one the lock does not pin, here a tag that does not exist, is refused.
+    git_app(root, f"git = \"{repository.url()}\", tag = \"absent\"")?
+    match ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), true):
+        Ok(_) => return Err("a locked command resolved a revision the lock does not pin")
+        Err(reason) => assert "tag absent is not pinned in oven.lock" in reason, reason
+    # `oven update` moves the branch's pin to where the branch is now.
+    git_app(root, f"git = \"{repository.url()}\", branch = \"main\"")?
+    _ = dependency_command(DependencyRequest(verb=DependencyVerb.Update, name="helper", project=root.0))?
+    assert git_entry(root)?.branch == "main" and git_entry(root)?.commit == moved, read(lock_path(root))?
+    assert built_output(root)? == "moved\n"
     # A valid lock that records another digest for the tree refuses it.
     mut lock = read_lock(lock_path(root))?
     lock.loaves = [with_digest(entry, "sha256:abababababababababababababababababababababababababababababababab") for entry in lock.loaves]

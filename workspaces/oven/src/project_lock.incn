@@ -15,6 +15,7 @@ from intake import (
     read_manifest_snapshot,
     read_project,
     remember_resolved_lock,
+    restrict_git_pins,
 )
 from interop_lock import LockInterop, interop_difference, locked_interop
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, unique
@@ -81,10 +82,12 @@ pub def locked_report(result: LockResult) -> list[str]:
 
 
 pub model LockCommand:
-    """The path and optional version mode accepted by `oven lock`."""
+    """The path and optional version mode accepted by `oven lock`, and the Git revisions `oven update` moves."""
 
     pub path: str
     pub mode: str = ""
+    # The Git revisions, keyed as `GitRequest.key` keys them, that resolve again instead of keeping their lock pins.
+    pub moving: list[str] = []
 
 
 pub def parse_lock_command(arguments: list[str]) -> Result[LockCommand, str]:
@@ -116,7 +119,9 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
     match root_project(Path(command.path))?:
         None => return Err(f"{command.path}: no root loaf.toml")
         Some(root) =>
-            return reconcile(root, "debug", FeatureRequest(), {}, ManifestReader(), command.mode, false, true, admission)
+            reader = ManifestReader()
+            restrict_git_pins(reader, false, command.moving)
+            return reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)
 
 
 pub def ensure_project_lock(
@@ -301,6 +306,8 @@ def reconcile(
     toolchain = load_toolchain()?
     identity = compiler_fingerprint(toolchain)?
     if locked:
+        # A locked command reads every Git revision at the commit the lock pins and resolves none.
+        restrict_git_pins(reader, true, [])
         if let Some(known) = existing:
             if known.toolchain.version != TOOLCHAIN or known.toolchain.identity != identity:
                 return Err(

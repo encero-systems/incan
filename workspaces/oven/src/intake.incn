@@ -316,6 +316,15 @@ pub def read_digests(reader: ManifestReader) -> Dict[str, str]:
     return held.deref_mut().digests()
 
 
+pub def restrict_git_pins(reader: ManifestReader, locked: bool, moving: list[str]) -> None:
+    """
+    Run this preparation's Git resolution locked, where a revision the root's lock does not pin is refused, or move
+    the revisions `oven update` names, which resolve again instead of keeping their lock pins.
+    """
+    mut held = reader.state.as_ref().borrow_mut()
+    held.deref_mut().git.restrict(locked, moving)
+
+
 pub def git_source_of(reader: ManifestReader, project: str) -> Option[GitSource]:
     """The Git pin and repository place of a project this preparation read from a Git dependency's tree."""
     mut held = reader.state.as_ref().borrow_mut()
