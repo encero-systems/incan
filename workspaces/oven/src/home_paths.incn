@@ -26,20 +26,23 @@ pub def home() -> Result[Path, str]:
     """Oven's canonical absolute home, so every spelling uses the same local admission evidence."""
     configured = get_or("INCAN_HOME", "")
     if configured != "":
-        return resolved_home(Path(configured))
+        return resolved_location(Path(configured))
     for name in ["HOME", "USERPROFILE"]:
         user = get_or(name, "")
         if user != "":
-            return resolved_home(Path(user).joinpath(".incan"))
+            return resolved_location(Path(user).joinpath(".incan"))
     return Err("no home directory: set INCAN_HOME, or HOME")
 
 
-def resolved_home(path: Path) -> Result[Path, str]:
-    """Resolve existing ancestors without creating a home that a first installation has yet to populate."""
+def resolved_location(path: Path) -> Result[Path, str]:
+    """
+    The one spelling of a home or Bakery: every symbolic link in the part of `path` that exists is resolved, without
+    creating the rest, which a first installation or build has yet to populate.
+    """
     absolute = path.absolute().map_err((error) => f"cannot {error.message()}")?
     if absolute.exists():
         return absolute.resolve().map_err((error) => f"cannot {error.message()}")
-    parent = resolved_home(absolute.parent())?
+    parent = resolved_location(absolute.parent())?
     return Ok(parent.joinpath(absolute.name()))
 
 
@@ -64,15 +67,14 @@ pub def select_bakery(requested: str, directory: Result[Path, str]) -> Result[Ba
     """
     Resolve the bakery for an `INCAN_BAKERY` value and the Incan home at `directory`.
 
-    A nonempty `requested` path selects its absolute form for this invocation and leaves the configuration file
-    unread and unchanged. Otherwise the home's `[storage] root` selects the location, or `bakery` in the home by
+    A nonempty `requested` path selects its one spelling, with every symbolic link in the part that exists resolved,
+    for this invocation and leaves the configuration file unread and unchanged. Otherwise the home's `[storage] root` selects the location, or `bakery` in the home by
     default; an invalid configuration is refused, never replaced by the default.
     """
     if requested != "":
-        path = Path(requested).absolute().map_err((error) => f"cannot {error.message()}")?
-        return Ok(BakeryLocation(path=path, source=BAKERY_OVERRIDE))
+        return Ok(BakeryLocation(path=resolved_location(Path(requested))?, source=BAKERY_OVERRIDE))
     policy = read_policy(policy_file(directory?))?
-    return Ok(BakeryLocation(path=Path(policy.root), source=policy.root_source))
+    return Ok(BakeryLocation(path=resolved_location(Path(policy.root))?, source=policy.root_source))
 
 
 pub def installation_catalog() -> Result[Path, str]:
