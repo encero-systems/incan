@@ -223,7 +223,11 @@ fn module_function_symbol(module: &BodyIrModule, owner: &str, body: &Body) -> St
         symbol.push_str(&symbol_component(segment));
     }
     if declaration_named_frame(module, body) {
-        return format!("{symbol}_named{}", symbol_component(&body.name));
+        return format!(
+            "{symbol}_named{}{}",
+            symbol_component(&body.name),
+            instance_parameters(body)
+        );
     }
     // A trait default can have the same canonical declaration and span in several concrete receiver frames.
     if let Some(first) = body.locals.first()
@@ -231,6 +235,13 @@ fn module_function_symbol(module: &BodyIrModule, owner: &str, body: &Body) -> St
     {
         symbol.push_str("_receiver");
         symbol.push_str(&type_component(&first.ty));
+        if receiver_named_frame(module, body, &first.ty) {
+            return format!(
+                "{symbol}_method{}{}",
+                symbol_component(&body.name),
+                instance_parameters(body)
+            );
+        }
     }
     if !body.type_parameters.is_empty() {
         symbol.push_str(&symbol_component(&body.name));
@@ -238,9 +249,11 @@ fn module_function_symbol(module: &BodyIrModule, owner: &str, body: &Body) -> St
     format!("{symbol}_{}_{}", body_span_symbol(body), body.span.end)
 }
 
-/// Whether a frame's owner module and source name alone identify it among the unit's frames.
+/// Whether a frame's owner module and source name identify it among the unit's frames. A generic instance's name
+/// carries its type arguments, so it is named by that name and its parameter types, and a caller's plan reused after an
+/// edit moves the declaration still names it (#3581).
 fn declaration_named_frame(module: &BodyIrModule, body: &Body) -> bool {
-    if body.span.is_generated() || !body.type_parameters.is_empty() {
+    if body.span.is_generated() {
         return false;
     }
     if let Some(first) = body.locals.first()
@@ -258,6 +271,38 @@ fn declaration_named_frame(module: &BodyIrModule, body: &Body) -> bool {
         return false;
     }
     !has_overloaded_name(module, body, identity)
+}
+
+/// The parameter types of an instance of a generic declaration, which keep its overloads apart without their spans.
+/// An instance frame is lowered when a call requests it, so an overload instantiated with the same type arguments need
+/// not be among the unit's frames when the other is named, as `std.system.environ`'s two `get_as` are not. Other
+/// frames add nothing.
+fn instance_parameters(body: &Body) -> String {
+    if body.type_parameters.is_empty() && body.nominal_instantiation.is_empty() {
+        return String::new();
+    }
+    let mut symbol = "_params".to_owned();
+    for param in &body.params {
+        symbol.push_str(&type_component(&param.ty));
+    }
+    symbol
+}
+
+/// Whether a method frame's receiver type and source name alone identify it among the unit's frames. Such a frame is
+/// named by them rather than by its declaration span, so the plan of a caller in another module, reused after an edit
+/// moves the method, still names it (#3581).
+fn receiver_named_frame(module: &BodyIrModule, body: &Body, receiver: &IncanType) -> bool {
+    if body.span.is_generated() || body.canonical.is_none() {
+        return false;
+    }
+    !module.bodies.iter().any(|other| {
+        other.name == body.name
+            && other.span != body.span
+            && other
+                .locals
+                .first()
+                .is_some_and(|first| receiver_mode(&first.origin).is_some() && first.ty == *receiver)
+    })
 }
 
 /// Read receiver origins through the typed enum boundary.
