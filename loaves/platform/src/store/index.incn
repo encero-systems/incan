@@ -723,7 +723,11 @@ def written_chunks(writer: PageWriter, level: int, entries: list[Entry]) -> Resu
         mut size = len(entries) // count
         if chunk_index >= count - len(entries) % count:
             size += 1
-        chunk = entries[start:start + size]
+        # Each page copies only its own entries: a slice of the lent `entries` would copy the whole list first, once per
+        # page (#3613).
+        mut chunk: list[Entry] = []
+        for position in range(start, start + size):
+            chunk.append(entries[position])
         reference = write_page(writer, Page(level=level, entries=chunk))?
         parts.append(Entry(key=chunk[0].key, location=None, child=reference))
         start += size
