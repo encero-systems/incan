@@ -12,7 +12,9 @@ from rust::std::io import Write, stdout
 from std.fs import Path
 from std.json import JsonValue
 from features import FeatureRequest
-from files import make_directory, read_json, write
+from files import make_directory, parse_json, read_json
+from json_fields import required_text
+from scratch import scratch_directory
 from cli_help import render
 from intake import ManifestReader, entry_source
 from unit import UnitDescription, describe
@@ -137,40 +139,72 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
 
 
 def print_model(request: MetadataRequest) -> Result[i32, str]:
-    """
-    Print one contract-backed model. A bundle JSON file or a `.incnlib` artifact is read as it is; a project's model
-    metadata is every bundle its manifest declares, publishable or not, as 0.5.1 read it. The compiler formats the
-    model and names the models available when MODEL is not one of them.
-    """
-    path = Path(request.path)
-    mut metadata = path
-    if not path.is_file() or not (path.0.endswith(".json") or path.0.endswith(".incnlib")):
-        metadata = declared_bundles(path)?
-    toolchain = load_toolchain()?
-    return run_compiler(toolchain, ["--emit-model", metadata.0, request.name, request.format, request.path])
+    """Print one contract-backed model as the compiler renders it; the CLI selects under the debug profile."""
+    selected = select_model(Path(request.path), request.name, request.format, "debug")?
+    mut out = stdout()
+    match out.write_all(selected.rendered.encode("utf-8")):
+        Err(error) => return Err(str(error))
+        Ok(_) => pass
+    return Ok(0)
 
 
-def declared_bundles(path: Path) -> Result[Path, str]:
-    """
-    The project's declared model bundles gathered into one contract metadata package for the compiler to read.
+pub model ModelSelection:
+    """One selected contract model: its logical name, stable identity and rendering, and where it was read from."""
 
-    A declared file holds one bundle or a package of bundles; the package keeps their declared order.
+    # The bundle's logical type name.
+    pub name: str
+    # The bundle's stable model id; a Draft has none.
+    pub stable_model_id: Option[str]
+    pub format: str
+    # The profile the declaring project was described under; a direct file has none.
+    pub profile: Option[str]
+    # `file`, `manifest` or `project`.
+    pub input: str
+    pub rendered: str
+
+
+pub def select_model(path: Path, name: str, format: str, profile: str) -> Result[ModelSelection, str]:
     """
-    unit = described_library(path)?
-    root = Path(unit.project_root)
-    mut bundles: list[JsonValue] = []
-    for declared in unit.contract_models:
-        document = read_json(root.joinpath(declared))?
-        match document.get("model_bundles"):
-            Some(listed) =>
-                for bundle in listed.expect_array().map_err((error) => f"{declared}: {error.message()}")?:
-                    bundles.append(bundle)
-            None => bundles.append(document)
-    directory = metadata_directory(unit)?
-    package = directory.joinpath("model-bundles.json")
-    document = JsonValue.object({"schema_version": JsonValue.int(1), "model_bundles": JsonValue.array(bundles)})
-    write(package, json_result(document.to_pretty_json())?)?
-    return Ok(package)
+    Select one contract-backed model by logical type name or stable model id, as the compiler reads it.
+
+    A bundle JSON file or a `.incnlib` artifact is read as it is; otherwise the model metadata is every bundle the
+    declaring project's manifest names, publishable or not, in their declared order and validated as one set. The
+    compiler answers on a private console, so concurrent selections share no file, and a model it does not find is
+    refused with the models it holds.
+    """
+    mut arguments = ["--emit-model", "--select"]
+    if path.is_file() and (path.0.endswith(".json") or path.0.endswith(".incnlib")):
+        arguments.extend(["file", path.0, name, format, path.0])
+    else:
+        unit = described_library(path, profile)?
+        arguments.extend(["project", unit.project_root, profile, name, format, path.0])
+        arguments.extend(unit.contract_models)
+    mut toolchain = load_toolchain()?
+    console = scratch_directory()?
+    toolchain.console = console.path().joinpath("model").0
+    code = run_compiler(toolchain, arguments)?
+    if code != 0:
+        refusal = Path(f"{toolchain.console}.err").read_text("utf-8", "replace").unwrap_or("")
+        return Err(refusal.strip())
+    answer = parse_json(Path(f"{toolchain.console}.out").read_text("utf-8", "strict").map_err((error) => error.message())?)?
+    return Ok(
+        ModelSelection(
+            name=required_text(answer, "model")?,
+            stable_model_id=optional_text(answer, "stable_model_id"),
+            format=required_text(answer, "format")?,
+            profile=optional_text(answer, "profile"),
+            input=required_text(answer, "input")?,
+            rendered=required_text(answer, "rendered")?,
+        ),
+    )
+
+
+def optional_text(answer: JsonValue, key: str) -> Option[str]:
+    """One string field of the selection, or None when it is null or absent."""
+    if let Some(value) = answer.get(key):
+        if let Some(text) = value.as_str():
+            return Some(text)
+    return None
 
 
 pub model CheckedSource:
@@ -189,7 +223,7 @@ def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
     2. Publish the checked source interface into a private, empty directory.
     """
     # 1. Every declaration a library would export is checked exactly as a dependent sees it.
-    unit = described_library(path)?
+    unit = described_library(path, "debug")?
     toolchain = toolchain_for(unit)?
     ready = prepare_native(unit, toolchain)?
     description = write_unit(ready, crate_name(ready), typed=toolchain.unit_descriptor_crumb)?
@@ -204,14 +238,14 @@ def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
     return Ok(CheckedSource(manifest=directory.joinpath(f"{artifact_stem(ready.package)}.incnlib"), unit=ready))
 
 
-def described_library(path: Path) -> Result[UnitDescription, str]:
+def described_library(path: Path, profile: str) -> Result[UnitDescription, str]:
     """The library unit of a source file, or of a directory's library entry, then its program entry."""
     mut source = path
     if path.is_dir():
         match entry_source(path, ManifestReader())?:
             Some(entry) => source = entry
             None => return Err(f"{path.0}: the Loaf has no Incan entry to inspect; name a source file")
-    mut unit = describe(source, "debug", FeatureRequest(), ManifestReader())?
+    mut unit = describe(source, profile, FeatureRequest(), ManifestReader())?
     unit.kind = "library"
     return Ok(unit)
 
