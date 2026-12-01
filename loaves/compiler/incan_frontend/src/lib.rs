@@ -19,6 +19,7 @@ pub use parsed_module::ParsedModule;
 pub mod api_metadata;
 pub mod body_ir;
 mod body_ir_parameter_names;
+pub mod checked_document;
 pub mod checker_records;
 pub mod contract_metadata;
 pub mod declaration_interface;
