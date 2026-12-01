@@ -75,7 +75,6 @@ use incan_syntax::{ast_walk, lexer, parser};
 
 mod analysis;
 mod analysis_cache;
-mod api_markdown;
 mod completions;
 mod contract_model_command;
 mod engine_overlay;
@@ -84,7 +83,6 @@ mod hover_context;
 mod hovers_and_symbols;
 mod language_server;
 mod loaves;
-mod metadata_previews;
 mod rust_hover;
 mod scoped_symbol_contexts;
 mod scoped_symbols;
@@ -92,14 +90,6 @@ mod signature_help;
 mod source_security_actions;
 mod trust_command;
 
-#[cfg(test)]
-use api_markdown::format_api_function_signature;
-use api_markdown::{
-    api_class_markdown, api_const_markdown, api_enum_markdown, api_enum_variant_markdown, api_field_markdown,
-    api_function_markdown, api_method_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown,
-    api_static_markdown, api_trait_markdown, api_type_alias_markdown, checked_api_markdown, enum_completion_detail,
-    enum_variant_completion_detail, enum_variant_completion_label,
-};
 use completions::{
     builtin_list_repeat_hover, find_decorator_at_position, line_text_before_cursor, push_builtin_completions,
     push_completion, push_contextual_completions, push_document_completions, push_rust_binding_completions,
@@ -118,9 +108,15 @@ use hovers_and_symbols::{
     declaration_active_for_lsp, inactive_declaration_note_at_offset, lsp_document_symbol_name_and_detail,
     lsp_symbol_kind_for_decl, resolved_value_hover, rust_item_kind_label, source_markdown_hover, source_surface_hover,
 };
-use metadata_previews::{
-    api_metadata_preview_at_offset, api_metadata_previews, c_binding_preview_at_offset, c_binding_previews,
-    registry_preview_at_offset, registry_previews,
+use incan_frontend::checked_document::api_markdown::{
+    api_class_markdown, api_const_markdown, api_enum_markdown, api_enum_variant_markdown, api_field_markdown,
+    api_function_markdown, api_method_markdown, api_model_markdown, api_newtype_markdown, api_partial_markdown,
+    api_static_markdown, api_trait_markdown, api_type_alias_markdown, checked_api_markdown, enum_completion_detail,
+    enum_variant_completion_detail, enum_variant_completion_label,
+};
+use incan_frontend::checked_document::previews::{
+    ApiMetadataPreview, CBindingPreview, RegistryPreview, api_metadata_preview_at_offset, api_metadata_previews,
+    c_binding_preview_at_offset, c_binding_previews, registry_preview_at_offset, registry_previews,
 };
 use scoped_symbol_contexts::active_scoped_symbol_completions;
 use scoped_symbols::{
@@ -197,28 +193,6 @@ struct RustOriginSymbol {
 #[derive(Debug, Clone)]
 struct ClassmethodContext {
     owner_type: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ApiMetadataPreview {
-    span: Span,
-    markdown: String,
-}
-
-/// One checked RFC 113 registry membership projected into LSP affordances.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RegistryPreview {
-    registration_span: Span,
-    subject_span: Span,
-    markdown: String,
-}
-
-/// One checked C declaration or source call projected into LSP affordances.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CBindingPreview {
-    span: Span,
-    declaration_span: Span,
-    markdown: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -495,41 +469,4 @@ struct EmitContractModelCommandArgs {
     model: String,
     /// Output format: `incan` or `json`.
     format: Option<String>,
-}
-
-#[cfg(test)]
-mod ownership_signature_tests {
-    use super::format_api_function_signature;
-    use incan_frontend::api_metadata::{ApiDeclaration, collect_checked_api_metadata};
-    use incan_frontend::typechecker::TypeChecker;
-
-    /// Imported signatures render the renamed parameter slot and canonical stored fields, not stale source text.
-    #[test]
-    fn checked_source_signature_survives_parameter_rename() -> Result<(), Box<dyn std::error::Error>> {
-        let source = "model Page:\n    title: str\npub def view(page: Borrowed[Page]) -> Borrowed[str] from page.title:\n    return page.title\n";
-        let tokens = incan_syntax::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-        let program = incan_syntax::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
-        let mut checker = TypeChecker::new();
-        checker.set_current_package_identity(Some("provider".into()));
-        checker
-            .check_program(&program)
-            .map_err(|errors| format!("{errors:?}"))?;
-        let api = collect_checked_api_metadata(&program, &checker, vec!["provider".into()]);
-        let mut function = api
-            .declarations
-            .into_iter()
-            .find_map(|declaration| match declaration {
-                ApiDeclaration::Function(function) => Some(function),
-                _ => None,
-            })
-            .ok_or("missing checked public function")?;
-        function.params.first_mut().ok_or("missing parameter")?.name = "document".into();
-        let signature = format_api_function_signature(&function);
-        assert!(signature.contains("document: Borrowed[Page]"), "{signature}");
-        assert!(
-            signature.ends_with("-> Borrowed[str] from document.title"),
-            "{signature}"
-        );
-        Ok(())
-    }
 }
