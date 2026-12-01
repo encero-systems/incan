@@ -12,7 +12,7 @@ from std.fs import IoError, Path
 from std.hash import HashError, file_digest
 from std.json import JsonError, JsonValue
 
-pub const TOOLCHAIN_NAME: str = "0.6.0-dev.12"
+pub const TOOLCHAIN_NAME: str = "0.6.0-dev.13"
 
 
 pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:

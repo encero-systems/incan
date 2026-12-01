@@ -1,5 +1,5 @@
 [project]
 name = "incan_stdlib_vocab"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 license = "Apache-2.0"
 private = true

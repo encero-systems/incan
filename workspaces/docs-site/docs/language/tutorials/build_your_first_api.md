@@ -7,7 +7,7 @@ This tutorial builds and runs the included web application, then traces one requ
     <div><dt>Reader</dt><dd>Service or application developer</dd></div>
     <div><dt>Prerequisites</dt><dd>Getting started with the installed web and async packages</dd></div>
     <div><dt>Time</dt><dd>15–20 minutes</dd></div>
-    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.12</code></dd></div>
+    <div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.13</code></dd></div>
     <div><dt>Status</dt><dd>Development-toolchain executable</dd></div>
     <div><dt>Outcome</dt><dd>A running native API with typed responses</dd></div>
     <div><dt>Artifacts</dt><dd>Native server and four route contracts</dd></div>

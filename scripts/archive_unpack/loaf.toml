@@ -1,6 +1,6 @@
 [project]
 name = "incan_release_archive_unpack"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "Release-owned gzip tar extraction"
 
 [project.scripts]

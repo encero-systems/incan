@@ -1,6 +1,6 @@
 [project]
 name = "incan_mir_plan"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 
 [dependencies]
 incan_mir_plan_native = { loaf = "incan_mir_plan_native", path = "../incan_mir_plan_native" }

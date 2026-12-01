@@ -1,6 +1,6 @@
 [project]
 name = "incan_worker_host_native"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "Side-by-side Rust implementation of the compiler worker host"
 private = true
 

@@ -3,7 +3,7 @@ description = "Native and artifact names for admitted Loaf identities"
 license = "Apache-2.0"
 name = "incan_loaf_names"
 private = true
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 
 [rust]
 edition = "2024"

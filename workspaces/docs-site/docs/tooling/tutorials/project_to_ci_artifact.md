@@ -6,7 +6,7 @@ Turn the project from [Getting started](getting_started.md) into a repeatable ch
 <div><dt>Reader</dt><dd>Project author configuring CI</dd></div>
 <div><dt>Prerequisites</dt><dd>A compatible runner with the matching Incan toolchain installed</dd></div>
 <div><dt>Time</dt><dd>15 minutes</dd></div>
-<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.12</code></dd></div>
+<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.13</code></dd></div>
 <div><dt>Status</dt><dd>Development-toolchain executable</dd></div>
 <div><dt>Outcome</dt><dd>A checked project and retained native executable</dd></div>
 <div><dt>Artifacts</dt><dd>Diagnostic JSON and debug binary</dd></div>
