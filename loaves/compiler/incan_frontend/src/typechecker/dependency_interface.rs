@@ -13,6 +13,9 @@ use super::{
 use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
+mod provider_instances;
+#[cfg(test)]
+mod restored_provider_tests;
 mod stable_encoding;
 
 pub use checked_namespace::executable_frames;
