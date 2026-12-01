@@ -8,7 +8,6 @@ use super::{
     lsp_root_error_diagnostic, parser,
 };
 
-use incan_driver::unit::UnitDescription;
 use incan_syntax::editor_document::ValueKind;
 
 impl IncanLanguageServer {
@@ -242,31 +241,4 @@ fn authored_program(path: &Path, source: &str, context: &ParseContext) -> Option
             .ok()
         }
     }
-}
-
-/// The description of the unit that owns `path`, from Oven (`oven describe-unit PATH`), which is the only reader
-/// of project manifests (DD-0008). The `incan` beside this server answers it, started under the name `oven` that
-/// selects its project surface (RFC 118); the search index it names is merged.
-pub(super) fn unit_description(path: &Path, profile: &str) -> incan_driver::error::CliResult<UnitDescription> {
-    use incan_driver::error::CliError;
-    use std::os::unix::process::CommandExt;
-    let incan = std::env::current_exe()
-        .map_err(|error| CliError::failure(format!("cannot locate the language server: {error}")))?
-        .with_file_name("incan");
-    let output = std::process::Command::new(&incan)
-        .arg0("oven")
-        .arg("describe-unit")
-        .env("INCAN_DESCRIBE_SEARCH_INDEX", "crumb")
-        .arg(path)
-        .arg("--unattended")
-        .arg("--profile")
-        .arg(profile)
-        .output()
-        .map_err(|error| CliError::failure(format!("cannot run {}: {error}", incan.display())))?;
-    if !output.status.success() {
-        return Err(CliError::failure(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ));
-    }
-    UnitDescription::parse(&output.stdout, path)
 }

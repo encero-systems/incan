@@ -39,4 +39,4 @@ Declared bundles contribute public model declarations before source checking. Co
 | `model` | A bundle's `logical_type_name` or `stable_model_id`. |
 | `format` | `incan` (default) or `json`. |
 
-The result is an object with `format`, `model`, `stableModelId` and either `source` for `incan` or `bundle` for `json`. Invalid arguments, an unknown format or model, and an `.incnlib` without model bundles return an object with an `error` string.
+The command selects the model as `incan tools metadata model` does, through the installed Oven and under the editor's profile. The result is an object with `format`, `model`, `stableModelId` and either `source` for `incan` or `bundle` for `json`. Invalid arguments, an unknown format or model, and an `.incnlib` without model bundles return an object with an `error` string.

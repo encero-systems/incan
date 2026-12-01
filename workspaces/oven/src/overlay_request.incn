@@ -13,6 +13,14 @@ from overlay_graph import GraphAsk, graph_ask
 const PROFILE_ARGUMENT: int = 2
 
 
+pub model ModelAsk:
+    """A contract model the editor asks for: the path that declares or holds it, its name or stable id, and a format."""
+
+    pub path: str
+    pub name: str
+    pub format: str
+
+
 pub model OverlayRequest:
     """One editor overlay request: the document's source path, the file holding its unsaved buffer and its version."""
 
@@ -37,6 +45,8 @@ pub model OverlayRequest:
     pub graph: Option[GraphAsk] = None
     # Whether the request asks for the program's Loaf index instead of a check.
     pub loaves: bool = false
+    # A contract model command, answered from the declaring project's metadata instead of a check.
+    pub selection: Option[ModelAsk] = None
 
 
 pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
@@ -70,6 +80,10 @@ pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
         answered.graph = Some(graph_ask(ask)?)
     if let Some(selected) = request.get("loaves"):
         answered.loaves = json_result(selected.expect_bool())?
+    if let Some(ask) = request.get("model"):
+        path = required_text(ask, "path")?
+        name = required_text(ask, "name")?
+        answered.selection = Some(ModelAsk(path=path, name=name, format=required_text(ask, "format")?))
     return Ok(answered)
 
 

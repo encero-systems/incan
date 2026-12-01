@@ -227,6 +227,7 @@ def observe_editor(
     check_open_provider(peer, uri, revised, provider_uri, provider_path, provider_source)?
     check_typed_hover(peer, uri, revised)?
     check_independent_document(peer, project)?
+    check_model_command(peer, project)?
     mut matches = observed[0]
     for view in observed[1:]:
         matches = [candidate for candidate in matches if candidate in view]
@@ -413,6 +414,20 @@ def check_live_type_error(mut peer: Peer, uri: str, source: str, version: int, s
         )
     ):
         return Err("the unsaved type error did not identify the authored return")
+    return Ok(None)
+
+
+def check_model_command(mut peer: Peer, project: Path) -> Result[None, str]:
+    """Require the editor's model command to answer a bundle file's model and its stable identity through Oven."""
+    bundle = project.joinpath("contracts/order.json")
+    asked = JsonValue.object({"path": JsonValue.string(bundle.0), "model": JsonValue.string("ContractOrder")})
+    command = {"command": JsonValue.string("incan.metadata.model.emit"), "arguments": JsonValue.array([asked])}
+    answer = peer.request(15, "workspace/executeCommand", JsonValue.object(command))?
+    text = json_text(answer)?
+    if required_text(answer, "stableModelId")? != "graph.contracts.Order":
+        return Err(f"the editor's model command answered another model: {text}")
+    if "pub model ContractOrder" not in required_text(answer, "source")?:
+        return Err(f"the editor's model command did not render the model: {text}")
     return Ok(None)
 
 
