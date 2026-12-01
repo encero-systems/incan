@@ -209,7 +209,7 @@ def sorted_by_place(hits: list[JsonValue]) -> list[JsonValue]:
     for position in range(len(hits)):
         start = nested(hits[position], "start").as_int().unwrap_or(0)
         keyed.append((field(hits[position], "path"), start, position))
-    return [hits[entry[2]] for entry in sorted(keyed)]
+    return [hits[position] for _, _, position in sorted(keyed)]
 
 
 pub def checked_identity_key(identity: JsonValue) -> Result[str, str]:

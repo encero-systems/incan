@@ -12,7 +12,7 @@ from rust::std::io import Write, stdout
 from std.fs import Path
 from std.json import JsonValue
 from features import FeatureRequest
-from files import make_directory, parse_json, read_json
+from files import make_directory, parse_json, read, read_json
 from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
@@ -186,7 +186,7 @@ pub def select_model(path: Path, name: str, format: str, profile: str) -> Result
     if code != 0:
         refusal = Path(f"{toolchain.console}.err").read_text("utf-8", "replace").unwrap_or("")
         return Err(refusal.strip())
-    answer = parse_json(Path(f"{toolchain.console}.out").read_text("utf-8", "strict").map_err((error) => error.message())?)?
+    answer = parse_json(read(Path(f"{toolchain.console}.out"))?)?
     return Ok(
         ModelSelection(
             name=required_text(answer, "model")?,
