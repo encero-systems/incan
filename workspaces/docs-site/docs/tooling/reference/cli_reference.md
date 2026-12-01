@@ -640,7 +640,6 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `native_timing` | compiler | Native phase timings, when `INCAN_NATIVE_TIMING` is set. |
 | `vocab_runtime` | compiler | Vocabulary desugarer responses. |
 | `redo` | compiler | Lowering requests repeated within one invocation. |
-| `lsp_graph` | editor server | Editor graph analysis phases. |
 
 These variables select parts of the same records and are read for one release. Each one set gives one notice that names its replacement, written where the variable sends its output:
 
@@ -653,7 +652,7 @@ These variables select parts of the same records and are read for one release. E
 | `INCAN_TRACE_TYPECHECK_MEMORY` | `INCAN_ENGINE_TRACE`, category `typecheck_memory` |
 | `INCAN_TRACE_LOWERING` | `INCAN_ENGINE_TRACE`, category `lowering` |
 | `INCAN_TRACE_LOWERING_FOOTPRINT` | `INCAN_ENGINE_TRACE`, category `lowering_footprint` |
-| `INCAN_TRACE_GRAPH` | `INCAN_ENGINE_TRACE`, category `lsp_graph` |
+| `INCAN_TRACE_GRAPH` | Nothing: the editor checks and navigates through Oven, whose records `INCAN_ENGINE_TRACE` keeps |
 | `INCAN_VERIFY_TRACES` | `INCAN_ENGINE_TRACE` for installation verification, which keeps each phase's channel under the run's `traces/` |
 | `INCAN_RELINK_TRACE` | `INCAN_ENGINE_TRACE`, category `relink`, for the driver relink script |
 
