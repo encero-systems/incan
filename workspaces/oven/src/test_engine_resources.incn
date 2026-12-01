@@ -1,17 +1,34 @@
-"""Children run under an enforced grant and end in one typed terminal, settled once for that same child."""
+"""
+Children run under an enforced grant and end in one typed terminal, settled once for that same child; the coordinator
+selects its budget from the host and charges, reports and settles each reservation once.
+"""
 
 from rust::std::process import Child, Command
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
-from pub::incan_platform.probes import process_table, process_tree_usage
+from pub::incan_platform.probes import DeploymentMemory, MemoryPressure, process_table, process_tree_usage
 from core_process import Process
+from engine_resources import (
+    Admission,
+    BudgetSettings,
+    CoordinatorResources,
+    Demand,
+    HostReading,
+    Purpose,
+    ReservationEnd,
+    ResourceLimits,
+    UsageReport,
+    WaitReason,
+)
 
 const GIB: int = 1073741824
 const NS_PER_MS: int = 1000000
 # How long a case waits for a child to reach a state before it fails, in polls of POLL_MS.
 const POLLS: int = 2000
 const POLL_MS: u64 = 5
+# The same poll interval on the test's clock, in milliseconds.
+const STEP_MS: int = 5
 # Long enough for a child that was told to exit to have exited, before it is reaped.
 const EXIT_SETTLE_MS: u64 = 300
 
@@ -118,3 +135,134 @@ def ended(pid: int) -> bool:
             return true
         sleep(Duration.from_millis(POLL_MS))
     return false
+
+
+pub def test_limits_come_from_the_host_and_its_operator() -> Result[None, str]:
+    """
+    A coordinator's budget is selected from one host reading and the operator's settings, never from this machine:
+
+    1. Two host profiles give two budgets: the allowed CPUs, and three quarters of the usable memory or of a lower
+       deployment limit.
+    2. The jobs setting and the working-memory setting lower the budget, never raise it.
+    3. A deployment limit that cannot be read keeps its reason and invents no limit.
+    4. A host that does not report its CPUs needs a jobs setting; without it the coordinator refuses every activation.
+    """
+    # 1. Two profiles.
+    small = ResourceLimits.select(host(4, 16 * GIB, DeploymentMemory.Unrestricted), BudgetSettings())?
+    large = ResourceLimits.select(host(32, 256 * GIB, DeploymentMemory.Limited(64 * GIB)), BudgetSettings())?
+    assert small.cpu_tokens == 4 and small.memory_bytes == 12 * GIB, small.describe()
+    assert large.cpu_tokens == 32 and large.memory_bytes == 48 * GIB, large.describe()
+    assert large.memory_source == "deployment limit", large.describe()
+    # 2. The operator lowers the budget.
+    lowered = ResourceLimits.select(
+        host(32, 256 * GIB, DeploymentMemory.Unrestricted), BudgetSettings(jobs=Some(6), working_memory=Some(10 * GIB)),
+    )?
+    assert lowered.cpu_tokens == 6 and lowered.memory_bytes == 10 * GIB, lowered.describe()
+    raised = ResourceLimits.select(host(4, 16 * GIB, DeploymentMemory.Unrestricted), BudgetSettings(jobs=Some(64)))?
+    assert raised.cpu_tokens == 4, raised.describe()
+    # 3. An unreadable deployment limit is reported, not replaced.
+    unread = ResourceLimits.select(host(4, 16 * GIB, DeploymentMemory.Unavailable("no limit file")), BudgetSettings())?
+    assert unread.memory_bytes == 12 * GIB and "deployment_limit=unavailable (no limit file)" in unread.describe()
+    # 4. Unknown CPUs need a jobs setting.
+    mut blind = host(4, 16 * GIB, DeploymentMemory.Unrestricted)
+    blind.allowed_cpus = Err("not reported")
+    match ResourceLimits.select(blind, BudgetSettings()):
+        Ok(limits) => return Err(f"a host without a CPU count selected {limits.describe()}")
+        Err(reason) => assert "set INCAN_JOBS" in reason, reason
+    mut refusing = CoordinatorResources.start(blind, Ok(BudgetSettings()), 0)
+    match refusing.reserve("one", Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=GIB), 0):
+        Ok(_) => return Err("a coordinator without a budget admitted an activation")
+        Err(reason) => assert "has no resource budget" in reason, reason
+    return Ok(None)
+
+
+pub def test_reservations_report_use_and_waits_and_settle_once() -> Result[None, str]:
+    """
+    Reservations are charged against the budget, report what their work used and waited for, and settle once:
+
+    1. CPU tokens, memory and memory pressure each make new work wait, under their own reason.
+    2. A reservation watching a child reports the child's peak memory, its CPU time and the share of its tokens.
+    3. The child's end settles its charge once: a cancellation that arrives as it exits finds nothing to return.
+    4. Rebuilding untrusted frames draws on the same budget as activations.
+    """
+    # 1. Two CPU tokens and 8 GiB of working memory.
+    mut resources = CoordinatorResources.start(host(2, 32 * GIB, DeploymentMemory.Limited(8 * GIB)), Ok(BudgetSettings()), 0)
+    assert resources.limits.memory_bytes == 6 * GIB, resources.limits.describe()
+    half = Demand(cpu_tokens=1, memory_bytes=3 * GIB)
+    assert granted(resources.reserve("first", Purpose.Activation, half, 0)?)
+    assert waiting(resources.reserve("second", Purpose.Activation, Demand(cpu_tokens=1, memory_bytes=4 * GIB), 0)?) == "memory"
+    assert granted(resources.reserve("second", Purpose.Activation, half, 0)?)
+    assert waiting(resources.reserve("third", Purpose.Activation, half, 0)?) == "cpu-tokens"
+    _ = resources.settle("second", ReservationEnd.Returned, 1)
+    resources.record_pressure(Ok(MemoryPressure.Warning), 1)
+    assert waiting(resources.reserve("third", Purpose.Activation, half, 1)?) == "memory-pressure"
+    resources.record_pressure(Ok(MemoryPressure.Normal), 2)
+    waits = [WaitReason.CpuTokens, WaitReason.MemoryPressure]
+    assert granted(resources.reserve("third", Purpose.Activation, half, 2, waits, 2)?)
+    # 2. The first reservation watches a child that uses CPU and memory, then exits on its own.
+    mut busy = Command.new("/bin/sh")
+    busy.args(["-c", "i=0; while [ $i -lt 200000 ]; do i=$((i+1)); done; exit 0"])
+    mut child = OwnedChild.start(busy, ChildGrant(memory_bytes=GIB, cpu_ns=60000 * NS_PER_MS))?
+    resources.watch("first", child.pid, 10)
+    mut now = 10
+    mut terminal: Option[ChildTerminal] = None
+    for _poll in range(POLLS):
+        now += STEP_MS
+        resources.observe(now)
+        terminal = child.poll()?
+        if terminal is not None:
+            break
+        sleep(Duration.from_millis(POLL_MS))
+    ended_with = terminal_of(terminal)?
+    assert ended_with.describe() == "exited 0", ended_with.describe()
+    # 3. Its own exit settles the charge; the cancellation that arrives as it exits returns nothing.
+    report = report_of(resources.settle("first", ReservationEnd.ChildEnded(ended_with), now + 1))?
+    assert report.peak_bytes > 0 and report.cpu_ns > 0 and report.cpu_token_use() > 0, report.line()
+    assert report.reserved.cpu_tokens == 1 and report.end.describe() == "child exited 0", report.line()
+    assert child.cancel()?.describe() == "exited 0"
+    assert resources.settle("first", ReservationEnd.Returned, now + 2) is None
+    assert resources.settlements == 2
+    waited = report_of(resources.settle("third", ReservationEnd.Completed, now + 3))?
+    assert waited.waits == waits and waited.waited_ms == 2, waited.line()
+    # 4. Reconstruction takes memory from the same budget, so an activation waits for it.
+    frames = Demand(cpu_tokens=0, memory_bytes=5 * GIB)
+    assert granted(resources.reserve("frames", Purpose.Reconstruction, frames, now + 4)?)
+    assert waiting(resources.reserve("fourth", Purpose.Activation, half, now + 4)?) == "memory"
+    rebuilt = report_of(resources.settle("frames", ReservationEnd.Completed, now + 5))?
+    assert rebuilt.purpose == Purpose.Reconstruction and rebuilt.line().startswith("engine resources settled:")
+    return Ok(None)
+
+
+def host(cpus: int, memory: int, deployment: DeploymentMemory) -> HostReading:
+    """A host profile with normal memory pressure."""
+    return HostReading(
+        allowed_cpus=Ok(cpus), usable_memory=Ok(memory), deployment=deployment, pressure=Ok(MemoryPressure.Normal),
+    )
+
+
+def granted(admission: Admission) -> bool:
+    """Whether a reservation was granted."""
+    match admission:
+        Admission.Granted => return true
+        Admission.Waiting(_) => return false
+
+
+def waiting(admission: Admission) -> str:
+    """The reason a reservation waits, or `granted`."""
+    match admission:
+        Admission.Granted => return "granted"
+        Admission.Waiting(reason) => return reason.value()
+
+
+def terminal_of(terminal: Option[ChildTerminal]) -> Result[ChildTerminal, str]:
+    """A watched child's settled terminal, or why the case fails."""
+    match terminal:
+        Some(found) => return Ok(found)
+        None => return Err("the watched child did not end")
+
+
+def report_of(report: Option[UsageReport]) -> Result[UsageReport, str]:
+    """A settlement's report, or why the case fails."""
+    match report:
+        Some(found) => return Ok(found)
+        None => return Err("a held reservation settled without a report")
