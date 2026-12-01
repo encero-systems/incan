@@ -301,6 +301,7 @@ pub def obtain_executable(
     retry: Option[NativeUnit] = None,
     checker_page_count: int = 0,
     recheck_provider_callers: bool = false,
+    recompile: bool = false,
 ) -> Result[Made, str]:
     """
     Obtain the executable of `key` from the home bakery and make `output` a view of it.
@@ -311,6 +312,8 @@ pub def obtain_executable(
 
     1. Reuse a sealed fact with all its shared carriers. If a changed provider shape reached checked callers,
        publish their fresh records even when the native fact is unchanged. Otherwise replay warnings or check a raw-source miss.
+       With `recompile`, the capture changed what the graph's retained plans were made from: reuse nothing and
+       compile, so the projections the request publishes and the records it stages come from one check (#3581).
     2. Otherwise claim the identity: one bake of it at a time, in any project or process.
     3. A fact another command sealed while this one waited is viewed.
     4. Compile into a private staging directory of the fact.
@@ -341,7 +344,7 @@ pub def obtain_executable(
     register_root(store, unit.project_root, root_registration(unit), retained)?
     # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
-    if let Some(fact) = current_executable(store, identity, output, payload)?:
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused")
@@ -349,7 +352,7 @@ pub def obtain_executable(
     # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
     held = claim(store, identity)?
     # 3. A bake another command finished while this one waited is used, not repeated.
-    if let Some(fact) = current_executable(store, identity, output, payload)?:
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused (built meanwhile by another command)")
@@ -523,6 +526,15 @@ def current_executable(store: Path, identity: str, output: Path, payload: Option
                 trace(f"bakery {identity[:12]}: a shared carrier its executable loads is gone; linking it again")
                 return Ok(None)
             return Ok(Some(fact))
+
+
+def reusable_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool,
+) -> Result[Option[Fact], str]:
+    """The current executable of `identity`, unless the capture changed what the retained plans were made from."""
+    if recompile:
+        return Ok(None)
+    return current_executable(store, identity, output, payload)
 
 
 def compile_staged(

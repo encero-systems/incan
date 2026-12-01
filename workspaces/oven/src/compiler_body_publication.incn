@@ -76,8 +76,9 @@ from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
 from compiler_lowering_settlement import settle_reported_lowering
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
-from selected_provider_call_shapes import PROVIDER_CALL_SHAPE_FAMILY, ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
 from compiler_source_projection import (
+    SourceFamily,
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
@@ -895,7 +896,7 @@ def lowering_witnesses(
             match witness:
                 ReadWitness.Found(found, _) =>
                     input = found.request.key
-                    if input.family == PROVIDER_CALL_SHAPE_FAMILY:
+                    if input.family == SourceFamily.ProviderCallShape.value():
                         if not source.holds(encode_record_key(input)?):
                             return Err("retained lowering owner has no currently selected provider call shape")
                         signatures.append(input)
