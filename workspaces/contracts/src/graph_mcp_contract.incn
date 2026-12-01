@@ -566,3 +566,18 @@ def content(reply: JsonValue) -> Result[str, str]:
     items = items(value)?
     payload = json_result(items[0].require("text"))?
     return string_of(payload)
+
+
+pub def mcp_graph_answers(incan: str, project: Path, queries: list[tuple[str, str]]) -> Result[str, str]:
+    """The MCP server's whole answer to one initialized session asking `graph_query` for each kind and term."""
+    mut messages = [initialize_request(1, MCP_VERSION)]
+    for position in range(len(queries)):
+        query = queries[position]
+        arguments = JsonValue.object({"kind": JsonValue.string(query[0]), "term": JsonValue.string(query[1])})
+        messages.append(call(2 + position, "graph_query", arguments))
+    lines = [json_text(item)? for item in messages]
+    protocol = project.joinpath(".mcp-cross-surface")
+    write(protocol, "\n".join(lines) + "\n")?
+    answered = mcp_output(incan, project, protocol, "", "")
+    remove(protocol)?
+    return answered
