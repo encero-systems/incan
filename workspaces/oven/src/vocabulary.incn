@@ -21,6 +21,7 @@ from unit_publication import record_payload, record_verified_payload
 from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
 from error_text import json_result
+from target_selection import cross_target
 
 
 pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -34,6 +35,8 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     admitted = admit_vocabulary(described)?
     if admitted.vocabulary or admitted.vocab_entry == None:
         return Ok(admitted)
+    if cross_target() != "":
+        return host_registration(admitted)
     # 1. The wrapper imports the authored entry, so the compiler checks its export and complete import closure.
     mut unit = admitted
     directory = Path(unit.project_root).joinpath("target").joinpath("incan").joinpath("vocabulary")
@@ -96,6 +99,21 @@ pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> 
     unit.vocab = Some(metadata.0)
     return Ok(unit)
 
+
+def host_registration(described: UnitDescription) -> Result[UnitDescription, str]:
+    """
+    The descriptors a build for another target (RFC 163) takes from the build host's registration of the same Loaf:
+    the registration program runs where it is built, and its descriptors do not depend on the target. A desugarer is
+    a host tool the target's installation also needs, and is not yet built for another target.
+    """
+    mut unit = described
+    metadata = Path(unit.project_root).joinpath("target/incan/vocabulary/registration.json")
+    if not metadata.is_file():
+        return Err(f"{unit.package}: its vocabulary registers on the build host; build it for the host first")
+    if not nested(read_json(metadata)?, "worker").is_null():
+        return Err(f"{unit.package}: a vocabulary desugarer is not yet built for {cross_target()}")
+    unit.vocab = Some(metadata.0)
+    return Ok(unit)
 
 def view_registration(store: Path, identity: str, directory: Path) -> Result[bool, str]:
     """View baked descriptors, and their worker when there is one, into `directory`; false when not baked."""

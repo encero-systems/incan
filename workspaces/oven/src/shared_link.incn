@@ -1,6 +1,7 @@
 """Select local debug linkage and bind its loader generations at link time."""
 
 from rust::std::env::consts import OS
+from target_selection import cross_target
 from rust::std::fs import metadata
 from rust::std::os::unix::fs import PermissionsExt
 from std.environ import get_or
@@ -25,7 +26,8 @@ pub def development_link(unit: UnitDescription, requested: bool) -> bool:
     links the toolchain's own libraries uses the standard library they were built with, so it shares no carriers.
     """
     sysroot = len(unit.toolchain_access.sysroot_dependencies) > 0
-    return requested and unit.profile == "debug" and unit.kind != "library" and not sysroot
+    # A cross build links statically: the shared carriers live in this host's home, which the target never reads.
+    return requested and unit.profile == "debug" and unit.kind != "library" and not sysroot and cross_target() == ""
 
 
 pub def linkage_key(key: Key, shared: bool) -> Result[Key, str]:

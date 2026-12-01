@@ -97,18 +97,10 @@ pub def parse_dependencies(
                             "target entry array must not be empty",
                         ),
                     )
+                # An entry without `target` is the request every target makes, as an adopted crate states a dependency
+                # both unconditionally and for some targets.
                 for entry in entries:
-                    request = rust_request(alias, entry, manifest, group)?
-                    if request.target is None:
-                        return Err(
-                            refusal(
-                                manifest,
-                                [group, alias, "target"],
-                                IntakeErrorKind.Missing,
-                                "array entries require target",
-                            ),
-                        )
-                    rust_inputs.append(request)
+                    rust_inputs.append(rust_request(alias, entry, manifest, group)?)
             else:
                 if value.kind() == TomlKind.String:
                     replacement = dependency_replacement(alias, value, manifest, [group, alias])?

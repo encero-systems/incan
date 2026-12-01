@@ -37,6 +37,8 @@ from dependency_commands import dependency_command, parse_dependency_command
 from closure_compile import closure_options
 from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import load_toolchain, readmit_relinked_installation, rust_compiler
+from home_paths import release_directory
+from target_selection import TargetRequest, require_target_support, run_for_target, supported_targets, target_request
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
     TestCase,
@@ -157,9 +159,21 @@ def command_line() -> None:
             println(text)
             return
         None => pass
-    # 3. Each command keeps its own parsing and execution boundary.
+    # 3. A selected target is checked first and forwarded to the command's own run; each command keeps its own parsing
+    #    and execution boundary.
+    match target_request(arguments):
+        Err(reason) => syntax_error(command, reason)
+        Ok(Some(request)) => finish(command, targeted_run(request))
+        Ok(None) => pass
     record_work(Operation.CliStart, command, starting)
     dispatch(command, rest)
+
+
+def targeted_run(request: TargetRequest) -> Result[i32, str]:
+    """Refuse an unsupported or uninstalled target before planning, else run the command for it."""
+    release = release_directory()?
+    require_target_support(release, request.triple, supported_targets(release)?)?
+    return run_for_target(request)
 
 
 def dispatch(command: str, rest: list[str]) -> None:

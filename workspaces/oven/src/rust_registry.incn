@@ -35,6 +35,7 @@ from unit_publication import import_payload
 from registry_units import sole_library as registry_artifact
 from frozen_inputs import REGISTRY_COMPLETION
 from error_text import json_result
+from target_link import foreign_host_units
 
 # The schema of the registry closure a toolchain ships.
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -52,6 +53,30 @@ pub def read_registry_units(
 
 
 pub def read_registry_units_with_admission(
+    path: Path,
+    project: str,
+    reader: ManifestReader,
+    use_project_lock: bool,
+    mut admission: BorrowedMut[ClientStoreAdmission],
+) -> Result[RegistryUnits, str]:
+    """
+    Registry units from a closure result, with the host-domain units of the installation a build produces: a build
+    of another host's installation (`INCAN_TOOLCHAIN_HOST`) resolves host-domain units from that host's units, which
+    its target support lists in `host_units`, and target-domain units from the closure itself. A project lock then
+    binds the units of that combined registry.
+    """
+    mut listing: Option[Path] = None
+    if path.0 == load_toolchain()?.registry_units:
+        listing = foreign_host_units()?
+    match listing:
+        None => return read_closure_units(path, project, reader, use_project_lock, admission)
+        Some(hosts) =>
+            own = read_closure_units(path, "", reader, false, admission)?
+            hosted = read_closure_units(hosts, "", reader, false, admission)?
+            return project_registry(own.with_host_units(hosted), project, reader, use_project_lock)
+
+
+def read_closure_units(
     path: Path,
     project: str,
     reader: ManifestReader,

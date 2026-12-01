@@ -55,10 +55,29 @@ pub model CfgSnapshot:
 
 
 pub model TargetConfiguration:
-    """Original selected target identity and optional complete cfg records from the same owner."""
+    """
+    Original selected target identity and optional complete cfg records from the same owner.
+
+    A cross build also carries the build host's identity and cfg, which host-domain units (procedural macros and what
+    they link) are activated for; a host build leaves them empty, since its host and target coincide.
+    """
 
     pub triple: str
     pub cfg: Option[CfgSnapshot]
+    pub host_triple: str = ""
+    pub host_cfg: Option[CfgSnapshot] = None
+
+    pub def host_configuration(self) -> TargetConfiguration:
+        """The configuration host-domain units are activated for: the build host's."""
+        if self.host_triple == "":
+            return TargetConfiguration(triple=self.triple, cfg=self.cfg)
+        return TargetConfiguration(triple=self.host_triple, cfg=self.host_cfg)
+
+    pub def domain_triple(self, domain: DependencyDomain) -> str:
+        """The triple a unit of `domain` is compiled for."""
+        if domain == DependencyDomain.Host:
+            return self.host_configuration().triple
+        return self.triple
 
 
 pub model ActivationContext:

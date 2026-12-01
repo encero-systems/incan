@@ -8,7 +8,7 @@ from pub::incan_platform.path_components import names_no_entry
 from closure_installed import verify_bootstrap_payload
 from closure_compile import (
     CLOSURE_DOCUMENT, ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
-    NativeClosureContext, complete_closure,
+    HOST_UNIT_PROFILE, NativeClosureContext, complete_closure,
 )
 from closure_sources import StagedSource
 from files import json_text, make_directory
@@ -170,14 +170,23 @@ def copy_product(file: ProductFile, target: Path) -> Result[None, str]:
 
 
 def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) -> JsonValue:
-    """Encode precisely the original portable Unit row, including a decimal-string revision."""
+    """
+    Encode precisely the original portable Unit row, including a decimal-string revision. A row names the triple its
+    unit was compiled for: in a cross build, a host-domain unit's is the build host's, not the closure's target.
+    """
     source = unit.binding.source
+    mut compiled_for = unit.binding.target
+    if compiled_for == "":
+        compiled_for = target
+    mut built_as = profile
+    if unit.binding.domain == "host":
+        built_as = HOST_UNIT_PROFILE
     mut fields: Dict[str, JsonValue] = {}
     for key, value in [
         ("entry", unit.unit), ("unit", unit.unit), ("payload_digest", unit.library.digest),
         ("loaf", source.loaf), ("version", source.version), ("registry", source.issuer),
         ("revision", str(source.revision)), ("checksum", source.checksum), ("domain", unit.binding.domain),
-        ("kind", unit.kind), ("profile", profile), ("target", target), ("name", unit.metadata_name),
+        ("kind", unit.kind), ("profile", built_as), ("target", compiled_for), ("name", unit.metadata_name),
         ("crate_hash", unit.crate_hash), ("artifact", relative), ("refusal", ""),
     ]:
         fields[key] = JsonValue.string(value)

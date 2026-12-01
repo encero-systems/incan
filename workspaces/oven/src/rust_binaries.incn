@@ -24,6 +24,8 @@ from bakery_records import Fact
 from bakery_roots import register_root
 from rust_manifest import RustBinary, RustFacet, package_environment
 from sysroot_access import declared_libraries
+from target_selection import cross_target
+from target_link import target_compiler_sysroot
 from toolchain import Toolchain, load_toolchain, rust_compiler
 from toolchain_types import InstalledRuntime
 from unit_publication import record_path
@@ -40,6 +42,7 @@ from rust_build import (
     materialized_arguments,
     select_executable_link,
     selected_toolchain,
+    target_toolchain_libraries,
     toolchain_libraries,
 )
 from pub::incan_platform.error_text import io_result
@@ -263,7 +266,16 @@ def bind_binary_sysroot(view: Path, root: str) -> Result[None, str]:
 
 
 def runpath_arguments(libraries: ToolchainLibraries) -> list[str]:
-    """Link a bound view by its sibling sysroot and preserve the existing unadmitted bootstrap invocation."""
+    """
+    Link a bound view by its sibling sysroot and preserve the existing unadmitted bootstrap invocation. A binary built
+    for another target compiles against the target sysroot and carries only runpaths relative to itself.
+    """
+    if libraries.target != "":
+        native = f"{libraries.sysroot}/lib/rustlib/{libraries.target}/lib"
+        mut targeted = ["--sysroot", libraries.sysroot, "-L", f"native={native}"]
+        for relative in libraries.directories:
+            targeted = targeted + ["-C", f"link-arg=-Wl,-rpath,{libraries.origin}/../sysroot/{relative}"]
+        return targeted
     mut arguments = ["-L", f"native={libraries.sysroot}/lib"]
     for relative in libraries.directories:
         arguments = arguments + ["-C", f"link-arg=-Wl,-rpath,{libraries.origin}/../sysroot/{relative}"]
@@ -338,25 +350,41 @@ pub def binary_environment(
     name: str,
 ) -> Result[tuple[Dict[str, str], Option[ToolchainLibraries]], str]:
     """Validate declared access, then select the binary's package environment and required runtime libraries."""
+    target = cross_target()
     mut runtime: Option[InstalledRuntime] = None
+    mut sysroot = ""
     if len(binary.access.toolchain_components) > 0 or binary.uses_sysroot():
         toolchain = match selected:
             Some(pinned) => pinned
             None => load_toolchain()?
+        mut checked = toolchain
+        if target != "":
+            checked.sysroot = target_compiler_sysroot()?
+        sysroot = checked.sysroot
         pinned_rustc = rust_compiler(toolchain)
         if rustc != pinned_rustc:
             invoked = io_result(Path(rustc).resolve())?
             pinned = io_result(Path(pinned_rustc).resolve())?
             if invoked.0 != pinned.0:
                 return Err(f"{binary.name} declares toolchain access but does not use the pinned Rust compiler: {rustc}")
-        _ = declared_libraries(binary.access, toolchain)?
+        _ = declared_libraries(binary.access, checked)?
         runtime = toolchain.installed_runtime
     mut environment = package_environment(project, declared, name)
     if OS == "macos":
         environment["RC_UUID_SALT"] = DARWIN_UUID_SALT
-    if binary.uses_sysroot():
-        libraries = toolchain_libraries(rustc, runtime)?
-        for variable in sorted([key for key in libraries.environment.keys()]):
-            environment[variable] = libraries.environment[variable]
-        return Ok((environment, Some(libraries)))
-    return Ok((environment, None))
+    if not binary.uses_sysroot():
+        return Ok((environment, None))
+    # A binary built for another target links that target's compiler libraries from its target sysroot.
+    if target != "":
+        return Ok(with_libraries(environment, target_toolchain_libraries(rustc, sysroot, target)?))
+    return Ok(with_libraries(environment, toolchain_libraries(rustc, runtime)?))
+
+
+def with_libraries(
+    environment: Dict[str, str], libraries: ToolchainLibraries,
+) -> tuple[Dict[str, str], Option[ToolchainLibraries]]:
+    """A binary's package environment with the identity of the compiler libraries it links."""
+    mut selected = environment
+    for variable in sorted([key for key in libraries.environment.keys()]):
+        selected[variable] = libraries.environment[variable]
+    return (selected, Some(libraries))

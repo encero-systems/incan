@@ -1,14 +1,14 @@
 """Compile admitted source facets through Oven's ordinary Rust library producer."""
 
 from std.fs import Path
-from closure_compile import NativeClosureContext, PreparedUnit, RealizedUnit
+from closure_compile import HOST_UNIT_PROFILE, NativeClosureContext, PreparedUnit, RealizedUnit
 from closure_installed import resolve_bootstrap_installed, verify_bootstrap_payload
 from closure_realization import CompiledRustFacet, realize_compiled_units
 from compile_time_trust import decide
 from files import make_directory
 from registry_metadata import published_crate_identity
 from registry_units import RegistryUnits
-from rust_activation import TargetConfiguration
+from rust_activation import DependencyDomain, TargetConfiguration
 from rust_bakery import rust_store
 from rust_build import BuiltUnit, RustBuild, artifact_context, ordered, prepared_build, rust_output
 from rust_fact_inputs import PreparedRustInputs, prepare_rust_inputs
@@ -97,6 +97,8 @@ def compile_facet(
     if let Some(out) = inputs.out:
         verify_restored_out(out)?
     mut request = base
+    if selected.unit.activation.facet.domain == DependencyDomain.Host:
+        request.profile = HOST_UNIT_PROFILE
     request.publisher = Some(
         PublisherRustInputs(cfg=inputs.cfg, environment=inputs.environment, archives=archives, out=inputs.out),
     )

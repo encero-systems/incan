@@ -5,7 +5,7 @@ carried forward from 0.5's `[oven.interop]`). Intake reads no file; a unit ident
 bytes.
 """
 
-from rust::std::env::consts import ARCH, OS
+from target_selection import selected_target
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
@@ -512,13 +512,9 @@ pub model LinkedArchive:
     pub identity: str
 
 
-pub def host_triple() -> str:
-    """The host target triple a local build selects `[[interop.c.targets]]` entries by."""
-    if OS == "macos":
-        return f"{ARCH}-apple-darwin"
-    if OS == "linux":
-        return f"{ARCH}-unknown-linux-gnu"
-    return f"{ARCH}-unknown-{OS}"
+pub def target_triple() -> str:
+    """The target `[[interop.c.targets]]` entries are selected by: the host, or the one `--target` names."""
+    return selected_target()
 
 
 pub def linked_archives(root: str, targets: list[CInteropTarget]) -> Result[list[LinkedArchive], str]:
@@ -528,7 +524,7 @@ pub def linked_archives(root: str, targets: list[CInteropTarget]) -> Result[list
     """
     mut archives: list[LinkedArchive] = []
     for target in targets:
-        if target.target != host_triple():
+        if target.target != target_triple():
             continue
         for artifact in linked_artifacts(target):
             path = Path(root).joinpath(artifact.path)

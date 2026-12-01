@@ -1,6 +1,7 @@
 """Reuse Apple SDK discovery while the compiler, developer selection and SDK observations remain identical."""
 
 from rust::std::env::consts import OS
+from target_selection import targets_apple
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.environ import get_or
@@ -33,7 +34,7 @@ pub def selected_sdk(sysroot: str) -> Result[str, str]:
     3. Discover once, then publish the observations atomically for other owners.
     """
     # 1. An explicit SDKROOT still passes through rustc's own platform and path validation.
-    if OS != "macos" or get_or("SDKROOT", "") != "":
+    if OS != "macos" or not targets_apple() or get_or("SDKROOT", "") != "":
         return Ok("")
     basis = selection_identity(sysroot)
     record = home()?.joinpath("cache").joinpath("apple-sdk.json")
@@ -67,7 +68,7 @@ pub def configure_sdk(mut command: BorrowedMut[Command], sysroot: str) -> Result
 
 pub def sdk_paths(sysroot: str) -> Result[list[str], str]:
     """The selection and SDK generations a native link observes before reusing its compiler fingerprint."""
-    if OS != "macos":
+    if OS != "macos" or not targets_apple():
         return Ok([])
     mut paths: list[str] = [sysroot]
     for path in SELECTORS:

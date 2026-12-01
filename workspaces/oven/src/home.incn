@@ -19,6 +19,8 @@ from toolchain import installation
 # The toolchain this Oven belongs to; it names the home's toolchain directory.
 pub from home_paths import TOOLCHAIN, home
 from error_text import intake_result
+from home_paths import toolchain_directory
+from target_selection import output_profile
 
 
 pub model StandardPackage:
@@ -30,13 +32,13 @@ pub model StandardPackage:
 
 
 pub def standard_artifact_dir(package: str, profile: str) -> Result[Path, str]:
-    """The artifact directory of the standard package `package` for `profile`."""
-    return Ok(home()?.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("loaves").joinpath(package).joinpath(profile))
+    """The artifact directory of the standard package `package` for `profile`, in the selected target's toolchain."""
+    return Ok(toolchain_directory()?.joinpath("loaves").joinpath(package).joinpath(profile))
 
 
 pub def dependency_artifact_dir(root_project: str, package: str, profile: str) -> Path:
     """The artifact directory of a path dependency `package`, reached from the project at `root_project`."""
-    return loaf_build_dir(root_project, package).joinpath(profile)
+    return loaf_build_dir(root_project, package).joinpath(output_profile(profile))
 
 
 pub def loaf_build_dir(root_project: str, package: str) -> Path:
@@ -59,12 +61,12 @@ pub def configured_stdlib() -> Option[str]:
 
 pub def standard_library_dir() -> Result[Path, str]:
     """
-    The toolchain's standard-library directory: `INCAN_STDLIB` when set, else the standard sources the installed
-    toolchain ships in its `stdlib` directory.
+    The toolchain's standard-library directory: `INCAN_STDLIB` when set, else the standard sources the selected
+    toolchain ships in its `stdlib` directory (a target's support ships its own, so its page names them).
     """
     if let Some(configured) = configured_stdlib():
         return Ok(Path(configured))
-    shipped = home()?.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("stdlib")
+    shipped = toolchain_directory()?.joinpath("stdlib")
     if shipped.is_dir():
         return Ok(shipped)
     return Err(f"no standard library: {shipped.0} does not exist; set INCAN_STDLIB")
@@ -74,8 +76,7 @@ pub def standard_packages(reader: ManifestReader = ManifestReader()) -> Result[l
     """Read installed package intent from the admitted page; explicit editable source overrides retain live intake."""
     if configured_stdlib() is None:
         _ = standard_library_dir()?
-        mut directory = home()?.joinpath("toolchains").joinpath(TOOLCHAIN)
-        directory = directory.resolve().map_err((error) => f"cannot {error.message()}")?
+        directory = toolchain_directory()?.resolve().map_err((error) => f"cannot {error.message()}")?
         page = installation(directory)?
         return Ok([StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests])
     directory = standard_library_dir()?
@@ -104,8 +105,7 @@ pub def standard_intents() -> Result[list[ProjectIntent], str]:
     """The complete admitted standard declarations; source overrides use the same live intake as other projects."""
     if configured_stdlib() is None:
         _ = standard_library_dir()?
-        mut directory = home()?.joinpath("toolchains").joinpath(TOOLCHAIN)
-        directory = directory.resolve().map_err((error) => f"cannot {error.message()}")?
+        directory = toolchain_directory()?.resolve().map_err((error) => f"cannot {error.message()}")?
         return Ok([manifest.intent for manifest in installation(directory)?.manifests])
     reader = ManifestReader()
     mut intents: list[ProjectIntent] = []

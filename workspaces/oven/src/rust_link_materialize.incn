@@ -25,6 +25,8 @@ model PlannedArchive:
     record: LinkRecord
     work: Path
     invocations: list[LinkInvocation]
+    # The identity of a substitute owner, which keys the archive in place of the recorded one; empty otherwise.
+    substitute: str = ""
 
 
 pub def materialize_archives(
@@ -66,7 +68,10 @@ def plan_archive(source: Path, record: LinkRecord, restored: PreparedOut, work: 
     mut invocations: list[LinkInvocation] = []
     for object in record.objects:
         invocations.append(prepare_link_invocation(record, object, selected, source, restored, objects)?)
-    return Ok(PlannedArchive(record=record, work=work, invocations=invocations))
+    mut substitute = ""
+    if selected.substituted:
+        substitute = selected.identity
+    return Ok(PlannedArchive(record=record, work=work, invocations=invocations, substitute=substitute))
 
 
 def publish_archive(unit: PreparedUnit, plan: PlannedArchive, target: str) -> Result[PublisherArchive, str]:
@@ -82,7 +87,7 @@ def publish_archive(unit: PreparedUnit, plan: PlannedArchive, target: str) -> Re
         ["incan.oven.publisher-link/2", source.issuer, source.loaf, source.version, str(source.revision),
          source.checksum, active.source.manifest_digest, active.binding.domain, target, alias, plan.record.library_kind,
          binding.toolchain, binding.target, binding.profile, plan.record.executable.owner]
-        + active.binding.features + [invocation.recipe for invocation in plan.invocations],
+        + active.binding.features + [invocation.recipe for invocation in plan.invocations] + substituted_owner(plan),
     )?
     store = rust_store()?
     name = rust_unit_name("publisher-link", alias, recipe)
@@ -130,3 +135,10 @@ def archive_alias(value: str) -> bool:
         if character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-":
             return false
     return true
+
+
+def substituted_owner(plan: PlannedArchive) -> list[str]:
+    """A substitute owner's identity, which keeps its archive apart from the recorded owner's; nothing otherwise."""
+    if plan.substitute == "":
+        return []
+    return ["substitute-owner", plan.substitute]

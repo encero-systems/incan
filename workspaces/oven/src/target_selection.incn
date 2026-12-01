@@ -1,0 +1,206 @@
+"""
+The platform target one invocation compiles for (RFC 163).
+
+The build host is the default target. `--target TRIPLE` selects another literal Rust target triple for one invocation:
+the selection is checked before any project is read, and Oven then runs the same command again with the selection in
+`INCAN_TARGET`, the way the home travels in `INCAN_HOME`, so the engine, scheduler workers and compiler children it
+starts all compile for the same target. A target other than the host compiles with that target's support component,
+installed in the release directory under `targets/TRIPLE`.
+"""
+
+from rust::std::env import current_exe
+from rust::std::env::consts import ARCH, OS
+from rust::std::os::unix::process import CommandExt
+from rust::std::process import Command
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
+
+pub const TARGET_SELECTION: str = "INCAN_TARGET"
+pub const TOOLCHAIN_HOST_SELECTION: str = "INCAN_TOOLCHAIN_HOST"
+# The release directory's subdirectory that holds one support component per installed target.
+pub const TARGET_SUPPORT: str = "targets"
+# The commands that compile for a selected target; every other command acts on the host installation.
+const TARGETED_COMMANDS: FrozenList[str] = ["build", "check", "lock", "compile-closure"]
+
+
+pub def build_host() -> str:
+    """The triple this Oven runs on: Oven is a host artifact, so it is the platform Oven was compiled for."""
+    if OS == "macos":
+        return f"{ARCH}-apple-darwin"
+    if OS == "linux":
+        return f"{ARCH}-unknown-linux-gnu"
+    if OS == "windows":
+        return f"{ARCH}-pc-windows-msvc"
+    return f"{ARCH}-unknown-{OS}"
+
+
+pub def selected_target() -> str:
+    """The target this invocation compiles for: the forwarded selection, else the build host."""
+    selected = get_or(TARGET_SELECTION, "")
+    if selected == "":
+        return build_host()
+    return selected
+
+
+pub def cross_target() -> str:
+    """The selected target when it is not the build host, else empty: a host build reads the host installation."""
+    selected = selected_target()
+    if selected == build_host():
+        return ""
+    return selected
+
+
+pub def toolchain_host() -> str:
+    """
+    The host whose installation a build produces, which host-domain units compile for: the build host, unless a
+    release producing another host's installation names it in `INCAN_TOOLCHAIN_HOST`. Such units are compiled to ship
+    with that installation, never run here, so only a build of host-domain units alone selects another host.
+    """
+    selected = get_or(TOOLCHAIN_HOST_SELECTION, "")
+    if selected == "":
+        return build_host()
+    return selected
+
+
+pub def rustc_target_arguments(host_domain: bool) -> list[str]:
+    """The rustc selection of a unit: the triple its domain compiles for, when that is not the build host."""
+    mut triple = cross_target()
+    if host_domain:
+        triple = toolchain_host()
+    if triple == "" or triple == build_host():
+        return []
+    return ["--target", triple]
+
+
+pub def output_profile(profile: str) -> str:
+    """
+    The output directory of a profile: the profile itself for a host build, under the target's triple for a cross
+    build, so host and cross builds of one project never overwrite each other's artifacts.
+    """
+    target = cross_target()
+    if target == "":
+        return profile
+    return f"{target}/{profile}"
+
+
+pub def targets_apple() -> bool:
+    """Whether the selected target is an Apple platform, whose executables take Apple's link and signing steps."""
+    return "-apple-" in selected_target()
+
+
+pub def target_support(release: Path, triple: str) -> Path:
+    """The directory of one target's support component inside a release directory."""
+    return release.joinpath(TARGET_SUPPORT).joinpath(triple)
+
+
+pub model TargetRequest:
+    """One invocation's explicit `--target` selection and the command line without it."""
+
+    pub triple: str
+    pub arguments: list[str]
+
+
+pub def target_request(arguments: list[str]) -> Result[Option[TargetRequest], str]:
+    """
+    Read one `--target TRIPLE` before `--` from a full command line (program, command, options), if present.
+
+    The value is one literal triple: a name without the `arch-vendor-os` shape is refused, since a `[targets.<name>]`
+    group of a manifest is never expanded into triples here. Only the commands that compile for a target are read
+    here: `oven inspect interop-plan`, `oven interop stage` and `incan inspect bindings` give `--target` their own
+    meaning, and every other command refuses it as an option it does not take.
+    """
+    if len(arguments) < 2 or arguments[1] not in TARGETED_COMMANDS:
+        return Ok(None)
+    mut found: Option[str] = None
+    mut remaining: list[str] = []
+    mut index = 0
+    mut passed = false
+    while index < len(arguments):
+        argument = arguments[index]
+        if passed or argument != "--target" or index < 2:
+            if argument == "--":
+                passed = true
+            remaining.append(argument)
+            index += 1
+            continue
+        if found is not None:
+            return Err("`--target` was provided more than once")
+        if index + 1 >= len(arguments) or arguments[index + 1].startswith("-"):
+            return Err("`--target` needs one Rust target triple, such as x86_64-unknown-linux-gnu")
+        found = Some(arguments[index + 1])
+        index += 2
+    match found:
+        None => return Ok(None)
+        Some(triple) =>
+            if len(triple.split("-")) < 3 or " " in triple:
+                return Err(
+                    f"`--target` takes one literal target triple, such as x86_64-unknown-linux-gnu; got `{triple}`",
+                )
+            return Ok(Some(TargetRequest(triple=triple, arguments=remaining)))
+
+
+pub def supported_targets(release: Path) -> Result[list[str], str]:
+    """The targets an installed release declares in its description's `targets`, beside its host."""
+    description = release.joinpath("toolchain.json")
+    if not description.is_file():
+        return Err(f"{release.name()} is not installed: {description.0} is missing")
+    text = io_result(description.read_text("utf-8", "strict"))?
+    document = JsonValue.parse(text).map_err((error) => f"{description.0}: {error.message()}")?
+    match document.get("targets"):
+        None => return Ok([])
+        Some(value) =>
+            mut targets: list[str] = []
+            for item in value.expect_array().map_err((error) => f"{description.0}: targets: {error.message()}")?:
+                targets.append(item.expect_str().map_err((error) => f"{description.0}: targets: {error.message()}")?)
+            return Ok(targets)
+
+
+pub def require_target_support(release: Path, triple: str, supported: list[str]) -> Result[None, str]:
+    """
+    Refuse a target the release does not support, or whose support component is not installed, before planning.
+
+    The host is always supported and installed with the release itself.
+    """
+    if triple == build_host():
+        return Ok(None)
+    if triple not in supported:
+        listed = ", ".join(sorted([build_host()] + [item for item in supported if item != build_host()]))
+        return Err(f"{release.name()} does not support target {triple}; its targets are {listed}")
+    if not target_support(release, triple).joinpath("toolchain.json").is_file():
+        return Err(f"target support for {triple} is not installed in {release.0}")
+    return Ok(None)
+
+
+pub def run_for_target(request: TargetRequest) -> Result[i32, str]:
+    """Run the same command again with the selection forwarded, and return its exit status."""
+    executable = current_exe().map_err((error) => f"cannot locate the running Oven: {error}")?
+    mut child = Command.new(executable.as_os_str())
+    _ = child.arg0(request.arguments[0])
+    for argument in request.arguments[1:]:
+        child.arg(argument)
+    if request.triple == build_host():
+        child.env_remove(TARGET_SELECTION)
+    else:
+        child.env(TARGET_SELECTION, request.triple)
+    status = child.status().map_err((error) => f"cannot run the {request.triple} build: {error}")?
+    match status.code():
+        Some(code) => return Ok(code)
+        None => return Ok(1)
+
+
+pub def baked_selection(context: str, version: str, host_domain: bool) -> str:
+    """
+    The selection a unit is baked under: its artifact context, its package version, and the triple it compiles for when
+    that is not the build host's.
+
+    Two versions of one crate with the same features share an artifact context, and a build for another target shares
+    its extra filename with the build host's build of the same unit, which rustc's dual loading of procedural macros
+    requires. Only the bake name tells them apart, so each finds its own prior evidence instead of the other's.
+    """
+    selected = f"{context}\t{version}"
+    target = rustc_target_arguments(host_domain)
+    if len(target) == 2:
+        return f"{selected}\t{target[1]}"
+    return selected

@@ -1,4 +1,11 @@
-"""Verify the publisher-selected native compiler owner without probing or invoking a compiler."""
+"""
+Verify the publisher-selected native compiler owner without probing or invoking a compiler.
+
+`INCAN_OVEN_LINK_OWNERS` lists the owner directories a publisher offers; one must hold exactly the inventory a fact
+records. `INCAN_OVEN_LINK_OWNER_SUBSTITUTE` names one local owner with the same roles for a fact whose recorded owner
+this host cannot provide, such as a fact recorded with another host's Clang build. It is an explicit, non-portable
+override (RFC 116): what it compiles is keyed by the substitute's own inventory, never by the recorded owner.
+"""
 
 from rust::std::fs import read_link
 from rust::std::os::unix::ffi import OsStrExt
@@ -16,6 +23,8 @@ from pub::incan_platform.error_text import io_result
 const ENTRY_KIND_FIELD: int = 0
 const ENTRY_VALUE_FIELD: int = 2
 
+pub const LINK_OWNER_SUBSTITUTE: str = "INCAN_OVEN_LINK_OWNER_SUBSTITUTE"
+
 
 model PublisherOwner:
     """The explicit producer selection after authenticating its Clang transport and physical root."""
@@ -32,6 +41,8 @@ pub model VerifiedLinkOwner:
     pub identity: str
     pub paths: Dict[str, Path]
     pub reads: Dict[str, str]
+    # An explicit local substitute for the recorded owner, whose own identity then keys what it compiles.
+    pub substituted: bool = false
 
 
 pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
@@ -41,9 +52,12 @@ pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
     for directory in get_or("INCAN_OVEN_LINK_OWNERS", "").split(":"):
         if directory == "":
             continue
-        match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link):
+        match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link, false):
             Ok(verified) => return Ok(verified)
             Err(reason) => refused.append(f"{directory}: {reason}")
+    substitute = get_or(LINK_OWNER_SUBSTITUTE, "")
+    if substitute != "":
+        return verify_link_owner(PublisherOwner(root=Path(substitute), resource=resource, sysroot=sysroot), link, true)
     return Err(f"{link.name}: no configured link owner matches {link.executable.owner}\n{"\n".join(refused)}")
 
 
@@ -76,8 +90,11 @@ def owner_argument(arguments: list[LinkArgument], flags: list[str]) -> Result[st
     return Ok(matches[0])
 
 
-def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
-    """Join the recipe to the already authorized physical owner and every owned compiler input."""
+def verify_link_owner(selected: PublisherOwner, link: LinkRecord, substitute: bool) -> Result[VerifiedLinkOwner, str]:
+    """
+    Join the recipe to the already authorized physical owner and every owned compiler input. A substitute keeps the
+    recorded roles but not the recorded bytes: its own inventory becomes the identity of what it compiles.
+    """
     root = io_result(selected.root.resolve())?
     if root.0 != selected.root.0 or not root.is_dir():
         return Err("the selected native compiler owner is not a physical directory")
@@ -90,7 +107,7 @@ def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[Veri
     ordered = sorted([path for path in inventory.keys()])
     lines = [inventory[path] for path in ordered]
     identity = "sha256:" + hexlify(sha256.digest(("\n".join(lines) + "\n").encode("utf-8")))
-    if identity != link.executable.owner:
+    if identity != link.executable.owner and not substitute:
         return Err(f"{link.name}: selected compiler owner inventory has {identity}; its record names {link.executable.owner}")
     check_link_reach(root, ordered, links)?
     executable = root.joinpath(link.executable.path)
@@ -98,7 +115,7 @@ def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[Veri
     if physical.0 != executable.0 or not physical.is_file():
         return Err(f"{link.name}: the recorded compiler executable is not a physical regular owner member")
     actual = "sha256:" + file_digest(executable)?
-    if actual != link.executable.digest:
+    if actual != link.executable.digest and not substitute:
         return Err(f"{link.name}: selected compiler executable digest differs from its record")
     mut resolved: Dict[str, Path] = {}
     for relative in paths:
@@ -108,7 +125,9 @@ def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[Veri
         fields = inventory[relative].split("\t")
         if fields[ENTRY_KIND_FIELD] == "file":
             reads[root.joinpath(without_dot(relative)).0] = fields[ENTRY_VALUE_FIELD]
-    return Ok(VerifiedLinkOwner(executable=executable, identity=identity, paths=resolved, reads=reads))
+    return Ok(VerifiedLinkOwner(
+        executable=executable, identity=identity, paths=resolved, reads=reads, substituted=substitute,
+    ))
 
 
 def owner_paths(link: LinkRecord, resource: str, sysroot: str) -> list[str]:

@@ -1,0 +1,248 @@
+"""
+The final link of a cross build (RFC 163) against the target's platform files (RFC 159).
+
+A target other than the host links against the platform files its support component names: for a Linux GNU target,
+the published glibc sysroot. The link runs the managed Clang the support component carries for this build host, with
+that Clang's own `ld.lld`: one Clang release on every host, so only the platform files differ by target. A target
+whose final link needs platform files or a linker this host does not hold is refused before anything runs; its
+libraries and Loaf units still compile.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import read_json
+from home_paths import toolchain_directory
+from toolchain_types import NativeCrate
+from unit_publication import import_payload
+from target_selection import build_host, cross_target, toolchain_host
+
+
+pub model TargetPlatform:
+    """The selected target's platform files and link driver: where this installation holds them, and their identity."""
+
+    pub sysroot: Path
+    pub identity: str
+    # The managed Clang for this build host that links for the target; empty when the component names none.
+    pub linker: str
+
+
+pub def target_platform() -> Result[Option[TargetPlatform], str]:
+    """The platform files the selected target's support component names; none for a host build or a bare component."""
+    target = cross_target()
+    if target == "":
+        return Ok(None)
+    directory = toolchain_directory()?
+    document = read_json(directory.joinpath("toolchain.json"))?
+    match document.get("platform_files"):
+        None => return Ok(None)
+        Some(value) =>
+            sysroot = located(directory, required_text(value, "sysroot", target)?)
+            if not sysroot.is_dir():
+                return Err(f"the platform files of {target} are missing from its target support: {sysroot.0}")
+            mut linker = ""
+            if let Some(compiler) = document.get("c_compiler"):
+                text = compiler.expect_str().map_err((error) => f"{target} c_compiler: {error.message()}")?
+                linker = located(directory, text).0
+            return Ok(Some(TargetPlatform(
+                sysroot=sysroot, identity=required_text(value, "identity", target)?, linker=linker,
+            )))
+
+
+pub def platform_identity() -> Result[str, str]:
+    """The identity of the selected target's platform files, which every final link for it binds; empty for the host."""
+    match target_platform()?:
+        None => return Ok("")
+        Some(platform) => return Ok(platform.identity)
+
+
+pub model CrossLink:
+    """The rustc options of one cross build's final link and the tools it runs, which the link's identity binds."""
+
+    pub arguments: list[str]
+    pub tools: list[Path]
+    pub platform: str
+
+
+pub def cross_link() -> Result[Option[CrossLink], str]:
+    """
+    The final link of a cross build; none for a host build.
+
+    1. Only a Linux GNU target has platform files Incan publishes; an Apple or Windows target needs a licensed SDK.
+    2. The target's support component must name its sysroot and the managed Clang that links for it here.
+    3. That Clang drives the link with its own `ld.lld`; both executables are part of the link's identity.
+    """
+    target = cross_target()
+    if target == "":
+        return Ok(None)
+    # 1. Licensed platform files are used where they are licensed and never distributed.
+    if not target.endswith("-unknown-linux-gnu"):
+        return Err(refused_link(target, "the SDK and runtime libraries of that platform, which are licensed per host"))
+    # 2. The sysroot and the linker are part of the target's support, never discovered on the host.
+    platform = match target_platform()?:
+        Some(selected) => selected
+        None => return Err(refused_link(target, f"the {target} sysroot, which its target support does not name"))
+    if platform.linker == "" or not Path(platform.linker).is_file():
+        return Err(refused_link(target, "the managed Clang for this host, which its target support does not hold"))
+    # 3. Clang finds the `ld.lld` installed beside it.
+    driver = Path(platform.linker)
+    lld = driver.parent().joinpath("ld.lld")
+    if not lld.is_file():
+        return Err(refused_link(target, f"the managed Clang's ld.lld, which is missing from {lld.0}"))
+    return Ok(Some(CrossLink(
+        arguments=[
+            "-C", f"linker={driver.0}",
+            "-C", f"link-arg=--target={target}",
+            "-C", f"link-arg=--sysroot={platform.sysroot.0}",
+            "-C", "link-arg=-fuse-ld=lld",
+        ],
+        tools=[driver, lld],
+        platform=platform.identity,
+    )))
+
+
+pub def located(directory: Path, text: str) -> Path:
+    """A support component's path: absolute as written, else relative to the component's directory."""
+    if text.startswith("/"):
+        return Path(text)
+    return directory.joinpath(text)
+
+
+def required_text(value: JsonValue, field: str, target: str) -> Result[str, str]:
+    """One required text field of the target's `platform_files`."""
+    return value.require(field).and_then((found) => found.expect_str()).map_err(
+        (error) => f"{target} platform_files.{field}: {error.message()}",
+    )
+
+
+def refused_link(target: str, needs: str) -> str:
+    """The refusal of a final link this host cannot make, naming the target and what the link is missing."""
+    return f"cannot link for {target} on this host\n  the link needs {needs} (RFC 159 platform files)"
+
+
+pub model ShippedHostUnit:
+    """The target's build of one host-domain unit: a procedural macro, or a library one links."""
+
+    pub crate_name: str
+    # The registry Loaf, or the package of a local Loaf of the toolchain.
+    pub loaf: str
+    pub version: str
+    pub features: list[str]
+    pub artifact: str
+    # The closure entry that produced the artifact: the identity a unit linking it records.
+    pub entry: str
+
+
+pub def shipped_host_units() -> Result[list[ShippedHostUnit], str]:
+    """
+    The target's builds of the host-domain units, which units compiled for the target record in place of the host's
+    builds that run here; none for a host build or a component that lists none. `host_units` names the registry
+    closure of the registry's host units; `local_host_units` lists the toolchain's own, such as its derive macros.
+    """
+    if cross_target() == "":
+        return Ok([])
+    directory = toolchain_directory()?
+    document = read_json(directory.joinpath("toolchain.json"))?
+    mut units: list[ShippedHostUnit] = []
+    for field in ["host_units", "local_host_units"]:
+        if let Some(value) = document.get(field):
+            text = value.expect_str().map_err((error) => f"{field}: {error.message()}")?
+            listing = located(directory, text)
+            for row in read_json(listing)?.require("units").and_then((found) => found.expect_array()).map_err(
+                (error) => f"{listing.0}: {error.message()}",
+            )?:
+                units.append(shipped_unit(row, listing)?)
+    return Ok(units)
+
+
+def shipped_unit(row: JsonValue, listing: Path) -> Result[ShippedHostUnit, str]:
+    """One host unit of a listing; its crate is its qualified name without the context."""
+    mut features: list[str] = []
+    for feature in row.require("features").and_then((found) => found.expect_array()).map_err(
+        (error) => f"{listing.0}: {error.message()}",
+    )?:
+        features.append(feature.expect_str().map_err((error) => f"{listing.0}: {error.message()}")?)
+    qualified = listed_text(row, "name", listing)?
+    mut crate_name = qualified
+    if "-" in qualified:
+        crate_name = "-".join(qualified.split("-")[:-1])
+    return Ok(ShippedHostUnit(
+        crate_name=crate_name, loaf=listed_text(row, "loaf", listing)?,
+        version=listed_text(row, "version", listing)?, features=sorted(features),
+        artifact=located(listing.parent(), listed_text(row, "artifact", listing)?).0,
+        entry=listed_text(row, "entry", listing)?,
+    ))
+
+
+def listed_text(row: JsonValue, field: str, listing: Path) -> Result[str, str]:
+    """One text field of a host-unit listing row."""
+    return row.require(field).and_then((found) => found.expect_str()).map_err(
+        (error) => f"{listing.0}: {field}: {error.message()}",
+    )
+
+
+pub def foreign_host_units() -> Result[Option[Path], str]:
+    """
+    The host-unit closure of the installation a build produces, when that installation's host is not this build host
+    (`INCAN_TOOLCHAIN_HOST`): its host-domain dependencies resolve from there. A target support that lists none yet,
+    as while its host units are first compiled from sources, keeps the toolchain's own.
+    """
+    if toolchain_host() == build_host() or cross_target() == "":
+        return Ok(None)
+    directory = toolchain_directory()?
+    match read_json(directory.joinpath("toolchain.json"))?.get("host_units"):
+        None => return Ok(None)
+        Some(value) =>
+            text = value.expect_str().map_err((error) => f"host_units: {error.message()}")?
+            return Ok(Some(located(directory, text)))
+
+
+pub def with_shipped_externs(externs: list[NativeCrate]) -> Result[list[NativeCrate], str]:
+    """
+    A cross unit's externs with the target's build beside each build of a procedural macro that runs here, so the
+    unit records the build its target host compiles against; each such build is admitted under its closure entry and
+    bound once, even when the unit's own facet already binds it.
+    """
+    shipped = shipped_host_units()?
+    if len(shipped) == 0 or toolchain_host() == cross_target():
+        return Ok(externs)
+    bound = [native.path for native in externs]
+    mut result: list[NativeCrate] = []
+    for native in externs:
+        result.append(native)
+        if not native.path.endswith(".dylib") and not native.path.endswith(".so"):
+            continue
+        for unit in shipped:
+            if unit.crate_name == native.name and unit.artifact not in bound:
+                import_payload(Path(unit.artifact), unit.entry)?
+                result.append(NativeCrate(name=native.name, path=unit.artifact))
+                break
+    return Ok(result)
+
+
+pub def dual_macro_builds(left: str, right: str) -> bool:
+    """
+    Whether two artifacts of one crate are a procedural macro's builds for two hosts: dynamic libraries of different
+    platforms, as a cross unit names the build that runs here and the build its target records. Builds for two targets
+    of one platform are not told apart this way.
+    """
+    extensions = [".dylib", ".so", ".dll"]
+    mut found: list[str] = []
+    for path in [left, right]:
+        for extension in extensions:
+            if path.endswith(extension):
+                found.append(extension)
+    return len(found) == 2 and found[0] != found[1]
+
+
+pub def target_compiler_sysroot() -> Result[str, str]:
+    """
+    The sysroot a binary that links the Rust compiler is built against for the selected target: the support
+    component's `compiler_sysroot`, which holds this release's rustc-dev component for the target. The component's own
+    `sysroot` is the one the compiler driver runs from here, which holds the build host's.
+    """
+    directory = toolchain_directory()?
+    match read_json(directory.joinpath("toolchain.json"))?.get("compiler_sysroot"):
+        None => return Err(f"{cross_target()} target support names no compiler_sysroot with its rustc-dev component")
+        Some(value) =>
+            text = value.expect_str().map_err((error) => f"compiler_sysroot: {error.message()}")?
+            return Ok(located(directory, text).0)

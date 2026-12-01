@@ -32,6 +32,7 @@ from rust_manifest import rust_facet
 from registry_units import RegistryUnits
 from rust_target import target_configuration
 from search_index import search_index
+from target_link import dual_macro_builds, shipped_host_units, with_shipped_externs
 from sysroot_access import declared_libraries, runtime_sysroot
 from toolchain import NativeCrate, Toolchain, load_toolchain, rust_compiler
 from standalone_rust import bind_published, standalone_crates
@@ -356,6 +357,10 @@ pub def prepare_linked(
         for directory in searched:
             if directory not in indexed:
                 directories.append(directory)
+    # A cross build also binds and searches the target's builds of the host-domain units its crates record.
+    unit.externs = with_shipped_externs(unit.externs)?
+    for shipped in shipped_host_units()?:
+        directories.append(Path(shipped.artifact).parent().0)
     # 3. The directories are sorted and distinct, as the compiler merges them with the index.
     unit.search = unique(directories)
     # Installed ABI facts were admitted and sealed into the installation page. Synthetic and staged toolchains still
@@ -616,12 +621,18 @@ pub def add_rust_root(unit: UnitDescription, native: NativeCrate) -> Result[Unit
 
 
 pub def add_extern(unit: UnitDescription, native: NativeCrate) -> Result[UnitDescription, str]:
-    """Bind an alias once, accepting relocated copies only when their complete artifact bytes agree."""
+    """
+    Bind an alias once, accepting relocated copies only when their complete artifact bytes agree.
+
+    A cross unit binds a procedural macro twice, its build that runs here and the target's build it records, so a
+    dynamic library of another platform joins the alias beside the one already bound.
+    """
     for current in unit.externs:
         if current.name == native.name:
-            if not same_native_artifact(current.path, native.path)?:
+            if same_native_artifact(current.path, native.path)?:
+                return Ok(unit)
+            if not dual_macro_builds(current.path, native.path):
                 return Err(f"Rust crate `{native.name}` names conflicting artifacts: {current.path} and {native.path}")
-            return Ok(unit)
     mut result = unit
     result.externs.append(native)
     return Ok(result)

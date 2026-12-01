@@ -84,7 +84,7 @@ def source_lock(
     return Ok(result)
 
 
-def selected_features(facet: LocalFacet, target: str) -> LockFeatures:
+pub def selected_features(facet: LocalFacet, target: str) -> LockFeatures:
     """Keep an actually selected default request explicit for future source-only replay."""
     mut requested = facet.requested
     if "default" in facet.features and "default" not in requested:
@@ -115,7 +115,7 @@ def source_edges(
     return Ok(edges)
 
 
-def issued_entry(
+pub def issued_entry(
     facet: LocalFacet, edges: list[LockDependency], features: list[LockFeatures], sources: Dict[str, IssuedManifest],
 ) -> Result[LockLoaf, str]:
     """Record only the actual selected issued source bytes under their pinned registry root and revision."""
@@ -212,7 +212,7 @@ def verify_bootstrap_edge(parent: LockLoaf, edge: LockDependency, installed: Boo
     return Ok(None)
 
 
-def issued_source_resolution(lock: OvenLock) -> Result[str, str]:
+pub def issued_source_resolution(lock: OvenLock) -> Result[str, str]:
     """Project only the verified issued archive demands into the registry fetcher's existing document shape."""
     rows = [
         JsonValue.object(

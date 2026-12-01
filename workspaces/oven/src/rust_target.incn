@@ -9,11 +9,30 @@ from observation import observe
 from retained_reading_records import ReadingKind
 from retained_readings import recall, retain
 from rust_activation import CfgSnapshot, TargetConfiguration
+from target_selection import build_host, cross_target, toolchain_host
 
 
 pub def target_configuration(rustc: str) -> Result[TargetConfiguration, str]:
-    """The host target and its complete `cfg`, as the pinned rustc prints them."""
-    triple = host_triple(rustc)?
+    """
+    The selected target and its complete `cfg`, as the pinned rustc prints them. A cross build carries the build
+    host's beside it, for its host-domain units.
+    """
+    mut host_name = host_triple(rustc)?
+    if toolchain_host() != build_host():
+        host_name = toolchain_host()
+    host = triple_configuration(rustc, host_name)?
+    target = cross_target()
+    if target == "":
+        return Ok(host)
+    standard = Path(compiler_sysroot(rustc)?).joinpath("lib").joinpath("rustlib").joinpath(target).joinpath("lib")
+    if not standard.is_dir():
+        return Err(f"the pinned Rust release has no standard library for {target}: run `rustup target add {target}`")
+    selected = triple_configuration(rustc, target)?
+    return Ok(TargetConfiguration(triple=selected.triple, cfg=selected.cfg, host_triple=host.triple, host_cfg=host.cfg))
+
+
+def triple_configuration(rustc: str, triple: str) -> Result[TargetConfiguration, str]:
+    """One triple's complete `cfg`, as the pinned rustc prints it for that target."""
     printed = probed(rustc, ["--print", "cfg", "--target", triple])?
     mut flags: list[str] = []
     mut values: Dict[str, list[str]] = {}

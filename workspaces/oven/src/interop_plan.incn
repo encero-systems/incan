@@ -10,7 +10,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from c_facet import configuration_names, resolve_configuration
-from c_interop import CArtifactKind, CInteropTarget, host_triple, linked_artifacts
+from c_interop import CArtifactKind, CInteropTarget, target_triple, linked_artifacts
 from c_interop_requirements import CCapabilityRequirement, CPlatformKind
 from files import json_text, read
 from json_fields import required_items, required_text, string_value
@@ -29,7 +29,7 @@ pub model PlanOptions:
 
 pub def plan_options(arguments: list[str]) -> Result[PlanOptions, str]:
     """Read `--target TRIPLE`, `--format text|json` and one optional path."""
-    mut options = PlanOptions(target=host_triple())
+    mut options = PlanOptions(target=target_triple())
     mut index = 0
     mut path_given = false
     while index < len(arguments):
