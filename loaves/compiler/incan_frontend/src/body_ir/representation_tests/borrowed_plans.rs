@@ -425,10 +425,10 @@ fn borrowed_text_concatenates_into_owned_text() -> Result<(), Box<dyn std::error
 }
 
 /// A read-only list parameter, inferred or `Borrowed`, is lent as a slice of its caller's list. Length, indexing, a
-/// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, and lending the
-/// slice on to another slice input read it in place; returning, storing or cloning it copies its elements. A caller
-/// lends an owned list, a list field and a stored list element through their slice views. A `mut` list and a byte
-/// string keep their vector reference.
+/// field of an element, iteration and comprehension, membership, `count` and `index`, equality, `join`, slicing (which
+/// copies only the selected elements, also in a loop) and lending the slice on to another slice input read it in place;
+/// returning, storing or cloning it copies its elements. A caller lends an owned list, a list field and a stored list
+/// element through their slice views. A `mut` list and a byte string keep their vector reference.
 #[test]
 fn read_only_list_inputs_lend_slices() -> Result<(), Box<dyn std::error::Error>> {
     let source = r#"
@@ -474,6 +474,14 @@ def peek(values: Borrowed[list[int]]) -> int:
 def forward(values: list[int]) -> int:
     return size(values) + peek(values)
 
+def windows(values: list[int], width: int) -> int:
+    mut total = 0
+    mut start = 0
+    while start < len(values):
+        total += len(values[start:start + width])
+        start += width
+    return total
+
 def keep(values: list[int]) -> list[int]:
     return values
 
@@ -495,7 +503,7 @@ def measure(data: bytes) -> int:
 "#;
     let plans = planned(source)?;
     let in_place = [
-        "size", "at", "first_x", "total", "doubled", "has", "counted", "same", "joined", "peek", "forward",
+        "size", "at", "first_x", "total", "doubled", "has", "counted", "same", "joined", "peek", "forward", "windows",
     ];
     for name in in_place {
         let plan = function(&plans, name)?;
@@ -506,6 +514,10 @@ def measure(data: bytes) -> int:
         );
     }
     assert!(!function(&plans, "forward")?.contains("AsRef"));
+    // Each slice reads the lent view where it lies; copying the whole input per slice made a loop of slices quadratic.
+    let windows = function(&plans, "windows")?;
+    assert!(windows.contains("slice_list"), "{windows}");
+    assert!(!windows.contains("clone_list"), "{windows}");
     for name in ["keep", "copied", "packed"] {
         let plan = function(&plans, name)?;
         assert!(

@@ -125,9 +125,10 @@ pub fn sorted_float(values: &Vec<f64>) -> Vec<f64> {
     owned
 }
 
-/// Copy a slice with the legacy bounds, steps and errors, retaining omitted endpoints.
+/// Copy the selected elements of a list's slice view with the legacy bounds, steps and errors, retaining omitted
+/// endpoints. Only the selected elements are copied, so a lent slice is sliced where it lies.
 pub fn slice_list<T: Clone>(
-    values: &Vec<T>,
+    values: &[T],
     has_start: bool,
     start: i64,
     has_end: bool,
