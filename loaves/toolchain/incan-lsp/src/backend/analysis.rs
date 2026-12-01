@@ -1,13 +1,13 @@
 //! Versioned document diagnostics and the document's checked facts come from one editor overlay answer: the engine
-//! checks the buffer and answers its diagnostics with its editor document. Navigation still reads the live graph of a
-//! local pass.
+//! checks the buffer and answers its diagnostics with its editor document. The editor parses the buffer itself, with
+//! the vocabulary and DSL surfaces that document names, for the syntax its outline, hover and completion walk.
 
 use super::{
     Arc, BTreeMap, CheckedIdentitySnapshot, DocumentState, EditorDocument, EditorLoaves, HashMap, IncanLanguageServer,
-    Path, PathBuf, Program, Url, ValueTypeFact, ValueTypeKind, engine_overlay, lsp_root_error_diagnostic,
+    ParseContext, Path, PathBuf, Program, Url, ValueTypeFact, ValueTypeKind, engine_overlay, lexer,
+    lsp_root_error_diagnostic, parser,
 };
 
-use incan_driver::modules::{collect_document_modules, entry_module_segments};
 use incan_driver::unit::UnitDescription;
 use incan_syntax::editor_document::ValueKind;
 
@@ -23,10 +23,6 @@ impl IncanLanguageServer {
             .write()
             .await
             .insert(uri.clone(), source.to_owned());
-        {
-            let mut documents = self.documents.write().await;
-            super::graph_navigation::invalidate(uri, &mut documents);
-        }
         if debounce {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             if !self
@@ -41,7 +37,14 @@ impl IncanLanguageServer {
         }
         let open_sources = self.open_sources(uri, source).await;
         let analysis_uri = uri.clone();
-        let sessions = Arc::clone(&self.analysis_sessions);
+        // A check that never reaches the document's checker answers no document; the last one's parse context stands.
+        let previous_context = self
+            .documents
+            .read()
+            .await
+            .get(uri)
+            .map(|document| document.parse_context.clone())
+            .unwrap_or_default();
         let loaf_indexes = Arc::clone(&self.loaf_indexes);
         let profile = Arc::clone(&self.profile);
         let source = source.to_owned();
@@ -63,19 +66,20 @@ impl IncanLanguageServer {
                 let loaves = document
                     .as_ref()
                     .and_then(|document| loaf_index(&loaf_indexes, &path, &profile, &document.loaves_digest));
-                // Navigation is ready before the matching diagnostic version is published.
-                let state = navigation(&path, &source, version, &open_sources, &sessions, &profile).map(
-                    |(ast, graph_navigation)| {
-                        let facts = DocumentFacts {
-                            source,
-                            ast,
-                            version,
-                            analysis_ticket,
-                            graph_navigation,
-                        };
-                        facts.state(document, loaves)
-                    },
-                );
+                let parse_context = document
+                    .as_ref()
+                    .map(|document| document.parse_context.clone())
+                    .unwrap_or(previous_context);
+                let state = authored_program(&path, &source, &parse_context).map(|ast| {
+                    let facts = DocumentFacts {
+                        source,
+                        ast,
+                        version,
+                        analysis_ticket,
+                        parse_context,
+                    };
+                    facts.state(document, loaves)
+                });
                 (diagnostics, state)
             }
             Err(()) => (
@@ -135,32 +139,34 @@ impl IncanLanguageServer {
     }
 }
 
-/// What one analysis produced besides the engine's answer: the buffer, its authored program and its live graph.
+/// What one analysis produced besides the engine's answer: the buffer, its authored program and the parse context it
+/// was parsed with.
 struct DocumentFacts {
     source: String,
     ast: Program,
     version: i32,
     analysis_ticket: Arc<()>,
-    graph_navigation: Option<super::graph_navigation::GraphSnapshot>,
+    parse_context: ParseContext,
 }
 
 impl DocumentFacts {
     /// The document's state: its checked facts from the engine's document, or none when the check never reached the
     /// document's checker (a preparation stop, or a toolchain that answers no document).
     fn state(self, document: Option<EditorDocument>, loaves: Option<Arc<EditorLoaves>>) -> DocumentState {
+        let library_imported_dsl_surfaces = self.parse_context.dsl_surfaces.clone().into_iter().collect();
         let mut state = DocumentState {
             source: self.source,
             ast: Some(self.ast),
             version: self.version,
             analysis_ticket: self.analysis_ticket,
-            graph_navigation: self.graph_navigation,
             checked_identities: CheckedIdentitySnapshot::default(),
             const_types: HashMap::new(),
             value_types: Vec::new(),
             rust_origin_symbols: Vec::new(),
             rusttype_info: HashMap::new(),
             previews: Vec::new(),
-            library_imported_dsl_surfaces: HashMap::new(),
+            parse_context: self.parse_context,
+            library_imported_dsl_surfaces,
             loaves,
             active_features: Default::default(),
         };
@@ -192,7 +198,6 @@ impl DocumentFacts {
         state.rust_origin_symbols = document.rust_symbols;
         state.rusttype_info = document.rusttypes.into_iter().collect();
         state.previews = document.previews;
-        state.library_imported_dsl_surfaces = document.parse_context.dsl_surfaces.into_iter().collect();
         state.active_features = document.active_features.into_iter().collect();
         state
     }
@@ -213,39 +218,29 @@ fn loaf_index(
     (loaves.digest == digest).then_some(loaves)
 }
 
-/// The authored program, inactive feature declarations included, and the live graph navigation reads; None when the
-/// unit cannot be described or the source does not parse. The engine's answer carries the diagnostics.
-fn navigation(
-    path: &Path,
-    source: &str,
-    version: i32,
-    open_sources: &HashMap<PathBuf, String>,
-    sessions: &std::sync::Mutex<super::analysis_cache::Sessions>,
-    profile: &str,
-) -> Option<(Program, Option<super::graph_navigation::GraphSnapshot>)> {
-    trace_graph("describe unit");
-    let unit = unit_description(path, profile).ok()?;
-    let session = sessions.lock().ok()?.session(&unit).ok()?;
-    let ast = session.parse_source_unprojected(path, source, false).ok()?;
-    let segments = entry_module_segments(&session.source_root, path);
-    let Ok(modules) = collect_document_modules(path.to_path_buf(), &session, segments, open_sources) else {
-        return Some((ast, None));
-    };
-    trace_graph("check collected modules");
-    let analysis = session.analyze_unit(&modules, None, &mut |_, _| {});
-    trace_graph("project live graph");
-    let graph = super::graph_navigation::GraphSnapshot::from_analysis(&session, &modules, analysis.as_ref(), version);
-    trace_graph("live graph ready");
-    Some((ast, graph.ok()))
-}
-
-/// Trace editor analysis boundaries only when explicitly requested, keeping normal protocol diagnostics quiet.
-fn trace_graph(phase: &str) {
-    if incan_frontend::trace_flags::enabled(incan_frontend::trace_flags::Category::LspGraph) {
-        incan_frontend::trace_flags::emit(
-            incan_frontend::trace_flags::Category::LspGraph,
-            &format!("LSP graph: {phase}"),
-        );
+/// The authored program, inactive feature declarations and vocabulary blocks as written, parsed with the vocabulary
+/// and DSL surfaces the program's Loaves register; None when the buffer does not parse. The engine's answer carries
+/// the diagnostics.
+fn authored_program(path: &Path, source: &str, context: &ParseContext) -> Option<Program> {
+    let vocab: parser::ImportedLibraryVocab = context.vocab.clone().into_iter().collect();
+    let surfaces: parser::ImportedLibraryDslSurfaces = context.dsl_surfaces.clone().into_iter().collect();
+    let module_path = path.to_string_lossy();
+    match lexer::lex(source) {
+        Ok(tokens) => {
+            parser::parse_with_source(&tokens, Some(&module_path), Some(&vocab), Some(&surfaces), source).ok()
+        }
+        Err(_) => {
+            let (tokens, lex_errors) = lexer::lex_tolerant(source);
+            parser::parse_with_source_and_lex_errors(
+                &tokens,
+                Some(&module_path),
+                Some(&vocab),
+                Some(&surfaces),
+                source,
+                lex_errors,
+            )
+            .ok()
+        }
     }
 }
 
