@@ -28,10 +28,10 @@ from engine_protocol_fixtures import detail, json_text_is
 from store_path_conversion import snapshot
 from json_fields import required_text
 from pub::incan_platform.error_text import io_result, store_result
-from pub::incan_platform.probes import process_table, process_tree_usage
+from pub::incan_platform.probes import process_tree_usage
 
-# How long an idle settlement is watched after a build, and the CPU it may use meanwhile: a settlement that polled its
-# stream every 2 ms used about 4 ms each second.
+# How long an idle engine is watched after a build, and the CPU it and its residents may use meanwhile: a resident that
+# polled every 2 ms used about 4 ms each second.
 const IDLE_SECONDS: u64 = 2
 const IDLE_CPU_NS: int = 2_000_000
 
@@ -98,8 +98,8 @@ pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Resul
     """
     A resident starts in its home's owners directory, not in its starter's: the engine a project build starts, and the
     compiler workers a direct run starts, from a directory that is then deleted still serve the next build from
-    elsewhere. Each worker's starter records in the home where it listens. Between builds, the engine's settlement
-    waits for its next command without using CPU.
+    elsewhere. Each worker's starter records in the home where it listens. Between builds, the engine, its settlement
+    and their compiler workers wait for their next request without using CPU.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -115,7 +115,7 @@ pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Resul
     body = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
     io_result(later.write_text(body, "utf-8", "strict", None))?
     served = run_client_project(binary, later, store, None)
-    idle = settlement_cpu_while_idle(binary, store)
+    idle = residents_cpu_while_idle(binary, store)
     stopped = stop_example_engine(binary, store)
     started?
     served?
@@ -147,11 +147,11 @@ def recorded_live_worker(owners: Path) -> Result[bool, str]:
     return Ok(false)
 
 
-def settlement_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
+def residents_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
     """
-    Require the settlements of the engine serving `store` to use less than 2 ms of their own CPU over the 2 s after its
-    last build: an idle settlement waits blocked in its read, where one that polls its stream every few milliseconds
-    uses several. Their compiler workers keep their own idle lifecycle and are not counted.
+    Require the engine serving `store`, its settlements and their compiler workers to use less than 2 ms of CPU over
+    the 2 s after its last build: each waits for its next request without polling, where one that polled every few
+    milliseconds used several.
     """
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
@@ -161,28 +161,11 @@ def settlement_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
     engine = match peer?.pid:
         Some(pid) => pid
         None => return Err("the engine's socket names no process")
-    settlements = [process.pid for process in process_table()? if process.parent == engine]
-    assert len(settlements) > 0, "the engine serving the build has no settlement"
-    before = settlements_cpu(settlements)?
+    before = process_tree_usage(engine)?.cpu_ns
     sleep(Duration.from_secs(IDLE_SECONDS))
-    used = settlements_cpu(settlements)? - before
-    assert used < IDLE_CPU_NS, f"the idle settlements used {used} ns of CPU in {IDLE_SECONDS} s"
+    used = process_tree_usage(engine)?.cpu_ns - before
+    assert used < IDLE_CPU_NS, f"the idle engine and its residents used {used} ns of CPU in {IDLE_SECONDS} s"
     return Ok(None)
-
-
-def settlements_cpu(settlements: list[int]) -> Result[int, str]:
-    """
-    The CPU time the settlements themselves have used so far, in nanoseconds: each one's process tree, less the trees
-    of its compiler workers, read first so that their later use is not taken for the settlement's.
-    """
-    mut total = 0
-    for settlement in settlements:
-        workers = [process.pid for process in process_table()? if process.parent == settlement]
-        mut used = 0
-        for worker in workers:
-            used -= process_tree_usage(worker)?.cpu_ns
-        total += used + process_tree_usage(settlement)?.cpu_ns
-    return Ok(total)
 
 
 def run_direct(binary: str, source: Path, directory: Path) -> Result[None, str]:

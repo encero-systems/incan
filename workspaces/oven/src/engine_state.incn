@@ -120,7 +120,7 @@ pub class ServiceState:
         self.pins = [item for item in self.pins if item != lease]
         return Ok(None)
 
-    def busy(self) -> bool:
+    pub def busy(self) -> bool:
         """Whether a client, worker, effect, request or pinned reader prevents idle retirement."""
         return self.clients > 0 or self.workers > 0 or self.effects > 0 or len(self.pins) > 0 or len(self.interests) > 0
 

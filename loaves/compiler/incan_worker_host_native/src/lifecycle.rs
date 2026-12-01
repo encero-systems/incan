@@ -137,6 +137,19 @@ impl Lifecycle {
         elapsed_millis(self.last_activity) >= self.bounds.idle_millis
     }
 
+    /// Milliseconds until the next idle boundary still ahead: the end of the ordinary idle period, then of the
+    /// retained-work one; 0 once both have passed.
+    pub fn until_idle(&self) -> i64 {
+        let ordinary = self.bounds.idle_millis - elapsed_millis(self.last_activity);
+        if ordinary > 0 {
+            return ordinary;
+        }
+        match self.last_retained_activity {
+            Some(last) => (self.bounds.retained_idle_millis - elapsed_millis(last)).max(0),
+            None => 0,
+        }
+    }
+
     /// Retire once both the ordinary idle period and any retained-work idle period have elapsed.
     pub fn idle(&self) -> bool {
         if !self.past_ordinary_idle() {

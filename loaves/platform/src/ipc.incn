@@ -13,6 +13,7 @@ from rust::std::os::unix::net import UnixListener, UnixStream
 from rust::std::sync import Arc, Mutex
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
+from rust::incan_platform_clock import wait_readable
 
 pub const MAX_FRAME: int = 16777216
 const HEADER_DIGITS: int = 8
@@ -279,11 +280,28 @@ pub class Listener:
                     return Ok(None)
                 return Err(f"cannot accept: {error}")
 
+    pub def descriptor(self) -> int:
+        """
+        The OS descriptor number of this listener, for a wait that only observes it; ownership stays with the listener.
+        """
+        match self.socket.lock():
+            Err(_) => return -1
+            Ok(held) => return int(held.as_raw_fd())
+
     pub def stop_blocking(mut self, path: str) -> Result[None, str]:
         """Make `accept` return at once when no client waits, which `poll` relies on."""
         match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.set_nonblocking(true):
             Ok(_) => return Ok(None)
             Err(error) => return Err(f"cannot poll {path}: {error}")
+
+
+pub def wait_for_reads(descriptors: list[int], milliseconds: int) -> Result[bool, str]:
+    """
+    Wait until one of the sockets `descriptors` names has a byte, a hang-up or an error waiting, or `milliseconds` pass;
+    whether one did. A negative bound waits without one, and a closed connection's descriptor, -1, is ignored. A
+    process that only answers its sockets waits here instead of polling them, so it uses no CPU while nothing arrives.
+    """
+    return wait_readable(descriptors, milliseconds).map_err((error) => f"cannot wait for sockets: {error}")
 
 
 pub def listen(path: str, blocking: bool) -> Result[Listener, str]:
