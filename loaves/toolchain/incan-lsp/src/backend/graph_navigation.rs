@@ -233,8 +233,7 @@ pub(super) fn prepare(
     if super::embedded_dsl_ownership_at_offset(ast, offset).is_some() {
         return None;
     }
-    let occurrence =
-        super::checked_identity_at_offset(uri, ast, &document.source, &document.checked_identities, offset)?;
+    let occurrence = super::checked_identity_at_offset(&document.source, &document.checked_identities, offset)?;
     Some(vec![graph.item(graph.declaration_for(&occurrence.identity)?)?])
 }
 

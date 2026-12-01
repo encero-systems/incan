@@ -1,20 +1,15 @@
-//! Versioned document diagnostics come from the editor overlay. Navigation retains its existing checked state.
+//! Versioned document diagnostics and the document's checked facts come from one editor overlay answer: the engine
+//! checks the buffer and answers its diagnostics with its editor document. Navigation still reads the live graph of a
+//! local pass.
 
 use super::{
-    ApiMetadataPreview, Arc, BTreeSet, CBindingPreview, CheckedApiMetadata, CheckedIdentitySnapshot,
-    CompilationSession, CompileError, Declaration, Diagnostic, DiagnosticPhase, DocumentState, FrontendSymbolKind,
-    HashMap, IncanLanguageServer, LoafIndex, ParsedModule, Path, PathBuf, Program, RegistryPreview,
-    RelatedDeclarationSource, RelatedDeclarationSources, ResolvedType, RustOriginSymbol, SymbolOrigin, TypeCheckInfo,
-    TypeInfo, Url, ValueTypeFact, api_metadata_previews, c_binding_previews, collect_checked_api_metadata,
-    collect_rust_origin_symbols, compile_error_to_diagnostic_with_phase,
-    compile_error_to_diagnostic_with_phase_and_sources, compile_error_to_diagnostic_with_rust_context, engine_overlay,
-    fs, lsp_root_error_diagnostic, phase_for_typecheck_span, registry_previews, trust_entries_from_stop, typechecker,
-    validate_checked_api_docstrings, value_type_kind,
+    Arc, BTreeMap, CheckedIdentitySnapshot, DocumentState, EditorDocument, EditorLoaves, HashMap, IncanLanguageServer,
+    Path, PathBuf, Program, Url, ValueTypeFact, ValueTypeKind, engine_overlay, lsp_root_error_diagnostic,
 };
 
-use incan_driver::diagnostics::CliDiagnostic;
 use incan_driver::modules::{collect_document_modules, entry_module_segments};
 use incan_driver::unit::UnitDescription;
+use incan_syntax::editor_document::ValueKind;
 
 impl IncanLanguageServer {
     /// Analyze a document off the async workers and publish only while this request is still the latest one.
@@ -47,25 +42,39 @@ impl IncanLanguageServer {
         let open_sources = self.open_sources(uri, source).await;
         let analysis_uri = uri.clone();
         let sessions = Arc::clone(&self.analysis_sessions);
+        let loaf_indexes = Arc::clone(&self.loaf_indexes);
         let profile = Arc::clone(&self.profile);
         let source = source.to_owned();
         let analysis_ticket = Arc::clone(&ticket);
         let result = tokio::task::spawn_blocking(move || match analysis_uri.to_file_path() {
             Ok(path) => {
                 let path = path.canonicalize().unwrap_or(path);
-                let diagnostics =
-                    engine_overlay::diagnostics(&path, &analysis_uri, &source, version, &profile, &open_sources)
-                        .unwrap_or_else(|reason| vec![lsp_root_error_diagnostic(reason)]);
-                // Keep existing navigation ready before publishing the matching diagnostic version.
-                let (_, state) = analyze(
-                    &analysis_uri,
+                let (diagnostics, document) = match engine_overlay::diagnostics(
                     &path,
+                    &analysis_uri,
                     &source,
                     version,
-                    analysis_ticket,
-                    &open_sources,
-                    &sessions,
                     &profile,
+                    &open_sources,
+                ) {
+                    Ok(answer) => (answer.diagnostics, answer.document),
+                    Err(reason) => (vec![lsp_root_error_diagnostic(reason)], None),
+                };
+                let loaves = document
+                    .as_ref()
+                    .and_then(|document| loaf_index(&loaf_indexes, &path, &profile, &document.loaves_digest));
+                // Navigation is ready before the matching diagnostic version is published.
+                let state = navigation(&path, &source, version, &open_sources, &sessions, &profile).map(
+                    |(ast, graph_navigation)| {
+                        let facts = DocumentFacts {
+                            source,
+                            ast,
+                            version,
+                            analysis_ticket,
+                            graph_navigation,
+                        };
+                        facts.state(document, loaves)
+                    },
                 );
                 (diagnostics, state)
             }
@@ -126,218 +135,108 @@ impl IncanLanguageServer {
     }
 }
 
-/// What the editor reads from the document module's checker.
+/// What one analysis produced besides the engine's answer: the buffer, its authored program and its live graph.
 struct DocumentFacts {
-    type_info: TypeCheckInfo,
-    api_metadata: CheckedApiMetadata,
-    registry_previews: Vec<RegistryPreview>,
-    c_binding_previews: Vec<CBindingPreview>,
-    rust_origin_symbols: Vec<RustOriginSymbol>,
-    const_types: HashMap<String, String>,
-    value_types: Vec<ValueTypeFact>,
-    rusttype_info: HashMap<String, String>,
-    warnings: Vec<CompileError>,
+    source: String,
+    ast: Program,
+    version: i32,
+    analysis_ticket: Arc<()>,
+    graph_navigation: Option<super::graph_navigation::GraphSnapshot>,
 }
 
 impl DocumentFacts {
-    /// Read the document's facts from its checker, whether or not it checked cleanly.
-    fn read(module: &ParsedModule, checker: &typechecker::TypeChecker) -> Self {
-        let mut const_types = HashMap::new();
-        let mut value_types = Vec::new();
-        for symbol in checker.symbols.all_symbols() {
-            let ty = match &symbol.kind {
-                FrontendSymbolKind::Variable(info) => &info.ty,
-                FrontendSymbolKind::Static(info) => &info.ty,
-                _ => continue,
-            };
-            value_types.push(ValueTypeFact {
-                name: symbol.name.clone(),
-                span: symbol.span,
-                kind: value_type_kind(ty),
-            });
-        }
-        let mut rusttype_info = HashMap::new();
-        for declaration in &module.ast.declarations {
-            let symbol = |name: &str| checker.symbols.lookup(name).and_then(|id| checker.symbols.get(id));
-            match &declaration.node {
-                Declaration::Const(konst) => {
-                    if let Some(symbol) = symbol(&konst.name)
-                        && let FrontendSymbolKind::Variable(variable) = &symbol.kind
-                    {
-                        const_types.insert(konst.name.clone(), variable.ty.to_string());
-                    }
-                }
-                Declaration::Static(static_decl) => {
-                    if let Some(symbol) = symbol(&static_decl.name)
-                        && let FrontendSymbolKind::Static(info) = &symbol.kind
-                    {
-                        const_types.insert(static_decl.name.clone(), info.ty.to_string());
-                    }
-                }
-                Declaration::Newtype(newtype) if newtype.is_rusttype => {
-                    if let Some(symbol) = symbol(&newtype.name)
-                        && let FrontendSymbolKind::Type(TypeInfo::Newtype(info)) = &symbol.kind
-                        && let ResolvedType::RustPath(path) = &info.underlying
-                    {
-                        rusttype_info.insert(newtype.name.clone(), path.clone());
-                    }
-                }
-                _ => {}
-            }
-        }
-        Self {
-            type_info: checker.type_info().clone(),
-            api_metadata: collect_checked_api_metadata(&module.ast, checker, module.path_segments.clone()),
-            registry_previews: registry_previews(&checker.type_info().registry),
-            c_binding_previews: c_binding_previews(&checker.type_info().c_abi, &module.path_segments),
-            rust_origin_symbols: collect_rust_origin_symbols(checker),
-            const_types,
-            value_types,
-            rusttype_info,
-            warnings: checker.warnings().to_vec(),
-        }
+    /// The document's state: its checked facts from the engine's document, or none when the check never reached the
+    /// document's checker (a preparation stop, or a toolchain that answers no document).
+    fn state(self, document: Option<EditorDocument>, loaves: Option<Arc<EditorLoaves>>) -> DocumentState {
+        let mut state = DocumentState {
+            source: self.source,
+            ast: Some(self.ast),
+            version: self.version,
+            analysis_ticket: self.analysis_ticket,
+            graph_navigation: self.graph_navigation,
+            checked_identities: CheckedIdentitySnapshot::default(),
+            const_types: HashMap::new(),
+            value_types: Vec::new(),
+            rust_origin_symbols: Vec::new(),
+            rusttype_info: HashMap::new(),
+            previews: Vec::new(),
+            library_imported_dsl_surfaces: HashMap::new(),
+            loaves,
+            active_features: Default::default(),
+        };
+        let Some(document) = document else {
+            return state;
+        };
+        state.checked_identities = CheckedIdentitySnapshot {
+            occurrences: document.occurrences,
+            rust_calls: document.rust_calls,
+            declaration_sources: document
+                .sources
+                .into_iter()
+                .map(|source| (source.origin, PathBuf::from(source.path)))
+                .collect::<BTreeMap<_, _>>(),
+        };
+        state.const_types = document.consts.into_iter().collect();
+        state.value_types = document
+            .values
+            .into_iter()
+            .map(|value| ValueTypeFact {
+                name: value.name,
+                span: value.span,
+                kind: match value.kind {
+                    ValueKind::OrdinalMap => ValueTypeKind::OrdinalMap,
+                    ValueKind::Other => ValueTypeKind::Other,
+                },
+            })
+            .collect();
+        state.rust_origin_symbols = document.rust_symbols;
+        state.rusttype_info = document.rusttypes.into_iter().collect();
+        state.previews = document.previews;
+        state.library_imported_dsl_surfaces = document.parse_context.dsl_surfaces.into_iter().collect();
+        state.active_features = document.active_features.into_iter().collect();
+        state
     }
 }
 
-/// Analyze `path` with `source` as its text: the document's diagnostics, and its state once it parses.
-fn analyze(
-    uri: &Url,
+/// The Loaf index a document's digest names, asked of Oven once per digest.
+fn loaf_index(
+    cache: &std::sync::Mutex<HashMap<String, Arc<EditorLoaves>>>,
+    path: &Path,
+    profile: &str,
+    digest: &str,
+) -> Option<Arc<EditorLoaves>> {
+    if let Some(known) = cache.lock().ok()?.get(digest) {
+        return Some(Arc::clone(known));
+    }
+    let loaves = Arc::new(engine_overlay::loaf_index(path, profile).ok()?);
+    cache.lock().ok()?.insert(loaves.digest.clone(), Arc::clone(&loaves));
+    (loaves.digest == digest).then_some(loaves)
+}
+
+/// The authored program, inactive feature declarations included, and the live graph navigation reads; None when the
+/// unit cannot be described or the source does not parse. The engine's answer carries the diagnostics.
+fn navigation(
     path: &Path,
     source: &str,
     version: i32,
-    analysis_ticket: Arc<()>,
     open_sources: &HashMap<PathBuf, String>,
     sessions: &std::sync::Mutex<super::analysis_cache::Sessions>,
     profile: &str,
-) -> (Vec<Diagnostic>, Option<DocumentState>) {
-    let mut diagnostics = Vec::new();
+) -> Option<(Program, Option<super::graph_navigation::GraphSnapshot>)> {
     trace_graph("describe unit");
-    let session = match unit_description(path, profile).and_then(|unit| {
-        sessions
-            .lock()
-            .map_err(|_| incan_driver::error::CliError::failure("analysis session cache lock is poisoned"))?
-            .session(&unit)
-    }) {
-        Ok(session) => session,
-        Err(error) => return (vec![lsp_root_error_diagnostic(error.to_string())], None),
-    };
-
-    // ---- The authored program, inactive feature declarations included: what navigation walks ----
-    let Some(source_ast) = parse_navigation_source(&session, path, source, uri, &mut diagnostics) else {
-        return (diagnostics, None);
-    };
-
-    // ---- One collection and one checking pass, as `incan check` runs them ----
+    let unit = unit_description(path, profile).ok()?;
+    let session = sessions.lock().ok()?.session(&unit).ok()?;
+    let ast = session.parse_source_unprojected(path, source, false).ok()?;
     let segments = entry_module_segments(&session.source_root, path);
-    let modules = match collect_document_modules(path.to_path_buf(), &session, segments.clone(), open_sources) {
-        Ok(modules) => modules,
-        Err(failure) => {
-            push_failures(
-                &mut diagnostics,
-                uri,
-                path,
-                source,
-                &failure.diagnostics,
-                &[],
-                &RelatedDeclarationSources::new(),
-            );
-            return (diagnostics, None);
-        }
+    let Ok(modules) = collect_document_modules(path.to_path_buf(), &session, segments, open_sources) else {
+        return Some((ast, None));
     };
-    let mut facts = None;
     trace_graph("check collected modules");
-    let analysis = session.analyze_unit(&modules, None, &mut |module, checker| {
-        if module.file_path == path {
-            facts = Some(DocumentFacts::read(module, checker));
-        }
-    });
-    trace_graph("checking completed");
-    let (Some(facts), Some(document)) = (facts, modules.iter().find(|module| module.file_path == path)) else {
-        return (diagnostics, None);
-    };
-    let mut related = related_declaration_sources(uri, source, &segments, &modules, path);
-    extend_package_declaration_sources(&mut related, session.loaves(), session.unit());
-
-    // ---- Diagnostics: the document's own, and a note per imported module with errors ----
-    let failures = analysis
-        .as_ref()
-        .err()
-        .map(|failure| failure.diagnostics.as_slice())
-        .unwrap_or_default();
-    push_failures(
-        &mut diagnostics,
-        uri,
-        path,
-        source,
-        failures,
-        &facts.rust_origin_symbols,
-        &related,
-    );
-    let checked = !failures.iter().any(|failure| Path::new(&failure.file_path) == path);
-    let api_metadata_previews = document_previews(&facts, document, uri, source, &related, checked, &mut diagnostics);
-
+    let analysis = session.analyze_unit(&modules, None, &mut |_, _| {});
     trace_graph("project live graph");
-    let graph_navigation =
-        match super::graph_navigation::GraphSnapshot::from_analysis(&session, &modules, analysis.as_ref(), version) {
-            Ok(graph) => Some(graph),
-            Err(error) => {
-                diagnostics.push(lsp_root_error_diagnostic(format!("graph projection failed: {error}")));
-                None
-            }
-        };
+    let graph = super::graph_navigation::GraphSnapshot::from_analysis(&session, &modules, analysis.as_ref(), version);
     trace_graph("live graph ready");
-    let state = DocumentState {
-        source: source.to_string(),
-        ast: Some(source_ast),
-        version,
-        analysis_ticket,
-        graph_navigation,
-        checked_identities: CheckedIdentitySnapshot {
-            type_info: facts.type_info,
-            declaration_sources: related,
-        },
-        const_types: facts.const_types,
-        value_types: facts.value_types,
-        rust_origin_symbols: facts.rust_origin_symbols,
-        rusttype_info: facts.rusttype_info,
-        api_metadata_previews,
-        registry_previews: if checked { facts.registry_previews } else { Vec::new() },
-        c_binding_previews: if checked { facts.c_binding_previews } else { Vec::new() },
-        library_imported_dsl_surfaces: session.library_imported_dsl_surfaces.clone(),
-        loaves: Arc::clone(session.loaves()),
-        active_features: session.active_features.clone(),
-        trust_entries: trust_entries_from_stop(&session.unit().trust_stop),
-    };
-    (diagnostics, Some(state))
-}
-
-/// Parse the authored navigation tree once, including inactive declarations. Preserve parse warnings or failures in
-/// their existing order before the separate collected-module checking pass; failures publish no document state.
-fn parse_navigation_source(
-    session: &CompilationSession,
-    path: &Path,
-    source: &str,
-    uri: &Url,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Option<Program> {
-    match session.parse_source_unprojected(path, source, false) {
-        Ok(ast) => {
-            diagnostics.extend(
-                ast.warnings.iter().map(|warning| {
-                    compile_error_to_diagnostic_with_phase(warning, source, uri, DiagnosticPhase::Parse)
-                }),
-            );
-            Some(ast)
-        }
-        Err(errors) => {
-            diagnostics.extend(
-                errors
-                    .iter()
-                    .map(|error| compile_error_to_diagnostic_with_phase(error, source, uri, DiagnosticPhase::Parse)),
-            );
-            None
-        }
-    }
+    Some((ast, graph.ok()))
 }
 
 /// Trace editor analysis boundaries only when explicitly requested, keeping normal protocol diagnostics quiet.
@@ -348,166 +247,6 @@ fn trace_graph(phase: &str) {
             &format!("LSP graph: {phase}"),
         );
     }
-}
-
-/// Render nonfatal checker warnings and validated API previews without promoting unchecked declarations.
-fn document_previews(
-    facts: &DocumentFacts,
-    document: &ParsedModule,
-    uri: &Url,
-    source: &str,
-    related: &RelatedDeclarationSources,
-    checked: bool,
-    diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<ApiMetadataPreview> {
-    for warning in &facts.warnings {
-        diagnostics.push(compile_error_to_diagnostic_with_rust_context(
-            warning,
-            source,
-            uri,
-            phase_for_typecheck_span(&document.ast, warning.span),
-            &facts.rust_origin_symbols,
-            related,
-        ));
-    }
-    if !checked {
-        return Vec::new();
-    }
-    for diagnostic in validate_checked_api_docstrings(std::slice::from_ref(&facts.api_metadata)) {
-        diagnostics.push(compile_error_to_diagnostic_with_phase_and_sources(
-            &diagnostic.error,
-            source,
-            uri,
-            DiagnosticPhase::Typecheck,
-            related,
-        ));
-    }
-    api_metadata_previews(&document.ast, &facts.api_metadata)
-}
-
-/// Report collection and checking failures: the document's own with their Rust context, and one note per other
-/// module that has errors, which its own analysis reports once it is opened.
-///
-/// Missing compile-time trust is informational editor state rather than a failed imported module. The imported
-/// document reports that state when opened, without turning every importer into an error.
-fn push_failures(
-    diagnostics: &mut Vec<Diagnostic>,
-    uri: &Url,
-    path: &Path,
-    source: &str,
-    failures: &[CliDiagnostic],
-    rust_origin_symbols: &[RustOriginSymbol],
-    related: &RelatedDeclarationSources,
-) {
-    let mut others = BTreeSet::new();
-    for failure in failures {
-        if Path::new(&failure.file_path) == path {
-            diagnostics.push(compile_error_to_diagnostic_with_rust_context(
-                &failure.error,
-                source,
-                uri,
-                failure.phase,
-                rust_origin_symbols,
-                related,
-            ));
-        } else if failure.error.stable_code() != Some("INCAN-T0134") {
-            others.insert(failure.file_path.clone());
-        }
-    }
-    for other in others {
-        diagnostics.push(lsp_root_error_diagnostic(format!(
-            "imported module {other} has errors; open it for details"
-        )));
-    }
-}
-
-/// The sources canonical declaration identities project into: the document's buffer and every collected module.
-fn related_declaration_sources(
-    uri: &Url,
-    source: &str,
-    segments: &[String],
-    modules: &[ParsedModule],
-    path: &Path,
-) -> RelatedDeclarationSources {
-    let mut sources = RelatedDeclarationSources::new();
-    sources.insert(
-        SymbolOrigin::Module(segments.to_vec()),
-        RelatedDeclarationSource {
-            uri: uri.clone(),
-            source: source.to_string(),
-        },
-    );
-    for module in modules.iter().filter(|module| module.file_path != path) {
-        let Ok(uri) = Url::from_file_path(&module.file_path) else {
-            continue;
-        };
-        sources.insert(
-            SymbolOrigin::Module(module.path_segments.clone()),
-            RelatedDeclarationSource {
-                uri,
-                source: module.source.clone(),
-            },
-        );
-    }
-    sources
-}
-
-/// Add the authored sources of the Loaves whose producer checkout is present beside their artifacts.
-///
-/// A Loaf's artifact directory is `<root>/target/incan/loaf/<profile>` (DD-0007). A Loaf without its sources adds
-/// nothing: a declaration span from its manifest is no offset into any file the editor could open.
-fn extend_package_declaration_sources(
-    sources: &mut RelatedDeclarationSources,
-    loaves: &LoafIndex,
-    unit: &UnitDescription,
-) {
-    for entry in loaves.entries() {
-        let Some(root) = unit
-            .loaves
-            .iter()
-            .find(|loaf| loaf.key == entry.key && loaf.name == entry.artifact.name)
-            .and_then(|loaf| loaf.source_root.as_deref())
-        else {
-            continue;
-        };
-        let manifest = &entry.artifact.manifest;
-        let Some(api) = manifest.contract_metadata.api.as_ref() else {
-            continue;
-        };
-        for module in &api.modules {
-            let Some(path) = package_source_path(root, &module.module_path) else {
-                continue;
-            };
-            let (Ok(source), Ok(uri)) = (fs::read_to_string(&path), Url::from_file_path(&path)) else {
-                continue;
-            };
-            sources.insert(
-                SymbolOrigin::Package {
-                    library: manifest.name.clone(),
-                    module_path: module.module_path.clone(),
-                },
-                RelatedDeclarationSource { uri, source },
-            );
-        }
-    }
-}
-
-/// The source file of a published module below Oven's explicit source root, when source is available.
-fn package_source_path(root: &Path, module_path: &[String]) -> Option<PathBuf> {
-    if module_path == ["main"] && root.join("lib.incn").is_file() {
-        return root.join("lib.incn").canonicalize().ok();
-    }
-    let joined = module_path
-        .iter()
-        .fold(root.to_path_buf(), |path, segment| path.join(segment));
-    [
-        joined.with_extension("incn"),
-        joined.join("mod.incn"),
-        joined.join("__init__.incn"),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-    .map(|path| path.canonicalize().unwrap_or(path))
 }
 
 /// The description of the unit that owns `path`, from Oven (`oven describe-unit PATH`), which is the only reader
