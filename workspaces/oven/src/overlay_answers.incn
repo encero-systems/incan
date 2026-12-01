@@ -1,0 +1,233 @@
+"""Answer editor overlay requests: diagnostics of a buffer checked in its program's editor view, a hover from the view's
+records, and a saved buffer's build."""
+
+from rust::std::io import Write, stdin, stdout
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.environ import get_optional
+from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
+from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.store import HOME_VIEW
+from bakery import bakery
+from engine_channel import Channel
+from engine_client import build_overlay, engine_channel, fork_project_view, project_view_name, submit_check, view_scope
+from engine_overlay import (
+    OverlayDiagnostic,
+    editor_view_name,
+    OverlayMirror,
+    mirror_into,
+    overlay_entry,
+    program_root,
+    report_diagnostics,
+)
+from files import json_text
+from home_views import selected_home_view
+from overlay_hover import overlay_hover
+from overlay_request import OverlayRequest, parse_served
+from store_path_conversion import snapshot
+
+# The schema of the document an overlay request answers with.
+const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/1"
+# The schema of the document an overlay hover answers with.
+const OVERLAY_HOVER_SCHEMA: str = "incan.overlay-hover/1"
+
+
+pub def execute_overlay(request: OverlayRequest) -> Result[str, str]:
+    """Answer one overlay request over a connection of its own."""
+    store = bakery()?
+    mut channel = engine_channel(store)?
+    mut mirror = OverlayMirror()
+    answer = answer_overlay(channel, store, request, mirror)
+    _ = channel.transport.close()
+    return answer
+
+
+pub def serve_overlays(profile: str) -> Result[i32, str]:
+    """
+    Answer overlay requests, one JSON line each on standard input, over one engine connection.
+
+    Each answer is one `incan.overlay-diagnostics/1` line. A request that fails is answered with its reason, and the
+    next request gets a new connection, because the old one may be what failed.
+    """
+    store = bakery()?
+    mut channel = engine_channel(store)?
+    input = stdin()
+    mut mirror = OverlayMirror()
+    while true:
+        mut incoming = RustString.new()
+        match input.read_line(incoming):
+            Ok(count) =>
+                if count == 0:
+                    _ = channel.transport.close()
+                    return Ok(0)
+            Err(error) => return Err(f"cannot read an overlay request: {error}")
+        line = str(incoming)
+        if line.strip() == "":
+            continue
+        mut answer = ""
+        match parse_served(line, profile):
+            Err(reason) => answer = failed_answer(-1, reason)?
+            Ok(request) =>
+                match answer_overlay(channel, store, request, mirror):
+                    Ok(document) => answer = document
+                    Err(reason) =>
+                        _ = channel.transport.close()
+                        channel = engine_channel(store)?
+                        answer = failed_answer(request.version, reason)?
+        println(answer)
+        match stdout().flush():
+            Ok(_) => pass
+            Err(error) => return Err(f"cannot flush an overlay answer: {error}")
+    return Ok(0)
+
+
+def answer_overlay(
+    mut channel: Channel,
+    store: Path,
+    request: OverlayRequest,
+    mut mirror: OverlayMirror,
+) -> Result[str, str]:
+    """
+    Answer one overlay request: the diagnostics of its source with its buffer in place of the file, as an
+    `incan.overlay-diagnostics/1` document carrying the editor's document version.
+
+    1. Name the program's editor view, and mirror the program with the buffer in place into its overlay root.
+    2. Fork the editor view from the store's shared records on its first request.
+    3. Check the selected source in the editor view, collecting the compiler's JSON report.
+    4. Place each diagnostic on the editor's document path.
+    """
+    # 1. The overlay has the program's logical names, so its unit key is the one a build of these bytes has.
+    absolute = Path(request.source).absolute().map_err((error) => f"cannot {error.message()}")?
+    buffer = Path(request.buffer)
+    text = buffer.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+    entry = overlay_entry(absolute, Some(text))?
+    bound = selected_home_view()?
+    project = project_view_name(view_scope(bound)?, entry.0, request.profile, get_optional("OVEN_BODY_REFUSALS"))?
+    editor = editor_view_name(project)?
+    program = program_root(absolute)
+    document = absolute.0[len(program.0) + 1:]
+    if not entry.0.startswith(program.0 + "/"):
+        return Err(f"the program entry {entry.0} lies outside {program.0}")
+    # A hover reads records and the buffer; it needs no mirror and no engine request.
+    if request.hover_line > 0:
+        return hover_answer(store, editor, program, entry, document, text, request)
+    # A diagnostic uses open sources in this program. A save builds against the other files on disk.
+    mut siblings: Dict[str, str] = {}
+    if not request.build:
+        prefix = program.0 + "/"
+        for path in request.open_buffers.keys():
+            if not path.startswith(prefix) or path == absolute.0:
+                continue
+            relative = path[len(prefix):]
+            mut editable = path.endswith(".incn")
+            for part in relative.split("/"):
+                if names_no_entry(part):
+                    return Err(f"an editor buffer needs a canonical source path: {path}")
+                if part.startswith(".") or part == "target":
+                    editable = false
+            if not editable:
+                continue
+            # For a new document, the deepest existing ancestor fixes its physical position in the program.
+            mut ancestor = Path(path)
+            while not ancestor.exists() and not ancestor.is_symlink():
+                ancestor = ancestor.parent()
+            canonical = io_result(ancestor.resolve())?
+            if canonical.0 != ancestor.0:
+                return Err(f"an editor buffer needs a canonical source path: {path}")
+            siblings[relative] = request.open_buffers[path]
+    # The overlay root lies beside the store, not in it: capture never re-reads a file under the bakery.
+    overlay = store.parent().joinpath("editor").joinpath(editor)
+    _ = mirror_into(mirror, program, overlay, document, text, siblings)?
+    # 2. The editor view starts from the records every build reads, and nothing it publishes reaches them.
+    if store_result(snapshot(store, editor))?.index == "":
+        fork_project_view(store, HOME_VIEW, editor)?
+    # 3. A keystroke's check runs no lowering, planning or native compile. A save builds the overlay instead, so the
+    # project's next build of the same bytes finds its unit.
+    target = overlay.joinpath(entry.0[len(program.0) + 1:])
+    if request.build:
+        return built_overlay(editor, target, request)
+    # The manifest entry names the view and the save build. Editor diagnostics also check independently opened files.
+    requesting, checked_source = match request.editor_session:
+        true => (absolute.0, overlay.joinpath(document))
+        false => ("", target)
+    checked = submit_check(channel, store, editor, checked_source, request.profile, request.report)?
+    # 4. Diagnostics name the editor's documents, never the overlay root.
+    mut entries: list[JsonValue] = []
+    for found in report_diagnostics(checked.report, overlay.0, program.0, requesting).map_err(
+        (reason) => f"{reason}: {checked.errors.strip()}",
+    )?:
+        if not request.editor_session and found.preparation_stop:
+            return Err(found.message)
+        entries.append(diagnostic_json(found))
+    mut fields = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
+        checked.passed,
+    ), "editor_view": JsonValue.string(editor), "diagnostics": JsonValue.array(entries)}
+    if request.report:
+        fields["work"] = checked.work
+    return json_text(JsonValue.object(fields))
+
+
+def hover_answer(
+    store: Path,
+    editor: str,
+    program: Path,
+    entry: Path,
+    document: str,
+    text: str,
+    request: OverlayRequest,
+) -> Result[str, str]:
+    """Answer a hover from the editor view's records, or from the home view's before the editor view's first request."""
+    mut view = editor
+    if store_result(snapshot(store, editor))?.index == "":
+        view = str(HOME_VIEW)
+    mut hover = JsonValue.null()
+    if let Some(signature) = overlay_hover(
+        store,
+        view,
+        program,
+        entry,
+        document,
+        text,
+        request.hover_line,
+        request.hover_column,
+        request.declaration_end_column,
+    )?:
+        hover = JsonValue.string(signature)
+    answer = {"schema": JsonValue.string(OVERLAY_HOVER_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
+        editor,
+    ), "hover": hover}
+    return json_text(JsonValue.object(answer))
+
+
+def built_overlay(editor: str, target: Path, request: OverlayRequest) -> Result[str, str]:
+    """Build a saved overlay in its editor view and answer whether the build passed."""
+    code = build_overlay(editor, target, request.profile)?
+    none: list[JsonValue] = []
+    answer = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
+        code == 0,
+    ), "editor_view": JsonValue.string(editor), "built": JsonValue.bool(true), "diagnostics": JsonValue.array(none)}
+    return json_text(JsonValue.object(answer))
+
+
+def failed_answer(version: int, reason: str) -> Result[str, str]:
+    """The answer line of a request that could not be answered."""
+    answer = JsonValue.object(
+        {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(version), "error": JsonValue.string(
+            reason,
+        )},
+    )
+    return json_text(answer)
+
+
+def diagnostic_json(found: OverlayDiagnostic) -> JsonValue:
+    """One diagnostic of an overlay answer."""
+    mut fields = {"message": JsonValue.string(found.message), "code": JsonValue.string(found.code), "severity": JsonValue.string(
+        found.severity,
+    ), "path": JsonValue.string(found.path), "line": JsonValue.int(found.line), "column": JsonValue.int(found.column), "end_line": JsonValue.int(
+        found.end_line,
+    ), "end_column": JsonValue.int(found.end_column)}
+    if let Some(data) = found.data:
+        fields["data"] = data
+    return JsonValue.object(fields)
+
