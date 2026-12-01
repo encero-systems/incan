@@ -32,7 +32,6 @@ use tower_lsp::{Client, LanguageServer};
 use crate::call_site_type_args;
 use crate::diagnostics::{position_to_offset, span_to_range};
 use crate::semantic_tokens;
-use incan_frontend::typechecker;
 use incan_lang::interop::{RustItemKind, RustModuleChildKind, RustTraitAssoc};
 use incan_lang::lang::decorators;
 use incan_lang::lang::keywords;
@@ -53,6 +52,7 @@ mod contract_model_command;
 #[cfg(test)]
 mod document_tests;
 mod engine_overlay;
+mod enum_details;
 mod graph_navigation;
 mod hover_context;
 mod hovers_and_symbols;
@@ -73,6 +73,7 @@ use completions::{
 use contract_model_command::{
     emit_contract_model_command_payload, parse_emit_contract_model_command_args, path_from_lsp_uri_or_path,
 };
+use enum_details::{enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label};
 use hover_context::{
     checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail, classmethod_context_at_offset,
     collect_import_aliases, definition_location_for_identity, identifier_at_offset, resolve_decorator_path,
@@ -82,9 +83,6 @@ use hovers_and_symbols::{
     ResolvedValueHover, declaration_active_for_lsp, inactive_declaration_note_at_offset,
     lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl, resolved_value_hover, rust_item_kind_label,
     source_markdown_hover, source_surface_hover,
-};
-use incan_frontend::checked_document::api_markdown::{
-    enum_completion_detail, enum_variant_completion_detail, enum_variant_completion_label,
 };
 use incan_syntax::editor_document::{
     EditorDocument, Occurrence, ParseContext, Preview, PreviewKind, RustBinding, RustCall, RustSymbol,

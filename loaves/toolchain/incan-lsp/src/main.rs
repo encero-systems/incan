@@ -15,13 +15,11 @@ use tower_lsp::{LspService, Server};
 
 /// Run standalone flags or the stdio server on threads with the compiler's stack budget.
 fn main() -> ExitCode {
-    // The editor server files its trace records under its own producer name in the tracing channel.
-    incan_frontend::trace_flags::set_producer("lsp");
     if std::env::var_os("INCAN_TRACE_GRAPH").is_some() {
-        // The former variable still works for one release and names its replacement once, where it writes.
+        // The editor checks and navigates through Oven, which traces what it runs; this variable names that once.
         eprintln!(
-            "incan-lsp: `INCAN_TRACE_GRAPH` is replaced by `INCAN_ENGINE_TRACE`, whose `lsp_graph` records carry what it \
-             selected; it is read for one more release"
+            "incan-lsp: `INCAN_TRACE_GRAPH` has no effect; the editor checks and navigates through Oven, whose \
+             `INCAN_ENGINE_TRACE` records what it runs"
         );
     }
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
@@ -30,9 +28,9 @@ fn main() -> ExitCode {
         Err(exit_code) => return exit_code,
     };
 
-    // The server typechecks on Tokio's worker threads, and typechecking recurses over the AST, so those threads
-    // need the same deep stack the CLI runs compilation on. A default worker stack turns a deeply nested
-    // expression in an open file into a hard abort of the language server rather than a diagnostic.
+    // The server parses on Tokio's worker threads, and parsing recurses over the source, so those threads need the
+    // same deep stack the CLI runs compilation on. A default worker stack turns a deeply nested expression in an
+    // open file into a hard abort of the language server rather than a diagnostic.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .thread_stack_size(incan_syntax::compiler_stack::compiler_stack_bytes())
         .enable_all()

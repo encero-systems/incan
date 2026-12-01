@@ -4,38 +4,20 @@ This page explains how the Incan Language Server works internally.
 
 ## High-level design
 
-The LSP is built with [tower-lsp](https://github.com/ebkalderon/tower-lsp) and reuses Incan's compiler frontend.
+The LSP is built with [tower-lsp](https://github.com/ebkalderon/tower-lsp). It holds the editor's buffers and presents answers; it does not check source itself. Every check, navigation question and model command goes to the `incan` installed beside it, which the server starts once as `incan check --overlay-serve` and sends one request line at a time.
 
-```mermaid
-flowchart LR
-  editor["Editor<br/>(VS Code)"]
+- **Diagnostics and the checked document.** On each change the server sends the buffer, its version and the other open buffers. Oven mirrors them into the program's editor view, checks the document through the records engine, and answers its diagnostics together with the editor document of that same check: the identity the checker bound to each token, values, constants, Rust facts, and the checked API, registry and C binding previews. The server installs a document only when it describes the bytes it sent. After a type error the document is the authored one: what the failing checker established stays, and the checked previews are withheld.
+- **Navigation.** Definitions, references and call hierarchy send the checked identity under the cursor, or a call hierarchy item, and Oven answers from the editor view's export of the overlay, the same records `incan graph` and the MCP server read. A call hierarchy item answers only at the document version it was prepared in.
+- **Loaf imports.** Completion and hover in `from pub::…` and `from std.…` imports read the program's Loaf index, which the server asks for once for each Loaf closure a checked document names.
+- **Model commands.** The `workspace/executeCommand` command `incan.metadata.model.emit` asks Oven to select the model as `incan tools metadata model` does.
 
-  subgraph lsp["incan-lsp"]
-    direction TB
-    lexer["Lexer"]
-    parser["Parser"]
-    tc["TypeChecker"]
-    lexer --> parser --> tc
-  end
+The server parses each buffer itself, with the vocabulary and DSL surfaces its checked document names, for its outline, semantic tokens and syntax-level hover and completion; vocabulary blocks stay as written there.
 
-  editor <--> |stdio| lexer
-```
+Oven prepares the editor's checks unattended. It may fetch and verify dependencies, but it does not compile procedural macros, run vocabulary registration, or admit vocabulary workers unless user or organization trust covers the providing Loaf. A dependency that could not be prepared safely is reported as not yet checked. A vocabulary block whose provider is withheld remains an opaque syntax node: the check publishes one informational `INCAN-T0134` diagnostic for that block and does not type-check through an invented expansion.
 
-On each file change, the LSP runs the compiler pipeline and reports:
+This trust decision is separate from compilation mode and from the editor buffer. A trusted provider may expand an unsaved buffer in the editor's check; an untrusted provider never starts merely because its block is present in that buffer. The quick fix carries the exact publisher, Loaf, project, repository or commit entry Oven offered, asks the user to confirm, and delegates the user-configuration change back to `oven trust add`.
 
-- lexer errors (tokenization failures)
-- parser errors (syntax errors)
-- type errors (type mismatches, unknown symbols, etc.)
-- checked public API metadata hover previews when typechecking succeeds
-- checked `std.registry` membership hover and decorator navigation when typechecking succeeds
-- checked C binding and raw-call hover/navigation facts when typechecking succeeds
-- Contract-backed model emit through `workspace/executeCommand` command `incan.metadata.model.emit`
-
-Before opening the compiler session, the server asks Oven for an unattended unit description. Oven may fetch and verify dependencies, but it does not compile procedural macros, run vocabulary registration, or admit vocabulary workers unless user or organization trust covers the providing Loaf. The session omits dependencies that could not be prepared safely and reports their imports as not yet checked. A vocabulary block whose provider is withheld remains an opaque syntax node: the editor publishes one informational `INCAN-T0134` diagnostic for that block and does not type-check through an invented expansion.
-
-This trust decision is separate from compilation mode and from the editor buffer. A trusted provider may expand an unsaved buffer through the ordinary in-memory analysis path; an untrusted provider never starts merely because its block is present in that buffer. The quick fix carries the exact publisher, Loaf, or project entry Oven offered, asks the user to confirm, and delegates the user-configuration change back to `oven trust add`.
-
-The LSP keeps checked API metadata, registry-description facts, and checked C binding descriptors in memory for hover and definition navigation. It projects the same successful typecheck artifact rather than reparsing `@describe` syntax, reconstructing a C declaration from generated Rust, or querying linker state, so editor details cannot silently diverge from compiler validation. Full checked API metadata package retrieval remains a CLI surface through `incan tools metadata api`. Contract model emit can inspect project bundle metadata, bundle JSON files, or `.incnlib` artifacts through the explicit `incan.metadata.model.emit` command.
+The checked API, registry and C binding previews come from the compiler's checked document, never from reparsing `@describe` syntax, reconstructing a C declaration from generated Rust, or querying linker state, so editor details cannot silently diverge from compiler validation. Full checked API metadata package retrieval remains a CLI surface through `incan tools metadata api`.
 
 ## Semantic tokens
 
