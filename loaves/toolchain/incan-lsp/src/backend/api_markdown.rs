@@ -481,23 +481,23 @@ pub(super) fn enum_value_display(value: &EnumValueExport) -> String {
 }
 
 /// Format parsed value-enum backing metadata using Incan surface spellings.
-pub(super) fn ast_value_enum_type_display(value_type: incan_frontend::ast::ValueEnumType) -> &'static str {
+pub(super) fn ast_value_enum_type_display(value_type: incan_syntax::ast::ValueEnumType) -> &'static str {
     match value_type {
-        incan_frontend::ast::ValueEnumType::Str => "str",
-        incan_frontend::ast::ValueEnumType::Int => "int",
+        incan_syntax::ast::ValueEnumType::Str => "str",
+        incan_syntax::ast::ValueEnumType::Int => "int",
     }
 }
 
 /// Format a parsed value-enum literal as source-like LSP metadata.
-pub(super) fn ast_value_enum_literal_display(value: &incan_frontend::ast::ValueEnumLiteral) -> String {
+pub(super) fn ast_value_enum_literal_display(value: &incan_syntax::ast::ValueEnumLiteral) -> String {
     match value {
-        incan_frontend::ast::ValueEnumLiteral::Str(value) => format!("{value:?}"),
-        incan_frontend::ast::ValueEnumLiteral::Int(value) => value.value.to_string(),
+        incan_syntax::ast::ValueEnumLiteral::Str(value) => format!("{value:?}"),
+        incan_syntax::ast::ValueEnumLiteral::Int(value) => value.value.to_string(),
     }
 }
 
 /// Format local enum completion detail, including RFC 032 backing metadata when present.
-pub(super) fn enum_completion_detail(en: &incan_frontend::ast::EnumDecl) -> String {
+pub(super) fn enum_completion_detail(en: &incan_syntax::ast::EnumDecl) -> String {
     match en.value_type.as_ref() {
         Some(value_type) => format!("enum {}({})", en.name, ast_value_enum_type_display(value_type.node)),
         None => format!("enum {}", en.name),
@@ -506,16 +506,16 @@ pub(super) fn enum_completion_detail(en: &incan_frontend::ast::EnumDecl) -> Stri
 
 /// Format local enum variant completion labels as qualified enum constructors.
 pub(super) fn enum_variant_completion_label(
-    en: &incan_frontend::ast::EnumDecl,
-    variant: &incan_frontend::ast::VariantDecl,
+    en: &incan_syntax::ast::EnumDecl,
+    variant: &incan_syntax::ast::VariantDecl,
 ) -> String {
     format!("{}.{}", en.name, variant.name)
 }
 
 /// Format local enum variant completion detail, including RFC 032 raw value metadata when present.
 pub(super) fn enum_variant_completion_detail(
-    en: &incan_frontend::ast::EnumDecl,
-    variant: &incan_frontend::ast::VariantDecl,
+    en: &incan_syntax::ast::EnumDecl,
+    variant: &incan_syntax::ast::VariantDecl,
 ) -> String {
     let mut detail = format!("variant {}.{}", en.name, variant.name);
     if let Some(value_type) = &en.value_type {

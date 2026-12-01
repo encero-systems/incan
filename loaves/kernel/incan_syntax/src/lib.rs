@@ -24,6 +24,9 @@
 //! - `incan_lang::lang` for registry-backed language vocabulary (keywords/operators/punctuation/etc.).
 
 pub mod ast;
+pub mod ast_walk;
+pub mod compiler_stack;
+pub mod decorator_paths;
 pub mod diagnostics;
 pub mod lexer;
 pub mod parser;

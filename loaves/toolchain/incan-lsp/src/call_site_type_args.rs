@@ -2,11 +2,11 @@
 
 use tower_lsp::lsp_types::{CompletionItem, CompletionItemKind};
 
-use incan_frontend::ast::{
-    CallArg, Condition, Declaration, Expr, MatchBody, Program, SliceExpr, Spanned, Statement, Type,
-};
 use incan_lang::lang::conventions;
 use incan_lang::lang::types::{collections, numerics, stringlike};
+use incan_syntax::ast::{
+    CallArg, Condition, Declaration, Expr, MatchBody, Program, SliceExpr, Spanned, Statement, Type,
+};
 
 // ---- Bracket scan (works with nested generics, e.g. `f[Dict[str, int]](...)`) ----
 
@@ -194,8 +194,8 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
         Expr::Loop(loop_expr) => call_site_types_in_stmts(&loop_expr.body, offset),
         Expr::Generator(generator) => call_site_type_in_expr(&generator.expr, offset).or_else(|| {
             generator.clauses.iter().find_map(|clause| match clause {
-                incan_frontend::ast::ComprehensionClause::For { iter, .. } => call_site_type_in_expr(iter, offset),
-                incan_frontend::ast::ComprehensionClause::If(condition) => call_site_type_in_expr(condition, offset),
+                incan_syntax::ast::ComprehensionClause::For { iter, .. } => call_site_type_in_expr(iter, offset),
+                incan_syntax::ast::ComprehensionClause::If(condition) => call_site_type_in_expr(condition, offset),
             })
         }),
         Expr::ListComp(boxed) => call_site_type_in_expr(&boxed.expr, offset)
@@ -208,15 +208,15 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
         Expr::Closure(_, body) => call_site_type_in_expr(body, offset),
         Expr::Tuple(items) | Expr::Set(items) => items.iter().find_map(|e| call_site_type_in_expr(e, offset)),
         Expr::List(entries) => entries.iter().find_map(|entry| match entry {
-            incan_frontend::ast::ListEntry::Element(value) | incan_frontend::ast::ListEntry::Spread(value) => {
+            incan_syntax::ast::ListEntry::Element(value) | incan_syntax::ast::ListEntry::Spread(value) => {
                 call_site_type_in_expr(value, offset)
             }
         }),
         Expr::Dict(pairs) => pairs.iter().find_map(|entry| match entry {
-            incan_frontend::ast::DictEntry::Pair(k, v) => {
+            incan_syntax::ast::DictEntry::Pair(k, v) => {
                 call_site_type_in_expr(k, offset).or_else(|| call_site_type_in_expr(v, offset))
             }
-            incan_frontend::ast::DictEntry::Spread(value) => call_site_type_in_expr(value, offset),
+            incan_syntax::ast::DictEntry::Spread(value) => call_site_type_in_expr(value, offset),
         }),
         Expr::Partial(partial) => {
             if let Some(hit) = call_site_type_in_expr(&partial.target, offset) {
@@ -233,7 +233,7 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
         Expr::Paren(inner) => call_site_type_in_expr(inner, offset),
         Expr::Constructor(_, args) => scan_call_args(args, offset),
         Expr::FString(parts) => parts.iter().find_map(|p| {
-            if let incan_frontend::ast::FStringPart::Expr { expr, .. } = p {
+            if let incan_syntax::ast::FStringPart::Expr { expr, .. } = p {
                 call_site_type_in_expr(expr, offset)
             } else {
                 None
@@ -262,7 +262,7 @@ fn call_site_type_in_expr(expr: &Spanned<Expr>, offset: usize) -> Option<&Spanne
 
 /// Search each match guard before its expression or statement body, keeping the first parsed type under the cursor.
 fn call_site_type_in_match_arms(
-    arms: &[Spanned<incan_frontend::ast::MatchArm>],
+    arms: &[Spanned<incan_syntax::ast::MatchArm>],
     offset: usize,
 ) -> Option<&Spanned<Type>> {
     arms.iter().find_map(|arm| {
@@ -279,23 +279,20 @@ fn call_site_type_in_match_arms(
 
 /// Follow ordinary expressions inside authored surface payloads. Awaitables precede race bodies, and scoped call
 /// arguments use the same unpack-aware traversal as ordinary calls.
-fn call_site_type_in_surface(
-    payload: &incan_frontend::ast::SurfaceExprPayload,
-    offset: usize,
-) -> Option<&Spanned<Type>> {
+fn call_site_type_in_surface(payload: &incan_syntax::ast::SurfaceExprPayload, offset: usize) -> Option<&Spanned<Type>> {
     match payload {
-        incan_frontend::ast::SurfaceExprPayload::PrefixUnary(inner) => call_site_type_in_expr(inner, offset),
-        incan_frontend::ast::SurfaceExprPayload::RaceFor(race) => race.arms.iter().find_map(|arm| {
+        incan_syntax::ast::SurfaceExprPayload::PrefixUnary(inner) => call_site_type_in_expr(inner, offset),
+        incan_syntax::ast::SurfaceExprPayload::RaceFor(race) => race.arms.iter().find_map(|arm| {
             call_site_type_in_expr(&arm.awaitable, offset).or_else(|| match &arm.body {
-                incan_frontend::ast::RaceForBody::Expr(expr) => call_site_type_in_expr(expr, offset),
-                incan_frontend::ast::RaceForBody::Block(statements) => call_site_types_in_stmts(statements, offset),
+                incan_syntax::ast::RaceForBody::Expr(expr) => call_site_type_in_expr(expr, offset),
+                incan_syntax::ast::RaceForBody::Block(statements) => call_site_types_in_stmts(statements, offset),
             })
         }),
-        incan_frontend::ast::SurfaceExprPayload::LeadingDotPath { .. } => None,
-        incan_frontend::ast::SurfaceExprPayload::ScopedGlyph { left, right, .. } => {
+        incan_syntax::ast::SurfaceExprPayload::LeadingDotPath { .. } => None,
+        incan_syntax::ast::SurfaceExprPayload::ScopedGlyph { left, right, .. } => {
             call_site_type_in_expr(left, offset).or_else(|| call_site_type_in_expr(right, offset))
         }
-        incan_frontend::ast::SurfaceExprPayload::ScopedSymbolCall { args, .. } => scan_call_args(args, offset),
+        incan_syntax::ast::SurfaceExprPayload::ScopedSymbolCall { args, .. } => scan_call_args(args, offset),
     }
 }
 
@@ -361,7 +358,7 @@ fn call_site_type_in_stmt(stmt: &Statement, offset: usize) -> Option<&Spanned<Ty
         }),
         Statement::Assert(assert_stmt) => call_site_type_in_assert_stmt(assert_stmt, offset),
         Statement::Surface(s) => match &s.payload {
-            incan_frontend::ast::SurfaceStmtPayload::KeywordArgs(exprs) => {
+            incan_syntax::ast::SurfaceStmtPayload::KeywordArgs(exprs) => {
                 exprs.iter().find_map(|e| call_site_type_in_expr(e, offset))
             }
         },
@@ -372,14 +369,11 @@ fn call_site_type_in_stmt(stmt: &Statement, offset: usize) -> Option<&Spanned<Ty
 }
 
 /// Find call-site type argument opportunities inside an assert statement.
-fn call_site_type_in_assert_stmt(
-    assert_stmt: &incan_frontend::ast::AssertStmt,
-    offset: usize,
-) -> Option<&Spanned<Type>> {
+fn call_site_type_in_assert_stmt(assert_stmt: &incan_syntax::ast::AssertStmt, offset: usize) -> Option<&Spanned<Type>> {
     let core_hit = match &assert_stmt.kind {
-        incan_frontend::ast::AssertKind::Condition(condition) => call_site_type_in_expr(condition, offset),
-        incan_frontend::ast::AssertKind::IsPattern { value, .. } => call_site_type_in_expr(value, offset),
-        incan_frontend::ast::AssertKind::Raises { call, error_type } => call_site_type_in_expr(call, offset)
+        incan_syntax::ast::AssertKind::Condition(condition) => call_site_type_in_expr(condition, offset),
+        incan_syntax::ast::AssertKind::IsPattern { value, .. } => call_site_type_in_expr(value, offset),
+        incan_syntax::ast::AssertKind::Raises { call, error_type } => call_site_type_in_expr(call, offset)
             .or_else(|| (error_type.span.start <= offset && offset <= error_type.span.end).then_some(error_type)),
     };
     core_hit.or_else(|| {
@@ -663,7 +657,7 @@ mod tests {
     use super::{
         Type, call_site_innermost_type_at_offset, offset_in_call_site_type_argument_list, outer_call_site_type_brackets,
     };
-    use incan_frontend::{lexer, parser};
+    use incan_syntax::{lexer, parser};
 
     #[test]
     fn detects_call_site_brackets_with_nested_generics() -> Result<(), &'static str> {

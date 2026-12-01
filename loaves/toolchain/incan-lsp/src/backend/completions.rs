@@ -19,7 +19,7 @@ pub(super) fn find_decorator_at_position(
     offset: usize,
     aliases: &HashMap<String, Vec<String>>,
 ) -> Option<(decorators::DecoratorId, Vec<String>)> {
-    let check_decorators = |decs: &[incan_frontend::ast::Spanned<incan_frontend::ast::Decorator>]| {
+    let check_decorators = |decs: &[incan_syntax::ast::Spanned<incan_syntax::ast::Decorator>]| {
         for dec in decs {
             if !(dec.span.start <= offset && offset < dec.span.end) {
                 continue;
@@ -447,7 +447,7 @@ pub(super) fn document_declaration_completion<'decl>(
 /// Add canonical field names before distinct metadata aliases, retaining the owner's source kind and existing sort
 /// prefixes. Models and classes share this mapping rule while their declaration classification stays separate.
 pub(super) fn push_owner_field_completions(
-    fields: &[Spanned<incan_frontend::ast::FieldDecl>],
+    fields: &[Spanned<incan_syntax::ast::FieldDecl>],
     owner: &str,
     owner_kind: &str,
     items: &mut Vec<CompletionItem>,
@@ -480,7 +480,7 @@ pub(super) fn push_owner_field_completions(
 
 /// Add an owner's properties in source order with their existing field classification and signature details.
 pub(super) fn push_owner_property_completions(
-    properties: &[Spanned<incan_frontend::ast::PropertyDecl>],
+    properties: &[Spanned<incan_syntax::ast::PropertyDecl>],
     owner: &str,
     items: &mut Vec<CompletionItem>,
     seen: &mut HashSet<String>,
