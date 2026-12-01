@@ -7,11 +7,14 @@ use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Mutex;
 
 use incan_syntax::ast::Span;
+use incan_syntax::editor_document::{EDITOR_DOCUMENT_SCHEMA, EditorDocument};
+use incan_syntax::editor_loaves::EditorLoaves;
 use tower_lsp::lsp_types::{Diagnostic, DiagnosticSeverity, NumberOrString, Position, Range, Url};
 
 /// The document an overlay request answers with.
 const OVERLAY_SCHEMA: &str = "incan.overlay-diagnostics/2";
 const HOVER_SCHEMA: &str = "incan.overlay-hover/1";
+const LOAVES_SCHEMA: &str = "incan.overlay-loaves/1";
 /// Requests of one program share its editor view's overlay root, so this server sends them one at a time; the lock
 /// also owns the persistent Oven, when one is running.
 static REQUESTS: Mutex<Option<OverlayServer>> = Mutex::new(None);
@@ -30,7 +33,14 @@ impl Drop for OverlayServer {
     }
 }
 
-/// Ask the engine for one document's diagnostics with `source` as its unsaved buffer.
+/// What one check of a buffer answered: the document's diagnostics and, when the check reached the document's
+/// checker, the engine's editor document of that same check.
+pub(super) struct CheckedAnswer {
+    pub(super) diagnostics: Vec<Diagnostic>,
+    pub(super) document: Option<EditorDocument>,
+}
+
+/// Ask the engine for one document's diagnostics and editor document with `source` as its unsaved buffer.
 pub(super) fn diagnostics(
     path: &Path,
     uri: &Url,
@@ -38,10 +48,34 @@ pub(super) fn diagnostics(
     version: i32,
     profile: &str,
     open_sources: &HashMap<PathBuf, String>,
-) -> Result<Vec<Diagnostic>, String> {
+) -> Result<CheckedAnswer, String> {
     let version = version.max(0);
     let answer = buffered_answer(path, source, version, profile, Ask::Diagnostics(open_sources))?;
-    document_diagnostics(path, uri, source, &answer, version)
+    Ok(CheckedAnswer {
+        diagnostics: document_diagnostics(path, uri, source, &answer, version)?,
+        document: answered_document(&answer),
+    })
+}
+
+/// The answer's editor document, only when it describes the very bytes the answer's diagnostics were checked from.
+pub(super) fn answered_document(answer: &serde_json::Value) -> Option<EditorDocument> {
+    let document: EditorDocument = serde_json::from_value(answer.get("document")?.clone()).ok()?;
+    let same_bytes = answer["source_sha256"].as_str() == Some(document.source_sha256.as_str());
+    (document.schema == EDITOR_DOCUMENT_SCHEMA && same_bytes).then_some(document)
+}
+
+/// The Loaf index of the program `path` belongs to, as the compiler reads it from the Loaf artifacts.
+pub(super) fn loaf_index(path: &Path, profile: &str) -> Result<EditorLoaves, String> {
+    let mut server = REQUESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let answer = served_answer(&mut server, path, path, 0, profile, Ask::Loaves)?;
+    if let Some(reason) = answer["error"].as_str() {
+        return Err(reason.to_string());
+    }
+    if answer["schema"] != LOAVES_SCHEMA {
+        return Err("overlay Loaf answer names another schema".into());
+    }
+    serde_json::from_value(answer["loaves"].clone())
+        .map_err(|error| format!("overlay Loaf answer is malformed: {error}"))
 }
 
 /// Ask the same served overlay for the signature at the checked declaration token.
@@ -116,6 +150,7 @@ pub(super) fn saved(path: &Path, profile: &str) -> Result<(), String> {
 enum Ask<'a> {
     Diagnostics(&'a HashMap<PathBuf, String>),
     Build,
+    Loaves,
     Hover {
         line: usize,
         column: usize,
@@ -143,6 +178,7 @@ fn served_answer(
                 serde_json::to_value(siblings).map_err(|error| format!("cannot encode editor buffers: {error}"))?;
         }
         Ask::Build => request["build"] = serde_json::json!(true),
+        Ask::Loaves => request["loaves"] = serde_json::json!(true),
         Ask::Hover {
             line,
             column,
