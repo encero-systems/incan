@@ -6,7 +6,7 @@ Introduce a type mismatch, capture its diagnostic and verify the repair.
 <div><dt>Reader</dt><dd>Project author</dd></div>
 <div><dt>Prerequisites</dt><dd>Getting started and jq</dd></div>
 <div><dt>Time</dt><dd>10 minutes</dd></div>
-<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.13</code></dd></div>
+<div><dt>Verified</dt><dd>Incan <code>0.6.0-dev.14</code></dd></div>
 <div><dt>Status</dt><dd>Development-toolchain executable</dd></div>
 <div><dt>Outcome</dt><dd>A diagnostic-to-repair workflow</dd></div>
 <div><dt>Artifacts</dt><dd>Diagnostic JSON and repaired executable</dd></div>
