@@ -9,6 +9,7 @@ from pub::incan_platform.trace import Operation
 from pub::internal_models.records import RecordKey, encode_record_key
 from pub::internal_models.source_value_records import encode_source_text, source_value
 from compiler_source_projection import (
+    PlanReading,
     SourceProjection,
     SourceProjectionRecord,
     captured_source_key,
@@ -20,9 +21,10 @@ from compiler_source_projection import (
     scope_members,
     signature_record,
     source_comments_key,
+    source_family,
 )
 from core_process import executable
-from observation import observe
+from observation import observe, source_reading
 from jec import begin as begin_work, record as record_work
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
@@ -51,6 +53,27 @@ pub model PreparedSourceInputs:
     pub projections: Dict[str, SourceProjection] = {}
     # Captured provider paths and the package/module identities already selected for them.
     pub dependency_modules: Dict[str, tuple[str, str]] = {}
+    # The (origin, module) pairs whose positioned code differs from the raw source the selected graph holds.
+    pub moved: list[Tuple[str, str]] = []
+
+    pub def changes_plan_inputs(self) -> Result[bool, str]:
+        """
+        Whether the capture changes something the selected graph's retained plans were made from, as each family
+        declares it (`SourceFamily.plan_reading`). A native Bakery hit publishes these projections without plans of
+        its own, so such a request compiles instead and publishes projections and plans from one check (#3581).
+
+        Changed provider call shapes keep the hit: when they reach checked callers, the hit rechecks those callers
+        (`recheck_provider_callers`) and republishes what they need.
+        """
+        for key in self.keys:
+            match source_family(key)?.plan_reading():
+                PlanReading.Read => return Ok(true)
+                PlanReading.Positions =>
+                    if (key.origin, key.identity) in self.moved:
+                        return Ok(true)
+                PlanReading.RecheckedOnHit => pass
+                PlanReading.Unread => pass
+        return Ok(false)
 
 
 model CapturedDependencyRoots:
@@ -89,6 +112,7 @@ pub def prepare_captured_source_inputs(
     mut positioned: Dict[str, bytes] = {}
     mut carried: set[str] = set()
     mut projections: Dict[str, SourceProjection] = {}
+    mut moved: list[Tuple[str, str]] = []
     origin = source_origin(unit)
     generation = compiler_generation_record(origin, compiler)
     if stage_changed_projection(selected, prepared, encode_record_key(generation.key)?, generation, positioned)?:
@@ -124,7 +148,8 @@ pub def prepare_captured_source_inputs(
                     continue
                 stage_put(prepared, encode_record_key(capture.key)?, capture.encoded()?)
                 path = Path(input.path)
-                source = stage_source_input(prepared, unit, input, identity, path)?
+                first = len(changed)
+                source, code = stage_source_input(prepared, unit, input, identity, path)?
                 projection = project_source_file(identity[0], identity[1], path, declared, active, Some(source))?
                 doc_key = projection.documentation_key()
                 doc_slot = encode_record_key(doc_key)?
@@ -165,16 +190,21 @@ pub def prepare_captured_source_inputs(
                         key = encode_record_key(record.key)?
                         if stage_changed_projection(selected, prepared, key, record, positioned)?:
                             changed.append(record.key)
+                if moved_code(selected, identity, changed[first:], code)?:
+                    moved.append(identity)
                 if retain_projections and local:
                     projections[identity[1]] = projection
     return Ok(PreparedSourceInputs(transaction=prepared, keys=changed, positioned=positioned, carried=carried,
-        projections=projections, dependency_modules=dependency_modules))
+        projections=projections, dependency_modules=dependency_modules, moved=moved))
 
 
 def stage_source_input(
     mut transaction: Transaction, unit: UnitDescription, input: CapturedInput, identity: Tuple[str, str], path: Path,
-) -> Result[str, str]:
-    """Stage the selected UTF-8 and comments, then return the text used by the current semantic projector."""
+) -> Result[tuple[str, str], str]:
+    """
+    Stage the selected UTF-8 and comments, then return the text used by the current semantic projector and the
+    digest of the raw text's positioned code.
+    """
     if let Some(readings) = unit.source_readings:
         captured = readings.as_ref()
         if path.0 in captured:
@@ -182,18 +212,43 @@ def stage_source_input(
             if reading.raw_digest != input.digest:
                 return Err(f"captured source {path.0}: selected bytes differ from their input digest")
             stage_source_witnesses(transaction, identity, reading.text, reading.comments)?
-            return Ok(reading.text)
+            return Ok((reading.text, reading.positioned_digest))
 
     # An uncaptured projection still uses filesystem text semantics, derived from the same byte read as the witness.
     content = read_bytes(path)?
-    if hexlify(sha256.digest(content)) != input.digest:
+    digest = hexlify(sha256.digest(content))
+    if digest != input.digest:
         return Err(f"captured source {path.0}: file bytes differ from their input digest")
     raw = match content.decode("utf-8", "strict"):
         Ok(source) => source
         Err(error) => return Err(f"captured source {path.0}: invalid UTF-8: {str(error)}")
     semantic = io_result(_decode_text(path, content, "utf-8", "strict"))?
     stage_source_witnesses(transaction, identity, raw, source_comments(raw))?
-    return Ok(semantic)
+    return Ok((semantic, source_reading(raw, digest).positioned_digest))
+
+
+def moved_code(
+    selected: Snapshot, identity: Tuple[str, str], changed: Borrowed[list[RecordKey]], code: str,
+) -> Result[bool, str]:
+    """
+    Whether a module whose position records changed moved a line or column of code: `code`, its positioned-code
+    digest, differs from that of the raw source the selected graph holds. Without that source nothing shows the
+    code stayed where the retained plans place it.
+    """
+    mut positions = false
+    for key in changed:
+        if source_family(key)?.plan_reading() == PlanReading.Positions:
+            positions = true
+    if not positions:
+        return Ok(false)
+    key = raw_source_key(identity[0], identity[1])
+    stored = match store_result(get(selected, encode_record_key(key)?))?:
+        Some(value) => source_value(key, value)?
+        None => return Ok(true)
+    previous = match stored.decode("utf-8", "strict"):
+        Ok(text) => text
+        Err(error) => return Err(f"selected raw source of {identity[1]}: invalid UTF-8: {str(error)}")
+    return Ok(source_reading(previous, hexlify(sha256.digest(stored))).positioned_digest != code)
 
 
 def stage_source_witnesses(

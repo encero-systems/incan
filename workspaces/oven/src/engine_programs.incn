@@ -490,6 +490,7 @@ def obtain_record_program(
         retry=program_retry(view_retry, indexed_retry, key.digest),
         checker_page_count=selected.checker_page_count,
         recheck_provider_callers=recheck_provider_callers,
+        recompile=projected.changes_plan_inputs()?,
     )?
     plan_counts, completed_plan_events = read_completed_plan_report(produced, plan_report, request.report_lowering)?
     if produced.code != 0:

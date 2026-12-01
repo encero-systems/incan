@@ -6,12 +6,14 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from compiler_plan_modules import restored_modules
-from compiler_source_projection import positioned_source_key
+from compiler_source_projection import positioned_source_key, raw_source_key
+from compiler_graph_record_fixtures import required as required_record
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_graph_records import OutputSlots, family_outputs, reusable_family_records
 from compiler_plan_values import LOWERING_PROFILE
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, encode_record_key
+from pub::internal_models.source_value_records import source_value
 from files import json_text, parse_json, read_bytes, write
 from json_fields import required_items, required_text
 from engine_protocol_fixtures import json_text_is
@@ -1224,3 +1226,40 @@ def partition_for(rows: list[str], function: str) -> Result[str, str]:
     if len(matches) != 1:
         return Err(f"native fingerprint report has {len(matches)} partitions for {function}: {rows}")
     return Ok(matches[0])
+
+
+pub def test_code_restored_to_other_lines_than_the_graph_compiles_instead_of_a_bakery_hit() -> Result[None, str]:
+    """
+    The Bakery holds the executable of code restored with a reworded comment, but the graph's plans were made from a
+    text whose code sits on other lines. A hit would publish the restored projections beside those plans, so the
+    build compiles (#3581). Its raw bytes are new, so it is answered from the records, not from the program handle.
+    A comment edit after it moves no code, and keeps its hit.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = root.joinpath("main.incn")
+    store = root.joinpath("store")
+    original = (
+        "def greeting() -> str:\n    return \"hello\"\n\n\n"
+        + "def main() -> None:\n    println(greeting())  # first\n"
+    )
+    write(source, original)?
+    _ = lowering_example_run(binary, source, store, "hello")?
+    write(source, original.replace("def main", "# a line above main\ndef main"))?
+    _ = lowering_example_run(binary, source, store, "hello")?
+    restored_source = original.replace("# first", "# later")
+    write(source, restored_source)?
+    restored = lowering_example_run(binary, source, store, "hello")?
+    diagnostic = json_text(restored)?
+    assert proof_count(restored, "unit_evaluations")? == 1, diagnostic
+    key = raw_source_key("main", "main.incn")
+    selected = store_result(store_snapshot(store))?
+    kept = source_value(key, required_record(selected, encode_record_key(key)?)?)?
+    assert kept == restored_source.encode("utf-8"), "the restored text is not the one its records were made from"
+    write(source, restored_source.replace("# later", "# latest"))?
+    still = lowering_example_run(binary, source, store, "hello")?
+    still_diagnostic = json_text(still)?
+    assert proof_count(still, "unit_evaluations")? == 0, still_diagnostic
+    assert proof_count(still, "native_bakes")? == 0, still_diagnostic
+    return stop_example_engine(binary, store)
