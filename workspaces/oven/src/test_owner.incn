@@ -124,13 +124,15 @@ def hello_through_parent(scratch: Path) -> Result[None, str]:
     installed = home()?
     binary = get_or("OVEN_ENGINE_BINARY", f"{installed.0}/bin/incan")
     missing = scratch.joinpath("new-home/nested")
-    # Residents belong to `oven`: the same program, started under that name (RFC 118).
+    # Residents belong to `oven`: the same program, started under that name (RFC 118). The stop names only the new
+    # home's own bakery: an inherited `INCAN_BAKERY` would stop the engines others are using there.
     stopped = Command
         .new(binary)
         .arg0("oven")
         .arg("owner")
         .arg("stop")
         .env("INCAN_HOME", missing.0)
+        .env_remove("INCAN_BAKERY")
         .output()
         .map_err((error) => str(error))?
     assert stopped.status.success()
