@@ -3,6 +3,7 @@
 from rust::std::fs import symlink_metadata
 from rust::std::mem import take
 from rust::std::os::unix::fs import FileTypeExt
+from rust::std::process import id as own_process
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
@@ -12,6 +13,7 @@ from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
 from decimal_text import digits_only
 from engine_channel import Channel, Envelope
+from engine_faults import FaultBoundary, fault_at
 from engine_endpoint import (
     HANDSHAKE_SECONDS,
     endpoint,
@@ -546,6 +548,9 @@ class Coordinator:
             if self.slots[index].active is None and self.slots[index].releasing is None:
                 return Ok(index)
         slot = Slot.start(self.program, self.state.store, self.state.identity.compiler_generation, self.records)?
+        # A settlement's start and its loss reach the trace at once: they are what an engine that ends tells.
+        trace(f"engine settlement started: coordinator={own_process()} settlement={slot.process.pid()}")
+        _ = flush_trace()
         self.slots.append(slot)
         return Ok(len(self.slots) - 1)
 
@@ -626,7 +631,8 @@ class Coordinator:
                     Message.Refused(_) =>
                         slot.active = None
                         self.settle_charge(slot, ReservationEnd.Refused)
-                    Message.Captured(_) | Message.Event(_) => pass
+                    Message.Captured(_) => fault_at(FaultBoundary.Relaying)
+                    Message.Event(_) => pass
                     _ => return Err(transport("unexpected settlement reply"))
                 self.relay_to_client(active, frame.message, lease, slot.active is None)
                 return Ok(None)
@@ -674,6 +680,11 @@ class Coordinator:
         """
         slot.retire(self.now + RETIRE_GRACE_MS)
         end = self.retire_slot(slot)
+        trace(
+            f"engine lost settlement: coordinator={own_process()} settlement={slot.process.pid()} "
+            + f"{end.describe()} after: {reason.detail}",
+        )
+        _ = flush_trace()
         self.settle_charge(slot, end)
         if let Some(active) = take(slot.active):
             self.relay_to_client(active, refusal_reply(reason), None, true)

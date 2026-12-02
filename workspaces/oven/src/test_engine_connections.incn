@@ -31,6 +31,10 @@ from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.probes import process_tree_usage
 
+# The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
+const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
+# How long a coordinator ended by the crash matrix and its settlement may take to be gone, in milliseconds.
+const ORPHAN_BOUND_MILLIS: u64 = 60000
 # How long an idle engine is watched after a build, and the CPU it and its residents may use meanwhile: a resident that
 # polled every 2 ms used about 4 ms each second.
 const IDLE_SECONDS: u64 = 2
@@ -276,6 +280,166 @@ def client_submission_reads(rows: list[JsonValue], store: Path) -> Result[tuple[
                 elif proof_count(row, "start_ns")? >= finish:
                     after += 1
     return Ok((before, after))
+
+
+pub def test_a_settlement_ended_at_any_boundary_leaves_the_store_whole() -> Result[None, str]:
+    """
+    The crash matrix. A settlement ended at a named boundary of a request (before it reads its first request, once
+    the request reached it, after its capture, just before and just after its publication commits, or while it holds
+    its caller's lease) leaves the store at its earlier generation, or at its new one once the publication committed,
+    never between. Its coordinator reaps it with its own exit and refuses its caller before the commit, and the same
+    engine then serves the next build with the same output. An arming file that names no boundary changes nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for boundary in ["waiting", "submitted", "captured", "publishing", "committed", "releasing", "nowhere"]:
+        settlement_row(binary, root, boundary)?
+    return Ok(None)
+
+
+def settlement_row(binary: str, root: Path, boundary: str) -> Result[None, str]:
+    """One row of the matrix: the build that loses its settlement at `boundary`, then the same engine's next build."""
+    store, source = edited_project(binary, root, boundary)?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath(f"{boundary}-trace")
+    printed = run_with_fault(binary, source, store, boundary, trace)?
+    after = store_result(snapshot(store))?.generation
+    if boundary in ["waiting", "submitted", "captured", "publishing"]:
+        if let Some(_) = printed:
+            return Err(f"a build whose settlement ended at {boundary} completed")
+        assert after == before, f"a settlement ended at {boundary} moved the store from {before} to {after}"
+    else:
+        assert after > before, f"the publication before the {boundary} boundary is missing"
+    if boundary in ["releasing", "nowhere"]:
+        match printed:
+            Some(output) => assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
+            None => return Err(f"the program of the build ended at {boundary} did not run")
+    # A lease ends after its caller has gone, so the loss at `releasing` may reach the trace after the build returned.
+    mut expected = 1
+    if boundary == "nowhere":
+        expected = 0
+    lost = traced_within(trace, "engine lost settlement: ", expected, ORPHAN_BOUND_MILLIS)?
+    if boundary == "nowhere":
+        assert len(lost) == 0, f"an arming file that names no boundary lost {lost}"
+    else:
+        assert len(lost) == 1, f"the engine lost {len(lost)} settlements at {boundary}: {lost}"
+        assert " child exited 86 after: " in lost[0], f"the settlement lost at {boundary} was reaped as {lost[0]}"
+    if boundary == "waiting":
+        # Whether the coordinator's first write or its first read found the settlement gone; both refuse alike.
+        println(f"a settlement ended before its first request: {lost[0]}")
+    # The coordinator that lost the settlement holds the store's lifetime lock, so it alone serves the next build.
+    coordinator = traced_pid(trace, "engine settlement started: ", "coordinator")?
+    run_client_project(binary, source, store, None)?
+    assert running(coordinator)?, f"the engine that lost its settlement at {boundary} did not serve the next build"
+    stop_example_engine(binary, store)?
+    return Ok(None)
+
+
+pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole() -> Result[None, str]:
+    """
+    A coordinator that ends as it relays its settlement's capture leaves the store at its earlier generation or at its
+    new one, and the store opens cleanly. Its caller is refused, it and its settlement are gone within the bound, and
+    a fresh engine then builds the same program with the same output, so no lock outlived either process.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store, source = edited_project(binary, root, "relaying")?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath("relaying-trace")
+    printed = run_with_fault(binary, source, store, "relaying", trace)?
+    if let Some(_) = printed:
+        return Err("a build whose coordinator ended under it completed")
+    ended_within(traced_pid(trace, "engine settlement started: ", "coordinator")?, ORPHAN_BOUND_MILLIS)?
+    ended_within(traced_pid(trace, "engine settlement started: ", "settlement")?, ORPHAN_BOUND_MILLIS)?
+    after = store_result(snapshot(store))?.generation
+    assert after >= before, f"a coordinator ended under its settlement moved the store from {before} to {after}"
+    run_client_project(binary, source, store, None)?
+    stop_example_engine(binary, store)?
+    return Ok(None)
+
+
+def edited_project(binary: str, root: Path, name: str) -> Result[tuple[Path, Path], str]:
+    """
+    A project and its store, built once by an engine that is then stopped, with the entry edited so that its next
+    build compiles and publishes instead of reusing the first.
+    """
+    store = root.joinpath(f"{name}-bakery")
+    source = client_project(root.joinpath(f"{name}-project"))?
+    run_client_project(binary, source, store, None)?
+    stop_example_engine(binary, store)?
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
+    return Ok((store, source))
+
+
+def run_with_fault(binary: str, source: Path, store: Path, boundary: str, trace: Path) -> Result[Option[str], str]:
+    """
+    Run `source` through an engine started with the crash-matrix switch armed once for `boundary` and its trace in
+    `trace`; what the program printed when the run succeeded, None when it was refused.
+    """
+    io_result(trace.mkdir(true, true))?
+    armed = trace.parent().joinpath(f"{boundary}-armed")
+    io_result(armed.write_text(boundary, "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_INTERNAL_FAULT", armed.0)
+    command.env("INCAN_ENGINE_TRACE", trace.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Ok(None)
+    return Ok(Some(str(from_utf8(outcome.stdout).map_err((error) => str(error))?)))
+
+
+def traced(trace: Path, prefix: str) -> Result[list[str], str]:
+    """Each distinct line of the engine's trace that starts with `prefix`, from every file in the directory."""
+    mut found: list[str] = []
+    for path in io_result(trace.glob("*"))?:
+        match path.read_text("utf-8", "strict"):
+            Ok(text) =>
+                for line in text.split("\n"):
+                    if prefix in line:
+                        entry = prefix + line.split(prefix)[1].split("\"")[0]
+                        if entry not in found:
+                            found.append(entry)
+            Err(_) => pass
+    return Ok(found)
+
+
+def traced_within(trace: Path, prefix: str, expected: int, bound: u64) -> Result[list[str], str]:
+    """The traced lines starting with `prefix` once `expected` of them have appeared, waiting at most `bound` ms."""
+    started = Instant.now()
+    mut found = traced(trace, prefix)?
+    while len(found) < expected and started.elapsed() < Duration.from_millis(bound):
+        sleep(Duration.from_millis(50))
+        found = traced(trace, prefix)?
+    return Ok(found)
+
+
+def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
+    """The process id that `field=` names in the first traced line starting with `prefix`."""
+    lines = traced(trace, prefix)?
+    if len(lines) == 0:
+        return Err(f"the engine traced no `{prefix}` line")
+    for word in lines[0].split(" "):
+        if word.startswith(field + "="):
+            return Ok(word[len(field) + 1:])
+    return Err(f"`{lines[0]}` names no {field}")
+
+
+def running(pid: str) -> Result[bool, str]:
+    """Whether a process with id `pid` still exists."""
+    outcome = Command.new("kill").args(["-0", pid]).output().map_err((error) => str(error))?
+    return Ok(outcome.status.success())
+
+
+def ended_within(pid: str, bound: u64) -> Result[None, str]:
+    """Wait for process `pid` to end, for at most `bound` milliseconds."""
+    started = Instant.now()
+    while running(pid)?:
+        if started.elapsed() > Duration.from_millis(bound):
+            return Err(f"process {pid} still runs {bound} ms after its coordinator ended")
+        sleep(Duration.from_millis(50))
+    return Ok(None)
 
 
 pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, str]:

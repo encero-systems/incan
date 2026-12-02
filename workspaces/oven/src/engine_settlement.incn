@@ -16,6 +16,7 @@ from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
 from engine_endpoint import transport
 from engine_epochs import prepare_admitted_submit
+from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
 from engine_replies import send, send_request_refusal
 from engine_state import service_generation
@@ -86,6 +87,7 @@ pub class Settlement:
     @staticmethod
     pub def run(store: Path, producer: str, records: str, channel: Channel) -> Result[None, Refusal]:
         """Own the worker's store context until its coordinator closes the private stream."""
+        fault_at(FaultBoundary.Waiting)
         mut settlement = Settlement(store=store, producer=producer, records=records, channel=channel)
         return settlement.serve()
 
@@ -131,6 +133,7 @@ pub class Settlement:
         2. Announce the authoritative capture, then produce and publish the selected result.
         3. Release request observations before sending completion, keeping only the caller's live lease.
         """
+        fault_at(FaultBoundary.Submitted)
         # 1. Capture is ordered with production, so a queued edit sees the preceding request's publication.
         capturing = begin_work()
         mut admission = SnapshotAdmission.for_store(store_path(self.store))
@@ -198,6 +201,7 @@ pub class Settlement:
 
     def release(mut self, request: bytes, token: str) -> Result[None, Refusal]:
         """Acknowledge release only after dropping the store lock in its owning process."""
+        fault_at(FaultBoundary.Releasing)
         self.pins = [pin for pin in self.pins if pin.token != token]
         return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
 
