@@ -124,6 +124,35 @@ pub class GitStore:
         _ = self.fetched(pin)?
         return Ok(target)
 
+    pub def pinned_root(self, directory: str) -> Option[tuple[str, str]]:
+        """
+        The extracted tree or admitted copy that `directory` lies in, with the record that names its digest; `None` for
+        a directory in neither. The record, not the path, is what pins the root's contents.
+        """
+        trees = self.root.joinpath(TREES).0 + "/"
+        if directory.startswith(trees):
+            parts = directory[len(trees):].split("/")
+            if len(parts) >= 2:
+                record = self.root.joinpath(TREES).joinpath(parts[0]).joinpath(parts[1] + ".json")
+                return Some((trees + parts[0] + "/" + parts[1], record.0))
+        copies = self.root.joinpath(LOCAL).0 + "/"
+        if directory.startswith(copies):
+            name = directory[len(copies):].split("/")[0]
+            if name != "" and name != CURRENT:
+                return Some((copies + name, self.root.joinpath(LOCAL).joinpath(name + ".json").0))
+        return None
+
+    pub def held(self, repository: str, commit: str, digest: str) -> Result[Option[Path], str]:
+        """
+        The extracted tree of `commit` of `repository` when the store already holds it, extracted with `digest` when one
+        is given; nothing is fetched, so a tree the store lacks answers nothing here.
+        """
+        target = self.tree_path(repository, commit)
+        if let Some(found) = self.recorded(repository, commit)?:
+            if (digest == "" or found.digest == digest) and target.is_dir():
+                return Ok(Some(target))
+        return Ok(None)
+
     pub def origin(self, path: str) -> Result[Option[GitOrigin], str]:
         """The repository, commit and place of a directory inside an extracted tree; `None` for any other directory."""
         prefix = self.root.joinpath(TREES).0 + "/"

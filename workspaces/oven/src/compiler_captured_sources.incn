@@ -4,14 +4,18 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.fs.file import _decode_text
 from std.primitives.hash import sha256
-from pub::incan_platform.store import Lookup, Snapshot, Transaction, begin, commit, get, lookup, stage_put
+from pub::incan_platform.store import (
+    Lookup, Snapshot, Transaction, begin, commit, get, keys_with_prefix, lookup, stage_delete, stage_put,
+)
 from pub::incan_platform.trace import Operation
 from pub::internal_models.records import RecordKey, encode_record_key
-from pub::internal_models.source_value_records import encode_source_text, source_value
+from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_source_text, source_value
 from compiler_source_projection import (
     PlanReading,
     SourceProjection,
+    SourceFamily,
     SourceProjectionRecord,
+    captured_root_key,
     captured_source_key,
     compiler_generation_record,
     positioned_source_key,
@@ -24,13 +28,15 @@ from compiler_source_projection import (
     source_family,
 )
 from core_process import executable
-from observation import observe, source_reading
+from observation import FileMetadata, Ledger, observe, source_reading
 from jec import begin as begin_work, record as record_work
+from compiler_graph_records import decode_record_key
 from engine_capture import CapturedInput, InputRole
 from project_library import provides_source
 from semantic_text import source_comments
 from unit import UnitDescription, dependency_source_roots
 from files import read_bytes
+from git_store import GitStore
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -106,96 +112,213 @@ pub def prepare_captured_source_inputs(
     """
     Stage captured source projections and report only keys whose semantic values differ from the selected view. The
     unit's compiler generation is one of them: under another compiler it changes, and every checked record reads it.
+    A dependency read from a pinned tree is no captured input; its modules are confirmed once per pin instead.
     """
-    mut prepared = transaction
-    mut changed: list[RecordKey] = []
-    mut positioned: Dict[str, bytes] = {}
-    mut carried: set[str] = set()
-    mut projections: Dict[str, SourceProjection] = {}
-    mut moved: list[Tuple[str, str]] = []
-    origin = source_origin(unit)
-    generation = compiler_generation_record(origin, compiler)
-    if stage_changed_projection(selected, prepared, encode_record_key(generation.key)?, generation, positioned)?:
-        changed.append(generation.key)
-    engine = observe(Path(executable()?))?.stamp
-    mut dependency_roots = CapturedDependencyRoots()
-    mut dependency_modules: Dict[str, tuple[str, str]] = {}
+    mut staging = SourceStaging(
+        selected=selected,
+        prepared=transaction,
+        unit=unit,
+        origin=source_origin(unit),
+        engine=observe(Path(executable()?))?.stamp,
+        retain_projections=retain_projections,
+    )
+    staging.generation(compiler)?
     for input in inputs:
         if input.path.endswith(".incn") and input.role in [
             InputRole.Root, InputRole.Member, InputRole.ProjectMember, InputRole.Resolved,
         ]:
-            project_member = input.role == InputRole.ProjectMember
-            if let Some(identity) = captured_source_identity(unit, input.path, project_member, dependency_roots)?:
-                mut declared: list[str] = []
-                mut active: Option[list[str]] = None
-                local = identity[0] == origin
-                if retain_projections and not local:
-                    dependency_modules[input.path] = identity
-                if local:
-                    declared = unit.declared_features
-                    active = Some(unit.active_features)
-                capture = SourceProjectionRecord(
-                    key=captured_source_key(identity[0], identity[1]),
-                    text=capture_marker(engine, input.digest, declared, active),
-                    start=0,
-                    end=0,
+            if let Some(identity) = staging.identity(input.path, input.role == InputRole.ProjectMember)?:
+                staging.stage(input, identity)?
+    staging.pinned()?
+    return Ok(staging.prepared_inputs())
+
+
+model SourceStaging:
+    """One request's source projection in progress: the transaction it stages into and what it found changed."""
+
+    selected: Snapshot
+    prepared: Transaction
+    unit: UnitDescription
+    origin: str
+    # The projecting engine's stamp: every projection is made from it as well as from the module's bytes.
+    engine: str
+    retain_projections: bool
+    roots: CapturedDependencyRoots = CapturedDependencyRoots()
+    changed: list[RecordKey] = []
+    positioned: Dict[str, bytes] = {}
+    carried: set[str] = set()
+    projections: Dict[str, SourceProjection] = {}
+    dependency_modules: Dict[str, tuple[str, str]] = {}
+    moved: list[Tuple[str, str]] = []
+
+    def generation(mut self, compiler: str) -> Result[None, str]:
+        """Stage the unit's compiler generation, which every checked record reads."""
+        generation = compiler_generation_record(self.origin, compiler)
+        slot = encode_record_key(generation.key)?
+        if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
+            self.changed.append(generation.key)
+        return Ok(None)
+
+    def identity(mut self, path: str, project_member: bool) -> Result[Option[Tuple[str, str]], str]:
+        """The package and logical module of one source file, as its Loaf's source root names them."""
+        return captured_source_identity(self.unit, path, project_member, self.roots)
+
+    def stage(mut self, input: CapturedInput, identity: Tuple[str, str]) -> Result[None, str]:
+        """
+        Stage one module's projection. A module captured with the bytes, features and engine its selected projection
+        was made from projects to the same records: its positioned record is carried and nothing is projected again.
+        """
+        mut declared: list[str] = []
+        mut active: Option[list[str]] = None
+        local = identity[0] == self.origin
+        if self.retain_projections and not local:
+            self.dependency_modules[input.path] = identity
+        if local:
+            declared = self.unit.declared_features
+            active = Some(self.unit.active_features)
+        capture = SourceProjectionRecord(
+            key=captured_source_key(identity[0], identity[1]),
+            text=capture_marker(self.engine, input.digest, declared, active),
+            start=0,
+            end=0,
+        )
+        if carried_projection(self.selected, capture, identity, self.positioned)?:
+            if local:
+                self.carried.add(identity[1])
+            return Ok(None)
+        stage_put(self.prepared, encode_record_key(capture.key)?, capture.encoded()?)
+        path = Path(input.path)
+        first = len(self.changed)
+        source, code = stage_source_input(self.prepared, self.unit, input, identity, path)?
+        projection = project_source_file(identity[0], identity[1], path, declared, active, Some(source))?
+        doc_key = projection.documentation_key()
+        doc_slot = encode_record_key(doc_key)?
+        documentation = projection.encoded_documentation()?
+        if store_result(get(self.selected, doc_slot))? != Some(documentation):
+            self.changed.append(doc_key)
+            stage_put(self.prepared, doc_slot, documentation)
+        self.changed.extend(stage_census_members(self.selected, self.prepared, projection.census, projection.bindings)?)
+        for record in [projection.header, projection.declarations, projection.positioned]:
+            self.staged(record)?
+        header_slot = encode_record_key(projection.header.key)?
+        for feature in projection.feature_inputs:
+            prior = store_result(get(self.selected, encode_record_key(feature.key)?))?
+            if prior is None and store_result(get(self.selected, header_slot))? is not None:
+                # A bakery hit publishes no new compiler receipts. Let the first fresh publication install the feature
+                # record, so intervening cache hits cannot certify old unqualified receipts.
+                self.changed.extend([projection.header.key, projection.census.key, feature.key])
+            else:
+                self.staged(feature)?
+        mut records: list[SourceProjectionRecord] = []
+        for facet in projection.placements.keys():
+            records.append(projection.placements[facet])
+        # Only another unit's checked bodies read a declaration's span: a dependency's module stages it.
+        if not local:
+            for facet in projection.spans.keys():
+                records.append(projection.spans[facet])
+        for owner in projection.owners:
+            records.extend([owner, signature_record(owner)])
+        for record in records:
+            self.staged(record)?
+        if moved_code(self.selected, identity, self.changed[first:], code)?:
+            self.moved.append(identity)
+        if self.retain_projections and local:
+            self.projections[identity[1]] = projection
+        return Ok(None)
+
+    def staged(mut self, record: SourceProjectionRecord) -> Result[None, str]:
+        """Stage one projected record, noting its key when its value differs from the selected view's."""
+        slot = encode_record_key(record.key)?
+        if stage_changed_projection(self.selected, self.prepared, slot, record, self.positioned)?:
+            self.changed.append(record.key)
+        return Ok(None)
+
+    def pinned(mut self) -> Result[None, str]:
+        """
+        Confirm each dependency read from a pinned Git tree or an admitted copy once per pin, as the home's installed
+        sources are taken: by one record, never file by file. A pinned source cannot change while its pin holds.
+        """
+        store = match GitStore.existing()?:
+            Some(found) => found
+            None => return Ok(None)
+        for dependency in dependency_source_roots(self.unit):
+            package, directory = dependency
+            if package == self.origin:
+                continue
+            if let Some(pin) = store.pinned_root(directory):
+                self.pinned_package(package, directory, pin[1])?
+        return Ok(None)
+
+    def pinned_package(mut self, package: str, directory: str, record: str) -> Result[None, str]:
+        """
+        Carry one pinned dependency by its capture root, or project every module of its tree and rewrite the root.
+
+        The capture root names the store record that pins the tree, the projecting engine, and the module each source
+        file was projected as. While those hold, its modules are taken from it and nothing else is read. Otherwise each
+        module is staged as a captured module is, a module the previous root named and this tree lacks is retired, and
+        the root is rewritten in the same transaction. So a pin that moved, or another pin of the package projected into
+        this view meanwhile, is projected again before any reader of its records is judged.
+        """
+        key = captured_root_key(package)
+        slot = encode_record_key(key)?
+        header = capture_root_header(self.engine, record, directory)?
+        mut previous: list[str] = []
+        if let Some(stored) = store_result(get(self.selected, slot))?:
+            text = source_text(key, stored)?
+            held = text.startswith(header)
+            for line in text.split("\n"):
+                parts = line.split("\t")
+                if len(parts) == 2 and held:
+                    self.carry_module(parts[0], (package, parts[1]))
+                elif len(parts) == 2:
+                    previous.append(parts[1])
+            if held:
+                return Ok(None)
+        mut lines = [header]
+        mut current: set[str] = set()
+        for path in Ledger(location=Path(""), settle=0).sources(Path(directory), true)?:
+            if let Some(identity) = self.identity(path, false)?:
+                digest = hexlify(sha256.digest(read_bytes(Path(path))?))
+                module = CapturedInput(
+                    path=path, role=InputRole.Member, metadata=unobserved(), digest=digest, settled=false,
                 )
-                # A module captured with the bytes, features and engine its selected projection was made from projects
-                # to the same records: its positioned record is carried and nothing is projected again.
-                if carried_projection(selected, capture, identity, positioned)?:
-                    if local:
-                        carried.add(identity[1])
-                    continue
-                stage_put(prepared, encode_record_key(capture.key)?, capture.encoded()?)
-                path = Path(input.path)
-                first = len(changed)
-                source, code = stage_source_input(prepared, unit, input, identity, path)?
-                projection = project_source_file(identity[0], identity[1], path, declared, active, Some(source))?
-                doc_key = projection.documentation_key()
-                doc_slot = encode_record_key(doc_key)?
-                documentation = projection.encoded_documentation()?
-                if store_result(get(selected, doc_slot))? != Some(documentation):
-                    changed.append(doc_key)
-                    stage_put(prepared, doc_slot, documentation)
-                changed.extend(stage_census_members(selected, prepared, projection.census, projection.bindings)?)
-                for record in [projection.header, projection.declarations, projection.positioned]:
-                    key = encode_record_key(record.key)?
-                    if stage_changed_projection(selected, prepared, key, record, positioned)?:
-                        changed.append(record.key)
-                for feature in projection.feature_inputs:
-                    key = encode_record_key(feature.key)?
-                    prior = store_result(get(selected, key))?
-                    if prior is None and store_result(
-                        get(selected, encode_record_key(projection.header.key)?),
-                    )? is not None:
-                        # A bakery hit publishes no new compiler receipts. Let the first fresh publication install
-                        # the feature record, so intervening cache hits cannot certify old unqualified receipts.
-                        changed.append(projection.header.key)
-                        changed.append(projection.census.key)
-                        changed.append(feature.key)
-                    elif stage_changed_projection(selected, prepared, key, feature, positioned)?:
-                        changed.append(feature.key)
-                for facet in projection.placements.keys():
-                    placement = projection.placements[facet]
-                    if stage_changed_projection(selected, prepared, encode_record_key(placement.key)?, placement, positioned)?:
-                        changed.append(placement.key)
-                # Only another unit's checked bodies read a declaration's span: a path dependency's module stages it.
-                if not local:
-                    for facet in projection.spans.keys():
-                        span = projection.spans[facet]
-                        if stage_changed_projection(selected, prepared, encode_record_key(span.key)?, span, positioned)?:
-                            changed.append(span.key)
-                for owner in projection.owners:
-                    for record in [owner, signature_record(owner)]:
-                        key = encode_record_key(record.key)?
-                        if stage_changed_projection(selected, prepared, key, record, positioned)?:
-                            changed.append(record.key)
-                if moved_code(selected, identity, changed[first:], code)?:
-                    moved.append(identity)
-                if retain_projections and local:
-                    projections[identity[1]] = projection
-    return Ok(PreparedSourceInputs(transaction=prepared, keys=changed, positioned=positioned, carried=carried,
-        projections=projections, dependency_modules=dependency_modules, moved=moved))
+                self.stage(module, identity)?
+                current.add(identity[1])
+                lines.append(f"{path}\t{identity[1]}\n")
+        for module in previous:
+            if module not in current:
+                self.retired(package, module)?
+        self.staged(SourceProjectionRecord(key=key, text="".join(lines), start=0, end=0))?
+        return Ok(None)
+
+    def retired(mut self, package: str, module: str) -> Result[None, str]:
+        """
+        Withdraw every record of a module the previous pin's tree held and this pin's tree lacks, so each reader of them
+        is checked again instead of reading a declaration the pinned tree no longer has.
+        """
+        for family in module_families():
+            prefix = f"{family.value()}\t{SOURCE_PROFILE}\t{package}\t{module}\t"
+            for slot in store_result(keys_with_prefix(self.selected, prefix))?:
+                stage_delete(self.prepared, slot)
+                self.changed.append(decode_record_key(slot).map_err((_) => f"a malformed selected key under {prefix}")?)
+        return Ok(None)
+
+    def carry_module(mut self, path: str, identity: tuple[str, str]) -> None:
+        """Name a carried pinned module for the provider call shapes this request checks."""
+        if self.retain_projections:
+            self.dependency_modules[path] = identity
+
+    def prepared_inputs(self) -> PreparedSourceInputs:
+        """What this request staged and which keys changed."""
+        return PreparedSourceInputs(
+            transaction=self.prepared,
+            keys=self.changed,
+            positioned=self.positioned,
+            carried=self.carried,
+            projections=self.projections,
+            dependency_modules=self.dependency_modules,
+            moved=self.moved,
+        )
 
 
 def stage_source_input(
@@ -270,6 +393,47 @@ def capture_marker(engine: str, digest: str, declared: list[str], active: Option
         Some(features) => parts.append("active:" + ",".join(features))
         None => parts.append("active:none")
     return "\n".join(parts)
+
+
+def capture_root_header(engine: str, record: str, directory: str) -> Result[str, str]:
+    """
+    What a pinned dependency's modules were projected from: the store record that pins its tree, by its digest, the
+    engine that projected them and the source root they were read from. Its module lines follow it.
+    """
+    digest = hexlify(sha256.digest(read_bytes(Path(record))?))
+    return Ok("\n".join(["incan.source-capture-root/1", engine, record, digest, directory]) + "\n")
+
+
+def source_text(key: RecordKey, value: bytes) -> Result[str, str]:
+    """A selected source record's text."""
+    match source_value(key, value)?.decode("utf-8", "strict"):
+        Ok(text) => return Ok(text)
+        Err(error) => return Err(f"selected {key.family} of {key.origin}: invalid UTF-8: {str(error)}")
+
+
+def module_families() -> list[SourceFamily]:
+    """The families keyed by one module: all but the compiler generation, provider call shapes and capture roots."""
+    return [
+        SourceFamily.Header,
+        SourceFamily.DeclarationIndex,
+        SourceFamily.Census,
+        SourceFamily.ScopeName,
+        SourceFamily.FeatureSelection,
+        SourceFamily.OwnerSource,
+        SourceFamily.DeclarationSignature,
+        SourceFamily.OwnerSpan,
+        SourceFamily.Positioned,
+        SourceFamily.OwnerPlacement,
+        SourceFamily.Raw,
+        SourceFamily.Comments,
+        SourceFamily.Documentation,
+        SourceFamily.Capture,
+    ]
+
+
+def unobserved() -> FileMetadata:
+    """The metadata of a pinned module, which no capture observes: its pin vouches for it."""
+    return FileMetadata(device=0, inode=0, size=0, mode=0, modified_ns=0, changed_ns=0)
 
 
 def carried_projection(
