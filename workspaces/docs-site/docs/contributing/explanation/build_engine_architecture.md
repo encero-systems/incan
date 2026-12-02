@@ -777,7 +777,7 @@ Baselines come from the baseline measurement of 2026-10-29 (#2481, bundle 0cb030
 | Frozen definitions never recomputed | Efficiency | Not measured | | | |
 | Two valid unequal payloads: both kept, unit machine-local, receipts pinned, unit-only reuse refused | Correctness | Not covered | | | |
 | Damaged or incomplete capabilities fail closed | Correctness | Not covered | | | |
-| Edits to a local Loaf reach consumers only after re-admission; workspace members need none | Correctness | Not covered | | | |
+| Edits to a local Loaf reach consumers only after re-admission; workspace members need none | Correctness | Not covered | Met: with and without `oven.lock`, an edit leaves the consumer on the admitted copy with no native work, also with the Loaf's directory moved away, until `oven update NAME`; a member's edit reaches the next build | #3530 | `test_local_edits.incn` (three tests) and `test_local_admission.incn::test_admission_through_the_lock` |
 | Rust body edit with equal interop facts re-checks no Incan caller | Efficiency | Not measured | | | |
 | Borrow-shape change re-checks every Incan caller and re-decides borrowing | Correctness | Not covered | | | |
 | Two-way Incan and Rust interop in one Loaf (RFC 097) builds with no cycle | Correctness | Not covered | | | |

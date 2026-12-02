@@ -1,0 +1,454 @@
+"""
+Board check 7.1: a consumer builds an admitted local Loaf from its admitted copy, so an edit to the Loaf's directory
+reaches the consumer only after `oven update NAME` admits it again, with or without an `oven.lock`. A workspace
+member's edit needs none. The Loaf has a compiled Rust part, so the copy holds everything its build reads.
+
+A local Loaf is one admission however an edge spells or reaches it: nested in another Loaf, shared by a diamond, or
+shared by projects on one Bakery. Its diagnostics name the files in its directory, not its copy.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import make_directory, write
+from local_admission import loaf_entries
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_a_locked_consumer_sees_an_edit_only_after_readmission() -> Result[None, str]:
+    """
+    With `oven.lock`: an edit leaves the consumer's build on the admitted copy, doing no native work, and so does a
+    build with the Loaf's directory moved away; `oven update leaf` brings the edit.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    leaf(root.joinpath("leaf"), "7")?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    locked = run(oven(), ["lock"], app, store)?
+    assert "admitted the local Loaf leaf from" in locked.printed, f"`oven lock` did not admit: {locked.printed}"
+    first = built(app, store)?
+    assert first.value == "7", f"the first build printed {first.value}"
+    verify_unadmitted_edit(root, app, store)?
+    _ = run(oven(), ["update", "leaf"], app, store)?
+    updated = built(app, store)?
+    assert updated.value == "8", f"`oven update leaf` did not bring the edit: {updated.value}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_consumer_without_a_lock_sees_an_edit_only_after_readmission() -> Result[None, str]:
+    """
+    Without `oven.lock`: the first build admits the Loaf and says so once; later builds say nothing, an edit leaves
+    them on the admitted copy, doing no native work, even with the directory moved away; `oven update leaf` brings it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    leaf(root.joinpath("leaf"), "7")?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    first = built(app, store, admits=true)?
+    assert first.value == "7", f"the first build printed {first.value}"
+    again = built(app, store)?
+    assert again.value == "7" and proof_count(again.report, "native_bakes")? == 0, "an unchanged build did native work"
+    verify_unadmitted_edit(root, app, store)?
+    assert not app.joinpath("oven.lock").is_file(), "a build wrote oven.lock"
+    _ = run(oven(), ["update", "leaf"], app, store)?
+    updated = built(app, store)?
+    assert updated.value == "8", f"`oven update leaf` did not bring the edit: {updated.value}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_consumer_without_a_lock_built_from_its_root_sees_an_edit_only_after_readmission() -> Result[None, str]:
+    """
+    Without `oven.lock`, a request started at the consumer's root (`incan build .`): an edit leaves the build on the
+    admitted copy, evaluating and baking nothing, until `oven update leaf` admits the edit and the build bakes it.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    leaf(root.joinpath("leaf"), "7")?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    _ = from_root(app, store)?
+    write(root.joinpath("leaf/rust/src/lib.rs"), native("8"))?
+    edited = from_root(app, store)?
+    assert proof_count(edited, "native_bakes")? == 0, "an unadmitted edit started native work"
+    assert proof_count(edited, "unit_evaluations")? == 0, "an unadmitted edit re-evaluated a unit"
+    _ = run(oven(), ["update", "leaf"], app, store)?
+    updated = from_root(app, store)?
+    assert proof_count(updated, "native_bakes")? > 0, "`oven update leaf` did not bring the edit to the build"
+    assert built(app, store)?.value == "8", "the program does not print the admitted edit"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_loaf_admitted_before_it_joined_the_workspace_builds_from_its_sources() -> Result[None, str]:
+    """
+    A Loaf the consumer admitted while it stood alone, and that then joins the consumer's workspace, builds from its
+    sources: a request started at the program's source file reads the root's workspace beside the project's manifest,
+    so the member's next edit reaches the program at once although the Bakery still remembers the admission.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    leaf(root.joinpath("leaf"), "7")?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    first = built(app, store, admits=true)?
+    assert first.value == "7", f"the first build printed {first.value}"
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
+    write(root.joinpath("leaf/rust/src/lib.rs"), native("8"))?
+    edited = built(app, store)?
+    assert edited.value == "8", f"a member's edit did not reach its consumer: {edited.value}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_workspace_members_edit_reaches_its_consumer_at_once() -> Result[None, str]:
+    """A Loaf that is a member of the consumer's workspace is not admitted: its edit reaches the next build."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
+    leaf(root.joinpath("leaf"), "7")?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    first = built(app, store)?
+    assert first.value == "7", f"the first build printed {first.value}"
+    write(root.joinpath("leaf/rust/src/lib.rs"), native("8"))?
+    edited = built(app, store)?
+    assert edited.value == "8", f"a member's edit did not reach its consumer: {edited.value}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_rust_read_outside_the_selected_sources_is_named() -> Result[None, str]:
+    """
+    A Rust part that reads a file outside its `.rs` tree fails its build from the admitted copy, and the failure names
+    that file relative to the Loaf as one the Loaf's facets do not select, not only rustc's path into the Bakery.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    leaf(root.joinpath("leaf"), "7")?
+    make_directory(root.joinpath("leaf/data"))?
+    write(root.joinpath("leaf/data/value.txt"), "7\n")?
+    reading = "pub fn native_value() -> i64 {\n    include_str!(\"../../data/value.txt\").trim().parse().unwrap()\n}\n"
+    write(root.joinpath("leaf/rust/src/lib.rs"), reading)?
+    app = consumer(root.joinpath("app"), "../leaf")?
+    match run(binary(), ["run", "src/main.incn"], app, store):
+        Ok(_) => return Err("a Rust read outside the selected sources built from the admitted copy")
+        Err(refusal) =>
+            physical = io_result(root.joinpath("leaf").resolve())?
+            named = f"`data/value.txt` is not among the sources the facets of the local Loaf at {physical.0} select"
+            assert named in refusal, refusal
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_local_loafs_own_path_dependency_is_read_from_its_admission() -> Result[None, str]:
+    """
+    `app` depends on `lib_a`, which depends on the Rust Loaf `lib_b`, none a workspace member. Each is admitted under
+    its own digest, and `lib_a`'s copy reaches `lib_b` through the admission of the directory `lib_b` was admitted
+    from, so the program prints `lib_b`'s value, also with both directories moved away. `oven update crates-io/lib_b`
+    brings `lib_b`'s edit and leaves `lib_a`'s copy as it is; `oven update` admits the whole chain again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    chain_rust(root.joinpath("lib_b"), "40")?
+    chain_library(root.joinpath("lib_a"), "2")?
+    app = chain_consumer(root.joinpath("app"))?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "42", f"the first build printed {first.printed}"
+    admitted = [line for line in first.errors.split("\n") if "admitted the local Loaf" in line]
+    assert len(admitted) == 2, f"the chain was not admitted Loaf by Loaf: {first.errors}"
+    for name in ["lib_a", "lib_b"]:
+        _ = io_result(root.joinpath(name).rename(root.joinpath(f"{name}-moved-away")))?
+    moved = run(binary(), ["run", "src/main.incn"], app, store)
+    for name in ["lib_a", "lib_b"]:
+        _ = io_result(root.joinpath(f"{name}-moved-away").rename(root.joinpath(name)))?
+    assert moved?.printed.strip() == "42", "the chain did not build from its copies with its directories gone"
+    write(root.joinpath("lib_b/src/lib.rs"), chain_native("41"))?
+    chain_library(root.joinpath("lib_a"), "3")?
+    _ = run(oven(), ["update", "crates-io/lib_b"], app, store)?
+    updated = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert updated.printed.strip() == "43", f"`oven update` of lib_b alone printed {updated.printed}"
+    _ = run(oven(), ["update"], app, store)?
+    everything = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert everything.printed.strip() == "44", f"`oven update` of the chain printed {everything.printed}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_nested_local_loaf_is_admitted_on_its_own() -> Result[None, str]:
+    """
+    `outer` keeps its own path dependency `inner` inside its directory, as `deps/inner`. Each is admitted under its own
+    digest and `outer`'s copy holds none of `inner`'s files: `outer`'s edge leads from the directory `outer` was
+    admitted from to `inner`'s admission, so the program prints both values, also with `outer` moved away.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    incan_loaf(root.joinpath("outer/deps/inner"), "inner", [], "40")?
+    incan_loaf(root.joinpath("outer"), "outer", [("inner", "deps/inner")], "inner_value() + 2")?
+    copied = [entry.path for entry in loaf_entries(root.joinpath("outer"))? if entry.path.startswith("deps/")]
+    assert len(copied) == 0, f"`outer`'s copy holds the nested Loaf's files: {copied}"
+    app = incan_program(root.joinpath("app"), [("outer", "../outer")], "outer_value()")?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "42", f"the first build printed {first.printed}"
+    admitted = admissions(first)
+    nested = "Loaf inner from" in "\n".join(admitted)
+    assert len(admitted) == 2 and nested, f"the nested Loaf was not admitted on its own: {first.errors}"
+    away = root.joinpath("outer-moved-away")
+    _ = io_result(root.joinpath("outer").rename(away))?
+    moved = run(binary(), ["run", "src/main.incn"], app, store)
+    _ = io_result(away.rename(root.joinpath("outer")))?
+    assert moved?.printed.strip() == "42", "the nested Loaf was not read from its admission with `outer` gone"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_a_diamond_admits_its_shared_loaf_once() -> Result[None, str]:
+    """
+    `app` keeps its dependencies in its own directory. It depends on `left` and `right`, which both depend on `core`,
+    `right` through a link to its directory, and on `core` itself, which it reaches before the other two. The first
+    build, without a lock, admits each Loaf once, `core` once whichever Loaf and spelling reach it first, so the lock
+    and graph hold it once, and prints the sum; the next build admits nothing and prints it again.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    deps = root.joinpath("app/deps")
+    incan_loaf(deps.joinpath("core"), "core", [], "40")?
+    _ = io_result(deps.joinpath("core-link").symlink_to(deps.joinpath("core")))?
+    incan_loaf(deps.joinpath("left"), "left", [("core", "../core")], "core_value() + 1")?
+    incan_loaf(deps.joinpath("right"), "right", [("core", "../core-link")], "core_value() + 1")?
+    reached = [("left", "deps/left"), ("right", "deps/right"), ("core", "deps/core")]
+    app = incan_program(root.joinpath("app"), reached, "left_value() + right_value() + core_value()")?
+    first = run(binary(), ["run", "src/main.incn"], app, store)?
+    assert first.printed.strip() == "122", f"the first build printed {first.printed}{first.errors}"
+    admitted = admissions(first)
+    core = [line for line in admitted if "Loaf core from" in line]
+    assert len(admitted) == 3 and len(core) == 1, f"the diamond was not admitted once per Loaf: {first.errors}"
+    again = run(binary(), ["run", "src/main.incn"], app, store)?
+    quiet = again.errors == ""
+    assert again.printed.strip() == "122" and quiet, f"the next build printed {again.printed}{again.errors}"
+    return stop_example_engine(binary(), store)
+
+
+pub def test_projects_sharing_a_bakery_by_a_relative_path_compile_a_loaf_once() -> Result[None, str]:
+    """
+    Two programs in one directory depend on `leaf`, the second through a link to its directory, and select one Bakery
+    by a relative `INCAN_BAKERY`, which the engine they start receives by its one spelling. The first build admits and
+    compiles `leaf`; the second admits nothing, does no native work and prints the same value.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    leaf(root.joinpath("leaf"), "7")?
+    _ = io_result(root.joinpath("leaf-link").symlink_to(root.joinpath("leaf")))?
+    _ = consumer(root.joinpath("first"), "../leaf")?
+    _ = consumer(root.joinpath("second"), "../leaf-link")?
+    first = run(binary(), ["run", "first/src/main.incn", "--engine-report"], root, Path("bakery"))?
+    assert first.printed.split("\n")[1] == "7", f"the first program printed {first.printed}"
+    assert len(admissions(first)) == 1, f"the first build did not admit `leaf` once: {first.errors}"
+    second = run(binary(), ["run", "second/src/main.incn", "--engine-report"], root, Path("bakery"))?
+    assert second.printed.split("\n")[1] == "7", f"the second program printed {second.printed}"
+    assert second.errors == "", f"the second build printed to standard error: {second.errors}"
+    report = command_proof(second.printed.encode("utf-8"))?
+    assert proof_count(report, "native_bakes")? == 0, "the second project compiled the shared Loaf again"
+    return stop_example_engine(binary(), root.joinpath("bakery"))
+
+
+pub def test_a_copied_loafs_diagnostics_name_its_original_files() -> Result[None, str]:
+    """
+    A type error in an admitted local Loaf fails its consumer's build from the admitted copy, and the diagnostic names
+    the file in the Loaf's directory, the one a user opens and edits, never a path into the Bakery.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    incan_loaf(root.joinpath("broken"), "broken", [], "\"not a number\"")?
+    app = incan_program(root.joinpath("app"), [("broken", "../broken")], "broken_value()")?
+    match run(binary(), ["run", "src/main.incn"], app, store):
+        Ok(_) => return Err("a type error in an admitted copy built")
+        Err(refusal) =>
+            physical = io_result(root.joinpath("broken").resolve())?
+            assert physical.joinpath("src/lib.incn").0 in refusal, refusal
+            assert "/git/local/" not in refusal, f"the diagnostic names the admitted copy: {refusal}"
+    return stop_example_engine(binary(), store)
+
+
+def incan_loaf(root: Path, name: str, dependencies: list[tuple[str, str]], value: str) -> Result[None, str]:
+    """
+    An Incan library Loaf `name` whose `{name}_value` returns `value`, with a path dependency on each (name, path) of
+    `dependencies`, whose values `value` may use.
+    """
+    make_directory(root.joinpath("src"))?
+    manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    write(root.joinpath("loaf.toml"), manifest + edges(dependencies))?
+    declaration = f"pub def {name}_value() -> int:\n    \"\"\"The Loaf's value.\"\"\"\n    return {value}\n"
+    return write(root.joinpath("src/lib.incn"), imports(dependencies) + declaration)
+
+
+def incan_program(root: Path, dependencies: list[tuple[str, str]], printed: str) -> Result[Path, str]:
+    """A program with a path dependency on each (name, path) of `dependencies` that prints `printed`."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(root.joinpath("loaf.toml"), manifest + "\n[dependencies]\n" + edges(dependencies))?
+    write(root.joinpath("src/main.incn"), imports(dependencies) + f"def main() -> None:\n    println({printed})\n")?
+    return Ok(io_result(root.resolve())?)
+
+
+def edges(dependencies: list[tuple[str, str]]) -> str:
+    """The `[dependencies]` lines of the path dependencies given as (name, path) pairs."""
+    return "".join([f"{name} = {{ path = \"{path}\" }}\n" for name, path in dependencies])
+
+
+def imports(dependencies: list[tuple[str, str]]) -> str:
+    """The import of each dependency's value, then the blank lines before the first declaration."""
+    if len(dependencies) == 0:
+        return ""
+    return "".join([f"from pub::{name} import {name}_value\n" for name, _ in dependencies]) + "\n\n"
+
+
+def admissions(ran: Ran) -> list[str]:
+    """The lines in which a command said it admitted a local Loaf."""
+    return [line for line in ran.errors.split("\n") if "admitted the local Loaf" in line]
+
+
+def chain_rust(root: Path, value: str) -> Result[None, str]:
+    """The Rust Loaf at the end of the chain, whose `b_value` returns `value`."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"crates-io/lib_b\"\nversion = \"1.0.0\"\n\n[rust]\nname = \"lib_b\"\n"
+    write(root.joinpath("loaf.toml"), manifest + "type = \"lib\"\nbuild-script = false\n")?
+    return write(root.joinpath("src/lib.rs"), chain_native(value))
+
+
+def chain_native(value: str) -> str:
+    """The Rust Loaf's source, returning `value`."""
+    return f"/// The chain's base value.\npub fn b_value() -> i64 {{\n    {value}\n}}\n"
+
+
+def chain_library(root: Path, added: str) -> Result[None, str]:
+    """The Incan Loaf in the middle of the chain, adding `added` to the Rust Loaf's value."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"lib_a\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    write(root.joinpath("loaf.toml"), manifest + "lib_b = { loaf = \"crates-io/lib_b\", path = \"../lib_b\" }\n")?
+    library = f"from rust::lib_b import b_value\n\n\npub def a_value() -> int:\n    return b_value() + {added}\n"
+    return write(root.joinpath("src/lib.incn"), library)
+
+
+def chain_consumer(root: Path) -> Result[Path, str]:
+    """The program at the start of the chain, printing `lib_a`'s value."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(root.joinpath("loaf.toml"), manifest + "\n[dependencies]\nlib_a = { path = \"../lib_a\" }\n")?
+    program = "from pub::lib_a import a_value\n\n\ndef main() -> None:\n    println(a_value())\n"
+    write(root.joinpath("src/main.incn"), program)?
+    return Ok(io_result(root.resolve())?)
+
+
+def verify_unadmitted_edit(root: Path, app: Path, store: Path) -> Result[None, str]:
+    """
+    Edit the Loaf's Rust and Incan sources: the next build still prints the admitted value and does no native work.
+    With the directory moved away, the build reads the copy alone. The directory is moved back with the edit.
+    """
+    write(root.joinpath("leaf/rust/src/lib.rs"), native("8"))?
+    module = "pub def extra() -> int:\n    \"\"\"An unadmitted module.\"\"\"\n    return 1\n"
+    write(root.joinpath("leaf/src/extra.incn"), module)?
+    edited = built(app, store)?
+    assert edited.value == "7", f"an unadmitted edit reached the consumer: {edited.value}"
+    assert proof_count(edited.report, "native_bakes")? == 0, "an unadmitted edit started native work"
+    assert proof_count(edited.report, "unit_evaluations")? == 0, "an unadmitted edit re-evaluated a unit"
+    away = root.joinpath("leaf-moved-away")
+    _ = io_result(root.joinpath("leaf").rename(away))?
+    moved = built(app, store)
+    _ = io_result(away.rename(root.joinpath("leaf")))?
+    assert moved?.value == "7", "the consumer did not build from the admitted copy with the directory gone"
+    return Ok(None)
+
+
+model Built:
+    """One build's engine report and the value its program printed."""
+
+    pub report: JsonValue
+    pub value: str
+
+
+model Ran:
+    """One finished command's standard output and standard error."""
+
+    pub printed: str
+    pub errors: str
+
+
+def built(app: Path, store: Path, admits: bool = false) -> Result[Built, str]:
+    """
+    Run the consumer with an engine report. Its standard error is empty, unless this build is the one that admits
+    the Loaf, which says so in one line and nothing else.
+    """
+    outcome = run(binary(), ["run", "src/main.incn", "--engine-report"], app, store)?
+    if admits:
+        lines = [line for line in outcome.errors.split("\n") if line != ""]
+        assert len(lines) == 1 and "admitted the local Loaf leaf from" in lines[0], outcome.errors
+    else:
+        assert outcome.errors == "", f"a build printed to standard error: {outcome.errors}"
+    lines = outcome.printed.split("\n")
+    report = command_proof(outcome.printed.encode("utf-8"))?
+    return Ok(Built(report=report, value=lines[1]))
+
+
+def from_root(app: Path, store: Path) -> Result[JsonValue, str]:
+    """Build the consumer from its root with an engine report, and return the report."""
+    outcome = run(binary(), ["build", ".", "--engine-report"], app, store)?
+    return command_proof(outcome.printed.encode("utf-8"))
+
+
+def run(program: str, arguments: list[str], directory: Path, store: Path) -> Result[Ran, str]:
+    """Run one command in `directory` against `store`, refusing a failed command with what it printed."""
+    outcome = Command
+        .new(program)
+        .args(arguments)
+        .current_dir(directory.0)
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        command = " ".join([program] + arguments)
+        return Err(f"{command} failed: {printed}{errors}")
+    return Ok(Ran(printed=printed, errors=errors))
+
+
+def leaf(root: Path, value: str) -> Result[None, str]:
+    """A local Loaf `leaf` whose Incan `value` returns what its compiled Rust part returns."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("rust/src"))?
+    manifest = "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"leaf_native\"\ntype = \"lib\"\n"
+    write(root.joinpath("loaf.toml"), manifest + "edition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n")?
+    library = "from rust::leaf_native import native_value\n\n\npub def value() -> int:\n    return native_value()\n"
+    write(root.joinpath("src/lib.incn"), library)?
+    return write(root.joinpath("rust/src/lib.rs"), native(value))
+
+
+def native(value: str) -> str:
+    """The Loaf's Rust part, returning `value`."""
+    return f"/// The value the Loaf's consumers print.\npub fn native_value() -> i64 {{\n    {value}\n}}\n"
+
+
+def consumer(root: Path, dependency: str) -> Result[Path, str]:
+    """A program that depends on `leaf` at `dependency` and prints its value."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(root.joinpath("loaf.toml"), manifest + f"\n[dependencies]\nleaf = {{ path = \"{dependency}\" }}\n")?
+    program = "from pub::leaf import value\n\n\ndef main() -> None:\n    println(value())\n"
+    write(root.joinpath("src/main.incn"), program)?
+    return Ok(io_result(root.resolve())?)
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+def oven() -> str:
+    """The `oven` command beside the engine under test."""
+    return Path(binary()).parent().joinpath("oven").0

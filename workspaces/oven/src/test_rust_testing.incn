@@ -15,6 +15,7 @@ from darwin_executable import normalized_macho
 from files import make_directory, read, read_bytes, write
 from graph_dependencies import prepare_graph
 from graph_rust import inspect_rust
+from intake import ManifestReader
 from features import FeatureRequest
 from rust_testing import build_rust_tests
 from loaf_local_graph import LocalEdge, LocalFacet
@@ -56,6 +57,8 @@ pub def test_rust_facet_reports_passing_and_failing_tests() -> Result[None, str]
     make_directory(helper.joinpath("src"))?
     make_directory(alternate.joinpath("src"))?
     make_directory(project.joinpath("tests"))?
+    # The Loaves are one workspace, so an edit to the helper reaches its consumers without admitting it again.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = ['project', 'helper', 'alternate', 'graph_consumer']\n")?
     # 1. The test helper is absent from production dependencies.
     manifest = "[project]\nname='facet_tests'\nversion='1.0.0'\n[rust]\ntype='lib'\nedition='2024'\n"
     binaries = "[[rust.bin]]\nname='facet_tests'\npath='src/main.rs'\n"
@@ -225,10 +228,11 @@ def verify_mixed_provider(request: RustBuild, root: Path) -> Result[None, str]:
     for project in [root, outer, bridge, mixed]:
         make_directory(project.joinpath("src"))?
     make_directory(mixed.joinpath("rust/src"))?
-    write(
-        root.joinpath("loaf.toml"),
-        "[project]\nname='mixed_consumer'\nversion='1.0.0'\n[rust]\nedition='2024'\n[[rust.bin]]\nname='mixed_consumer'\npath='src/main.rs'\n[dependencies]\nouter={path='outer'}\n",
-    )?
+    consumer = "[project]\nname='mixed_consumer'\nversion='1.0.0'\n[rust]\nedition='2024'\n"
+    binary = "[[rust.bin]]\nname='mixed_consumer'\npath='src/main.rs'\n[dependencies]\nouter={path='outer'}\n"
+    # The chain and its Rust root are one workspace, so each Loaf of the chain builds in its own directory.
+    members = "[workspace]\nmembers=['outer', 'outer/deps/bridge', 'outer/deps/bridge/deps/mixed']\n"
+    write(root.joinpath("loaf.toml"), consumer + binary + members)?
     write(root.joinpath("src/main.rs"), "fn main() { println!(\"{}\", outer::value()); }\n")?
     write(
         outer.joinpath("loaf.toml"),
@@ -260,6 +264,8 @@ def verify_mixed_provider(request: RustBuild, root: Path) -> Result[None, str]:
     )?
     mut selected = request
     selected.project = root.0
+    # Another root is another preparation, which reads its own workspace, as a command for this root would.
+    selected.manifests = ManifestReader()
     selected.rust_facet_dependencies = true
     selected.incan_compiler = Some(compile_incan_library)
     programs = build_rust(selected)?

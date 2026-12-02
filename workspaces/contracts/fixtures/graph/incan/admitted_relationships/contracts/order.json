@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "stable_model_id": "graph.contracts.Order",
+  "logical_type_name": "ContractOrder",
+  "publishable": true,
+  "fields": [
+    {"name": "id", "type": "int"}
+  ]
+}

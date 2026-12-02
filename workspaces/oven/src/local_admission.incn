@@ -4,8 +4,14 @@ Admit a local Loaf that is no workspace member by copy, as a registry user would
 The files its facets select (`loaf_sources`) are placed in the Bakery's Git store under the digest of their canonical
 source archive, exactly as a fetched commit's tree is. The root's lock pins that digest, and the Bakery remembers it
 for the directory, so a consumer without a lock keeps the same admission. A build never admits again on its own: once
-an admission is remembered and the store holds the copy, the directory is not read again for it. `oven update NAME`
-admits the Loaf again. A workspace member is not admitted.
+an admission is remembered and the store holds the copy, consumers build from the copy and the directory is not read
+again, so later edits reach them only after `oven update NAME` admits the Loaf again. A workspace member is not
+admitted and builds from its sources.
+
+A local Loaf is one Loaf however an edge spells or reaches its directory: every edge to it reads the one copy, and the
+copy's own path edges lead from the directory it was admitted from, so a Loaf nested in another is admitted on its own
+and never as part of its parent's copy. The admission records each copied file, and the graph, diagnostics and editors
+name a copied file by its place in that directory, the file a user opens and edits.
 """
 
 from std.fs import Path
@@ -18,16 +24,10 @@ from source_archive_codec import TarEntry, archive_digest
 from error_text import intake_result
 
 
-pub def held_copy(pins: Borrowed[GitPins], directory: str) -> Result[bool, str]:
-    """Whether the lock pins the local Loaf at `directory` and the store holds its copy, so nothing need be read."""
-    match pins.local_pin(directory):
-        None => return Ok(false)
-        Some(pin) => return Ok(GitStore.selected()?.admitted(pin.digest)? is not None)
-
-
-pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapshot) -> Result[None, str]:
+pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapshot) -> Result[LocalPin, str]:
     """
-    Admit the local Loaf at `directory`, whose manifest is `snapshot`, by copy, unless an admission already answers.
+    Admit the local Loaf at `directory`, whose manifest is `snapshot`, by copy, unless an admission already answers,
+    and return the pin that admits it.
 
     1. The lock's pin answers first, then the digest this Bakery admits the directory at, unless `oven update` moves
        the Loaf. A remembered copy the store holds is used without reading the directory.
@@ -50,24 +50,25 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
     if let Some(pin) = remembered:
         if store.admitted(pin.digest)? is not None:
             pins.pin_local(pin, "")
-            return Ok(None)
+            return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
         entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
-        _ = store.admit(directory, entries)?
+        _ = store.admit(directory, name, entries)?
         pins.pin_local(pin, "")
-        return Ok(None)
+        return Ok(pin)
     # 3. A first admission, or one `oven update` asked for.
     if pins.runs_locked():
         return Err(not_pinned(name, directory))
     entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
-    digest = store.admit(directory, entries)?
+    digest = store.admit(directory, name, entries)?
     line = admission_line(name, directory, entries, digest)
-    pins.pin_local(LocalPin(name=name, directory=directory.0, digest=digest), line)
-    return Ok(None)
+    admitted = LocalPin(name=name, directory=directory.0, digest=digest)
+    pins.pin_local(admitted, line)
+    return Ok(admitted)
 
 
 def not_pinned(name: str, directory: Path) -> str:
@@ -102,11 +103,14 @@ def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSele
 
 
 def admission_line(name: str, directory: Path, entries: list[TarEntry], digest: str) -> str:
-    """What was admitted from where: its name, directory, file count, size and digest."""
+    """What was admitted from where, how much, and when edits to it arrive."""
     mut size = 0
     for entry in entries:
         size += len(entry.data)
-    return f"admitted the local Loaf {name} from {directory.0} by copy ({len(entries)} files, {size} bytes, {digest})"
+    counted = f"{len(entries)} files, {size} bytes, {digest}"
+    edits = f"later edits to it reach consumers after `oven update {name}`"
+    members = "while a workspace member builds from its sources"
+    return f"admitted the local Loaf {name} from {directory.0} by copy ({counted}); {edits}, {members}"
 
 
 def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
@@ -116,3 +120,20 @@ def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
         + f"which {recorder} records, and the directory's files now have the digest {found}; run `oven update "
         + f"{pin.name}` to admit it again"
     )
+
+
+pub def unselected_reads(diagnostics: str) -> Result[list[str], str]:
+    """
+    One line for each file a failed compile could not read inside an admitted copy: the file, relative to its Loaf,
+    is not among the sources the Loaf's facets select, so the copy does not hold it. Only a compile names such a read.
+    """
+    mut lines: list[str] = []
+    store = match GitStore.existing()?:
+        Some(found) => found
+        None => return Ok(lines)
+    for part in diagnostics.split("couldn't read `")[1:]:
+        if let Some(found) = store.copy_member(part.split("`")[0])?:
+            relative, origin = found
+            selected = f"is not among the sources the facets of the local Loaf at {origin} select"
+            lines.append(f"`{relative}` {selected}, so its admitted copy does not hold it")
+    return Ok(lines)

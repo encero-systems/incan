@@ -171,8 +171,9 @@ def update_plan(name: str, original: str, manifest: str) -> Result[tuple[Manifes
 def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]:
     """
     The local Loaves admitted by copy that `oven update NAME` can name, by name, each with its path from the root:
-    those the root's lock pins, and the path dependencies its manifest declares that are no workspace members, which a
-    consumer without a lock reaches through the Bakery's admission.
+    those the root's lock pins, and the path dependencies that are no workspace members, which a consumer without a
+    lock reaches through the Bakery's admission: the root's own, and theirs in turn, each resolved against the
+    directory of the Loaf that declares it.
     """
     root = Path(manifest).parent()
     mut found: Dict[str, str] = {}
@@ -182,27 +183,48 @@ def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]
             if entry.origin == "path" and entry.checksum != "":
                 found[entry.name] = entry.path
     members = intake_result(root_members(io_result(root.resolve())?))?
-    document = intake_result(parse_document(original.encode("utf-8"), manifest))?
-    for dependency in document.intent.dependencies:
-        if dependency.git is not None or dependency.path == "":
-            continue
-        directory = match root.joinpath(dependency.path).resolve():
-            Ok(found_directory) => found_directory
+    start = io_result(root.resolve())?
+    mut pending: list[str] = [start.0]
+    mut seen: set[str] = set([start.0])
+    while len(pending) > 0:
+        directory = Path(pending.pop())
+        mut text = original
+        mut declared = manifest
+        if directory.0 != start.0:
+            declared = directory.joinpath("loaf.toml").0
+            # A dependency that cannot be read is refused by the lock that follows, which names why.
+            text = match read(Path(declared)):
+                Ok(read_text) => read_text
+                Err(_) => continue
+        document = match parse_document(text.encode("utf-8"), declared):
+            Ok(document_read) => document_read
             Err(_) => continue
-        if let Some(workspace) = members:
-            if workspace.holds(directory):
+        if directory.0 != start.0 and document.intent.name not in found:
+            found[document.intent.name] = relative_place(start, directory)
+        for dependency in document.intent.dependencies:
+            if dependency.git is not None or dependency.path == "":
                 continue
-        # A dependency that cannot be read is refused by the lock that follows, which names why.
-        declared = directory.joinpath("loaf.toml")
-        text = match read(declared):
-            Ok(read_text) => read_text
-            Err(_) => continue
-        match parse_document(text.encode("utf-8"), declared.0):
-            Ok(document_read) =>
-                if document_read.intent.name not in found:
-                    found[document_read.intent.name] = dependency.path
-            Err(_) => pass
+            target = match directory.joinpath(dependency.path).resolve():
+                Ok(found_directory) => found_directory
+                Err(_) => continue
+            if let Some(workspace) = members:
+                if workspace.holds(target):
+                    continue
+            if target.0 not in seen:
+                seen.add(target.0)
+                pending.append(target.0)
     return Ok(found)
+
+
+def relative_place(root: Path, directory: Path) -> str:
+    """How a manifest at `root` would spell the path to `directory`: relative when it is beside or below the root."""
+    common = root.0.split("/")
+    target = directory.0.split("/")
+    mut shared = 0
+    while shared < len(common) and shared < len(target) and common[shared] == target[shared]:
+        shared += 1
+    ups = [".." for step in range(len(common) - shared)]
+    return "/".join(ups + target[shared:])
 
 
 def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:
