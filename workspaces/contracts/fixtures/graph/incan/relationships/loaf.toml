@@ -11,3 +11,6 @@ checked = { path = "deps/checked" }
 
 [tool.incan.codegraph]
 sources = ["context"]
+
+[workspace]
+members = ["deps/checked"]

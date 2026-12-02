@@ -65,6 +65,8 @@ Accepted local-edge fields are `path`, `optional` (default `false`), `default-fe
 
 A path dependency that is not a member of the root project's workspace is admitted by copy when the project is resolved: Oven copies what the dependency's source archive would hold for a registry user, which is its `loaf.toml`, the sources its facets select, its `oven.lock`, and a license and README at its root when present, into the bakery under the digest of that archive, and the root's `oven.lock` records the digest. Admission does not require a license or a README; publication does. Files no facet selects, such as notes or tests outside the source root, are not copied, and a selected link or a file that is not a regular file is refused by name. A workspace member is not admitted.
 
+A consumer builds an admitted dependency from its admitted copy, with or without an `oven.lock`, and never admits it again on its own. Later edits to the dependency's directory reach the consumer only after `oven update NAME` admits it again, and the consumer still builds when that directory is gone. The root's `oven.lock` pins the admitted digest; without a lock, the bakery remembers the admission for every consumer that uses it. A workspace member builds from its sources, so its edits reach the other members at once.
+
 A registry dependency requires `loaf` and `version`. It also accepts `features` (default empty), `default-features` (default `true`), `optional` (default `false`) and `target`.
 
 ```toml

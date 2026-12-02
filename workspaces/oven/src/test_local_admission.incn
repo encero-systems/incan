@@ -49,7 +49,7 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
     """
     Board check 7.2: just before admission the Loaf's digest is absent from the configured Bakery. After it, the same
     bytes are there under that digest, its record names it and each copied file, and the lock pins it. One line says
-    what was admitted from where, with its file count, size and digest.
+    what was admitted from where, with its file count, size and digest, and that edits arrive after `oven update NAME`.
     """
     leaf_root = sandbox.joinpath("leaf")
     leaf(leaf_root, "7")?
@@ -64,7 +64,8 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
     line = locked.admitted[0]
     physical = io_result(leaf_root.resolve())?
     assert f"admitted the local Loaf leaf from {physical.0} by copy ({len(entries)} files, " in line, line
-    assert line.endswith(f"{digest})"), line
+    assert f"{digest}); later edits to it reach consumers after `oven update leaf`" in line, line
+    assert line.endswith("while a workspace member builds from its sources"), line
     assert local_entry(app_root, "leaf")?.checksum == digest, read(lock_path(app_root))?
     # The copy holds exactly the selected files, and reading it as admission reads a Loaf gives back the same digest.
     match store.admitted(digest)?:

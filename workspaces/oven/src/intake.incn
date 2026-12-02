@@ -11,11 +11,10 @@ from std.graph import Dag, NodeId
 from manifest_errors import IntakeError, IntakeErrorKind
 from pub::incan_platform.trace import Operation
 from files import read
-from git_pins import GitLoaf, GitPins, GitSource
-from home_paths import home
+from git_pins import DependencySource, GitLoaf, GitPins, GitSource, LocalPin
 from jec import begin, record
 from loaf_identity import crate_name
-from local_admission import admit_local, held_copy
+from local_admission import admit_local
 from lock_format import lock_path, read_lock_text
 from loaf_sources import source_root_for
 from observation import observe
@@ -85,8 +84,8 @@ model ManifestStore:
     pub git: GitPins = GitPins()
     # The workspace the preparation's root belongs to; a path dependency that is none of its members is admitted.
     pub workspace: Option[WorkspaceMembers] = None
-    # The directories path dependencies of the projects read so far name, as each resolves; only these are admitted.
-    pub reached: Dict[str, bool] = {}
+    # The preparation's root, which is read in place and never admitted, even when a path edge names it.
+    pub root: str = ""
 
     pub def snapshot(mut self, root: Path) -> Result[ManifestSnapshot, IntakeError]:
         """Read or recall a snapshot while holding the preparation's one mutable memo view."""
@@ -133,12 +132,12 @@ model ManifestStore:
             previous = self.projects[root.0]
             if previous.evidence.sha256_digest == snapshot.evidence.sha256_digest:
                 return Ok(previous)
-        # The first project a preparation reads is its root; a project a path dependency reaches is admitted by copy.
+        # The first project a preparation reads is its root; a path edge to a local Loaf is admitted where it resolves.
         if self.git.adopts():
+            self.root = root.0
             self.adopt_root_lock(root)
             self.workspace = root_members(root)?
-        elif root.0 in self.reached:
-            self.admitted(root, snapshot)?
+            self.git.within(self.workspace)
         mut intent = intent_from_snapshot(snapshot, issued)?
         intent = self.git_edges(root, intent, snapshot.evidence)?
         # A script that names the conventional library is ignored; the library is built as one (`manifest_tolerance`).
@@ -189,7 +188,7 @@ model ManifestStore:
         mut located = intent.clone()
         production = self.located(root, intent.dependencies, [], evidence)?
         located.dependencies = production.edges
-        located.rust_inputs = intent.rust_inputs + production.crates
+        located.rust_inputs = self.located_requests(root, intent.rust_inputs, [], evidence)? + production.crates
         mut overlays: Dict[str, list[RustInputRequest]] = {}
         for environment in sorted([name for name in intent.environment_local_dependencies.keys()]):
             selected = intent.environment_local_dependencies[environment].clone()
@@ -201,65 +200,78 @@ model ManifestStore:
             mut crates = production.crates.clone()
             if environment in overlays:
                 crates = overlays[environment].clone()
-            located.environment_rust_inputs[environment] = intent.environment_rust_inputs[environment] + crates
+            requests = intent.environment_rust_inputs[environment].clone()
+            placed = self.located_requests(root, requests, ["envs", environment], evidence)?
+            located.environment_rust_inputs[environment] = placed + crates
         # 3. A fetched Loaf reads nothing outside its repository.
         self.contained(root, located, evidence)?
-        self.reach(root, intent)
         return Ok(located)
-
-    def reach(mut self, root: Path, intent: ProjectIntent) -> None:
-        """Remember the directory each path dependency of the project at `root` names, as it resolves."""
-        mut edges = intent.dependencies.clone()
-        for environment in sorted([name for name in intent.environment_local_dependencies.keys()]):
-            edges.extend(intent.environment_local_dependencies[environment])
-        for edge in edges:
-            if edge.git is None and edge.path != "":
-                match root.joinpath(edge.path).resolve():
-                    Ok(found) => self.reached[found.0] = true
-                    # A path that does not resolve is refused where a graph reaches it, which names why.
-                    Err(_) => pass
 
     def located(
         mut self, root: Path, dependencies: list[LocalDependency], environment: list[str], evidence: ManifestEvidence,
     ) -> Result[LocatedEdges, IntakeError]:
         """
-        One dependency list with each Git edge led where the build reads it, as `GitPins.read_source` answers for the
-        build and capture alike; a refusal names the edge's declaration.
+        One dependency list with each edge led where the build reads it, as `GitPins.read_source` answers for the build
+        and capture alike: a Git edge to its pinned tree, a path edge to a local Loaf to its admitted copy, admitted now
+        when no admission answers yet. A refusal names the edge's declaration.
         """
         mut located = LocatedEdges()
         for dependency in dependencies:
             mut edge = dependency.clone()
-            if let Some(request) = dependency.git:
-                field = environment + ["dependencies", dependency.alias]
-                source = self.git.read_source(root, dependency).map_err(
-                    (reason) => edge_refusal(evidence, field, reason),
-                )?
-                if let Some(found) = source:
-                    if let Some(selected) = found.git:
-                        edge.path = found.directory.0
+            field = environment + ["dependencies", dependency.alias]
+            source = self.git.read_source(root, dependency).map_err(
+                (reason) => edge_refusal(evidence, field, reason),
+            )?
+            if let Some(found) = source:
+                match self.admitted_edge(found.directory, found.awaiting_admission, evidence, field)?:
+                    Some(copy) => edge.path = copy.0
+                    None =>
+                        if found.relocated:
+                            edge.path = found.directory.0
+                if let Some(selected) = found.git:
+                    if let Some(request) = dependency.git:
                         if selected.rust_facet:
                             edge.rust_facet = true
                             located.crates.append(crate_request(edge, selected, request.version))
             located.edges.append(edge)
         return Ok(located)
 
-    def admitted(mut self, root: Path, snapshot: ManifestSnapshot) -> Result[None, IntakeError]:
+    def located_requests(
+        mut self, root: Path, requests: list[RustInputRequest], environment: list[str], evidence: ManifestEvidence,
+    ) -> Result[list[RustInputRequest], IntakeError]:
         """
-        Admit a local Loaf this preparation reads by copy, once, unless it is a member of the root's workspace or lies
-        in a fetched tree or an installed toolchain. A Loaf the lock pins and whose copy the store holds is not read
-        again for admission.
+        Each Rust-facet request that names a path, led where the build reads that Loaf by the rule `located` follows
+        for a path edge, so a Loaf read from its admitted copy reaches its own Rust Loaves through their admissions.
         """
-        if self.git.tree_of(root.0) is not None or installed(root):
+        mut placed: list[RustInputRequest] = []
+        for request in requests:
+            mut located = request.clone()
+            if let Some(path) = request.path:
+                field = environment + ["dependencies", request.alias]
+                found = self.git.local_source(root, path).map_err((reason) => edge_refusal(evidence, field, reason))?
+                match self.admitted_edge(found.directory, found.awaiting_admission, evidence, field)?:
+                    Some(copy) => located.path = Some(copy.0)
+                    None =>
+                        if found.relocated:
+                            located.path = Some(found.directory.0)
+            placed.append(located)
+        return Ok(placed)
+
+    def admitted_edge(
+        mut self, directory: Path, awaiting: bool, evidence: ManifestEvidence, field: list[str],
+    ) -> Result[Option[Path], IntakeError]:
+        """
+        The admitted copy of the local Loaf at `directory` an edge reaches while it is `awaiting` admission, which no
+        admission answered yet: the Loaf is admitted now, once, so that every edge to it, from the preparation's first
+        reading on, reads the one copy and the graph holds it once. The preparation's root is read in place, and a
+        directory without a manifest is left to the graph's refusal of the edge, which names why. A Loaf the lock pins
+        and whose copy the store holds is not read again.
+        """
+        if not awaiting or directory.0 == self.root or not directory.joinpath("loaf.toml").is_file():
             return Ok(None)
-        if let Some(members) = self.workspace:
-            if members.holds(root):
-                return Ok(None)
-        manifest = root.joinpath("loaf.toml").0
-        if held_copy(self.git, root.0).map_err((reason) => refusal(manifest, [], IntakeErrorKind.Invalid, reason))?:
-            return Ok(None)
-        return admit_local(self.git, root, snapshot).map_err(
-            (reason) => refusal(manifest, [], IntakeErrorKind.Invalid, reason),
-        )
+        snapshot = self.snapshot(directory)?
+        pin = admit_local(self.git, directory, snapshot).map_err((reason) => edge_refusal(evidence, field, reason))?
+        return Ok(Some(self.git.admitted_source_of(pin).map_err((reason) => edge_refusal(evidence, field, reason))?))
 
     def contained(self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence) -> Result[None, IntakeError]:
         """A path dependency of a Loaf read from a Git tree stays inside that tree (RFC 117)."""
@@ -278,21 +290,6 @@ model ManifestStore:
                                 detail = f"a path dependency of a Loaf fetched from Git stays inside its tree, {tree}"
                                 return Err(edge_refusal(evidence, field, detail))
                 return Ok(None)
-
-
-def installed(directory: Path) -> bool:
-    """Whether `directory` lies in the home's installed toolchains, whose Loaves are sealed as they were installed."""
-    match home():
-        Err(_) => return false
-        Ok(found) =>
-            toolchains = found.joinpath("toolchains")
-            mut spelled = [toolchains.0]
-            if let Ok(resolved) = toolchains.resolve():
-                spelled.append(resolved.0)
-            for prefix in spelled:
-                if directory.0.startswith(prefix + "/"):
-                    return true
-            return false
 
 
 model LocatedEdges:
@@ -396,10 +393,18 @@ pub def git_source_of(reader: ManifestReader, project: str) -> Option[GitSource]
 
 pub def admitted_digest(reader: ManifestReader, project: str) -> Option[str]:
     """The digest of the admitted copy of a local Loaf this preparation read, which the root's lock pins."""
-    mut held = reader.state.as_ref().borrow_mut()
-    match held.deref_mut().git.local_pin(project):
+    match admitted_source(reader, project):
         Some(pin) => return Some(pin.digest)
         None => return None
+
+
+pub def admitted_source(reader: ManifestReader, project: str) -> Option[LocalPin]:
+    """
+    The admission of a local Loaf this preparation read, from its admitted copy or from its directory: the directory
+    it was admitted from, which the root's lock records, and its copy's digest.
+    """
+    mut held = reader.state.as_ref().borrow_mut()
+    return held.deref_mut().git.admitted_source(project)
 
 
 pub def admission_lines(reader: ManifestReader) -> list[str]:

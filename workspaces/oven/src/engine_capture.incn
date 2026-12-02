@@ -49,7 +49,9 @@ from toolchain import Toolchain, installation, toolchain_file
 from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
+from workspace_inheritance import root_members
 from files import parse_json
+from error_text import intake_result
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -225,8 +227,8 @@ pub model Declarations:
     pub source_root: str = ""
     # The Rust source-facet root, project-relative; empty selects the conventional `src` directory when it exists.
     pub rust_source_root: str = ""
-    # Editable Incan dependency project roots, made absolute against this manifest, and each Git dependency's request
-    # (`git_entry`), whose pinned tree capture walks.
+    # Editable Incan dependency paths as the manifest spells them, which capture leads where the build reads them
+    # (`dependency_directory`), and each Git dependency's request (`git_entry`), whose pinned tree capture walks.
     pub dependencies: list[str] = []
     # Distinct script paths when the manifest could select a shared executable provider.
     pub scripts: list[str] = []
@@ -625,7 +627,7 @@ model Capture:
             Admission.Read(content) => self.declared[path] = declarations_of(path, content)
             # 2. Declarations are derived from the manifest's bytes, so an unchanged manifest keeps them.
             Admission.Reused => self.declared[path] = self.recorded_declarations_of(path)
-        # The first manifest found is the root's, whose lock pins every revision this capture walks.
+        # The first manifest found is the root's: its lock and workspace answer every edge this capture walks.
         if self.git_root == "":
             self.git_root = Path(path).parent().0
         # 3. The lock and the declared files are in reach whether or not they exist.
@@ -689,23 +691,28 @@ model Capture:
         """
         Where the build reads one declared dependency, as `GitPins.read_source` answers the build itself, so the text
         a retained record is judged against is the text the build compiled. A Git dependency is read from its pinned
-        tree when the store holds it; capture never resolves or fetches a revision.
+        tree when the store holds it, and capture never resolves or fetches a revision; a local Loaf whose admission is
+        remembered is read from its admitted copy.
         """
+        if not self.git_adopted:
+            self.adopt_root_lock()?
         root = Path(manifest).parent()
         mut dependency = LocalDependency(alias="", path=entry)
         if let Some(request) = git_request_of(entry):
             dependency = LocalDependency(alias="", path="", git=Some(request))
-            if not self.git_adopted:
-                self.adopt_root_lock()?
         match self.git.read_source(root, dependency, resolve=false)?:
             Some(found) => return Ok(Some(found.directory.0))
             None => return Ok(None)
 
     def adopt_root_lock(mut self) -> Result[None, str]:
-        """Pin the Git revisions the capture's root lock records, as a preparation pins them from the same lock."""
+        """
+        Pin the Git revisions and local admissions the capture's root lock records, and read the root's workspace
+        members in place, as a preparation does from the same root.
+        """
         self.git_adopted = true
         if self.git_root == "":
             return Ok(None)
+        self.git.within(intake_result(root_members(Path(self.git_root)))?)
         lock = Path(self.git_root).joinpath("oven.lock")
         if not lock.is_file():
             return Ok(None)
@@ -1030,8 +1037,9 @@ def declarations_of(manifest: str, content: bytes) -> Declarations:
             mut rust_source_root = ""
             if let Some(declared_root) = document.rust_source_root:
                 rust_source_root = declared_root
+            # A path is kept as written: one in a Loaf read from its admitted copy leads from where it was admitted.
             mut dependencies = [
-                dependency_root(root, dependency.path)
+                dependency.path
                 for dependency in intent.dependencies
                 if not dependency.rust_facet and dependency.git is None
             ]
@@ -1097,14 +1105,6 @@ def git_request_of(entry: str) -> Option[GitRequest]:
     if fields[GIT_VERSION] != "":
         request.version = Some(fields[GIT_VERSION])
     return Some(request)
-
-
-def dependency_root(manifest_root: Path, declared: str) -> str:
-    """Resolve an existing editable dependency exactly as project intake does, retaining a stable missing-path witness."""
-    candidate = manifest_root.joinpath(declared)
-    match candidate.resolve():
-        Ok(resolved) => return resolved.0
-        Err(_) => return absolute(candidate.0)
 
 
 def texts(items: list[str]) -> JsonValue:

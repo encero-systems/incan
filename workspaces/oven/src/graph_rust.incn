@@ -6,6 +6,7 @@ from std.fs import Path
 from bakery import bakery, claim
 from features import FeatureRequest
 from files import remove
+from git_store import GitStore
 from driver_command import driver_command
 from graph_cache import GraphUnit, content_facts, is_unchecked, publish_unchecked
 from graph_exports import exported, pending_export, publish_export
@@ -151,7 +152,7 @@ def library_graph(
     if not own and key in prepared.built:
         graph = Path(prepared.built[key].directory).joinpath(f"{declared.crate_name}.incngraph")
     if graph.0 != "" and graph.is_file():
-        project = Path(facet.project)
+        project = Path(GitStore.authored_path(facet.project)?)
         return Ok(GraphUnit(path=graph, root=project, package=declared.package, version=declared.version))
     if not own:
         return Err(f"{declared.package}: missing published dependency graph; build its Loaf before inspection")
