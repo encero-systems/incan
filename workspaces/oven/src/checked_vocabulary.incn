@@ -1,0 +1,149 @@
+"""Project vocabulary grammar from the source interface's authenticated standard call facts."""
+
+from std.json import JsonValue
+from std.vocab import ClauseSurface, DeclarationSurface, DslSurface, ExpressionItemModifierSurface, VocabRegistration
+from json_fields import required_items, required_text
+from error_text import json_result
+
+
+enum Part:
+    """Only the inert values these standard descriptor builders exchange."""
+
+    Text(str)
+    ItemModifier(ExpressionItemModifierSurface)
+    Clause(ClauseSurface)
+    Declaration(DeclarationSurface)
+    Surface(DslSurface)
+    Registration(VocabRegistration)
+
+
+pub def project_vocabulary(checked: JsonValue) -> Result[list[DslSurface], str]:
+    """
+    Recover the grammar from eligible standard calls in an invocation's authenticated checker output.
+
+    1. Retain the builder values of immutable local bindings in checked source order.
+    2. Read the selected registration's surfaces in that same order.
+
+    An ineligible expression contributes no grammar. A malformed checked result is an error.
+    """
+    # 1. A binding can only refer to a value already checked and projected.
+    bindings = required_items(checked, "bindings")?
+    mut local: list[Part] = []
+    for binding in bindings:
+        match project_value(binding, local)?:
+            Some(value) => local.append(value)
+            None => return Ok([])
+    # 2. Only a complete registration can supply grammar.
+    result = json_result(checked.require("result"))?
+    match project_value(result, local)?:
+        Some(Part.Registration(registration)) => return Ok(registration.dsl_surfaces)
+        _ => return Ok([])
+
+
+def project_value(node: JsonValue, local: list[Part]) -> Result[Option[Part], str]:
+    """Read one literal, retained local, or selected standard call from the checked result."""
+    match required_text(node, "kind")?:
+        "text" => return Ok(Some(Part.Text(required_text(node, "value")?)))
+        "binding" =>
+            index_field = json_result(node.require("index"))?
+            index = json_result(index_field.expect_int())?
+            if index < 0 or index >= len(local):
+                return Err("checked vocabulary names an unavailable binding")
+            return Ok(Some(local[index]))
+        "call" => return project_call(node, local)
+        _ => return Err("unknown checked vocabulary value")
+
+
+def project_call(node: JsonValue, local: list[Part]) -> Result[Option[Part], str]:
+    """Project operands before applying the fixed standard builder policy."""
+    mut receiver: Option[Part] = None
+    receiver_node = json_result(node.require("receiver"))?
+    if not receiver_node.is_null():
+        receiver = project_value(receiver_node, local)?
+        if receiver is None:
+            return Ok(None)
+    arguments = required_items(node, "arguments")?
+    if len(arguments) > 1:
+        return Ok(None)
+    mut argument: Option[Part] = None
+    if len(arguments) == 1:
+        argument = project_value(arguments[0], local)?
+        if argument is None:
+            return Ok(None)
+    owner = required_text(node, "owner")?
+    member = required_text(node, "member")?
+    return Ok(apply_builder(owner, member, receiver, argument))
+
+
+def apply_builder(owner: str, member: str, receiver: Option[Part], arg: Option[Part]) -> Option[Part]:
+    """Use std.vocab's original builder methods for the eligible checked declaration IDs."""
+    match (owner, member, receiver, arg):
+        ("ClauseSurface", constructor, None, Some(Part.Text(spelling))) =>
+            return clause_from_spelling(constructor, spelling)
+        ("ClauseSurface", "required", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.required()))
+        ("ClauseSurface", "optional", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.optional()))
+        ("ClauseSurface", "repeating", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.repeating()))
+        ("ClauseSurface", "before", Some(Part.Clause(clause)), Some(Part.Text(keyword))) =>
+            return Some(Part.Clause(clause.before(keyword)))
+        ("ClauseSurface", "after", Some(Part.Clause(clause)), Some(Part.Text(keyword))) =>
+            return Some(Part.Clause(clause.after(keyword)))
+        ("ClauseSurface", "with_expression_item_modifier", Some(Part.Clause(clause)), Some(Part.ItemModifier(item))) =>
+            return Some(Part.Clause(clause.with_expression_item_modifier(item)))
+        ("ExpressionItemModifierSurface", "alias", None, Some(Part.Text(keyword))) =>
+            return Some(Part.ItemModifier(ExpressionItemModifierSurface.alias(keyword)))
+        ("ExpressionItemModifierSurface", "expr", None, Some(Part.Text(keyword))) =>
+            return Some(Part.ItemModifier(ExpressionItemModifierSurface.expr(keyword)))
+        ("DeclarationSurface", "named", None, Some(Part.Text(spelling))) =>
+            if spelling.strip() == "":
+                return None
+            return Some(Part.Declaration(DeclarationSurface.named(spelling)))
+        ("DeclarationSurface", "new", None, Some(Part.Text(keyword))) =>
+            return Some(Part.Declaration(DeclarationSurface.new(keyword)))
+        ("DeclarationSurface", "with_header_args", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_header_args()))
+        ("DeclarationSurface", "with_signature_head", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_signature_head()))
+        ("DeclarationSurface", "with_clause_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_clause_body()))
+        ("DeclarationSurface", "with_statement_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_statement_body()))
+        ("DeclarationSurface", "with_mixed_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_mixed_body()))
+        ("DeclarationSurface", "desugars_to_expression", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_expression()))
+        ("DeclarationSurface", "desugars_to_statements", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_statements()))
+        ("DeclarationSurface", "desugars_to_declarations", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_declarations()))
+        ("DeclarationSurface", "in_block", Some(Part.Declaration(declaration)), Some(Part.Text(parent))) =>
+            return Some(Part.Declaration(declaration.in_block(parent)))
+        ("DeclarationSurface", "with_clause", Some(Part.Declaration(declaration)), Some(Part.Clause(clause))) =>
+            return Some(Part.Declaration(declaration.with_clause(clause)))
+        ("DeclarationSurface", "with_declaration", Some(Part.Declaration(parent)), Some(Part.Declaration(child))) =>
+            return Some(Part.Declaration(parent.with_declaration(child)))
+        ("DslSurface", "on_import", None, Some(Part.Text(namespace))) =>
+            if namespace.strip() == "":
+                return None
+            return Some(Part.Surface(DslSurface.on_import(namespace)))
+        ("DslSurface", "always_on", None, None) => return Some(Part.Surface(DslSurface.always_on()))
+        ("DslSurface", "with_declaration", Some(Part.Surface(surface)), Some(Part.Declaration(declaration))) =>
+            return Some(Part.Surface(surface.with_declaration(declaration)))
+        ("VocabRegistration", "new", None, None) => return Some(Part.Registration(VocabRegistration.new()))
+        ("VocabRegistration", "with_surface", Some(Part.Registration(registration)), Some(Part.Surface(surface))) =>
+            return Some(Part.Registration(registration.with_surface(surface)))
+        ("VocabRegistration", "with_desugarer", Some(Part.Registration(registration)), None) =>
+            return Some(Part.Registration(registration.with_desugarer()))
+        _ => return None
+
+
+def clause_from_spelling(constructor: str, spelling: str) -> Option[Part]:
+    """Recover the clause's body kind and any compound tokens through its standard constructor."""
+    if spelling.strip() == "":
+        return None
+    match constructor:
+        "expr" => return Some(Part.Clause(ClauseSurface.expr(spelling)))
+        "expr_list" => return Some(Part.Clause(ClauseSurface.expr_list(spelling)))
+        "fields" => return Some(Part.Clause(ClauseSurface.fields(spelling)))
+        "type_ref" => return Some(Part.Clause(ClauseSurface.type_ref(spelling)))
+        "nested_items" => return Some(Part.Clause(ClauseSurface.nested_items(spelling)))
+        _ => return None

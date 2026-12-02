@@ -8,11 +8,14 @@ from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
+from std.vocab import VocabRegistration
 from pub::internal_models import NamespaceAtom, NamespaceField, decode_callable_inventory, decode_executable_owner_frame
 from unit_options import parse_options
 from engine_unit_options import decode_unit_options, unit_options_text
 from engine_client import project_view_name
-from files import json_text, read_bytes, write
+from engine_protocol_fixtures import json_text_is
+from files import json_text, make_directory, parse_json, read, read_bytes, write
+from json_fields import required_text
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
 from pub::incan_platform.error_text import io_result
@@ -54,7 +57,10 @@ pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
         "[project]\nname = \"entries\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
     )?
     # A program entry is one of the program's modules, so the first entry imports it.
-    write(source.joinpath("main.incn"), "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n")?
+    write(
+        source.joinpath("main.incn"),
+        "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n",
+    )?
     write(source.joinpath("second.incn"), "pub def main() -> None:\n    println(\"second\")\n")?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = scratch.path().joinpath("store")
@@ -90,7 +96,9 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
 pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, str]:
     """
     A library built whole by the records engine with `--codegraph` has its checked graph exported beside its native
-    publication.
+    publication. Metadata documents the checked vocabulary with no native work, cold or after publication.
+    A dependent library checks the imported grammar from a cold local provider. A declared Rust-only alias
+    that the source never imports leaves the checked API unchanged.
     """
     scratch = scratch_directory()?
     project = scratch.path().joinpath("graphlib")
@@ -115,7 +123,160 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
     graph = project.joinpath("target/incan/loaves/graphlib/debug/graphlib.incngraph")
     assert graph.is_file(), f"no graph at {graph.0}; stderr={errors}"
     stop_example_engine(binary, store)?
-    return verify_typed_callable_owner(project)
+    verify_typed_callable_owner(project)?
+    mut failures: list[str] = []
+    if let Err(error) = verify_vocabulary_metadata(binary, scratch.path()):
+        failures.append(error)
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def verify_vocabulary_metadata(binary: str, root: Path) -> Result[None, str]:
+    """Check each cold provider and a warm provider restored from its Bakery."""
+    fixture = Path("tests/fixtures/cold-metadata-vocabulary")
+    mut failures: list[str] = []
+    for variant in ["source-expression", "user-clause"]:
+        match vocabulary_metadata(binary, fixture, root.joinpath(variant), variant):
+            Ok(_) => pass
+            Err(error) => failures.append(f"{variant}: {error}")
+    match vocabulary_metadata(binary, fixture, root.joinpath("restored"), "source-expression", warm=true):
+        Ok(_) => pass
+        Err(error) => failures.append(f"warm source-expression: {error}")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def vocabulary_metadata(
+    binary: str,
+    fixture: Path,
+    sandbox: Path,
+    variant: str,
+    warm: bool = false,
+) -> Result[None, str]:
+    """Run the provider's ordinary metadata command with isolated sources, trace, and Bakery."""
+    project = sandbox.joinpath("project")
+    source = project.joinpath("src")
+    store = sandbox.joinpath("bakery")
+    make_directory(source)?
+    write(project.joinpath("loaf.toml"), read(fixture.joinpath("loaf.toml"))?)?
+    write(source.joinpath("lib.incn"), read(fixture.joinpath("lib.incn"))?)?
+    write(source.joinpath("vocab.incn"), read(fixture.joinpath(variant + ".incn"))?)?
+    if warm:
+        seed_vocabulary(binary, project, "queries", store, sandbox.joinpath("seed-target"))?
+    output = vocabulary_markdown(binary, project, store, sandbox.joinpath("trace"), warm)?
+    for expected in [
+        "pub def marker() -> int",
+        "Supply the expression inside the query.",
+        "pub def library_vocab() -> VocabRegistration",
+        f"Register the query grammar for the {variant} fixture.",
+    ]:
+        if expected not in output:
+            return Err(f"checked metadata omitted {expected}")
+    if len(output.split("Register the query grammar for the ")) != 2:
+        return Err("checked metadata included another provider's registration")
+    grammar = "## Vocabulary\n\n"
+    if variant == "user-clause":
+        if grammar in output:
+            return Err("checked metadata projected the user model's same-spelled methods")
+    elif grammar not in output or "  - `FROM` (expression, required)\n" not in output:
+        return Err("checked metadata omitted the selected required FROM clause")
+    if variant == "source-expression":
+        if "- `query`\n  - `FROM` (expression, required)\n  - `guard`\n" not in output:
+            return Err("checked metadata omitted the nested guard declaration")
+        if "- `note`\n  - `WITH FIELDS` (fieldset, optional)\n" not in output:
+            return Err("checked metadata omitted the compound field clause")
+    return Ok(None)
+
+
+def vocabulary_markdown(binary: str, project: Path, store: Path, trace: Path, warm: bool) -> Result[str, str]:
+    """Read ordinary metadata and require zero native starts and worker outputs."""
+    make_directory(trace)?
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["tools", "metadata", "api", "src/lib.incn", "--format", "markdown"])
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    native = metadata_native_starts(trace, project.joinpath("src/lib.incn"), require_source_check=not warm)?
+    if len(native) > 0:
+        return Err(f"metadata prepared native code before returning its checked API: {native}")
+    worker = project.joinpath("target/incan/vocabulary")
+    for artifact in ["register", "desugar", "registration.json"]:
+        if worker.joinpath(artifact).is_file():
+            return Err(f"metadata created a local vocabulary artifact: {artifact}")
+    if not outcome.status.success():
+        return Err(f"metadata stderr={from_utf8(outcome.stderr).map_err((error) => str(error))?}")
+    return from_utf8(outcome.stdout).map_err((error) => str(error))
+
+
+def seed_vocabulary(binary: str, project: Path, package: str, store: Path, parked: Path) -> Result[None, str]:
+    """Publish a real vocabulary and move its local outputs aside while leaving the Bakery warm."""
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["build", "src/lib.incn", "--codegraph"])
+        .env("INCAN_ENGINE", "records")
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"vocabulary seed stderr={from_utf8(outcome.stderr).map_err((error) => str(error))?}")
+    stop_example_engine(binary, store)?
+    target = project.joinpath("target")
+    graph = target.joinpath(f"incan/loaves/{package}/debug/{package}.incngraph")
+    registration = target.joinpath("incan/vocabulary/registration.json")
+    if not graph.is_file() or not registration.is_file():
+        return Err("vocabulary seed did not publish its graph and registration")
+    _ = io_result(target.rename(parked))?
+    return Ok(None)
+
+
+def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
+    """Name native work for one ordinary metadata command, including one that restores its checked result."""
+    physical = io_result(source.resolve())?
+    mut tools = false
+    mut checked = false
+    mut native: list[str] = []
+    for record in engine_trace_records(trace)?:
+        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", "tools"):
+            tools = true
+        if json_text_is(record, "operation", "vocab_runtime"):
+            native.append("vocab_runtime")
+        if rust_facts_extraction(record)?:
+            native.append("rust_facts extraction")
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        function = required_text(record, "function")?
+        if function.endswith("::checked_modules"):
+            if let Some(fields) = record.get("fields"):
+                checked = checked or json_text_is(fields, "input", physical.0)
+        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
+            native.append(function)
+    if not tools or (require_source_check and not checked):
+        return Err(f"metadata trace did not reach the ordinary command and its required source check: {native}")
+    return Ok(native)
+
+
+def rust_facts_extraction(record: JsonValue) -> Result[bool, str]:
+    """Recognize the driver's completion line, which also covers extraction without a facts cache."""
+    if json_text_is(record, "operation", "rust_facts") and json_text_is(record, "kind", "line"):
+        return Ok(required_text(record, "key")?.startswith("rust facts: "))
+    return Ok(false)
+
+
+def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
+    """Read the JSON Lines written by the command and its compiler processes into this fixture's trace."""
+    mut records: list[JsonValue] = []
+    for file in io_result(trace.glob("engine-*.jsonl"))?:
+        for line in read(file)?.split("\n"):
+            if line != "":
+                records.append(parse_json(line)?)
+    return Ok(records)
 
 
 def verify_typed_callable_owner(project: Path) -> Result[None, str]:
