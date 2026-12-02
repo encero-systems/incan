@@ -64,7 +64,7 @@ pub(super) fn validate_raw_manifest(raw: &RawLibraryManifest) -> Result<(), Libr
     validate_contract_metadata(raw)?;
     validate_rust_abi(raw)?;
     if let Some(vocab) = &raw.vocab {
-        validate_vocabulary(vocab)?;
+        validate_vocabulary(vocab, &raw.name)?;
     }
     validate_soft_keyword_activations(raw)?;
     Ok(())

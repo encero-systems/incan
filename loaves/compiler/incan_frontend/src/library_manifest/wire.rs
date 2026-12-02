@@ -9,7 +9,7 @@ use super::{
     AliasExport, ClassExport, ConstExport, DslSurface, EnumExport, FunctionExport, LibraryContractMetadata,
     LibraryExports, LibraryManifest, LibraryManifestError, LibraryRustAbi, MadePrivateTypeExport, ModelExport,
     NewtypeExport, PackageInternalExports, PartialExport, SoftKeywordActivation, SoftKeywordExports, StaticExport,
-    TraitExport, TypeAliasExport, VocabDesugarerArtifact, VocabExports, VocabKeywordRegistration,
+    TraitExport, TypeAliasExport, VocabDesugarerArtifact, VocabExports, VocabKeywordRegistration, VocabProvenance,
     VocabProviderManifest, legacy_library_contract_metadata,
 };
 
@@ -68,7 +68,10 @@ pub(super) struct RawSoftKeywordExports {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct RawVocabExports {
     pub(super) metadata_version: u32,
-    pub(super) unit_identity: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) unit_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) checked_source: Option<RawCheckedSourceVocab>,
     pub(super) crate_path: String,
     pub(super) package_name: String,
     #[serde(default)]
@@ -81,12 +84,27 @@ pub(super) struct RawVocabExports {
     pub(super) desugarer_artifact: Option<VocabDesugarerArtifact>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct RawCheckedSourceVocab {
+    pub(super) export_digest: String,
+}
+
 impl RawVocabExports {
     /// Preserve the single vocabulary wire shape for library publication and producer identity encoding.
     pub(super) fn from_semantic(vocab: &VocabExports) -> Self {
+        let (unit_identity, checked_source) = match &vocab.provenance {
+            VocabProvenance::Native { unit_identity } => (Some(unit_identity.clone()), None),
+            VocabProvenance::CheckedSource { export_digest } => (
+                None,
+                Some(RawCheckedSourceVocab {
+                    export_digest: export_digest.clone(),
+                }),
+            ),
+        };
         Self {
             metadata_version: vocab.metadata_version,
-            unit_identity: vocab.unit_identity.clone(),
+            unit_identity,
+            checked_source,
             crate_path: vocab.crate_path.clone(),
             package_name: vocab.package_name.clone(),
             keyword_registrations: vocab.keyword_registrations.clone(),
@@ -97,18 +115,30 @@ impl RawVocabExports {
     }
 
     /// Move the private vocabulary transport into the public semantic value used by compiler consumers.
-    pub(super) fn into_semantic(self) -> VocabExports {
-        VocabExports {
+    pub(super) fn into_semantic(self) -> Result<VocabExports, LibraryManifestError> {
+        let provenance = match (self.unit_identity, self.checked_source) {
+            (Some(unit_identity), None) => VocabProvenance::Native { unit_identity },
+            (None, Some(checked_source)) => VocabProvenance::CheckedSource {
+                export_digest: checked_source.export_digest,
+            },
+            _ => return Err(invalid_vocabulary_provenance()),
+        };
+        Ok(VocabExports {
             metadata_version: self.metadata_version,
-            unit_identity: self.unit_identity,
+            provenance,
             crate_path: self.crate_path,
             package_name: self.package_name,
             keyword_registrations: self.keyword_registrations,
             dsl_surfaces: self.dsl_surfaces,
             provider_manifest: self.provider_manifest,
             desugarer_artifact: self.desugarer_artifact,
-        }
+        })
     }
+}
+
+/// The refusal for a vocabulary with no provenance, or with both a native and a checked-source one.
+pub(super) fn invalid_vocabulary_provenance() -> LibraryManifestError {
+    LibraryManifestError::Invalid("vocabulary must have exactly one native or checked-source provenance".into())
 }
 
 impl RawLibraryManifest {
@@ -170,7 +200,7 @@ impl RawLibraryManifest {
                 statics: self.exports.statics,
             },
             made_private_types: self.made_private_types,
-            vocab: self.vocab.map(RawVocabExports::into_semantic),
+            vocab: self.vocab.map(RawVocabExports::into_semantic).transpose()?,
             soft_keywords: SoftKeywordExports {
                 activations: self.soft_keywords.activations,
             },

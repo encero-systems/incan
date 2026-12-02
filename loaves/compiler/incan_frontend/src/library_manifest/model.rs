@@ -238,8 +238,8 @@ pub struct SoftKeywordExports {
 pub struct VocabExports {
     /// The schema of the Incan registration that produced these descriptors.
     pub metadata_version: u32,
-    /// Identity of the native producer registration unit, including its imports and compiled inputs.
-    pub unit_identity: String,
+    /// The native registration or the checked source export that supplied this grammar.
+    pub provenance: VocabProvenance,
     /// Project-relative Incan entry path, retained under the historical descriptor field spelling.
     pub crate_path: String,
     /// The Loaf that registered these descriptors.
@@ -252,6 +252,15 @@ pub struct VocabExports {
     pub provider_manifest: VocabProviderManifest,
     /// Optional packaged desugarer artifact used at compile time.
     pub desugarer_artifact: Option<VocabDesugarerArtifact>,
+}
+
+/// Exclusive producer evidence for a vocabulary's grammar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VocabProvenance {
+    /// Identity of the native registration unit, including its imports and compiled inputs.
+    Native { unit_identity: String },
+    /// Identity of the strict checked export for this vocabulary's canonical entry and provider.
+    CheckedSource { export_digest: String },
 }
 
 impl VocabExports {
@@ -270,10 +279,10 @@ impl VocabExports {
     }
 
     /// Decode one authenticated vocabulary record without exposing the private manifest wire type.
-    pub(crate) fn decode_compiler_record_value(content: &[u8]) -> Result<Self, LibraryManifestError> {
+    pub(crate) fn decode_compiler_record_value(content: &[u8], provider: &str) -> Result<Self, LibraryManifestError> {
         let raw = LibraryManifest::decode_compiler_record_value::<RawVocabExports>(content)?;
-        super::validation::validate_vocabulary(&raw)?;
-        Ok(raw.into_semantic())
+        super::validation::validate_vocabulary(&raw, provider)?;
+        raw.into_semantic()
     }
 }
 

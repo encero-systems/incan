@@ -27,8 +27,27 @@ pub fn desugar_program_vocab_blocks_with_runtime(
     loaves: &LoafIndex,
     runtime: &mut NativeDesugarerRuntime,
 ) -> Result<(), Vec<CompileError>> {
-    // 1. Rewrite what needs no provider, keeping provider nodes and collecting their requests.
-    runtime.begin_module();
+    rewrite_vocab_blocks(program, module_path, loaves, Some(runtime))
+}
+
+/// Keep worker-owned vocabulary opaque for checked metadata. The parser's admitted surfaces and the existing
+/// pure rewrites remain available. An authenticated expansion supplied as ordinary AST follows that same traversal.
+///
+/// No worker is resolved, restored or invoked. An ordinary worker reply cache does not carry checked AST facts.
+pub fn retain_unexpanded_vocab_blocks(program: &mut ast::Program, loaves: &LoafIndex) -> Result<(), Vec<CompileError>> {
+    rewrite_vocab_blocks(program, None, loaves, None)
+}
+
+/// Walk the parsed program once before any optional native provider phase.
+fn rewrite_vocab_blocks(
+    program: &mut ast::Program,
+    module_path: Option<&str>,
+    loaves: &LoafIndex,
+    mut runtime: Option<&mut NativeDesugarerRuntime>,
+) -> Result<(), Vec<CompileError>> {
+    if let Some(runtime) = runtime.as_deref_mut() {
+        runtime.begin_module();
+    }
     let mut rewrite = Rewrite {
         module_path,
         loaves,
@@ -36,12 +55,16 @@ pub fn desugar_program_vocab_blocks_with_runtime(
         errors: Vec::new(),
     };
     rewrite.declaration_list(&mut program.declarations);
-    // 2. and 3. Invoke the providers, then rewrite the kept nodes; a module without provider nodes is done.
-    if rewrite.runtime.finish_module(module_path.unwrap_or("")) {
+    if rewrite
+        .runtime
+        .as_deref_mut()
+        .is_some_and(|runtime| runtime.finish_module(module_path.unwrap_or("")))
+    {
         rewrite.declaration_list(&mut program.declarations);
     }
-    // 4. Write the module's evidence.
-    rewrite.runtime.flush_evidence();
+    if let Some(runtime) = rewrite.runtime.as_deref_mut() {
+        runtime.flush_evidence();
+    }
     if rewrite.errors.is_empty() {
         Ok(())
     } else {
@@ -55,8 +78,8 @@ struct Rewrite<'a> {
     module_path: Option<&'a str>,
     /// The compiled Loaves whose vocabulary the parser activated.
     loaves: &'a LoafIndex,
-    /// Collects provider requests in the first pass and answers them in the second.
-    runtime: &'a mut NativeDesugarerRuntime,
+    /// The optional worker authority for provider resolution, requests and replies.
+    runtime: Option<&'a mut NativeDesugarerRuntime>,
     /// Node-local diagnostics; the rest of the module is still rewritten.
     errors: Vec<CompileError>,
 }
@@ -74,6 +97,7 @@ impl Rewrite<'_> {
                     let mut lowered = match self.vocab_declaration(&block, span) {
                         Ok(Some(declarations)) => declarations,
                         Ok(None) => {
+                            block.not_checked |= self.runtime.is_none();
                             rewritten.push(ast::Spanned {
                                 node: ast::Declaration::VocabBlock(block),
                                 span,
@@ -119,7 +143,7 @@ impl Rewrite<'_> {
 
     /// Desugar one top-level vocabulary declaration into ordinary compiler declarations.
     ///
-    /// Returns `Ok(None)` while the runtime collects: the caller keeps the declaration for the second pass.
+    /// Returns `Ok(None)` while requests are deferred or when worker-owned vocabulary stays opaque.
     fn vocab_declaration(
         &mut self,
         block: &ast::VocabBlockStmt,
@@ -148,9 +172,12 @@ impl Rewrite<'_> {
         }
     }
 
-    /// Ask the runtime for one node's validated output, or `None` while it collects requests.
+    /// Ask the admitted runtime for one node's output, or keep that node when requests are deferred or disabled.
     fn desugar(&mut self, block: &ast::VocabBlockStmt, span: ast::Span) -> Result<Option<Output>, CompileError> {
-        self.runtime
+        let Some(runtime) = self.runtime.as_deref_mut() else {
+            return Ok(None);
+        };
+        runtime
             .desugar_node(self.loaves, block, span, self.module_path)
             .map_err(|error| error_from_pass_error(error, span))
     }
@@ -261,7 +288,8 @@ impl Rewrite<'_> {
         *statements = rewritten;
     }
 
-    /// Rewrite one statement-position vocabulary block into its statements; a collected block is kept as it is.
+    /// Rewrite one statement-position vocabulary block into its statements; a deferred or opaque block retains its
+    /// syntax.
     fn vocab_statement(
         &mut self,
         mut block: ast::VocabBlockStmt,
@@ -269,7 +297,10 @@ impl Rewrite<'_> {
     ) -> Vec<ast::Spanned<ast::Statement>> {
         let desugared = match self.desugar(&block, span) {
             Ok(Some(output)) => output,
-            Ok(None) => return vec![ast::Spanned::new(ast::Statement::VocabBlock(block), span)],
+            Ok(None) => {
+                block.not_checked |= self.runtime.is_none();
+                return vec![ast::Spanned::new(ast::Statement::VocabBlock(block), span)];
+            }
             Err(error) => {
                 if error.stable_code() == Some(NOT_TRUSTED_CODE) {
                     block.not_checked = true;
@@ -517,7 +548,7 @@ impl Rewrite<'_> {
 
     /// Replace one expression-position vocabulary block by its expansion.
     ///
-    /// Returns whether the expression should be rewritten further: false for a block kept for the second pass and
+    /// Returns whether the expression should be rewritten further: false for a deferred or opaque block and
     /// for a refused block, which leaves a `None` placeholder beside its diagnostic.
     fn vocab_expr(&mut self, expr: &mut ast::Spanned<ast::Expr>) -> bool {
         let placeholder = ast::Expr::Literal(ast::Literal::None);
@@ -534,6 +565,7 @@ impl Rewrite<'_> {
                 true
             }
             Ok(None) => {
+                block.not_checked |= self.runtime.is_none();
                 expr.node = ast::Expr::VocabBlock(block);
                 false
             }
@@ -550,7 +582,7 @@ impl Rewrite<'_> {
 
     /// Desugar one expression-position vocab block and convert the expression result back to compiler AST.
     ///
-    /// Returns `Ok(None)` while the runtime collects: the caller keeps the block for the second pass.
+    /// Returns `Ok(None)` while requests are deferred or when worker-owned vocabulary stays opaque.
     fn vocab_expression(
         &mut self,
         block: &ast::VocabBlockStmt,
