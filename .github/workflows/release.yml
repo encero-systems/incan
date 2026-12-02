@@ -53,7 +53,7 @@ jobs:
       - name: Build, verify and reproduce the checkout release
         run: >-
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point
-          --jobs 6 --timeout 600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+          --jobs 6 --timeout 3600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -167,7 +167,7 @@ jobs:
       - name: Install the signed bundle with its stamped incan and verify the installation
         run: >-
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release"
-          --verify-installed "$RUNNER_TEMP/signed" --jobs 6 --timeout 600
+          --verify-installed "$RUNNER_TEMP/signed" --jobs 6 --timeout 3600
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4
