@@ -1,4 +1,4 @@
-"""Withdraw current output slots for free functions whose source was removed or whose checked signature was replaced."""
+"""Withdraw the output slots of free functions and methods whose source was removed or whose signature was replaced."""
 
 from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete
 from pub::internal_models import CompiledBodyOutputs
@@ -10,6 +10,9 @@ from compiler_graph_records import OutputSlots, decode_record_key, family_output
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection, owner_placement_key, owner_source_key, signature_key
 from pub::incan_platform.error_text import store_result
+
+# The kinds of declaration whose methods are checked against its source.
+const ENCLOSING_KINDS: FrozenList[str] = ["model", "class", "trait", "enum", "newtype", "rusttype"]
 
 
 pub def retire_missing_functions(
@@ -82,6 +85,61 @@ pub def retire_missing_functions(
                                 owners.append(read.request.key)
                     if owners == [source]:
                         retired.add(reader.identity)
+    return retire_owners(selected, transaction, origin, retired)
+
+
+pub def retire_missing_methods(
+    selected: Snapshot, mut transaction: Transaction, origin: str, changes: Borrowed[list[RecordKey]],
+    outputs: Borrowed[CompiledBodyOutputs],
+) -> Result[None, str]:
+    """
+    Withdraw the output slots of methods whose enclosing declaration's source changed and that the compile no longer
+    reports. Every method of such a declaration reads its source, so each was checked afresh in this request: one the
+    compile does not name was removed, and its records stay as history, never again as a retained owner.
+    """
+    mut changed: list[str] = []
+    for key in changes:
+        if key.origin == origin and key.family == "owner-source" and key.facet.split(":")[0] in ENCLOSING_KINDS:
+            changed.append(f"{key.identity}\t{key.facet}")
+    if len(changed) == 0:
+        return Ok(None)
+    mut named: set[str] = set([value.identity for value in outputs.values])
+    for fallback in outputs.fallbacks:
+        match fallback.identity:
+            Some(identity) => named.add(identity)
+            # A fallback without an identity cannot certify which methods are gone.
+            None => return Ok(None)
+    slots = OutputSlots(origin=origin, identity_profile=body_identity_profile("local"))
+    mut retired: set[str] = set()
+    for output in family_outputs(selected, "local", CHECKER_PROFILE, Some(slots))?:
+        identity = decode_record_key(output)?.identity
+        if identity.startswith("member/method:") and identity not in named:
+            for declared in changed:
+                fields = declared.split("\t")
+                if encloses(fields[0], fields[1], identity):
+                    retired.add(identity)
+    return retire_owners(selected, transaction, origin, retired)
+
+
+def encloses(path: str, facet: str, identity: str) -> bool:
+    """Whether a method's stable identity names the declaration `facet` of the module at `path` as its enclosure."""
+    context = identity.split("#in(")
+    if len(context) != 2:
+        return false
+    enclosure = context[1].split(")")[0]
+    kind = enclosure.split(":")[0]
+    qualified = enclosure[len(kind) + 1:]
+    parts = qualified.split("::")
+    if len(parts) < 2 or facet != kind + ":" + parts[len(parts) - 1]:
+        return false
+    module = "/".join(parts[:len(parts) - 1]) + ".incn"
+    return path == module or path.endswith("/" + module)
+
+
+def retire_owners(
+    selected: Snapshot, mut transaction: Transaction, origin: str, retired: set[str],
+) -> Result[None, str]:
+    """Take every body and lowering output of the `retired` owners out of their output indexes."""
     if len(retired) == 0:
         return Ok(None)
     owners = Some(sorted([owner for owner in retired]))

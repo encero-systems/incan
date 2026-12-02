@@ -52,6 +52,7 @@ pub def prepare_report(
         "source_hashes": editable.hashes,
         "source_listings": editable.listings,
         "epoch_reads": produced.epoch_reads,
+        "stale_retries": produced.stale_retries,
         "frozen_stats": frozen.stats,
         "frozen_reads": frozen.reads,
         "frozen_hashes": frozen.hashes,
