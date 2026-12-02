@@ -20,12 +20,14 @@ from json_fields import required_text
 from scratch import scratch_directory
 from cli_help import render
 from graph_dependencies import prepare_metadata_inputs
+from graph_incan import finalize_checked_vocabulary
 from intake import ManifestReader, entry_source
 from registry_inspection import inspect_registry
 from toolchain import load_toolchain
 from error_text import json_result
 from unit import UnitDescription, describe
 from unit_compiler import crate_name, run_compiler, write_unit
+from unit_freshness import fingerprint
 from unit_rust import toolchain_for
 from pub::incan_platform.error_text import io_result
 
@@ -230,6 +232,7 @@ def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
 
     1. Describe the source as a library unit and bind its exact dependencies.
     2. Read the checked source interface from this invocation's private directory.
+    3. Admit a vocabulary only through the step publication uses, so its rules refuse here what they refuse there.
     """
     # 1. Every declaration a library would export is checked exactly as a dependent sees it.
     unit = described_library(path, "debug")?
@@ -239,17 +242,26 @@ def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
     description = write_unit(ready, crate_name(ready), Some(directory), typed=toolchain.unit_descriptor_crumb)?
-    mut arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0, "--checked-metadata"]
+    arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
+    mut check = arguments + ["--checked-metadata"]
+    vocabulary = ready.vocab_entry is not None and not inspection
+    claim = fingerprint(["checked-api-metadata", ready.package])?
     if inspection:
-        arguments.append("--inspection")
-    code = run_compiler(toolchain, arguments)?
+        check.append("--inspection")
+    elif vocabulary:
+        check.extend(["--export-digest", claim])
+    code = run_compiler(toolchain, check)?
     if code != 0:
         return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")
     manifest = directory.joinpath(f"{artifact_stem(ready.package)}.incnlib")
-    checked_registration = read_json(directory.joinpath("checked-vocabulary.json"))?
+    mut report = read_json(directory.joinpath("checked-vocabulary.json"))?
+    # 3. A docs reader sees no grammar that publication would refuse.
+    if vocabulary:
+        finalize_checked_vocabulary(toolchain, arguments, directory, claim, ready.package)?
+        report = json_result(report.require("registration"))?
     mut registration: Option[JsonValue] = None
-    if not checked_registration.is_null():
-        registration = Some(checked_registration)
+    if not report.is_null():
+        registration = Some(report)
     return Ok(CheckedSource(metadata=contract_metadata(manifest)?, unit=ready, registration=registration))
 
 

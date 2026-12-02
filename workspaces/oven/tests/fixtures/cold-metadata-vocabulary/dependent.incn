@@ -1,0 +1,10 @@
+"""Use query syntax activated by the local provider import."""
+
+from pub::queries import marker
+
+
+pub def order_query() -> int:
+    """Publish a checked declaration that uses the imported query grammar."""
+    _ = query:
+        FROM marker()
+    return marker()

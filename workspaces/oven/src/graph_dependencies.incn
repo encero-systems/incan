@@ -189,7 +189,7 @@ pub def prepare_metadata_inputs(unit: UnitDescription, toolchain: Toolchain) -> 
     for facet in facets:
         if facet.is_root(unit.project_root, purpose):
             loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
-            natives = unit_natives(facet, built, request, loaves)?
+            natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
             return prepared_unit(unit, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)
     return Err(f"no selected metadata source facet for {unit.package}")
 
@@ -416,9 +416,11 @@ pub def unit_natives(
     built: Dict[str, BuiltUnit],
     request: RustBuild,
     checking_loaves: list[UnitLoaf] = [],
+    metadata_only: bool = false,
 ) -> Result[Dict[str, NativeCrate], str]:
     """
-    Bind exact native libraries under their crate names and this unit's declared local aliases.
+    Bind exact native libraries under their crate names and this unit's declared local aliases. A metadata check builds
+    no local Rust library, so it binds only those built; a Rust alias the source never imports changes nothing.
 
     1. Every built library, under its crate name.
     2. Every local edge, under the alias this unit names it by.
@@ -432,7 +434,9 @@ pub def unit_natives(
     # 2. A local edge's library is also known by the alias this unit writes it as.
     mut native_facet = facet
     checked_aliases = [loaf.key for loaf in checking_loaves]
-    native_facet.local = [edge for edge in facet.local if edge.key() in built or edge.alias not in checked_aliases]
+    native_facet.local = [
+        edge for edge in facet.local if edge.key() in built or (not metadata_only and edge.alias not in checked_aliases)
+    ]
     for native in facet_bindings(native_facet, built, request.registry)?:
         natives[native.name] = native
     return Ok(natives)

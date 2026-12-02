@@ -203,12 +203,7 @@ def export_metadata(
 
     # 2. The driver validates the projection against the private report before the interface leaves this directory.
     if has_vocabulary:
-        if let Some(projection) = checked_vocabulary_projection(directory)?:
-            payload = directory.joinpath("checked-vocabulary-projection.json")
-            write(payload, json_text(projection)?)?
-            finished = run_compiler(toolchain, arguments + ["--finalize-checked-metadata", digest, payload.0])?
-            if finished != 0:
-                return Err(f"Incan checked vocabulary finalization failed for {ready.package} (exit {finished})")
+        finalize_checked_vocabulary(toolchain, arguments, directory, digest, ready.package)?
     make_directory(interface.parent())?
     stem = artifact_stem(ready.package)
     return publish_export(
@@ -219,6 +214,29 @@ def export_metadata(
         directory.joinpath(f"{stem}.incnlib"),
         true,
     )
+
+
+pub def finalize_checked_vocabulary(
+    toolchain: Toolchain,
+    arguments: list[str],
+    directory: Path,
+    digest: str,
+    package: str,
+) -> Result[None, str]:
+    """
+    Attach the checked parser projection to the private manifest in `directory` as publication would.
+
+    The driver checks the projection against the manifest rules native publication applies, so a registration native
+    publication refuses is refused here with the same diagnostic. `arguments` name the description, sysroot and
+    `directory` exactly as the checking run did, and `digest` is the export claim that run was given.
+    """
+    if let Some(projection) = checked_vocabulary_projection(directory)?:
+        payload = directory.joinpath("checked-vocabulary-projection.json")
+        write(payload, json_text(projection)?)?
+        finished = run_compiler(toolchain, arguments + ["--finalize-checked-metadata", digest, payload.0])?
+        if finished != 0:
+            return Err(f"Incan checked vocabulary finalization failed for {package} (exit {finished})")
+    return Ok(None)
 
 
 def checked_vocabulary_projection(directory: Path) -> Result[Option[JsonValue], str]:
