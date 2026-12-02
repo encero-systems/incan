@@ -11,7 +11,7 @@ from home_paths import TOOLCHAIN
 from intake import (
     ManifestReader,
     admission_lines,
-    admitted_digest,
+    admitted_source,
     git_source_of,
     read_digests,
     read_manifest_snapshot,
@@ -519,12 +519,14 @@ def resolved_lock(
     for facet in facets:
         mut entry = local_entry(root, facet, facets, registry, target)?
         if entry.origin == "path":
-            # A Loaf from a Git tree is pinned by its commit; a local Loaf admitted by copy, by its copy's digest.
+            # A Loaf from a Git tree is pinned by its commit; a local Loaf admitted by copy, by its copy's digest at
+            # the directory it was admitted from, never the store's.
             match git_source_of(reader, facet.project):
                 Some(source) => entry = git_entry(entry, source)
                 None =>
-                    if let Some(digest) = admitted_digest(reader, facet.project):
-                        entry.checksum = digest
+                    if let Some(pin) = admitted_source(reader, facet.project):
+                        entry.path = relative_path(root, Path(pin.directory))
+                        entry.checksum = pin.digest
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:

@@ -17,6 +17,7 @@ from intake import ManifestReader, entry_source
 from unit_freshness import fingerprint
 from error_text import json_result
 from files import json_text
+from git_store import GitStore
 from json_fields import array_value, required_items
 
 # The prefix of every editor view, which the producer recognizes to keep the overlay's records in that view.
@@ -276,7 +277,7 @@ pub def report_diagnostics(
             preparation_stop=entry.get("preparation_stop").unwrap_or(JsonValue.null()).as_bool().unwrap_or(false),
         )
         if let Some(span) = entry.get("primary_span"):
-            diagnostic.path = document_path(text_field(span, "file"), overlay, program)
+            diagnostic.path = document_path(text_field(span, "file"), overlay, program)?
             if let Some(start) = span.get("start"):
                 diagnostic.line = int_field(start, "line", 1)
                 diagnostic.column = int_field(start, "column", 1)
@@ -326,7 +327,7 @@ def authored_document(found: JsonValue, overlay: str, program: str, source_sha25
     mut sources: list[JsonValue] = []
     for source in array_value(json_result(found.require("sources"))?)?:
         mut named = source
-        authored = document_path(text_field(source, "path"), overlay, program)
+        authored = document_path(text_field(source, "path"), overlay, program)?
         json_result(named.set("path", JsonValue.string(authored)))?
         sources.append(named)
     mut document = found
@@ -353,7 +354,7 @@ def authored_diagnostic(entry: JsonValue, overlay: str, program: str) -> Result[
 def authored_span(span: JsonValue, overlay: str, program: str) -> Result[JsonValue, str]:
     """Translate the mirror's source path, leaving every offset and line boundary intact."""
     path = text_field(span, "file")
-    authored = document_path(path, overlay, program)
+    authored = document_path(path, overlay, program)?
     if path == authored:
         return Ok(span)
     mut rewritten = span
@@ -361,11 +362,14 @@ def authored_span(span: JsonValue, overlay: str, program: str) -> Result[JsonVal
     return Ok(rewritten)
 
 
-pub def document_path(path: str, overlay: str, program: str) -> str:
-    """The editor's path of a file the check named under the overlay root."""
+pub def document_path(path: str, overlay: str, program: str) -> Result[str, str]:
+    """
+    The editor's path of a file the check named: under the overlay root, the program's file it mirrors, and in a local
+    Loaf's admitted copy, the file in the directory the Loaf was admitted from, which the user opens and edits.
+    """
     if path.startswith(overlay + "/"):
-        return program + path[len(overlay):]
-    return path
+        return Ok(program + path[len(overlay):])
+    return GitStore.authored_path(path)
 
 
 def text_field(value: JsonValue, name: str) -> str:

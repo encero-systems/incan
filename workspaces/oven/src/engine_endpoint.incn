@@ -6,6 +6,7 @@ from rust::std::os::unix::fs import MetadataExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
+from std.environ import get_or
 from pub::incan_platform.ipc import dial
 from core_process import executable as current_executable, spawn_detached, running, terminate
 from engine_channel import Channel, SendOutcome
@@ -14,6 +15,7 @@ from engine_state import Identity
 from engine_wire import Refusal, RefusalKind, zero_id
 from resident_endpoints import bindable, prepare_directory, record_socket, recorded_socket, socket_prefix
 from unit_freshness import fingerprint
+from home_paths import BAKERY_OVERRIDE
 from files import discard_file
 from publication import publish
 
@@ -129,7 +131,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
         identity.compiler_generation,
         str(idle),
     ]
-    mut child = spawn_detached(executable, arguments, idle_memory_environment()).map_err(transport)?
+    mut child = spawn_detached(executable, arguments, engine_environment(root)).map_err(transport)?
     for _poll in range(STARTUP_POLLS):
         match dial(selected.socket):
             Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
@@ -140,6 +142,18 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
         sleep(Duration.from_millis(2))
     terminate(child).map_err(transport)?
     return Err(transport("engine did not acknowledge startup"))
+
+
+def engine_environment(root: Path) -> dict[str, str]:
+    """
+    What the engine runs with beyond the starter's environment. It runs in its resident directory, so a Bakery the
+    starter selected by `INCAN_BAKERY` is handed to it by its one spelling, `root`, which a relative value would not
+    name from there.
+    """
+    mut environment = idle_memory_environment()
+    if get_or(BAKERY_OVERRIDE, "") != "":
+        environment[BAKERY_OVERRIDE] = root.0
+    return environment
 
 
 def idle_memory_environment() -> dict[str, str]:

@@ -1,0 +1,3 @@
+# The graph's Loaves are one workspace, so each is read from its sources, as the local graph tests select them.
+[workspace]
+members = ["root", "leaf", "macro", "helper", "support"]
