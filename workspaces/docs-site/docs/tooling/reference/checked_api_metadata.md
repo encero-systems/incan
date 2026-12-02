@@ -2,6 +2,12 @@
 
 Compiled libraries publish checked API metadata in the `contract_metadata.api` field of their `.incnlib` manifest. The package and each module use `schema_version: 2`.
 
+## Read metadata from source
+
+Run `incan tools metadata api PATH` to read the API of a project or source file. The command checks the source and reports ordinary source errors without building native artifacts.
+
+With `--format markdown`, a package's checked [vocabulary registration](vocabulary.md#entry-exports) can add a **Vocabulary** section. It lists the declarations, clauses, embedded fragments, and scoped syntax the checker can recover from recognized standard vocabulary builder calls. Within each vocabulary surface, the declarations are followed by embedded fragment keys and lexical modes, then scoped glyphs and leading-dot paths. Each list preserves registration order. Leading-dot paths include their allowed segment counts. This uses the checked call identities and leaves the registration and its desugarer unexecuted.
+
 ## Package and namespaces
 
 | Field | Type | Contract |

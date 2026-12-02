@@ -626,7 +626,7 @@ fn decode_manifest(
     }
     valid_digest(&metadata.manifest_digest).map_err(|reason| unreadable(dir, name, reason))?;
     let vocab = optional_value(&mut families, "vocabulary", name, dir)?
-        .map(|value| VocabExports::decode_compiler_record_value(&value))
+        .map(|value| VocabExports::decode_compiler_record_value(&value, name))
         .transpose()
         .map_err(|error| unreadable(dir, name, format!("invalid compiler-record vocabulary: {error}")))?;
     let mut contract_metadata =
@@ -823,8 +823,8 @@ pub(super) fn read_vocabulary(dir: &Path, name: &str) -> Result<Option<(Arc<Voca
     let bytes = read_value(&set.root, &entry.value)
         .map_err(|reason| unreadable(dir, name, record_failure(&entry.key, reason)))?;
     set.count_read(&entry.key, bytes.len());
-    let vocab =
-        VocabExports::decode_compiler_record_value(&bytes).map_err(|error| unreadable(dir, name, error.to_string()))?;
+    let vocab = VocabExports::decode_compiler_record_value(&bytes, name)
+        .map_err(|error| unreadable(dir, name, error.to_string()))?;
     if !entry
         .key
         .ends_with(&format!("/{:x}", Sha256::digest(vocab.package_name.as_bytes())))

@@ -30,6 +30,7 @@ struct ActiveImportedKeywordSpec {
     surface_kind: incan_vocab::KeywordSurfaceKind,
     placement: incan_vocab::KeywordPlacement,
     declaration_head_kind: incan_vocab::DeclarationHeadKind,
+    declaration_body_kind: incan_vocab::DeclarationBodyKind,
     desugar_target: incan_vocab::DesugarTarget,
     is_declaration_owned_clause: bool,
     clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
@@ -512,6 +513,9 @@ impl<'a> Parser<'a> {
                 let declaration_head_kind = declaration_surface
                     .map(|declaration| declaration.head_kind)
                     .unwrap_or_default();
+                let declaration_body_kind = declaration_surface
+                    .map(|declaration| declaration.body_kind)
+                    .unwrap_or_default();
                 let clause_surface = self.active_clause_surface_for_keyword(provider_key, keyword, import_path);
                 let is_declaration_owned_clause = clause_surface.is_some();
                 let (clause_body_kind, expression_item_modifiers) = clause_surface
@@ -533,6 +537,7 @@ impl<'a> Parser<'a> {
                     surface_kind: keyword.surface_kind,
                     placement: keyword.placement.clone(),
                     declaration_head_kind,
+                    declaration_body_kind,
                     desugar_target,
                     is_declaration_owned_clause,
                     clause_body_kind,

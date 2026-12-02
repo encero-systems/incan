@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use incan_frontend::ast::{Declaration, ImportKind, Program, Span, Visibility};
+use incan_frontend::ast::{Declaration, FunctionDecl, ImportKind, Program, Span, Visibility};
 use incan_frontend::diagnostics::CompileError;
 use incan_lang::lang::standard_packages::standard_package_namespace_policy;
 
@@ -50,9 +50,14 @@ pub(crate) fn validate_source(
 /// Require the designated entry to export a synchronous function with no parameters or type parameters.
 /// The generated adapter's explicit `VocabRegistration` annotation delegates return-type identity to the checker.
 fn validate_entry_export(program: &Program, unit: &UnitDescription, source: &Path) -> Result<(), Vec<CompileError>> {
-    if !is_entry_source(unit, source) {
-        return Ok(());
+    if is_entry_source(unit, source) {
+        registration_export(program)?;
     }
+    Ok(())
+}
+
+/// Select the designated source module's public, synchronous vocabulary registration.
+pub(crate) fn registration_export(program: &Program) -> Result<&FunctionDecl, Vec<CompileError>> {
     for declaration in &program.declarations {
         let Declaration::Function(function) = &declaration.node else {
             continue;
@@ -65,7 +70,7 @@ fn validate_entry_export(program: &Program, unit: &UnitDescription, source: &Pat
             && function.type_params.is_empty()
             && !function.is_async()
         {
-            return Ok(());
+            return Ok(function);
         }
         return Err(export_refusal(declaration.span));
     }

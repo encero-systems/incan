@@ -216,6 +216,18 @@ impl<'a> Parser<'a> {
                 spec.expression_item_modifiers.clone(),
             )?;
             self.expect(&TokenKind::Dedent, "Expected dedent after vocab block body")?;
+            if spec.declaration_body_kind == incan_vocab::DeclarationBodyKind::Clauses
+                && let Some(item) = body.iter().find(|item| {
+                    !matches!(&item.node, Statement::VocabBlock(block) if block.keyword_binding.is_declaration_owned_clause)
+                })
+            {
+                // The suite has already been consumed. Keep parsing the surrounding expression for recovery.
+                self.errors.push(errors::expected_token(
+                    &format!("a clause in `{keyword_name}`"),
+                    "a statement",
+                    item.span,
+                ));
+            }
             let body_item_trailing_commas = vec![false; body.len()];
             (body, body_item_trailing_commas)
         } else if self.match_punct(PunctuationId::LBrace) {

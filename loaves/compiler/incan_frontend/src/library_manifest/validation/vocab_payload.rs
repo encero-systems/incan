@@ -8,6 +8,7 @@ use super::{HashSet, LibraryManifestError, sha256_digest, validate_relative_arti
 /// artifact or resolve helper references against exported symbols.
 pub(in crate::library_manifest) fn validate_vocabulary(
     vocab: &crate::library_manifest::wire::RawVocabExports,
+    provider: &str,
 ) -> Result<(), LibraryManifestError> {
     if vocab.metadata_version != incan_vocab::VOCAB_METADATA_VERSION {
         return Err(LibraryManifestError::Invalid(format!(
@@ -28,6 +29,7 @@ pub(in crate::library_manifest) fn validate_vocabulary(
         ));
     }
 
+    validate_vocabulary_provenance(vocab, provider)?;
     validate_scoped_surface_descriptors(vocab)?;
     validate_scoped_symbol_descriptors(vocab)?;
 
@@ -62,6 +64,38 @@ pub(in crate::library_manifest) fn validate_vocabulary(
         ));
     }
     sha256_digest("vocab desugarer_artifact.sha256", &desugarer.sha256, false).map_err(LibraryManifestError::Invalid)
+}
+
+/// Check the descriptor-only provenance against the provider already selected by manifest admission.
+fn validate_vocabulary_provenance(
+    vocab: &crate::library_manifest::wire::RawVocabExports,
+    provider: &str,
+) -> Result<(), LibraryManifestError> {
+    let checked_source = match (&vocab.unit_identity, &vocab.checked_source) {
+        (Some(_), None) => return Ok(()),
+        (None, Some(checked_source)) => checked_source,
+        _ => return Err(crate::library_manifest::wire::invalid_vocabulary_provenance()),
+    };
+    if vocab.package_name != provider {
+        return Err(LibraryManifestError::Invalid(
+            "checked vocabulary names a different provider".into(),
+        ));
+    }
+    if vocab.crate_path.contains(['\\', ':', '\0'])
+        || vocab.crate_path.split('/').any(|part| matches!(part, "" | "." | ".."))
+    {
+        return Err(LibraryManifestError::Invalid(
+            "checked vocabulary entry must be a canonical relative path".into(),
+        ));
+    }
+    sha256_digest("checked vocabulary export digest", &checked_source.export_digest, false)
+        .map_err(LibraryManifestError::Invalid)?;
+    if vocab.desugarer_artifact.is_some() {
+        return Err(LibraryManifestError::Invalid(
+            "checked vocabulary cannot declare a desugarer artifact".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Validate RFC 045 scoped-symbol descriptors before they become compiler-facing manifest data.
