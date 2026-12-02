@@ -447,6 +447,7 @@ format/projects/unbuilt_dependency
 format/statements/statements
 format/strings/spellings
 graph/cli/invalid
+graph/incan/admitted_relationships
 graph/incan/relationships
 graph/rust/relationships
 interop/calls/borrowed_reader_source_signature_refused

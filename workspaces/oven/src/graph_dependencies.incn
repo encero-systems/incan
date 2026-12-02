@@ -7,6 +7,7 @@ from std.json import JsonValue
 from std.toml import TomlValue
 from features import FeatureRequest
 from files import json_text, parse_json, read
+from git_store import GitStore
 from graph_cache import GraphUnit, cache_file, is_unchecked, tree_inputs
 from graph_incan import (
     inspect_incan,
@@ -580,7 +581,7 @@ def checked_units(
                     native_directory = Some(directory)
                     graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
                     if graph.is_file():
-                        root = Path(facet.project)
+                        root = Path(GitStore.authored_path(facet.project)?)
                         paths.append(GraphUnit(path=graph, root=root, package=package, version=declared.version))
                         continue
                 None => pass
@@ -625,7 +626,7 @@ def checked_units(
         paths.append(
             GraphUnit(
                 path=selected_path,
-                root=Path(facet.project),
+                root=Path(GitStore.authored_path(facet.project)?),
                 package=package,
                 version=declared.version,
                 source_root=facet.project,

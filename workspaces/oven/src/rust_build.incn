@@ -16,7 +16,9 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from git_store import GitStore
 from intake import ManifestReader
+from local_admission import unselected_reads
 from loaf_local_graph import LocalFacet
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
 from rust_activation import ActivationPurpose, DependencyDomain
@@ -830,4 +832,7 @@ pub def invoke_rustc(
         Ok(result) =>
             if result.status.success():
                 return Ok(None)
-            return Err(f"rustc failed for {unit}:\n{decoded(result.stderr)}")
+            detail = decoded(result.stderr)
+            # A read the admitted copy cannot answer says which file the Loaf's facets left out.
+            notes = "".join([f"{line}\n" for line in unselected_reads(detail)?])
+            return Err(f"rustc failed for {unit}:\n{GitStore.authored_spelling(detail)?}{notes}")

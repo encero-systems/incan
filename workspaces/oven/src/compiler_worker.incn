@@ -18,6 +18,7 @@ from std.json import JsonValue
 from pub::incan_platform.children import retain_child
 from pub::incan_platform.ipc import Connection, Listener, listen
 from files import discard_file, json_text, open_stream
+from git_store import GitStore
 from home import owners_dir
 from pub::incan_worker_host.protocol import SCHEMA, compile_frame, read_completion, read_ready
 from pub::incan_worker_host.worker_packets import PREFIX
@@ -162,24 +163,30 @@ def capture_for(toolchain: Toolchain) -> Result[Toolchain, str]:
 
 
 pub def relay_console(prefix: str, destination: str = "") -> Result[None, str]:
-    """Withdraw request console files, relaying their exact bytes to the named console or to the current streams."""
+    """Withdraw request console files, relaying their bytes to the named console or to the current streams."""
     relay_file(prefix, "out", destination)?
     relay_file(prefix, "err", destination)?
     return Ok(None)
 
 
 pub def collect_console(prefix: str) -> Result[list[str], str]:
-    """A completed request's output and error text, withdrawn instead of relayed; invalid UTF-8 is replaced."""
+    """
+    A completed request's output and error text, withdrawn instead of relayed; invalid UTF-8 is replaced. An admitted
+    copy it names is spelled as the directory it was admitted from.
+    """
     mut streams: list[str] = []
     for stream in ["out", "err"]:
         contents = collected(Path(f"{prefix}.{stream}"))?
-        streams.append(str(RustString.from_utf8_lossy(contents).into_owned()))
+        streams.append(GitStore.authored_spelling(str(RustString.from_utf8_lossy(contents).into_owned()))?)
     return Ok(streams)
 
 
 def relay_file(prefix: str, stream: str, destination: str) -> Result[None, str]:
-    """Copy a completed compiler stream without changing its encoding or adding a newline."""
-    contents = collected(Path(f"{prefix}.{stream}"))?
+    """
+    Copy a completed compiler stream without changing its encoding or adding a newline. An admitted copy it names is
+    spelled as the directory it was admitted from, the files a user edits.
+    """
+    contents = authored_stream(collected(Path(f"{prefix}.{stream}"))?)?
     if destination != "":
         if len(contents) == 0:
             return Ok(None)
@@ -195,6 +202,16 @@ def relay_file(prefix: str, stream: str, destination: str) -> Result[None, str]:
         console_result(terminal.write_all(contents))?
         console_result(terminal.flush())?
     return Ok(None)
+
+
+def authored_stream(contents: bytes) -> Result[bytes, str]:
+    """A stream's bytes with each admitted copy it names spelled as its original directory; other bytes are kept."""
+    if let Ok(decoded) = RustString.from_utf8(contents):
+        text = str(decoded)
+        spelled = GitStore.authored_spelling(text)?
+        if spelled != text:
+            return Ok(spelled.encode())
+    return Ok(contents)
 
 
 def collected(path: Path) -> Result[bytes, str]:

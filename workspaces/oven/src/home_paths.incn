@@ -104,3 +104,18 @@ pub def native_support_directory() -> Result[Path, str]:
     if target == "":
         return Ok(support)
     return Ok(support.joinpath("targets").joinpath(target))
+
+
+pub def installed(directory: Path) -> bool:
+    """Whether `directory` lies in the home's installed toolchains, whose Loaves are sealed as they were installed."""
+    match home():
+        Err(_) => return false
+        Ok(found) =>
+            toolchains = found.joinpath("toolchains")
+            mut spelled = [toolchains.0]
+            if let Ok(resolved) = toolchains.resolve():
+                spelled.append(resolved.0)
+            for prefix in spelled:
+                if directory.0.startswith(prefix + "/"):
+                    return true
+            return false
