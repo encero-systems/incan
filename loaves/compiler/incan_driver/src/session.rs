@@ -127,6 +127,8 @@ impl CallableBodySource for BTreeMap<PathBuf, incan_frontend::declaration_interf
 pub struct CompilationSession {
     /// Where Rust facts no ABI cache holds come from, when the compiler can read them.
     rust_facts_source: Option<Arc<dyn RustFactsSource>>,
+    /// Whether this session checks source metadata without native verification or worker expansion.
+    checked_metadata: bool,
     /// Native vocabulary workers and pure responses shared across cloned sessions.
     pub(crate) vocab_runtime: Arc<Mutex<vocab_desugar_pass::NativeDesugarerRuntime>>,
     /// Node-local expansion failures retained while the rest of each module undergoes ordinary checking.
@@ -227,6 +229,7 @@ impl CompilationSession {
         };
         Ok(Self {
             rust_facts_source: None,
+            checked_metadata: false,
             vocab_runtime: Arc::default(),
             desugar_diagnostics: Arc::default(),
             source_root: unit.source_root.clone(),
@@ -242,6 +245,15 @@ impl CompilationSession {
             callable_body_reuse: Arc::new(BTreeMap::new()),
             graph_body_records: incan_frontend::checker_records::GraphBodyRecords::default(),
         })
+    }
+
+    /// Open the shared source checker with admitted Rust ABI caches and opaque worker-owned syntax.
+    ///
+    /// Source metadata keeps checked C declarations without probing their native headers and layouts.
+    pub fn for_checked_metadata(unit: &UnitDescription, caches: Vec<PathBuf>) -> CliResult<Self> {
+        let mut session = Self::new(unit)?.with_rust_facts(&RustFactsSetup { caches, source: None })?;
+        session.checked_metadata = true;
+        Ok(session)
     }
 
     /// The unit as Oven describes it.
@@ -383,13 +395,12 @@ impl CompilationSession {
             Option<&incan_frontend::typechecker::ModuleDependencyInterface>,
         ),
     ) -> Result<CompilationAnalysis, CliDiagnosticFailure> {
-        let checked = self.typecheck_unit(
-            modules,
-            package,
-            &imports,
-            visit,
-            crate::typecheck::TypecheckOutput::Full,
-        )?;
+        let output = if self.checked_metadata {
+            crate::typecheck::TypecheckOutput::SourceMetadata
+        } else {
+            crate::typecheck::TypecheckOutput::Full
+        };
+        let checked = self.typecheck_unit(modules, package, &imports, visit, output)?;
         let mut lowering_namespaces = checked.lowering_namespaces;
         let mut namespace_package_roots = checked.namespace_package_roots;
         let mut namespace_bodies = checked.namespace_bodies;
@@ -651,26 +662,33 @@ impl CompilationSession {
         if self.unit.vocabulary {
             crate::vocabulary::validate_source(&ast, &self.unit, file_path)?;
         }
-        let file_path_display = file_path.to_string_lossy();
         {
-            let mut runtime = self.vocab_runtime.lock().map_err(|_| {
-                vec![diagnostics::CompileError::new(
-                    "vocabulary runtime owner is poisoned".to_string(),
-                    Span::default(),
-                )]
-            })?;
-            runtime.configure(
-                self.unit.vocab_admissions.clone(),
-                self.unit.project_root.clone(),
-                self.unit.vocab_policy.clone(),
-                self.unit.covered_by.clone(),
-            );
-            let expansion = vocab_desugar_pass::desugar_program_vocab_blocks_with_runtime(
-                &mut ast,
-                Some(file_path_display.as_ref()),
-                &self.loaves,
-                &mut runtime,
-            );
+            let mut runtime = if self.checked_metadata {
+                None
+            } else {
+                Some(self.vocab_runtime.lock().map_err(|_| {
+                    vec![diagnostics::CompileError::new(
+                        "vocabulary runtime owner is poisoned".to_string(),
+                        Span::default(),
+                    )]
+                })?)
+            };
+            let expansion = if let Some(runtime) = runtime.as_deref_mut() {
+                runtime.configure(
+                    self.unit.vocab_admissions.clone(),
+                    self.unit.project_root.clone(),
+                    self.unit.vocab_policy.clone(),
+                    self.unit.covered_by.clone(),
+                );
+                vocab_desugar_pass::desugar_program_vocab_blocks_with_runtime(
+                    &mut ast,
+                    Some(file_path.to_string_lossy().as_ref()),
+                    &self.loaves,
+                    runtime,
+                )
+            } else {
+                vocab_desugar_pass::retain_unexpanded_vocab_blocks(&mut ast, &self.loaves)
+            };
             let mut retained = self.desugar_diagnostics.lock().map_err(|_| {
                 vec![diagnostics::CompileError::new(
                     "vocabulary diagnostic owner is poisoned".into(),

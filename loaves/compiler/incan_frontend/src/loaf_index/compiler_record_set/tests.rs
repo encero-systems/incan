@@ -537,7 +537,9 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut manifest = surfaced_library()?;
             let registration = super::VocabExports {
                 metadata_version: incan_vocab::VOCAB_METADATA_VERSION,
-                unit_identity: content_name(b"checked registration"),
+                provenance: crate::library_manifest::VocabProvenance::Native {
+                    unit_identity: content_name(b"checked registration"),
+                },
                 crate_path: "src/lib.incn".to_string(),
                 package_name: manifest.name.clone(),
                 keyword_registrations: Vec::new(),
@@ -580,8 +582,11 @@ const TESTS_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error::Error
             let mut unsupported = registration;
             unsupported.metadata_version += 1;
             assert!(
-                super::VocabExports::decode_compiler_record_value(&unsupported.encode_compiler_record_value()?)
-                    .is_err()
+                super::VocabExports::decode_compiler_record_value(
+                    &unsupported.encode_compiler_record_value()?,
+                    &manifest.name
+                )
+                .is_err()
             );
             Ok(())
         },

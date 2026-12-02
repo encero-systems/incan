@@ -15,13 +15,17 @@ pub def library_vocab() -> VocabRegistration:
     outcome = DeclarationSurface.named("outcome").with_header_args().with_statement_body()
     symbol = DeclarationSurface.named("symbol").with_signature_head().with_statement_body().with_declaration(outcome)
     # 2. Bindings contain symbols, opaque resources, C enums and plain C structures.
+    resource = DeclarationSurface.named("resource").with_header_args().with_statement_body()
+    enum_member = DeclarationSurface.named("enum").with_header_args().with_statement_body()
+    structure = DeclarationSurface.named("struct").with_header_args().with_statement_body()
     descriptor = DeclarationSurface.named("binding").with_header_args().with_statement_body()
-    mut binding = descriptor.desugars_to_declarations()
-    binding = binding.with_declarations([symbol, member("resource"), member("enum"), member("struct")])
+    binding = (
+        descriptor
+            .desugars_to_declarations()
+            .with_declaration(symbol)
+            .with_declaration(resource)
+            .with_declaration(enum_member)
+            .with_declaration(structure)
+    )
     # 3. Registration adds syntax only; checked C semantics stay in the compiler.
     return VocabRegistration.new().with_surface(DslSurface.on_import("std.interop").with_declaration(binding))
-
-
-def member(keyword: str) -> DeclarationSurface:
-    """Describe a header-bearing checked C member with an ordinary statement body."""
-    return DeclarationSurface.named(keyword).with_header_args().with_statement_body()
