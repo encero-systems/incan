@@ -43,7 +43,9 @@ runs:
       run: printf '%s' "$GHCR_TOKEN" | oras login ghcr.io --username "$GHCR_USER" --password-stdin
     - name: Install pinned Rust
       shell: bash
-      run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev
+      # `incan toolchain install` copies this Rust into the home, so every component its commands use must be here
+      # first: rustc-dev for the compiler driver, clippy for `incan lint`.
+      run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev --component clippy
     - name: Pull the pinned bundle
       shell: bash
       env:
