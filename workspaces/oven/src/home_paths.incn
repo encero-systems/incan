@@ -96,8 +96,11 @@ pub def toolchain_directory() -> Result[Path, str]:
 
 
 pub def release_directory() -> Result[Path, str]:
-    """The installed directory of this Oven version's release, which holds the host's own support."""
-    return Ok(home()?.joinpath("toolchains").joinpath(TOOLCHAIN))
+    """
+    The installed directory of this Oven version's release, which holds the host's own support, in its one spelling:
+    when the home's `toolchains` is a link, the directory it leads to, which is where the installation is admitted.
+    """
+    return resolved_location(home()?.joinpath("toolchains").joinpath(TOOLCHAIN))
 
 
 pub def native_support_directory() -> Result[Path, str]:
