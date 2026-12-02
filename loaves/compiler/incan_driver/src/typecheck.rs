@@ -49,6 +49,8 @@ pub struct TypecheckedModules {
 pub(crate) enum TypecheckOutput<'a> {
     /// Preserve the full checked facts for compilation and interactive source analysis.
     Full,
+    /// Preserve checked source facts without verifying C bindings against the native toolchain.
+    SourceMetadata,
     /// Release the module's lowering facts after observation, keeping diagnostics, C binding verification inputs, and
     /// optional editor state.
     Diagnostics {
@@ -61,10 +63,10 @@ pub(crate) enum TypecheckOutput<'a> {
 }
 
 /// Typecheck a collected graph in dependency-safe order against the program's Loaves, retaining one result for every
-/// input module, and verify its checked C bindings against `c_abi_plan` (the host when absent). A library unit passes
-/// its `package`, the package identity of every declaration it checks (DD-0007). `visit` sees each module's checker
-/// once it is checked and receives the exact sealed dependency interface on success. Editors also receive partial
-/// facts from checks that report errors.
+/// input module. Full and diagnostic checks verify C bindings against `c_abi_plan` (the host when absent).
+/// A library unit passes its `package`, the identity of every declaration it checks (DD-0007). `visit` sees each
+/// module's checker once it is checked and receives the exact sealed dependency interface on success. Editors also
+/// receive partial facts from checks that report errors.
 ///
 /// Ordering is intentional: session analysis also needs an identity-keyed representation for synthetic modules that
 /// share a source file path.
@@ -81,9 +83,10 @@ pub(crate) fn typecheck_modules(
     graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
     output: TypecheckOutput<'_>,
 ) -> Result<TypecheckedModules, CliDiagnosticFailure> {
-    let (diagnostics_only, mut retained, observed) = match output {
-        TypecheckOutput::Full => (false, None, None),
-        TypecheckOutput::Diagnostics { retained, observed } => (true, retained, observed),
+    let (diagnostics_only, verify_c_bindings, mut retained, observed) = match output {
+        TypecheckOutput::Full => (false, true, None, None),
+        TypecheckOutput::SourceMetadata => (false, false, None, None),
+        TypecheckOutput::Diagnostics { retained, observed } => (true, true, retained, observed),
     };
     let _trace = tracing::trace_span!(target: "incan::invocation", "incan_driver::typecheck_modules").entered();
     let context = CheckContext {
@@ -165,13 +168,15 @@ pub(crate) fn typecheck_modules(
                 .enumerate()
                 .all(|(idx, interface)| interface.is_some() || (restored[idx] && !needed_interfaces[idx]))
         );
-        verify_checked_c_bindings(
-            modules,
-            unit,
-            &mut products.type_infos,
-            c_abi_plan,
-            &mut products.diagnostics,
-        );
+        if verify_c_bindings {
+            verify_checked_c_bindings(
+                modules,
+                unit,
+                &mut products.type_infos,
+                c_abi_plan,
+                &mut products.diagnostics,
+            );
+        }
     }
     products.finish(modules, package)
 }
