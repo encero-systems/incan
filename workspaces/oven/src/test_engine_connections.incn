@@ -12,7 +12,7 @@ from std.fs import Path
 from std.json import JsonValue
 from files import discard_file, parse_json
 from home_paths import installation_catalog
-from lowering_record_fixtures import proof_count, stop_example_engine
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
 from pub::incan_platform.ipc import Listener, listen
 from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
@@ -26,7 +26,8 @@ from resident_endpoints import recorded_socket
 from engine_wire import joined
 from engine_protocol_fixtures import detail, json_text_is
 from store_path_conversion import snapshot
-from json_fields import required_text
+from json_fields import required_int, required_text
+from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
 from pub::incan_platform.probes import process_tree_usage
 
@@ -34,6 +35,10 @@ from pub::incan_platform.probes import process_tree_usage
 # polled every 2 ms used about 4 ms each second.
 const IDLE_SECONDS: u64 = 2
 const IDLE_CPU_NS: int = 2_000_000
+# The release window an idle-release case gives its compiler worker, and how long it waits for that to pass. The
+# setting is part of the worker's generation, so only this case's own builds reach that worker.
+const WORKER_RELEASE_MILLIS: str = "4000"
+const PAST_WORKER_RELEASE_SECONDS: u64 = 6
 
 
 pub def test_a_records_client_authenticates_its_bakery_once_before_submit() -> Result[None, str]:
@@ -353,3 +358,75 @@ def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> 
     while client.channel.receive().is_ok():
         pass
     return Ok(None)
+
+
+pub def test_an_idle_compiler_worker_holds_nothing_and_keeps_its_process() -> Result[None, str]:
+    """
+    Four builds of one program, each after an edit, run on one compiler worker that keeps what they read: its resident
+    stores hold values after each build, for the next one. Once its release window passes, it drops them all on the
+    same process, and the next edit is built by that process, which reuses the unchanged function's Plan.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("idle-bakery")
+    trace = root.joinpath("idle-trace")
+    io_result(trace.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = root.joinpath("idle.incn")
+    for edit in range(4):
+        _ = idle_probe_run(binary, source, store, trace, edit)?
+    built = resident_rows(trace)?
+    workers = [process for process in built.keys() if len(built[process]) >= 4]
+    assert len(workers) == 1, f"four builds did not run on one compiler worker: {built}"
+    worker = workers[0]
+    for kept in built[worker][1:]:
+        assert sum(kept) > 0, f"the worker kept nothing between builds: {built[worker]}"
+    sleep(Duration.from_secs(PAST_WORKER_RELEASE_SECONDS))
+    idle = resident_rows(trace)?[worker]
+    assert len(idle) == len(built[worker]) + 1, f"the worker reported no idle turn: {idle}"
+    assert sum(idle[-1]) == 0, f"the idle worker still holds {idle[-1]}"
+    report = idle_probe_run(binary, source, store, trace, 4)?
+    stop_example_engine(binary, store)?
+    assert len(resident_rows(trace)?[worker]) > len(idle), "another process built the edit after the idle turn"
+    assert proof_count(report, "plan_function_reuses")? > 0, "the edit after the idle turn reused no Plan"
+    return Ok(None)
+
+
+def idle_probe_run(binary: str, source: Path, store: Path, trace: Path, edit: int) -> Result[JsonValue, str]:
+    """
+    Write the probe with `edit` in its entry, build and run it with the worker's release window shortened and its
+    resident stores traced, and return the engine's report.
+    """
+    unrelated = "def unrelated(value: int) -> int:\n    return value + 1\n\n\n"
+    entry = f"def main() -> None:\n    edit = {edit}\n    if edit >= 0:\n        println(\"admitted\")\n"
+    io_result(source.write_text(unrelated + entry + "    println(unrelated(41))\n", "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).args(["--profile", "release", "--engine-report"])
+    command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("INCAN_NATIVE_TIMING", "1")
+    command.env("INCAN_WORKER_RELEASE_BOUND_MILLIS", WORKER_RELEASE_MILLIS)
+    outcome = command.output().map_err((error) => str(error))?
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success() or not output.endswith("admitted\n42\n"):
+        return Err(f"idle probe edit {edit}: status={outcome.status.code()} stdout={output}")
+    return command_proof(outcome.stdout)
+
+
+def resident_rows(trace: Path) -> Result[Dict[int, list[list[int]]], str]:
+    """Each compiler process's resident-store readings in the trace, in order: the values each store kept."""
+    mut rows: Dict[int, list[list[int]]] = {}
+    for path in io_result(trace.glob("engine-compiler-*.jsonl"))?:
+        for line in io_result(path.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "" or not json_text_is(parse_json(line)?, "operation", "native_timing"):
+                continue
+            key = required_text(parse_json(line)?, "key")?
+            if not key.startswith("resident-stores: "):
+                continue
+            reading = parse_json(key[len("resident-stores: "):])?
+            process = required_int(reading, "process")?
+            mut values: list[int] = []
+            for kept in json_result(json_result(reading.require("stores"))?.expect_array())?:
+                values.append(required_int(kept, "values")?)
+            if process not in rows:
+                rows[process] = []
+            rows[process].append(values)
+    return Ok(rows)

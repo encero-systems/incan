@@ -729,6 +729,13 @@ pub(super) fn frame_reference(
     }
 }
 
+/// Drop the namespace bodies this worker keeps, as an idle worker does; the next request reads them again.
+pub(crate) fn release_resident() {
+    if let Ok(mut guard) = RESIDENT.lock() {
+        *guard = None;
+    }
+}
+
 /// The namespace bodies this worker keeps for its program and the wire bytes they were read from.
 pub(crate) fn resident_inventory() -> (usize, u64) {
     RESIDENT
