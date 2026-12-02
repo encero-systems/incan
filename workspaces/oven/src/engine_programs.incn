@@ -7,7 +7,7 @@ from std.tempfile import TemporaryDirectory
 from std.environ import get_or
 from rust::std::rc import Rc
 from rust::std::mem import drop, take
-from engine_body_selection import body_reading, select_bodies
+from engine_body_selection import body_reading, select_bodies, trust_mark_key
 from engine_capture import BuildEpoch, InputRole, SelectedHome
 from bakery import fact_file, find_executable_payload, find_launch_executable_payload
 from bakery_records import Fact
@@ -42,6 +42,7 @@ from compiler_graph_records import (
     retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
 )
 from compiler_body_fallbacks import plan_module_origins
+from compiler_owner_retirement import retire_stale_readers
 from graph_read_demands import note_graph_demand
 from engine_epochs import load_epoch
 pub from engine_program_records import NativeUnit, ProgramOutcome, SealedProgram
@@ -468,7 +469,7 @@ def obtain_record_program(
     drop(previous_payload)
     drop(held_view)
     return settle_record_program(
-        request, graph, projected, captured_sources, selection.reached.cutoff, selected,
+        request, graph, projected, captured_sources, selection.reached, selection.reading.unmarked, selected,
         produced, key, binary, body_output, records, plan_report, plan_counts, completed_plan_events, provider_shapes,
     )
 
@@ -583,11 +584,17 @@ def read_completed_plan_report(
 
 def settle_record_program(
     request: RecordProgramRequest, graph: Snapshot, projected: PreparedSourceInputs,
-    mut captured_sources: Dict[str, SourceProjection], cutoff: EditCutoff, selected: SelectedProgramRecords,
+    mut captured_sources: Dict[str, SourceProjection], reached: EditReaders, unmarked: bool,
+    selected: SelectedProgramRecords,
     produced: Made, key: Key, binary: Path, body_output: Path, records: Path, plan_report: Path, plan_counts: PlanRecordCounts,
     completed_plan_events: Option[CompletedPlanEvents], provider_shapes: ProviderCallShapeSelection,
 ) -> Result[ProgramOutcome, str]:
-    """Stage one successful unit, its compiler records and its index under their existing publication rules."""
+    """
+    Stage one successful unit, its compiler records and its index under their existing publication rules. Every
+    evaluation that read a record this request changed or removed, and that it neither wrote again nor kept, is retired
+    in the same transaction; a unit validated in full for the first time is marked, so the cutoff may trust it after.
+    """
+    let cutoff: Borrowed[EditCutoff] = reached.cutoff
     let epoch: Borrowed[BuildEpoch] = request.epoch
     origin = selected.origin
     # 4. Source edits cannot certify a native unit for a different captured epoch.
@@ -637,6 +644,18 @@ def settle_record_program(
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction)?
+    kept_bodies = [body.identity for body in selected.bodies]
+    kept = set(kept_bodies)
+    retired = retire_stale_readers(graph, request_transaction, reached.direct, kept)?
+    mut shared_base: Option[Snapshot] = None
+    if shared_graph:
+        # A publication that finds the shared view moved on validates this request against it first.
+        request_transaction.compared = Some(graph.index)
+        shared_base = Some(graph.clone())
+    mut validations = 0
+    if unmarked:
+        stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
+        validations = 1
     fact = produced_fact(produced.fact)?
     unit = NativeUnit(
         identity=key.digest, payload=executable_payload(fact, binary.name())?, binary=binary.0, warnings=produced.warnings,
@@ -680,6 +699,11 @@ def settle_record_program(
             view_transaction=view_records,
             claim=produced.claim,
             prepared_warnings=produced.prepared_warnings,
+            stale_readers_retired=retired,
+            unit_validations=validations,
+            graph_base=shared_base,
+            changed_records=projected.keys.clone(),
+            kept_bodies=kept_bodies,
             sealed=sealed,
         ),
     )

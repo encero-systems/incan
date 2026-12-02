@@ -7,6 +7,7 @@ from rust::std::rc import Rc
 from std.primitives.locking import LockGuard
 from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.records import RecordKey
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from bakery_records import Fact
 from compiler_refusals import PreparedWarnings
@@ -244,3 +245,17 @@ pub model ProgramOutcome:
     pub stale: Option[StaleRetention] = None
     # Requests run again because a retained record was stale: at most one, and never in a fresh home.
     pub stale_retries: int = 0
+    # Evaluations of any unit that read a record this request changed or removed, retired with its publication.
+    pub stale_readers_retired: int = 0
+    # Whether this request validated its unit in full because no request had yet, which marks the unit trusted.
+    pub unit_validations: int = 0
+    # The shared graph view this request selected, the source records it changed there and the owners it kept, for a
+    # publication that finds the view moved on.
+    pub graph_base: Option[Snapshot] = None
+    pub changed_records: list[RecordKey] = []
+    pub kept_bodies: list[str] = []
+    # Publications that found the shared graph view moved, the evaluations validated against it then, and the times
+    # the request ran again because one of them read a record that no longer held.
+    pub graph_view_moves: int = 0
+    pub graph_view_validations: int = 0
+    pub graph_conflict_reruns: int = 0
