@@ -1,6 +1,7 @@
 """Shared release and installed-verification contracts, evidence models, and process execution."""
 
 from rust::std::cell import RefCell
+from rust::std::env::consts import OS
 from rust::std::fs import File, symlink_metadata
 from rust::std::io import ErrorKind
 from rust::std::os::unix::process import CommandExt
@@ -19,8 +20,9 @@ from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
+from proc_identities import linux_identity_rows
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.11"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.12"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
@@ -53,7 +55,8 @@ pub const REFERENCE_SEED_LSP_ARGUMENT: int = 3
 pub const REFERENCE_JOBS_ARGUMENT: int = 4
 pub const REFERENCE_TIMEOUT_ARGUMENT: int = 5
 pub const REFERENCE_CACHE_ARGUMENT: int = 6
-# Where each word sits in the runner's final line `total: N passed, N failed, N pending` once its commas are removed.
+# Where each word sits in the runner's final line `total: N passed, N failed, N pending[, N skipped]` once its commas
+# are removed. A host skips the cases its `# hosts:` header does not name, and the line then ends with their count.
 const TOTAL_LABEL_WORD: int = 0
 const PASSED_COUNT_WORD: int = 1
 const PASSED_LABEL_WORD: int = 2
@@ -61,6 +64,8 @@ const FAILED_COUNT_WORD: int = 3
 const FAILED_LABEL_WORD: int = 4
 const PENDING_COUNT_WORD: int = 5
 const PENDING_LABEL_WORD: int = 6
+const SKIPPED_COUNT_WORD: int = 7
+const SKIPPED_LABEL_WORD: int = 8
 
 
 pub model ReleaseOptions:
@@ -932,7 +937,9 @@ pub def parse_process_identities(text: str) -> Dict[int, ProcessIdentity]:
 
 
 pub def process_identities() -> Result[Dict[int, ProcessIdentity], str]:
-    """Every live process's group and start time, as the kernel's process table reports them through `ps`."""
+    """Every live process's group and start time: from `/proc` on Linux, elsewhere as `ps` reports them."""
+    if OS == "linux":
+        return Ok(parse_process_identities(linux_identity_rows()?))
     mut command = Command.new("/bin/ps")
     command.arg("-A").arg("-o").arg("pid=,pgid=,lstart=").env("LC_ALL", "C").stdin(Stdio.null())
     output = command.output().map_err((error) => f"cannot run /bin/ps: {error}")?
@@ -1023,10 +1030,13 @@ pub def stop_child_process_tree(
     child: Rc[RefCell[Child]],
     observed: ReleaseTermination,
     name: str,
+    spared: list[int] = [],
 ) -> Result[None, str]:
-    """Stop and reap one child plus every descendant captured while it ran or still visible at cancellation."""
+    """Stop and reap one child plus every descendant captured while it ran or still visible, except `spared` pids."""
     root = int(child.borrow().id())
-    termination = merge_release_terminations(observed, observe_release_processes(root))
+    merged = merge_release_terminations(observed, observe_release_processes(root))
+    kept = [member for member in merged.members if member.pid not in spared]
+    termination = ReleaseTermination(root=root, members=kept, census_error=merged.census_error)
     signal_release_termination(termination)
     reap_error = match child.borrow_mut().wait():
         Ok(_) => None
@@ -1248,16 +1258,22 @@ def parse_results(text: str, valid: Regex) -> Result[tuple[Dict[str, str], set[s
 
 
 def parse_total(line: str) -> Result[Counts, str]:
-    """Parse the runner's exact `total: N passed, N failed, N pending` spelling."""
+    """
+    Parse the runner's exact `total: N passed, N failed, N pending` spelling, with `, N skipped` when this host
+    skipped cases that run only on other hosts. Skipped cases have no verdict here, so they are not counted.
+    """
     fields = line.replace(",", "").split(" ")
+    skipped = len(fields) == SKIPPED_LABEL_WORD + 1 and fields[SKIPPED_LABEL_WORD] == "skipped"
     if (
-        len(fields) != 7
+        (len(fields) != PENDING_LABEL_WORD + 1 and not skipped)
         or fields[TOTAL_LABEL_WORD] != "total:"
         or fields[PASSED_LABEL_WORD] != "passed"
         or fields[FAILED_LABEL_WORD] != "failed"
         or fields[PENDING_LABEL_WORD] != "pending"
     ):
         return Err(f"invalid final total: {line}")
+    if skipped:
+        _ = positive_or_zero(fields[SKIPPED_COUNT_WORD])?
     return Ok(
         Counts(
             passed=positive_or_zero(fields[PASSED_COUNT_WORD])?,

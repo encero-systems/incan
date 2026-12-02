@@ -643,7 +643,7 @@ def dependency_key(unit: RegistryUnit) -> str:
     return unit.loaf.split("/")[-1].replace("-", "_")
 
 
-def relative_path(root: Path, selected: Path) -> str:
+pub def relative_path(root: Path, selected: Path) -> str:
     """Spell a local Loaf relative to the lock directory without retaining an absolute checkout path."""
     base = root.0.split("/")
     target = selected.0.split("/")

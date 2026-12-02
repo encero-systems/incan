@@ -148,7 +148,7 @@ pub model LocalDemand:
         requested = self.requested_features(inputs)
         # 2. The slots are activated for the features demanded and for the domain the self is built in.
         context = ActivationContext(
-            host=configuration,
+            host=configuration.host_configuration(),
             target=configuration,
             purpose=self.purpose,
             domain=self.domain,

@@ -29,8 +29,8 @@ from pub::incan_worker_host.record_protocol import (
     record_frame,
 )
 from observation import trace, trace_boundary
-from core_process import executable, status_code
-from resident_endpoints import Endpoint, bindable, prepare_directory, socket_prefix
+from core_process import executable, resident_directory, status_code
+from resident_endpoints import Endpoint, bindable, prepare_directory, record_socket, socket_prefix, worker_record
 from decimal_text import digits_only
 from toolchain import Toolchain
 from request_directory import working_directory
@@ -523,11 +523,16 @@ def launch(toolchain: Toolchain, endpoint: Endpoint, snapshot_authority: Option[
         command.arg(authority.0)
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null())
     command.process_group(0)
+    # A worker returns to its own directory after each request, so it must start where nothing deletes it.
+    command.current_dir(resident_directory()?.0)
     clock = begin()
     mut child = command.spawn().map_err((error) => f"cannot start compiler worker: {error}")?
     record(Operation.DriverSpawn, toolchain.driver, clock)
     waiting = begin()
     started = await_ready(listener, child, endpoint)
+    if started.is_ok():
+        # This environment chose where the worker listens; the record lets a stop from any environment find it.
+        _ = record_socket(worker_record(endpoint)?, endpoint.socket)
     # The worker outlives this request and retires on its own; its handle is kept so it is reaped once it exits (D.9).
     retain_child(child)?
     record(Operation.WorkerReady, toolchain.driver, waiting)

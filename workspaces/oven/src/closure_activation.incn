@@ -37,7 +37,7 @@ pub def activate_locked_units(
     facets = local_facets(demands[0], configuration, reader=reader, additional_roots=demands[1:], issued=Some(selector))?
     mut selected: list[ActivatedUnit] = []
     for facet in facets:
-        selected.append(observed_unit(facet, configuration.triple, indexed, reader)?)
+        selected.append(observed_unit(facet, configuration.domain_triple(facet.domain), indexed, reader)?)
     return Ok(selected)
 
 
@@ -98,11 +98,13 @@ def locked_demand(unit: LockedUnit, configuration: TargetConfiguration, reader: 
     """Seed recorded or independently admitted legacy boundary requests. Actual edges drive transitive features."""
     root = unit.source.root
     intent = intake_result(read_project(root, reader))?.intent
-    if unit.binding.target != configuration.triple or unit.binding.domain not in ["target", "host"]:
+    if unit.binding.domain not in ["target", "host"]:
         return Err(f"{root.0}: the resolved dependency graph names another compiler target or domain")
     mut domain = DependencyDomain.Target
     if unit.binding.domain == "host":
         domain = DependencyDomain.Host
+    if unit.binding.target != configuration.domain_triple(domain):
+        return Err(f"{root.0}: the resolved dependency graph names another compiler target or domain")
     if intent.rust_type == "proc-macro" and domain != DependencyDomain.Host:
         return Err(f"{root.0}: the resolved dependency graph names a procedural macro outside the host domain")
     return Ok(LocalDemand(project=root.0, domain=domain, features=unit.requested, defaults=false))

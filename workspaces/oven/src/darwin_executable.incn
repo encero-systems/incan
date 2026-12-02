@@ -1,6 +1,7 @@
 """Normalize and sign release Mach-O executables after the Darwin linker writes their load commands."""
 
 from rust::std::env::consts import OS
+from target_selection import targets_apple
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
@@ -22,7 +23,7 @@ const UUID_VARIANT_BYTE: int = 8
 
 pub def normalize_release_executable(path: Path, profile: str) -> Result[None, str]:
     """Give a macOS release executable a content-derived UUID, then apply its required ad-hoc signature."""
-    if OS != "macos" or profile != "release":
+    if OS != "macos" or not targets_apple() or profile != "release":
         return Ok(None)
     remove_signature(path)?
     contents = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?

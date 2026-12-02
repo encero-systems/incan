@@ -1,0 +1,185 @@
+"""
+Lock a registry carrier for the selected target from issued registry sources (RFC 163).
+
+A target whose support component has no registry closure yet has no compiled units a project could resolve against.
+A release locks each registry carrier of the toolchain from its verified index projection instead: every source
+version the plan admits is a candidate, ordinary manifest activation selects among them under the target's
+configuration, and the lock records each selected source with its registry, revision and archive digest. Ordinary
+`oven compile-closure` then compiles those locks for the target.
+
+`INCAN_TARGET_SOURCES` names the plan, which the release writes:
+`{"schema": "incan.target-sources/1", "index": DIR, "candidates": [{"loaf", "version", "revision", "checksum"}]}`.
+The index projection's public root names the issuing registry; every candidate is a source of that registry.
+"""
+
+from std.environ import get_or
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from bootstrap_source_activation import source_for
+from closure_sources import IssuedManifest, LockedSource, SourceIndex, archive_digest, stage_issued_manifests
+from intake import ManifestReader
+from files import read_json
+from home_paths import TOOLCHAIN
+from json_fields import required_items, required_text
+from loaf_local_graph import (
+    IssuedSourceCandidate,
+    IssuedSourceResolver,
+    IssuedSourceSelection,
+    LocalDemand,
+    LocalFacet,
+    local_facets,
+)
+from lock_format import (
+    LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock,
+)
+from project_lock import LockCommand, LockResult, relative_path, root_project, selected_mode
+from publication import publish
+from registry_source_lock import IssuedSourceGraph, issued_entry, issued_source_resolution, selected_features
+from rust_activation import DependencyDomain, TargetConfiguration
+from rust_target import target_configuration
+from toolchain import load_toolchain, rust_compiler
+from unit_freshness import compiler_fingerprint
+
+pub const TARGET_SOURCES: str = "INCAN_TARGET_SOURCES"
+const PLAN_SCHEMA: str = "incan.target-sources/1"
+
+
+pub model TargetSources:
+    """The verified index projection and the issued source versions a target lock may select."""
+
+    pub index: SourceIndex
+    pub candidates: list[LockedSource]
+
+
+pub def target_sources() -> Result[Option[TargetSources], str]:
+    """The plan `INCAN_TARGET_SOURCES` names, verified against its index projection; none when it is unset."""
+    named = get_or(TARGET_SOURCES, "")
+    if named == "":
+        return Ok(None)
+    plan = read_json(Path(named))?
+    if required_text(plan, "schema")? != PLAN_SCHEMA:
+        return Err(f"{named}: expected {PLAN_SCHEMA}")
+    index = Path(required_text(plan, "index")?)
+    root = read_json(index.joinpath("keys").joinpath("root.json"))?
+    issuer = "sha256:" + required_text(root, "registry")?
+    if not archive_digest(issuer):
+        return Err(f"{index.0}: the index projection names no registry root identity")
+    mut candidates: list[LockedSource] = []
+    for row in required_items(plan, "candidates")?:
+        checksum = required_text(row, "checksum")?
+        revision = required_text(row, "revision")?
+        if not archive_digest(checksum) or not positive_decimal(revision):
+            return Err(f"{named}: candidate {required_text(row, "loaf")?} has a malformed archive digest or revision")
+        candidates.append(LockedSource(
+            loaf=required_text(row, "loaf")?, version=required_text(row, "version")?, issuer=issuer,
+            revision=int(revision), checksum=checksum,
+        ))
+    return Ok(Some(TargetSources(index=SourceIndex(root=index, issuer=issuer), candidates=candidates)))
+
+
+pub def lock_target_sources(command: LockCommand, plan: TargetSources) -> Result[LockResult, str]:
+    """
+    Resolve one carrier for the selected target from the plan's candidates and publish its lock.
+
+    1. Stage every candidate's manifest and select sources by ordinary activation under the target's configuration.
+    2. Record the root and each selected issued source, and the archive demands the release fetches before compiling.
+    """
+    root = match root_project(Path(command.path))?:
+        None => return Err(f"{command.path}: no root loaf.toml")
+        Some(value) => value
+    # 1. The selected target's configuration decides every active edge; host-domain edges see the build host's.
+    toolchain = load_toolchain()?
+    identity = LockToolchain(version=TOOLCHAIN, identity=compiler_fingerprint(toolchain)?)
+    configuration = target_configuration(rust_compiler(toolchain))?
+    work = io_result(TemporaryDirectory.try_new())?
+    scratch = io_result(work.path().resolve())?
+    manifests = stage_issued_manifests(plan.candidates, plan.index, scratch)?
+    path = lock_path(root)
+    mut previous: Option[OvenLock] = None
+    if path.is_file():
+        previous = Some(read_lock(path)?)
+    mode = selected_mode(previous, command.mode)
+    selected = activate_target_sources(root, configuration, mode, manifests)?
+    # 2. A changed lock is published with the archive demands it makes.
+    lock = carrier_lock(root, identity, configuration, mode, selected)?
+    changed = match previous:
+        None => true
+        Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
+    if changed:
+        write_lock(path, lock)?
+    publish(root.joinpath("source-resolution.json"), issued_source_resolution(lock)?)?
+    return Ok(LockResult(name=lock.loaves[0].name, version=lock.loaves[0].version, mode=mode, changed=changed))
+
+
+def carrier_lock(
+    root: Path, toolchain: LockToolchain, configuration: TargetConfiguration, mode: str, selected: IssuedSourceGraph,
+) -> Result[OvenLock, str]:
+    """The root and every selected issued source, each bound to the triple its domain compiles for."""
+    mut by_key: Dict[str, LocalFacet] = {}
+    for facet in selected.facets:
+        by_key[facet.key()] = facet
+    mut root_entry: Option[LockLoaf] = None
+    mut entries: list[LockLoaf] = []
+    for facet in selected.facets:
+        if len(facet.registry_aliases) > 0:
+            return Err(f"{facet.project}: a target source lock selects no installed registry dependency")
+        triple = configuration.domain_triple(facet.domain)
+        mut edges: list[LockDependency] = []
+        for edge in facet.local:
+            if edge.key() not in by_key:
+                return Err(f"{facet.project}: invalid selected source edge `{edge.alias}`")
+            child = by_key[edge.key()]
+            edges.append(LockDependency(
+                key=edge.alias, loaf=child.package, version=child.version, domain=edge.domain.value(),
+                target=configuration.domain_triple(edge.domain),
+            ))
+        features = [selected_features(facet, triple)]
+        if facet.project == root.0:
+            if facet.domain != DependencyDomain.Target:
+                return Err(f"{facet.project}: a target source lock has one target-domain root")
+            root_entry = Some(LockLoaf(
+                name=facet.package, version=facet.version, origin="root", dependencies=edges, features=features,
+            ))
+        elif facet.project in selected.sources:
+            entries.append(issued_entry(facet, edges, features, selected.sources)?)
+        else:
+            # A path dependency of the root keeps its location relative to the root, as an ordinary lock records it.
+            entries.append(LockLoaf(
+                name=facet.package, version=facet.version, origin="path",
+                path=relative_path(root, Path(facet.project)), dependencies=edges, features=features,
+            ))
+    match root_entry:
+        None => return Err(f"{root.0}: the target source lock has no root")
+        Some(entry) =>
+            mut lock = OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=[entry] + entries)
+            lock.graph = graph_identity(lock)?
+            return Ok(lock)
+
+
+def positive_decimal(text: str) -> bool:
+    """Whether a revision is a positive decimal string."""
+    if text == "" or text.startswith("0") or len(text) > 9:
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true
+
+
+def activate_target_sources(
+    root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest],
+) -> Result[IssuedSourceGraph, str]:
+    """Select every registry edge from the admitted candidates and unify its feature demands once from this root."""
+    candidates = [
+        IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root)
+        for unit in sources.values()
+    ]
+    selection = IssuedSourceSelection(project=root.0, mode=mode, candidates=candidates, installed_target_edges={})
+    resolver = IssuedSourceResolver(selection=selection, select=source_for)
+    demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
+    mut manifests: Dict[str, str] = {}
+    for unit in sources.values():
+        manifests[unit.root.joinpath("loaf.toml").0] = unit.manifest_digest
+    facets = local_facets(demand, configuration, reader=ManifestReader.for_issued(manifests), issued=Some(resolver))?
+    return Ok(IssuedSourceGraph(facets=facets, sources=sources))

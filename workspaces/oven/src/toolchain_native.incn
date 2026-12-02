@@ -9,6 +9,7 @@ from features import FeatureRequest
 from files import json_text, read_json, read
 from graph_incan import inspect_prepared, publish_prepared_graph
 from home import home, standard_artifact_dir, standard_packages
+from home_paths import native_support_directory
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, local_facet_session, unique
 from publication import publish
 from rust_activation import DependencyDomain
@@ -148,7 +149,7 @@ def publish_support(repository: Path) -> Result[None, str]:
     3. Publish their exact artifacts and directories as the installed support generation.
     """
     # 1. Re-read publication only after the generation lock excludes another support producer.
-    generation = home()?.joinpath("native-support")
+    generation = native_support_directory()?
     generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     publishing = generation.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
     toolchain = load_toolchain()?
@@ -285,7 +286,9 @@ def installed_support(
 
 def require_fresh_generation(toolchain: Toolchain) -> Result[None, str]:
     """Refuse support replacement once its generation is published, including before runtime bootstrap begins."""
-    support = home()?.resolve().map_err((error) => f"cannot {error.message()}")?.joinpath("native-support").0
+    generation = native_support_directory()?
+    generation.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    support = generation.resolve().map_err((error) => f"cannot {error.message()}")?.0
     for native in toolchain.externs:
         directory = Path(native.path)
             .parent()
@@ -355,7 +358,7 @@ def build_support(
     2. Include runtime registry bindings whose names are absent from the built support.
     """
     # 1. The supplied facet order determines build and publication order.
-    output = home()?.joinpath("native-support")
+    output = native_support_directory()?
     request = prepared_build(
         RustBuild(project=repository.0, profile="release", rustc=rustc, registry=registry, rust_facet_dependencies=true),
     )?

@@ -1,10 +1,12 @@
 //! Test-only observation of drops and heap use, for programs that bind owned values through patterns.
 //!
 //! A `Probe` is live from its construction or clone until its drop, and its drop prints its name, so a program shows
-//! that each value it bound was dropped exactly once. `live_heap_bytes` reads the C allocator's bytes in use for the
-//! whole process, every linked library included, so a loop shows that its iterations leave the heap as they found it.
-//! Reading the allocator's statistics is an unsafe C call, which RFC 005 keeps out of Incan source; the bindings, the
-//! loops and the drops under test stay in Incan.
+//! that each value it bound was dropped exactly once. `live_heap_bytes` reads the bytes the process's heap holds, so a
+//! loop shows that its iterations leave the heap as they found it. On macOS that is the C allocator's bytes in use,
+//! every linked library included. On Linux it is the bytes the program's Rust allocations hold: glibc's own totals
+//! count the chunks its per-thread cache keeps after a free as still in use, so they read a freed value as held.
+//! Reading the allocator is unsafe code, which RFC 005 keeps out of Incan source; the bindings, the loops and the drops
+//! under test stay in Incan.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -38,35 +40,61 @@ mod allocator {
 
 #[cfg(target_os = "linux")]
 mod allocator {
-    /// `struct mallinfo2` from glibc's `<malloc.h>`.
-    #[repr(C)]
-    struct MallocInfo {
-        arena: usize,
-        ordblks: usize,
-        smblks: usize,
-        hblks: usize,
-        hblkhd: usize,
-        usmblks: usize,
-        fsmblks: usize,
-        uordblks: usize,
-        fordblks: usize,
-        keepcost: usize,
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::{AtomicI64, Ordering};
+
+    /// Bytes the program's Rust allocations hold.
+    static HELD: AtomicI64 = AtomicI64::new(0);
+
+    /// The system allocator, counting the bytes each allocation holds until it is freed.
+    struct Counting;
+
+    #[global_allocator]
+    static COUNTING: Counting = Counting;
+
+    // SAFETY: every call forwards to the system allocator with the caller's own layout; the count only observes it.
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: the caller upholds `alloc`'s contract, which the system allocator shares.
+            let allocated = unsafe { System.alloc(layout) };
+            if !allocated.is_null() {
+                HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            }
+            allocated
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            // SAFETY: as for `alloc`.
+            let allocated = unsafe { System.alloc_zeroed(layout) };
+            if !allocated.is_null() {
+                HELD.fetch_add(layout.size() as i64, Ordering::Relaxed);
+            }
+            allocated
+        }
+
+        unsafe fn dealloc(&self, allocated: *mut u8, layout: Layout) {
+            // SAFETY: `allocated` came from this allocator with `layout`, as `dealloc` requires.
+            unsafe { System.dealloc(allocated, layout) };
+            HELD.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        }
+
+        unsafe fn realloc(&self, allocated: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+            // SAFETY: `allocated` came from this allocator with `layout`, as `realloc` requires.
+            let moved = unsafe { System.realloc(allocated, layout, size) };
+            if !moved.is_null() {
+                HELD.fetch_add(size as i64 - layout.size() as i64, Ordering::Relaxed);
+            }
+            moved
+        }
     }
 
-    unsafe extern "C" {
-        /// Read glibc allocator totals for the current process without transferring ownership.
-        fn mallinfo2() -> MallocInfo;
-    }
-
-    /// Bytes in use in the heap arenas and in separately mapped blocks.
+    /// Bytes the program's Rust allocations hold right now.
     pub fn bytes_in_use() -> i64 {
-        // SAFETY: mallinfo2 takes no arguments and returns its totals by value.
-        let info = unsafe { mallinfo2() };
-        (info.uordblks + info.hblkhd) as i64
+        HELD.load(Ordering::Relaxed)
     }
 }
 
-/// Bytes the C allocator holds for this process right now.
+/// Bytes the process's heap holds right now.
 pub fn live_heap_bytes() -> i64 {
     allocator::bytes_in_use()
 }

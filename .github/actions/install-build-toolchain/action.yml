@@ -1,4 +1,5 @@
-# Installs the immutable release bundle pinned in build-toolchain.json and exports its commands for later steps.
+# Installs the immutable release bundle pinned in build-toolchain.json and exports its commands, and the checkout's
+# standard library, for later steps.
 name: Install the build toolchain
 description: Pulls and installs the checked-in host pin with Rust 1.98.0, then optionally runs Incan verification.
 inputs:
@@ -58,7 +59,13 @@ runs:
         INCAN_HOME="$RUNNER_TEMP/incan-build-toolchain" \
           "$RUNNER_TEMP/incan-build-toolchain/bin/incan" toolchain install \
           "$RUNNER_TEMP/build-toolchain-bundle/toolchain.tar.zst"
+        if [ ! -d "$GITHUB_WORKSPACE/loaves/stdlib" ]; then
+          echo "::error::the checkout has no loaves/stdlib; check the repository out before installing the build toolchain"
+          exit 1
+        fi
         {
+          # The repository's programs are written against this checkout's standard library.
+          printf 'INCAN_STDLIB=%s\n' "$GITHUB_WORKSPACE/loaves/stdlib"
           printf 'INCAN_HOME=%s\n' "$RUNNER_TEMP/incan-build-toolchain"
           printf 'INCAN_LSP=%s\n' "$RUNNER_TEMP/incan-build-toolchain/bin/incan-lsp"
           printf 'INCAN_SYSROOT=%s\n' "$(rustup run 1.98.0 rustc --print sysroot)"

@@ -66,7 +66,8 @@ pub def archive_writer_plan(source: Path, toolchain: Path, target: str) -> Resul
     The bootstrap the candidate needs: none when its registry closure already holds every pinned unit.
 
     1. Read the committed policy; a policy without the bootstrap selects nothing.
-    2. Require the policy's target, then compare its units with the candidate's selected closure.
+    2. Compare its units with the candidate's selected closure; a closure that holds them all needs no bootstrap.
+    3. Only a bootstrap that must run requires the policy's target, the only one it is pinned for.
     """
     policy = source.joinpath(REGISTRY_CHECKSUMS)
     document = read_json(policy)?
@@ -74,10 +75,10 @@ pub def archive_writer_plan(source: Path, toolchain: Path, target: str) -> Resul
         None => return Ok(None)
         Some(section) =>
             plan = decode_plan(policy, section, document)?
-            if plan.target != target:
-                return Err(f"the archive writer bootstrap is pinned for {plan.target}, not {target}")
             if installed_units(toolchain, plan)?:
                 return Ok(None)
+            if plan.target != target:
+                return Err(f"the archive writer bootstrap is pinned for {plan.target}, not {target}")
             return Ok(Some(plan))
 
 

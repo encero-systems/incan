@@ -29,12 +29,14 @@ from oven_tests import (
     planned_outcome,
     log_name,
     parse_options,
+    remove_test_scratch,
     remove_worker_projects,
     run_all,
     run_all_failures,
     run_planned,
     selected_builder_bakery,
     shared_memory,
+    step_scratch,
     summarize,
     summary_document,
     oven_test_state_root,
@@ -342,6 +344,41 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
     return Ok(None)
 
 
+def test_the_step_removes_its_tests_temporary_files_with_what_they_sealed() -> Result[None, str]:
+    """Every invocation's tests make their scratch in the step's own directory, which goes with what they sealed."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    fixture(root)?
+    evidence = root.joinpath("evidence")
+    scratch = step_scratch()?
+    directory = scratch.path()
+    assert directory.name().startswith("oven-tests-")
+    planned = invocations(root, evidence, evidence.joinpath("oven-tests"), 2, "", directory.0)?
+    assert [item.environment["OVEN_TEST_SCRATCH"] for item in planned] == [directory.0 for _ in range(8)]
+    assert [item.environment["OVEN_TEST_SCRATCH"] for item in compile_ahead(planned)] == [directory.0]
+    # The processes they start keep the inherited temporary directory, which outlives the step.
+    for item in planned:
+        assert "TMPDIR" not in item.environment, item.log.0
+    remove_worker_projects(planned)?
+    # A test home whose retained Rust runtime is sealed read-only, and a link to a sealed directory outside the step.
+    write(directory, ".tmpXXXXXX/archive-home/cache/installed-rust/digest/sysroot/bin/rustc", "runtime")?
+    runtime = directory.joinpath(".tmpXXXXXX/archive-home/cache/installed-rust/digest")
+    write(root, "outside/kept", "outside the step")?
+    outside = root.joinpath("outside")
+    io_result(directory.joinpath("outside").symlink_to(outside))?
+    for path in [runtime.joinpath("sysroot/bin/rustc"), runtime.joinpath("sysroot/bin"), runtime.joinpath("sysroot")]:
+        io_result(path.chmod(true))?
+    io_result(runtime.chmod(true))?
+    io_result(outside.chmod(true))?
+    remove_test_scratch(directory)?
+    assert not directory.exists()
+    # The link was removed, never followed: the directory it named keeps its content and stays sealed.
+    assert read(outside.joinpath("kept"))? == "outside the step"
+    assert io_result(io_result(outside.lstat())?.readonly())?
+    io_result(outside.chmod(false))?
+    return Ok(None)
+
+
 def test_a_settled_source_compiles_beside_the_others() -> Result[None, str]:
     """A source that needs a settled installation is compiled ahead in the pool; only its run waits for the others."""
     temporary = io_result(TemporaryDirectory.try_new())?
@@ -527,7 +564,7 @@ def run_scheduler_trace_fixture(root: Path, scenario: str) -> Result[None, str]:
 def check_opening_invocations(root: Path) -> Result[None, str]:
     """Use the existing scheduler, including the compile-ahead and its later settled invocation."""
     protocol = root.joinpath("029-test_engine_protocol.log")
-    arguments = ["-c", "printf '%s\\n' \"$INCAN_RELEASE_INVOCATION\" \"$INCAN_ENGINE_TRACE\" \"$INCAN_NATIVE_TIMING\""]
+    arguments = ["-c", "printf '%s\\n' \"$INCAN_ENGINE_TRACE\" \"$INCAN_NATIVE_TIMING\""]
     mut planned = [
         Invocation(arguments=arguments, directory=root.0, reservation=GIB, log=protocol, alone=true, workers=[root.0]),
     ]
@@ -540,10 +577,10 @@ def check_opening_invocations(root: Path) -> Result[None, str]:
     assert run_planned("/bin/sh", planned, 4, 4 * GIB)?
     opening = [compile_ahead(planned)[0].log] + [item.log for item in planned[1:4]]
     for log in [item.log for item in planned if not item.observe_timing] + [opening[0]]:
-        assert read(log)? == log.0 + "\n\n\n"
+        assert read(log)? == "\n\n"
     selected = root.joinpath("104-test_bakery-trace")
     assert selected.is_dir()
-    assert read(observed)? == observed.0 + "\n" + selected.0 + "\n1\n"
+    assert read(observed)? == selected.0 + "\n1\n"
     return check_opening_trace(root.joinpath("trace"), opening + [observed])
 
 

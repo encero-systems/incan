@@ -47,6 +47,17 @@ pub model NativeContext:
     pub memory: int
     pub timeout_seconds: int
     pub trace: Option[ReleaseTrace] = None
+    # A target other than the build host (RFC 163): native production writes that target's support, and the owner
+    # substitute for its link facts when no published artifact reproduces their recorded owner.
+    pub target: str = ""
+    pub link_owner: str = ""
+
+    pub def toolchain_directory(self) -> Path:
+        """The toolchain this context produces: the release's, or the selected target's support inside it."""
+        release = self.home.joinpath(TOOLCHAIN_DIRECTORY)
+        if self.target == "":
+            return release
+        return release.joinpath("targets").joinpath(self.target)
 
     pub def with_repo(self, repo: Path) -> NativeContext:
         """This context reading its sources from `repo`, as the seed's tools read the seed's tool source."""
@@ -62,6 +73,8 @@ pub model NativeContext:
             memory=self.memory,
             timeout_seconds=self.timeout_seconds,
             trace=self.trace,
+            target=self.target,
+            link_owner=self.link_owner,
         )
 
 
@@ -245,6 +258,8 @@ def reserve_project_capacity(context: NativeContext, jobs: int, memory: int) -> 
         memory=memory,
         timeout_seconds=context.timeout_seconds,
         trace=context.trace,
+        target=context.target,
+        link_owner=context.link_owner,
     )
 
 
@@ -384,7 +399,7 @@ pub def beside_project(context: NativeContext) -> NativeContext:
 
 pub def require_unique_runtime_root(context: NativeContext) -> Result[None, str]:
     """Require every direct native root name in the candidate manifest to occur exactly once."""
-    manifest = read_json(context.home.joinpath(f"{TOOLCHAIN_DIRECTORY}/toolchain.json"))?
+    manifest = read_json(context.toolchain_directory().joinpath("toolchain.json"))?
     mut seen: set[str] = set()
     for entry in entries(manifest, "externs")?:
         name = manifest_text(entry, "name")?
@@ -459,7 +474,7 @@ def prepare_standard_package(
     if not project.joinpath("loaf.toml").is_file():
         return Err(f"unknown standard package: {package}")
     name = project_name(project.joinpath("loaf.toml"))?
-    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = context.toolchain_directory()
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     driver = absolute(manifest_text(manifest, "driver")?, toolchain)
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain)
@@ -708,7 +723,7 @@ pub def require_native_step(context: NativeContext, child: Step) -> Result[None,
 
 pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its Rust workers with the same release home."""
-    return {
+    mut environment = {
         "INCAN_HOME": context.home.0,
         "INCAN_STDLIB": context.stdlib,
         "INCAN_NO_BANNER": "1",
@@ -722,6 +737,11 @@ pub def common_environment(context: NativeContext) -> Dict[str, str]:
         "SELFBUILD_OVEN": context.builder,
         "SELFBUILD_STDLIB": context.stdlib,
     }
+    if context.target != "":
+        environment["INCAN_TARGET"] = context.target
+    if context.link_owner != "":
+        environment["INCAN_OVEN_LINK_OWNER_SUBSTITUTE"] = context.link_owner
+    return environment
 
 
 pub def step(

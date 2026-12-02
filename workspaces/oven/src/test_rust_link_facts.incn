@@ -1,5 +1,6 @@
 """A build fact's link work (RFC 119 rule 6) compiles its C objects with the declared, owner-resolved compiler."""
 
+from rust::std::env::consts import OS
 from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.encoding.hex import hexlify
@@ -48,12 +49,20 @@ def link_owner_identity(compiler_digest: str) -> str:
     return "sha256:" + hexlify(sha256.digest(inventory.encode("utf-8")))
 
 
+def host_clang() -> Result[Path, str]:
+    """This host's Clang: Xcode's on macOS, and elsewhere the C compiler the installed toolchain carries."""
+    if OS == "macos":
+        found = Command.new("xcrun").args(["--find", "clang"]).output().map_err((error) => str(error))?
+        assert found.status.success(), "the link fixture needs Clang from `xcrun --find clang`"
+        return Ok(Path(str(from_utf8(found.stdout).map_err((error) => str(error))?).strip()))
+    compiler = load_toolchain()?.c_compiler
+    assert compiler != "", "the link fixture needs the installed toolchain's own Clang"
+    return Ok(Path(compiler))
+
+
 def stage_link_owner(owner: Path) -> Result[str, str]:
     """Copy this host's physical Clang into the headerless C fixture's owner and return its digest."""
-    found = Command.new("xcrun").args(["--find", "clang"]).output().map_err((error) => str(error))?
-    assert found.status.success(), "the link fixture needs Clang from `xcrun --find clang`"
-    source = Path(str(from_utf8(found.stdout).map_err((error) => str(error))?).strip())
-    physical = io_result(source.resolve())?
+    physical = io_result(host_clang()?.resolve())?
     for directory in ["bin", "resource", "sdk"]:
         make_directory(owner.joinpath(directory))?
     candidate = owner.joinpath(COMPILER_PATH)

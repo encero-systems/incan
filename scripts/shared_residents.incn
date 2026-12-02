@@ -1,0 +1,114 @@
+"""The residents an Oven test step's invocations share, which the end of no single invocation may stop."""
+
+from rust::std::process import Command, Stdio
+from rust::std::string import String as RustString
+from std.fs import Path
+from release_support import ReleaseTermination, release_descendant_pids
+
+# An engine and its settlement name their store right after their role; a compiler worker names its socket, generation,
+# ready file and directory after its role.
+const STORE_ROLES: FrozenList[str] = ["--internal-engine", "--internal-engine-settlement"]
+const WORKER_ROLE: str = "--resident"
+const WORKER_DIRECTORY: int = 4
+# Where the pid, the parent and the command start in a `ps -o pid=,ppid=,command=` row.
+const HEADER_FIELDS: int = 2
+
+
+pub model ProcessLine:
+    """One live process as `ps -o pid=,ppid=,command=` reports it."""
+
+    pub pid: int
+    pub parent: int
+    pub command: str
+
+
+pub def shared_places(named: list[str]) -> list[str]:
+    """Each nonempty place as named and, where a link leads elsewhere, as resolved, as a resident may name it."""
+    mut places: list[str] = []
+    for place in named:
+        if place == "":
+            continue
+        places.append(place)
+        match Path(place).resolve():
+            Ok(resolved) =>
+                if resolved.0 != place:
+                    places.append(resolved.0)
+            Err(_) => pass
+    return places
+
+
+pub def shared_resident(command: str, places: list[str]) -> bool:
+    """Whether one command line is an engine or settlement of a shared store, or a compiler worker of a shared home."""
+    words = command.split(" ")
+    for index in range(len(words)):
+        mut named = ""
+        if words[index] in STORE_ROLES and index + 1 < len(words):
+            named = words[index + 1]
+        elif words[index] == WORKER_ROLE and index + WORKER_DIRECTORY < len(words):
+            named = words[index + WORKER_DIRECTORY]
+        if named != "" and within(named, places):
+            return true
+    return false
+
+
+def within(path: str, places: list[str]) -> bool:
+    """Whether `path` is one of `places` or lies below one."""
+    for place in places:
+        if path == place or path.startswith(place + "/"):
+            return true
+    return false
+
+
+pub def spared_members(custody: ReleaseTermination, places: list[str]) -> list[int]:
+    """
+    The members of one invocation's observed tree that are shared residents of `places`, or run under one, as the
+    process table reports them now. None when the table cannot be read: the whole tree is stopped then, as before.
+    """
+    if len(places) == 0 or len(custody.members) == 0:
+        return []
+    mut command = Command.new("/bin/ps")
+    command.args(["-Aww", "-o", "pid=,ppid=,command="]).env("LC_ALL", "C").stdin(Stdio.null())
+    match command.output():
+        Err(_) => return []
+        Ok(report) =>
+            if not report.status.success():
+                return []
+            mut relations: list[tuple[int, int]] = []
+            mut residents: list[int] = []
+            for line in RustString.from_utf8_lossy(report.stdout).into_owned().split("\n"):
+                if let Some(row) = process_row(line):
+                    relations.append((row.pid, row.parent))
+                    if shared_resident(row.command, places):
+                        residents.append(row.pid)
+            if len(residents) == 0:
+                return []
+            spared = release_descendant_pids(relations, residents)
+            return [member.pid for member in custody.members if member.pid in spared]
+
+
+pub def process_row(line: str) -> Option[ProcessLine]:
+    """One `ps -o pid=,ppid=,command=` row's pid, parent and command, keeping the spaces inside the command."""
+    row = line.strip()
+    mut header: list[int] = []
+    mut offset = 0
+    for field in row.split(" "):
+        if len(header) == HEADER_FIELDS:
+            break
+        offset += len(field) + 1
+        if field != "":
+            if not decimal(field):
+                return None
+            header.append(int(field))
+    if len(header) != HEADER_FIELDS or offset >= len(row):
+        return None
+    return Some(ProcessLine(pid=header[0], parent=header[1], command=row[offset:].strip()))
+
+
+def decimal(text: str) -> bool:
+    """Whether a `ps` column is a nonempty run of decimal digits."""
+    if text == "":
+        return false
+    for character in text:
+        if character not in "0123456789":
+            return false
+    return true

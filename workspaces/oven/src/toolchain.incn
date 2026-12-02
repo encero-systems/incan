@@ -23,6 +23,11 @@ Its description is `<home>/toolchains/<toolchain>/toolchain.json` (`incan.toolch
   closures. Its absence keeps those options away from a driver that predates them, as in a release's source closure,
   which the preceding release's driver builds.
 - `graph_executable_crumb` enables typed checked owner and namespace values with snapshot-bound scope records.
+- `targets`: the targets this release supports besides its host (RFC 163); a cross build selects one with `--target`.
+- `target`, in a target support component (`targets/<triple>/toolchain.json`): the triple it compiles for. Its `driver`
+  and `sysroot` are the host's; its natives, standard Loaves, registry closure and ABI caches are the target's.
+- `platform_files`, in a target support component: `{"sysroot", "identity"}`, the platform files a final link for the
+  target uses (RFC 159) and their content identity, which every such link binds.
 
 Every path is relative to the toolchain directory, which is what makes a toolchain relocatable; an absolute path is
 used as written (a bootstrap home that has not been packed).
@@ -36,6 +41,7 @@ from std.hash import sha256
 from std.json import JsonValue
 from files import read_json
 from home_paths import TOOLCHAIN, home, toolchain_directory as selected_toolchain_directory
+from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
 from native_closure_input import NativeClosureInput
@@ -117,7 +123,11 @@ pub def load_toolchain() -> Result[Toolchain, str]:
     mut directory = toolchain_directory()?
     if directory.is_dir():
         directory = directory.resolve().map_err((error) => f"cannot {error.message()}")?
-    return load_toolchain_at(directory)
+    selected = load_toolchain_at(directory)?
+    target = cross_target()
+    if target != "" and selected.target != target:
+        return Err(f"{directory.0} is not the target support of {target}: it names `{selected.target}`")
+    return Ok(selected)
 
 
 pub def toolchain_directory() -> Result[Path, str]:
@@ -418,6 +428,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             native_closures=NativeClosureInput(),
             registry_lock=optional_path(document, "registry_lock", directory)?,
             c_compiler=optional_path(document, "c_compiler", directory)?,
+            target=optional_text(document, "target")?,
             default_trusted_publishers=sorted(default_trusted_publishers),
             compiler_records=optional_compiler_records(document, directory)?,
         ),
@@ -449,6 +460,13 @@ def optional_path(document: JsonValue, key: str, directory: Path) -> Result[str,
     if value == "":
         return Ok("")
     return Ok(located(directory, value))
+
+
+def optional_text(document: JsonValue, key: str) -> Result[str, list[str]]:
+    """Read an absent optional text field as empty without accepting another JSON type."""
+    if document.get(key) == None:
+        return Ok("")
+    return text_field(document, key, [])
 
 
 def optional_flag(document: JsonValue, key: str) -> Result[bool, list[str]]:

@@ -46,7 +46,7 @@ pub fn cached_rust_facts(unit: &UnitDescription) -> CliResult<RustFactsSetup> {
         caches: unit.rust_abi.clone(),
         source: None,
     };
-    let mut externs = BTreeMap::new();
+    let mut externs: BTreeMap<&String, &PathBuf> = BTreeMap::new();
     for native in &unit.externs {
         if !unit.rust_crates.contains(&native.name) || matches!(native.name.as_str(), "std" | "core" | "alloc") {
             continue;
@@ -58,12 +58,17 @@ pub fn cached_rust_facts(unit: &UnitDescription) -> CliResult<RustFactsSetup> {
                 native.path.display()
             )));
         }
-        if externs.insert(&native.name, &native.path).is_some() {
+        if let Some(previous) = externs.get(&native.name) {
+            // A cross unit names a procedural macro by its host and its target build; the first answers for both.
+            if procedural_macro_builds(previous, &native.path) {
+                continue;
+            }
             return Err(CliError::failure(format!(
                 "unit names more than one exact `{}` artifact",
                 native.name
             )));
         }
+        externs.insert(&native.name, &native.path);
     }
     if externs.is_empty() {
         return Ok(setup);
@@ -880,4 +885,16 @@ mod tests {
             },
         },
     ];
+}
+
+/// Whether two artifacts of one crate are a procedural macro's builds for two hosts: dynamic libraries of different
+/// platforms, as a unit compiled for another target names them.
+fn procedural_macro_builds(left: &std::path::Path, right: &std::path::Path) -> bool {
+    let dynamic = |path: &std::path::Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .filter(|extension| matches!(*extension, "dylib" | "so" | "dll"))
+            .map(str::to_owned)
+    };
+    matches!((dynamic(left), dynamic(right)), (Some(one), Some(other)) if one != other)
 }

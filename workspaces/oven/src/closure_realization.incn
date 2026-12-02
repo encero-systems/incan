@@ -5,6 +5,7 @@ from closure_compile import Binding, PreparedUnit, RealizedEdge, RealizedUnit, S
 from closure_installed import BootstrapInstalled, InstalledClosureEdge
 from closure_products import NativeProducts, native_products
 from rust_build import BuiltUnit
+from target_link import shipped_host_units
 from toolchain_types import NativeCrate
 
 
@@ -32,12 +33,13 @@ pub def realize_compiled_units(
     if len(prepared) != len(compiled):
         return Err("the ordinary compiler returned a different number of activated source facets")
     products = produced_libraries(prepared, compiled, store, rustc, identify)?
+    shipped = [unit.artifact for unit in shipped_host_units()?]
     mut observed: list[RealizedUnit] = []
     for request in prepared:
         active = request.activation
         actual = compiled[active.facet.key()]
         artifacts = products[actual.library.artifact].products
-        edges, installed_edges = linked_edges(active.source_root, actual.externs, products, installed)?
+        edges, installed_edges = linked_edges(active.source_root, actual.externs, products, installed, shipped)?
         observed.append(
             RealizedUnit(
                 binding=active.binding, source_root=active.source_root, edges=edges, installed_edges=installed_edges, unit=artifacts.unit,
@@ -71,12 +73,19 @@ def produced_libraries(
 
 def linked_edges(
     parent: Path, externs: list[NativeCrate], actual: Dict[str, ObservedProduct], installed: Option[BootstrapInstalled],
+    shipped: list[str],
 ) -> Result[Tuple[list[RealizedEdge], list[InstalledClosureEdge]], str]:
-    """Bind each actual extern alias to its actual authenticated child Unit, with no name or lock fallback."""
+    """
+    Bind each actual extern alias to its actual authenticated child Unit, with no name or lock fallback. In a cross
+    build, the target's build of a procedural macro beside its host build names the same edge, which the closure
+    records once, to the unit it compiled; the target's installation binds that edge to the shipped build.
+    """
     mut links: list[RealizedEdge] = []
     mut installed_links: list[InstalledClosureEdge] = []
     mut aliases: set[str] = set()
     for binding in externs:
+        if binding.path in shipped:
+            continue
         if binding.name == "" or binding.name in aliases:
             return Err(f"{parent.0}: the compiler selected unknown native dependency `{binding.name}` at {binding.path}")
         aliases.add(binding.name)

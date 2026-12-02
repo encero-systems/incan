@@ -571,6 +571,13 @@ def test_baseline_requires_complete_unique_results_and_preserves_every_pass() ->
     without_graph = COMPLETE_LOG.replace("PASS graph/a/a\n", "").replace("total: 8 passed", "total: 7 passed")
     missing = refused_baseline("behavior/a/a\n", without_graph)
     assert missing == "family absent: graph", missing
+    # A case only another host runs is skipped here: it has no verdict, and the total counts it apart.
+    skip = "SKIP project/b/b (runs on macos; this host is linux)\n"
+    total = "total: 8 passed, 0 failed, 0 pending"
+    skipped = COMPLETE_LOG.replace(total, f"{skip}{total}, 1 skipped")
+    assert check_baseline("behavior/a/a\n", skipped)?.counts == Counts(passed=8, failed=0, pending=0), "skipped"
+    unreadable = refused_baseline("behavior/a/a\n", skipped.replace("1 skipped", "one skipped"))
+    assert unreadable == "invalid count: one", unreadable
     return Ok(None)
 
 

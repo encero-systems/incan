@@ -1,0 +1,35 @@
+"""Verify the Linux `/proc` reading of each process's group and start time."""
+
+from rust::std::env::consts import OS
+from rust::std::process import id
+from proc_identities import identity_row, linux_identity_rows
+from release_support import parse_process_identities, process_identities
+
+
+def test_a_stat_record_gives_its_group_and_start_time() -> Result[None, str]:
+    """The fields after the command's last parenthesis give the group and the start, whatever the command holds."""
+    stat = "4242 (odd (name) here) S 1 4200 4200 0 -1 4194560 10 0 0 0 1 2 0 0 20 0 1 0 98765 1000 100\n"
+    match identity_row("4242", stat):
+        Some(row) =>
+            assert row == "4242 4200 98765", row
+        None =>
+            assert false, "a complete stat record was not read"
+    assert identity_row("7", "7 (cut") is None
+    assert identity_row("7", "7 (short) S 1 7") is None
+    assert identity_row("7", "7 (bad) S 1 seven 7 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 5") is None
+    identities = parse_process_identities("4242 4200 98765\n")
+    assert identities[4242].group == 4200 and identities[4242].started == "98765"
+    return Ok(None)
+
+
+def test_linux_identities_come_from_proc_and_name_this_process() -> Result[None, str]:
+    """On Linux the release names this process, with the same start each time, without starting `ps`."""
+    if OS != "linux":
+        return Ok(None)
+    pid = int(id())
+    first = parse_process_identities(linux_identity_rows()?)
+    second = process_identities()?
+    assert pid in first and pid in second
+    assert first[pid].started == second[pid].started and first[pid].started != ""
+    assert first[pid].group == second[pid].group
+    return Ok(None)

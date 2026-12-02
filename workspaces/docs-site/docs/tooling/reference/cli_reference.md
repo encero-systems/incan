@@ -10,17 +10,17 @@ oven --version
 oven new [NAME] [--dir PATH] [--description TEXT] [--author AUTHOR] [--license LICENSE] [--force] [--yes]
 oven init [PATH] [--name NAME] [--version VERSION] [--description TEXT] [--author AUTHOR] [--license LICENSE] [--force] [--detect] [--yes]
 oven version [BUMP | --set VERSION] [--dry-run] [--keep-prerelease] [--project PATH | --member NAME_OR_PATH | --workspace]
-oven lock [--versions lowest|lowest-direct|newest] [PATH]
+oven lock [--versions lowest|lowest-direct|newest] [--target TRIPLE] [PATH]
 oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
 oven trust list | add publisher|loaf|project VALUE | remove publisher|loaf|project VALUE
 oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
-oven check [PATH] [--format text|json] [UNIT OPTIONS]
+oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
 oven test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
 oven describe-unit PATH [--unattended] [UNIT OPTIONS]
-oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]
+oven build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [UNIT OPTIONS]
 oven owner stop
 oven bakery gc [--keep-days N] | status [--format text|json] | verify | repair-payload SHA256 FILE
 oven inspect dependencies PATH [UNIT OPTIONS]
@@ -34,11 +34,11 @@ oven env list [--format text|json] [--project PATH] | show [ENV] [--format text|
 incan --help | -h | help
 incan --version
 incan run [--direct] [PATH | -c CODE] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
-incan check [PATH] [--format text|json] [UNIT OPTIONS]
+incan check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 incan lint [PATH] [UNIT OPTIONS]
 incan explain CODE [--format text|json]
 incan test [PATH] [RUNNER OPTIONS] [UNIT OPTIONS]
-incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [UNIT OPTIONS]
+incan build [PATH [OUTPUT_DIR]] [--codegraph] [--substitute NAME=DIR]... [--program-entry PATH]... [--target TRIPLE] [UNIT OPTIONS]
 incan fmt [--check] [--diff] [PATH...]
 incan inspect codegraph PATH [GRAPH OPTIONS]
 incan inspect bindings [--format text|json|receipt] [--target TRIPLE] [--features A,B] [--no-default-features] [--all-features] [PATH]
@@ -60,7 +60,7 @@ There is no implicit command. Without `PATH`, `run`, `check`, `lint` and `build`
 
 `oven --help`, `oven -h` and `oven help` print the `oven` synopses above and the CLI reference location, then exit `0`; `incan --help`, `incan -h` and `incan help` do the same for `incan`. `COMMAND --help` or `COMMAND -h` prints that command's usage, options and one example, then exits `0`. Nested commands include the subcommand: `oven owner stop --help`, `oven bakery status --help`, `oven inspect dependencies --help`, `incan inspect codegraph --help`, `incan toolchain pack --help` and `incan toolchain install --help`. Help does not require a project or installed toolchain. Arguments after `--` and option values are not interpreted as help flags.
 
-`oven --version` prints `oven 0.6.0-dev.11` and `incan --version` prints `incan 0.6.0-dev.11`, then exit `0`. `oven version` and `incan version` without arguments print the same. `--version --help` prints its usage and example.
+`oven --version` prints `oven 0.6.0-dev.12` and `incan --version` prints `incan 0.6.0-dev.12`, then exit `0`. `oven version` and `incan version` without arguments print the same. `--version --help` prints its usage and example.
 
 ## Unit options
 
@@ -100,13 +100,21 @@ Without `--workspace` or `--member`, the selection is the implicit scope, report
 
 `--workspace` reports `workspace` and `--member` reports `explicit_members`. A command with a member selection, or at a workspace root whose implicit scope is its default members or every member, runs once per selected member in declaration order. Before each it prints `workspace member NAME: PATH`; it exits with the first failing member's status. A command that names a `PATH` at such a root acts on that `PATH`. `run` and `oven version` act on one project: a selection of more than one member exits `1` with `requires exactly one workspace member; select one with --member NAME_OR_PATH`. A selector that names no member, a selection outside a workspace and a member without a `loaf.toml` exit `1` before any member runs.
 
+## Targets
+
+`build`, `check`, `oven lock` and `oven compile-closure` compile for the build host unless `--target TRIPLE` selects another platform. `TRIPLE` is one literal Rust target triple, such as `x86_64-unknown-linux-gnu`. A value without at least three `-`-separated parts and a second `--target` exit `2`. [`oven inspect interop-plan`](#oven-inspect-interop-plan), [`oven interop stage`](#oven-interop-stage) and [`incan inspect bindings`](#incan-inspect-bindings) give `--target` their own meaning, a C interop target of the project; every other command refuses it as an unknown option.
+
+A target other than the host must be one the installed release lists in its `targets`, and its support component must be installed with the release, under `toolchains/<release>/targets/TRIPLE` in `INCAN_HOME`. Otherwise the command exits `1` before it reads a project, naming the targets the release supports or the missing support. The command then runs with the selection in [`INCAN_TARGET`](#environment-variables). A build for another target writes its outputs under `target/incan/TRIPLE/` in place of `target/incan/`, so the host's and the target's builds of one project are kept apart. Procedural macros run on the build host while a unit compiles; the unit records the target's builds of them, which the target's support provides.
+
+`incan toolchain pack OUT` with `INCAN_TARGET` set packs that target's support as the target's own installation, with the target's compiler driver and registry closure, for the target host to install.
+
 ## `oven new` and `oven init`
 
 `oven new` creates a project in `--dir PATH`, or else in `./NAME` with each space in `NAME` written as `_`; one of them is required. `oven init` makes the directory `PATH`, the current directory by default, a project. Neither prompts: `--yes` and `-y` are accepted and change nothing. `--dir` is accepted only by `oven new`, and `--name`, `--version` and `--detect` only by `oven init`.
 
 The project name is `--name`, otherwise `NAME` on `oven new`, otherwise the directory's name, lowercased, with each space written as `_`. A name that is not a valid Loaf name is refused with ``project name `NAME` is not a Loaf name: REASON; choose one with --name``. `--version VERSION`, `0.1.0` by default, must be a SemVer version.
 
-Both write the same starter project: `loaf.toml`, `src/main.incn`, `src/greetings.incn`, `tests/test_main.incn`, `README.md` and a `.gitignore` that ignores `target/`. The manifest's `[project]` table has `name`, `version`, `description`, `authors` (`--author`, as a one-element array) and `license` when given, `readme = "README.md"` and `requires-incan` for the running toolchain's minor line, `>=0.6.0-dev.11, <0.7.0` on this toolchain. `[project.scripts]` maps `main` to `src/main.incn`.
+Both write the same starter project: `loaf.toml`, `src/main.incn`, `src/greetings.incn`, `tests/test_main.incn`, `README.md` and a `.gitignore` that ignores `target/`. The manifest's `[project]` table has `name`, `version`, `description`, `authors` (`--author`, as a one-element array) and `license` when given, `readme = "README.md"` and `requires-incan` for the running toolchain's minor line, `>=0.6.0-dev.12, <0.7.0` on this toolchain. `[project.scripts]` maps `main` to `src/main.incn`.
 
 Without `--force`, `oven new` refuses a directory that exists and is not empty, with `project directory 'DIR' already exists and is not empty (use --force to reuse it)`, and `oven init` refuses a directory that has a `loaf.toml`, with `manifest already exists at 'PATH'`. `oven init` writes the manifest and leaves every other starter file that already exists; with `--force` it overwrites them, except that `--detect` keeps an existing `src/main.incn`. When `src/main.incn` is kept, `src/greetings.incn` and `tests/test_main.incn` are not written. `oven new --force` overwrites the starter files in the existing directory.
 
@@ -574,7 +582,7 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 
 `pack OUT` archives the installed toolchain closure. Supported extensions are `.tar`, `.tar.gz` and `.tar.zst`. Paths in the packed toolchain manifest are relative; the local Rust sysroot is excluded.
 
-`install ARCHIVE` first requires Rust `1.98.0` with `rustc-dev`; without either it fails naming the `rustup` command that installs it. It stages and verifies the archive before publishing it under `INCAN_HOME/toolchains/0.6.0-dev.11/`. A `.tar.zst` archive is decompressed in process beside the stage, so installation needs no `zstd` program; the decompressed copy is removed whatever the outcome. Absolute archive members, parent traversal and any member whose root component is `sysroot` are refused. This protects the machine-local Rust sysroot link while allowing ordinary nested directories such as a bundled C environment's `c/sysroot`. Manifest paths must be portable, the toolchain name must match this Oven, and named artifacts must exist. Installation binds a local Rust sysroot and verifies the driver's compiler identity. A refused archive preserves the existing installation. After publishing, installation copies the running program to `INCAN_HOME/bin/incan` and exposes `INCAN_HOME/bin/oven` as a symbolic link to that installed copy, then prints `entry points: oven and incan in DIR`. A different file with either name is refused and left in place.
+`install ARCHIVE` first requires Rust `1.98.0` with `rustc-dev`; without either it fails naming the `rustup` command that installs it. It stages and verifies the archive before publishing it under `INCAN_HOME/toolchains/0.6.0-dev.12/`. A `.tar.zst` archive is decompressed in process beside the stage, so installation needs no `zstd` program; the decompressed copy is removed whatever the outcome. Absolute archive members, parent traversal and any member whose root component is `sysroot` are refused. This protects the machine-local Rust sysroot link while allowing ordinary nested directories such as a bundled C environment's `c/sysroot`. Manifest paths must be portable, the toolchain name must match this Oven, and named artifacts must exist. Installation binds a local Rust sysroot and verifies the driver's compiler identity. A refused archive preserves the existing installation. After publishing, installation copies the running program to `INCAN_HOME/bin/incan` and exposes `INCAN_HOME/bin/oven` as a symbolic link to that installed copy, then prints `entry points: oven and incan in DIR`. A different file with either name is refused and left in place.
 
 A release build of `incan` carries a release signer, stamped into the program by the release that built it: the workflow that signs releases, its token issuer and the Sigstore trust root. With such a program, in a fresh home as in any other, `install ARCHIVE` first requires the signature bundle `ARCHIVE.sigstore.json` beside the archive and verifies it before unpacking anything: the bundle signs the archive's SHA-256 digest, its certificate chains to a certificate authority in the trust root and names the stamped workflow at a tag and the stamped issuer, and a transparency log in the trust root recorded the signature while the certificate was valid. An archive without a bundle, or whose bundle fails any of these, is refused with the reason and exit status `1`, and the existing installation is preserved. After a verified installation the home records the `release-signer.json` the archive ships, as `INCAN_HOME/release-signer.json`, and later installations and `verify` by a release build in that home verify against that record instead of the stamp, so the signer changes only through a signed release that states the new one. A program built any other way carries no signer: it installs without verifying a signature, prints `installing ARCHIVE unverified: this incan is a local build and carries no release signer`, and records nothing. `pack OUT` includes the installed toolchain's `release-signer.json` in the archive.
 
@@ -591,6 +599,9 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `INCAN_C_COMPILER` | `host` selects the host C compiler for [`[c]`](project_configuration.md#c) Cloves. A build that compiles a Clove without it is refused. |
 | `INCAN_C_ABI_CLANG` | The Clang executable that verifies checked C bindings, in place of the installed toolchain's own Clang or the platform's; see [`std.interop`](../../language/reference/stdlib/interop.md). |
 | `INCAN_OVEN_LINK_OWNERS` | Colon-separated compiler owner directories that [`compile-closure`](#oven-compile-closure) may use for a Loaf's link facts. The first owner whose inventory and compiler digest match the record is used; with none, the Loaf is refused. |
+| `INCAN_OVEN_LINK_OWNER_SUBSTITUTE` | One local compiler owner directory used for a link fact whose recorded owner this host cannot provide, such as one recorded with another host's Clang. It must hold the recorded roles; its own inventory, not the recorded one, keys what it compiles. A non-portable override for that host only. |
+| `INCAN_TARGET` | The target a command compiles for, as [`--target`](#targets) sets it; empty or unset selects the build host. |
+| `INCAN_TOOLCHAIN_HOST` | The host whose installation a build of host-domain units alone produces, when that is not the build host: such units are compiled to ship with that installation and never run here. Release production only. |
 | `INCAN_BAKERY` | Optional bakery directory for one invocation. It overrides `storage.root` in the home's `config.toml` without changing the file; otherwise the [storage policy](#storage-policy) selects the bakery, `<INCAN_HOME>/bakery` by default. |
 | `INCAN_SYSROOT` | Explicit local Rust sysroot for installation. Otherwise installation probes Rustup `1.98.0`, then `rustc`. Identity verification is required. |
 | `INCAN_ENGINE_TRACE` | Existing directory, the [tracing](#tracing) channel. |

@@ -5,6 +5,8 @@ from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from rust::std::rc import Rc
+from std.fs import Path
+from home_paths import home
 
 
 pub class Process:
@@ -46,15 +48,26 @@ pub def executable() -> Result[str, str]:
 
 
 pub def spawn_detached(executable: str, arguments: list[str], environment: dict[str, str] = {}) -> Result[Process, str]:
-    """Start an internal service with scoped environment overrides, its own group and no command console streams."""
+    """
+    Start an internal service with scoped environment overrides, its own group and no command console streams, in the
+    resident directory: a service outlives its starter, whose working directory may be deleted before its next request.
+    """
     mut command = Command.new(executable)
     for argument in arguments:
         command.arg(argument)
     for name in sorted([key for key in environment.keys()]):
         command.env(name, environment[name])
+    command.current_dir(resident_directory()?.0)
     command.stdin(Stdio.null()).stdout(Stdio.null()).stderr(Stdio.null()).process_group(0)
     child = command.spawn().map_err((error) => f"cannot start service: {error}")?
     return Ok(Process.from_child(child))
+
+
+pub def resident_directory() -> Result[Path, str]:
+    """Where a resident starts: its home's owners directory, made when absent, which no command removes."""
+    directory = home()?.joinpath("owners")
+    directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    return Ok(directory)
 
 
 pub def running(mut child: Process) -> Result[bool, str]:

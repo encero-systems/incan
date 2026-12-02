@@ -10,6 +10,9 @@ from run import Outcome
 # What an expected output line writes for a duration the run prints in seconds, such as the native test harness's
 # `finished in 0.00s`.
 const DURATION: str = "<duration>"
+# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.12`, so a case holds
+# for the seed of a release as well as for its candidate.
+const VERSION: str = "<version>"
 
 
 pub def compare(family: str, header: Header, outcome: Outcome) -> list[str]:
@@ -71,7 +74,7 @@ def ran(header: Header, outcome: Outcome) -> list[str]:
         if not lines_match(expected, actual):
             failures.append(f"stdout differs\n{block("expected", expected)}\n{block("actual", actual)}")
     for line in header.items("expect-stdout-contains"):
-        if line not in actual:
+        if len([printed for printed in actual if line_matches(line, printed)]) == 0:
             failures.append(f"stdout has no line `{line}`\n{block("actual", actual)}")
     for failure in stderr_and_exit(header, outcome):
         failures.append(failure)
@@ -175,7 +178,7 @@ def listing(items: list[str]) -> str:
 
 
 def lines_match(expected: list[str], actual: list[str]) -> bool:
-    """Whether printed lines are the expected ones, line for line; `<duration>` in an expected line stands for one."""
+    """Whether printed lines are the expected ones, line for line, each placeholder standing for what it matches."""
     if len(expected) != len(actual):
         return false
     for index in range(len(expected)):
@@ -186,17 +189,38 @@ def lines_match(expected: list[str], actual: list[str]) -> bool:
 
 def line_matches(expected: str, actual: str) -> bool:
     """
-    Whether a printed line is the expected one. An expected line with one `<duration>` matches a line with the same
-    text around it and, in its place, a number of seconds such as `0.00s`.
+    Whether a printed line is the expected one. An expected line may hold one placeholder and matches a line with the
+    same text around it: `<duration>` stands for a number of seconds such as `0.00s`, and `<version>` for a release
+    version such as `0.6.0-dev.12`.
     """
-    parts = expected.split(DURATION)
-    if len(parts) != 2:
-        return expected == actual
-    before = parts[0]
-    after = parts[1]
-    if len(actual) <= len(before) + len(after) or not actual.startswith(before) or not actual.endswith(after):
+    for placeholder in [DURATION, VERSION]:
+        parts = expected.split(placeholder)
+        if len(parts) == 2:
+            before = parts[0]
+            after = parts[1]
+            if len(actual) <= len(before) + len(after) or not actual.startswith(before) or not actual.endswith(after):
+                return false
+            value = actual[len(before):len(actual) - len(after)]
+            if placeholder == DURATION:
+                return is_seconds(value)
+            return is_version(value)
+    return expected == actual
+
+
+def is_version(text: str) -> bool:
+    """Whether a text is a release version: three dot-separated numbers, then optionally `-` and a prerelease label."""
+    parts = text.split("-")
+    numbers = parts[0].split(".")
+    if len(numbers) != 3:
         return false
-    return is_seconds(actual[len(before):len(actual) - len(after)])
+    for number in numbers:
+        if len(number) == 0 or len([digit for digit in number if digit not in "0123456789"]) > 0:
+            return false
+    prerelease = "-".join(parts[1:])
+    if len(parts) > 1 and len(prerelease) == 0:
+        return false
+    allowed = "abcdefghijklmnopqrstuvwxyz0123456789.-"
+    return len([character for character in prerelease if character not in allowed]) == 0
 
 
 def is_seconds(text: str) -> bool:
