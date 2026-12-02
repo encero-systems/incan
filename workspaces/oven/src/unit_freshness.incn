@@ -16,6 +16,7 @@ from files import json_text, read_json
 from json_fields import required_text
 from home import unit_ledger
 from loaf_local_graph import unique
+from loaf_sources import unit_source_files
 from manifest_vocabulary import manifest_vocabulary
 from observation import Ledger, SETTLE_SECONDS, load_ledger, observe, trace
 from pub::incan_platform.trace import Operation
@@ -682,21 +683,9 @@ def assembled(compiler: str, described: str, sources: list[str], artifacts: list
 
 
 def unit_files(unit: UnitDescription, mut project: Ledger) -> Result[list[str], str]:
-    """
-    The source files and metadata inputs a unit's compilation reads; manifest facts already reach its invocation.
-
-    Modules resolve from the source root and from the entry's own directory, so an entry outside the source root (a
-    test beside `src`) brings its directory with it; an entry in the project root brings only its own siblings.
-    """
-    root = Path(unit.project_root)
-    mut paths = [unit.source]
-    paths = paths + project.sources(Path(unit.source_root), true)?
-    entry_directory = Path(unit.source).parent()
-    if not unit.source.startswith(unit.source_root + "/"):
-        paths = paths + project.sources(entry_directory, entry_directory.0 != unit.project_root)?
-    for extra in unit.contract_models + unit.c_headers:
-        paths.append(root.joinpath(extra).0)
-    return Ok(unique(paths))
+    """The source files and metadata inputs a unit's compilation reads, as a Loaf's admission names them too."""
+    declared = unit.contract_models + unit.c_headers
+    return unit_source_files(unit.source, unit.source_root, unit.project_root, declared, project)
 
 
 pub def fingerprint(inputs: list[str]) -> Result[str, str]:

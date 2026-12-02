@@ -63,6 +63,8 @@ pricing = { path = "../producer" }
 
 Accepted local-edge fields are `path`, `optional` (default `false`), `default-features` (default `true`) and `features` (default empty). A local edge with `loaf` names a sibling Rust facet. An Incan dependency's alias is its `pub::ALIAS` namespace.
 
+A path dependency that is not a member of the root project's workspace is admitted by copy when the project is resolved: Oven copies what the dependency's source archive would hold for a registry user, which is its `loaf.toml`, the sources its facets select, its `oven.lock`, and a license and README at its root when present, into the bakery under the digest of that archive, and the root's `oven.lock` records the digest. Admission does not require a license or a README; publication does. Files no facet selects, such as notes or tests outside the source root, are not copied, and a selected link or a file that is not a regular file is refused by name. A workspace member is not admitted.
+
 A registry dependency requires `loaf` and `version`. It also accepts `features` (default empty), `default-features` (default `true`), `optional` (default `false`) and `target`.
 
 ```toml

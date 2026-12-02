@@ -167,6 +167,83 @@ def within_member(below: list[str], pattern: list[str]) -> bool:
     return true
 
 
+pub model WorkspaceMembers:
+    """A workspace's root directory and the member patterns its `[workspace]` lists."""
+
+    pub root: Path
+    pub patterns: list[str]
+
+    pub def holds(self, directory: Path) -> bool:
+        """
+        Whether `directory` is the workspace's root or a member its patterns name, segment by segment. A member below a
+        link, as in a checkout that links the Loaves it builds, is named where the link leads, as a resolved dependency
+        directory spells it.
+        """
+        below = relative(directory.0, self.root.0)
+        if below == ".":
+            return true
+        segments = below.split("/")
+        if segments[0] != "..":
+            for pattern in self.patterns:
+                if names_member(segments, pattern.split("/")):
+                    return true
+        for pattern in self.patterns:
+            if linked_member(self.root, directory, pattern.split("/")):
+                return true
+        return false
+
+
+def linked_member(root: Path, directory: Path, pattern: list[str]) -> bool:
+    """Whether `directory` is a member `pattern` names when its fixed leading segments lead through a link."""
+    mut head: list[str] = []
+    for part in pattern:
+        if "*" in part or "?" in part or "[" in part:
+            break
+        head.append(part)
+    if len(head) == 0:
+        return false
+    spelled = root.joinpath("/".join(head))
+    match spelled.resolve():
+        Err(_) => return false
+        Ok(place) =>
+            if place.0 == spelled.0:
+                return false
+            below = relative(directory.0, place.0)
+            if below == ".":
+                return len(head) == len(pattern)
+            segments = below.split("/")
+            if segments[0] == "..":
+                return false
+            return names_member(segments, pattern[len(head):])
+
+
+def names_member(segments: list[str], pattern: list[str]) -> bool:
+    """Whether a directory below the workspace root is itself a member that `pattern` names, segment by segment."""
+    if len(segments) != len(pattern):
+        return false
+    for index in range(len(pattern)):
+        if not matches(segments[index], pattern[index]):
+            return false
+    return true
+
+
+pub def root_members(root: Path) -> Result[Option[WorkspaceMembers], IntakeError]:
+    """
+    The workspace a preparation's root project belongs to: the nearest `[workspace]` at or above it, when the root is
+    that workspace's root or one of its members. A root in no workspace, or one that stands alone in a workspace's
+    tree, has no fellow members.
+    """
+    match enclosing_workspace(root)?:
+        None => return Ok(None)
+        Some(found) =>
+            directory, workspace = found
+            patterns = members(workspace, directory.joinpath("loaf.toml").0)?
+            members_of = WorkspaceMembers(root=directory, patterns=patterns)
+            if members_of.holds(root):
+                return Ok(Some(members_of))
+            return Ok(None)
+
+
 def shared_entry(
     workspace: Dict[str, TomlValue], alias: str, root_manifest: str,
 ) -> Result[Option[TomlValue], IntakeError]:

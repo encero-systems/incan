@@ -6,4 +6,5 @@ loaves/compiler/incan_emit/src/emit/**	*	The frozen Rust-emission tree (#1561): 
 
 # Third-party names and quoted text.
 workspaces/docs-site/docs/RFCs/125_incan_pub_loaf_registry_and_baked_asset_distribution.md	`licence`	A literal accepted license-file prefix in the registry contract, not prose spelling.
+workspaces/oven/src/loaf_sources.incn	"licence"	The literal license-file prefix RFC 125 accepts, matched in a file name, not prose spelling.
 *	manifest_constructor_metadata_recognises_phantom_type_parameters_issue1370	names a test inside the frozen emitter tree (loaves/compiler/incan_emit/src/emit/mod.rs); the reference must match the frozen spelling until #654 retires it
