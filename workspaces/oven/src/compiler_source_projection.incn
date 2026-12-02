@@ -43,8 +43,10 @@ pub enum SourceFamily(str):
 
     The plans read the compiler generation, a module's header, declaration index, census, scope names and feature
     selection, every owner's semantic source and signature, and the spans another unit's checked bodies name. They do
-    not read the raw text, comments, documentation or capture marker. Provider call shapes are read, but a hit whose
-    shapes reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
+    not read the raw text, comments, documentation, capture marker or a pinned dependency's capture root, which only
+    names the pin its modules were projected from: a pin that moves projects each module again, and a module whose
+    records change reaches the plans through those records. Provider call shapes are read, but a hit whose shapes
+    reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
 
     `source-positioned` digests a module's whole text and `owner-placement` an owner's byte offset and raw bytes,
     comments included, so a comment that moves no code changes both. A plan places each span by line and character
@@ -69,6 +71,7 @@ pub enum SourceFamily(str):
     Comments = "source-comments"
     Documentation = "source-documentation"
     Capture = "source-capture"
+    CaptureRoot = "source-capture-root"
 
     pub def plan_reading(self) -> PlanReading:
         """What the retained plans make of a change in this family; every family answers here and nowhere else."""
@@ -89,6 +92,7 @@ pub enum SourceFamily(str):
             SourceFamily.Comments => return PlanReading.Unread
             SourceFamily.Documentation => return PlanReading.Unread
             SourceFamily.Capture => return PlanReading.Unread
+            SourceFamily.CaptureRoot => return PlanReading.Unread
 
 
 pub def source_family(key: Borrowed[RecordKey]) -> Result[SourceFamily, str]:
@@ -868,6 +872,11 @@ def source_key(family: SourceFamily, origin: str, path: str, facet: str) -> Reco
 pub def captured_source_key(origin: str, file: str) -> RecordKey:
     """What one module's selected projection was made from: its captured bytes, features and projecting engine."""
     return source_key(SourceFamily.Capture, origin, file, "module")
+
+
+pub def captured_root_key(origin: str) -> RecordKey:
+    """Which pin a pinned dependency's modules were projected from, by the store record that names its digest."""
+    return source_key(SourceFamily.CaptureRoot, origin, "", "package")
 
 
 pub def raw_source_key(origin: str, file: str) -> RecordKey:

@@ -1,0 +1,266 @@
+"""
+A dependency whose source moves to another directory under an unchanged name and version. A Git dependency
+moved to a new commit is read from that commit's tree by the build and by capture alike, so a program holding the
+dependency's class as a field default runs the new body, and a commit that changes nothing the program reads rechecks
+none of the program's declarations. While the pin holds, the tree is one input, the store record that pins it, and
+its projection is confirmed once per pin.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import make_directory, remove, write
+from git_fixtures import GitFixture, route
+from json_fields import required_items, required_text
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from scratch import scratch_directory
+
+# The modules the dependency carries besides its library, more than an edit epoch may check while its pin holds.
+const PARTS: int = 30
+
+
+pub def test_a_git_dependency_moved_to_a_new_commit_reaches_a_program_holding_its_class() -> Result[None, str]:
+    """
+    A program whose `Channel` holds the Git dependency's `Credits` as a field default prints the message of each commit
+    its manifest pins: a new commit whose edit moves `Credits`, then the first commit again, then a commit that only
+    appends a declaration after everything the program reads, which leaves both program declarations reused. While a
+    pin holds, its tree is one input: an edit to the program checks the same files whatever the tree's size and looks
+    up no projection of its modules. A pin moved to a larger tree projects its modules once, then costs nothing again.
+    """
+    scratch = scratch_directory()?
+    repository = GitFixture.init(scratch.path().joinpath("pathlib"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    for part in range(PARTS):
+        repository.write(f"src/parts/part_{part}.incn", f"pub def part_{part}() -> int:\n    return {part}\n")?
+    repository.loaf("", "pathlib", "", credits("no credit is left"))?
+    first = repository.commit("first")?
+    repository.loaf("", "pathlib", "", credits("no data credit is left"))?
+    second = repository.commit("second")?
+    repository.loaf("", "pathlib", "", credits("no data credit is left") + appended())?
+    third = repository.commit("third")?
+    app = scratch.path().joinpath("app")
+    store = scratch.path().joinpath("store")
+    moves = [(first, "no credit is left"), (second, "no data credit is left"), (first, "no credit is left")]
+    for revision, expected in moves:
+        program(app, repository.url(), revision)?
+        printed = run(app, store, config)?
+        assert printed.value == f"sent\nsent\n{expected}\n", f"commit {revision}: {printed.value}"
+    program(app, repository.url(), second)?
+    _ = run(app, store, config)?
+    program(app, repository.url(), third)?
+    later = run(app, store, config)?
+    assert later.value == "sent\nsent\nno data credit is left\n", later.value
+    reuse = required_text(later.report, "checker_reuse")?
+    assert reuse == "2/2 reusable declarations", f"a commit the program reads nothing of rechecked it: {reuse}"
+    # While the pin holds, the tree is one input: an edit checks and looks up none of its modules.
+    before = edit(app, store, config, 4)?
+    # A pin moved to a tree twice the size projects every module once, and the next edit again costs nothing.
+    for part in range(PARTS):
+        repository.write(f"src/parts/extra_{part}.incn", f"pub def extra_{part}() -> int:\n    return {part}\n")?
+    fourth = repository.commit("fourth")?
+    program(app, repository.url(), fourth)?
+    moved = run(app, store, config)?
+    assert moved.value == "sent\nsent\nno data credit is left\n", moved.value
+    projected = module_reads(moved)?
+    assert projected >= PARTS, f"a moved pin confirmed {projected} module records, not every module"
+    after = edit(app, store, config, 5)?
+    assert after == before, f"an edit checked {after} files with a tree twice the size, and {before} before"
+    return stop_example_engine(binary(), store)
+
+
+def edit(app: Path, store: Path, config: Path, sends: int) -> Result[int, str]:
+    """
+    Edit the program while the dependency's pin holds: its tree's files are neither checked nor their projections
+    looked up. Return the files the edit checked.
+    """
+    write(app.joinpath("src/main.incn"), main_source().replace("range(3)", f"range({sends})"))?
+    edited = run(app, store, config)?
+    mut expected = "sent\nsent\n"
+    for _ in range(sends - 2):
+        expected = expected + "no data credit is left\n"
+    assert edited.value == expected, edited.value
+    stats = proof_count(edited.report, "source_stats")?
+    assert stats < PARTS, f"an edit epoch checked {stats} files with the dependency's pin unchanged"
+    reads = module_reads(edited)?
+    assert reads == 0, f"an edit epoch looked up {reads} module records of a dependency whose pin held"
+    return Ok(stats)
+
+
+def module_reads(printed: Printed) -> Result[int, str]:
+    """The dependency modules whose projection a request confirmed, by the records it looked up for them."""
+    mut count = 0
+    for frame in required_items(printed.report, "store_reads")?:
+        key = required_text(frame, "key")?
+        if "\tpathlib\t" in key and (key.startswith("source-capture\t") or key.startswith("source-positioned\t")):
+            count += 1
+    return Ok(count)
+
+
+pub def test_a_pin_moved_to_a_tree_without_a_module_rechecks_the_program_reading_it() -> Result[None, str]:
+    """
+    A program imports `Credits` from the dependency's `credits` module. The next commit moves `Credits` to `ledger`
+    and removes `credits`: at that pin the unchanged program is checked again and refused for the module it imports,
+    never built from the removed module's declarations. Importing it from its new place runs the new body.
+    """
+    scratch = scratch_directory()?
+    repository = GitFixture.init(scratch.path().joinpath("pathlib"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    repository.loaf("", "pathlib", "", "pub from credits import Credits\n")?
+    repository.write("src/credits.incn", credits("no credit is left"))?
+    first = repository.commit("first")?
+    remove(repository.root.joinpath("src/credits.incn"))?
+    repository.loaf("", "pathlib", "", "pub from ledger import Credits\n")?
+    repository.write("src/ledger.incn", credits("no data credit is left"))?
+    second = repository.commit("second")?
+    app = scratch.path().joinpath("app")
+    store = scratch.path().joinpath("store")
+    program(app, repository.url(), first)?
+    write(app.joinpath("src/main.incn"), main_source().replace("pub::pathlib import", "pub::pathlib.credits import"))?
+    printed = run(app, store, config)?
+    assert printed.value == "sent\nsent\nno credit is left\n", printed.value
+    program(app, repository.url(), second)?
+    write(app.joinpath("src/main.incn"), main_source().replace("pub::pathlib import", "pub::pathlib.credits import"))?
+    match run(app, store, config):
+        Ok(stale) => assert false, f"a program importing a removed module ran: {stale.value}"
+        Err(refusal) =>
+            assert "executable representation" not in refusal, f"built from the removed module's records: {refusal}"
+            assert "credits" in refusal, f"the refusal does not name the removed module: {refusal}"
+    program(app, repository.url(), second)?
+    moved = run(app, store, config)?
+    assert moved.value == "sent\nsent\nno data credit is left\n", moved.value
+    return stop_example_engine(binary(), store)
+
+
+def credits(message: str) -> str:
+    """The dependency's `Credits`, whose `spend` refuses with `message` once its limit is spent."""
+    return (
+        "pub class Credits:\n    \"\"\"Outstanding sequences.\"\"\"\n\n"
+        + "    pub limit: int\n    outstanding: list[str] = []\n\n"
+        + "    pub def spend(mut self, sequence: int) -> Result[None, str]:\n        \"\"\"Spend one.\"\"\"\n"
+        + f"        if len(self.outstanding) >= self.limit:\n            return Err(\"{message}\")\n"
+        + "        self.outstanding.append(str(sequence))\n        return Ok(None)\n"
+    )
+
+
+def appended() -> str:
+    """A declaration a new commit appends after everything the program reads."""
+    return "\n\npub def extra() -> int:\n    \"\"\"Appended after what a consumer reads.\"\"\"\n    return 1\n"
+
+
+def program(root: Path, repository: str, revision: str) -> Result[None, str]:
+    """The program `app`, depending on `pathlib` at `revision` of `repository`, whose `Channel` holds `Credits`."""
+    return selecting(root, repository, f"rev = \"{revision}\"")
+
+
+def selecting(root: Path, repository: str, selector: str) -> Result[None, str]:
+    """The program `app`, depending on the revision of `repository` that `selector` names."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"pathapp\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n\n"
+    edge = f"[dependencies]\npathlib = {{ git = \"{repository}\", {selector} }}\n"
+    write(root.joinpath("loaf.toml"), manifest + edge)?
+    return write(root.joinpath("src/main.incn"), main_source())
+
+
+pub def test_a_branch_only_the_lock_pins_reaches_the_program_after_update() -> Result[None, str]:
+    """
+    Two programs depend on the Git branch `main`, which only their locks pin. A new commit on the branch reaches each
+    only after `oven update pathlib` moves its pin, and then the program runs the new body of the class it holds as a
+    field default, read from the new tree. One request starts at the project's root (`oven build .`), the other at the
+    program's source file (`incan run src/main.incn`): capture reads the pin from the lock beside the project's
+    manifest either way, never from the source file's directory.
+    """
+    scratch = scratch_directory()?
+    repository = GitFixture.init(scratch.path().joinpath("pathlib"))?
+    config = scratch.path().joinpath("gitconfig")
+    route([repository], config)?
+    repository.loaf("", "pathlib", "", credits("no credit is left"))?
+    _ = repository.commit("first")?
+    apps = [scratch.path().joinpath("built"), scratch.path().joinpath("ran")]
+    # Each program keeps its own Bakery beside it, so neither request sees what the other projected.
+    for app in apps:
+        selecting(app, repository.url(), "branch = \"main\"")?
+        command(app, store_of(app), config, ["lock"])?
+        printed = run(app, store_of(app), config)?
+        assert printed.value == "sent\nsent\nno credit is left\n", printed.value
+    repository.loaf("", "pathlib", "", credits("no data credit is left"))?
+    _ = repository.commit("second")?
+    for app in apps:
+        held = run(app, store_of(app), config)?
+        assert held.value == "sent\nsent\nno credit is left\n", f"the lock's pin did not hold: {held.value}"
+        command(app, store_of(app), config, ["update", "pathlib"])?
+    command(apps[0], store_of(apps[0]), config, ["build", "."])?
+    for app in apps:
+        moved = run(app, store_of(app), config)?
+        assert moved.value == "sent\nsent\nno data credit is left\n", f"{app.name()}: {moved.value}"
+        stop_example_engine(binary(), store_of(app))?
+    return Ok(None)
+
+
+def store_of(app: Path) -> Path:
+    """The Bakery a program of the branch test builds with, beside the program's own directory."""
+    return app.parent().joinpath(app.name() + "-store")
+
+
+def command(app: Path, store: Path, config: Path, arguments: list[str]) -> Result[None, str]:
+    """Run one `oven` command in the program's directory, fetching through the fixture's Git configuration."""
+    outcome = Command
+        .new(Path(binary()).parent().joinpath("oven").0)
+        .args(arguments)
+        .current_dir(app.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("GIT_CONFIG_GLOBAL", config.0)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        stderr = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+        return Err(f"oven {" ".join(arguments)} failed: {stderr}")
+    return Ok(None)
+
+
+def main_source() -> str:
+    """The program's one module: a `Channel` holding `Credits(limit=2)`, sending three times."""
+    return (
+        "from pub::pathlib import Credits\n\n\npub class Channel:\n    \"\"\"One end.\"\"\"\n\n"
+        + "    pub sent: int = 0\n"
+        + "    pub pending: Credits = Credits(limit=2)\n\n    pub def send(mut self) -> Result[None, str]:\n"
+        + "        \"\"\"Send one.\"\"\"\n        self.pending.spend(self.sent)?\n"
+        + "        self.sent += 1\n        return Ok(None)\n\n\n"
+        + "def main() -> None:\n    mut channel = Channel()\n    for _ in range(3):\n        match channel.send():\n"
+        + "            Ok(_) => println(\"sent\")\n            Err(reason) => println(reason)\n"
+    )
+
+
+model Printed:
+    """One run's engine report and what its program printed."""
+
+    pub report: JsonValue
+    pub value: str
+
+
+def run(app: Path, store: Path, config: Path) -> Result[Printed, str]:
+    """Run the program with an engine report against `store`, fetching through the fixture's Git configuration."""
+    outcome = Command
+        .new(binary())
+        .args(["run", "src/main.incn", "--engine-report"])
+        .current_dir(app.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("GIT_CONFIG_GLOBAL", config.0)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"run failed: {printed}{str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    lines = printed.split("\n")
+    return Ok(Printed(report=command_proof(outcome.stdout)?, value="\n".join(lines[1:])))
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
