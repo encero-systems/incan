@@ -7,6 +7,7 @@ the member, so the shared entry is spelled once for every member. A member's env
 
 from std import toml
 from std.fs import Path
+from std.fs.glob import matches
 from std.toml import TomlValue
 from pub::incan_platform.path_components import names_current_directory
 from files import read
@@ -100,6 +101,16 @@ def workspace_at(directory: Path) -> Result[Option[tuple[Path, Dict[str, TomlVal
     A directory's `[workspace]` table, when its `loaf.toml` declares one. A manifest that cannot be read or parsed is
     refused with its cause, since whether it declares the workspace cannot be told.
     """
+    match manifest_root(directory)?:
+        None => return Ok(None)
+        Some(root) =>
+            if "workspace" not in root:
+                return Ok(None)
+            return Ok(Some((directory, table(root["workspace"], directory.joinpath("loaf.toml").0, ["workspace"])?)))
+
+
+def manifest_root(directory: Path) -> Result[Option[Dict[str, TomlValue]], IntakeError]:
+    """A directory's `loaf.toml` as its root table, or None without one; an unreadable manifest is refused."""
     candidate = directory.joinpath("loaf.toml")
     if not candidate.is_file():
         return Ok(None)
@@ -107,10 +118,53 @@ def workspace_at(directory: Path) -> Result[Option[tuple[Path, Dict[str, TomlVal
     parsed = toml
         .parse(source)
         .map_err((error) => refused(candidate.0, [], IntakeErrorKind.Invalid, error.message()))?
-    root = table(parsed, candidate.0, [])?
-    if "workspace" not in root:
-        return Ok(None)
-    return Ok(Some((directory, table(root["workspace"], candidate.0, ["workspace"])?)))
+    return Ok(Some(table(parsed, candidate.0, [])?))
+
+
+pub def stands_alone(source: Path, directory: Path) -> bool:
+    """
+    Whether `source` stands alone although the nearest `loaf.toml` above it is `directory`'s: that manifest declares a
+    virtual workspace (`[workspace]` and no `[project]`), and `source` lies in none of its members, as a project of
+    its own in that tree that is no member already does. A request named by the root's own `loaf.toml` is the root
+    itself and never stands alone. A manifest that cannot be read decides nothing here; discovery reports it.
+    """
+    absolute = match source.absolute():
+        Ok(path) => path
+        Err(_) => return false
+    if absolute.name() == "loaf.toml" and absolute.parent().0 == directory.0:
+        return false
+    # Most manifests declare no workspace; only one that names it is parsed.
+    match read(directory.joinpath("loaf.toml")):
+        Ok(text) =>
+            if "workspace" not in text:
+                return false
+        Err(_) => return false
+    root = match manifest_root(directory):
+        Ok(Some(found)) => found
+        _ => return false
+    if "workspace" not in root or "project" in root:
+        return false
+    workspace = match table(root["workspace"], directory.joinpath("loaf.toml").0, ["workspace"]):
+        Ok(found) => found
+        Err(_) => return false
+    patterns = match members(workspace, directory.joinpath("loaf.toml").0):
+        Ok(found) => found
+        Err(_) => return false
+    below = relative(absolute.0, directory.0).split("/")
+    for pattern in patterns:
+        if within_member(below, pattern.split("/")):
+            return false
+    return true
+
+
+def within_member(below: list[str], pattern: list[str]) -> bool:
+    """Whether a path below the workspace root lies inside a member that `pattern` names, segment by segment."""
+    if len(below) <= len(pattern):
+        return false
+    for index in range(len(pattern)):
+        if not matches(below[index], pattern[index]):
+            return false
+    return true
 
 
 def shared_entry(
