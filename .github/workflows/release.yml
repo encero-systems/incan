@@ -31,6 +31,20 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Report the runner's disk, processors and memory
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            df -h / /System/Volumes/Data
+            echo "processors: $(sysctl -n hw.ncpu)"
+            echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+          else
+            paths=(/ "$RUNNER_TEMP" /tmp)
+            if [ -d /mnt ]; then paths+=(/mnt); fi
+            df -h "${paths[@]}"
+            echo "processors: $(nproc)"
+            free -h
+          fi
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -140,6 +154,20 @@ jobs:
             target: x86_64-unknown-linux-gnu
     runs-on: ${{ matrix.runner }}
     steps:
+      - name: Report the runner's disk, processors and memory
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            df -h / /System/Volumes/Data
+            echo "processors: $(sysctl -n hw.ncpu)"
+            echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+          else
+            paths=(/ "$RUNNER_TEMP" /tmp)
+            if [ -d /mnt ]; then paths+=(/mnt); fi
+            df -h "${paths[@]}"
+            echo "processors: $(nproc)"
+            free -h
+          fi
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
