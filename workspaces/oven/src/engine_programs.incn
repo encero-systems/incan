@@ -1,7 +1,6 @@
 """The E1a unit-record producer: obtain today's whole native unit and select its exact payload in a project view."""
 
-from pub::incan_platform.store import stage_put
-from pub::incan_platform.store import FrameRead
+from pub::incan_platform.store import FrameRead, stage_put
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
@@ -48,10 +47,11 @@ from graph_read_demands import GraphDemand, note_graph_demand
 from engine_epochs import load_epoch
 pub from engine_program_records import NativeUnit
 from engine_program_records import (
-    RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_view, selected_program_handle,
+    RestoredProgramSelection, SELECTION_KEY, decode_program, encode_selection, program_key, program_view,
+    selected_program_handle,
 )
 from features import FeatureRequest
-from home import StandardPackage, dependency_artifact_dir
+from home import StandardPackage, configured_stdlib, dependency_artifact_dir
 from resident_endpoints import prepare_directory
 from incan_units import (
     Made, check_prepared, executable_project_root, executable_view, obtain_executable, prepare_project_library,
@@ -97,9 +97,12 @@ from trace_adapter import request_label
 from compiler_reopened_peers import selection as reopen_selection
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_FORMAT, EXECUTABLE_GRAPH_INPUT
 from std.primitives.text import copy_frozen_bytes
+from pub::incan_platform.path_components import names_no_entry
 from compiler_runtime_requirements import (
     RUNTIME_REQUIREMENTS, RUNTIME_REQUIREMENTS_REPORT, runtime_requirements_key, stage_runtime_recipe,
 )
+from files import json_text, read_bytes
+from pub::incan_platform.error_text import io_result, store_result
 
 pub model SealedProgram:
     """A baked executable's fact, the path of its view and whether it was linked against shared carriers."""
@@ -348,7 +351,7 @@ pub def obtain(
     mut previous_view: Option[Snapshot] = None
     mut view_retry: Option[NativeUnit] = None
     if not listing_refusals and unit_options == "":
-        selected = admission.open(request_view).map_err((error) => error.message())?
+        selected = store_result(admission.open(request_view))?
         match selected_program(selected, handle)?:
             Some(unit) =>
                 standalone = manifest_free_capture(captured)
@@ -465,8 +468,8 @@ def obtain_record_program(
         provider_shapes,
     )?
     # Keep both request-owned directories alive through publication, beside the stable native session.
-    report_parent.mkdir(true, true).map_err((error) => error.message())?
-    admission_attempt = TemporaryDirectory.try_new_with("plan-admission-", "", Some(report_parent)).map_err((error) => error.message())?
+    io_result(report_parent.mkdir(true, true))?
+    admission_attempt = io_result(TemporaryDirectory.try_new_with("plan-admission-", "", Some(report_parent)))?
     admission_root = admission_attempt.path()
     mut previous_payload: Option[PreparedPayload] = None
     if let Some(predecessor) = take(selected.previous_link):
@@ -477,7 +480,7 @@ def obtain_record_program(
                 previous_payload = Some(predecessor.payload)
             Err(_) => pass
     records = admission_root.joinpath("products")
-    report_attempt = TemporaryDirectory.try_new_with("plan-report-", "", Some(report_parent)).map_err((error) => error.message())?
+    report_attempt = io_result(TemporaryDirectory.try_new_with("plan-report-", "", Some(report_parent)))?
     plan_report = report_attempt.path()
     selected_bodies = take(selected.pages)
     checking = take(selected.ranked)
@@ -590,7 +593,7 @@ def select_program_records(
         selected_bodies.append(authority)
     runtime_key = runtime_requirements_key(origin, ready.source, ready.profile)
     if not listing_refusals:
-        if let Some(requirements) = get(graph, runtime_key).map_err((error) => error.message())?:
+        if let Some(requirements) = store_result(get(graph, runtime_key))?:
             selected_bodies.append(SelectedBodyPage(key=RUNTIME_REQUIREMENTS, value=requirements))
     return Ok(SelectedProgramRecords(
         origin=origin, bodies=retained_bodies, pages=selected_bodies, checker_page_count=checker_page_count, ranked=checking,
@@ -742,7 +745,7 @@ def stage_program_bodies(
         plan_output = Some(plan_report)
         runtime_report = records.joinpath(RUNTIME_REQUIREMENTS_REPORT)
         if runtime_report.is_file():
-            requirements = runtime_report.read_bytes().map_err((error) => error.message())?
+            requirements = read_bytes(runtime_report)?
             stage_runtime_recipe(request_transaction, graph, selected.runtime_key, requirements)?
     # The compiler's report names the bodies it restored; a selected record it refused was checked afresh.
     let checked: Borrowed[Option[Path]] = produced.checked_output
@@ -1043,7 +1046,7 @@ pub def select_program(store: Path, view: str, unit: NativeUnit, handle: str) ->
     mut admission = SnapshotAdmission.for_store(store_path(store))
     mut selection = prepare_selection(admission, view, unit, handle)?
     if let Some(transaction) = selection.transaction:
-        selection.snapshot = commit(transaction).map_err((error) => error.message())?
+        selection.snapshot = store_result(commit(transaction))?
     return Ok(selection)
 
 
@@ -1054,7 +1057,7 @@ pub def prepare_selection(
     """Stage the descriptor and its caller selection, reusing a validated restore in the same immutable view."""
     if program_view(handle)? != view:
         return Err("native descriptor belongs to a different project view")
-    selected = admission.open(view).map_err((error) => error.message())?
+    selected = store_result(admission.open(view))?
     if let Some(prior) = restored:
         if prior.matches(selected, handle, unit):
             return Ok(NativeSelection(snapshot=selected, encodings=0, commits=0))
@@ -1081,7 +1084,7 @@ pub def program_handle(epoch: str, producer: str, view: str) -> Result[str, str]
 pub def read_program(store: Path, handle: str) -> Result[Option[NativeUnit], str]:
     """Read one finalized descriptor by handle; damaged schema and missing selected payloads refuse."""
     view = program_view(handle)?
-    return selected_program(snapshot(store, view).map_err((error) => error.message())?, handle)
+    return selected_program(store_result(snapshot(store, view))?, handle)
 
 
 pub def selected_program(selected: Snapshot, handle: str) -> Result[Option[NativeUnit], str]:
@@ -1121,11 +1124,11 @@ def regular_link_member(store: Path, fact: Fact, relative: str) -> Result[Option
         Some(found) => found
         None => return Err("the previous native unit has lost its regular-object member")
     digest = members[0].digest
-    payload = pin_payload(store, digest).map_err((error) => error.message())?
+    payload = store_result(pin_payload(store, digest))?
     if not path.is_file():
         return Ok(None)
     locator = JsonValue.object({"path": JsonValue.string(path.0), "sha256": JsonValue.string(digest)})
-    encoded = locator.to_json().map_err((error) => error.message())?.encode("utf-8")
+    encoded = json_text(locator)?.encode("utf-8")
     if len(encoded) > 16_384:
         return Err("the previous native link locator is too large")
     page = SelectedBodyPage(key="native-link-predecessor.json", value=encoded)
@@ -1134,7 +1137,7 @@ def regular_link_member(store: Path, fact: Fact, relative: str) -> Result[Option
 
 def stored_program(selected: Snapshot, key: str) -> Result[Option[NativeUnit], str]:
     """Open the exact descriptor visible at the supplied snapshot."""
-    match get(selected, key).map_err((error) => error.message())?:
+    match store_result(get(selected, key))?:
         None => return Ok(None)
         Some(data) => return Ok(Some(decode_program(key, data)?))
 
@@ -1174,12 +1177,6 @@ def executable_payload(fact: Fact, name: str) -> Result[str, str]:
             return Ok(file.digest)
     return Err("unit record does not contain the selected executable")
 
-
-def program_key(handle: str) -> str:
-    """The one record family that maps captured program inputs to a finalized native descriptor."""
-    return f"incan.engine.native-unit\t{handle}"
-
-
 def captured_file_current(path: Path, recorded: FileMetadata) -> bool:
     """Refuse a file replaced while compilation ran; this observation never enters compilation identity."""
     match file_metadata(path):
@@ -1214,7 +1211,7 @@ def standalone_selector(epoch: BuildEpoch, producer: str) -> Result[Option[str],
     installed pin, profile and admitted compiler select an already finalized RFC 124 record. Any broader input shape
     takes the existing producer path. Metadata, projection paths and absent ancestor manifests do not affect a unit.
     """
-    if producer == "" or len(epoch.roots) != 1 or get_or("INCAN_STDLIB", "") != "":
+    if producer == "" or len(epoch.roots) != 1 or configured_stdlib() is not None:
         return Ok(None)
     source = Path(epoch.roots[0])
     prefix = source.parent().0 + "/"
@@ -1258,12 +1255,12 @@ def indexed_program(
     match selector:
         None => return Ok(None)
         Some(key) =>
-            selected = admission.open().map_err((error) => error.message())?
+            selected = store_result(admission.open())?
             note_graph_demand("standalone-selector", selected, key)
             match stored_program(selected, key)?:
                 None => return Ok(None)
                 Some(unit) =>
-                    if unit.binary in ["", ".", ".."] or Path(unit.binary).name() != unit.binary:
+                    if names_no_entry(unit.binary) or Path(unit.binary).name() != unit.binary:
                         return Err("standalone native index contains an invalid executable name")
                     mut retained = [unit.identity]
                     if unit.warnings != "":
@@ -1291,7 +1288,7 @@ pub def index_program(
         Some(key) =>
             mut transaction = match native:
                 Some(prepared) => prepared
-                None => begin(snapshot(store).map_err((error) => error.message())?)
+                None => begin(store_result(snapshot(store))?)
             descriptor = NativeUnit(
                 identity=unit.identity, payload=unit.payload, binary=Path(unit.binary).name(), warnings=unit.warnings,
             )

@@ -111,7 +111,10 @@ pub model BodyRootSelection:
         retained: Borrowed[list[SelectedBodyRecord]], fresh: Borrowed[set[str]], demanded: Borrowed[set[str]],
         typed: bool, cutoff: EditCutoff,
     ) -> Result[None, str]:
-        """Read report-only Bodies only if every admitted product could have a checked root."""
+        """
+        Read report-only Bodies only if every admitted product could have a checked root. An admission that cannot
+        name one owner per product is an incomplete proof, which the selection withholds rather than reports.
+        """
         owners = match whole_body_owners(graph, origin, covered, admitted, admissions, retained, fresh):
             Ok(value) => value
             Err(_) =>

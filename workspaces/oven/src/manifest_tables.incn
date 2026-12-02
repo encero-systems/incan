@@ -147,16 +147,16 @@ pub def parse_c_headers(root: Dict[str, TomlValue], manifest: str) -> Result[lis
     return Ok(headers)
 
 
-pub def validate_facets(root: Dict[str, TomlValue], manifest: str, project_name: str) -> Result[None, IntakeError]:
+pub def validate_facets(
+    root: Dict[str, TomlValue], manifest: str, project_name: str, issued: bool = false,
+) -> Result[None, IntakeError]:
     """Validate authored facet metadata even when local intake does not execute it."""
     if "rust" in root:
         rust_facet = table(root["rust"], manifest, ["rust"])?
-        allowed(
-            rust_facet,
-            ["name", "type", "edition", "source", "bin", "lib", "build-script", "lints"],
-            manifest,
-            ["rust"],
-        )?
+        mut keys = ["name", "type", "edition", "source", "bin", "lib", "build-script", "lints"]
+        if issued:
+            keys.append("facts")
+        allowed(rust_facet, keys, manifest, ["rust"])?
         for key in ["name", "type", "edition"]:
             if key in rust_facet:
                 value = required(rust_facet, key, manifest, ["rust", key])?
@@ -170,7 +170,7 @@ pub def validate_facets(root: Dict[str, TomlValue], manifest: str, project_name:
             required(source, "root", manifest, ["rust", "source", "root"])?
         if "bin" in rust_facet:
             validate_binaries(rust_facet["bin"], manifest)?
-        if flag(rust_facet, "build-script", false, manifest, ["rust"])?:
+        if flag(rust_facet, "build-script", false, manifest, ["rust"])? and not issued:
             return Err(
                 refusal(
                     manifest,

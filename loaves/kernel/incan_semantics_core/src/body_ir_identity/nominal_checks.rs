@@ -1,6 +1,10 @@
 //! Well-formedness of nominal, class, newtype and enum declarations.
 
-use super::*;
+use super::{
+    BTreeSet, BodyIrModule, CanonicalSymbolId, CollectionTypeId, CompilerNodeId, FieldlessEnumDeclaration,
+    IncanPrimitiveType, IncanType, NominalDeclaration, SemanticSourceTargetKind, SymbolNamespace, ValueEnumDeclaration,
+    declares_member, nominal_receiver_type,
+};
 
 impl BodyIrModule {
     /// Admit declared record namespaces only for source models/enums and retain package ownership when it is known.

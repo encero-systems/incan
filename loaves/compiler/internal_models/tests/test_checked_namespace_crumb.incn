@@ -10,9 +10,11 @@ from std.encoding.hex import hexlify
 from std.primitives.views import MappedFile
 from std.hash import sha256
 from namespace_rows import NamespaceAtom, NamespaceField, NamespaceEntry, prepare_namespace_reader, decode_prepared_namespace, identify_prepared_namespace, decode_namespace_interface, encode_namespace_interface, publish_namespace_interface
+from pub::incan_platform.error_text import store_result
 
 
 def identity(name: str) -> u64:
+    """Derive the fixture identity from the first six bytes of the field name's SHA-256 digest."""
     digest = sha256.digest(name.encode())
     mut result = 0u64
     for i in range(6):
@@ -21,6 +23,7 @@ def identity(name: str) -> u64:
 
 
 def field(name: str, value: NamespaceAtom) -> NamespaceField:
+    """Give docstrings and span endpoints their presentation identities before encoding a field."""
     mut key = name.clone()
     if name in ["docstring", "docstring_sections", "start", "end"]:
         key = "checked_namespace.presentation." + name
@@ -28,10 +31,12 @@ def field(name: str, value: NamespaceAtom) -> NamespaceField:
 
 
 def record(fields: list[NamespaceField]) -> NamespaceAtom:
+    """Represent named fields as one namespace atom for the typed row codec."""
     return NamespaceAtom.Fields(fields)
 
 
 def alternative(name: str, fields: list[NamespaceField]) -> NamespaceAtom:
+    """Tag an atom with the stable identity of its alternative and retain the payload fields."""
     return NamespaceAtom.Alternative(identity(name), fields)
 
 
@@ -45,6 +50,7 @@ def checked_identity(name: str, owner: NamespaceAtom, span: NamespaceAtom) -> Na
 
 
 def namespace(return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 31u64) -> NamespaceAtom:
+    """Build a checked function with independently variable return type, docs and ending source offset."""
     path = NamespaceAtom.Items([NamespaceAtom.Text("provider")])
     span = record([field("start", NamespaceAtom.Unsigned(0u64)), field("end", NamespaceAtom.Unsigned(end)), field("expansion", NamespaceAtom.Missing)])
     function = record([
@@ -67,6 +73,7 @@ def namespace(return_type: NamespaceAtom, doc: str = "The labels.", end: u64 = 3
 
 
 pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Result[None, str]:
+    """Check the typed round trip, presentation and semantic identities, and reuse of an unchanged scope."""
     text = alternative("Named", [field("name", NamespaceAtom.Text("str")), field("origin", NamespaceAtom.Missing)])
     result_type = alternative("Applied", [field("name", NamespaceAtom.Text("List")), field("args", NamespaceAtom.Items([text])), field("origin", NamespaceAtom.Missing)])
     encoded = encode_namespace_interface(namespace(result_type))?
@@ -116,16 +123,16 @@ pub def test_checked_namespace_reads_typed_function_and_rejects_old_json() -> Re
     # A resident worker must select the same exact frame from the current graph without reading it again.
     digest = hexlify(sha256.digest(scope))
     scope_key = encode_record_key(executable_scope_key("fixture", "src/provider.incn", digest)?)?
-    base = store_snapshot(memory_root()).map_err((error) => error.message())?
-    origin = commit(put(begin(base), scope_key, scope)).map_err((error) => error.message())?
+    base = store_result(store_snapshot(memory_root()))?
+    origin = store_result(commit(put(begin(base), scope_key, scope)))?
     initial_scope = select_executable_scope(ExecutableSnapshot(graph=origin, origin="fixture"), "src/provider.incn", digest, None)?
-    edited = commit(put(begin(origin), "unrelated", b"new")).map_err((error) => error.message())?
+    edited = store_result(commit(put(begin(origin), "unrelated", b"new")))?
     before = read_counts()
     bound = select_executable_scope(ExecutableSnapshot(graph=edited, origin="fixture"), "src/provider.incn", digest, Some(initial_scope.revision.clone()))?
     after = read_counts()
     assert after.records == before.records and after.bytes == before.bytes, "resident scope read its frame again"
     assert bound.revision == initial_scope.revision and bound.value is None
-    changed_graph = commit(put(begin(edited), scope_key, b"changed scope")).map_err((error) => error.message())?
+    changed_graph = store_result(commit(put(begin(edited), scope_key, b"changed scope")))?
     replaced = select_executable_scope(ExecutableSnapshot(graph=changed_graph, origin="fixture"), "src/provider.incn", digest, Some(initial_scope.revision.clone()))?
     assert replaced.revision != initial_scope.revision and replaced.value is not None
     assert select_executable_scope(ExecutableSnapshot(graph=changed_graph, origin="other"), "src/provider.incn", digest, Some(initial_scope.revision.clone())).is_err()

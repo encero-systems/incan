@@ -1,6 +1,10 @@
 //! Checked API backing for identity entries, canonical identity matches, and member identities.
 
-use super::*;
+use super::{
+    ApiDeclaration, ApiProjectedFunction, BTreeSet, CanonicalIdentityExport, CanonicalIdentityNamespaceExport,
+    CanonicalIdentityOriginExport, ExportIdentityKind, ExportIdentityProjection, HashSet, LibraryManifestError,
+    RawLibraryManifest, SemanticSourceTargetKind, resolve_api_alias_target, validate_alias_callable_metadata,
+};
 
 /// Return whether one checked API declaration authorizes the graph kind and projection at its public path.
 pub(super) fn api_declaration_backs_identity_entry(

@@ -45,6 +45,11 @@ const READINESS_POLLS: int = 7500
 const WORKER_CEILING_BYTES: int = 4294967296
 # The pool size when physical memory cannot be read.
 const UNBOUNDED_WORKERS: int = 1024
+# Where the unit and the output sit in a driver invocation `--unit UNIT CRATE OUTPUT SYSROOT [OPTION...]`, as
+# `unit_compiler` issues it, and where its options start after those fixed operands.
+const UNIT_ARGUMENT: int = 1
+const OUTPUT_ARGUMENT: int = 3
+const FIRST_OPTION_ARGUMENT: int = 5
 
 
 pub model Completion:
@@ -284,13 +289,13 @@ pub def observe_plan_module_dispatch(arguments: Borrowed[list[str]], route: str,
             count += 1
             if index + 1 < len(arguments) and canonical_digest(arguments[index + 1]):
                 selection = arguments[index + 1]
-        elif index >= 5 and arguments[index] == "--graph-body-records":
+        elif index >= FIRST_OPTION_ARGUMENT and arguments[index] == "--graph-body-records":
             records_count += 1
             if index + 1 < len(arguments) and arguments[index + 1] != "":
                 records = Some(arguments[index + 1])
     if count != 1:
         selection = "-"
-    trace(f"plan-module-dispatch\t{route}\t{generation}\t{count}\t{selection}\t{arguments[1]}")
+    trace(f"plan-module-dispatch\t{route}\t{generation}\t{count}\t{selection}\t{arguments[UNIT_ARGUMENT]}")
     # A staged page is evidence for this argv only when one submitted argument selects its directory.
     if records_count != 1:
         return
@@ -298,8 +303,8 @@ pub def observe_plan_module_dispatch(arguments: Borrowed[list[str]], route: str,
         issued = json_text(JsonValue.object({
             "route": JsonValue.string(route),
             "generation": JsonValue.string(generation),
-            "unit": JsonValue.string(arguments[1]),
-            "output": JsonValue.string(arguments[3]),
+            "unit": JsonValue.string(arguments[UNIT_ARGUMENT]),
+            "output": JsonValue.string(arguments[OUTPUT_ARGUMENT]),
             "records": JsonValue.string(directory),
             "records_count": JsonValue.int(records_count),
         }))
@@ -428,6 +433,7 @@ pub def pool_size() -> int:
     mut size = 1
     match available_parallelism():
         Ok(count) => size = int(count.get())
+        # A host that does not report its CPUs runs one worker unless `INCAN_JOBS` says otherwise.
         Err(_) => pass
     configured = get_or("INCAN_JOBS", "")
     if configured != "" and digits_only(configured):

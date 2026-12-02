@@ -1,6 +1,11 @@
 //! Contract metadata, executable representation, and compiled provider metadata exports.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BTreeMap, BTreeSet, COMPILED_PROVIDER_METADATA_SCHEMA_VERSION, CanonicalSymbolId,
+    CheckedApiMetadataPackage, CheckedRegistryMetadataPackage, Deserialize, LibraryIdentityGraph,
+    ModelContractMetadataPackage, NativeUnionExport, SemanticSourceTargetKind, Serialize,
+    legacy_library_identity_graph,
+};
 
 /// RFC 048 metadata persisted into `.incnlib`.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]

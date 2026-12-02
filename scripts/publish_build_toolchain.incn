@@ -6,8 +6,18 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import repository_root, write_stderr
+from check_support import io_result, json_result, repository_root, required_text, write, write_stderr
 from release_support import TOOLCHAIN_VERSION, full_sha
+
+# Where each operand sits on the command line
+# `COMMIT MAC_ARCHIVE MAC_OVEN MAC_LSP LINUX_ARCHIVE LINUX_OVEN LINUX_LSP`.
+const COMMIT_ARGUMENT: int = 0
+const MAC_ARCHIVE_ARGUMENT: int = 1
+const MAC_OVEN_ARGUMENT: int = 2
+const MAC_LSP_ARGUMENT: int = 3
+const LINUX_ARCHIVE_ARGUMENT: int = 4
+const LINUX_OVEN_ARGUMENT: int = 5
+const LINUX_LSP_ARGUMENT: int = 6
 
 
 pub model HostBundle:
@@ -38,27 +48,25 @@ def main() -> None:
 
 pub def publish(arguments: list[str]) -> Result[Path, str]:
     """Validate every input before publishing either host, then atomically replace `build-toolchain.json`."""
-    commit = str(arguments[0])
+    commit = str(arguments[COMMIT_ARGUMENT])
     if not full_sha(commit):
         return Err("COMMIT must be the full source commit every bundle is built from")
     mac = HostBundle(
         target="aarch64-apple-darwin",
-        archive=Path(arguments[1]),
-        oven=Path(arguments[2]),
-        lsp=Path(arguments[3]),
+        archive=Path(arguments[MAC_ARCHIVE_ARGUMENT]),
+        oven=Path(arguments[MAC_OVEN_ARGUMENT]),
+        lsp=Path(arguments[MAC_LSP_ARGUMENT]),
     )
     linux = HostBundle(
         target="x86_64-unknown-linux-gnu",
-        archive=Path(arguments[4]),
-        oven=Path(arguments[5]),
-        lsp=Path(arguments[6]),
+        archive=Path(arguments[LINUX_ARCHIVE_ARGUMENT]),
+        oven=Path(arguments[LINUX_OVEN_ARGUMENT]),
+        lsp=Path(arguments[LINUX_LSP_ARGUMENT]),
     )
     validate(mac)?
     validate(linux)?
     root = repository_root()?
-    temporary = TemporaryDirectory
-        .try_new_with("publish-toolchain.", "", Some(root))
-        .map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new_with("publish-toolchain.", "", Some(root)))?
     mac_pin = publish_host(commit, mac, temporary.path())?
     linux_pin = publish_host(commit, linux, temporary.path())?
     value = JsonValue.object(
@@ -68,12 +76,10 @@ pub def publish(arguments: list[str]) -> Result[Path, str]:
     )
     pins = root.joinpath("build-toolchain.json")
     staged = root.joinpath("build-toolchain.json.next")
-    staged
-        .write_text(value.to_pretty_json().map_err((error) => error.message())? + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(staged, json_result(value.to_pretty_json())? + "\n")?
     if pins.is_file():
-        pins.unlink().map_err((error) => error.message())?
-    _ = staged.move(pins).map_err((error) => error.message())?
+        io_result(pins.unlink())?
+    _ = io_result(staged.move(pins))?
     return Ok(pins)
 
 
@@ -90,10 +96,10 @@ def validate(bundle: HostBundle) -> Result[None, str]:
 def publish_host(commit: str, bundle: HostBundle, stage: Path) -> Result[str, str]:
     """Push one annotated OCI bundle and derive its immutable pin from that push's descriptor."""
     directory = stage.joinpath(bundle.target)
-    directory.mkdir(true, false).map_err((error) => error.message())?
-    _ = bundle.archive.copy(directory.joinpath("toolchain.tar.zst"), true, true).map_err((error) => error.message())?
-    _ = bundle.oven.copy(directory.joinpath("incan"), true, true).map_err((error) => error.message())?
-    _ = bundle.lsp.copy(directory.joinpath("incan-lsp"), true, true).map_err((error) => error.message())?
+    io_result(directory.mkdir(true, false))?
+    _ = io_result(bundle.archive.copy(directory.joinpath("toolchain.tar.zst"), true, true))?
+    _ = io_result(bundle.oven.copy(directory.joinpath("incan"), true, true))?
+    _ = io_result(bundle.lsp.copy(directory.joinpath("incan-lsp"), true, true))?
     reference = f"ghcr.io/encero-systems/loaves.pub/toolchain/incan:{commit}-{bundle.target}"
     mut command = Command.new("oras")
     command.current_dir(directory.0)
@@ -102,15 +108,12 @@ def publish_host(commit: str, bundle: HostBundle, stage: Path) -> Result[str, st
     output = command.output().map_err((error) => f"cannot publish {bundle.target}: {error}")?
     stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
-    directory
-        .joinpath("descriptor.json")
-        .write_text(stdout, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    directory.joinpath("publish.log").write_text(stderr, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(directory.joinpath("descriptor.json"), stdout)?
+    write(directory.joinpath("publish.log"), stderr)?
     if not output.status.success():
         return Err(f"oras push failed for {bundle.target}: {stderr}")
-    descriptor = JsonValue.parse(stdout).map_err((error) => error.message())?
-    digest = descriptor.require("digest").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    descriptor = json_result(JsonValue.parse(stdout))?
+    digest = required_text(descriptor, "digest")?
     if not valid_digest(digest):
         return Err(f"oras returned an invalid manifest digest for {bundle.target}")
     return Ok(f"{reference}@{digest}")

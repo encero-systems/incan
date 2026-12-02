@@ -92,6 +92,13 @@ pub def _non_ascii(encoding: str, detail: str, position: int) -> EncodingError:
     return _encoding_error(encoding, "non_ascii", detail, position)
 
 
+pub def _is_ascii_whitespace(ch: str) -> bool:
+    """
+    Return whether `ch` is ASCII whitespace that a codec's lenient mode skips: space, newline, carriage return or tab.
+    """
+    return ch in [" ", "\n", "\r", "\t"]
+
+
 pub def _io_boundary_error(encoding: str, detail: str, position: int) -> EncodingError:
     """
     Return an I/O boundary error while preserving the codec family name.

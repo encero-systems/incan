@@ -1,6 +1,10 @@
 //! Static initializer dependency collection and cycle validation.
 
-use super::*;
+use super::{
+    AssertKind, CallArg, CompileError, ComprehensionClause, Condition, DictEntry, Expr, FStringPart, HashMap, HashSet,
+    IfExpr, ListEntry, MatchArm, MatchBody, RaceForBody, Span, Spanned, Statement, SurfaceExprPayload, TypeChecker,
+    errors,
+};
 
 impl TypeChecker {
     /// Validate local static dependencies before declaration checking.

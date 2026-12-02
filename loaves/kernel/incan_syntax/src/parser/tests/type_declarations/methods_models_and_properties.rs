@@ -1,35 +1,41 @@
 //! Trait and method declarations, models, classes, docstrings, field metadata and computed properties.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Declaration, ParseCase, Receiver, RefusalCase, Type, Visibility, collections,
+    parse_str_err, require_class_decl, require_enum_decl, require_model_decl, require_source_span, require_trait_decl,
+    run_parse_cases, run_refusal_cases, test_failure,
+};
 
 #[test]
-fn test_parse_bodyless_methods_outside_traits_are_rejected() {
+fn test_parse_bodyless_methods_outside_traits_are_rejected() -> Result<(), Vec<CompileError>> {
     for source in [
         "model User:\n  def name(self) -> str\n",
         "class User:\n  def name(self) -> str\n",
         "type UserId = newtype str:\n  def display(self) -> str\n",
         "enum Token:\n  Word\n  def text(self) -> str\n",
     ] {
-        let errs = parse_str_err(source, "bodyless methods outside traits should fail");
+        let errs = parse_str_err(source, "bodyless methods outside traits should fail")?;
         assert!(
             errs.iter()
                 .any(|err| err.message.contains("Expected ':' after method return type")),
             "expected method body diagnostic, got: {errs:?}"
         );
     }
+    Ok(())
 }
 
 #[test]
-fn test_parse_class_abstract_property_is_focused_error() {
+fn test_parse_class_abstract_property_is_focused_error() -> Result<(), Vec<CompileError>> {
     let errs = parse_str_err(
         "class Shape:\n  property area -> float\n",
         "bodyless properties outside traits should fail",
-    );
+    )?;
     assert!(
         errs.iter()
             .any(|err| err.message.contains("Expected ':' after property return type")),
         "expected property body diagnostic, got: {errs:?}"
     );
+    Ok(())
 }
 
 #[test]
@@ -369,7 +375,7 @@ model Account:
         check: |_source, program| {
             let model = match &program.declarations[0].node {
                 Declaration::Model(m) => m,
-                _ => panic!("Expected model"),
+                _ => return Err(test_failure("Expected model")),
             };
             let field = &model.fields[0].node;
             assert_eq!(field.metadata.alias.as_deref(), Some("type"));

@@ -1,16 +1,19 @@
 def safe_div(a: float, b: float) -> Result[float, str]:
+    """Divide two floats and report a zero denominator."""
     if b == 0.0:
         return Err("division by zero")
     return Ok(a / b)
 
 
 def first(items: list[str]) -> Option[str]:
+    """Return the first item when the list has one."""
     if len(items) == 0:
         return None
     return Some(items[0])
 
 
 def normalize_name(name: str) -> Result[str, str]:
+    """Trim and lowercase a name, or report that it is empty."""
     cleaned = name.strip()
     if len(cleaned) == 0:
         return Err("name must not be empty")
@@ -18,11 +21,13 @@ def normalize_name(name: str) -> Result[str, str]:
 
 
 def greeting_for(name: str) -> Result[str, str]:
+    """Build a greeting and propagate a rejected name."""
     cleaned = normalize_name(name)?
     return Ok(f"hello, {cleaned}")
 
 
 def main() -> None:
+    """Print the outcomes of the list, greeting, and division examples."""
     match first(["a", "b"]):
         Some(value) => println(f"first={value}")
         None => println("empty")

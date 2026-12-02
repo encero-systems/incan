@@ -1,6 +1,12 @@
 //! Record fixtures for checked declarations and body-owned producers.
 
-use super::*;
+use super::{
+    Arc, BTreeMap, BodyCheckInput, BodyLocal, CheckedBodyView, DiagnosticPositions, Fields, NodeBindingError,
+    Positions, Program, SemanticNodeBindings, Span, TypeChecker, call_artifacts_generated, callable_params,
+    compare_native, encode_final, final_type_values, function_calls, inputs, mutation, next, project_calls,
+    project_expressions, project_references, protocol_artifacts_generated, read_parameters, read_type, restore,
+    restore_pending, rust_artifacts_generated, span_of, type_fields, unsupported,
+};
 
 /// Test-sink entry: check a fixture, select one owner, return only its canonical primitives and drop the checker.
 /// This measures the production declaration record without selecting it for reuse.
@@ -292,7 +298,7 @@ pub(crate) fn produce_closed_declaration(
     let _frame =
         checker.check_declaration_owner(owner, |checker| checker.prepare_function_declaration(function, owner));
     checker.visibility_point = super::super::VisibilityPoint::AfterDeclaration(owner);
-    checker.settle_body_checks(&program);
+    checker.settle_body_checks(&program)?;
     if checker.check_work().function_bodies != 0 || !checker.errors.is_empty() {
         return Ok(None);
     }
@@ -469,7 +475,7 @@ pub(crate) fn produce_final_record(
     let positions = Positions::for_decoded_local(&checker, &program, owner, nodes, &local, false)?;
     let restored = restore_pending(&mut checker, &program, &positions, owner, &local)?;
     checker.body_checks.push(BodyCheckInput::Local(restored));
-    checker.settle_body_checks(&program);
+    checker.settle_body_checks(&program)?;
     let view = checker.checked_body(owner).ok_or(NodeBindingError::MissingOwner)?;
     encode_final(&checker, &program, owner, view, &positions)
 }

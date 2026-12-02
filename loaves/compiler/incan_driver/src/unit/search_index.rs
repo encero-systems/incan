@@ -31,7 +31,7 @@ pub(super) fn read_search_index(path: &Path) -> CliResult<Vec<PathBuf>> {
         file.take(limit + 1)
             .read_to_end(&mut bytes)
             .map_err(|e| failed(path, e))?;
-        if bytes.len() as u64 > limit {
+        if !u64::try_from(bytes.len()).is_ok_and(|length| length <= limit) {
             return Err(failed(path, "Crumb index exceeds 64 MiB"));
         }
         bytes
@@ -61,7 +61,7 @@ fn failed(path: &Path, reason: impl std::fmt::Display) -> CliError {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Digest, PathBuf, SEARCH_INDEX_SCHEMA, Sha256, fs, read_search_index};
 
     #[test]
     fn search_roots_preserve_generation_and_digest() -> Result<(), Box<dyn std::error::Error>> {

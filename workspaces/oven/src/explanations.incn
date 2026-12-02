@@ -8,10 +8,16 @@ fields, so the catalog stays the one source of every explanation.
 from std.json import JsonValue
 from driver_command import driver_command
 from toolchain import Toolchain
+from error_text import json_result
 
 # The catalog's list sections, in the order the compiler prints them, and their document fields.
 const SECTIONS: FrozenList[str] = ["Examples:", "Common causes:", "Fixes:"]
 const FIELDS: FrozenList[str] = ["examples", "common_causes", "fixes"]
+# The lines of the compiler's rendering that hold its heading, severity, phase and summary.
+const HEADING_LINE: int = 0
+const SEVERITY_LINE: int = 1
+const PHASE_LINE: int = 2
+const SUMMARY_LINE: int = 4
 
 
 pub def parse_explain(arguments: list[str]) -> Result[tuple[str, str], str]:
@@ -49,7 +55,7 @@ pub def explained_json(toolchain: Toolchain, code: str) -> Result[i32, str]:
         document = JsonValue.object(
             {"schema_version": JsonValue.int(1), "found": JsonValue.bool(true), "entry": entry_document(stdout)?},
         )
-        println(document.to_pretty_json().map_err((error) => error.message())?)
+        println(json_result(document.to_pretty_json())?)
         return Ok(0)
     marker = "close matches: "
     if marker not in stderr:
@@ -60,7 +66,7 @@ pub def explained_json(toolchain: Toolchain, code: str) -> Result[i32, str]:
             [JsonValue.string(item) for item in matches if item != ""],
         )},
     )
-    println(document.to_pretty_json().map_err((error) => error.message())?)
+    println(json_result(document.to_pretty_json())?)
     return Ok(1)
 
 
@@ -70,12 +76,17 @@ def entry_document(text: str) -> Result[JsonValue, str]:
     three list sections and an optional `Documentation:` link.
     """
     lines = text.split("\n")
-    if len(lines) < 7 or ": " not in lines[0]:
+    if len(lines) < 7 or ": " not in lines[HEADING_LINE]:
         return Err("the compiler's explanation has no `CODE: TITLE` line")
-    head = lines[0].split(": ")
-    mut fields: Dict[str, JsonValue] = {"code": JsonValue.string(head[0]), "title": JsonValue.string(": ".join(head[1:])), "severity": JsonValue.string(
-        after(lines[1], "Severity: "),
-    ), "phase": JsonValue.string(after(lines[2], "Phase: ")), "summary": JsonValue.string(lines[4]), "docs_url": JsonValue.null()}
+    head = lines[HEADING_LINE].split(": ")
+    mut fields: Dict[str, JsonValue] = {
+        "code": JsonValue.string(head[0]),
+        "title": JsonValue.string(": ".join(head[1:])),
+        "severity": JsonValue.string(after(lines[SEVERITY_LINE], "Severity: ")),
+        "phase": JsonValue.string(after(lines[PHASE_LINE], "Phase: ")),
+        "summary": JsonValue.string(lines[SUMMARY_LINE]),
+        "docs_url": JsonValue.null(),
+    }
     mut first_section = len(lines)
     for index in range(len(lines)):
         if lines[index] == SECTIONS[0]:

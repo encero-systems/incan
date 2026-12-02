@@ -2,9 +2,25 @@
 //! Exhaustive patterns make an added field or alternative a compiler error until its Crumb contract is assigned.
 
 use super::super::{CheckedNamespaceInterface, NamespaceCompiledType, NamespaceMemberIdentities};
-use super::*;
-use crate::api_metadata::*;
-use crate::library_manifest::*;
+use super::{Cell, Project, read_fields};
+use crate::api_metadata::{
+    ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiDeclaration, ApiDocstring, ApiDocstringEntry,
+    ApiDocstringReturn, ApiEnum, ApiEnumVariant, ApiEnumVariantAlias, ApiFunction, ApiMethod, ApiModel, ApiNewtype,
+    ApiPartial, ApiProjectedFunction, ApiProperty, ApiStatic, ApiTrait, ApiTypeAlias, CheckedApiMetadata,
+    DecoratorArgMetadata, DecoratorCallArgMetadata, DecoratorDictEntry, DecoratorMetadata, DecoratorValue,
+    SafeMetadataValue, SourceAnchor,
+};
+use crate::library_manifest::{
+    CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
+    CanonicalIdentitySpanExport, EnumValueExport, EnumValueTypeExport, FieldExport, ImplementationAssociatedTypeExport,
+    ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport, ImplementationTypeParamExport,
+    MadePrivateExport, MemberVisibilityExport, NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection,
+    NewtypeConstraintExport, NewtypeConstraintKeyExport, NominalTypeOriginExport, OwnershipExport,
+    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
+    ParamExport, ParamKindExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
+    PresetModelFieldExport, PresetValueExport, ReceiverExport, TypeAliasExport, TypeBoundExport, TypeParamExport,
+    TypeRef,
+};
 use crate::loaf_index::LoafIdentity;
 use crate::ownership_metadata::{AccessMode, OwnershipContract, ResultDependency, SourceSlot, TypeComponent};
 use crate::typechecker::ownership_contracts::defaults::DefaultValue;
@@ -16,6 +32,22 @@ use incan_semantics_core::{
     SymbolOrigin,
 };
 
+/// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity.
+///
+/// `tuple_model!(Wrapper, 0x1)` expands to:
+///
+/// ```ignore
+/// impl Project for Wrapper {
+///     fn project(&self) -> Cell { Cell::Record(vec![(0x1, self.0.project())]) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected namespace Wrapper".into()) };
+///         let [value] = read_fields(fields, [0x1])?;
+///         Ok(Self(Project::restore(value)?))
+///     }
+/// }
+/// ```
+///
+/// `tuple_record!` in the executable codec is the same shape with its own error text.
 macro_rules! tuple_model {
     ($model:ident, $id:literal) => {
         impl Project for $model {

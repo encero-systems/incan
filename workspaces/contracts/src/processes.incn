@@ -7,6 +7,7 @@ from rust::std::time import Instant
 from std.fs import Path
 from std.json import JsonValue, parse
 from timing import work, work_clock
+from files import io_result, make_directory, remove
 
 # A deadline is explicit; zero means an invocation may run for as long as it takes.
 static timeout_seconds: int = 0
@@ -49,14 +50,15 @@ pub def clear_trace(project: Path) -> Result[None, str]:
     """Start one case or shared compilation's trace without erasing notes between its commands."""
     trace = trace_file(project)
     if trace.is_dir():
-        trace.remove_tree().map_err((error) => error.message())?
+        io_result(trace.remove_tree())?
     return Ok(None)
 
 
 pub def trace_lines(channel: Path) -> list[str]:
     """
     The text a channel's records carry, Oven's reasons and the compiler's text records, file by file in name order
-    and in record order within a file; a file that cannot be read contributes nothing.
+    and in record order within a file. A channel that cannot be listed, a file that cannot be read and a line that is
+    not a record contribute nothing, so a case that expects their text fails its comparison.
     """
     mut lines: list[str] = []
     if not channel.is_dir():
@@ -95,7 +97,7 @@ pub def traced_setting(project: Path) -> Result[list[str], str]:
     command that removed `target/` still has one.
     """
     trace = trace_file(project)
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(trace)?
     return Ok([f"INCAN_ENGINE_TRACE={trace.0}"])
 
 
@@ -127,7 +129,7 @@ pub def launch(
     """
     mut command = Command.new(incan)
     # Every command starts with the case's `target/incan` in place, as cases that write below `target/` expect.
-    trace_file(project).parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(trace_file(project).parent())?
     command.env("INCAN_ENGINE_TRACE", "")
     for setting in environment:
         name, value = environment_setting(setting)?
@@ -230,6 +232,6 @@ def stream_path(project: Path, stream: str, capture: str = "") -> Path:
 def read_stream(project: Path, stream: str, capture: str = "") -> Result[str, str]:
     """Read strict UTF-8 and remove the runner-owned capture file after collection."""
     path = stream_path(project, stream, capture)
-    value = path.read_text("utf-8", "strict").map_err((error) => error.message())
-    path.unlink().map_err((error) => error.message())?
+    value = io_result(path.read_text("utf-8", "strict"))
+    remove(path)?
     return value

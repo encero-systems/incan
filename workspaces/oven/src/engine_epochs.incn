@@ -33,6 +33,7 @@ from unit_freshness import collect_program_reach, fingerprint
 from unit_sources import SourceGraph, recorded_reach
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.error_text import store_result
 
 
 pub model CapturedRequest:
@@ -65,7 +66,7 @@ pub def capture_submit(store: Path, submit: Submit) -> Result[CapturedRequest, s
     """Commit a standalone capture through the same preparation boundary the engine request uses."""
     mut captured = prepare_submit(store, submit)?
     if let Some(transaction) = captured.transaction:
-        captured.snapshot = commit(transaction).map_err((error) => error.message())?
+        captured.snapshot = store_result(commit(transaction))?
     return Ok(captured)
 
 
@@ -131,7 +132,7 @@ def prepare_capture(
         "settled-source-observation/4", str(project_library), submit.view, source.0, submit.input_selection, admitted.pin,
     ]
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
-    before = admission.open(submit.view).map_err((error) => error.message())?
+    before = store_result(admission.open(submit.view))?
     prior_revision, prior_identity, previous = previous_epoch(before, head)?
     # 2. Every engine request starts at its selected source, and build and run select the same program inputs: the verb
     #    is an execution action, not a compiled identity. The unit's recorded source graphs bound its reach once they
@@ -358,13 +359,14 @@ def previous_epoch(view: Snapshot, head: str) -> Result[tuple[str, str, Option[B
 
 pub def load_epoch(store: Path, revision: str, view: str) -> Result[BuildEpoch, str]:
     """Activate one exact persisted capture revision for a producer; callers drop it when that activation ends."""
-    match record_bytes(snapshot(store, view).map_err((error) => error.message())?, epoch_key(revision))?:
+    match record_bytes(store_result(snapshot(store, view))?, epoch_key(revision))?:
         None => return Err("captured epoch record is missing")
         Some(data) => return read_epoch(data)
 
 
 def record_bytes(view: Snapshot, key: str) -> Result[Option[bytes], str]:
-    match lookup(view, key).map_err((error) => error.message())?:
+    """Return an owned copy of one selected record, or `None` when the key is absent or deleted in `view`."""
+    match store_result(lookup(view, key))?:
         Lookup.Found(value) => return Ok(Some(owned(value)))
         Lookup.Absent => return Ok(None)
         Lookup.Deleted => return Ok(None)
@@ -372,7 +374,7 @@ def record_bytes(view: Snapshot, key: str) -> Result[Option[bytes], str]:
 
 pub def record_text(view: Snapshot, key: str) -> Result[Option[str], str]:
     """Decode one selected UTF-8 record at the store boundary, preserving typed store failures as messages."""
-    match lookup(view, key).map_err((error) => error.message())?:
+    match store_result(lookup(view, key))?:
         Lookup.Found(value) => return Ok(Some(str(from_utf8(owned(value)).map_err((error) => str(error))?)))
         Lookup.Absent => return Ok(None)
         Lookup.Deleted => return Ok(None)

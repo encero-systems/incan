@@ -19,21 +19,6 @@ fn from_str_impl<Id: Copy>(items: &[LangItemInfo<Id>], name: &str) -> Option<Id>
         .map(|m| m.id)
 }
 
-/// Return the registry metadata entry for a stable id.
-///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-fn info_for_impl<Id: Copy + PartialEq>(
-    items: &'static [LangItemInfo<Id>],
-    id: Id,
-    missing_msg: &'static str,
-) -> &'static LangItemInfo<Id> {
-    items
-        .iter()
-        .find(|m| m.id == id)
-        .unwrap_or_else(|| panic!("{missing_msg}"))
-}
-
 pub mod string_methods;
 
 pub mod set_methods;

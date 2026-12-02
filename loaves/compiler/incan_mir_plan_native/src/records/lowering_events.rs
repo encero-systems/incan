@@ -645,7 +645,8 @@ pub fn write_module_placement(path: &str, note: &AdmittedModule) -> Result<(), S
     }
     if functions.is_empty() && !note.inspected {
         if path.is_file() {
-            std::fs::remove_file(path).map_err(|error| error.to_string())?;
+            std::fs::remove_file(path)
+                .map_err(|error| format!("cannot remove placement {}: {error}", path.display()))?;
         }
         return Ok(());
     }
@@ -654,19 +655,22 @@ pub fn write_module_placement(path: &str, note: &AdmittedModule) -> Result<(), S
         required(b"module", Wire::Text(note.module.clone())),
     ];
     let encoded = encode_graph_row(PLACEMENT, &PLACEMENT_SCHEMA, fields)?;
-    std::fs::write(path, encoded).map_err(|error| error.to_string())
+    std::fs::write(path, encoded).map_err(|error| format!("cannot write placement {}: {error}", path.display()))
 }
 
 /// Bind a sparse coordinates companion to the exact functions and identities in the admission at `path`, given as text
 /// as an Incan caller passes it.
 pub fn read_module_admission(path: &str) -> Result<AdmittedModule, String> {
     let path = Path::new(path);
-    let mut note = decode_module_note(&std::fs::read(path).map_err(|error| error.to_string())?)?;
+    let mut note = decode_module_note(
+        &std::fs::read(path).map_err(|error| format!("cannot read module admission {}: {error}", path.display()))?,
+    )?;
     let companion = Path::new(&format!("{}.placement", path.display())).to_path_buf();
     if !companion.is_file() {
         return Ok(note);
     }
-    let encoded = std::fs::read(&companion).map_err(|error| error.to_string())?;
+    let encoded =
+        std::fs::read(&companion).map_err(|error| format!("cannot read placement {}: {error}", companion.display()))?;
     let fields = decode_graph_row(&encoded, PLACEMENT, &PLACEMENT_SCHEMA, 2)?;
     if text(&fields[1].value)? != note.module {
         return Err("placement belongs to a different admitted module".into());

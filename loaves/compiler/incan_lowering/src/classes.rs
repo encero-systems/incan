@@ -10,6 +10,7 @@ use incan_semantics_core::{
 
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 use crate::ranges::range_value_local;
 use crate::symbols::{symbol_component, type_component};
 
@@ -47,7 +48,7 @@ pub fn frame_type(
                     if mutable {
                         return Err("unsupported Body IR mutable enum receiver".into());
                     }
-                    if *index < enums.len() as i64 {
+                    if *index < plan_index(enums.len()) {
                         return Ok(PlanType::EnumRef(*index, name.clone()));
                     }
                 }

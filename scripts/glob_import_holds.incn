@@ -1,0 +1,76 @@
+"""
+Other Loaves' rewrites held back while one Loaf's tests build.
+
+An installed toolchain links its native crates (such as `incan_lang` and `incan_native_runtime`) only into builds of
+the exact sources it was built from, so once their globs are rewritten, `incan test` refuses every Loaf that reaches
+them. A rewrite keeps the original and the finished text of each Loaf it rewrote; while a later Loaf's tests build,
+the refused Loaves get their original text back, and their finished text again afterwards. Their rewrites keep every
+name another crate can use, so the later Loaf resolves against either text alike.
+"""
+
+from std.fs import Path
+from check_support import filesystem_error
+
+# How `incan test` names the installed native crates whose selected sources differ.
+const DIFFERING: str = "the selected sources differ for: "
+
+
+@derive(Clone)
+pub model HeldLoaf:
+    """One rewritten Loaf: its crates, and the original and finished text of each file the rewrite changed."""
+
+    pub loaf: str
+    pub crates: list[str] = []
+    pub originals: Dict[str, str] = {}
+    pub finished: Dict[str, str] = {}
+
+
+@derive(Clone)
+pub class Holds:
+    """The Loaves rewritten so far in one run, and which of them have their original text back."""
+
+    pub loaves: list[HeldLoaf] = []
+    held: list[str] = []
+
+    pub def add(mut self, loaf: HeldLoaf) -> None:
+        """Remember a finished Loaf, so that a later Loaf's test build can hold it back."""
+        self.loaves.append(loaf)
+
+    pub def hold(mut self, root: Path, crates: list[str]) -> Result[bool, str]:
+        """
+        Give every rewritten Loaf that owns one of `crates` its original text back, and report whether that changed
+        anything: a crate no Loaf of this run owns cannot be held, and a held Loaf is held already.
+        """
+        mut changed = false
+        for loaf in self.loaves:
+            if loaf.loaf in self.held or len([name for name in crates if name in loaf.crates]) == 0:
+                continue
+            write_texts(root, loaf.originals)?
+            self.held.append(loaf.loaf)
+            println(f"{loaf.loaf}: holding its original globs while another Loaf's tests build")
+            changed = true
+        return Ok(changed)
+
+    pub def release(mut self, root: Path) -> Result[None, str]:
+        """Write the finished text of every held Loaf back."""
+        for loaf in self.loaves:
+            if loaf.loaf in self.held:
+                write_texts(root, loaf.finished)?
+        self.held = []
+        return Ok(None)
+
+
+pub def refused_crates(output: str) -> list[str]:
+    """The crates a refused test build names as built from other sources than the installed ones."""
+    for line in output.split("\n"):
+        parts = line.split(DIFFERING)
+        if len(parts) == 2:
+            return [name.strip() for name in parts[1].split(",") if name.strip() != ""]
+    return []
+
+
+def write_texts(root: Path, texts: Dict[str, str]) -> Result[None, str]:
+    """Write each repository-relative file's text."""
+    for file in sorted([name for name in texts.keys()]):
+        root.joinpath(file).write_text(texts[file], "utf-8", "strict", None).map_err(filesystem_error)?
+    return Ok(None)

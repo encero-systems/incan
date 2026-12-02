@@ -3,7 +3,7 @@
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
-from files import make_directory, parse_json, read_json
+from files import make_directory, parse_json, read_bytes, read_json
 from driver_command import driver_command
 from compiler_worker import captured_resident
 from home import standard_intents
@@ -193,7 +193,7 @@ def retained_imports(path: Path, identity: str) -> Option[list[JsonValue]]:
 def retained_records(path: Path, identity: str) -> Result[Option[list[JsonValue]], str]:
     """Read a record and admit it only for the same schema and identity."""
     if path.is_file():
-        return decode_imports(path.read_bytes().map_err((error) => error.message())?, identity)
+        return decode_imports(read_bytes(path)?, identity)
     legacy = path.parent().joinpath(path.stem() + ".json")
     if not legacy.is_file():
         return Ok(None)
@@ -225,7 +225,7 @@ def merged_requests(requests: list[JsonValue]) -> Result[dict[str, RegistrySelec
             continue
         requirement = match version.as_str():
             Some(text) => text
-            None => return Err("invalid Rust import version")
+            None => return Err(f"invalid Rust import version for {name}")
 
         if name in versions and versions[name] != requirement:
             return Err(f"Rust crate `{name}` has conflicting inline versions: {versions[name]} and {requirement}")

@@ -8,7 +8,9 @@ from std.environ import get_or
 from std.encoding.hex import hexlify
 from std.hash import file_digest, sha256
 from std.io import BytesIO
-from pub::incan_platform.store.index import Entry, Location, entries_for_keys, pack_path, page_file, read_page
+from pub::incan_platform.store.index import (
+    REFERENCE_LENGTH_PART, REFERENCE_OFFSET_PART, Entry, Location, entries_for_keys, pack_path, page_file, read_page,
+)
 from pub::incan_platform.store.index import write_index, entries as index_entries, pages_written, copied_index_bytes
 from store_path_conversion import collect_layouts, store_path
 from std.fs import Path
@@ -53,14 +55,17 @@ from pub::incan_platform.store import snapshot as placed_snapshot
 from pub::incan_platform.store.memory import root as memory_root
 from pub::incan_platform.store.path import StorePath
 from store_path_conversion import compact, payload_intact, payload_path, put_payload, snapshot
+from error_text import hash_result
+from files import read_bytes
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
 
 static observed_work: dict[str, int] = {}
 
 
 def added_segment(before: Snapshot, after: Snapshot) -> Result[str, str]:
     """The one segment `after` reaches that `before` does not: the segment its commit wrote."""
-    earlier = segments(before).map_err((error) => error.message())?
-    added = [name for name in segments(after).map_err((error) => error.message())? if name not in earlier]
+    earlier = store_result(segments(before))?
+    added = [name for name in store_result(segments(after))? if name not in earlier]
     if len(added) != 1:
         return Err(f"a commit reached {len(added)} new segments")
     return Ok(added[0])
@@ -73,13 +78,12 @@ def error_kind(result: Result[Snapshot, StoreError]) -> str:
         Err(error) => return error.kind
 
 
-def count_files(directory: Path) -> int:
+def count_files(directory: Path) -> Result[int, str]:
     """How many entries a directory holds; zero when it does not exist."""
     if not directory.is_dir():
-        return 0
-    match directory.iterdir():
-        Ok(entries) => return len(entries)
-        Err(_) => return 0
+        return Ok(0)
+    entries = directory.iterdir().map_err((error) => f"cannot {error.message()}")?
+    return Ok(len(entries))
 
 
 def placement_trace(root: StorePath) -> Result[list[str], str]:
@@ -89,15 +93,15 @@ def placement_trace(root: StorePath) -> Result[list[str], str]:
     The same function receives a disk root and an isolated memory root, so neither placement can substitute a second
     transaction engine or a placement-specific expected result.
     """
-    empty = placed_snapshot(root).map_err((error) => error.message())?
-    first = commit(put(begin(empty), "a", b"one")).map_err((error) => error.message())?
+    empty = store_result(placed_snapshot(root))?
+    first = store_result(commit(put(begin(empty), "a", b"one")))?
     held = first
-    second = commit(put(begin(first), "a", b"two")).map_err((error) => error.message())?
-    mut preview = fork(second, "preview").map_err((error) => error.message())?
-    preview = commit(put(begin(preview), "b", b"branch")).map_err((error) => error.message())?
-    home = placed_snapshot(root).map_err((error) => error.message())?
-    unchanged = commit(put(begin(home), "a", b"two")).map_err((error) => error.message())?
-    deleted = commit(delete(begin(home), "a")).map_err((error) => error.message())?
+    second = store_result(commit(put(begin(first), "a", b"two")))?
+    mut preview = store_result(fork(second, "preview"))?
+    preview = store_result(commit(put(begin(preview), "b", b"branch")))?
+    home = store_result(placed_snapshot(root))?
+    unchanged = store_result(commit(put(begin(home), "a", b"two")))?
+    deleted = store_result(commit(delete(begin(home), "a")))?
     return Ok(
         [
             text(lookup(held, "a")),
@@ -119,9 +123,9 @@ pub def test_disk_and_memory_placements_share_one_transaction_engine() -> Result
     layout and durability operations behind the same `StorePath` seam.
     """
     scratch = scratch_directory()?
-    before = count_files(scratch.path())
+    before = count_files(scratch.path())?
     memory = placement_trace(memory_root())?
-    assert count_files(scratch.path()) == before, "the memory placement touched the scratch directory"
+    assert count_files(scratch.path())? == before, "the memory placement touched the scratch directory"
     disk = placement_trace(store_path(scratch.path().joinpath("disk")))?
     assert memory == disk
     return Ok(None)
@@ -139,33 +143,33 @@ pub def test_a_snapshot_keeps_its_generation_and_reads_tell_values_tombstones_an
     scratch = scratch_directory()?
     verify_work_observer(scratch.path().joinpath("observed"))?
     root = scratch.path().joinpath("store")
-    empty = snapshot(root).map_err((error) => error.message())?
+    empty = store_result(snapshot(root))?
     assert empty.generation == 0
     assert not root.exists(), "opening an absent store created control files"
-    root.mkdir(true, true).map_err((error) => error.message())?
-    assert snapshot(root).map_err((error) => error.message())?.generation == 0
-    assert len(root.iterdir().map_err((error) => error.message())?) == 0, "opening an empty directory changed it"
-    empty_lease = lease(empty).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
+    assert store_result(snapshot(root))?.generation == 0
+    assert len(io_result(root.iterdir())?) == 0, "opening an empty directory changed it"
+    empty_lease = store_result(lease(empty))?
     assert text(lookup(empty, "a")) == "<absent>"
-    first = write_one(root, "a", "one").map_err((error) => error.message())?
-    second = write_one(root, "a", "two").map_err((error) => error.message())?
+    first = store_result(write_one(root, "a", "one"))?
+    second = store_result(write_one(root, "a", "two"))?
     assert first.generation == 1 and second.generation == 2
     assert text(lookup(second, "a")) == "two"
     assert text(lookup(first, "a")) == "one"
-    deleted = commit(delete(begin(second), "a")).map_err((error) => error.message())?
+    deleted = store_result(commit(delete(begin(second), "a")))?
     assert text(lookup(deleted, "a")) == "<deleted>"
     assert text(lookup(deleted, "b")) == "<absent>"
-    assert keys(deleted).map_err((error) => error.message())? == []
+    assert store_result(keys(deleted))? == []
     # Repeated pins of one exact snapshot share one descriptor, without another file publication.
-    held = lease(first).map_err((error) => error.message())?
+    held = store_result(lease(first))?
     leases = root.joinpath("leases")
-    before = len(leases.iterdir().map_err((error) => error.message())?)
+    before = len(io_result(leases.iterdir())?)
     assert before == deleted.generation + 1, "an execution pin published a duplicate durable descriptor"
-    another = lease(first).map_err((error) => error.message())?
-    assert len(leases.iterdir().map_err((error) => error.message())?) == before
-    unbound = snapshot(root, "unbound").map_err((error) => error.message())?
-    unbound_lease = lease(unbound).map_err((error) => error.message())?
-    collect_layouts(root).map_err((error) => error.message())?
+    another = store_result(lease(first))?
+    assert len(io_result(leases.iterdir())?) == before
+    unbound = store_result(snapshot(root, "unbound"))?
+    unbound_lease = store_result(lease(unbound))?
+    store_result(collect_layouts(root))?
     assert text(lookup(empty, "a")) == "<absent>"
     assert text(lookup(unbound, "a")) == "<absent>"
     prove_snapshot_collection(scratch.path().joinpath("collection"))?
@@ -181,23 +185,23 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
         return writer_child()
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    base = snapshot(root).map_err((error) => error.message())?
+    base = store_result(snapshot(root))?
     left = put(begin(base), "a", b"one", EXPECT_ABSENT)
     right = put(begin(base), "b", b"two", EXPECT_ABSENT)
     rival = put(begin(base), "a", b"other", EXPECT_ABSENT)
     same = put(begin(base), "a", b"one", EXPECT_ABSENT)
-    assert commit(left).map_err((error) => error.message())?.generation > 0
-    landed = commit(right).map_err((error) => error.message())?
+    assert store_result(commit(left))?.generation > 0
+    landed = store_result(commit(right))?
     assert text(lookup(landed, "a")) == "one" and text(lookup(landed, "b")) == "two"
     assert error_kind(commit(rival)) == "conflict"
-    segment_files = count_files(root.joinpath("segments"))
+    segment_files = count_files(root.joinpath("segments"))?
     retained = retained_inventory(root)?
     size_before = retained_bytes(root)?
     decoded_before = read_counts().decoded
-    unchanged = commit(same).map_err((error) => error.message())?
+    unchanged = store_result(commit(same))?
     assert read_counts().decoded == decoded_before, "equal writes must compare the existing mapped value in place"
     assert unchanged.generation == landed.generation
-    assert count_files(root.joinpath("segments")) == segment_files
+    assert count_files(root.joinpath("segments"))? == segment_files
     assert retained_inventory(root)? == retained
     assert retained_bytes(root)? == size_before
     println("S1 unchanged commit: 0 added files, 0 changed bytes, 0 manifest writes")
@@ -205,26 +209,26 @@ pub def test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_ref
     page_store = scratch.path().joinpath("page-store")
     barriers = durable_syncs()
     ordered = graph_barriers()
-    mut batch = begin(snapshot(page_store).map_err((error) => error.message())?)
+    mut batch = begin(store_result(snapshot(page_store))?)
     for key in ["a", "b", "c", "d"]:
         batch = put(batch, key, b"value")
-    _ = commit(batch).map_err((error) => error.message())?
+    _ = store_result(commit(batch))?
     # The graph needs only ordering before CURRENT names it; the acknowledgment is the request's one drive flush.
     assert durable_syncs() - barriers == 1, "a request flushed the drive more than once"
     assert graph_barriers() - ordered == 1, "a request did not order its graph ahead of its selection"
-    assert count_files(page_store.joinpath("indexes")) == 1, "publication retained intermediate index pages"
+    assert count_files(page_store.joinpath("indexes"))? == 1, "publication retained intermediate index pages"
     # One request updates independent views under one CURRENT switch; a conflict changes neither view.
-    other = snapshot(root, "project").map_err((error) => error.message())?
+    other = store_result(snapshot(root, "project"))?
     group = [put(begin(landed), "group", b"home"), put(begin(other), "group", b"project")]
-    grouped = commit_group(group).map_err((error) => error.message())?
+    grouped = store_result(commit_group(group))?
     assert grouped.generation == landed.generation + 1
-    selected = snapshot(root, "project").map_err((error) => error.message())?
+    selected = store_result(snapshot(root, "project"))?
     assert selected.generation == grouped.generation
     assert text(lookup(grouped, "group")) == "home" and text(lookup(selected, "group")) == "project"
-    assert commit_group(group).map_err((error) => error.message())?.generation == grouped.generation
+    assert store_result(commit_group(group))?.generation == grouped.generation
     conflict = [put(begin(grouped), "new", b"hidden"), put(begin(selected), "group", b"wrong", EXPECT_ABSENT)]
     assert error_kind(commit_group(conflict)) == "conflict"
-    assert text(lookup(snapshot(root).map_err((error) => error.message())?, "new")) == "<absent>"
+    assert text(lookup(store_result(snapshot(root))?, "new")) == "<absent>"
     prove_concurrent_writers(scratch.path())?
     return Ok(None)
 
@@ -240,28 +244,28 @@ pub def test_damage_is_an_error_never_absence_or_an_older_value() -> Result[None
         Ok(_) => return Err("a missing synchronization target was reported as durable")
         Err(message) =>
             assert message != ""
-    older = write_one(root, "a", "old").map_err((error) => error.message())?
+    older = store_result(write_one(root, "a", "old"))?
     assert older.generation > 0
-    newer = write_one(root, "a", "newer").map_err((error) => error.message())?
+    newer = store_result(write_one(root, "a", "newer"))?
     damage_last_byte(root.joinpath("segments").joinpath(f"{added_segment(older, newer)?}.seg"))?
-    damaged = snapshot(root).map_err((error) => error.message())?
+    damaged = store_result(snapshot(root))?
     assert text(lookup(damaged, "a")) == "<integrity>"
     assert error_kind(write_one(root, "a", "plain")) == "integrity"
-    quarantine_record(damaged, "a").map_err((error) => error.message())?
-    assert count_files(root.joinpath("quarantine")) == 1
-    repaired = write_one(root, "a", "repaired", EXPECT_ABSENT_OR_DAMAGED).map_err((error) => error.message())?
+    store_result(quarantine_record(damaged, "a"))?
+    assert count_files(root.joinpath("quarantine"))? == 1
+    repaired = store_result(write_one(root, "a", "repaired", EXPECT_ABSENT_OR_DAMAGED))?
     assert text(lookup(repaired, "a")) == "repaired"
-    root.joinpath("CURRENT").write_text("garbage", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(root.joinpath("CURRENT").write_text("garbage", "utf-8", "strict", None))?
     match snapshot(root):
         Ok(_) =>
             assert false, "a malformed CURRENT was read"
         Err(error) =>
             assert error.kind == "format", error.message()
-    restored = repair_current(repaired).map_err((error) => error.message())?
+    restored = store_result(repair_current(repaired))?
     assert text(lookup(restored, "a")) == "repaired"
-    root.joinpath("CURRENT").unlink().map_err((error) => error.message())?
+    io_result(root.joinpath("CURRENT").unlink())?
     assert error_kind(snapshot(root)) == "integrity"
-    repair_current(restored).map_err((error) => error.message())?
+    store_result(repair_current(restored))?
     manifest = root.joinpath("snapshots").joinpath(f"{restored.generation}.{restored.digest[:16]}.manifest")
     damage_last_byte(manifest)?
     assert error_kind(snapshot(root)) == "integrity"
@@ -278,19 +282,17 @@ pub def test_a_commit_interrupted_before_its_switch_leaves_the_last_generation_v
         return crash_child()
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    committed = write_one(root, "a", "one").map_err((error) => error.message())?
+    committed = store_result(write_one(root, "a", "one"))?
     other = scratch.path().joinpath("other")
-    assert write_one(other, "a", "two").map_err((error) => error.message())?.generation == 1
+    assert store_result(write_one(other, "a", "two"))?.generation == 1
     # A crashed writer's segment and a next-generation manifest, without the pointer switch.
     for name in ["segments", "snapshots"]:
-        for entry in other.joinpath(name).iterdir().map_err((error) => error.message())?:
-            entry
-                .copy(root.joinpath(name).joinpath(f"{entry.name()}.orphan"), true, true)
-                .map_err((error) => error.message())?
-    seen = snapshot(root).map_err((error) => error.message())?
+        for entry in io_result(other.joinpath(name).iterdir())?:
+            io_result(entry.copy(root.joinpath(name).joinpath(f"{entry.name()}.orphan"), true, true))?
+    seen = store_result(snapshot(root))?
     assert seen.generation == committed.generation
     assert text(lookup(seen, "a")) == "one"
-    after = write_one(root, "b", "two").map_err((error) => error.message())?
+    after = store_result(write_one(root, "b", "two"))?
     assert after.generation == committed.generation + 1
     assert text(lookup(after, "a")) == "one" and text(lookup(after, "b")) == "two"
     prove_crash_boundaries(scratch.path())?
@@ -305,35 +307,31 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
     scratch = scratch_directory()?
     one = scratch.path().joinpath("one")
     two = scratch.path().joinpath("two")
-    assert write_one(one, "a", "x").map_err((error) => error.message())?.generation > 0
-    assert write_one(one, "b", "y").map_err((error) => error.message())?.generation > 0
-    assert write_one(one, "c", "z").map_err((error) => error.message())?.generation > 0
-    assert commit(delete(begin(snapshot(one).map_err((error) => error.message())?), "c")).map_err(
-        (error) => error.message(),
-    )?.generation > 0
-    assert write_one(two, "c", "w").map_err((error) => error.message())?.generation > 0
-    assert commit(delete(begin(snapshot(two).map_err((error) => error.message())?), "c")).map_err(
-        (error) => error.message(),
-    )?.generation > 0
-    assert write_one(two, "b", "old").map_err((error) => error.message())?.generation > 0
-    assert write_one(two, "b", "y").map_err((error) => error.message())?.generation > 0
-    assert write_one(two, "a", "x").map_err((error) => error.message())?.generation > 0
-    left = compact(one).map_err((error) => error.message())?
-    right = compact(two).map_err((error) => error.message())?
-    left_segments = segments(left).map_err((error) => error.message())?
-    right_segments = segments(right).map_err((error) => error.message())?
+    assert store_result(write_one(one, "a", "x"))?.generation > 0
+    assert store_result(write_one(one, "b", "y"))?.generation > 0
+    assert store_result(write_one(one, "c", "z"))?.generation > 0
+    assert store_result(commit(delete(begin(store_result(snapshot(one))?), "c")))?.generation > 0
+    assert store_result(write_one(two, "c", "w"))?.generation > 0
+    assert store_result(commit(delete(begin(store_result(snapshot(two))?), "c")))?.generation > 0
+    assert store_result(write_one(two, "b", "old"))?.generation > 0
+    assert store_result(write_one(two, "b", "y"))?.generation > 0
+    assert store_result(write_one(two, "a", "x"))?.generation > 0
+    left = store_result(compact(one))?
+    right = store_result(compact(two))?
+    left_segments = store_result(segments(left))?
+    right_segments = store_result(segments(right))?
     assert len(left_segments) == 1 and len(right_segments) == 1
     assert left_segments[0] == right_segments[0] and left.index == right.index
     println(f"S2 canonical compaction: equal_base={left_segments[0]} equal_index={left.index}")
     assert text(lookup(right, "b")) == "y"
     assert text(lookup(right, "c")) == "<deleted>"
     source = scratch.path().joinpath("artifact")
-    source.write_bytes(b"program").map_err((error) => error.message())?
-    digest = put_payload(two, source).map_err((error) => error.message())?
+    io_result(source.write_bytes(b"program"))?
+    digest = store_result(put_payload(two, source))?
     assert payload_intact(two, digest.digest)
     stored = payload_path(two, digest.digest)
-    stored.chmod(false).map_err((error) => error.message())?
-    stored.write_bytes(b"damaged").map_err((error) => error.message())?
+    io_result(stored.chmod(false))?
+    io_result(stored.write_bytes(b"damaged"))?
     match put_payload(two, source):
         Ok(_) =>
             assert false, "a damaged payload was accepted as stored"
@@ -344,9 +342,9 @@ pub def test_compaction_preserves_contents_and_gives_a_byte_identical_base() -> 
 
 def damage_last_byte(path: Path) -> Result[None, str]:
     """Cut the last byte off a file, past its permissions, as a stray tool would."""
-    data = path.read_bytes().map_err((error) => error.message())?
-    path.chmod(false).map_err((error) => error.message())?
-    path.write_bytes(data[:len(data) - 1]).map_err((error) => error.message())?
+    data = read_bytes(path)?
+    io_result(path.chmod(false))?
+    io_result(path.write_bytes(data[:len(data) - 1]))?
     return Ok(None)
 
 
@@ -357,38 +355,38 @@ pub def test_a_commit_reads_each_index_page_it_changes_once_however_many_keys_it
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    mut transaction = begin(store_result(snapshot(root))?)
     mut expected: list[str] = []
     for item in range(1000):
         key = f"k-{1000 + item}"
         transaction = put(transaction, key, b"earlier")
         expected.append(key)
-    commit(transaction).map_err((error) => error.message())?
-    levels = index_levels(snapshot(root).map_err((error) => error.message())?).map_err((error) => error.message())?
+    store_result(commit(transaction))?
+    levels = store_result(index_levels(store_result(snapshot(root))?))?
     before_one = read_counts()
-    _ = write_one(root, "k-1250-x", "one").map_err((error) => error.message())?
+    _ = store_result(write_one(root, "k-1250-x", "one"))?
     one = read_counts().pages - before_one.pages
     # One path read to check the key and one to merge it; a page the commit wrote is never read back to install it.
     assert one == 2 * levels, f"a one-key commit on a {levels}-level index read {one} index pages"
     expected.append("k-1250-x")
-    transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    transaction = begin(store_result(snapshot(root))?)
     for item in range(64):
         key = f"k-1500-{10 + item}"
         transaction = put(transaction, key, b"concentrated")
         expected.append(key)
     before_many = read_counts()
-    commit(transaction).map_err((error) => error.message())?
+    store_result(commit(transaction))?
     many = read_counts().pages - before_many.pages
     assert many <= one + 4, f"a commit of one key read {one} index pages and a commit of 64 keys read {many}"
-    transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    transaction = begin(store_result(snapshot(root))?)
     for item in range(143):
         key = f"k-{1000 + item * 7}-spread"
         transaction = put(transaction, key, b"spread")
         expected.append(key)
     transaction = put(transaction, "k-1007", b"replaced")
-    commit(transaction).map_err((error) => error.message())?
-    latest = snapshot(root).map_err((error) => error.message())?
-    assert keys(latest).map_err((error) => error.message())? == sorted(expected)
+    store_result(commit(transaction))?
+    latest = store_result(snapshot(root))?
+    assert store_result(keys(latest))? == sorted(expected)
     assert text(lookup(latest, "k-1007")) == "replaced"
     assert text(lookup(latest, "k-1500-73")) == "concentrated"
     assert text(lookup(latest, "k-1994-spread")) == "spread"
@@ -398,11 +396,11 @@ pub def test_a_commit_reads_each_index_page_it_changes_once_however_many_keys_it
 
 def verify_bulk_index_preflight(root: Path) -> Result[None, str]:
     """Count only the requested leaf data and keep sorted, missing, tombstone, and malformed-neighbor behavior."""
-    mut writes = begin(snapshot(root).map_err((error) => error.message())?)
+    mut writes = begin(store_result(snapshot(root))?)
     for key in ["k-1000", "k-1001", "k-1002"]:
         writes = put(writes, key, b"earlier")
-    leaf = commit(writes).map_err((error) => error.message())?
-    assert index_levels(leaf).map_err((error) => error.message())? == 1, "copy fixture must use one leaf"
+    leaf = store_result(commit(writes))?
+    assert store_result(index_levels(leaf))? == 1, "copy fixture must use one leaf"
     before = read_counts()
     selected = entries_for_keys(leaf.root, leaf.index, ["k-1001"]).map_err((error) => error.detail)?
     after = read_counts()
@@ -411,7 +409,7 @@ def verify_bulk_index_preflight(root: Path) -> Result[None, str]:
     copied = after.copied - before.copied
     missing = entries_for_keys(leaf.root, leaf.index, ["missing"]).map_err((error) => error.detail)?
     assert len(missing) == 0
-    updated = commit(delete(begin(leaf), "k-1002")).map_err((error) => error.message())?
+    updated = store_result(commit(delete(begin(leaf), "k-1002")))?
     matched = entries_for_keys(updated.root, updated.index, ["k-1002", "k-1000", "absent", "k-1002"]).map_err(
         (error) => error.detail,
     )?
@@ -433,10 +431,10 @@ def verify_bulk_index_preflight(root: Path) -> Result[None, str]:
 
 def refuse_bulk_index_inner_neighbor(root: Path) -> Result[None, str]:
     """Build a real two-child inner page through commit and corrupt only its unrequested reference text."""
-    mut writes = begin(snapshot(root).map_err((error) => error.message())?)
+    mut writes = begin(store_result(snapshot(root))?)
     for item in range(33):
         writes = put(writes, f"k-{1000 + item}", b"earlier")
-    view = commit(writes).map_err((error) => error.message())?
+    view = store_result(commit(writes))?
     page = read_page(view.root, view.index).map_err((error) => error.detail)?
     assert page.level == 1 and len(page.entries) == 2, "fixture must use an inner page with two children"
     first = page.entries[0]
@@ -455,21 +453,21 @@ def refuse_bulk_index_inner_neighbor(root: Path) -> Result[None, str]:
 def refuse_bulk_index_neighbor(root: StorePath, reference: str, offset: int) -> Result[None, str]:
     """Rename the damaged page and pack by content while leaving any reachable child page in the same pack."""
     path = page_file(root, reference).map_err((error) => error.detail)?
-    original = path.store_read_bytes().map_err((error) => error.message())?
+    original = store_io_result(path.store_read_bytes())?
     parts = reference.split(":")
     assert len(parts) == 4, "fixture must use an installed pack"
-    start = int(parts[1])
-    end = start + int(parts[2])
+    start = int(parts[REFERENCE_OFFSET_PART])
+    end = start + int(parts[REFERENCE_LENGTH_PART])
     assert start >= 0 and end <= len(original) and 0 <= offset and start + offset < end
     at = start + offset
     buffer = BytesIO(original)
-    buffer.seek(at, 0).map_err((error) => error.message())?
-    buffer.write_bytes(b"\xff").map_err((error) => error.message())?
+    io_result(buffer.seek(at, 0))?
+    io_result(buffer.write_bytes(b"\xff"))?
     changed = buffer.getvalue()
     pack = hexlify(sha256.digest(changed))
     digest = hexlify(sha256.digest(changed[start:end]))
-    pack_path(root, pack).store_write_bytes(changed).map_err((error) => error.message())?
-    damaged = f"{pack}:{parts[1]}:{parts[2]}:{digest}"
+    store_io_result(pack_path(root, pack).store_write_bytes(changed))?
+    damaged = f"{pack}:{parts[REFERENCE_OFFSET_PART]}:{parts[REFERENCE_LENGTH_PART]}:{digest}"
     match entries_for_keys(root, damaged, ["k-1000"]):
         Ok(_) => return Err("bulk lookup accepted malformed unrequested neighbor text")
         Err(error) =>
@@ -487,16 +485,16 @@ pub def test_a_commit_installs_one_index_file_however_large_the_store() -> Resul
     root = scratch.path().joinpath("store")
     keys_per_commit = 16
     for generation in range(1, 1401):
-        mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+        mut transaction = begin(store_result(snapshot(root))?)
         for item in range(keys_per_commit):
             transaction = put(transaction, scattered_key(generation, item), b"value")
-        files = count_files(root.joinpath("indexes"))
+        files = count_files(root.joinpath("indexes"))?
         placed = pages_written()
-        published = commit(transaction).map_err((error) => error.message())?
-        installed = count_files(root.joinpath("indexes")) - files
+        published = store_result(commit(transaction))?
+        installed = count_files(root.joinpath("indexes"))? - files
         assert installed == 1, f"the commit of generation {published.generation} installed {installed} index files"
         pages = pages_written() - placed
-        levels = index_levels(published).map_err((error) => error.message())?
+        levels = store_result(index_levels(published))?
         assert pages <= keys_per_commit * levels, f"generation {published.generation} wrote {pages} index pages"
         if generation == 1 or generation == 1400:
             println(f"S2 generation {published.generation}: {installed} index file, {pages} pages, {levels} levels")
@@ -516,13 +514,13 @@ pub def test_a_lookup_reads_one_index_path_however_many_segments_hold_other_keys
     scratch = scratch_directory()?
     for scale in [1, 10, 100]:
         root = scratch.path().joinpath(f"store-{scale}")
-        selected = write_one(root, "selected", "constant").map_err((error) => error.message())?
+        selected = store_result(write_one(root, "selected", "constant"))?
         for batch in range(scale):
-            mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+            mut transaction = begin(store_result(snapshot(root))?)
             for item in range(10):
                 transaction = put(transaction, f"key-{batch}-{item}", b"unrelated")
-            commit(transaction).map_err((error) => error.message())?
-        latest = snapshot(root).map_err((error) => error.message())?
+            store_result(commit(transaction))?
+        latest = store_result(snapshot(root))?
         before = read_counts()
         assert text(lookup(latest, "selected")) == "constant"
         after = read_counts()
@@ -530,7 +528,7 @@ pub def test_a_lookup_reads_one_index_path_however_many_segments_hold_other_keys
         assert after.records - before.records == 1
         assert after.bytes - before.bytes == 24
         assert text(lookup(latest, "missing")) == "<absent>"
-        reached = len(segments(latest).map_err((error) => error.message())?)
+        reached = len(store_result(segments(latest))?)
         println(
             f"S2 selected read: scale={scale} segments={reached} pages={after.pages - before.pages} records={after.records - before.records} frame_bytes={after.bytes - before.bytes}",
         )
@@ -545,12 +543,12 @@ pub def test_a_lookup_checks_no_index_page_an_earlier_lookup_checked() -> Result
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    mut transaction = begin(store_result(snapshot(root))?)
     prefix = "".join(list.repeat("é", 768))
     for item in range(1000):
         transaction = put(transaction, f"{prefix}-{1000 + item}", f"value {item}".encode("utf-8"))
-    commit(transaction).map_err((error) => error.message())?
-    latest = snapshot(root).map_err((error) => error.message())?
+    store_result(commit(transaction))?
+    latest = store_result(snapshot(root))?
     before = read_counts()
     assert text(lookup(latest, prefix + "-1500")) == "value 500"
     first = read_counts()
@@ -568,9 +566,9 @@ pub def test_a_lookup_checks_no_index_page_an_earlier_lookup_checked() -> Result
     assert text(lookup(latest, prefix + "-1509")) == "value 509"
     before_range = read_counts()
     copied_before_range = copied_index_bytes()
-    matches = keys_with_prefix(latest, prefix + "-150").map_err((error) => error.message())?
+    matches = store_result(keys_with_prefix(latest, prefix + "-150"))?
     assert matches == [f"{prefix}-{1500 + index}" for index in range(10)]
-    successor = first_stored_key(latest, prefix + "-1502-next").map_err((error) => error.message())?
+    successor = store_result(first_stored_key(latest, prefix + "-1502-next"))?
     assert successor == Some(prefix + "-1503")
     range_copies = copied_index_bytes() - copied_before_range
     assert range_copies < 15 * len(prefix.encode("utf-8")), f"range selection copied {range_copies} index bytes"
@@ -590,13 +588,13 @@ pub def test_a_commit_s_manifest_does_not_grow_with_the_store_s_generations() ->
     for generations in [3, 200]:
         for _item in range(generations):
             written += 1
-            write_one(root, f"key-{written}", "value").map_err((error) => error.message())?
-        latest = snapshot(root).map_err((error) => error.message())?
+            store_result(write_one(root, f"key-{written}", "value"))?
+        latest = store_result(snapshot(root))?
         manifest = Path(manifest_path(latest.root, latest.generation, latest.digest).value)
-        text = manifest.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(manifest.read_text("utf-8", "strict"))?
         count = len(text.strip().split("\n"))
         started = Instant.now()
-        write_one(root, f"timed-{written}", "value").map_err((error) => error.message())?
+        store_result(write_one(root, f"timed-{written}", "value"))?
         elapsed = started.elapsed().as_secs_f64() * 1000.0
         println(f"S2 manifest: generation={latest.generation} lines={count} bytes={len(text)} next_commit_ms={elapsed}")
         written += 1
@@ -625,13 +623,13 @@ pub def test_a_snapshot_reads_its_manifest_once() -> Result[None, str]:
 def prepare_view_admission(root: Path, extra: int) -> Result[None, str]:
     """Publish different values in two requested views and optionally enlarge the immutable inventory."""
     mut group = [
-        put(begin(snapshot(root).map_err((error) => error.message())?), "key", b"home-old"),
-        put(begin(snapshot(root, "peer").map_err((error) => error.message())?), "key", b"peer-old"),
+        put(begin(store_result(snapshot(root))?), "key", b"home-old"),
+        put(begin(store_result(snapshot(root, "peer"))?), "key", b"peer-old"),
     ]
     for entry in range(extra):
-        extra_view = snapshot(root, f"unselected-{entry}").map_err((error) => error.message())?
+        extra_view = store_result(snapshot(root, f"unselected-{entry}"))?
         group.append(put(begin(extra_view), "key", b"unselected"))
-    _ = commit_group(group).map_err((error) => error.message())?
+    _ = store_result(commit_group(group))?
     return Ok(None)
 
 
@@ -640,13 +638,13 @@ def prove_view_admission(root: Path, views: int) -> Result[int, str]:
     mut admission = SnapshotAdmission.for_store(store_path(root))
     observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_finish)))
     before = observed_work.get("store_manifest_read", 0)
-    mut home = admission.open().map_err((error) => error.message())?
-    mut peer = admission.open("peer").map_err((error) => error.message())?
+    mut home = store_result(admission.open())?
+    mut peer = store_result(admission.open("peer"))?
     reads = observed_work.get("store_manifest_read", 0) - before
     observe_work(WorkObserver())
     assert home.generation == peer.generation and home.digest == peer.digest
     path = Path(manifest_path(home.root, home.generation, home.digest).value)
-    size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    size = io_result(io_result(path.stat())?.size())?
     println(f"request admission: {views} views, {reads} manifest opens, {reads * size} manifest bytes")
 
     mut command = proof_command("test_a_snapshot_reads_its_manifest_once")?
@@ -657,8 +655,8 @@ def prove_view_admission(root: Path, views: int) -> Result[int, str]:
     assert text(lookup(peer, "key")) == "peer-old"
     observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_finish)))
     refreshed = observed_work.get("store_manifest_read", 0)
-    latest = admission.open("peer").map_err((error) => error.message())?
-    latest_home = admission.open().map_err((error) => error.message())?
+    latest = store_result(admission.open("peer"))?
+    latest_home = store_result(admission.open())?
     refreshed_reads = observed_work.get("store_manifest_read", 0) - refreshed
     observe_work(WorkObserver())
     assert refreshed_reads == 1, f"opening two views after CURRENT advanced read {refreshed_reads} manifests"
@@ -668,13 +666,13 @@ def prove_view_admission(root: Path, views: int) -> Result[int, str]:
 
     # The collector can now take home's lease lock exclusively, while peer's own guard still protects its pages.
     home.pin = None
-    _ = collect_layouts(root).map_err((error) => error.message())?
+    _ = store_result(collect_layouts(root))?
     match lease(home):
         Ok(_) => return Err("a released view reopened through the retained peer's manifest")
         Err(error) => assert error.kind == "expired", error.message()
     assert text(lookup(peer, "key")) == "peer-old"
     peer.pin = None
-    _ = collect_layouts(root).map_err((error) => error.message())?
+    _ = store_result(collect_layouts(root))?
     assert not path.is_file(), "the last released view kept the old manifest alive"
     println(f"request admission: {views} views, current values advanced and old leases expired independently")
     return Ok(reads)
@@ -682,27 +680,27 @@ def prove_view_admission(root: Path, views: int) -> Result[int, str]:
 
 def publish_peer_replacements(root: Path) -> Result[None, str]:
     """Replace both views in one publication and collect while the parent holds the old leases."""
-    mut home = snapshot(root).map_err((error) => error.message())?
-    mut peer = snapshot(root, "peer").map_err((error) => error.message())?
+    mut home = store_result(snapshot(root))?
+    mut peer = store_result(snapshot(root, "peer"))?
     previous = Path(manifest_path(home.root, home.generation, home.digest).value)
-    old_bytes = previous.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    old_bytes = io_result(io_result(previous.stat())?.size())?
     group = [put(begin(home), "key", b"home-new"), put(begin(peer), "key", b"peer-new")]
     home.pin = None
     peer.pin = None
     observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_finish)))
     before = observed_work.get("store_manifest_read", 0)
-    published = commit_pinned(group, home.view).map_err((error) => error.message())?
+    published = store_result(commit_pinned(group, home.view))?
     reads = observed_work.get("store_manifest_read", 0) - before
     observe_work(WorkObserver())
     selected = published.snapshot
     following = Path(manifest_path(selected.root, selected.generation, selected.digest).value)
-    new_bytes = following.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+    new_bytes = io_result(io_result(following.stat())?.size())?
     assert published.pin is not None
     assert selected.generation > home.generation and text(lookup(selected, "key")) == "home-new"
     # The new manifest is opened once to audit the execution pin before CURRENT is switched.
     manifest_bytes = old_bytes * (reads - 1) + new_bytes
     println(f"publication: {reads} manifest opens, {manifest_bytes} manifest bytes")
-    _ = collect_layouts(root).map_err((error) => error.message())?
+    _ = store_result(collect_layouts(root))?
     assert reads == 2, f"publication opened {reads} manifests for one prior and one new generation"
     return Ok(None)
 
@@ -717,13 +715,11 @@ pub def test_a_found_value_is_a_view_and_only_owned_copies_it() -> Result[None, 
     for size in [1, 65536, 4194304]:
         value = repeated(size)?
         root = scratch.path().joinpath(f"value-{size}")
-        commit(put(begin(snapshot(root).map_err((error) => error.message())?), "value", value)).map_err(
-            (error) => error.message(),
-        )?
-        latest = snapshot(root).map_err((error) => error.message())?
+        store_result(commit(put(begin(store_result(snapshot(root))?), "value", value)))?
+        latest = store_result(snapshot(root))?
         before = read_counts()
         index_copied = copied_index_bytes()
-        found = lookup(latest, "value").map_err((error) => error.message())?
+        found = store_result(lookup(latest, "value"))?
         after = read_counts()
         assert after.copied - before.copied == copied_index_bytes() - index_copied, "a lookup copied the frame key"
         assert after.decoded == before.decoded, "a lookup decoded its value"
@@ -751,8 +747,8 @@ def repeated(size: int) -> Result[bytes, str]:
     mut data = BytesIO(b"v").getvalue()
     while len(data) < size:
         buffer = BytesIO(data)
-        buffer.seek(0, 2).map_err((error) => error.message())?
-        buffer.write_bytes(data).map_err((error) => error.message())?
+        io_result(buffer.seek(0, 2))?
+        io_result(buffer.write_bytes(data))?
         data = buffer.getvalue()
     return Ok(data[:size])
 
@@ -764,13 +760,13 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    home = write_one(root, "shared", "base").map_err((error) => error.message())?
+    home = store_result(write_one(root, "shared", "base"))?
     source = scratch.path().joinpath("native-payload")
-    source.write_bytes(b"shared native bytes").map_err((error) => error.message())?
-    put_payload(root, source).map_err((error) => error.message())?
+    io_result(source.write_bytes(b"shared native bytes"))?
+    store_result(put_payload(root, source))?
     payloads = retained_inventory(root.joinpath("payloads"))?
-    segment_files = count_files(root.joinpath("segments"))
-    pages = count_files(root.joinpath("indexes"))
+    segment_files = count_files(root.joinpath("segments"))?
+    pages = count_files(root.joinpath("indexes"))?
     bytes_before = retained_bytes(root)?
     before_invalid = retained_inventory(root)?
     for invalid in ["", "two words", "line\nbreak"]:
@@ -781,33 +777,33 @@ pub def test_a_forked_view_shares_its_source_and_neither_sees_the_other_s_later_
             invalid_transaction.fork = invalid
             assert error_kind(commit(invalid_transaction)) == "format"
         assert retained_inventory(root)? == before_invalid, "an invalid fork changed the committed store"
-    test_view = fork(home, "test").map_err((error) => error.message())?
+    test_view = store_result(fork(home, "test"))?
     assert test_view.index == home.index
-    assert count_files(root.joinpath("segments")) == segment_files
-    assert count_files(root.joinpath("indexes")) == pages
+    assert count_files(root.joinpath("segments"))? == segment_files
+    assert count_files(root.joinpath("indexes"))? == pages
     assert retained_inventory(root.joinpath("payloads"))? == payloads
     println(
         f"S2 fork: root_delta_bytes={retained_bytes(root)? - bytes_before} new_pages=0 new_segments=0 payload_copies=0",
     )
     assert text(lookup(test_view, "shared")) == "base"
-    in_test = commit(put(begin(test_view), "only-test", b"t")).map_err((error) => error.message())?
-    assert count_files(root.joinpath("indexes")) == pages + 1
+    in_test = store_result(commit(put(begin(test_view), "only-test", b"t")))?
+    assert count_files(root.joinpath("indexes"))? == pages + 1
     assert retained_inventory(root.joinpath("payloads"))? == payloads
     println("S2 first fork write: new_pages=1 new_segments=1 payload_copies=0")
-    in_home = write_one(root, "only-home", "h").map_err((error) => error.message())?
+    in_home = store_result(write_one(root, "only-home", "h"))?
     assert text(lookup(in_test, "only-home")) == "<absent>"
     assert text(lookup(in_home, "only-test")) == "<absent>"
-    assert text(lookup(snapshot(root, "test").map_err((error) => error.message())?, "only-test")) == "t"
+    assert text(lookup(store_result(snapshot(root, "test"))?, "only-test")) == "t"
     match fork(in_home, "test"):
         Ok(_) =>
             assert false, "an existing view was replaced"
         Err(error) =>
             assert error.kind == "conflict", error.message()
-    compacted = compact(root).map_err((error) => error.message())?
-    assert len(segments(compacted).map_err((error) => error.message())?) == 1
-    assert text(lookup(snapshot(root, "test").map_err((error) => error.message())?, "only-test")) == "t"
-    assert text(lookup(snapshot(root, "test").map_err((error) => error.message())?, "only-home")) == "<absent>"
-    assert text(lookup(snapshot(root).map_err((error) => error.message())?, "only-home")) == "h"
+    compacted = store_result(compact(root))?
+    assert len(store_result(segments(compacted))?) == 1
+    assert text(lookup(store_result(snapshot(root, "test"))?, "only-test")) == "t"
+    assert text(lookup(store_result(snapshot(root, "test"))?, "only-home")) == "<absent>"
+    assert text(lookup(store_result(snapshot(root))?, "only-home")) == "h"
     return Ok(None)
 
 
@@ -815,18 +811,18 @@ pub def test_injected_128_bit_locator_collision_resolves_by_full_key() -> Result
     """Equal physical fingerprint accelerators cannot alias distinct full-key frames or their absence witnesses."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    base = snapshot(root).map_err((error) => error.message())?
+    base = store_result(snapshot(root))?
     transaction = put(put(begin(base), "left", b"one"), "right", b"two")
-    original = commit(transaction).map_err((error) => error.message())?
-    segment = root.joinpath("segments").joinpath(f"{segments(original).map_err((error) => error.message())?[0]}.seg")
-    buffer = BytesIO(segment.read_bytes().map_err((error) => error.message())?)
+    original = store_result(commit(transaction))?
+    segment = root.joinpath("segments").joinpath(f"{store_result(segments(original))?[0]}.seg")
+    buffer = BytesIO(read_bytes(segment)?)
     # Inject the same 128-bit accelerator into both segment-directory slots without changing either full-key frame.
     for offset in [16, 104]:
-        buffer.seek(offset, 0).map_err((error) => error.message())?
-        buffer.write_bytes(b"00000000000000000000000000000000").map_err((error) => error.message())?
+        io_result(buffer.seek(offset, 0))?
+        io_result(buffer.write_bytes(b"00000000000000000000000000000000"))?
     contents = buffer.getvalue()
     digest = hexlify(sha256.digest(contents))
-    root.joinpath("segments").joinpath(f"{digest}.seg").write_bytes(contents).map_err((error) => error.message())?
+    io_result(root.joinpath("segments").joinpath(f"{digest}.seg").write_bytes(contents))?
     mut entries: list[Entry] = []
     for entry in index_entries(store_path(root), original.index).map_err((error) => error.detail)?:
         match entry.location:
@@ -863,12 +859,12 @@ def retained_inventory(root: Path, prefix: str = "") -> Result[list[str], str]:
     if not root.is_dir():
         return Ok([])
     mut result: list[str] = []
-    for path in root.iterdir().map_err((error) => error.message())?:
+    for path in io_result(root.iterdir())?:
         name = prefix + path.name()
         if path.is_dir():
             result.extend(retained_inventory(path, name + "/")?)
         else:
-            digest = hexlify(file_digest(path, "sha256").map_err((error) => error.message())?)
+            digest = hexlify(hash_result(file_digest(path, "sha256"))?)
             result.append(f"{name} {digest}")
     return Ok(sorted(result))
 
@@ -878,11 +874,11 @@ def retained_bytes(root: Path) -> Result[int, str]:
     if not root.is_dir():
         return Ok(0)
     mut size = 0
-    for path in root.iterdir().map_err((error) => error.message())?:
+    for path in io_result(root.iterdir())?:
         if path.is_dir():
             size += retained_bytes(path)?
         else:
-            size += path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+            size += io_result(io_result(path.stat())?.size())?
     return Ok(size)
 
 
@@ -897,10 +893,10 @@ def proof_command(test: str) -> Result[Command, str]:
 def crash_child() -> Result[None, str]:
     """Attempt a pinned multi-view request; the selected publication boundary terminates the process."""
     root = Path(get_or("INCAN_STORE_PROOF_ROOT", ""))
-    base = snapshot(root).map_err((error) => error.message())?
+    base = store_result(snapshot(root))?
     transaction = put(put(begin(base), "b", b"two"), "c", b"three")
-    selected = put(begin(snapshot(root, "project").map_err((error) => error.message())?), "selected", b"unit")
-    commit_pinned([transaction, selected], "project").map_err((error) => error.message())?
+    selected = put(begin(store_result(snapshot(root, "project"))?), "selected", b"unit")
+    store_result(commit_pinned([transaction, selected], "project"))?
     return Ok(None)
 
 
@@ -928,15 +924,15 @@ def prove_crash_boundaries(base: Path) -> Result[None, str]:
     ]
     for boundary in boundaries:
         root = base.joinpath(boundary)
-        old = write_one(root, "a", "one").map_err((error) => error.message())?
+        old = store_result(write_one(root, "a", "one"))?
         mut command = proof_command("test_a_commit_interrupted_before_its_switch_leaves_the_last_generation_visible")?
         command.env("INCAN_STORE_PROOF_CHILD", "crash").env("INCAN_STORE_PROOF_ROOT", root.0)
         command.env("INCAN_STORE_CRASH_AFTER", boundary)
         status = command.output().map_err((error) => str(error))?.status
         stopped: i32 = 86
         assert status.code() == Some(stopped), f"boundary {boundary} did not terminate the writer"
-        reopened = snapshot(root).map_err((error) => error.message())?
-        project = snapshot(root, "project").map_err((error) => error.message())?
+        reopened = store_result(snapshot(root))?
+        project = store_result(snapshot(root, "project"))?
         assert text(lookup(reopened, "a")) == "one"
         if reopened.generation == old.generation:
             assert text(lookup(project, "selected")) == "<absent>"
@@ -984,13 +980,13 @@ def prove_first_commit_boundaries(base: Path, boundaries: list[str]) -> Result[N
         assert not root.joinpath("PENDING").is_file(), f"the commit after first-commit {boundary} kept PENDING"
     marked = base.joinpath("first-format-replaced")
     assert stop_first_commit(marked, "format-replaced")?.generation == 0, "FORMAT without CURRENT was selected"
-    assert write_one(marked, "a", "one").map_err((error) => error.message())?.generation == 1
+    assert store_result(write_one(marked, "a", "one"))?.generation == 1
     lost = base.joinpath("first-lost-at-current-replaced")
     stop_first_commit(lost, "current-replaced")?
-    lost.joinpath("CURRENT").unlink().map_err((error) => error.message())?
+    io_result(lost.joinpath("CURRENT").unlink())?
     assert error_kind(snapshot(lost)) == "integrity"
     damaged = base.joinpath("first-current-written")
-    damaged.joinpath("CURRENT").unlink().map_err((error) => error.message())?
+    io_result(damaged.joinpath("CURRENT").unlink())?
     assert error_kind(snapshot(damaged)) == "integrity"
     return Ok(None)
 
@@ -1010,12 +1006,12 @@ def writer_child() -> Result[None, str]:
     role = get_or("INCAN_STORE_PROOF_ROLE", "")
     key = get_or("INCAN_STORE_PROOF_KEY", "")
     transaction = put(
-        begin(snapshot(root).map_err((error) => error.message())?),
+        begin(store_result(snapshot(root))?),
         key,
         role.encode("utf-8"),
         EXPECT_ABSENT,
     )
-    root.joinpath(f"ready-{role}").write_bytes(b"ready").map_err((error) => error.message())?
+    io_result(root.joinpath(f"ready-{role}").write_bytes(b"ready"))?
     await_file(root.joinpath("start"))?
     match commit(transaction):
         Ok(_) => return Ok(None)
@@ -1029,7 +1025,7 @@ def prove_concurrent_writers(base: Path) -> Result[None, str]:
     """Disjoint simultaneous writers both land; rivals to one absent full key produce one commit and one conflict."""
     for scenario in ["disjoint", "conflicting"]:
         root = base.joinpath(scenario)
-        write_one(root, "anchor", "unchanged").map_err((error) => error.message())?
+        store_result(write_one(root, "anchor", "unchanged"))?
         mut left_command = proof_command("test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_refused")?
         mut right_command = proof_command("test_concurrent_disjoint_writes_both_land_and_conflicting_writes_are_refused")?
         left_command.env("INCAN_STORE_PROOF_CHILD", "writer").env("INCAN_STORE_PROOF_ROOT", root.0)
@@ -1043,10 +1039,10 @@ def prove_concurrent_writers(base: Path) -> Result[None, str]:
         mut right = right_command.spawn().map_err((error) => str(error))?
         await_file(root.joinpath("ready-left"))?
         await_file(root.joinpath("ready-right"))?
-        root.joinpath("start").write_bytes(b"start").map_err((error) => error.message())?
+        io_result(root.joinpath("start").write_bytes(b"start"))?
         left_status = left.wait().map_err((error) => str(error))?
         right_status = right.wait().map_err((error) => str(error))?
-        seen = snapshot(root).map_err((error) => error.message())?
+        seen = store_result(snapshot(root))?
         if scenario == "disjoint":
             assert left_status.success() and right_status.success()
             assert text(lookup(seen, "left")) == "left" and text(lookup(seen, "right")) == "right"
@@ -1063,9 +1059,9 @@ def prove_concurrent_writers(base: Path) -> Result[None, str]:
 def prove_snapshot_collection(root: Path) -> Result[None, str]:
     """Lazy old reads survive collection; a released historical descriptor cannot be registered again."""
     expired = pinned_collection(root)?
-    reclaimed = collect_layouts(root).map_err((error) => error.message())?
+    reclaimed = store_result(collect_layouts(root))?
     assert reclaimed.files > 0 and reclaimed.bytes > 0
-    assert text(lookup(snapshot(root).map_err((error) => error.message())?, "value")) == "replacement-19"
+    assert text(lookup(store_result(snapshot(root))?, "value")) == "replacement-19"
     match lease(expired):
         Ok(_) => return Err("an expired snapshot registered after collection")
         Err(error) =>
@@ -1085,31 +1081,31 @@ def prove_snapshot_collection(root: Path) -> Result[None, str]:
 
 def prove_expired_repair_preserves_current(root: Path) -> Result[None, str]:
     """A peer can retain an old manifest without authorizing another expired view to replace CURRENT."""
-    first = write_one(root, "value", "shared").map_err((error) => error.message())?
-    peer = fork(first, "peer").map_err((error) => error.message())?
-    mut expired = snapshot(root).map_err((error) => error.message())?
-    write_one(root, "value", "different").map_err((error) => error.message())?
-    write_one(root, "value", "shared").map_err((error) => error.message())?
+    first = store_result(write_one(root, "value", "shared"))?
+    peer = store_result(fork(first, "peer"))?
+    mut expired = store_result(snapshot(root))?
+    store_result(write_one(root, "value", "different"))?
+    store_result(write_one(root, "value", "shared"))?
     expired.pin = None
-    collect_layouts(root).map_err((error) => error.message())?
+    store_result(collect_layouts(root))?
     pointer = root.joinpath("CURRENT")
-    before = pointer.read_text("utf-8", "strict").map_err((error) => error.message())?
+    before = io_result(pointer.read_text("utf-8", "strict"))?
     match repair_current(expired):
         Ok(_) => return Err("repair accepted an expired view through its peer's manifest")
         Err(error) =>
             assert error.kind == "expired", error.message()
-    assert pointer.read_text("utf-8", "strict").map_err((error) => error.message())? == before
+    assert io_result(pointer.read_text("utf-8", "strict"))? == before
     assert text(lookup(peer, "value")) == "shared"
-    assert text(lookup(snapshot(root).map_err((error) => error.message())?, "value")) == "shared"
+    assert text(lookup(store_result(snapshot(root))?, "value")) == "shared"
     return Ok(None)
 
 
 def pinned_collection(root: Path) -> Result[Snapshot, str]:
     """Keep an unopened old value live across twenty superseding generations and a maintenance collection."""
-    mut old = write_one(root, "value", "old").map_err((error) => error.message())?
+    mut old = store_result(write_one(root, "value", "old"))?
     for turn in range(20):
-        write_one(root, "value", f"replacement-{turn}").map_err((error) => error.message())?
-    reclaimed = collect_layouts(root).map_err((error) => error.message())?
+        store_result(write_one(root, "value", f"replacement-{turn}"))?
+    reclaimed = store_result(collect_layouts(root))?
     assert reclaimed.files > 0 and reclaimed.bytes > 0
     assert text(lookup(old, "value")) == "old", "collection removed a live snapshot's lazy frame"
     println(
@@ -1137,7 +1133,7 @@ def observed_finish(operation: Operation, key: str, clock: Option[Clock], bytes:
 def verify_work_observer(root: Path) -> Result[None, str]:
     """A caller sees all seven work spans, and removing it disables further callbacks."""
     observe_work(WorkObserver(start=Some(observed_start), finish=Some(observed_finish)))
-    _ = write_one(root, "key", "value").map_err((error) => error.message())?
+    _ = store_result(write_one(root, "key", "value"))?
     for operation in [
         "store_lock",
         "store_file_sync",
@@ -1150,7 +1146,7 @@ def verify_work_observer(root: Path) -> Result[None, str]:
         assert observed_work.get(operation, 0) > 0, f"missing store observation: {operation}"
     calls = observed_work.get("store_lock", 0)
     observe_work(WorkObserver())
-    _ = write_one(root, "key", "next").map_err((error) => error.message())?
+    _ = store_result(write_one(root, "key", "next"))?
     assert observed_work.get("store_lock", 0) == calls, "disabled observer still received work"
     return Ok(None)
 
@@ -1163,20 +1159,20 @@ pub def test_publishing_a_view_compares_the_revision_it_read() -> Result[None, s
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("store")
-    home = write_one(root, "shared", "base").map_err((error) => error.message())?
-    _ = fork(home, "project").map_err((error) => error.message())?
-    read = snapshot(root, "project").map_err((error) => error.message())?
-    first = commit(put(begin_compared(read), "head", b"one")).map_err((error) => error.message())?
+    home = store_result(write_one(root, "shared", "base"))?
+    _ = store_result(fork(home, "project"))?
+    read = store_result(snapshot(root, "project"))?
+    first = store_result(commit(put(begin_compared(read), "head", b"one")))?
     assert text(lookup(first, "head")) == "one"
     assert error_kind(commit(put(begin_compared(read), "head", b"two"))) == "conflict", "a stale revision published"
     already = commit(put(begin_compared(read), "head", b"one"))
     assert error_kind(already) == "ok", "an already published write was refused"
     strict = commit_strict(put(begin_compared(read), "head", b"one"))
     assert error_kind(strict) == "conflict", "a strict transaction accepted a stale base with equal bytes"
-    fresh = snapshot(root, "project").map_err((error) => error.message())?
+    fresh = store_result(snapshot(root, "project"))?
     fresh_write = put(begin_compared(fresh), "head", b"two")
-    second = commit_strict(fresh_write).map_err((error) => error.message())?
+    second = store_result(commit_strict(fresh_write))?
     assert text(lookup(second, "head")) == "two"
-    assert text(lookup(snapshot(root).map_err((error) => error.message())?, "head")) == "<absent>"
+    assert text(lookup(store_result(snapshot(root))?, "head")) == "<absent>"
     assert text(lookup(second, "shared")) == "base"
     return Ok(None)

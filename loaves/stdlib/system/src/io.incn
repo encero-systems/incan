@@ -71,12 +71,10 @@ pub model ReaderChunks[R with BinaryReader] with FallibleIterator[bytes, IoError
                 detail="chunk_size must be greater than zero",
                 operation="read_chunks",
             ))
-        match self.reader.read_bytes(self.chunk_size):
-            Ok(chunk) =>
-                if len(chunk) == 0:
-                    return Ok(None)
-                return Ok(Some(chunk))
-            Err(error) => return Err(error)
+        chunk = self.reader.read_bytes(self.chunk_size)?
+        if len(chunk) == 0:
+            return Ok(None)
+        return Ok(Some(chunk))
 
 pub trait BinaryWrite[T]:
     """
@@ -408,87 +406,113 @@ pub class _BytesIO with (
 
     # --- Internal byte helpers used by delimiter reads/skips ---
     def _read_u8(self) -> Result[u8, IoError]:
+        """Consume one delimiter-stream byte and report unexpected end of input."""
         return _read_u8_value(self, "read")
 
     def _write_u8(self, value: u8) -> Result[None, IoError]:
+        """Append the scanned byte to the delimiter result stream."""
         return _write_u8_value(self, value, "write")
 
     # --- One-byte numeric overloads: endianness is intentionally ignored ---
     def read(self, _endian: Endian) -> Result[u8, IoError]:
+        """Read an unsigned byte in one byte, independent of byte order from the current cursor."""
         return _read_u8_value(self, "read")
 
     def read(self, _endian: Endian) -> Result[i8, IoError]:
+        """Read a signed byte in one byte, independent of byte order from the current cursor."""
         return _read_i8_value(self, "read")
 
     def write(self, value: u8, _endian: Endian) -> Result[None, IoError]:
+        """Write an unsigned byte in one byte, independent of byte order at the current cursor."""
         return _write_u8_value(self, value, "write")
 
     def write(self, value: i8, _endian: Endian) -> Result[None, IoError]:
+        """Write a signed byte in one byte, independent of byte order at the current cursor."""
         return _write_i8_value(self, value, "write")
 
     # --- 16-bit integer overloads ---
     def read(self, endian: Endian) -> Result[u16, IoError]:
+        """Read an unsigned 16-bit integer in the requested byte order from the current cursor."""
         return _read_u16_value(self, endian, "read")
 
     def write(self, value: u16, endian: Endian) -> Result[None, IoError]:
+        """Write an unsigned 16-bit integer in the requested byte order at the current cursor."""
         return _write_u16_value(self, value, endian, "write")
 
     def read(self, endian: Endian) -> Result[i16, IoError]:
+        """Read a signed 16-bit integer in the requested byte order from the current cursor."""
         return _read_i16_value(self, endian, "read")
 
     def write(self, value: i16, endian: Endian) -> Result[None, IoError]:
+        """Write a signed 16-bit integer in the requested byte order at the current cursor."""
         return _write_i16_value(self, value, endian, "write")
 
     # --- 32-bit integer overloads ---
     def read(self, endian: Endian) -> Result[u32, IoError]:
+        """Read an unsigned 32-bit integer in the requested byte order from the current cursor."""
         return _read_u32_value(self, endian, "read")
 
     def write(self, value: u32, endian: Endian) -> Result[None, IoError]:
+        """Write an unsigned 32-bit integer in the requested byte order at the current cursor."""
         return _write_u32_value(self, value, endian, "write")
 
     def read(self, endian: Endian) -> Result[i32, IoError]:
+        """Read a signed 32-bit integer in the requested byte order from the current cursor."""
         return _read_i32_value(self, endian, "read")
 
     def write(self, value: i32, endian: Endian) -> Result[None, IoError]:
+        """Write a signed 32-bit integer in the requested byte order at the current cursor."""
         return _write_i32_value(self, value, endian, "write")
 
     # --- 64-bit integer overloads ---
     def read(self, endian: Endian) -> Result[u64, IoError]:
+        """Read an unsigned 64-bit integer in the requested byte order from the current cursor."""
         return _read_u64_value(self, endian, "read")
 
     def write(self, value: u64, endian: Endian) -> Result[None, IoError]:
+        """Write an unsigned 64-bit integer in the requested byte order at the current cursor."""
         return _write_u64_value(self, value, endian, "write")
 
     def read(self, endian: Endian) -> Result[i64, IoError]:
+        """Read a signed 64-bit integer in the requested byte order from the current cursor."""
         return _read_i64_value(self, endian, "read")
 
     def write(self, value: i64, endian: Endian) -> Result[None, IoError]:
+        """Write a signed 64-bit integer in the requested byte order at the current cursor."""
         return _write_i64_value(self, value, endian, "write")
 
     # --- 128-bit integer overloads ---
     def read(self, endian: Endian) -> Result[u128, IoError]:
+        """Read an unsigned 128-bit integer in the requested byte order from the current cursor."""
         return _read_u128_value(self, endian, "read")
 
     def write(self, value: u128, endian: Endian) -> Result[None, IoError]:
+        """Write an unsigned 128-bit integer in the requested byte order at the current cursor."""
         return _write_u128_value(self, value, endian, "write")
 
     def read(self, endian: Endian) -> Result[i128, IoError]:
+        """Read a signed 128-bit integer in the requested byte order from the current cursor."""
         return _read_i128_value(self, endian, "read")
 
     def write(self, value: i128, endian: Endian) -> Result[None, IoError]:
+        """Write a signed 128-bit integer in the requested byte order at the current cursor."""
         return _write_i128_value(self, value, endian, "write")
 
     # --- Floating-point overloads ---
     def read(self, endian: Endian) -> Result[f32, IoError]:
+        """Read a 32-bit floating-point value in the requested byte order from the current cursor."""
         return _read_f32_value(self, endian, "read")
 
     def write(self, value: f32, endian: Endian) -> Result[None, IoError]:
+        """Write a 32-bit floating-point value in the requested byte order at the current cursor."""
         return _write_f32_value(self, value, endian, "write")
 
     def read(self, endian: Endian) -> Result[f64, IoError]:
+        """Read a 64-bit floating-point value in the requested byte order from the current cursor."""
         return _read_f64_value(self, endian, "read")
 
     def write(self, value: f64, endian: Endian) -> Result[None, IoError]:
+        """Write a 64-bit floating-point value in the requested byte order at the current cursor."""
         return _write_f64_value(self, value, endian, "write")
 
 
@@ -533,6 +557,7 @@ def _finish_numeric_write(stream: _BytesIO, cursor: Cursor[bytes]) -> Result[Non
 
 # --- Numeric byteorder helpers used by the overloaded BinaryRead/BinaryWrite surface ---
 def _read_u8_value(stream: _BytesIO, operation: str) -> Result[u8, IoError]:
+    """Read exactly one byte before decoding an unsigned byte."""
     mut cursor = Cursor.new(stream.read_exact(1)?)
     match cursor.read_u8():
         Ok(value) => return Ok(value)
@@ -540,6 +565,7 @@ def _read_u8_value(stream: _BytesIO, operation: str) -> Result[u8, IoError]:
 
 
 def _read_i8_value(stream: _BytesIO, operation: str) -> Result[i8, IoError]:
+    """Read exactly one byte before decoding a signed byte."""
     mut cursor = Cursor.new(stream.read_exact(1)?)
     match cursor.read_i8():
         Ok(value) => return Ok(value)
@@ -547,6 +573,7 @@ def _read_i8_value(stream: _BytesIO, operation: str) -> Result[i8, IoError]:
 
 
 def _write_u8_value(stream: _BytesIO, value: u8, operation: str) -> Result[None, IoError]:
+    """Encode an unsigned byte into one byte before writing to the stream."""
     mut cursor = Cursor.new(_zeros(1))
     match cursor.write_u8(value):
         Ok(_) => return _finish_numeric_write(stream, cursor)
@@ -554,6 +581,7 @@ def _write_u8_value(stream: _BytesIO, value: u8, operation: str) -> Result[None,
 
 
 def _write_i8_value(stream: _BytesIO, value: i8, operation: str) -> Result[None, IoError]:
+    """Encode a signed byte into one byte before writing to the stream."""
     mut cursor = Cursor.new(_zeros(1))
     match cursor.write_i8(value):
         Ok(_) => return _finish_numeric_write(stream, cursor)
@@ -561,6 +589,7 @@ def _write_i8_value(stream: _BytesIO, value: i8, operation: str) -> Result[None,
 
 
 def _read_u16_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[u16, IoError]:
+    """Read exactly 2 bytes before decoding an unsigned 16-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(2)?)
     if endian == Endian.Little:
         match cursor.read_u16[LittleEndian]():
@@ -572,6 +601,7 @@ def _read_u16_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _read_i16_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[i16, IoError]:
+    """Read exactly 2 bytes before decoding a signed 16-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(2)?)
     if endian == Endian.Little:
         match cursor.read_i16[LittleEndian]():
@@ -583,6 +613,7 @@ def _read_i16_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _write_u16_value(stream: _BytesIO, value: u16, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode an unsigned 16-bit integer into 2 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(2))
     if endian == Endian.Little:
         match cursor.write_u16[LittleEndian](value):
@@ -594,6 +625,7 @@ def _write_u16_value(stream: _BytesIO, value: u16, endian: Endian, operation: st
 
 
 def _write_i16_value(stream: _BytesIO, value: i16, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a signed 16-bit integer into 2 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(2))
     if endian == Endian.Little:
         match cursor.write_i16[LittleEndian](value):
@@ -605,6 +637,7 @@ def _write_i16_value(stream: _BytesIO, value: i16, endian: Endian, operation: st
 
 
 def _read_u32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[u32, IoError]:
+    """Read exactly 4 bytes before decoding an unsigned 32-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(4)?)
     if endian == Endian.Little:
         match cursor.read_u32[LittleEndian]():
@@ -616,6 +649,7 @@ def _read_u32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _read_i32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[i32, IoError]:
+    """Read exactly 4 bytes before decoding a signed 32-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(4)?)
     if endian == Endian.Little:
         match cursor.read_i32[LittleEndian]():
@@ -627,6 +661,7 @@ def _read_i32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _write_u32_value(stream: _BytesIO, value: u32, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode an unsigned 32-bit integer into 4 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(4))
     if endian == Endian.Little:
         match cursor.write_u32[LittleEndian](value):
@@ -638,6 +673,7 @@ def _write_u32_value(stream: _BytesIO, value: u32, endian: Endian, operation: st
 
 
 def _write_i32_value(stream: _BytesIO, value: i32, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a signed 32-bit integer into 4 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(4))
     if endian == Endian.Little:
         match cursor.write_i32[LittleEndian](value):
@@ -649,6 +685,7 @@ def _write_i32_value(stream: _BytesIO, value: i32, endian: Endian, operation: st
 
 
 def _read_u64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[u64, IoError]:
+    """Read exactly 8 bytes before decoding an unsigned 64-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(8)?)
     if endian == Endian.Little:
         match cursor.read_u64[LittleEndian]():
@@ -660,6 +697,7 @@ def _read_u64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _read_i64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[i64, IoError]:
+    """Read exactly 8 bytes before decoding a signed 64-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(8)?)
     if endian == Endian.Little:
         match cursor.read_i64[LittleEndian]():
@@ -671,6 +709,7 @@ def _read_i64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _write_u64_value(stream: _BytesIO, value: u64, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode an unsigned 64-bit integer into 8 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(8))
     if endian == Endian.Little:
         match cursor.write_u64[LittleEndian](value):
@@ -682,6 +721,7 @@ def _write_u64_value(stream: _BytesIO, value: u64, endian: Endian, operation: st
 
 
 def _write_i64_value(stream: _BytesIO, value: i64, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a signed 64-bit integer into 8 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(8))
     if endian == Endian.Little:
         match cursor.write_i64[LittleEndian](value):
@@ -693,6 +733,7 @@ def _write_i64_value(stream: _BytesIO, value: i64, endian: Endian, operation: st
 
 
 def _read_u128_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[u128, IoError]:
+    """Read exactly 16 bytes before decoding an unsigned 128-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(16)?)
     if endian == Endian.Little:
         match cursor.read_u128[LittleEndian]():
@@ -704,6 +745,7 @@ def _read_u128_value(stream: _BytesIO, endian: Endian, operation: str) -> Result
 
 
 def _read_i128_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[i128, IoError]:
+    """Read exactly 16 bytes before decoding a signed 128-bit integer."""
     mut cursor = Cursor.new(stream.read_exact(16)?)
     if endian == Endian.Little:
         match cursor.read_i128[LittleEndian]():
@@ -715,6 +757,7 @@ def _read_i128_value(stream: _BytesIO, endian: Endian, operation: str) -> Result
 
 
 def _write_u128_value(stream: _BytesIO, value: u128, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode an unsigned 128-bit integer into 16 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(16))
     if endian == Endian.Little:
         match cursor.write_u128[LittleEndian](value):
@@ -726,6 +769,7 @@ def _write_u128_value(stream: _BytesIO, value: u128, endian: Endian, operation: 
 
 
 def _write_i128_value(stream: _BytesIO, value: i128, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a signed 128-bit integer into 16 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(16))
     if endian == Endian.Little:
         match cursor.write_i128[LittleEndian](value):
@@ -737,6 +781,7 @@ def _write_i128_value(stream: _BytesIO, value: i128, endian: Endian, operation: 
 
 
 def _read_f32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[f32, IoError]:
+    """Read exactly 4 bytes before decoding a 32-bit floating-point value."""
     mut cursor = Cursor.new(stream.read_exact(4)?)
     if endian == Endian.Little:
         match cursor.read_f32[LittleEndian]():
@@ -748,6 +793,7 @@ def _read_f32_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _read_f64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[f64, IoError]:
+    """Read exactly 8 bytes before decoding a 64-bit floating-point value."""
     mut cursor = Cursor.new(stream.read_exact(8)?)
     if endian == Endian.Little:
         match cursor.read_f64[LittleEndian]():
@@ -759,6 +805,7 @@ def _read_f64_value(stream: _BytesIO, endian: Endian, operation: str) -> Result[
 
 
 def _write_f32_value(stream: _BytesIO, value: f32, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a 32-bit floating-point value into 4 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(4))
     if endian == Endian.Little:
         match cursor.write_f32[LittleEndian](value):
@@ -770,6 +817,7 @@ def _write_f32_value(stream: _BytesIO, value: f32, endian: Endian, operation: st
 
 
 def _write_f64_value(stream: _BytesIO, value: f64, endian: Endian, operation: str) -> Result[None, IoError]:
+    """Encode a 64-bit floating-point value into 8 bytes before writing to the stream."""
     mut cursor = Cursor.new(_zeros(8))
     if endian == Endian.Little:
         match cursor.write_f64[LittleEndian](value):

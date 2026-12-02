@@ -385,6 +385,7 @@ pub model DateTimeInterval:
 
 
 pub def _timedelta_from_nanos(nanos: int) -> TimeDelta:
+    """Normalize a signed nanosecond count into days, seconds and subsecond nanoseconds."""
     days = nanos // _NANOS_PER_DAY
     rem = nanos % _NANOS_PER_DAY
     seconds = rem // _NANOS_PER_SECOND
@@ -393,4 +394,5 @@ pub def _timedelta_from_nanos(nanos: int) -> TimeDelta:
 
 
 def _year_month_from_months(months: int) -> YearMonthInterval:
+    """Split a signed month count into whole years and a remainder of zero through eleven months."""
     return YearMonthInterval(years=months // _MONTHS_PER_YEAR, months=months % _MONTHS_PER_YEAR)

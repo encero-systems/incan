@@ -1,6 +1,6 @@
 //! Keyword registrations, activations, specs and placements.
 
-use super::*;
+use super::{Deserialize, KeywordSurfaceKind, Serialize};
 
 /// A group of keywords that share one activation rule.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]

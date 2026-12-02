@@ -1,6 +1,10 @@
 //! Call lowering entry points and named, intrinsic, local-callable and declared calls, and display arguments.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BoundNamedCall, BuiltinFnId, CallLoweringSite, CollectionTypeId,
+    DeclaredSlot, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind,
+    SemanticSourceTargetKind, ast, bir, fixed_elements, hir_span, legacy_enumerate_argument, result_type_parts,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower a call to a locally held callable value, a nominal construction, or a direct named function.

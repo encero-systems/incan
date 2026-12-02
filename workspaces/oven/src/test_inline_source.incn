@@ -2,6 +2,7 @@
 
 from inline_source import inline, inline_arguments
 from std.fs import Path
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_inline_code_becomes_a_direct_source_module() -> Result[None, str]:
@@ -14,14 +15,14 @@ pub def test_inline_code_becomes_a_direct_source_module() -> Result[None, str]:
     assert replaced[2:] == ["--profile", "release", "--argv0", "tool"]
     source = Path(replaced[1])
     assert source.name() == "main.incn"
-    assert source.read_text("utf-8", "strict").map_err((error) => error.message())? == code + "\n"
+    assert io_result(source.read_text("utf-8", "strict"))? == code + "\n"
     assert inline_arguments(["--command", code], "incan")?[1] == replaced[1]
     assert inline_arguments([f"--command={code}"], "incan")?[1] == replaced[1]
     assert inline_arguments(["src/main.incn", "--locked"], "incan")? == ["src/main.incn", "--locked"]
     # Code that defines no `main` runs with one that does nothing, as 0.5.1 runs it.
     bare = Path(inline_arguments(["-c", "\"\"\"inline\"\"\""], "incan")?[1])
     expected = "\"\"\"inline\"\"\"\n\n\ndef main() -> None:\n    pass\n"
-    assert bare.read_text("utf-8", "strict").map_err((error) => error.message())? == expected
+    assert io_result(bare.read_text("utf-8", "strict"))? == expected
     return Ok(None)
 
 

@@ -19,6 +19,7 @@ from observation import file_digest, file_metadata
 from publication import publish_binary
 from scratch import scratch_directory
 from unit import UnitDescription
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Result[None, str]:
@@ -29,8 +30,8 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     scratch = scratch_directory()?
     root = scratch.path().joinpath("project")
     source = root.joinpath("src").joinpath("main.incn")
-    source.parent().mkdir(true, true).map_err((error) => error.message())?
-    source.write_text("def main() -> int:\n    return 1\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(source.parent().mkdir(true, true))?
+    io_result(source.write_text("def main() -> int:\n    return 1\n", "utf-8", "strict", None))?
     unit = UnitDescription(
         source=source.0, project_root=root.0, source_root=source.parent().0, package="app", version="0.1.0",
         profile="debug", declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[],
@@ -57,7 +58,7 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
             fallbacks=[],
         ),
     )?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output, "compiler-a")?
     generation = compiler_generation_record("app", "compiler-a").key
     inputs = captured(source)?
@@ -81,7 +82,7 @@ def captured(path: Path) -> Result[list[CapturedInput], str]:
 
 def write_output(output: Path, outputs: CompiledBodyOutputs) -> Result[None, str]:
     """Write one independently bounded Crumb row per sidecar page, as the native compiler does."""
-    output.mkdir(true, true).map_err((error) => error.message())?
+    io_result(output.mkdir(true, true))?
     rows = encode_compiled_body_rows(outputs).map_err((error) => f"{error:?}")?
     for index in range(len(rows)):
         publish_binary(output.joinpath(str(index) + ".crumb"), rows[index])?

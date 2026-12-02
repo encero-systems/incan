@@ -10,6 +10,7 @@ use crate::records::codec::{
 use crate::records::function::encode_product;
 use crate::types::{ListLeaf, PlanType, source_span};
 use crate::wire::read_wire;
+use incan_lang::lang::derives::{self, DeriveId};
 
 /// Concrete collection fields and typed enum witnesses survive the exact complete-plan loss check.
 #[test]
@@ -27,7 +28,7 @@ fn complete_plan_round_trip() -> Result<(), String> {
             span: span.clone(),
         }],
         vec![true],
-        vec!["Clone".to_owned()],
+        vec![derives::as_str(DeriveId::Clone).to_owned()],
         span.clone(),
     );
     model.source_name = "SDKRecord".to_owned();
@@ -105,7 +106,7 @@ fn whole_plan_keeps_keyed_product_bytes() -> Result<(), String> {
 fn a_decoded_list_holds_exactly_its_items() -> Result<(), String> {
     use crate::wire::{Wire, read_list};
     for count in [0_usize, 1, 5, 17, 1000] {
-        let list = Wire::List((0..count).map(|value| Wire::Signed(value as i128)).collect());
+        let list = Wire::List((0_i128..).take(count).map(Wire::Signed).collect());
         let read = read_list(&list, |item| match item {
             Wire::Signed(value) => Ok(*value),
             _ => Err("not a signed value".to_owned()),

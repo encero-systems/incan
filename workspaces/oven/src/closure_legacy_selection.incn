@@ -1,0 +1,42 @@
+"""Use the admitted installed Unit to recover omitted format-1 legacy feature demands."""
+
+from std.fs import Path
+from lock_format import LockFeatures, LockLoaf
+from registry_units import RegistryUnit, RegistryUnits, sole_library
+from unit_publication import publication
+
+
+pub def legacy_demand(
+    entry: LockLoaf, demand: LockFeatures, target: str, installed: RegistryUnits,
+) -> Result[list[str], str]:
+    """Recover requests only when the installed typed record independently binds the complete selection."""
+    if entry.origin != "toolchain" or entry.registry != "loaves.pub":
+        return Ok(sorted(demand.requested))
+    label = f"{entry.name} {entry.version}"
+    if demand.target != target or (demand.domain, entry.entry) not in installed.installation_bindings:
+        return Err(f"{label}: legacy lock has no installed producer selection for {demand.target} {demand.domain}")
+    actual = installed_selection(installed, demand.domain, entry.entry).map_err((error) => f"{label}: {error}")?
+    if (
+        actual.loaf != entry.name or actual.version != entry.version or actual.profile not in ["debug", "release"]
+        or sorted(actual.features) != sorted(demand.enabled)
+    ):
+        return Err(f"{label}: legacy lock features do not match the admitted producer entry")
+    for feature in demand.requested:
+        if feature not in actual.features:
+            return Err(f"{label}: legacy lock requests a feature outside the admitted producer entry")
+    return Ok(sorted(actual.features))
+
+
+pub def installed_selection(installed: RegistryUnits, domain: str, entry: str) -> Result[RegistryUnit, str]:
+    """Require the selected typed entry and its physically admitted library producer."""
+    if entry == "" or (domain, entry) not in installed.installation_bindings:
+        return Err(f"no installed producer selection for {domain} {entry}")
+    matches = [unit for unit in installed.units if unit.entry == entry and unit.domain == domain]
+    if len(matches) != 1:
+        return Err(f"no unique installed producer entry for {domain} {entry}")
+    unit = matches[0]
+    artifact = Path(sole_library(unit)?)
+    identity, payload = publication(artifact)?
+    if identity != entry or payload == "":
+        return Err(f"{artifact.0}: selected library does not hold its admitted producer entry payload")
+    return Ok(unit)

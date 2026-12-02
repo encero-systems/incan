@@ -44,7 +44,7 @@ impl TypeChecker {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, BTreeMap, CanonicalSymbolId, TypeChecker};
     use crate::ast::{Program, Span};
     use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo};
     use crate::typechecker::{PublicLibraryTypeIdentity, TypeAliasTarget};

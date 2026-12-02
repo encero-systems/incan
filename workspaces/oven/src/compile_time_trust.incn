@@ -10,6 +10,7 @@ from source_loaf import read_source_loaf
 from trust_policy import coverage, load
 from toolchain import installation, toolchain_directory
 from registry_units import RegistryUnit, RegistryUnits
+from error_text import intake_result
 
 
 pub const MISSING_TRUST_CODE: str = "INCAN-T0134"
@@ -79,7 +80,7 @@ pub def decide(
     mut selected: list[MissingTrust] = []
     for facet in facets:
         declared = rust_facet(facet.project, false, reader)?
-        project = read_project(Path(facet.project), reader).map_err((error) => error.message())?
+        project = intake_result(read_project(Path(facet.project), reader))?
         if declared.kind != "proc-macro" and project.intent.vocab_entry == None:
             continue
         loaf = project.intent.name

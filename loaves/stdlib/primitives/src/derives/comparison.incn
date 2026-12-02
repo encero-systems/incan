@@ -42,6 +42,7 @@ pub trait Eq:
     def __eq__(self, other: Self) -> bool: ...
     
     def __ne__(self, other: Self) -> bool:
+        """Negate the type's equality comparison to implement inequality."""
         return not self.__eq__(other)
 
 
@@ -82,12 +83,15 @@ pub trait Ord with Eq:
     def __lt__(self, other: Self) -> bool: ...
     
     def __le__(self, other: Self) -> bool:
+        """Check strict ordering first and consult equality when needed."""
         return self.__lt__(other) or self.__eq__(other)
     
     def __gt__(self, other: Self) -> bool:
+        """Compare in reverse order using the type's strict less-than operation."""
         return other.__lt__(self)
     
     def __ge__(self, other: Self) -> bool:
+        """Check reverse strict ordering first and consult equality when needed."""
         return other.__lt__(self) or self.__eq__(other)
 
 

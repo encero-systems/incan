@@ -1,6 +1,6 @@
 //! Field and alias errors (RFC 021).
 
-use super::*;
+use super::{CompileError, Span};
 
 // -- Fields & aliases (RFC 021) ----------------------------------------------
 

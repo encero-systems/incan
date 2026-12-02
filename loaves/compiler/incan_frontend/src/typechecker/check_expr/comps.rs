@@ -3,9 +3,9 @@
 //! This module implements comprehensions, generator expressions, and closure expressions, introducing local bindings
 //! and type-checking the generated element/value expressions in a nested scope.
 
-use crate::ast::*;
+use crate::ast::{ComprehensionClause, DictComp, Expr, GeneratorExpr, ListComp, Param, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
-use crate::symbols::*;
+use crate::symbols::{CallableParam, ResolvedType, ScopeKind, Symbol, SymbolKind, VariableInfo};
 use crate::typechecker::helpers::{dict_ty, generator_ty, list_ty};
 
 use super::TypeChecker;

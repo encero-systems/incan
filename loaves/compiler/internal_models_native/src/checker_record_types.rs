@@ -1,6 +1,7 @@
 //! Validate canonical checker-record source types independently of native object layouts.
 
 use crate::checker_record_models::CodecFault;
+use crate::record_lengths::record_length;
 use CodecFault::Malformed;
 
 /// Accept only a bounded unsigned canonical decimal spelling, including the one-byte zero.
@@ -74,7 +75,7 @@ pub fn checked_type_end(values: &[String], offset: usize, depth: i64) -> Result<
             }
             let count = canonical_decimal(&values[end])?;
             end += 1;
-            if count > (values.len() - end) as i64 {
+            if count > record_length(values.len() - end) {
                 return Err(Malformed);
             }
             for _ in 0..count {
@@ -92,7 +93,7 @@ pub fn parameters_end(values: &[String], offset: usize, depth: i64) -> Result<us
         return Err(Malformed);
     }
     let count = canonical_decimal(&values[offset])?;
-    if count > values.len() as i64 {
+    if count > record_length(values.len()) {
         return Err(Malformed);
     }
     let mut end = offset + 1;

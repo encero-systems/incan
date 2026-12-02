@@ -1,0 +1,465 @@
+//! Read-only list inputs lent as native slices.
+//!
+//! A declared callable's immutable `list[T]` parameter is lent as the slice `&[T]`, the most efficient shared form:
+//! a caller lends a slice of the list it holds, and a native caller needs no vector to call it. Reads that have a
+//! slice route read the view in place: length, indexing, iteration, membership, `count` and `index`, equality, `join`
+//! and lending it on to another slice input. An owned use copies the view into a fresh vector at that operation, as an
+//! owned use of a lent vector copied it before. Any other list construct reads an owned copy taken at that construct
+//! ([`slice_snapshot`]). Callable values keep their vector inputs; a function item reaches one through a forwarder
+//! that lends each vector's slice view ([`vector_input_item`]).
+
+use incan_lang::lang::surface::list_methods::ListMethodId;
+use incan_mir_plan_native::{
+    Callee, CalleeKind, ExternalFunction, Function, ListLeaf, Local, Operand, Parameter, Place, PlanType, Projection,
+    RvalueKind, SourceSpan, TerminatorKind, UnaryOp, Unwind, assign, block, place,
+};
+use incan_semantics_core::IncanInputAccess;
+use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, Place as SourcePlace};
+
+use crate::call_arguments::call_argument_operand;
+use crate::calls::instantiated_external_call;
+use crate::checked_values::scalar_place;
+use crate::frame::{Builder, place_type, read_place, temporary, value_type};
+use crate::function_items::function_item_callee;
+use crate::layout_types::{collection_leaf, shared_receiver_type};
+use crate::list_methods::call_destination;
+use crate::list_values::list_borrow;
+use crate::lists::{list_element, list_shape, require_list_shape};
+use crate::operand_borrows::list_slice_view;
+use crate::plan_indices::plan_index;
+
+/// The element carrier of a shared native slice view, when `ty` is one.
+pub fn slice_element(ty: &PlanType) -> Option<PlanType> {
+    match ty {
+        PlanType::SliceRef(elements) => match elements.as_slice() {
+            [element] => Some(element.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The frame slot of an immutable list input: the slice view of the list its caller lends, in place of a reference to
+/// the caller's vector. Byte strings keep their vector reference, whose byte operations read a vector.
+pub fn read_only_list_slot(stored: PlanType) -> PlanType {
+    match stored {
+        PlanType::ListRef(leaf, depth) if !(leaf == ListLeaf::U8 && depth == 1) => {
+            PlanType::SliceRef(vec![list_element(&leaf, depth)])
+        }
+        other => other,
+    }
+}
+
+/// The owned list a slice view's elements belong to, the inverse of `list_element`.
+pub fn slice_list_type(element: &PlanType) -> Result<PlanType, String> {
+    let list = match element {
+        PlanType::List(leaf, depth) => PlanType::List(leaf.clone(), depth + 1),
+        other => PlanType::List(collection_leaf(other)?, 1),
+    };
+    match list_shape(&list) {
+        Some((leaf, depth)) if list_element(&leaf, depth) == *element => Ok(list),
+        _ => Err(format!(
+            "unsupported Body IR slice element without a list layout {element:?}"
+        )),
+    }
+}
+
+/// The list layout of a list carrier, or of the list whose elements a slice view lends.
+pub fn viewed_list_shape(ty: &PlanType) -> Option<(ListLeaf, i64)> {
+    match slice_element(ty) {
+        Some(element) => list_shape(&slice_list_type(&element).ok()?),
+        None => list_shape(ty),
+    }
+}
+
+/// The list layout a construct without a slice route reads: a list carrier's own, or for a lent slice the layout of the
+/// copy that construct takes ([`slice_snapshot`]); otherwise the construct's `refusal`.
+pub fn require_viewed_list_shape(ty: &PlanType, refusal: &str) -> Result<(ListLeaf, i64), String> {
+    viewed_list_shape(ty).ok_or_else(|| refusal.to_owned())
+}
+
+/// The slice view a place of this type holds, with its element, when it is a lent slice input.
+pub fn slice_view(builder: &Builder, place: &Place, span: &SourceSpan) -> Option<(Operand, PlanType)> {
+    let element = slice_element(&place_type(&builder.locals, place))?;
+    Some((read_place(place.clone(), false, span), element))
+}
+
+/// The shared slice view of a list place or a lent slice: a vector is lent and viewed as its slice without copying.
+pub fn shared_list_view(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<(Operand, PlanType), String> {
+    if let Some(view) = slice_view(builder, &place, span) {
+        return Ok(view);
+    }
+    let (leaf, depth) = require_list_shape(
+        &place_type(&builder.locals, &place),
+        "unsupported Body IR non-list view",
+    )?;
+    let element = list_element(&leaf, depth);
+    let reference = list_borrow(builder, place, false, span)?;
+    let view = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
+    Ok((view, element))
+}
+
+/// Compare two list or slice views element by element through the slice's own equality, the comparison a vector's
+/// equality makes.
+pub fn slice_equality(
+    builder: &mut Builder,
+    left: Place,
+    right: Place,
+    unequal: bool,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let (left_view, element) = shared_list_view(builder, left, span)?;
+    let (right_view, other) = shared_list_view(builder, right, span)?;
+    if element != other {
+        return Err("unsupported Body IR collection equality across different layouts".into());
+    }
+    let slice = PlanType::NativeSlice(vec![element.clone()]);
+    let view = PlanType::SliceRef(vec![element]);
+    let output = temporary(builder, PlanType::Bool, span);
+    instantiated_external_call(
+        builder,
+        "core::cmp::PartialEq::eq",
+        vec![slice.clone(), slice],
+        vec![view.clone(), view],
+        PlanType::Bool,
+        vec![left_view, right_view],
+        output.clone(),
+        span,
+    )?;
+    if !unequal {
+        return Ok(read_place(output, false, span));
+    }
+    let negated = temporary(builder, PlanType::Bool, span);
+    builder.emit(assign(
+        negated.clone(),
+        RvalueKind::Unary(UnaryOp::Not, read_place(output, false, span)),
+        span,
+    ));
+    Ok(read_place(negated, false, span))
+}
+
+/// The frame place argument `index` reads when it reads a whole lent slice, found before any other route evaluates
+/// the argument; `slice_view` reads its view.
+pub fn slice_argument(
+    builder: &mut Builder,
+    arguments: &[ArgumentElement],
+    index: usize,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let Some(SourceOperand::Place(read)) = arguments.get(index).and_then(ArgumentElement::as_one) else {
+        return Ok(None);
+    };
+    if !read.place.projection.is_empty() || read.place.global().is_some() {
+        return Ok(None);
+    }
+    let place = scalar_place(builder, &read.place, span)?;
+    Ok(slice_element(&place_type(&builder.locals, &place)).map(|_| place))
+}
+
+/// Measure a slice view through the native slice length, converted to the checked `int` a list length is. A slice
+/// never holds more than `isize::MAX` elements, so the conversion cannot change the value.
+pub fn slice_length(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    output: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let count = temporary(builder, PlanType::USize, span);
+    instantiated_external_call(
+        builder,
+        "[]::len",
+        vec![element.clone()],
+        vec![PlanType::SliceRef(vec![element.clone()])],
+        PlanType::USize,
+        vec![view],
+        count.clone(),
+        span,
+    )?;
+    builder.emit(assign(
+        output,
+        RvalueKind::NumericCast(read_place(count, false, span), PlanType::USize, PlanType::Int),
+        span,
+    ));
+    Ok(())
+}
+
+/// Lend element `index` of a slice view through the runtime's checked signed-index accessor, which keeps a list's
+/// negative-index and bounds behavior. The result names the element behind the returned shared reference.
+pub fn slice_element_place(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    index: Operand,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let reference = shared_receiver_type(element.clone())?;
+    let output = temporary(builder, reference.clone(), span);
+    instantiated_external_call(
+        builder,
+        "incan_std_primitives::collections::list_get",
+        vec![element.clone()],
+        vec![PlanType::SliceRef(vec![element.clone()]), PlanType::Int],
+        reference,
+        vec![view, index],
+        output.clone(),
+        span,
+    )?;
+    Ok(Place {
+        local: output.local,
+        projection: Projection::Deref(element.clone()),
+        span: span.clone(),
+    })
+}
+
+/// Copy a slice view into a fresh owned vector, the value an owned use of the input carries and the storage a list
+/// construct without a slice route reads. The copy joins the frame's owners, so it is dropped with them unless its
+/// consumer takes it.
+pub fn slice_snapshot(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    span: &SourceSpan,
+) -> Result<Place, String> {
+    let output = temporary(builder, slice_list_type(element)?, span);
+    copy_slice(builder, view, element, output.clone(), span)?;
+    Ok(output)
+}
+
+/// Copy a slice view's elements into `output`, which owns the new vector afterwards.
+pub fn copy_slice(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    output: Place,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    instantiated_external_call(
+        builder,
+        "[]::to_vec",
+        vec![element.clone()],
+        vec![PlanType::SliceRef(vec![element.clone()])],
+        slice_list_type(element)?,
+        vec![view],
+        output,
+        span,
+    )
+}
+
+/// Lower a read-only list method on a lent slice: a copy, the length, or a count or position of a value, through the
+/// same signed-index and equality helpers the vector methods call.
+pub fn lower_slice_method(
+    builder: &mut Builder,
+    method: ListMethodId,
+    receiver: Place,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    let Some((view, element)) = slice_view(builder, &receiver, span) else {
+        return Err("invalid Body IR slice method receiver".into());
+    };
+    match (method, arguments.len()) {
+        (ListMethodId::Clone, 1) => {
+            let output = call_destination(builder, destination, slice_list_type(&element)?, span)?;
+            copy_slice(builder, view, &element, output, span)
+        }
+        (ListMethodId::Count, 1) => {
+            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            slice_length(builder, view, &element, output, span)
+        }
+        (ListMethodId::Count | ListMethodId::Index, 2) => {
+            let Some(value) = arguments[1].as_one() else {
+                return Err("unsupported Body IR list method spread argument".into());
+            };
+            let needle_type = shared_receiver_type(element.clone())?;
+            let needle = call_argument_operand(builder, value, &needle_type, span, false, IncanInputAccess::Inferred)?;
+            let helper = if method == ListMethodId::Count {
+                "incan_std_primitives::collections::list_count"
+            } else {
+                "incan_std_primitives::collections::list_index"
+            };
+            let output = call_destination(builder, destination, PlanType::Int, span)?;
+            instantiated_external_call(
+                builder,
+                helper,
+                vec![element.clone()],
+                vec![PlanType::SliceRef(vec![element]), needle_type],
+                PlanType::Int,
+                vec![view, needle],
+                output,
+                span,
+            )
+        }
+        _ => Err(format!(
+            "unsupported Body IR list Method {method:?} on a shared list parameter in {}",
+            builder.name
+        )),
+    }
+}
+
+/// Adapt a function item whose frame lends slices to a function-pointer signature that lends vectors.
+///
+/// A callable value's inputs keep their vector loans, while a declared frame lends a read-only list as a slice. When
+/// `value` is such an item and `pointer` differs from its signature only there, this returns the item of a forwarder
+/// that takes the pointer's inputs, passes each vector's slice view to the frame and returns its result. Any other
+/// value is returned unchanged for the ordinary callable route.
+pub fn vector_input_item(
+    builder: &mut Builder,
+    value: Operand,
+    pointer: &PlanType,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let (PlanType::FunctionItem(item, lent), PlanType::FunctionPointer(wanted)) =
+        (value_type(builder, &value)?, pointer)
+    else {
+        return Ok(value);
+    };
+    if lent == *wanted || lent.len() != wanted.len() || lent.last() != wanted.last() {
+        return Ok(value);
+    }
+    let inputs = lent.len() - 1;
+    for (slot, vector) in lent.iter().zip(wanted).take(inputs) {
+        let viewed = slice_element(slot).is_some_and(
+            |element| matches!(vector, PlanType::ListRef(leaf, depth) if list_element(leaf, *depth) == element),
+        );
+        if slot != vector && !viewed {
+            return Ok(value);
+        }
+    }
+    let name = format!("__incan_vector_inputs_{}_{}", builder.name, builder.synthesized.len());
+    let forwarder = vector_input_forwarder(builder, &name, &item, &lent, wanted, span)?;
+    builder.synthesized.push(forwarder);
+    let held = temporary(builder, PlanType::FunctionItem(name.clone(), wanted.clone()), span);
+    let callee = Callee {
+        kind: CalleeKind::Planned(name),
+        span: span.clone(),
+    };
+    builder.emit(assign(held.clone(), RvalueKind::FunctionItem(callee), span));
+    Ok(read_place(held, false, span))
+}
+
+/// Build the forwarder `vector_input_item` names: one block per slice view taken with `AsRef`, then the item call.
+fn vector_input_forwarder(
+    builder: &mut Builder,
+    name: &str,
+    item: &str,
+    lent: &[PlanType],
+    wanted: &[PlanType],
+    span: &SourceSpan,
+) -> Result<Function, String> {
+    let inputs = lent.len() - 1;
+    let mut locals = vec![Local {
+        ty: wanted[inputs].clone(),
+        span: span.clone(),
+    }];
+    let mut parameters = Vec::with_capacity(inputs);
+    for (index, ty) in wanted.iter().take(inputs).enumerate() {
+        parameters.push(Parameter {
+            name: format!("__incan_argument_{index}"),
+            ty: ty.clone(),
+            span: span.clone(),
+        });
+        locals.push(Local {
+            ty: ty.clone(),
+            span: span.clone(),
+        });
+    }
+    let mut blocks = Vec::new();
+    let mut operands = Vec::with_capacity(inputs);
+    for (index, (slot, vector)) in lent.iter().zip(wanted).take(inputs).enumerate() {
+        let argument = read_place(place(plan_index(index) + 1, span), slot == vector, span);
+        let (Some(element), PlanType::ListRef(leaf, depth)) = (slice_element(slot), vector) else {
+            operands.push(argument);
+            continue;
+        };
+        let view = place(plan_index(locals.len()), span);
+        locals.push(Local {
+            ty: slot.clone(),
+            span: span.clone(),
+        });
+        let method = "core::convert::AsRef::as_ref";
+        let arguments = vec![
+            PlanType::List(leaf.clone(), *depth),
+            PlanType::NativeSlice(vec![element]),
+        ];
+        builder.externals.push(ExternalFunction {
+            path: method.into(),
+            type_arguments: arguments.clone(),
+            parameters: vec![vector.clone()],
+            return_type: slot.clone(),
+            span: span.clone(),
+        });
+        let next = plan_index(blocks.len()) + 1;
+        let callee = Callee {
+            kind: CalleeKind::Instantiated(method.into(), arguments),
+            span: span.clone(),
+        };
+        let call = TerminatorKind::Call(callee, vec![argument], view.clone(), next, Unwind::Continue);
+        blocks.push(block(Vec::new(), call, span));
+        operands.push(read_place(view, false, span));
+    }
+    let returned = plan_index(blocks.len()) + 1;
+    let call = TerminatorKind::Call(
+        function_item_callee(builder, item, span),
+        operands,
+        place(0, span),
+        returned,
+        Unwind::Continue,
+    );
+    blocks.push(block(Vec::new(), call, span));
+    blocks.push(block(Vec::new(), TerminatorKind::Return, span));
+    Ok(Function::new(
+        name.to_owned(),
+        parameters,
+        wanted[inputs].clone(),
+        locals,
+        blocks,
+        span.clone(),
+    ))
+}
+
+/// Copy the slice input a place holds, when it holds one; any other place is returned unchanged for its own route.
+pub fn snapshot_slice_place(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
+    match slice_view(builder, &place, span) {
+        Some((view, element)) => slice_snapshot(builder, view, &element, span),
+        None => Ok(place),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ListLeaf, PlanType, list_element, list_shape, read_only_list_slot, slice_list_type};
+
+    /// An immutable list slot lends a slice of its elements; nested lists keep their inner vectors, and byte strings
+    /// and exclusive or owned storage keep their carriers.
+    #[test]
+    fn read_only_list_slots_lend_slices() {
+        assert!(read_only_list_slot(PlanType::ListRef(ListLeaf::Int, 1)) == PlanType::SliceRef(vec![PlanType::Int]));
+        assert!(
+            read_only_list_slot(PlanType::ListRef(ListLeaf::Str, 2))
+                == PlanType::SliceRef(vec![PlanType::List(ListLeaf::Str, 1)])
+        );
+        assert!(read_only_list_slot(PlanType::ListRef(ListLeaf::U8, 1)) == PlanType::ListRef(ListLeaf::U8, 1));
+        assert!(read_only_list_slot(PlanType::ListMutRef(ListLeaf::Int, 1)) == PlanType::ListMutRef(ListLeaf::Int, 1));
+        assert!(read_only_list_slot(PlanType::List(ListLeaf::Int, 1)) == PlanType::List(ListLeaf::Int, 1));
+        assert!(read_only_list_slot(PlanType::StringRef) == PlanType::StringRef);
+    }
+
+    /// A slice element maps back to exactly the list layout that lent it.
+    #[test]
+    fn slice_elements_recover_their_list_layout() -> Result<(), String> {
+        for list in [
+            PlanType::List(ListLeaf::Int, 1),
+            PlanType::List(ListLeaf::Str, 1),
+            PlanType::List(ListLeaf::Model(0, "Point".into()), 1),
+            PlanType::List(ListLeaf::Float, 3),
+        ] {
+            let Some((leaf, depth)) = list_shape(&list) else {
+                return Err("a list has a list shape".into());
+            };
+            assert!(slice_list_type(&list_element(&leaf, depth))? == list);
+        }
+        Ok(())
+    }
+}

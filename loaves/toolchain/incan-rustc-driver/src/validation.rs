@@ -20,12 +20,23 @@ mod rvalues;
 mod signature_types;
 mod type_declarations;
 
-use calls_and_terminators::*;
-use function_bodies::*;
-pub(crate) use nominal_layouts::*;
-use rvalues::*;
-use signature_types::*;
-use type_declarations::*;
+use calls_and_terminators::{signature, terminator};
+use function_bodies::{edge, local, operand, place, require, unwind, validate_function, writable_tuple_place};
+use nominal_layouts::{
+    BorrowedAliasInventory, enum_declaration, integer, native_payload_type, sized_integer, sized_numeric,
+    validate_enums, validate_generic_enums, validate_generic_models, validate_models, validate_statics,
+    validate_value_layouts,
+};
+pub(crate) use nominal_layouts::{carried_output, library_model_order};
+use rvalues::{rvalue, validate_array_length, validate_closure_constructor};
+use signature_types::{
+    callable_object_signature, external_signature_type, scalar_referent, shared_reference, source_parameter_type,
+    source_return_type, source_signature_type,
+};
+use type_declarations::{
+    checked_list_leaf_type, hashable_enum, hashed_model_layout, model, native_sequence_element, valid_library_item,
+    valid_nominal_derives, valid_serde_names, validate_frozen_values, validate_model_type,
+};
 
 /// Copyable comparison mirror of the Incan-owned sized carrier enum.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -562,3 +573,7 @@ fn span(source: &SourceSpan) -> Result<(), PlanError> {
 #[cfg(test)]
 #[path = "validation/scalar_inputs_tests.rs"]
 mod scalar_inputs_tests;
+
+#[cfg(test)]
+#[path = "validation/slice_inputs_tests.rs"]
+mod slice_inputs_tests;

@@ -1,6 +1,18 @@
 //! Checked API records for partials, functions, models, classes, traits, enums, newtypes and aliases.
 
-use super::*;
+use super::{
+    ApiAlias, ApiCallableMetadata, ApiClass, ApiConst, ApiEnum, ApiEnumVariant, ApiEnumVariantAlias, ApiFunction,
+    ApiModel, ApiNewtype, ApiPartial, ApiTrait, ApiTypeAlias, CheckedClassExport, CheckedConstExport,
+    CheckedEnumExport, CheckedFunctionExport, CheckedModelExport, CheckedNewtypeExport, CheckedPartialExport,
+    CheckedPartialTargetKind, CheckedPresetValue, CheckedTraitExport, CheckedTypeAliasExport, ClassDecl, Declaration,
+    EnumDecl, EnumValueExport, EnumValueTypeExport, FieldExport, FunctionDecl, ImportDecl, ImportItem, ImportKind,
+    ModelDecl, NewtypeConstraintExport, NewtypeDecl, PartialPresetExport, PartialTargetKindExport,
+    PresetDictEntryExport, PresetModelFieldExport, PresetValueExport, Span, SymbolOrigin, TraitDecl, TypeAliasDecl,
+    TypeAliasExport, TypeChecker, TypeRef, anchor, canonical_identity_export, canonicalize_source_module_segments,
+    decorator_resolution, decorators_metadata, field, fields_in_source_order, function_docstring, methods,
+    params_from_checked, parse_docstring, properties, public, safe_value_from_const, type_bound, type_params,
+    type_ref_from_resolved,
+};
 
 /// Convert checked partial export metadata into the checked API package shape.
 pub(super) fn api_partial(export: &CheckedPartialExport, span: Span, module_path: &[String]) -> ApiPartial {

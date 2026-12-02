@@ -4,7 +4,10 @@ use std::borrow::Cow;
 
 use incan_lang::interop::metadata::split_top_level_rust_args;
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ClassInfo, FunctionInfo, HashMap, MethodInfo, ResolvedType, SymbolKind, TypeBoundInfo,
+    TypeChecker, TypeInfo,
+};
 
 /// Read the canonical replacement for a carrier actually referenced by the remapped declaration.
 pub(in crate::typechecker) trait ImportAliases {

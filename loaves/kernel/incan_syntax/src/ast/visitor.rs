@@ -1,6 +1,10 @@
 //! Visitor trait for AST traversal.
 
-use super::*;
+use super::{
+    AliasDecl, CapabilityDecl, ClassDecl, ConstDecl, Declaration, EnumDecl, Expr, FunctionDecl, ImportDecl, ModelDecl,
+    NewtypeDecl, PartialDecl, Pattern, Program, Spanned, Statement, StaticDecl, TestModuleDecl, TraitDecl, Type,
+    TypeAliasDecl, VocabBlockStmt,
+};
 
 // ============================================================================
 // Visitor trait for AST traversal

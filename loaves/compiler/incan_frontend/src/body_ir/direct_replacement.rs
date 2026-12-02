@@ -1,6 +1,8 @@
 //! Predicates selecting the declarations Body IR lowers directly in place of the legacy emitter.
 
-use super::*;
+use super::{
+    DeriveId, IncanType, TypeCheckInfo, ast, checked_json, decorated_bindings, derives, registry_descriptions,
+};
 
 /// Admit serde derives only after checked derive metadata resolves all selections to canonical supported paths, Copy
 /// only after checking accepted it for every field, and `@rust.derive(...)` only when checking classified every derive

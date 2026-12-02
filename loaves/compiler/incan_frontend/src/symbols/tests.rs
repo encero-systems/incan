@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    BindingRegistration, BuiltinFnId, CallableParam, HashMap, HirSourceSpan, ModuleInfo, NumericTypeId, ParamKind,
+    ResolvedType, RustImportBindingKind, RustItemInfo, ScopeKind, SemanticSourceTargetKind, Symbol, SymbolKind,
+    SymbolNamespace, SymbolOrigin, SymbolTable, TypeInfo, VariableInfo, builtins, field_surface_type_name,
+    register_binding, resolve_type,
+};
 use crate::ast::{Span, Spanned, Type};
 use crate::test_rows::{MutRow, run_mut_rows};
 

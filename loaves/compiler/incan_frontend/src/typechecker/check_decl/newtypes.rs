@@ -1,6 +1,10 @@
 //! Newtype declaration checking.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, DerivedKind, DerivedMember, Expr, HashMap, InteropAdapterKind, InteropDirection, NewtypeDecl,
+    ParamKind, Program, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
+    StoredTypeParamOwner, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, errors,
+};
 
 impl TypeChecker {
     /// Validate a `newtype` or `rusttype` declaration: its parameters, derives, underlying type, adopted traits,

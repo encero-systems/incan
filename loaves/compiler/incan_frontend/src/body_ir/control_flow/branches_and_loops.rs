@@ -1,6 +1,9 @@
 //! Lowering of `if`, `if let`, `while let`, `loop`, `while` and `for` statements and branch blocks.
 
-use super::*;
+use super::{
+    BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, ast, bir, count_reads_in_stmts,
+    hir_span, intersect_local_states, match_pattern_is_supported, range_value_element_type, unsupported_for_pattern,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower `if`/`elif`/`else` into a [`bir::StatementKind::If`] chain. Evaluate ownership facts in written order,

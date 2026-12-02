@@ -245,8 +245,8 @@ fn lsp_diagnostic(entry: &serde_json::Value, path: &Path, uri: &Url, source: &st
     }
     let position = |line: &str, column: &str| {
         Position::new(
-            entry[line].as_u64().unwrap_or(1).saturating_sub(1) as u32,
-            entry[column].as_u64().unwrap_or(1).saturating_sub(1) as u32,
+            u32::try_from(entry[line].as_u64().unwrap_or(1).saturating_sub(1)).unwrap_or(u32::MAX),
+            u32::try_from(entry[column].as_u64().unwrap_or(1).saturating_sub(1)).unwrap_or(u32::MAX),
         )
     };
     let start = position("line", "column");

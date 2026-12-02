@@ -46,6 +46,7 @@ pub(crate) fn signature<'tcx>(
                     loans.ordinal = 0;
                     match replace(*inner, &site.path, expected, &mut loans) {
                         Ok(inner) => Ty::new_ref(tcx, *region, inner, *mutable),
+                        // The referent is a second reading of the same site; the parameter's own refusal names it.
                         Err(_) => return Err(error),
                     }
                 }

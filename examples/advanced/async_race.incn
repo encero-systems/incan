@@ -46,5 +46,6 @@ def label(source: str) -> str:
 
 
 async def main() -> None:
+    """Print the label from the first response and cancel the slower request."""
     # Source order breaks ties, but here the cache simply finishes first.
     println(await race(arm(from_origin(), label), arm(from_cache(), label)))

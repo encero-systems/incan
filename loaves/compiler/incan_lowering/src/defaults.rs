@@ -14,6 +14,7 @@ use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
 /// Admit default representations a call slot owns or borrows: scalars of any numeric carrier, text, borrowed lists and
@@ -267,7 +268,7 @@ pub fn evaluate_default(
     let incoming = builder.owned.clone();
     let saved = builder.local_offset;
     // Body IR owns these local types; reserve a distinct copy of that frame in the caller.
-    let offset = builder.locals.len() as i64;
+    let offset = plan_index(builder.locals.len());
     builder.locals.push(Local {
         ty: PlanType::Unit,
         span: span.clone(),

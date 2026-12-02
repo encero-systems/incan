@@ -2,10 +2,11 @@
 
 from std.environ import get_or
 from std.fs import Path
-from std.json import parse
-from files import write
+from files import json_text, parse_json, read_bytes, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from scratch import scratch_directory
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_method_body_gets_a_plan_product() -> Result[None, str]:
@@ -20,7 +21,7 @@ pub def test_a_method_body_gets_a_plan_product() -> Result[None, str]:
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     shapes = "pub model Counter:\n    pub count: int\n\n    pub def scaled(self) -> int:\n        return self.count * "
     bump = "\n\n\npub def bump(value: int) -> int:\n    return value + 1\n"
     write(root.joinpath("shapes.incn"), shapes + "2" + bump)?
@@ -31,30 +32,30 @@ pub def test_a_method_body_gets_a_plan_product() -> Result[None, str]:
     # Three bodies: `main`, `bump` and the method `Counter.scaled`.
     cold = lowering_example_run(binary, source, store, "6", Some(trace))?
     first_witnesses = project_layout_witnesses(trace, "shapes.incn")?
-    cold_diagnostic = cold.to_json().map_err((error) => error.message())?
+    cold_diagnostic = json_text(cold)?
     assert proof_count(cold, "lowering_demand_evaluations")? == 3, cold_diagnostic
     assert proof_count(cold, "native_interface_evaluations")? == 1, cold_diagnostic
     write(root.joinpath("shapes.incn"), shapes + "5" + bump)?
     warm = lowering_example_run(binary, source, store, "12", Some(trace))?
     edited_witnesses = project_layout_witnesses(trace, "shapes.incn")?
-    warm_diagnostic = warm.to_json().map_err((error) => error.message())?
+    warm_diagnostic = json_text(warm)?
     evaluated = proof_count(warm, "lowering_demand_evaluations")?
     assert evaluated >= 1 and evaluated + proof_count(warm, "lowering_demand_reuses")? == 3, warm_diagnostic
     assert proof_count(warm, "native_interface_evaluations")? == 1, warm_diagnostic
-    main = source.read_text("utf-8", "strict").map_err((error) => error.message())?
+    main = io_result(source.read_text("utf-8", "strict"))?
     write(source, main.replace("count=", "value="))?
     write(root.joinpath("shapes.incn"), shapes.replace("count", "value") + "5" + bump)?
     _ = lowering_example_run(binary, source, store, "12", Some(trace))?
     layout_edit_witnesses = project_layout_witnesses(trace, "shapes.incn")?
-    warm_plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
+    warm_plan = read_bytes(root.joinpath("native.plan"))?
     stop_example_engine(binary, store)?
     assert first_witnesses == 1, f"initial layout witness computations {first_witnesses}, expected one"
     assert edited_witnesses == first_witnesses, "a method body edit recomputed its unchanged model layout witness"
     assert layout_edit_witnesses == edited_witnesses + 1, "a changed layout needs one new witness"
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("fresh")
     _ = lowering_example_run(binary, source, cold_store, "12")?
-    fresh_plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
+    fresh_plan = read_bytes(root.joinpath("native.plan"))?
     stop_example_engine(binary, cold_store)?
     assert warm_plan == fresh_plan, "recorded layouts changed the native plan bytes"
     return Ok(None)
@@ -63,15 +64,15 @@ pub def test_a_method_body_gets_a_plan_product() -> Result[None, str]:
 def project_layout_witnesses(trace: Path, module: str) -> Result[int, str]:
     """Count witness calculations by the compiler's project namespace producer."""
     mut count = 0
-    for path in trace.iterdir().map_err((error) => error.message())?:
+    for path in io_result(trace.iterdir())?:
         if not path.name().startswith("engine-compiler-"):
             continue
-        text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(path.read_text("utf-8", "strict"))?
         for line in text.split("\n"):
             if '"operation":"namespace_layout_witness"' not in line:
                 continue
-            event = parse(line).map_err((error) => error.message())?
-            key = event.require("key").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            event = parse_json(line)?
+            key = required_text(event, "key")?
             if key == module:
                 count += 1
     return Ok(count)

@@ -132,7 +132,7 @@ pub def parse_selector(source: str) -> Result[Selector, str]:
             return Err("empty target triple")
         for character in source:
             if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-.":
-                return Err("malformed target triple")
+                return Err(f"malformed target triple {source}")
         return Ok(Selector.Triple(source))
     tokens = tokenize(source)?
     if canonical(tokens) != source:

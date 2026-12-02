@@ -23,14 +23,21 @@ from pub::internal_models.checker_records import CHECKER_PROFILE
 from compiler_body_keys import IDENTITY_PROFILE
 from compiler_body_values import encode_body_inventory, select_checking_pairs
 from compiler_graph_records import family_listing, owner_evaluations
-from files import discard_file
+from files import discard_file, read_bytes
 from observation import trace
 from publication import place, publish_binary
 from unit import UnitDescription
 from unit_compiler import write_selected_records
+from pub::incan_platform.error_text import io_result
 
 # These are checking pages. Native code generation selects its executable frames independently.
 const PAGE_FAMILIES: FrozenList[str] = ["local", "final"]
+# Where each field of a decoded page selection sits: Crumb orders a record's fields by identity.
+const SELECTION_CONTEXT_FIELD: int = 0
+const SELECTION_INDEX_FIELD: int = 1
+const SELECTION_OWNERS_FIELD: int = 2
+const SELECTION_PAGES_FIELD: int = 3
+const SELECTION_SOURCE_FIELD: int = 4
 
 
 model KeptPages:
@@ -173,17 +180,17 @@ def read_selection(directory: Path) -> Result[KeptPages, str]:
     file = selection_file(directory)
     if not file.is_file():
         return Ok(KeptPages(source=""))
-    encoded = file.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(file)?
     fields = decode_graph_row(encoded, b"chksel\x00", selection_description(), 5)?
-    context = text(fields[0].value)?
-    index = text(fields[1].value)?
-    owners = named_digests(fields[2].value)?
-    pages = named_digests(fields[3].value)?
-    source = text(fields[4].value)?
+    context = text(fields[SELECTION_CONTEXT_FIELD].value)?
+    index = text(fields[SELECTION_INDEX_FIELD].value)?
+    owners = named_digests(fields[SELECTION_OWNERS_FIELD].value)?
+    pages = named_digests(fields[SELECTION_PAGES_FIELD].value)?
+    source = text(fields[SELECTION_SOURCE_FIELD].value)?
     parking = parked_directory(directory)
     mut parked: list[str] = []
     if parking.is_dir():
-        entries = parking.iterdir().map_err((error) => error.message())?
+        entries = io_result(parking.iterdir())?
         names = set([entry.name() for entry in entries if entry.is_file()])
         if len(names) > 0:
             parked = sorted([owner for owner in pages.keys() if pages[owner] in names])
@@ -209,10 +216,10 @@ def named_digests(value: Value) -> Result[Dict[str, str], str]:
         owner = text(pair[0])?
         digest = text(pair[1])?
         if owner in named or len(digest) != 64:
-            return Err("invalid checked-page owner binding")
+            return Err(f"invalid checked-page owner binding {owner}")
         for digit in digest:
             if digit not in "0123456789abcdef":
-                return Err("invalid checked-page digest")
+                return Err(f"invalid checked-page digest for owner {owner}")
         named[owner] = digest
     return Ok(named)
 

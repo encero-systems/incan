@@ -5,6 +5,7 @@ from codegen import WORKSPACE_PREFIX, remap_arguments
 from files import make_directory
 from request_directory import serve_from, served
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_request_compiles_in_its_client_s_directory_after_the_launch_directory_is_removed() -> Result[None, str]:
@@ -21,7 +22,7 @@ pub def test_a_request_compiles_in_its_client_s_directory_after_the_launch_direc
     make_directory(launched)?
     make_directory(project)?
     set_current_dir(launched.0).map_err((error) => f"{launched.0}: {error}")?
-    launched.remove_tree().map_err((error) => error.message())?
+    io_result(launched.remove_tree())?
     serve_from(client.0)
     remapped = remap_arguments(project.0)
     served()

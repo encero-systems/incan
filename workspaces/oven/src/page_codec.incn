@@ -3,6 +3,7 @@
 from rust::std::string import String as RustString
 from std.fs import MappedView
 from std.io import BytesIO, Endian, _BytesIO
+from pub::incan_platform.error_text import io_result
 
 
 pub model Reader:
@@ -60,7 +61,7 @@ pub model Reader:
                 return Err("page vector count differs from its contents")
             return Ok(values)
         if tag != 1 or count > (self.view.len() - self.offset) // 8:
-            return Err("invalid page vector encoding")
+            return Err(f"invalid page vector encoding: tag {tag}, count {count}")
         mut values: list[str] = []
         for _index in range(count):
             values.append(self.text()?)
@@ -88,7 +89,7 @@ pub def put_number(buffer: _BytesIO, value: int) -> Result[None, str]:
     match maybe:
         None => return Err("page length is outside the supported range")
         Some(number) =>
-            buffer.write(number, Endian.Little).map_err((error) => error.message())?
+            io_result(buffer.write(number, Endian.Little))?
             return Ok(None)
 
 
@@ -96,7 +97,7 @@ pub def put_text(buffer: _BytesIO, value: str) -> Result[None, str]:
     """Write the exact byte length and UTF-8 contents."""
     data = value.encode("utf-8")
     put_number(buffer, len(data))?
-    buffer.write_bytes(data).map_err((error) => error.message())?
+    io_result(buffer.write_bytes(data))?
     return Ok(None)
 
 

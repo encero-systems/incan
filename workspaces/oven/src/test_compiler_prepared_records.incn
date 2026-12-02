@@ -29,16 +29,17 @@ from compiler_body_publication import prepared_product_request
 from std.encoding.hex import hexlify
 from std.io import BytesIO
 from std.primitives.hash import sha256
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_store_receipt_binds_payload_without_copying_it() -> Result[None, str]:
     """A zero-byte request still checks the entire immutable frame and returns its authenticated digest."""
     key = family_key("body-ir", "digest-only")
     written = encode_record_key(key)?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     value: bytes = list.repeat(47u8, 65537)
-    graph = commit(put(begin(empty), written, value)).map_err((error) => error.message())?
-    expected = match lookup_binding(graph, written).map_err((error) => error.message())?:
+    graph = store_result(commit(put(begin(empty), written, value)))?
+    expected = match store_result(lookup_binding(graph, written))?:
         BindingLookup.Present(binding) => binding
         _ => return Err("stored fixture has no present binding")
     scope = ReadScope(snapshot=graph.digest, profile=LOWERING_PROFILE)
@@ -62,7 +63,7 @@ pub def test_store_receipt_binds_payload_without_copying_it() -> Result[None, st
     digest = hexlify(sha256.digest(value))
     binding = executable_scope_key("app", "src/entry.incn", digest)?
     binding_key = encode_record_key(binding)?
-    with_scope = commit(put(begin(graph), binding_key, value)).map_err((error) => error.message())?
+    with_scope = store_result(commit(put(begin(graph), binding_key, value)))?
     checking = ReadScope(snapshot=with_scope.digest, profile=CHECKER_PROFILE)
     mut prepared = PreparedBodyRecordSource.open(checking)
     owner = body_key("body-ir", "app", "function:entry::main", "checked", "current")
@@ -77,25 +78,27 @@ pub def test_store_receipt_binds_payload_without_copying_it() -> Result[None, st
     namespace_rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
     _ = prepare_evaluation(publication, "scope-owner", owner_rank, b"owner", receipt)?
     _ = prepare_evaluation(publication, "scope-namespace", namespace_rank, b"namespace", prepared.receipt(checking, namespace, [demand])?)?
-    selected = commit(publication).map_err((error) => error.message())?
+    selected = store_result(commit(publication))?
     assert reusable_evaluation(selected, owner, CHECKER_PROFILE)? is not None, "owner lost its scope receipt"
     assert reusable_evaluation(selected, namespace, CHECKER_PROFILE)? is not None, "namespace lost its scope receipt"
-    damaged_view = fork(selected, "damaged-scope").map_err((error) => error.message())?
-    damaged = commit(put(begin(damaged_view), binding_key, b"wrong digest")).map_err((error) => error.message())?
+    damaged_view = store_result(fork(selected, "damaged-scope"))?
+    damaged = store_result(commit(put(begin(damaged_view), binding_key, b"wrong digest")))?
     assert reusable_evaluation(damaged, owner, CHECKER_PROFILE)? is None, "owner admitted a changed scope"
     assert reusable_evaluation(damaged, namespace, CHECKER_PROFILE)? is None, "namespace admitted a changed scope"
     mut owner_retirement = begin(selected)
     retire_output(owner_retirement, CHECKER_PROFILE, owner)?
     supersede_outputs(selected, owner_retirement)?
-    after_owner = commit(owner_retirement).map_err((error) => error.message())?
-    assert get(after_owner, binding_key).map_err((error) => error.message())? == Some(value), "retiring the owner withdrew the namespace scope"
+    after_owner = store_result(commit(owner_retirement))?
+    assert store_result(
+        get(after_owner, binding_key),
+    )? == Some(value), "retiring the owner withdrew the namespace scope"
     assert reusable_evaluation(after_owner, namespace, CHECKER_PROFILE)? is not None, "namespace lost its scope after owner retirement"
     mut namespace_retirement = begin(after_owner)
     retire_output(namespace_retirement, CHECKER_PROFILE, namespace)?
     supersede_outputs(after_owner, namespace_retirement)?
-    retired = commit(namespace_retirement).map_err((error) => error.message())?
-    assert get(retired, binding_key).map_err((error) => error.message())? is None, "scope remained after the final reader retired"
-    assert get(selected, binding_key).map_err((error) => error.message())? == Some(value), "retirement changed the leased snapshot"
+    retired = store_result(commit(namespace_retirement))?
+    assert store_result(get(retired, binding_key))? is None, "scope remained after the final reader retired"
+    assert store_result(get(selected, binding_key))? == Some(value), "retirement changed the leased snapshot"
     return Ok(None)
 
 
@@ -161,8 +164,8 @@ pub def test_prepared_opaque_products_use_their_bounded_selection() -> Result[No
     source.add(demand_key, oversized)
     first = source.for_profile(LOWERING_PROFILE).receipt(lowering_scope, plan, [request])?
     extended = BytesIO(oversized)
-    extended.seek(0, 2).map_err((error) => error.message())?
-    extended.write_bytes(b"!").map_err((error) => error.message())?
+    io_result(extended.seek(0, 2))?
+    io_result(extended.write_bytes(b"!"))?
     source.add(demand_key, extended.getvalue())
     changed = source.for_profile(LOWERING_PROFILE).receipt(lowering_scope, plan, [request])?
     assert first.response_bytes == 0 and changed.response_bytes == 0

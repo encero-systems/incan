@@ -6,6 +6,16 @@ from pub::internal_models.graph_crumb_fields import items, text, tuple_items
 
 pub const BODY_ROWS: str = "list<tuple<string,string,string,string>>"
 pub const FUNCTION_ROWS: str = "list<tuple<string,string,string,string>>"
+# Where each part of a Body observation sits in its encoded tuple.
+const BODY_OWNER_PART: int = 0
+const BODY_FUNCTION_PART: int = 1
+const BODY_ROOT_PART: int = 2
+const BODY_AUTHORITY_PART: int = 3
+# Where each part of a lowering product observation sits in its encoded tuple.
+const PRODUCT_KEY_PART: int = 0
+const PRODUCT_KIND_PART: int = 1
+const PRODUCT_DISPOSITION_PART: int = 2
+const PRODUCT_OWNER_PART: int = 3
 
 
 pub enum LoweringDisposition(str):
@@ -120,10 +130,10 @@ pub model LoweringEvidence:
         """Decode each lane and reject duplicate owner identities or product keys across pages."""
         for row in items(bodies)?:
             body = tuple_items(row, 4)?
-            owner = text(body[0])?
-            function = text(body[1])?
-            root = text(body[2])?
-            authority = text(body[3])?
+            owner = text(body[BODY_OWNER_PART])?
+            function = text(body[BODY_FUNCTION_PART])?
+            root = text(body[BODY_ROOT_PART])?
+            authority = text(body[BODY_AUTHORITY_PART])?
             if authority not in ["compiler-published", "compiler-restored", "graph-retained", "whole-module"]:
                 return Err("engine proof has no recognized Body authority")
             if owner == "" or function == "" or root == "" or owner in self.owners:
@@ -135,10 +145,10 @@ pub model LoweringEvidence:
             }))
         for row in items(functions)?:
             function = tuple_items(row, 4)?
-            key = text(function[0])?
-            kind = text(function[1])?
-            disposition = text(function[2])?
-            owner = text(function[3])?
+            key = text(function[PRODUCT_KEY_PART])?
+            kind = text(function[PRODUCT_KIND_PART])?
+            disposition = text(function[PRODUCT_DISPOSITION_PART])?
+            owner = text(function[PRODUCT_OWNER_PART])?
             if key == "" or key in self.keys or kind not in ["ordinary", "entry", "synthesized", "recovery", "finalization"]:
                 return Err("engine proof has an invalid or repeated lowering product")
             if disposition not in ["evaluated", "admitted", "reused"] or (kind == "ordinary" and owner == ""):

@@ -8,6 +8,7 @@ use super::hash::{self, Field, Node, Value};
 use super::row_schemas::{self as schemas, AdmittedSchema, Charge};
 use super::row_write;
 use super::rows::{self, Stored};
+use crate::crumb::wide_count;
 
 /// One completed write, or a typed refusal, with the caller-owned allowance it consumed.
 #[derive(Clone, Debug)]
@@ -226,7 +227,7 @@ impl RowWriteState {
 /// Find the dictionary entry whose key is `key`, charging the comparison; no match is `missing_description`.
 fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, &'static str> {
     budget.elements(1)?;
-    budget.bytes(2 * key.len() as u64)?;
+    budget.bytes(key.len().saturating_mul(2))?;
     dictionary
         .iter()
         .position(|entry| entry.key == key)
@@ -240,7 +241,7 @@ fn logical_seal(values: &[Value], sealed: bool, budget: &mut Budget) -> Result<V
     }
     hash::charge_seal_start(values.len(), budget)?;
     let mut preimage = b"crumb1\x00\x04".to_vec();
-    hash::unsigned(&mut preimage, values.len() as u128);
+    hash::unsigned(&mut preimage, wide_count(values.len()));
     for value in values {
         let mut contribution = Vec::new();
         hash::emit_object_charged(value, &mut contribution, budget)?;
@@ -382,7 +383,7 @@ fn float64_bits(width: i64, bits: &[u8]) -> Result<Vec<u8>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::super::rows::Meta;
-    use super::*;
+    use super::{Arc, Budget, Charge, RowWriteRequest, float64_bits, rows, schemas};
 
     fn metadata() -> Meta {
         metadata_at("example.Stored")

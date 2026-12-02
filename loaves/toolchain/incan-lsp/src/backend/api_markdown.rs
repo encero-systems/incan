@@ -1,6 +1,10 @@
 //! Markdown and signature rendering for checked API metadata.
 
-use super::*;
+use super::{
+    ApiClass, ApiConst, ApiEnum, ApiFunction, ApiMethod, ApiModel, ApiNewtype, ApiPartial, ApiStatic, ApiTrait,
+    ApiTypeAlias, EnumValueExport, EnumValueTypeExport, FieldExport, MemberVisibilityExport, ParamExport,
+    ParamKindExport, ReceiverExport, TypeBoundExport, TypeParamExport, TypeRef,
+};
 
 /// Format a checked public function preview as hover markdown.
 pub(super) fn api_function_markdown(function: &ApiFunction) -> String {

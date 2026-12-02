@@ -1,6 +1,6 @@
 //! One Rust definition named through its re-exports is one type.
 
-use super::*;
+use super::{ResolvedType, RustItemKind, RustItemMetadata, RustTypeInfo, RustVisibility, TypeChecker};
 
 /// A re-export and the definition it names are the same type in either direction; another definition is not.
 #[test]

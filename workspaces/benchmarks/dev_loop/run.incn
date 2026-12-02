@@ -9,7 +9,7 @@ from rust::std::time import Instant
 from std.environ import get_or
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from report import Settings as ReportSettings, render
+from report import Settings as ReportSettings, filesystem_error, render, selected_toolchain
 
 
 pub model Settings:
@@ -88,24 +88,17 @@ pub def run(settings: Settings) -> Result[Path, str]:
     3. Render the retained TSV without repeating a measured command.
     """
     directory = source_directory()?
-    settings.scratch.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory
-        .try_new_with("dev-loop.", "", Some(settings.scratch))
-        .map_err((error) => error.message())?
-    output = temporary.persist().map_err((error) => error.message())?
+    toolchain = selected_toolchain(settings.oven, settings.home, directory)?
+    settings.scratch.mkdir(true, true).map_err(filesystem_error)?
+    temporary = TemporaryDirectory.try_new_with("dev-loop.", "", Some(settings.scratch)).map_err(filesystem_error)?
+    output = temporary.persist().map_err(filesystem_error)?
     environment = toolchain_environment(settings)
 
     # 1. Retain the measured manifest and harness sources beside the raw samples.
-    manifest = settings.home.joinpath("toolchains/0.6.0-dev.10/toolchain.json")
-    _ = manifest.copy(output.joinpath("toolchain.json"), true, true).map_err((error) => error.message())?
-    _ = directory
-        .joinpath("run.incn")
-        .copy(output.joinpath("measure-run.incn"), true, true)
-        .map_err((error) => error.message())?
-    _ = directory
-        .joinpath("report.incn")
-        .copy(output.joinpath("report.incn"), true, true)
-        .map_err((error) => error.message())?
+    manifest = toolchain.joinpath("toolchain.json")
+    _ = manifest.copy(output.joinpath("toolchain.json"), true, true).map_err(filesystem_error)?
+    _ = directory.joinpath("run.incn").copy(output.joinpath("measure-run.incn"), true, true).map_err(filesystem_error)?
+    _ = directory.joinpath("report.incn").copy(output.joinpath("report.incn"), true, true).map_err(filesystem_error)?
     table = output.joinpath("times.tsv")
     table
         .write_text(
@@ -114,7 +107,7 @@ pub def run(settings: Settings) -> Result[Path, str]:
             "strict",
             None,
         )
-        .map_err((error) => error.message())?
+        .map_err(filesystem_error)?
     retain_load(output.joinpath("start-load.txt"))?
     for subject in ["single", "modules", "library"]:
         create_project(output.joinpath(subject), subject, 1000)?
@@ -457,13 +450,13 @@ def write_value(project: Path, subject: str, generation: int) -> Result[None, st
     if subject == "single":
         source += "\n\ndef main() -> None:\n    \"\"\"Print the current generation immediately.\"\"\"\n"
         source += "    println(value())\n"
-    return destination.write_text(source, "utf-8", "strict", None).map_err((error) => error.message())
+    return destination.write_text(source, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def create_project(project: Path, subject: str, generation: int) -> Result[None, str]:
     """Create a single-file, module, or path-library project with one execution test."""
-    project.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    project.joinpath("tests").mkdir(true, true).map_err((error) => error.message())?
+    project.joinpath("src").mkdir(true, true).map_err(filesystem_error)?
+    project.joinpath("tests").mkdir(true, true).map_err(filesystem_error)?
     mut entry = "main"
     mut imported = "values"
     if subject == "single":
@@ -471,26 +464,20 @@ def create_project(project: Path, subject: str, generation: int) -> Result[None,
     mut manifest = f"[project]\nname = \"dev_loop\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/{entry}.incn\"\n"
     if subject == "library":
         imported = "pub::values"
-        project.joinpath("deps/values/src").mkdir(true, true).map_err((error) => error.message())?
+        project.joinpath("deps/values/src").mkdir(true, true).map_err(filesystem_error)?
         manifest += "\n[dependencies]\nvalues = { path = \"deps/values\" }\n"
         project
             .joinpath("deps/values/loaf.toml")
             .write_text("[project]\nname = \"values\"\nversion = \"0.1.0\"\n", "utf-8", "strict", None)
-            .map_err((error) => error.message())?
-    project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+            .map_err(filesystem_error)?
+    project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None).map_err(filesystem_error)?
     if subject != "single":
         main_source = f"\"\"\"Print a value supplied by another module.\"\"\"\n\nfrom {imported} import value\n\n\ndef main() -> None:\n    \"\"\"Print the current generation immediately.\"\"\"\n    println(value())\n"
-        project
-            .joinpath("src/main.incn")
-            .write_text(main_source, "utf-8", "strict", None)
-            .map_err((error) => error.message())?
+        project.joinpath("src/main.incn").write_text(main_source, "utf-8", "strict", None).map_err(filesystem_error)?
     if subject == "single":
         imported = "app"
     test_source = f"\"\"\"Execute the tested function after every source generation.\"\"\"\n\nfrom {imported} import value\n\n\ndef test_value() -> None:\n    \"\"\"A changed implementation must still return a positive value.\"\"\"\n    assert value() > 0\n"
-    project
-        .joinpath("tests/test_value.incn")
-        .write_text(test_source, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    project.joinpath("tests/test_value.incn").write_text(test_source, "utf-8", "strict", None).map_err(filesystem_error)?
     return write_value(project, subject, generation)
 
 
@@ -522,8 +509,8 @@ def measure(
     if let Some(target_ms) = target:
         target_text = str(target_ms)
     row = f"{subject}\t{metric}\t{sample}\t{first}\t{decimal(measured.completion_ms)}\t{code}\t{target_text}\n"
-    source = table.read_text("utf-8", "strict").map_err((error) => error.message())? + row
-    return table.write_text(source, "utf-8", "strict", None).map_err((error) => error.message())
+    source = table.read_text("utf-8", "strict").map_err(filesystem_error)? + row
+    return table.write_text(source, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def timed(
@@ -603,8 +590,8 @@ def timed_first_output(
         code = status_code(status.code())
     completion = started.elapsed().as_secs_f64() * 1000.0
     stdout = str(first_line) + str(remainder)
-    Path(prefix.0 + ".stdout").write_text(stdout, "utf-8", "strict", None).map_err((error) => error.message())?
-    stderr = stderr_path.read_text("utf-8", "replace").map_err((error) => error.message())?
+    Path(prefix.0 + ".stdout").write_text(stdout, "utf-8", "strict", None).map_err(filesystem_error)?
+    stderr = stderr_path.read_text("utf-8", "replace").map_err(filesystem_error)?
     return Ok(Measurement(first_ms=first_ms, completion_ms=completion, code=code, stdout=stdout, stderr=stderr))
 
 
@@ -631,13 +618,13 @@ def condition(
         .output()
         .map_err((error) => f"cannot run {command.0}: {error}")?
     text = str(RustString.from_utf8_lossy(output.stdout)) + str(RustString.from_utf8_lossy(output.stderr))
-    return log.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return log.write_text(text, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def retain_streams(prefix: Path, stdout: str, stderr: str) -> Result[None, str]:
     """Retain one measured command's complete decoded streams."""
-    Path(prefix.0 + ".stdout").write_text(stdout, "utf-8", "strict", None).map_err((error) => error.message())?
-    return Path(prefix.0 + ".stderr").write_text(stderr, "utf-8", "strict", None).map_err((error) => error.message())
+    Path(prefix.0 + ".stdout").write_text(stdout, "utf-8", "strict", None).map_err(filesystem_error)?
+    return Path(prefix.0 + ".stderr").write_text(stderr, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def retain_load(path: Path) -> Result[None, str]:
@@ -646,7 +633,7 @@ def retain_load(path: Path) -> Result[None, str]:
     if not output.status.success():
         return Err("uptime failed")
     source = RustString.from_utf8_lossy(output.stdout).into_owned()
-    return path.write_text(source, "utf-8", "strict", None).map_err((error) => error.message())
+    return path.write_text(source, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 def entry_source(project: Path, subject: str) -> Path:
@@ -693,12 +680,13 @@ def positive(value: str, name: str) -> Result[int, str]:
 def source_directory() -> Result[Path, str]:
     """Find the dev-loop sources above this program's Oven output directory."""
     binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
+    executable = binary.to_string_lossy().into_owned()
+    mut directory = Path(executable).parent()
     while true:
         candidate = directory.joinpath("workspaces/benchmarks/dev_loop")
         if candidate.joinpath("run.incn").is_file():
             return Ok(candidate)
         parent = directory.parent()
         if parent.0 in [directory.0, "", "."]:
-            return Err("cannot find the dev-loop benchmark sources")
+            return Err(f"cannot find the dev-loop benchmark sources above {executable}")
         directory = parent

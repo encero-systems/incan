@@ -256,12 +256,12 @@ impl WorkerHost {
     fn receive(&mut self, connection: Connection) -> Option<WorkerActivation> {
         let mut caller = connection;
         bound_reads(&mut caller, READ_SECONDS);
-        bound_writes(&mut caller, WRITE_SECONDS);
+        bound_writes(&caller, WRITE_SECONDS);
         if !self.served_peer(&caller) {
             hang_up(&caller);
             return None;
         }
-        let payload = match receive_frame(&mut caller) {
+        let payload = match receive_frame(&caller) {
             Err(reason) => {
                 self.answer(caller, &Reply::Refused(reason));
                 return None;
@@ -337,21 +337,19 @@ impl WorkerHost {
 
     /// Send one reply, marked retired once the socket is withdrawn, then close the connection.
     fn answer(&self, caller: Connection, reply: &Reply) {
-        let mut answered = caller;
         if let Ok(frame) = reply_frame(reply, self.phase != Phase::Serving, &self.generation) {
             // A reply whose caller has gone needs no delivery: it already left.
-            let _ = send_frame(&mut answered, &frame);
+            let _ = send_frame(&caller, &frame);
         }
-        hang_up(&answered);
+        hang_up(&caller);
     }
 
     /// Send one record reply and close its activation; lifecycle never adds fields to this schema.
     fn answer_record(&self, caller: Connection, reply: &RecordMessage) {
-        let mut answered = caller;
         if let Ok(frame) = record_frame(reply, &self.generation) {
-            let _ = send_frame(&mut answered, &frame);
+            let _ = send_frame(&caller, &frame);
         }
-        hang_up(&answered);
+        hang_up(&caller);
     }
 
     /// Withdraw the socket; unsafe and one-activation workers end, while other retirements drain queued requests.
@@ -430,9 +428,9 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
     };
     // A worker that cannot announce itself is never sent a request.
     if !settings.ready.is_empty() {
-        let mut announcing = dial(&settings.ready)?;
+        let announcing = dial(&settings.ready)?;
         send_frame(
-            &mut announcing,
+            &announcing,
             &ready_frame(&settings.generation, i64::from(std::process::id()))?,
         )?;
         hang_up(&announcing);

@@ -6,6 +6,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration
 from overlay_request import parse_serve, parse_served
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_editor_views_are_named_per_project_view() -> Result[None, str]:
@@ -24,7 +25,7 @@ pub def test_the_overlay_root_mirrors_the_program_and_places_the_buffer() -> Res
     """
     scratch = scratch_directory()?
     program = scratch.path().joinpath("program")
-    program.joinpath("target").mkdir(true, true).map_err((error) => error.message())?
+    io_result(program.joinpath("target").mkdir(true, true))?
     write(program.joinpath("main.incn"), "from helper import value\n")?
     write(program.joinpath("helper.incn"), "pub def value() -> int:\n    return 1\n")?
     write(program.joinpath("target/stale.incn"), "stale\n")?
@@ -60,18 +61,18 @@ pub def test_the_overlay_root_keeps_its_own_build_output() -> Result[None, str]:
     """
     scratch = scratch_directory()?
     program = scratch.path().joinpath("program")
-    program.joinpath("target").mkdir(true, true).map_err((error) => error.message())?
+    io_result(program.joinpath("target").mkdir(true, true))?
     write(program.joinpath("main.incn"), "def main() -> None:\n    pass\n")?
     write(program.joinpath("target/stale.incn"), "stale\n")?
     overlay = scratch.path().joinpath("overlay")
     buffer = "def main() -> None:\n    println(\"edited\")\n"
     _ = mirror_overlay(program, overlay, "main.incn", buffer)?
     kept = overlay.joinpath("target/incan/check-pages/kept.selection")
-    kept.parent().mkdir(true, true).map_err((error) => error.message())?
+    io_result(kept.parent().mkdir(true, true))?
     write(kept, "{}\n")?
     _ = mirror_overlay(program, overlay, "main.incn", buffer)?
     assert kept.is_file(), "mirroring removed the overlay's build output beside the program's"
-    program.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(program.joinpath("target").remove_tree())?
     _ = mirror_overlay(program, overlay, "main.incn", buffer)?
     assert kept.is_file(), "mirroring removed the overlay's build output when the program had none"
     return Ok(None)
@@ -102,7 +103,7 @@ pub def test_a_package_document_is_answered_through_the_package_entry() -> Resul
     """Every document of a package builds the package's entry; a manifest-free document is its own entry."""
     scratch = scratch_directory()?
     package = scratch.path().joinpath("package")
-    package.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(package.joinpath("src").mkdir(true, true))?
     manifest = "[project]\nname = \"pkg\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
     write(package.joinpath("loaf.toml"), manifest)?
     entry = package.joinpath("src").joinpath("main.incn")
@@ -121,7 +122,7 @@ pub def test_a_manifest_free_module_is_answered_through_its_programs_main() -> R
     """A module without `main` beside a `main.incn` builds that program; a document with its own `main` is its entry."""
     scratch = scratch_directory()?
     program = scratch.path().joinpath("program")
-    program.mkdir(true, true).map_err((error) => error.message())?
+    io_result(program.mkdir(true, true))?
     entry = program.joinpath("main.incn")
     write(entry, "from helper import value\n\n\ndef main() -> None:\n    println(f\"{value()}\")\n")?
     helper = program.joinpath("helper.incn")
@@ -132,7 +133,7 @@ pub def test_a_manifest_free_module_is_answered_through_its_programs_main() -> R
     assert overlay_entry(entry)?.0 == entry.0
     assert overlay_entry(script)?.0 == script.0, "a script with its own main was built through main.incn"
     lone = scratch.path().joinpath("lone").joinpath("library.incn")
-    lone.parent().mkdir(true, true).map_err((error) => error.message())?
+    io_result(lone.parent().mkdir(true, true))?
     write(lone, "pub def value() -> int:\n    return 1\n")?
     assert overlay_entry(lone)?.0 == lone.0
     return Ok(None)
@@ -155,9 +156,9 @@ pub def test_a_served_request_is_one_line_naming_document_buffer_and_version() -
 
 def write(path: Path, text: str) -> Result[None, str]:
     """Write one fixture file."""
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(text, "utf-8", "strict", None))
 
 
 def read(path: Path) -> Result[str, str]:
     """Read one mirrored file."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return io_result(path.read_text("utf-8", "strict"))

@@ -4,7 +4,12 @@
 answers one such request per JSON line on standard input.
 """
 
-from std.json import parse
+from error_text import json_result
+from files import parse_json
+from json_fields import array_value, required_int, required_text, string_value
+
+# Where the profile sits in `--overlay-serve --profile PROFILE`.
+const PROFILE_ARGUMENT: int = 2
 
 
 pub model OverlayRequest:
@@ -31,37 +36,31 @@ pub model OverlayRequest:
 
 pub def parse_served(line: str, profile: str) -> Result[OverlayRequest, str]:
     """Read a served document request and its optional snapshot of other unsaved buffers."""
-    request = parse(line).map_err((error) => error.message())?
-    source = request.require("source").map_err((error) => error.message())?.expect_str().map_err(
-        (error) => error.message(),
-    )?
-    buffer = request.require("buffer").map_err((error) => error.message())?.expect_str().map_err(
-        (error) => error.message(),
-    )?
-    version = request.require("version").map_err((error) => error.message())?.expect_int().map_err(
-        (error) => error.message(),
-    )?
+    request = parse_json(line)?
+    source = required_text(request, "source")?
+    buffer = required_text(request, "buffer")?
+    version = required_int(request, "version")?
     if version < 0:
         return Err(f"a document version is a non-negative integer, got {version}")
     mut answered = OverlayRequest(source=source, buffer=buffer, version=version, profile=profile, editor_session=true)
     if let Some(open_buffers) = request.get("open_buffers"):
-        buffers = open_buffers.expect_object().map_err((error) => error.message())?
+        buffers = json_result(open_buffers.expect_object())?
         mut sources: Dict[str, str] = {}
         for path in buffers.keys():
-            sources[path] = buffers[path].expect_str().map_err((error) => error.message())?
+            sources[path] = string_value(buffers[path])?
         answered.open_buffers = sources
     if let Some(report) = request.get("report"):
-        answered.report = report.expect_bool().map_err((error) => error.message())?
+        answered.report = json_result(report.expect_bool())?
     if let Some(selected) = request.get("build"):
-        answered.build = selected.expect_bool().map_err((error) => error.message())?
+        answered.build = json_result(selected.expect_bool())?
     if let Some(position) = request.get("hover"):
-        place = position.expect_array().map_err((error) => error.message())?
+        place = array_value(position)?
         if len(place) != 2:
             return Err("a hover names a line and a column")
-        answered.hover_line = place[0].expect_int().map_err((error) => error.message())?
-        answered.hover_column = place[1].expect_int().map_err((error) => error.message())?
+        answered.hover_line = json_result(place[0].expect_int())?
+        answered.hover_column = json_result(place[1].expect_int())?
         if let Some(end_column) = request.get("declaration_end_column"):
-            answered.declaration_end_column = Some(end_column.expect_int().map_err((error) => error.message())?)
+            answered.declaration_end_column = Some(json_result(end_column.expect_int())?)
     return Ok(answered)
 
 
@@ -128,6 +127,6 @@ pub def parse_serve(arguments: list[str]) -> Result[str, str]:
     if arguments == ["--overlay-serve"]:
         return Ok("debug")
     if len(arguments) == 3 and arguments[0] == "--overlay-serve" and arguments[1] == "--profile":
-        if arguments[2] in ["debug", "release"]:
-            return Ok(arguments[2])
+        if arguments[PROFILE_ARGUMENT] in ["debug", "release"]:
+            return Ok(arguments[PROFILE_ARGUMENT])
     return Err("an overlay server takes `--overlay-serve [--profile debug|release]`")

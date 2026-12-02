@@ -1,6 +1,17 @@
 //! Tests for Body IR identities, input profiles, snapshot rendering and provider operation plans.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, AggregateKind, ArgumentBinding, ArgumentElement, BinOp, Block, Body, BodyIrModule,
+    BoundArgument, CallableParam, CallableParamDefault, CallableTarget, Callee, CanonicalSymbolId,
+    CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer, ClosureBody, CompilerNodeId, Constant,
+    DefaultComputation, DictEntry, FormatPart, FormatStyle, GeneratorBody, GlobalPlace, GlobalWritePolicy, HelperOp,
+    HirSourceSpan, IncanCallableParamKind, IncanType, IsInstanceRvalue, IsInstanceTarget, IterProtocol,
+    LocalCallableTarget, LocalDecl, LocalId, LocalOrigin, MatchArm, Operand, OwnershipFact, PanicFact, PanicReason,
+    Pattern, PatternBinding, Place, PlaceElem, PlaceOperand, PlaceRoot, ProviderActivation, ProviderActivationState,
+    ProviderOperationInput, ProviderOperationPlan, ResultVariant, ResultVariantKind, Rvalue, ScopeId, ScopeInfo,
+    SpreadElement, SpreadKind, Statement, StatementKind, StringConversionContract, TryErrorRouting, UnOp,
+    loaf_item_path, native_nominal_item, nominal_carrier_key, render_symbol_path, share_equal_identity_maps,
+};
 use crate::{CompilerNodeKind, IncanPrimitiveType, SemanticSourceTargetKind};
 
 mod identities_and_profiles;

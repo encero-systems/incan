@@ -1,0 +1,184 @@
+"""Resolve an RFC 119 link source below an already restored committed OUT_DIR."""
+
+from rust::std::fs import copy as copy_file
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
+from closure_sources import StagedSource
+from files import json_text, make_directory
+from observation import file_digest
+from rust_fact_values import OutFile, RecordedOutFile, fact_digest
+
+
+pub model PreparedOut:
+    """A physically staged output directory and its exact fact-committed relative files."""
+
+    pub root: Path
+    pub files: Dict[str, str]
+
+
+pub model OutSource:
+    """One logical link source whose path is relative to the verified OUT_DIR."""
+
+    pub name: str
+    pub path: str
+    pub digest: str
+    pub members: Option[list[OutFile]] = None
+
+
+pub def restore_out(source: StagedSource, committed: list[RecordedOutFile], destination: Path) -> Result[PreparedOut, str]:
+    """Restore exactly the selected fact's committed files into its already assigned private OUT_DIR."""
+    mut files: Dict[str, str] = {}
+    mut origins: Dict[str, OutFile] = {}
+    for record in committed:
+        safe_relative(record.name)?
+        if record.name in files:
+            return Err(f"{record.name}: the build fact repeats a committed out file")
+        file = committed_file(source, record)?
+        _ = checked_file(source.committed_out, file)?
+        origins[record.name] = file
+        files[record.name] = record.digest
+    if destination.exists() or destination.is_symlink():
+        return reuse_restored_outputs(destination, files)
+    destination.mkdir(false, false).map_err((error) => f"{destination.0}: {error.message()}")?
+    for name in sorted([name for name in files.keys()]):
+        source_file = checked_file(source.committed_out, origins[name])?
+        target = destination.joinpath(name)
+        make_directory(target.parent())?
+        _ = copy_file(source_file.0, target.0).map_err((error) => f"{name}: {error.to_string()}")?
+        _ = checked_file(destination, OutFile(path=name, digest=files[name]))?
+    return Ok(PreparedOut(root=destination, files=files))
+
+
+def reuse_restored_outputs(destination: Path, files: Dict[str, str]) -> Result[PreparedOut, str]:
+    """A second lock with the same admitted fact may use its already restored, unchanged private files."""
+    root = physical(destination, true)?
+    paths = physical_members(root, "")?
+    if sorted(paths) != sorted([name for name in files.keys()]):
+        return Err(f"{root.0}: the already restored issued output membership changed")
+    for path in paths:
+        _ = checked_file(root, OutFile(path=path, digest=files[path]))?
+    return Ok(PreparedOut(root=root, files=files))
+
+
+pub def verify_restored_out(out: PreparedOut) -> Result[None, str]:
+    """Recheck the admitted generated source set immediately before an ordinary Rust compiler observes it."""
+    _ = reuse_restored_outputs(out.root, out.files)?
+    return Ok(None)
+
+
+def committed_file(source: StagedSource, record: RecordedOutFile) -> Result[OutFile, str]:
+    """Use only the known rendered manifest's out storage prefix below its validated registry version."""
+    prefix = source.out_manifest_prefix
+    if prefix not in ["out/", "../out/"] or not record.path.startswith(prefix):
+        return Err(f"{record.name}: committed file path leaves the selected registry version's out storage")
+    path = record.path[len(prefix):]
+    safe_relative(path)?
+    if path not in source.generated or "sha256:" + source.generated[path] != record.digest:
+        return Err(f"{record.name}: committed file is missing or has the wrong digest in the staged index revision")
+    return Ok(OutFile(path=path, digest=record.digest))
+
+
+pub def resolve_link_out(
+    prepared: PreparedOut, source: OutSource,
+) -> Result[Path, str]:
+    """Check the file or complete declared tree immediately before its ordinary native compiler uses it."""
+    if not fact_digest(source.digest):
+        return Err(f"{source.name}: invalid generated link digest")
+    match source.members:
+        None =>
+            safe_relative(source.path)?
+            if prepared.files.get(source.path, "") != source.digest:
+                return Err(f"{source.path}: link input names no matching committed out file")
+            return checked_file(prepared.root, OutFile(path=source.path, digest=source.digest))
+        Some(members) => return checked_tree(prepared, source, members)
+
+
+def checked_tree(prepared: PreparedOut, source: OutSource, members: list[OutFile]) -> Result[Path, str]:
+    """Verify the declared C-read tree and the complete physical inventory of restored fact files."""
+    mut prefix = ""
+    mut directory = prepared.root
+    if source.path != ".":
+        safe_relative(source.path)?
+        prefix = source.path + "/"
+        directory = prepared.root.joinpath(source.path)
+    mut selected: Dict[str, OutFile] = {}
+    for member in members:
+        safe_relative(member.path)?
+        relative = prefix + member.path
+        if member.path in selected:
+            return Err(f"{source.name}: generated link tree repeats {member.path}")
+        if prepared.files.get(relative, "") != member.digest:
+            return Err(f"{relative}: link tree member names no matching committed out file")
+        selected[member.path] = member
+    names = sorted([name for name in selected.keys()])
+    if publisher_tree_digest([selected[name] for name in names])? != source.digest:
+        return Err(f"{source.name}: generated link tree digest differs from its record")
+    committed = sorted([name[len(prefix):] for name in prepared.files.keys() if name.startswith(prefix)])
+    tree = physical(directory, true)?
+    actual = sorted(physical_members(tree, "")?)
+    if actual != committed:
+        return Err(f"{source.name}: physical generated tree differs from the restored fact")
+    for name in names:
+        _ = checked_file(tree, selected[name])?
+    return Ok(tree)
+
+
+pub def publisher_tree_digest(sorted_members: list[OutFile]) -> Result[str, str]:
+    """Use the registry's exact publisher tree domain, key order and canonical JSON strings."""
+    mut encoded: list[str] = []
+    for member in sorted_members:
+        path = json_text(JsonValue.string(member.path))?
+        digest = json_text(JsonValue.string(member.digest))?
+        encoded.append("{\"path\":" + path + ",\"digest\":" + digest + "}")
+    canonical = "[\"incan.oven.publisher-artifact-tree/1\",[" + ",".join(encoded) + "]]"
+    return Ok("sha256:" + hexlify(sha256.digest(canonical.encode("utf-8"))))
+
+
+def physical_members(root: Path, prefix: str) -> Result[list[str], str]:
+    """Walk a physical tree while refusing aliases, other member types and undeclared empty subtrees."""
+    mut members: list[str] = []
+    for child in root.iterdir().map_err((error) => f"{root.0}: {error.message()}")?:
+        relative = prefix + child.name()
+        safe_relative(relative)?
+        if child.is_symlink():
+            return Err(f"{relative}: generated link input cannot be a symlink")
+        if child.is_dir():
+            contents = physical_members(child, relative + "/")?
+            if len(contents) == 0:
+                return Err(f"{relative}: unexpected empty directory in generated link tree")
+            members = members + contents
+        elif child.is_file():
+            members.append(relative)
+        else:
+            return Err(f"{relative}: unexpected member type in generated link tree")
+    return Ok(members)
+
+
+def checked_file(root: Path, file: OutFile) -> Result[Path, str]:
+    """Resolve a committed out file at its physical path and verify the digest its record names."""
+    path = physical(root.joinpath(file.path), false)?
+    actual = "sha256:" + file_digest(path)?
+    if not fact_digest(file.digest) or actual != file.digest:
+        return Err(f"{file.path}: committed out file has digest {actual}; the record names {file.digest}")
+    return Ok(path)
+
+
+def physical(path: Path, directory: bool) -> Result[Path, str]:
+    """Require a generated link input at its own physical path, and of the expected kind: a file or a directory."""
+    selected = path.resolve().map_err((error) => f"{path.0}: {error.message()}")?
+    if selected.0 != path.0 or path.is_symlink():
+        return Err(f"{path.0}: generated link input is outside its physical staging path")
+    if (directory and not path.is_dir()) or (not directory and not path.is_file()):
+        return Err(f"{path.0}: wrong generated link input type")
+    return Ok(path)
+
+
+def safe_relative(path: str) -> Result[None, str]:
+    """Require a canonical relative name before any filesystem lookup."""
+    for part in path.split("/"):
+        if names_no_entry(part):
+            return Err(f"{path}: expected a relative generated input path")
+    return Ok(None)

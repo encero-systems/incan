@@ -1,6 +1,10 @@
 //! Const and static declarations and registry explicit entries.
 
-use super::*;
+use super::{
+    CallArg, CanonicalSymbolId, CompileError, ConstDecl, Expr, ListEntry, RegistryDefinitionInfo,
+    RegistryDescriptionRegistry, RegistryExplicitEntryInfo, ResolvedType, SemanticRegistrySubjectKind,
+    SemanticRegistryValue, Span, Spanned, StaticDecl, SymbolKind, TypeChecker, Visibility, errors,
+};
 
 impl TypeChecker {
     /// Check a const declaration, routing RFC 024 `__derives__` metadata through derive-specific validation.

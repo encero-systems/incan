@@ -20,6 +20,7 @@ from bakery_roots import register_root
 from unit_publication import record_payload, record_verified_payload
 from vocabulary_policy import admit_vocabulary
 from compile_time_trust import cover_loaf, missing_stop
+from error_text import json_result
 
 
 pub def prepare_vocabulary(described: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -128,7 +129,7 @@ pub def stage_vocabulary(unit: UnitDescription, directory: Path) -> Result[None,
                 directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
                 output = directory.joinpath("vocab-worker")
                 source.copy(output, true, true).map_err((error) => f"cannot {error.message()}")?
-                worker = read_json(Path(metadata))?.require("worker").map_err((error) => error.message())?
+                worker = json_result(read_json(Path(metadata))?.require("worker"))?
                 before = observe(output)?.stamp
                 payload = file_digest(output)?
                 expected = required_text(worker, "sha256")?
@@ -143,7 +144,7 @@ pub def published_workers(unit: UnitDescription, directory: Path) -> Result[list
     """Name the independently baked workers carried by a library, preserving their own producer identities."""
     if let Some(path) = unit.vocab:
         prepared = read_json(Path(path))?
-        worker = prepared.require("worker").map_err((error) => error.message())?
+        worker = json_result(prepared.require("worker"))?
         if not worker.is_null():
             return Ok([directory.joinpath("vocab-worker")])
     return Ok([])
@@ -198,7 +199,7 @@ def worker_main(entry: str) -> str:
 def entry_module(unit: UnitDescription) -> Result[str, str]:
     """Require an existing Incan module inside the Loaf, including after symlink resolution."""
     match unit.vocab_entry:
-        None => return Err("missing [vocab] entry")
+        None => return Err(f"missing [vocab] entry in {unit.project_root}")
         Some(declared) =>
             root = Path(unit.project_root).resolve().map_err((error) => f"cannot {error.message()}")?
             entry = root.joinpath(declared).resolve().map_err((error) => f"cannot {error.message()}")?

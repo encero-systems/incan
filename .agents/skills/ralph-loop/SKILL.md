@@ -130,6 +130,7 @@ Resolve the line first:
 3. Read each unit's brief from its issue body: Scope, Acceptance and Depends on. Where the body has a `0.6 plan` section, that section is the brief.
 4. If `.agents/state/dev-lines/` exists, read `github-map.json` there and the story file it names for the issue. Its `Working notes` list existing branches, patches and handoffs. This directory is local and private; work from the issue alone when it is absent.
 5. The line's branch is `<version>-dev.N`. If it does not exist, create it from the previous line's proven head, and push it.
+6. The line's first commit is its version bump. Search the tree for every earlier dev version, not only the previous line's (`git grep -n '0\.6\.0-dev\.'`), and update each mention that names the toolchain in use, keeping historical ones. This includes the learning pages that `workspaces/docs-site/scripts/check_learning_journey.incn` checks: the `Verified` field of each tutorial it lists, and `docs/_snippets/learning/development_toolchain.md`.
 
 What the argument selects:
 
@@ -147,7 +148,7 @@ Each issue is its own loop:
 The boundary, once every remaining sub-issue has a PR:
 
 1. Take the top of the stack as the line's tree.
-2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; and any check that the parent issue's `Done when` names.
+2. Run the proof once: the full Oven suite; the contract census, with no lost PASS against the previous line; one one-install qualification, `incan run scripts/release.incn -- <head> target/release --prove-fixed-point`; the three scans, `incan run scripts/check_source_shape.incn` (file and function sizes, state-threading families) and the searches in `.agents/anti-patterns.md`, with the inventory's counts brought up to date; `make docs` with a home installed from the qualification's bundle on `PATH`, for as long as CI cannot run it; and any check that the parent issue's `Done when` names.
 3. Record the timings of the fixed Oven edit and the hello edit.
 4. Open the line's PR, `<version>-dev.N` into `main`, with the proof's results and a closing keyword for every sub-issue it delivers.
 5. Stop there. The user reviews the line once, as that merge. Publish a release only after the user approves it.
@@ -397,8 +398,7 @@ Each worker must perform this loop inside its slice:
 5. Repeat until:
    - no actionable in-scope items remain,
    - the slice tasks are complete,
-   - and `scope.md` is honestly satisfied,
-   or report a concrete blocker with its classification.
+   - and `scope.md` is honestly satisfied, or report a concrete blocker with its classification.
 
 The slice's `.agents/state/review-report.md` must be kept current throughout this loop. The slice folder under `STATE_ROOT/<slice-id>/` must also stay current throughout this loop.
 
@@ -436,7 +436,7 @@ The orchestrator must:
 - ignore or migrate historical slices whose `loop_id`, repo, branch, issue, milestone, or scope role does not match the current loop identity
 - reconcile naming, docs, tests, and architectural seams across slices
 - ensure user-facing docs were updated for user-visible behavior, not only RFC text or release notes
-- verify the repo version baseline again before finish and bump `-dev.N` by one at minimum for implementation work on the active dev line
+- verify the repo version baseline again before finish and bump `-dev.N` by one at minimum for implementation work on the active dev line, covering every mention the dev-line bump step lists
 - update RFC progress state and checklist items as phases land
 - move the accepted work into the orchestrator worktree cleanly
 - retire each completed worker worktree after its accepted work is present in the orchestrator worktree and the integrated verification gate has passed

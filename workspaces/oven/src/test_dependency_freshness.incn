@@ -7,14 +7,15 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from home_paths import home
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from std.environ import get_or
-from files import json_text, make_directory, read, read_json, remove
-from json_fields import required_items
+from files import json_text, make_directory, parse_json, read, read_bytes, read_json, remove
+from json_fields import required_items, required_text
 from bakery import bakery, library_directory
 from observation import file_digest
 from vocabulary import published_workers, stage_vocabulary
 from native_closure_input import NativeClosureInput, native_bindings
+from rust_units import closure_search
 from standalone_rust import published_bindings
 from scratch import scratch_directory
 from rust_target import decoded
@@ -36,6 +37,12 @@ from engine_messages import Message, Stop
 from engine_wire import zero_id
 from freshness_fixtures import fixture, make_executable, reconcile, unit_key, write
 from dependency_freshness_archive import verify_archive_members
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
+
+# Where the source file sits in a lowering trace line `redo-item: lowering\tPATH\tFRAME\tCONCRETE\tFILE`.
+const LOWERING_FILE_FIELD: int = 4
+
 
 pub def test_dependency_artifacts_rekey_their_consumers() -> Result[None, str]:
     """Dependency rebuilds rekey consumers; exact relocated native artifacts and fresh ABI publication stay valid."""
@@ -178,8 +185,8 @@ def lowering_module_count(items: list[str]) -> int:
     mut modules: set[str] = set()
     for item in items:
         fields = item.split("\t")
-        if len(fields) >= 5 and fields[4] != "":
-            modules.add(fields[4])
+        if len(fields) >= 5 and fields[LOWERING_FILE_FIELD] != "":
+            modules.add(fields[LOWERING_FILE_FIELD])
     return len(modules)
 
 model MatrixBuild:
@@ -253,7 +260,7 @@ model SemanticEditMatrix:
         if not target.is_dir():
             return Err("warm build produced no target directory")
         warm_target = project.joinpath("warm-target")
-        _ = target.copy(warm_target, true, false).map_err((error) => error.message())?
+        _ = io_result(target.copy(warm_target, true, false))?
         remove_dir_all(target.0).map_err((error) => str(error))?
         cold = self.build(scenario, project, MatrixBuildKind.Cold)?
         self.stop_engine(project.joinpath("cold-store"))?
@@ -303,7 +310,7 @@ model SemanticEditMatrix:
         if kind == MatrixBuildKind.Cold:
             trace_name = "cold"
         trace = project.joinpath(f"e2-trace-{trace_name}")
-        trace.mkdir(true, true).map_err((error) => error.message())?
+        io_result(trace.mkdir(true, true))?
         native = project.joinpath(f"e2-native-{trace_name}.trace")
         target = project.joinpath(scenario.target)
         mut store = project.joinpath("warm-store")
@@ -357,7 +364,7 @@ model SemanticEditMatrix:
         mut pending: list[Path] = [target]
         while len(pending) > 0:
             directory = pending.pop()
-            for entry in directory.iterdir().map_err((error) => error.message())?:
+            for entry in io_result(directory.iterdir())?:
                 if entry.is_dir():
                     pending.append(entry)
                 elif entry.is_file():
@@ -370,10 +377,10 @@ model SemanticEditMatrix:
         """Count actual work observations from the edited build, never inventories of retained products."""
         mut counts = PhaseCounts()
         mut lowered_modules: set[str] = set()
-        for trace in traces.iterdir().map_err((error) => error.message())?:
+        for trace in io_result(traces.iterdir())?:
             if not trace.is_file():
                 continue
-            for line in trace.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+            for line in io_result(trace.read_text("utf-8", "strict"))?.split("\n"):
                 if "\"phase\":\"checking\"" in line and "\"action\":\"declaration\"" in line:
                     counts.declarations += 1
                 elif "\"phase\":\"checking\"" in line and "\"action\":\"body\"" in line:
@@ -387,21 +394,19 @@ model SemanticEditMatrix:
                     counts.body_ir_modules += 1
                     counts.body_ir_module_paths.append(line)
         if native.is_file():
-            for line in native.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+            for line in io_result(native.read_text("utf-8", "strict"))?.split("\n"):
                 if line.startswith("redo-item: lowering\t"):
                     counts.lowering += 1
                     counts.lowering_items.append(line)
                     fields = line.split("\t")
                     if len(fields) >= 5:
-                        lowered_modules.add(fields[4])
+                        lowered_modules.add(fields[LOWERING_FILE_FIELD])
                 elif line.startswith("redo-codegen: "):
-                    document = parse(line[len("redo-codegen: "):]).map_err((error) => error.message())?
-                    execution = document.require("execution").map_err((error) => error.message())?.expect_str().map_err(
-                        (error) => error.message(),
-                    )?
+                    document = parse_json(line[len("redo-codegen: "):])?
+                    execution = required_text(document, "execution")?
                     if execution == "all_on_success":
-                        partitions = document.require("partitions").map_err((error) => error.message())?
-                        counts.llvm += partitions.expect_int().map_err((error) => error.message())?
+                        partitions = json_result(document.require("partitions"))?
+                        counts.llvm += json_result(partitions.expect_int())?
         counts.lowered_modules = len(lowered_modules)
         return Ok(counts)
 
@@ -413,9 +418,7 @@ model SemanticEditMatrix:
                 "edit\tfixture\tdeclarations/bodies/body_ir/lowering/llvm\tchecked_modules\t"
                 + "body_ir_modules\tlowered_modules\twarm_ms\tcold_ms\tverdict\n"
             )
-            Path(destination)
-                .write_text(header + "\n".join(self.rows) + "\n", "utf-8", "strict", None)
-                .map_err((error) => error.message())?
+            io_result(Path(destination).write_text(header + "\n".join(self.rows) + "\n", "utf-8", "strict", None))?
         return Ok(None)
 
 def verify_semantic_edit_matrix(root: Path) -> Result[None, str]:
@@ -1092,11 +1095,11 @@ def verify_renamed_admission(scratch: Path, original: Path) -> Result[None, str]
     admit_fact(compiler)?
     admitted_payload = verified_payload(payload)?
     admitted_compiler = verified_fact(compiler)?
-    physical = compiler.resolve().map_err((error) => error.message())?
+    physical = io_result(compiler.resolve())?
     key = hexlify(sha256.digest(physical.0.encode("utf-8")))
     records = home()?.joinpath("cache/compiler-facts")
     current = records.joinpath(key + ".crumb")
-    encoded = current.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(current)?
     assert encoded[:4] == b"CRMB"
     old = JsonValue.object({
         "digest": JsonValue.string(admitted_compiler.digest),
@@ -1104,7 +1107,7 @@ def verify_renamed_admission(scratch: Path, original: Path) -> Result[None, str]
         "provenance": JsonValue.string(compiler.0),
     })
     write(records.joinpath(key + ".json"), json_text(old)?)?
-    current.unlink().map_err((error) => error.message())?
+    io_result(current.unlink())?
     assert fact_identity(compiler)? == admitted_compiler.digest
     admit_fact(compiler)?
     assert current.is_file()
@@ -1150,7 +1153,7 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
             assert "native extern must contain a name and artifact" in reason
     write(path, "{\"search\":[\"other\"],\"macro_externs\":[]}")?
     assert json_text(readings.read(path)?)? != json_text(first)?
-    selected = first.require("search").map_err((error) => error.message())?
+    selected = json_result(first.require("search"))?
     assert json_text(selected)? == "[\"first\"]"
     write(path, "malformed")?
     match readings.read(path):
@@ -1162,6 +1165,13 @@ def verify_closure_readings(path: Path) -> Result[None, str]:
         Ok(_) =>
             assert false, "a deleted native closure cannot reuse earlier linking fields"
         Err(_) => pass
+    # A search entry that names no directory is refused at that entry.
+    write(path, "{\"search\":[\"first\",1]}")?
+    match closure_search(path, readings.read(path)?):
+        Ok(_) =>
+            assert false, "a search entry that names no directory was accepted"
+        Err(reason) =>
+            assert "at `search.1`" in reason, reason
     write(path, "{\"search\":[\"first\"],\"externs\":[[\"serde\",\"libserde.rlib\"]],\"unused_receipt\":true}")?
     assert json_text(readings.read(path)?)? == json_text(first)?
     return Ok(None)
@@ -1183,15 +1193,15 @@ def check_unit_admission(scratch: Path) -> Result[None, str]:
     assert proof.refusal == "producer refused" and proof.facts == "semantic proof"
     # The portable record is intentionally JSON. Changing its observation forces byte verification on import.
     portable = record_path(manifest)
-    mut fields = read_json(portable)?.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(read_json(portable)?.expect_object())?
     fields["observation"] = JsonValue.string("")
     write(portable, json_text(JsonValue.object(fields))?)?
-    stage.joinpath("fixture.incnfacts").unlink().map_err((error) => error.message())?
+    io_result(stage.joinpath("fixture.incnfacts").unlink())?
     import_publication(manifest)?
     key = hexlify(sha256.digest(manifest.0.encode("utf-8")))
     directory = home()?.joinpath("cache/unit-admissions")
     current = directory.joinpath(key + ".crumb")
-    raw = current.read_bytes().map_err((error) => error.message())?
+    raw = read_bytes(current)?
     assert raw[:4] == b"CRMB"
     decoded = decode_unit_admission(raw, manifest.0)?
     assert encode_unit_admission(manifest.0, decoded)? == raw
@@ -1200,10 +1210,10 @@ def check_unit_admission(scratch: Path) -> Result[None, str]:
     assert decoded.refusal == "producer refused"
     assert decode_unit_admission(raw, scratch.joinpath("different.incnlib").0).is_err()
     # Earlier homes stored these exact fields as JSON. Admission rewrites the verified generation as Crumb.
-    mut legacy = read_json(portable)?.expect_object().map_err((error) => error.message())?
+    mut legacy = json_result(read_json(portable)?.expect_object())?
     legacy["observation"] = JsonValue.string(proof.observation)
     write(directory.joinpath(key + ".json"), json_text(JsonValue.object(legacy))?)?
-    current.unlink().map_err((error) => error.message())?
+    io_result(current.unlink())?
     assert verified_payload(manifest)?.facts == "semantic proof"
     import_publication(manifest)?
     assert current.is_file()
@@ -1214,7 +1224,7 @@ def check_unit_admission(scratch: Path) -> Result[None, str]:
     rename(stage.0, target.0).map_err((error) => str(error))?
     moved = target.joinpath("fixture.incnlib")
     relocate_payload(moved, decoded)?
-    record_path(moved).unlink().map_err((error) => error.message())?
+    io_result(record_path(moved).unlink())?
     assert published_facts(moved)? == Some("semantic proof")
     match published_identity(moved):
         Err(reason) => assert reason == "producer refused"

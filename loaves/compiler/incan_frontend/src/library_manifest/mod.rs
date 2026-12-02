@@ -28,7 +28,26 @@ use incan_vocab::{
 };
 
 pub use checked_replay::CheckedExportReplay;
-pub use model::*;
+use model::legacy_library_contract_metadata;
+pub use model::{
+    AliasExport, CanonicalIdentityExport, CanonicalIdentityNamespaceExport, CanonicalIdentityOriginExport,
+    CanonicalIdentitySpanExport, ClassExport, CompiledProviderMetadata, ConstExport, EnumExport, EnumValueExport,
+    EnumValueTypeExport, EnumVariantAliasExport, EnumVariantExport, ExecutableRepresentationExport, ExportIdentity,
+    ExportIdentityKind, ExportIdentityProjection, FieldExport, FieldRequirementExport, FunctionExport,
+    ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTraitBoundOriginExport,
+    ImplementationTypeParamExport, LEGACY_LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION, LIBRARY_IDENTITY_GRAPH_SCHEMA_VERSION,
+    LibraryContractMetadata, LibraryExports, LibraryIdentityGraph, LibraryManifest, LibraryManifestError,
+    LibraryRustAbi, MadePrivateExport, MadePrivateTypeExport, MemberVisibilityExport, MethodExport, ModelExport,
+    NativeUnionExport, NativeUnionOwnerExport, NativeUnionProjection, NewtypeConstraintExport,
+    NewtypeConstraintKeyExport, NewtypeExport, NominalTypeOriginExport, ParamDefaultCallArgExport,
+    ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport, ParamExport, ParamKindExport,
+    PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport, PresetModelFieldExport,
+    PresetValueExport, PropertyExport, ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind,
+    ProviderFactRequirement, ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata, ReceiverExport,
+    SoftKeywordActivation, SoftKeywordExports, StaticExport, TraitExport, TypeAliasExport, TypeBoundExport,
+    TypeParamExport, TypeRef, VocabDesugarerArtifact, VocabExports, param_default_from_checked, params_from_checked,
+};
+pub(crate) use model::{function_export_from_checked, validate_source_signature};
 pub use ownership::OwnershipExport;
 pub use package_internal::{MemberPartialExport, PackageInternalExports, SourceDefaultExport};
 pub use type_projection::{

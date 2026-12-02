@@ -409,6 +409,7 @@ pub def assert_is_ok[T, E](result: Result[T, E], msg: str = "assertion failed: e
     """
     match result:
         Ok(value) => return value
+        # `E` has no bound to render it with, so the failure carries `msg` alone.
         Err(_) =>
             return fail_t(msg)
 

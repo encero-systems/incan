@@ -8,7 +8,17 @@ from std.environ import args, get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import repository_above, repository_root, write_stderr
+from check_support import (
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    repository_above,
+    repository_root,
+    required_text,
+    write,
+    write_stderr,
+)
 from oven_tests import (
     LOWERING_RESERVATION_BYTES,
     PROJECT_RESERVATION_BYTES as OVEN_PROJECT_RESERVATION_BYTES,
@@ -51,6 +61,11 @@ pub const CENSUS_WORKER_RESERVATION_BYTES: int = 2 * GIB
 # The census case that drives the installed language server live: initialization, navigation, call hierarchy and the
 # stale-buffer contract. The census runs it with `INCAN_LSP` naming the installed server, so no gate repeats it.
 pub const LSP_CONTRACT_CASE: str = "graph/incan/relationships"
+# Where each operand of an internal phase sits after `--phase`, as `verification_phase_arguments` passes them.
+const PHASE_NAME_ARGUMENT: int = 0
+const PHASE_RUN_ARGUMENT: int = 1
+const PHASE_JOBS_ARGUMENT: int = 2
+const PHASE_TIMEOUT_ARGUMENT: int = 3
 
 
 pub enum VerificationPhase(str):
@@ -124,10 +139,7 @@ pub def verify(output: Path, jobs: int, timeout_seconds: int) -> Result[Path, st
 
     # 3. The caller receives one durable evidence directory even on hosts with shared temporary storage.
     summary = baseline_summary(report) + f"; {suites} Rust facet suites\n"
-    installation.run
-        .joinpath("summary.txt")
-        .write_text(summary, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(installation.run.joinpath("summary.txt"), summary)?
     println(summary.strip())
     return Ok(installation.run)
 
@@ -159,7 +171,7 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
         name = verification_phase_name(plan.phase)
         trace_environment = verification_trace_environment(installation.run, name, retain_traces)
         if retain_traces:
-            Path(trace_environment["INCAN_ENGINE_TRACE"]).mkdir(true, true).map_err((error) => error.message())?
+            make_directory(Path(trace_environment["INCAN_ENGINE_TRACE"]))?
         invocations.append(
             Invocation(
                 arguments=verification_phase_arguments(
@@ -192,15 +204,12 @@ def run_concurrent_gates(installation: Installation) -> Result[tuple[BaselineRep
     for plan in plans:
         name = verification_phase_name(plan.phase)
         timing = installation.run.joinpath(f"phase-timing-{name}.txt")
-        seconds = float(timing.read_text("utf-8", "strict").map_err((error) => error.message())?.strip())
+        seconds = float(read(timing)?.strip())
         append_timing(installation.run.joinpath("phase-timings.tsv"), name, seconds)?
     report = installed_contract_report(installation)?
     require_lsp_contract(report)?
     suites = int(
-        installation.run
-            .joinpath("rust-facet-count.txt")
-            .read_text("utf-8", "strict")
-            .map_err((error) => error.message())?.strip(),
+        read(installation.run.joinpath("rust-facet-count.txt"))?.strip(),
     )
     return Ok((report, suites))
 
@@ -219,11 +228,11 @@ pub def installed_verification_failure(run: Path, names: list[str]) -> str:
 def read_census_runner_failure(run: Path) -> Result[str, str]:
     """Read only one complete, bounded UTF-8 cause from the finished Census child."""
     path = run.joinpath(CENSUS_RUNNER_FAILURE)
-    size = path.stat().and_then((metadata) => metadata.size()).map_err((error) => error.message())?
+    size = io_result(path.stat().and_then((metadata) => metadata.size()))?
     if size == 0 or size > CENSUS_RUNNER_FAILURE_LIMIT:
-        return Err("invalid Census runner failure size")
-    file = path.open("rb").map_err((error) => error.message())?
-    raw = file.read_exact(size).map_err((error) => error.message())?
+        return Err(f"invalid Census runner failure size {size} in {path.0}")
+    file = io_result(path.open("rb"))?
+    raw = io_result(file.read_exact(size))?
     return raw.decode("utf-8", "strict").map_err((_) => "Census runner failure is not UTF-8")
 
 
@@ -231,7 +240,7 @@ pub def pin_phase_verifier(executable: Path, run: Path) -> Result[Path, str]:
     """Hold the running script's executable for later phases, even when Oven publishes another script to the shared output path."""
     pinned = run.joinpath("phase-verifier")
     if pinned.hardlink_to(executable).is_err():
-        return executable.copy(pinned, true, true).map_err((error) => error.message())
+        return io_result(executable.copy(pinned, true, true))
     return Ok(pinned)
 
 
@@ -331,10 +340,10 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
     """Run one internal installed-verification phase in the existing evidence directory."""
     if len(arguments) != 4:
         return Err("internal verification phase needs NAME RUN JOBS TIMEOUT")
-    phase = parse_verification_phase(arguments[0])?
-    run = Path(arguments[1]).resolve().map_err((error) => error.message())?
-    jobs = phase_positive(arguments[2], "jobs")?
-    timeout_seconds = phase_positive(arguments[3], "timeout")?
+    phase = parse_verification_phase(arguments[PHASE_NAME_ARGUMENT])?
+    run = io_result(Path(arguments[PHASE_RUN_ARGUMENT]).resolve())?
+    jobs = phase_positive(arguments[PHASE_JOBS_ARGUMENT], "jobs")?
+    timeout_seconds = phase_positive(arguments[PHASE_TIMEOUT_ARGUMENT], "timeout")?
     installation = phase_installation(run, jobs, timeout_seconds)?
     started = Instant.now()
     trace = verification_release_trace()?
@@ -353,10 +362,7 @@ def run_phase(arguments: list[str]) -> Result[None, str]:
         _ => Ok(None)
     outcome?
     finished?
-    installation.run
-        .joinpath(f"phase-timing-{name}.txt")
-        .write_text(str(started.elapsed().as_secs_f64()) + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(installation.run.joinpath(f"phase-timing-{name}.txt"), str(started.elapsed().as_secs_f64()) + "\n")?
     return Ok(None)
 
 
@@ -370,10 +376,7 @@ def run_selected_phase(
         VerificationPhase.Oven => run_oven_tests(installation, span)?
         VerificationPhase.RustFacets =>
             suites = run_rust_facets(installation)?
-            installation.run
-                .joinpath("rust-facet-count.txt")
-                .write_text(str(suites) + "\n", "utf-8", "strict", None)
-                .map_err((error) => error.message())?
+            write(installation.run.joinpath("rust-facet-count.txt"), str(suites) + "\n")?
         VerificationPhase.DriverIntegration => run_driver_integration(installation)?
         VerificationPhase.Census =>
             runner = build_census_runner(installation, trace)?
@@ -409,12 +412,12 @@ def phase_positive(text: str, name: str) -> Result[int, str]:
 
 def phase_installation(run: Path, jobs: int, timeout_seconds: int) -> Result[Installation, str]:
     """Resolve the checkout from the directory the parent assigned to the pinned verifier process."""
-    directory = Path(".").resolve().map_err((error) => error.message())?
+    directory = io_result(Path(".").resolve())?
     root = repository_above(directory)?
     home_text = get_or("INCAN_HOME", "")
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
-    home = Path(home_text).resolve().map_err((error) => error.message())?
+    home = io_result(Path(home_text).resolve())?
     oven = home.joinpath("bin/incan")
     lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
     if not oven.is_file() or not lsp.is_file():
@@ -429,22 +432,22 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
     baseline = installation.root.joinpath("workspaces/contracts/pass-baseline.txt")
     log = installation.run.joinpath("contracts.log")
     return check_baseline(
-        baseline.read_text("utf-8", "strict").map_err((error) => error.message())?,
-        log.read_text("utf-8", "strict").map_err((error) => error.message())?,
+        read(baseline)?,
+        read(log)?,
     )
 
 
 pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
     """Refuse stale generations and nonlocal paths in portable installed content after local observations may exist."""
-    installation = home.resolve().map_err((error) => error.message())?
+    installation = io_result(home.resolve())?
     toolchain = installation.joinpath(TOOLCHAIN_DIRECTORY)
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
-    if len(toolchain.rglob("*.previous.*").map_err((error) => error.message())?) > 0:
+    if len(io_result(toolchain.rglob("*.previous.*"))?) > 0:
         return Err("stale toolchain generation")
     for document in release_json_documents(toolchain)?:
         value = JsonValue
-            .parse(document.read_text("utf-8", "strict").map_err((error) => error.message())?)
+            .parse(read(document)?)
             .map_err((error) => f"{document.0}: {error.message()}")?
         for observed in strings_and_keys(value)?:
             path = audited_path(observed)
@@ -454,20 +457,24 @@ pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, s
     builders = [builder for builder in builder_paths if builder != ""]
     if len(builders) == 0:
         return Ok(None)
-    for document in toolchain.rglob("*").map_err((error) => error.message())?:
+    for document in io_result(toolchain.rglob("*"))?:
         if document.is_file() and not is_relocation_observation_cache(document):
             match document.read_text("utf-8", "strict"):
                 Ok(text) =>
                     for builder in builders:
                         if f"{builder}/" in text:
                             return Err(f"installed records name the builder: {builder}")
-                Err(_) => pass
+                # Content that is not UTF-8 text, such as an executable, holds no records; a file that cannot be read
+                # leaves the audit unfinished.
+                Err(error) =>
+                    if error.operation != "decode":
+                        return Err(f"cannot audit installed file: {error.message()}")
     return Ok(None)
 
 
 pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
     """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
-    toolchain = home.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = io_result(home.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
     for name in ["native", "loaves"]:
@@ -475,7 +482,7 @@ pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
         if not directory.is_dir():
             continue
         for pattern in ["*observations.crumb", "*observations.json"]:
-            caches = directory.rglob(pattern).map_err((error) => error.message())?
+            caches = io_result(directory.rglob(pattern))?
             if len(caches) > 0:
                 return Err(f"installed archive retained path-keyed observations: {caches[0].0}")
     return Ok(None)
@@ -487,7 +494,7 @@ def release_json_documents(toolchain: Path) -> Result[list[Path], str]:
     for name in ["native", "loaves"]:
         directory = toolchain.joinpath(name)
         if directory.is_dir():
-            documents += [path for path in directory.rglob("*.json").map_err((error) => error.message())? if not is_relocation_observation_cache(
+            documents += [path for path in io_result(directory.rglob("*.json"))? if not is_relocation_observation_cache(
                 path,
             )]
     for name in ["closure.json", "selected.json"]:
@@ -508,14 +515,14 @@ def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installatio
     home_text = get_or("INCAN_HOME", "")
     if home_text == "":
         return Err("INCAN_HOME must select the installed release")
-    home = Path(home_text).resolve().map_err((error) => error.message())?
+    home = io_result(Path(home_text).resolve())?
     oven = home.joinpath("bin/incan")
     lsp = Path(get_or("INCAN_LSP", home.joinpath("bin/incan-lsp").0))
     if not oven.is_file() or not lsp.is_file():
         return Err("the installed Oven and language server are required")
-    output.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory.try_new_with("run.", "", Some(output)).map_err((error) => error.message())?
-    run = temporary.persist().map_err((error) => error.message())?
+    make_directory(output)?
+    temporary = io_result(TemporaryDirectory.try_new_with("run.", "", Some(output)))?
+    run = io_result(temporary.persist())?
     require_shipped_standard_sources(home)?
     retain_input_digests(run, oven, lsp)?
     return Ok(
@@ -552,25 +559,21 @@ def remember_census_runner_failure(run: Path, reason: str) -> Result[None, str]:
     contents = reason.encode("utf-8")
     if len(contents) > CENSUS_RUNNER_FAILURE_LIMIT:
         return Ok(None)
-    temporary = TemporaryDirectory.try_new_with(".census-cause.", "", Some(run)).map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new_with(".census-cause.", "", Some(run)))?
     staged = temporary.path().joinpath(CENSUS_RUNNER_FAILURE)
-    staged.write_bytes(contents).map_err((error) => error.message())?
-    _ = staged.replace(run.joinpath(CENSUS_RUNNER_FAILURE)).map_err((error) => error.message())?
+    io_result(staged.write_bytes(contents))?
+    _ = io_result(staged.replace(run.joinpath(CENSUS_RUNNER_FAILURE)))?
     return Ok(None)
 
 
 def build_runner(installation: Installation) -> Result[Path, str]:
     """Build a private copy of the contract runner with the installed compiler."""
     project = installation.run.joinpath("runner")
-    project.mkdir(true, true).map_err((error) => error.message())?
-    _ = installation.root
-        .joinpath("workspaces/contracts/loaf.toml")
-        .copy(project.joinpath("loaf.toml"), true, true)
-        .map_err((error) => error.message())?
-    _ = installation.root
-        .joinpath("workspaces/contracts/src")
-        .copy(project.joinpath("src"), true, true)
-        .map_err((error) => error.message())?
+    make_directory(project)?
+    _ = io_result(
+        installation.root.joinpath("workspaces/contracts/loaf.toml").copy(project.joinpath("loaf.toml"), true, true),
+    )?
+    _ = io_result(installation.root.joinpath("workspaces/contracts/src").copy(project.joinpath("src"), true, true))?
     require_step(
         command_step(
             installation,
@@ -612,16 +615,16 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
     that a release binary build does not execute.
     """
     output = installation.run.joinpath("rust-tests")
-    output.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(output)?
     mut planned: list[ReservedStep] = []
     mut projects: list[str] = []
     environment = builder_environment(installation, release_builder_bakery())
     manifests = sorted(
-        [path.0 for path in installation.root.joinpath("loaves").rglob("loaf.toml").map_err((error) => error.message())?],
+        [path.0 for path in io_result(installation.root.joinpath("loaves").rglob("loaf.toml"))?],
     )
     for manifest_text in manifests:
         manifest = Path(manifest_text)
-        text = manifest.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = read(manifest)?
         if not owns_rust_facet(text):
             continue
         project = manifest.parent()
@@ -659,14 +662,12 @@ def run_rust_facets(installation: Installation) -> Result[int, str]:
 def run_driver_integration(installation: Installation) -> Result[None, str]:
     """Build direct-driver fixtures and run the Incan identity and runtime-closure verification programs."""
     evidence = installation.run.joinpath("driver-integration")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(evidence)?
     oven = installation.home.joinpath("bin/oven")
     if not oven.is_file():
         return Err("the installed Oven project command is required for direct-driver integration")
     toolchain = installation.home.joinpath(TOOLCHAIN_DIRECTORY)
-    manifest = JsonValue
-        .parse(toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
+    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     driver = installed_path(toolchain, json_text(manifest, "driver")?)
     sysroot = installed_path(toolchain, json_text(manifest, "sysroot")?)
 
@@ -687,32 +688,23 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         return Err(f"native description helper was not built: {helper.0}")
 
     identity_project = evidence.joinpath("identity-probe")
-    identity_project.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    identity_project
-        .joinpath("loaf.toml")
-        .write_text(
-            "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
-            "utf-8",
-            "strict",
-            None,
-        )
-        .map_err((error) => error.message())?
-    identity_project
-        .joinpath("src/main.incn")
-        .write_text(
-            "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
-            "utf-8",
-            "strict",
-            None,
-        )
-        .map_err((error) => error.message())?
+    make_directory(identity_project.joinpath("src"))?
+    write(
+        identity_project.joinpath("loaf.toml"),
+        "[project]\nname = \"identity_probe\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+    )?
+    write(
+        identity_project.joinpath("src/main.incn"),
+        "def main() -> None:\n    \"\"\"Run the direct-driver identity probe.\"\"\"\n    println(\"identity\")\n",
+    )?
     identity_unit = evidence.joinpath("identity.unit.json")
     describe_unit(installation, oven, identity_project.joinpath("src/main.incn"), identity_unit)?
     identity_program = evidence.joinpath("verify_identity.incn")
-    _ = installation.root
-        .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
-        .copy(identity_program, true, true)
-        .map_err((error) => error.message())?
+    _ = io_result(
+        installation.root
+            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_identity.incn")
+            .copy(identity_program, true, true),
+    )?
     require_step(
         command_step(
             installation,
@@ -728,14 +720,15 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
         "loaves/toolchain/incan-rustc-driver/tests/fixtures/runtime_dependencies/empty.incn",
     )
     template_source = evidence.joinpath("runtime-template.incn")
-    _ = fixture.copy(template_source, true, true).map_err((error) => error.message())?
+    _ = io_result(fixture.copy(template_source, true, true))?
     runtime_unit = evidence.joinpath("runtime.unit.json")
     describe_unit(installation, oven, template_source, runtime_unit)?
     runtime_program = evidence.joinpath("verify_runtime_requirements.incn")
-    _ = installation.root
-        .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_runtime_requirements.incn")
-        .copy(runtime_program, true, true)
-        .map_err((error) => error.message())?
+    _ = io_result(
+        installation.root
+            .joinpath("loaves/toolchain/incan-rustc-driver/tests/verify_runtime_requirements.incn")
+            .copy(runtime_program, true, true),
+    )?
     require_step(
         command_step(
             installation,
@@ -777,7 +770,7 @@ def describe_unit(installation: Installation, oven: Path, source: Path, output: 
         return Err(f"cannot describe {source.0}: {diagnostic}")
     source_text = RustString.from_utf8(result.stdout).map_err((error) => error.to_string())?
     _ = JsonValue.parse(source_text).map_err((error) => f"invalid unit for {source.0}: {error.message()}")?
-    return output.write_text(source_text, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(output, source_text)
 
 
 def installed_path(toolchain: Path, value: str) -> Path:
@@ -789,7 +782,7 @@ def installed_path(toolchain: Path, value: str) -> Path:
 
 def json_text(value: JsonValue, key: str) -> Result[str, str]:
     """Return one required JSON string field."""
-    return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => error.message())
+    return required_text(value, key)
 
 
 pub def require_lsp_contract(report: Borrowed[BaselineReport]) -> Result[None, str]:
@@ -834,8 +827,8 @@ def run_contracts(installation: Installation, runner: Path) -> Result[BaselineRe
         return Err(f"contract runner exited {code}; evidence: {installation.run.0}")
     baseline = installation.root.joinpath("workspaces/contracts/pass-baseline.txt")
     report = check_baseline(
-        baseline.read_text("utf-8", "strict").map_err((error) => error.message())?,
-        log.read_text("utf-8", "strict").map_err((error) => error.message())?,
+        read(baseline)?,
+        read(log)?,
     )?
     write_json(installation.run.joinpath("counts.json"), counts_json(report.counts))?
     return Ok(report)
@@ -972,12 +965,12 @@ def strings_and_keys(value: JsonValue) -> Result[list[str], str]:
     """Collect every JSON string and object key for the relocation audit."""
     mut values: list[str] = []
     if value.is_str():
-        values.append(value.expect_str().map_err((error) => error.message())?)
+        values.append(json_result(value.expect_str())?)
     elif value.is_array():
-        for entry in value.expect_array().map_err((error) => error.message())?:
+        for entry in json_result(value.expect_array())?:
             values += strings_and_keys(entry)?
     elif value.is_object():
-        fields = value.expect_object().map_err((error) => error.message())?
+        fields = json_result(value.expect_object())?
         for key in fields.keys():
             values.append(key)
             values += strings_and_keys(fields[key])?
@@ -986,20 +979,11 @@ def strings_and_keys(value: JsonValue) -> Result[list[str], str]:
 
 def retain_input_digests(run: Path, oven: Path, lsp: Path) -> Result[None, str]:
     """Retain the installed commands' and optional source archive's exact SHA-256 identities."""
-    run
-        .joinpath("oven.sha256")
-        .write_text(f"{digest(oven)?}  {oven.0}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    run
-        .joinpath("lsp.sha256")
-        .write_text(f"{digest(lsp)?}  {lsp.0}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(run.joinpath("oven.sha256"), f"{digest(oven)?}  {oven.0}\n")?
+    write(run.joinpath("lsp.sha256"), f"{digest(lsp)?}  {lsp.0}\n")?
     archive = Path(get_or("INCAN_RELEASE_ARCHIVE", ""))
     if archive.is_file():
-        run
-            .joinpath("archive.sha256")
-            .write_text(f"{digest(archive)?}  {archive.0}\n", "utf-8", "strict", None)
-            .map_err((error) => error.message())?
+        write(run.joinpath("archive.sha256"), f"{digest(archive)?}  {archive.0}\n")?
     return Ok(None)
 
 

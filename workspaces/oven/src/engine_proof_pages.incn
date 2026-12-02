@@ -12,6 +12,7 @@ from pub::internal_models_bindings import single_row_reference_prefix
 from engine_lowering_evidence import BODY_ROWS, FUNCTION_ROWS, LoweringEvidence, LoweringWork, ProofSelection, body_values, function_values
 from engine_proof_records import ProofEvidence, append_evidence, render_report, report_json
 from graph_read_demands import GraphDemand
+from pub::incan_platform.error_text import store_result
 
 pub const PAGE_ROWS: int = 128
 const HEAD: bytes = b"prfhed\x00"
@@ -184,8 +185,8 @@ def content_key(digest: str) -> str:
 def content(selected: Snapshot, digest: str) -> Result[bytes, str]:
     """Verify the page bytes against the immutable root named by the manifest."""
     if len(digest) != 64:
-        return Err("invalid engine proof content identity")
-    match get(selected, content_key(digest)).map_err((error) => error.message())?:
+        return Err(f"invalid engine proof content identity {digest}")
+    match store_result(get(selected, content_key(digest)))?:
         None => return Err("engine proof content missing: " + digest)
         Some(encoded) =>
             if hexlify(sha256.digest(encoded)) != digest:

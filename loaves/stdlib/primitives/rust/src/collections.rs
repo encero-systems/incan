@@ -10,6 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use crate::errors::{raise, raise_value_error};
+use crate::iter::nonnegative_count;
+use crate::positions::{index_position, int_length};
 use incan_lang::errors::{IncanError, key_not_found_in_dict};
 use incan_lang::indexing::normalize_slice_bounds;
 
@@ -22,15 +24,18 @@ use incan_lang::indexing::normalize_slice_bounds;
 #[inline]
 #[track_caller]
 pub fn normalize_list_index(len: usize, index: i64) -> usize {
-    let len_i = len as i64;
-    let mut i = index;
-    if i < 0 {
-        i += len_i;
-    }
-    if i < 0 || i >= len_i {
+    let position = if index < 0 {
+        // A negative index counts back from the end, so `-1` names the last element.
+        usize::try_from(index.unsigned_abs())
+            .ok()
+            .and_then(|back| len.checked_sub(back))
+    } else {
+        usize::try_from(index).ok().filter(|&position| position < len)
+    };
+    let Some(position) = position else {
         raise(IncanError::index_out_of_range_for("list", index, len));
-    }
-    i as usize
+    };
+    position
 }
 
 /// Get a list element by a signed index and forward the caller's location on a bounds failure.
@@ -110,7 +115,7 @@ pub fn list_repeat<T: Clone>(value: T, count: i64) -> Vec<T> {
     if count < 0 {
         raise_value_error(&format!("list.repeat count must be non-negative, got {count}"));
     }
-    vec![value; count as usize]
+    vec![value; nonnegative_count(count)]
 }
 
 /// Count occurrences of a value in a list.
@@ -120,7 +125,7 @@ pub fn list_count<T>(list: &[T], value: &T) -> i64
 where
     T: PartialEq,
 {
-    list.iter().filter(|item| *item == value).count() as i64
+    int_length(list.iter().filter(|item| *item == value).count())
 }
 
 /// Whether a list contains a value, by equality.
@@ -316,7 +321,7 @@ where
     T: PartialEq,
 {
     match list.iter().position(|item| item == value) {
-        Some(index) => index as i64,
+        Some(index) => int_length(index),
         None => raise(IncanError::list_value_not_found()),
     }
 }
@@ -336,7 +341,7 @@ pub fn list_slice<T: Clone>(list: &[T], start: Option<i64>, end: Option<i64>, st
         raise(IncanError::slice_step_zero());
     }
 
-    let len = list.len() as i64;
+    let len = int_length(list.len());
 
     let (start_idx, end_idx) = normalize_slice_bounds(len, start, end, step);
 
@@ -345,14 +350,14 @@ pub fn list_slice<T: Clone>(list: &[T], start: Option<i64>, end: Option<i64>, st
 
     if step > 0 {
         while i < end_idx {
-            if let Some(v) = list.get(i as usize) {
+            if let Some(v) = list.get(index_position(i)) {
                 out.push(v.clone());
             }
             i += step;
         }
     } else {
         while i > end_idx {
-            if let Some(v) = list.get(i as usize) {
+            if let Some(v) = list.get(index_position(i)) {
                 out.push(v.clone());
             }
             i += step; // negative
@@ -403,7 +408,11 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        __private, HashMap, HashSet, dict_contains_key, dict_get, dict_get_mut, dict_not_contains_key, list_concat,
+        list_contains, list_count, list_extend, list_get, list_index, list_not_contains, list_remove, list_repeat,
+        list_slice, list_swap, set_contains, set_not_contains,
+    };
 
     #[test]
     fn containment_helpers_answer_membership_for_each_container() {

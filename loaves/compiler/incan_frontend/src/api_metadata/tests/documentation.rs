@@ -1,7 +1,7 @@
 //! Documentation split from checked API compile facts and restored by anchor (RFC 179).
 
 use super::metadata_for;
-use crate::api_metadata::{CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage};
+use crate::api_metadata::{ApiDocumentationError, CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage};
 use crate::library_manifest::LibraryContractMetadata;
 
 /// Contract metadata whose checked API documents a function, a model and one of its methods.
@@ -45,14 +45,16 @@ fn documentation_splits_from_api_compile_facts_and_restores_by_anchor() -> Resul
         3,
         "the function, the model and its method are documented: {anchors:?}"
     );
-    let encoded = serde_json::to_string(&facts).map_err(|error| error.to_string())?;
+    let encoded = serde_json::to_string(&facts).map_err(|error| format!("cannot encode the compile facts: {error}"))?;
     for docstring in ["The list price.", "An amount in cents.", "Twice the amount."] {
         assert!(
             !encoded.contains(docstring),
             "the compile facts carry no documentation, found {docstring:?}"
         );
     }
-    facts.restore_documentation(documentation)?;
+    facts
+        .restore_documentation(documentation)
+        .map_err(|refusal| format!("cannot restore the split documentation: {refusal}"))?;
     assert_eq!(
         facts, original,
         "restoring the documentation gives back the checked API"
@@ -69,6 +71,9 @@ fn documentation_for_another_anchor_is_refused() -> Result<(), String> {
         Ok(()) => return Err("documentation for another anchor was restored".to_owned()),
         Err(refusal) => refusal,
     };
-    assert!(refusal.contains("elsewhere"), "the refusal names the entry: {refusal}");
+    assert!(
+        matches!(&refusal, ApiDocumentationError::AnchorMismatch { anchor, .. } if anchor == "elsewhere"),
+        "the refusal names the entry: {refusal}"
+    );
     Ok(())
 }

@@ -1,6 +1,10 @@
 //! Alias, partial-preset, newtype-cycle and method alias declaration validation.
 
-use super::*;
+use super::{
+    CallArg, CompileError, Declaration, DictEntry, Expr, HashMap, HashSet, ListEntry, MethodAliasDecl, MethodDecl,
+    MethodPartialDecl, PartialArg, Program, Span, Spanned, Type, TypeChecker, Visibility, declaration_name, errors,
+    is_public_decl,
+};
 
 impl TypeChecker {
     /// Validate alias and partial relationships that need declaration-level context before symbol collection flattens

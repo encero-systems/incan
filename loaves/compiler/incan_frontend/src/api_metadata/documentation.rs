@@ -21,6 +21,34 @@ pub struct ApiDocumentation {
     pub docstring_sections: Option<ApiDocstring>,
 }
 
+/// Why documentation split off a checked API package cannot be put back.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ApiDocumentationError {
+    /// An entry's position lies past the package's documentable items.
+    #[error("documentation for `{anchor}` names item {position} of a package with {documentable} documentable items")]
+    OutOfRange {
+        /// The anchor the entry documents.
+        anchor: String,
+        /// The position the entry names.
+        position: usize,
+        /// How many documentable items the package has.
+        documentable: usize,
+    },
+    /// An entry's position names an item with another anchor.
+    #[error("documentation for `{anchor}` names item {position}, which is `{found}`")]
+    AnchorMismatch {
+        /// The anchor the entry documents.
+        anchor: String,
+        /// The position the entry names.
+        position: usize,
+        /// The anchor of the item at that position.
+        found: String,
+    },
+    /// Documentation names a checked API that the contract metadata does not carry.
+    #[error("documentation names a checked API the contract metadata does not carry")]
+    NoCheckedApi,
+}
+
 /// One item of a checked API package that can carry documentation: its anchor and its two documentation fields.
 struct DocumentedSlot<'a> {
     anchor: &'a SourceAnchor,
@@ -46,21 +74,23 @@ impl CheckedApiMetadataPackage {
 
     /// Put documentation taken by [`Self::take_documentation`] back, refusing an entry whose position names another
     /// anchor or lies past the package's documentable items.
-    pub fn restore_documentation(&mut self, documentation: Vec<ApiDocumentation>) -> Result<(), String> {
+    pub fn restore_documentation(&mut self, documentation: Vec<ApiDocumentation>) -> Result<(), ApiDocumentationError> {
         let mut slots = documented_slots(self);
         let documentable = slots.len();
         for entry in documentation {
-            let slot = slots.get_mut(entry.position).ok_or_else(|| {
-                format!(
-                    "documentation for `{}` names item {} of a package with {documentable} documentable items",
-                    entry.anchor, entry.position
-                )
-            })?;
+            let Some(slot) = slots.get_mut(entry.position) else {
+                return Err(ApiDocumentationError::OutOfRange {
+                    anchor: entry.anchor,
+                    position: entry.position,
+                    documentable,
+                });
+            };
             if slot.anchor.id != entry.anchor {
-                return Err(format!(
-                    "documentation for `{}` names item {}, which is `{}`",
-                    entry.anchor, entry.position, slot.anchor.id
-                ));
+                return Err(ApiDocumentationError::AnchorMismatch {
+                    anchor: entry.anchor,
+                    position: entry.position,
+                    found: slot.anchor.id.clone(),
+                });
             }
             *slot.docstring = entry.docstring;
             *slot.docstring_sections = entry.docstring_sections;
@@ -82,11 +112,11 @@ impl LibraryContractMetadata {
     }
 
     /// Restore documentation split off by [`Self::split_documentation`].
-    pub fn restore_documentation(&mut self, documentation: Vec<ApiDocumentation>) -> Result<(), String> {
+    pub fn restore_documentation(&mut self, documentation: Vec<ApiDocumentation>) -> Result<(), ApiDocumentationError> {
         match self.api.as_mut() {
             Some(api) => api.restore_documentation(documentation),
             None if documentation.is_empty() => Ok(()),
-            None => Err("documentation names a checked API the contract metadata does not carry".to_owned()),
+            None => Err(ApiDocumentationError::NoCheckedApi),
         }
     }
 }

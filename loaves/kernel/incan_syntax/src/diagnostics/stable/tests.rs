@@ -1,7 +1,10 @@
 use crate::ast::{ImportDecl, ImportKind, Spanned, Visibility};
 use crate::diagnostics::{errors, lints};
 
-use super::*;
+use super::{
+    CompileError, Declaration, DiagnosticOrigin, DiagnosticPhase, DiagnosticPosition, Program, SourcePositionIndex,
+    Span, code_for_error, explain, phase_for_typecheck_span, stable_diagnostic,
+};
 
 /// One retained line-start table preserves byte-offset behavior at line boundaries and inside UTF-8 scalars.
 #[test]
@@ -577,11 +580,11 @@ fn immutable_argument_to_mut_parameter_uses_its_stable_code_issue1773() -> Resul
 
 /// An uncopyable retained dictionary lookup reports its stable code and explains the unavailable copy.
 #[test]
-fn kept_dict_lookup_of_a_value_that_cannot_be_copied_uses_its_stable_code() {
+fn kept_dict_lookup_of_a_value_that_cannot_be_copied_uses_its_stable_code() -> Result<(), String> {
     let refusal = errors::kept_dict_lookup_value_cannot_be_copied("Generator[int]", Span::default());
     assert_eq!(code_for_error(&refusal, DiagnosticPhase::Typecheck), "INCAN-T0118");
     let Some(entry) = explain("INCAN-T0118") else {
-        panic!("INCAN-T0118 must have a catalog explanation");
+        return Err("INCAN-T0118 must have a catalog explanation".to_string());
     };
     assert_eq!(entry.severity, "error");
     assert_eq!(entry.phase, "typecheck");
@@ -605,11 +608,12 @@ fn kept_dict_lookup_of_a_value_that_cannot_be_copied_uses_its_stable_code() {
         "the hint names exactly which method calls count as reading, got {:?}",
         refusal.hints()
     );
+    Ok(())
 }
 
 /// Route and operator refusals retain their distinct codes, notes and source-level remedies.
 #[test]
-fn route_handler_and_type_parameter_operator_refusals_use_distinct_stable_codes() {
+fn route_handler_and_type_parameter_operator_refusals_use_distinct_stable_codes() -> Result<(), String> {
     let return_type = errors::route_handler_return_not_response("create_user", "int", Span::default());
     let unbound = errors::route_handler_parameter_unbound(
         "create",
@@ -632,7 +636,7 @@ fn route_handler_and_type_parameter_operator_refusals_use_distinct_stable_codes(
     );
     for code in ["INCAN-T0107", "INCAN-T0108", "INCAN-T0109", "INCAN-T0112"] {
         let Some(entry) = explain(code) else {
-            panic!("{code} must have a catalog explanation");
+            return Err(format!("{code} must have a catalog explanation"));
         };
         assert_eq!(entry.severity, "error");
         assert_eq!(entry.phase, "typecheck");
@@ -655,6 +659,7 @@ fn route_handler_and_type_parameter_operator_refusals_use_distinct_stable_codes(
         "the remedy must name the operator's trait hook, got {:?}",
         operator.hints()
     );
+    Ok(())
 }
 
 /// Issue #1790: the refused receiver spelling on a method decorator has its own explainable code, and its remedy

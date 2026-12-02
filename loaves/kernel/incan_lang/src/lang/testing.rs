@@ -24,15 +24,15 @@ pub type TestingAssertHelperInfo = LangItemInfo<TestingAssertHelperId>;
 
 /// Canonical `std.testing` assertion helpers with compiler-specialized emission.
 pub const TESTING_ASSERT_HELPERS: &[TestingAssertHelperInfo] = &[
-    assert_helper(TestingAssertHelperId::Assert, "assert"),
-    assert_helper(TestingAssertHelperId::AssertFalse, "assert_false"),
-    assert_helper(TestingAssertHelperId::AssertEq, "assert_eq"),
-    assert_helper(TestingAssertHelperId::AssertNe, "assert_ne"),
-    assert_helper(TestingAssertHelperId::AssertIsSome, "assert_is_some"),
-    assert_helper(TestingAssertHelperId::AssertIsNone, "assert_is_none"),
-    assert_helper(TestingAssertHelperId::AssertIsOk, "assert_is_ok"),
-    assert_helper(TestingAssertHelperId::AssertIsErr, "assert_is_err"),
-    assert_helper(TestingAssertHelperId::AssertRaises, "assert_raises"),
+    assert_helper(TestingAssertHelperId::Assert),
+    assert_helper(TestingAssertHelperId::AssertFalse),
+    assert_helper(TestingAssertHelperId::AssertEq),
+    assert_helper(TestingAssertHelperId::AssertNe),
+    assert_helper(TestingAssertHelperId::AssertIsSome),
+    assert_helper(TestingAssertHelperId::AssertIsNone),
+    assert_helper(TestingAssertHelperId::AssertIsOk),
+    assert_helper(TestingAssertHelperId::AssertIsErr),
+    assert_helper(TestingAssertHelperId::AssertRaises),
 ];
 
 /// Resolve an assertion helper spelling to its stable id.
@@ -45,14 +45,21 @@ pub fn assert_helper_from_str(name: &str) -> Option<TestingAssertHelperId> {
 
 /// Return the canonical spelling for an assertion helper id.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn assert_helper_as_str(id: TestingAssertHelperId) -> &'static str {
-    TESTING_ASSERT_HELPERS
-        .iter()
-        .find(|helper| helper.id == id)
-        .unwrap_or_else(|| panic!("testing assert helper info missing"))
-        .canonical
+/// The match is exhaustive over the closed enum, so a new helper does not compile without its spelling, and
+/// [`TESTING_ASSERT_HELPERS`] builds each entry's spelling from this match, so the two cannot disagree.
+#[must_use]
+pub const fn assert_helper_as_str(id: TestingAssertHelperId) -> &'static str {
+    match id {
+        TestingAssertHelperId::Assert => "assert",
+        TestingAssertHelperId::AssertFalse => "assert_false",
+        TestingAssertHelperId::AssertEq => "assert_eq",
+        TestingAssertHelperId::AssertNe => "assert_ne",
+        TestingAssertHelperId::AssertIsSome => "assert_is_some",
+        TestingAssertHelperId::AssertIsNone => "assert_is_none",
+        TestingAssertHelperId::AssertIsOk => "assert_is_ok",
+        TestingAssertHelperId::AssertIsErr => "assert_is_err",
+        TestingAssertHelperId::AssertRaises => "assert_raises",
+    }
 }
 
 /// Return the canonical fully qualified `std.testing` path for an assertion helper.
@@ -103,11 +110,11 @@ pub fn assert_comparison_failure_kind(id: TestingAssertHelperId) -> Option<&'sta
     }
 }
 
-/// Build metadata for a standard-library assertion helper.
-const fn assert_helper(id: TestingAssertHelperId, canonical: &'static str) -> TestingAssertHelperInfo {
+/// Build metadata for a standard-library assertion helper, spelled by [`assert_helper_as_str`].
+const fn assert_helper(id: TestingAssertHelperId) -> TestingAssertHelperInfo {
     LangItemInfo {
         id,
-        canonical,
+        canonical: assert_helper_as_str(id),
         aliases: &[],
         description: "Canonical testing assertion helper.",
         introduced_in_rfc: RFC::_018,

@@ -19,10 +19,11 @@ use incan_lowering::corpus::{
     renamed_initializers, report_differs_only_by_initializers,
 };
 use incan_lowering::corpus_recording::{Recording, recordable};
+use incan_lowering::file_access;
 use incan_lowering::reuse_proof::{FrameOutcomes, FrameTrace, changed_bodies, check_records_keys};
 use incan_lowering::{
-    Plan, PlanAdmissions, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitContinuation, UnitPlanning,
-    layout_runtime_requirements, program_refusals, publish_plan_records, resume_unit_plan, unit_plan,
+    LoweringError, Plan, PlanAdmissions, RefusalPlanning, RuntimeRequirement, SourceInputs, UnitContinuation,
+    UnitPlanning, layout_runtime_requirements, program_refusals, publish_plan_records, resume_unit_plan, unit_plan,
 };
 use sha2::{Digest, Sha256};
 
@@ -74,11 +75,12 @@ fn requirement(value: &RuntimeRequirement) -> Requirement {
     }
 }
 
-/// Convert a planning answer to its comparable corpus outcome, keeping a complete plan as postcard bytes and storing
-/// the retained continuation in `continuation` when the unit asks for runtime declarations.
-fn outcome(result: Result<UnitPlanning, String>, continuation: &mut Option<UnitContinuation>) -> Outcome {
+/// Convert a planning answer to its comparable corpus outcome, keeping a refusal as the text Lowering refused with and
+/// a complete plan as postcard bytes, and storing the retained continuation in `continuation` when the unit asks for
+/// runtime declarations.
+fn outcome(result: Result<UnitPlanning, LoweringError>, continuation: &mut Option<UnitContinuation>) -> Outcome {
     match result {
-        Err(message) => Outcome::Refused(message),
+        Err(refusal) => Outcome::Refused(refusal.to_string()),
         Ok(UnitPlanning::NeedsRuntime(retained, requirements)) => {
             *continuation = Some(retained);
             Outcome::NeedsRuntime(requirements.iter().map(requirement).collect())
@@ -168,7 +170,7 @@ struct StepDirectories {
 fn case_directories(scratch: &Path) -> Result<StepDirectories, String> {
     let root = scratch.join("case");
     if root.exists() {
-        std::fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        file_access::remove_dir(&root)?;
     }
     let directories = StepDirectories {
         products: root.join("products"),
@@ -177,8 +179,8 @@ fn case_directories(scratch: &Path) -> Result<StepDirectories, String> {
         names: BTreeMap::new(),
         chained: false,
     };
-    std::fs::create_dir_all(&directories.products).map_err(|error| error.to_string())?;
-    std::fs::create_dir_all(&directories.report).map_err(|error| error.to_string())?;
+    file_access::create_dir(&directories.products)?;
+    file_access::create_dir(&directories.report)?;
     Ok(directories)
 }
 
@@ -190,7 +192,7 @@ fn prepass_names(corpus: &Corpus, case: &Case, scratch: &Path) -> Result<BTreeMa
     for step in &case.steps {
         let (actual, _) = replay_step(corpus, step, &mut directories, &mut continuation)?;
         if let Outcome::Complete(Some(plan)) = &actual {
-            names = produced_initializers(plan);
+            names = produced_initializers(plan)?;
         }
     }
     Ok(names)
@@ -295,19 +297,7 @@ fn replay_case(
             .mismatches
             .push(format!("{name}: capture faults {:?}", case.faults));
     }
-    if !case.layout_modules.is_empty() {
-        tally.layouts += 1;
-        let modules = corpus.modules(&case.layout_modules)?;
-        let actual: Vec<Requirement> = layout_runtime_requirements(&modules, case.layout_file.clone())
-            .iter()
-            .map(requirement)
-            .collect();
-        if actual == case.layout {
-            tally.layouts_identical += 1;
-        } else {
-            tally.mismatches.push(format!("{name}: layout requests differ"));
-        }
-    }
+    replay_layouts(corpus, name, case, tally)?;
     let mut continuation = None;
     let mut directories = case_directories(scratch)?;
     // A case restoring reference products written with slot-named module initializers is lowered once first, to learn
@@ -330,19 +320,7 @@ fn replay_case(
             report_reuse(corpus, name, index, step, &cursor.take(), evidence.base.as_ref())?;
         }
         // The reference named module static initializers by slot; this lowering names them by module identity.
-        let expected_outcome = match (&step.outcome, &actual) {
-            (Outcome::Complete(Some(expected)), Outcome::Complete(Some(produced))) => {
-                match renamed_initializers(expected, produced) {
-                    Some((renamed, count)) => {
-                        tally.renamed_plans += 1;
-                        tally.renamed_names += count;
-                        Outcome::Complete(Some(renamed))
-                    }
-                    None => step.outcome.clone(),
-                }
-            }
-            _ => step.outcome.clone(),
-        };
+        let expected_outcome = renamed_outcome(step, &actual, tally);
         let identical = actual == expected_outcome && unions == step.unions;
         if let (Some(recording), Some(copy)) = (evidence.recording.as_ref(), recorded.as_deref_mut()) {
             record_step(recording, copy, index, step, &directories)?;
@@ -368,31 +346,7 @@ fn replay_case(
             entry.1 += 1;
             tally.steps_identical += 1;
         } else {
-            let union_note = if unions == step.unions {
-                String::new()
-            } else {
-                let first = unions.iter().zip(&step.unions).position(|(left, right)| left != right);
-                format!(
-                    "; unions expected {} ({} distinct) got {}, first difference at {first:?}: expected {:?} got {:?}",
-                    step.unions.len(),
-                    step.unions
-                        .iter()
-                        .map(|union| format!("{:?}", union.ty))
-                        .collect::<std::collections::BTreeSet<_>>()
-                        .len(),
-                    unions.len(),
-                    step.unions
-                        .iter()
-                        .take(4)
-                        .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
-                        .collect::<Vec<_>>(),
-                    unions
-                        .iter()
-                        .take(4)
-                        .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
-                        .collect::<Vec<_>>()
-                )
-            };
+            let union_note = union_difference(&step.unions, &unions);
             tally.mismatches.push(format!(
                 "{name} step {index} ({}): expected {}; got {}{union_note}",
                 step.call,
@@ -432,8 +386,88 @@ fn replay_case(
             evidence.recording.as_ref(),
         )?;
     }
+    compare_renamed(name, last_plan.as_deref(), renamed_products, renamed_reports, tally)
+}
+
+/// Compare a case's recorded layout runtime requests with those its modules produce now.
+fn replay_layouts(corpus: &Corpus, name: &str, case: &Case, tally: &mut Tally) -> Result<(), String> {
+    if case.layout_modules.is_empty() {
+        return Ok(());
+    }
+    tally.layouts += 1;
+    let modules = corpus.modules(&case.layout_modules)?;
+    let actual: Vec<Requirement> = layout_runtime_requirements(&modules, case.layout_file.clone())
+        .iter()
+        .map(requirement)
+        .collect();
+    if actual == case.layout {
+        tally.layouts_identical += 1;
+    } else {
+        tally.mismatches.push(format!("{name}: layout requests differ"));
+    }
+    Ok(())
+}
+
+/// The reference outcome with its slot-named module initializers renamed to the produced module identities.
+fn renamed_outcome(step: &Step, actual: &Outcome, tally: &mut Tally) -> Outcome {
+    match (&step.outcome, actual) {
+        (Outcome::Complete(Some(expected)), Outcome::Complete(Some(produced))) => {
+            match renamed_initializers(expected, produced) {
+                Some((renamed, count)) => {
+                    tally.renamed_plans += 1;
+                    tally.renamed_names += count;
+                    Outcome::Complete(Some(renamed))
+                }
+                None => step.outcome.clone(),
+            }
+        }
+        _ => step.outcome.clone(),
+    }
+}
+
+/// How a step's produced native unions differ from the expected ones, for its mismatch line; empty when they agree.
+fn union_difference(
+    expected: &[incan_semantics_core::body_ir::NativeUnionDeclaration],
+    unions: &[incan_semantics_core::body_ir::NativeUnionDeclaration],
+) -> String {
+    if unions == expected {
+        String::new()
+    } else {
+        let first = unions.iter().zip(expected).position(|(left, right)| left != right);
+        format!(
+            "; unions expected {} ({} distinct) got {}, first difference at {first:?}: expected {:?} got {:?}",
+            expected.len(),
+            expected
+                .iter()
+                .map(|union| format!("{:?}", union.ty))
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            unions.len(),
+            expected
+                .iter()
+                .take(4)
+                .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
+                .collect::<Vec<_>>(),
+            unions
+                .iter()
+                .take(4)
+                .map(|union| format!("{:?}/{}", union.ty, union.rust_item))
+                .collect::<Vec<_>>()
+        )
+    }
+}
+
+/// Require each product and report file that differs from the reference to differ only in the renamed initializers.
+/// A final plan that does not decode fails the case, since its initializer names cannot be read.
+fn compare_renamed(
+    name: &str,
+    last_plan: Option<&[u8]>,
+    renamed_products: Vec<(String, Vec<u8>, Vec<u8>)>,
+    renamed_reports: Vec<(String, Vec<u8>, Vec<u8>)>,
+    tally: &mut Tally,
+) -> Result<(), String> {
     // A product the reference wrote with slot-named module initializers must differ in those names alone.
-    let names = last_plan.as_deref().map(produced_initializers).unwrap_or_default();
+    let names = last_plan.map(produced_initializers).transpose()?.unwrap_or_default();
     for (file, expected, produced) in renamed_products {
         if !names.is_empty() && product_differs_only_by_initializers(&expected, &produced, &names) {
             tally.products_renamed += 1;
@@ -471,7 +505,8 @@ fn compare_publication(
         return Ok(());
     };
     tally.publications += 1;
-    let plan: Plan = postcard::from_bytes(produced).map_err(|error| error.to_string())?;
+    let plan: Plan = postcard::from_bytes(produced)
+        .map_err(|error| format!("cannot decode the produced plan of {name}: {error}"))?;
     if let Err(refusal) = publish_plan_records(
         &plan,
         &directories.products.to_string_lossy(),
@@ -482,10 +517,9 @@ fn compare_publication(
         return Ok(());
     }
     let mut files: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in std::fs::read_dir(&directories.report).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(&directories.report)? {
         if path.is_file() {
-            let bytes = std::fs::read(&path).map_err(|error| error.to_string())?;
+            let bytes = file_access::read_file(&path)?;
             files.push((
                 path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                 bytes,
@@ -498,7 +532,7 @@ fn compare_publication(
     }
     tally.publication_files += captured.len();
     tally.publication_files_identical += captured.iter().filter(|file| files.contains(file)).count();
-    let names = produced_initializers(produced);
+    let names = produced_initializers(produced)?;
     let renamed_only = !names.is_empty()
         && files.len() == captured.len()
         && files
@@ -557,7 +591,7 @@ fn check_case_records_keys(corpus: &Corpus, name: &str, case: &Case, scratch: &P
         }
         let directory = scratch.join(format!("records-keys-{index}"));
         if directory.exists() {
-            std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+            file_access::remove_dir(&directory)?;
         }
         corpus.restore(&step.products_after, &directory)?;
         let modules = corpus.modules(&step.modules)?;
@@ -684,8 +718,10 @@ fn write_difference(name: &str, index: usize, expected: &[u8], produced: &[u8]) 
     let directory = Path::new(&directory);
     for (label, bytes) in [("expected", expected), ("produced", produced)] {
         let text = postcard::from_bytes::<Plan>(bytes)
-            .map_err(|error| error.to_string())
-            .and_then(|plan| serde_json::to_string_pretty(&plan).map_err(|error| error.to_string()))
+            .map_err(|error| format!("cannot decode the {label} plan: {error}"))
+            .and_then(|plan| {
+                serde_json::to_string_pretty(&plan).map_err(|error| format!("cannot render the {label} plan: {error}"))
+            })
             .unwrap_or_else(|error| error);
         let file = directory.join(format!("{}-step-{index}-{label}.json", &name[..12.min(name.len())]));
         if let Err(error) = std::fs::write(&file, text) {
@@ -740,18 +776,19 @@ fn describe_case(corpus: &Corpus, name: &str, case: &Case) {
 
 /// Write one case's reference plans and input modules as JSON files into `directory`, for reading by hand.
 fn dump_case(corpus: &Corpus, case: &Case, directory: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    file_access::create_dir(directory)?;
     for (index, step) in case.steps.iter().enumerate() {
         if let Outcome::Complete(Some(bytes)) = &step.outcome {
-            let plan: Plan = postcard::from_bytes(bytes).map_err(|error| error.to_string())?;
-            let text = serde_json::to_string_pretty(&plan).map_err(|error| error.to_string())?;
-            std::fs::write(directory.join(format!("step-{index}-plan.json")), text)
-                .map_err(|error| error.to_string())?;
+            let plan: Plan = postcard::from_bytes(bytes)
+                .map_err(|error| format!("cannot decode the reference plan of step {index}: {error}"))?;
+            let text = serde_json::to_string_pretty(&plan)
+                .map_err(|error| format!("cannot render the reference plan of step {index}: {error}"))?;
+            file_access::write_file(directory.join(format!("step-{index}-plan.json")), text)?;
         }
         for (position, module) in corpus.modules(&step.modules)?.iter().enumerate() {
-            let text = serde_json::to_string_pretty(module).map_err(|error| error.to_string())?;
-            std::fs::write(directory.join(format!("step-{index}-module-{position}.json")), text)
-                .map_err(|error| error.to_string())?;
+            let text = serde_json::to_string_pretty(module)
+                .map_err(|error| format!("cannot render module {position} of step {index}: {error}"))?;
+            file_access::write_file(directory.join(format!("step-{index}-module-{position}.json")), text)?;
         }
     }
     Ok(())
@@ -858,6 +895,61 @@ fn print_tally(tally: &Tally, show: usize) {
     }
 }
 
+/// Run one of the inspection modes on a case instead of replaying it; returns whether a mode was selected.
+fn inspected(
+    corpus: &Corpus,
+    path: &Path,
+    name: &str,
+    dump: Option<&Path>,
+    records_keys: bool,
+    describe: bool,
+    scratch: &Path,
+) -> bool {
+    if let Some(directory) = dump {
+        if let Err(error) = corpus
+            .case(path)
+            .map_err(String::from)
+            .and_then(|case| dump_case(corpus, &case, &directory.join(name)))
+        {
+            eprintln!("{name}: {error}");
+        }
+        return true;
+    }
+    if records_keys {
+        if let Err(error) = corpus
+            .case(path)
+            .map_err(String::from)
+            .and_then(|case| check_case_records_keys(corpus, name, &case, scratch))
+        {
+            eprintln!("{name}: {error}");
+        }
+        return true;
+    }
+    if describe {
+        if let Ok(case) = corpus.case(path) {
+            describe_case(corpus, name, &case);
+        }
+        return true;
+    }
+    false
+}
+
+/// Write the recorded cases when every replay agreed; returns the process status.
+fn write_recording(recording: &Recording, differences: &[String], recorded: &[(String, Case)]) -> i32 {
+    if let Err(refusal) = recordable(differences) {
+        eprintln!("{refusal}");
+        return 1;
+    }
+    for (file, case) in recorded {
+        if let Err(error) = recording.write_case(file, case) {
+            eprintln!("{file}: {error}");
+            return 1;
+        }
+    }
+    println!("recorded {} cases", recorded.len());
+    0
+}
+
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     let Some(root) = arguments.get(1) else {
@@ -920,28 +1012,7 @@ fn main() {
         if !name.starts_with(&prefix) {
             continue;
         }
-        if let Some(directory) = &dump {
-            if let Err(error) = corpus
-                .case(&path)
-                .and_then(|case| dump_case(&corpus, &case, &directory.join(&name)))
-            {
-                eprintln!("{name}: {error}");
-            }
-            continue;
-        }
-        if records_keys {
-            if let Err(error) = corpus
-                .case(&path)
-                .and_then(|case| check_case_records_keys(&corpus, &name, &case, &scratch))
-            {
-                eprintln!("{name}: {error}");
-            }
-            continue;
-        }
-        if describe {
-            if let Ok(case) = corpus.case(&path) {
-                describe_case(&corpus, &name, &case);
-            }
+        if inspected(&corpus, &path, &name, dump.as_deref(), records_keys, describe, &scratch) {
             continue;
         }
         let mut copy = if evidence.recording.is_some() {
@@ -952,7 +1023,7 @@ fn main() {
         if evidence.recording.is_some() && copy.is_none() {
             differences.push(format!("{name}: case does not decode"));
         }
-        let result = corpus.case(&path).and_then(|case| {
+        let result = corpus.case(&path).map_err(String::from).and_then(|case| {
             replay_case(
                 &corpus,
                 &name,
@@ -976,18 +1047,7 @@ fn main() {
     let _ = std::fs::remove_dir_all(&scratch);
     print_tally(&tally, show);
     if let Some(recording) = evidence.recording.as_ref() {
-        if let Err(refusal) = recordable(&differences) {
-            eprintln!("{refusal}");
-            std::process::exit(1);
-        }
-        for (file, case) in &recorded {
-            if let Err(error) = recording.write_case(file, case) {
-                eprintln!("{file}: {error}");
-                std::process::exit(1);
-            }
-        }
-        println!("recorded {} cases", recorded.len());
-        std::process::exit(0);
+        std::process::exit(write_recording(recording, &differences, &recorded));
     }
     let complete = tally.mismatches.is_empty()
         && tally.products_identical + tally.products_renamed == tally.products

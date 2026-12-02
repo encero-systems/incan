@@ -20,6 +20,7 @@ use crate::call_arguments::call_argument_operand;
 use crate::frame::{Builder, drop_owned, forget_owned, literal, read_place, temporary, track_rvalue_moves};
 use crate::list_values::list_borrow;
 use crate::lists::{list_element, list_parameter_type};
+use crate::plan_indices::table_position;
 use crate::statements::lower_statement;
 use crate::text_plan::{clone_text, owned_literal};
 
@@ -193,7 +194,7 @@ pub fn bind_defaulted_parameter(
     ty: PlanType,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let slot = destination as usize;
+    let slot = table_position(destination);
     if list_parameter_type(&lifted.locals[slot].ty, false) != ty {
         return Err("invalid Body IR closure argument type".into());
     }
@@ -291,7 +292,7 @@ fn default_value(
 ) -> Result<Operand, String> {
     match &parameter.default {
         CallableParamDefault::PartialPreset { capture } => {
-            let source = plan_place(capture.index() as i64 + 1 + lifted.local_offset, span);
+            let source = plan_place(i64::from(capture.0) + 1 + lifted.local_offset, span);
             if *ty == PlanType::String {
                 let copy = clone_text(lifted, source, span)?;
                 return Ok(read_place(copy, true, span));

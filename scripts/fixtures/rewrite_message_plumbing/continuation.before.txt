@@ -1,0 +1,28 @@
+"""Renderings on their own continuation lines, after fluent chains and a formatter-wrapped closure."""
+
+from std.fs import Path
+
+
+def install(root: Path, target: Path) -> Result[Path, str]:
+    """Copy the installed program and read it back."""
+    _ = root
+        .joinpath("bin")
+        .joinpath("program")
+        .copy(target, true, true)
+        .map_err((error) => error.message())?
+    data = target
+        .read_bytes()
+        .map_err((error) => error.message())?
+    digest = file_digest(target, "sha256", data, "a long argument that keeps the call wide enough").map_err(
+        (error) => error.message(),
+    )?
+    notes = root.joinpath(
+        "share/notes.txt",
+    ).read_text("utf-8", "strict").map_err((error) => error.message())?
+    pair = Pair.of(
+        (data,),
+        [
+            notes,
+        ],
+    ).map_err((error) => error.message())?
+    return Ok(target)

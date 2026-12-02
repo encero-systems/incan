@@ -9,6 +9,7 @@ use crate::frame::{
     Builder, drop_owned, exhaust_loop, forget_owned, literal, place_type, read_place, temporary, terminate_call,
 };
 use crate::lists::list_element;
+use crate::plan_indices::plan_index;
 
 /// Identify owned state; the mutable polling view never enters the drop ledger.
 pub fn is_owned_list_iterator(ty: &PlanType) -> bool {
@@ -80,7 +81,7 @@ fn iterator_poll_type(builder: &Builder, element: &PlanType) -> Result<PlanType,
             && carrier.variants[1].fields.len() == 1
             && carrier.variants[1].fields[0] == *element
         {
-            return Ok(PlanType::Enum(carrier_index(index as i64), carrier.name.clone()));
+            return Ok(PlanType::Enum(carrier_index(plan_index(index)), carrier.name.clone()));
         }
     }
     Err("unsupported Body IR consuming iteration without retained Option output".into())

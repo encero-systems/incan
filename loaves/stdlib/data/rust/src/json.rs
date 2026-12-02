@@ -237,6 +237,7 @@ impl Display for JsonValue {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match serde_json::to_string(&self.0) {
             Ok(value) => f.write_str(&value),
+            // A JSON value always serializes: its map keys are strings and its numbers are finite.
             Err(_) => f.write_str("<invalid json>"),
         }
     }
@@ -576,6 +577,7 @@ pub mod __private {
     {
         match serde_json::to_string(value) {
             Ok(json) => json,
+            // The canonical error mirrors Python's `json.dumps` and names the type, not the serializer's reason.
             Err(_) => raise_json_serialization_error(type_name),
         }
     }
@@ -588,6 +590,7 @@ pub mod __private {
     {
         match serde_json::to_string_pretty(value) {
             Ok(json) => json,
+            // The canonical error mirrors Python's `json.dumps` and names the type, not the serializer's reason.
             Err(_) => raise_json_serialization_error(type_name),
         }
     }
@@ -606,7 +609,7 @@ pub mod __private {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{__private, Deserialize, HashMap, JsonError, JsonErrorKind, JsonValue, Serialize};
     use serde::Serializer;
     use serde::ser::Error as _;
 

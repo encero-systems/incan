@@ -2,7 +2,6 @@
 
 from pub::incan_platform.ipc import dial, listen
 from engine_channel import Channel, SendOutcome
-from engine_codec import decode, encode
 from engine_messages import (
     BindingOutcome,
     CompletionStatus,
@@ -29,6 +28,7 @@ from engine_messages import (
     Refused,
 )
 from engine_wire import Header, Refusal, RefusalKind, zero_id, decode_header, encode_header, joined, scalar
+from engine_settlement import Settlement
 from scratch import scratch_directory
 
 
@@ -178,20 +178,20 @@ def check_bodies() -> Result[None, str]:
         Message.Refused(Refused(code=1, command="descriptor", detail="descriptor")),
     ]
     for message in messages:
-        tag, raw = encode(message).map_err(detail)?
-        decoded = decode(tag, raw).map_err(detail)?
-        again_tag, again_raw = encode(decoded).map_err(detail)?
+        tag, raw = message.encode().map_err(detail)?
+        decoded = Message.decode(tag, raw).map_err(detail)?
+        again_tag, again_raw = decoded.encode().map_err(detail)?
         assert again_tag == tag
         assert again_raw == raw
-        assert refused_body(decode(tag, raw[:len(raw) - 1]))
-        assert refused_body(decode(tag, joined([raw, scalar(0, 1)])))
-    assert refused_body(decode(16, joined([scalar(1, 2), scalar(0, 4), scalar(999, 2)])))
-    assert refused_body(decode(15, joined([scalar(1, 2), scalar(0, 4), scalar(999, 2)])))
+        assert refused_body(Message.decode(tag, raw[:len(raw) - 1]))
+        assert refused_body(Message.decode(tag, joined([raw, scalar(0, 1)])))
+    assert refused_body(Message.decode(16, joined([scalar(1, 2), scalar(0, 4), scalar(999, 2)])))
+    assert refused_body(Message.decode(15, joined([scalar(1, 2), scalar(0, 4), scalar(999, 2)])))
     for worker_record_tag in [6, 7, 8, 9]:
-        assert refused_body(decode(worker_record_tag, scalar(1, 2)))
-    assert refused_body(decode(65535, scalar(1, 2)))
-    assert refused_body(decode(1, scalar(2, 2)))
-    assert refused_body(decode(1, joined([scalar(1, 2), scalar(4294967295, 4)])))
+        assert refused_body(Message.decode(worker_record_tag, scalar(1, 2)))
+    assert refused_body(Message.decode(65535, scalar(1, 2)))
+    assert refused_body(Message.decode(1, scalar(2, 2)))
+    assert refused_body(Message.decode(1, joined([scalar(1, 2), scalar(4294967295, 4)])))
     return Ok(None)
 
 
@@ -217,4 +217,31 @@ def check_short_transport() -> Result[None, str]:
         Err(reason) =>
             assert reason.kind == RefusalKind.ShortRead
     assert receiver.retired
+    return Ok(None)
+
+
+pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, str]:
+    """
+    A settlement worker ends quietly when its coordinator closes the private stream, and returns any other refusal:
+
+    1. A stream closed before any frame ends the worker without an error.
+    2. A frame with a malformed header is returned as its refusal, never taken as the end of the stream.
+    """
+    scratch = scratch_directory()?
+    path = scratch.path().joinpath("settlement.sock").0
+    mut listener = listen(path, true)?
+    # 1. The coordinator closes the stream.
+    mut closing = dial(path)?
+    closing.close()?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => pass
+        Err(refusal) => return Err(f"a closed settlement stream was refused: {refusal.detail}")
+    # 2. A malformed header.
+    mut garbled = dial(path)?
+    header = joined(["BADMAGIC".encode()] + [scalar(0, 8) for _index in range(7)])
+    garbled.write_part(header, "malformed header")?
+    match Settlement.run(scratch.path(), "producer", "records", Channel(transport=listener.accept()?)):
+        Ok(_) => return Err("a malformed settlement frame ended the worker as a closed stream")
+        Err(refusal) =>
+            assert refusal.kind == RefusalKind.BadMagic, refusal.detail
     return Ok(None)

@@ -6,7 +6,16 @@ from std.environ import args, get_or
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.directory_retention import remove_retained_runtime_receipt, write_retained_runtime_receipt
-from check_support import repository_root, write_stderr
+from check_support import (
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    repository_root,
+    required_items,
+    write,
+    write_stderr,
+)
 from driver_evidence import retain_driver_build_evidence
 from native_build import (
     DriverFactRequest, NativeContext,
@@ -28,9 +37,12 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import host_memory, shared_memory
+from release_archive_writer import admit_archive_writer, archive_writer_plan, project_writerless_launcher
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_support import (
     FAMILIES,
+    REFERENCE_CACHE_ARGUMENT, REFERENCE_JOBS_ARGUMENT, REFERENCE_OUTPUT_ARGUMENT, REFERENCE_SEED_HOME_ARGUMENT,
+    REFERENCE_SEED_LSP_ARGUMENT, REFERENCE_SOURCE_ARGUMENT, REFERENCE_TIMEOUT_ARGUMENT,
     TOOLCHAIN_DIRECTORY,
     BackgroundStep,
     BaselineReport,
@@ -258,16 +270,16 @@ def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
     mut candidate = build_source_closure(run)?
     phase(run, "candidate-compiler")?
     candidate = build_candidate_compiler(run, candidate)?
+    if let Some(plan) = archive_writer_plan(run.paths.source, run.paths.toolchain, run.target)?:
+        phase(run, "archive-writer")?
+        admit_archive_writer(candidate.context, run.paths.lane.joinpath("out/native-builds/toolchain-native"), plan)?
     phase(run, "bundle")?
     return build_bundle(run, candidate)
 
 
 def start_reference_census(run: ReleaseRun) -> Result[BackgroundStep, str]:
     """Start the seed census worker with bounded case concurrency and phase-private timing output."""
-    run.paths.output
-        .joinpath("reference-timings.tsv")
-        .write_text("", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(run.paths.output.joinpath("reference-timings.tsv"), "")?
     worker = release_step(
         run,
         "reference-worker",
@@ -303,7 +315,7 @@ def finish_reference_census(run: ReleaseRun, worker: BackgroundStep) -> Result[P
     append_timing(run.paths.output.joinpath("timings.tsv"), "reference-overlap", elapsed)?
     if status != 0:
         log = run.paths.output.joinpath("reference-worker.log")
-        message = log.read_text("utf-8", "replace").map_err((error) => error.message())?.strip()
+        message = io_result(log.read_text("utf-8", "replace"))?.strip()
         if message != "":
             return Err(message)
         return Err(f"reference worker failed with status {status}; log: {log.0}")
@@ -314,11 +326,11 @@ def run_reference_worker(arguments: list[str]) -> Result[None, str]:
     """Reconstruct the immutable seed census context in a child that can overlap candidate production."""
     if len(arguments) != 7:
         return Err("internal reference census needs SOURCE OUTPUT SEED_HOME SEED_LSP JOBS TIMEOUT CACHE")
-    source = Path(arguments[0]).resolve().map_err((error) => error.message())?
-    output = Path(arguments[1]).resolve().map_err((error) => error.message())?
-    seed_home = Path(arguments[2]).resolve().map_err((error) => error.message())?
-    jobs = positive_worker_value(arguments[4], "jobs")?
-    timeout_seconds = positive_worker_value(arguments[5], "timeout")?
+    source = io_result(Path(arguments[REFERENCE_SOURCE_ARGUMENT]).resolve())?
+    output = io_result(Path(arguments[REFERENCE_OUTPUT_ARGUMENT]).resolve())?
+    seed_home = io_result(Path(arguments[REFERENCE_SEED_HOME_ARGUMENT]).resolve())?
+    jobs = positive_worker_value(arguments[REFERENCE_JOBS_ARGUMENT], "jobs")?
+    timeout_seconds = positive_worker_value(arguments[REFERENCE_TIMEOUT_ARGUMENT], "timeout")?
     paths = ReleasePaths(
         output=output,
         source=source,
@@ -336,12 +348,12 @@ def run_reference_worker(arguments: list[str]) -> Result[None, str]:
             prove_fixed_point=false,
             jobs=jobs,
             timeout_seconds=timeout_seconds,
-            reference_cache=arguments[6],
+            reference_cache=arguments[REFERENCE_CACHE_ARGUMENT],
         ),
         paths=paths,
         seed_home=seed_home,
         seed_oven=seed_home.joinpath("bin/incan"),
-        seed_lsp=Path(arguments[3]),
+        seed_lsp=Path(arguments[REFERENCE_SEED_LSP_ARGUMENT]),
         target="",
         started=Instant.now(),
         trace=ReleaseTrace.open(output.joinpath("trace"))?,
@@ -373,7 +385,7 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     seed_text = get_or("INCAN_HOME", "")
     if seed_text == "":
         return Err("INCAN_HOME must select the installed seed toolchain")
-    seed_home = Path(seed_text).resolve().map_err((error) => error.message())?
+    seed_home = io_result(Path(seed_text).resolve())?
     seed_oven = seed_home.joinpath("bin/incan")
     seed_lsp = Path(get_or("INCAN_LSP", seed_home.joinpath("bin/incan-lsp").0))
     if not seed_oven.is_file():
@@ -381,12 +393,12 @@ def prepare_release(options: ReleaseOptions) -> Result[ReleaseRun, str]:
     if not seed_lsp.is_file():
         return Err(f"missing seed language server: {seed_lsp.0}")
     target = host_target()?
-    options.output.mkdir(true, false).map_err((error) => error.message())?
-    output = options.output.resolve().map_err((error) => error.message())?
+    io_result(options.output.mkdir(true, false))?
+    output = io_result(options.output.resolve())?
     paths = release_paths(output)
-    paths.bundle.mkdir(true, true).map_err((error) => error.message())?
-    paths.lane.joinpath("out").mkdir(true, true).map_err((error) => error.message())?
-    paths.output.joinpath("timings.tsv").write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(paths.bundle)?
+    make_directory(paths.lane.joinpath("out"))?
+    write(paths.output.joinpath("timings.tsv"), "")?
     trace = ReleaseTrace.open(paths.output.joinpath("trace"))?
     run = ReleaseRun(
         root=root,
@@ -432,7 +444,7 @@ def materialize_source(run: ReleaseRun) -> Result[None, str]:
     )?
     if command_text("git", ["-C", run.paths.source.0, "status", "--porcelain"])?.strip() != "":
         return Err("source checkout is dirty")
-    run.paths.lane.joinpath("incan").symlink_to(run.paths.source).map_err((error) => error.message())?
+    io_result(run.paths.lane.joinpath("incan").symlink_to(run.paths.source))?
     return Ok(None)
 
 
@@ -440,20 +452,15 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
     """Select immutable seed artifacts by absolute identity inside a fresh writable candidate home."""
     seed_directory = seed_toolchain_directory(run.seed_home)?
     seed = run.seed_home.joinpath(seed_directory)
-    run.paths.toolchain.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(run.paths.toolchain)?
     # A seed of the previous version reads the candidate home through its own version's directory name.
     if seed_directory != TOOLCHAIN_DIRECTORY:
         alias = run.paths.home.joinpath(seed_directory)
-        alias.symlink_to(Path(run.paths.toolchain.name())).map_err((error) => error.message())?
-    mut manifest = JsonValue
-        .parse(seed.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
+        io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
+    mut manifest = json_result(JsonValue.parse(read(seed.joinpath("toolchain.json"))?))?
     # The seed's admitted compiler records describe the seed's Loaves; the candidate builds its own from source.
-    _ = manifest.remove("compiler_records").map_err((error) => error.message())?
-    run.paths.toolchain
-        .joinpath("toolchain.json")
-        .write_text(release_seed_manifest(manifest, seed, run.paths.toolchain)?, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    _ = json_result(manifest.remove("compiler_records"))?
+    write(run.paths.toolchain.joinpath("toolchain.json"), release_seed_manifest(manifest, seed, run.paths.toolchain)?)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
     share_seed_tree(seed, run.paths.toolchain, "loaves")?
     share_seed_generations(seed, run.paths.toolchain, "native")?
@@ -481,11 +488,9 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
 def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
     """Carry the release-configured ordinary publisher defaults in the installed toolchain description."""
     policy = read_json(source.joinpath("scripts/release-trust.json"))?
-    publishers = policy.require("default_publishers").map_err((error) => error.message())?.expect_array().map_err(
-        (error) => error.message(),
-    )?
+    publishers = required_items(policy, "default_publishers")?
     path = toolchain.joinpath("toolchain.json")
-    mut fields = read_json(path)?.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(read_json(path)?.expect_object())?
     fields["default_trusted_publishers"] = JsonValue.array(publishers)
     return replace_json(path, JsonValue.object(fields))
 
@@ -530,11 +535,23 @@ def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> R
 
 
 def seed_tool_context(run: ReleaseRun) -> Result[NativeContext, str]:
-    """Select the source tree from which the released seed builds the conductor and the support helper."""
+    """
+    Select the source tree from which the released seed builds the conductor and the support helper.
+
+    A seed whose registry closure lacks the archive writer's Loaves builds both from the writer-less projection, and
+    that conductor later compiles those Loaves for the candidate.
+    """
     context = native_context(run, run.seed_oven, run.seed_home)
+    seed_toolchain = run.seed_home.joinpath(seed_toolchain_directory(run.seed_home)?)
+    writer = archive_writer_plan(run.paths.source, seed_toolchain, run.target)?
     if run.options.seed_source == "":
+        if writer is not None:
+            return Err("a seed whose registry closure lacks the archive writer's Loaves needs --seed-source")
         return Ok(context)
-    return Ok(context.with_repo(seed_tool_source(run)?))
+    source = seed_tool_source(run)?
+    if writer is not None:
+        project_writerless_launcher(source)?
+    return Ok(context.with_repo(source))
 
 
 def seed_tool_source(run: ReleaseRun) -> Result[Path, str]:
@@ -698,9 +715,9 @@ def build_bundle(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str
 def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Path], str]:
     """Copy the shipped tools into the bundle and pack the candidate toolchain beside them."""
     bundle_oven = run.paths.bundle.joinpath("incan")
-    _ = oven.copy(bundle_oven, true, true).map_err((error) => error.message())?
+    _ = io_result(oven.copy(bundle_oven, true, true))?
     bundle_lsp = run.paths.bundle.joinpath("incan-lsp")
-    _ = lsp.copy(bundle_lsp, true, true).map_err((error) => error.message())?
+    _ = io_result(lsp.copy(bundle_lsp, true, true))?
     require_release_step(
         run,
         release_step(
@@ -730,7 +747,7 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
     # 1. A stored census of the same inputs is the same measurement.
     cache_started = Instant.now()
     if let Some((cached, origin)) = stored_census(reference_cache(run), inputs)?:
-        _ = cached.copy(log, true, true).map_err((error) => error.message())?
+        _ = io_result(cached.copy(log, true, true))?
         retain_reference_origin(run, origin)?
         append_timing(timings, origin.hit_row(), cache_started.elapsed().as_secs_f64())?
         return Ok(log)
@@ -768,10 +785,7 @@ def reference_census(run: ReleaseRun, timings: Path) -> Result[Path, str]:
 
 def retain_reference_origin(run: ReleaseRun, origin: CensusOrigin) -> Result[None, str]:
     """Keep the origin of a reused reference census beside the release's evidence, where the receipt reads it."""
-    return run.paths.output
-        .joinpath(REFERENCE_ORIGIN)
-        .write_text(origin.json().to_pretty_json().map_err((error) => error.message())? + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    return write(run.paths.output.joinpath(REFERENCE_ORIGIN), json_result(origin.json().to_pretty_json())? + "\n")
 
 
 def store_installed_census(run: ReleaseRun, inputs: CensusInputs, log: Path) -> Result[None, str]:
@@ -788,8 +802,8 @@ def store_installed_census(run: ReleaseRun, inputs: CensusInputs, log: Path) -> 
 def candidate_census(run: ReleaseRun, log: Path) -> Result[BaselineReport, str]:
     """Read the installed candidate's complete census, enforce the committed baseline, and retain receipt counts."""
     report = check_baseline(
-        release_baseline(run)?.read_text("utf-8", "strict").map_err((error) => error.message())?,
-        log.read_text("utf-8", "strict").map_err((error) => error.message())?,
+        read(release_baseline(run)?)?,
+        read(log)?,
     )?
     write_json(run.paths.output.joinpath("counts.json"), counts_json(report.counts))?
     return Ok(report)
@@ -850,14 +864,14 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     runtime = relocate_rust(run)?
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
     home = run.paths.output.joinpath("verification-home")
-    home.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
-    _ = candidate.oven.copy(home.joinpath("bin/incan"), true, true).map_err((error) => error.message())?
-    _ = candidate.lsp.copy(home.joinpath("bin/incan-lsp"), true, true).map_err((error) => error.message())?
+    make_directory(home.joinpath("bin"))?
+    _ = io_result(candidate.oven.copy(home.joinpath("bin/incan"), true, true))?
+    _ = io_result(candidate.lsp.copy(home.joinpath("bin/incan-lsp"), true, true))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
     environment["INCAN_BAKERY"] = home.joinpath("bakery").0
-    physical_home = home.resolve().map_err((error) => error.message())?
+    physical_home = io_result(home.resolve())?
     write_retained_runtime_receipt(
         physical_home.0,
         runtime.home.0,
@@ -928,7 +942,7 @@ pub def installed_verification(run: ReleaseRun, installation: PreparedInstallati
             20,
         ),
     )?
-    runs = run.paths.output.joinpath("ci").glob("run.*").map_err((error) => error.message())?
+    runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
     if len(runs) != 1 or not runs[0].joinpath("contracts.log").is_file():
         return Err("expected one installed census")
     log = runs[0].joinpath("contracts.log")
@@ -959,7 +973,7 @@ def compare_reference(run: ReleaseRun, reference: Path, candidate: Borrowed[Base
 
 def census_results(log: Path) -> Result[BaselineReport, str]:
     """Parse a complete census with its own PASS keys as a temporary baseline."""
-    text = log.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = read(log)?
     mut baseline: list[str] = []
     for line in text.split("\n"):
         fields = line.split(" ")
@@ -1045,9 +1059,9 @@ def withdraw_seed_providers(run: ReleaseRun) -> Result[None, str]:
     loaves = run.paths.toolchain.joinpath("loaves")
     if not loaves.is_symlink():
         return Err("expected the disposable seed Loaf link")
-    loaves.unlink().map_err((error) => error.message())?
+    io_result(loaves.unlink())?
     path = run.paths.toolchain.joinpath("toolchain.json")
-    mut fields = read_json(path)?.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(read_json(path)?.expect_object())?
     fields["externs"] = JsonValue.array([])
     fields["search"] = JsonValue.array([])
     return replace_json(path, JsonValue.object(fields))
@@ -1057,7 +1071,7 @@ def share_seed_tree(seed: Path, destination: Path, name: str) -> Result[None, st
     """Link one immutable seed tree into the candidate home when the seed publishes it."""
     source = seed.joinpath(name)
     if source.exists():
-        destination.joinpath(name).symlink_to(source).map_err((error) => error.message())?
+        io_result(destination.joinpath(name).symlink_to(source))?
     return Ok(None)
 
 
@@ -1072,7 +1086,7 @@ def preserve_registry_lock(toolchain: Path) -> Result[None, str]:
     if not record.is_file():
         return Err(f"seed registry producer record is absent: {lock}")
     linked = toolchain.joinpath("registry-producer")
-    linked.symlink_to(record.parent()).map_err((error) => error.message())?
+    io_result(linked.symlink_to(record.parent()))?
     return set_manifest_string(path, "registry_lock", f"registry-producer/{record.name()}")
 
 
@@ -1080,10 +1094,7 @@ def retain_seed_digests(run: ReleaseRun, seed: Path) -> Result[None, str]:
     """Retain the selected seed command and manifest digests."""
     mut text = f"{digest(run.seed_oven)?}  {run.seed_oven.0}\n"
     text += f"{digest(seed.joinpath("toolchain.json"))?}  {seed.0}/toolchain.json\n"
-    return run.paths.output
-        .joinpath("seed.sha256")
-        .write_text(text, "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    return write(run.paths.output.joinpath("seed.sha256"), text)
 
 
 def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
@@ -1097,7 +1108,7 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
     """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
     pins = read_json(run.paths.source.joinpath("scripts/c-toolchain.json"))?
     registry = manifest_string(pins, "registry")?
-    clang = pins.require("clang").and_then((value) => value.require(run.target)).map_err((error) => error.message())?
+    clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
     repository = manifest_string(clang, "repository")?
     digest_value = manifest_string(clang, "digest")?
     download = run.paths.output.joinpath("c-toolchain-download")
@@ -1112,11 +1123,11 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
             {},
         ),
     )?
-    archives = download.rglob("*.tar.gz").map_err((error) => error.message())?
+    archives = io_result(download.rglob("*.tar.gz"))?
     if len(archives) != 1:
         return Err("pinned Clang artifact must contain one .tar.gz layer")
     unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
-    unpacked.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(unpacked)?
     require_release_step(
         run,
         release_step(
@@ -1134,14 +1145,14 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
             build_environment(run, run.seed_home, run.seed_oven),
         ),
     )?
-    roots = [path for path in unpacked.iterdir().map_err((error) => error.message())? if path.is_dir()]
+    roots = [path for path in io_result(unpacked.iterdir())? if path.is_dir()]
     if len(roots) != 1 or not roots[0].joinpath("bin/clang").is_file():
         return Err("pinned Clang archive has an unexpected root")
     destination = run.paths.toolchain.joinpath("c-toolchain/clang")
-    destination.parent().mkdir(true, true).map_err((error) => error.message())?
-    _ = roots[0].move(destination).map_err((error) => error.message())?
-    download.remove_tree().map_err((error) => error.message())?
-    unpacked.remove_tree().map_err((error) => error.message())?
+    make_directory(destination.parent())?
+    _ = io_result(roots[0].move(destination))?
+    io_result(download.remove_tree())?
+    io_result(unpacked.remove_tree())?
     return Ok(destination.joinpath("bin/clang"))
 
 
@@ -1179,13 +1190,12 @@ def complete_receipt(
 ) -> Result[None, str]:
     """Measure the full run, remove passing-only work trees unless retained, and publish final evidence."""
     mut oven_tests = JsonValue.null()
-    runs = run.paths.output.joinpath("ci").glob("run.*").map_err((error) => error.message())?
+    runs = io_result(run.paths.output.joinpath("ci").glob("run.*"))?
     if len(runs) == 1 and runs[0].joinpath("oven-tests.json").is_file():
         oven_tests = read_json(runs[0].joinpath("oven-tests.json"))?
-        _ = runs[0]
-            .joinpath("oven-tests.json")
-            .copy(run.paths.output.joinpath("oven-tests.json"), true, true)
-            .map_err((error) => error.message())?
+        _ = io_result(
+            runs[0].joinpath("oven-tests.json").copy(run.paths.output.joinpath("oven-tests.json"), true, true),
+        )?
     before_cleanup = measure_release_tree_bytes(run)?
     record_release_tree_bytes(run.paths.output.joinpath("timings.tsv"), "before-cleanup/", before_cleanup)?
     phase(run, "cleanup")?
@@ -1246,7 +1256,7 @@ def write_receipt(
         reference,
     )
     if not verification.is_null():
-        value.set("verification", verification).map_err((error) => error.message())?
+        json_result(value.set("verification", verification))?
     if let Some(evidence) = driver_evidence:
         evidence.attach(value)?
     return write_json(run.paths.output.joinpath("receipt.json"), value)

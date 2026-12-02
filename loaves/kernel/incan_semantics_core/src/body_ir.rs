@@ -66,17 +66,65 @@ mod patterns_and_formats;
 mod statements;
 mod values;
 
-pub use bodies::*;
-pub use callable_values::*;
-pub use callees::*;
-pub use enum_declarations::*;
-pub use locals_and_places::*;
-pub use module_declarations::*;
-pub use nominal_declarations::*;
-pub use operations::*;
-pub use patterns_and_formats::*;
-pub use statements::*;
-pub use values::*;
+use bodies::render_runtime_requirement;
+pub use bodies::{
+    Body, CheckedInputParameter, CheckedInputProfile, CheckedOwnedInitializer, ExplicitInputBinding, NativeAttribute,
+    NativeAttributeArgument, NativeAttributeValue, ReturnedView, TraitDefaultInstantiation,
+};
+use callable_values::render_flattened_stmts;
+pub use callable_values::{
+    CallableParam, CallableParamDefault, ClosureBody, DefaultComputation, GeneratorBody, NativeClosureStorage,
+    ResultVariant, ResultVariantKind,
+};
+#[cfg(test)]
+use callees::render_symbol_path;
+pub use callees::{
+    CallableTarget, Callee, CheckedBridgeCall, CheckedBridgeOperation, CheckedForeignCall, ConstructorTarget,
+    LoafTraitCall, LocalCallableTarget, MethodTarget, NamedCallableTarget, ProviderActivation, ProviderActivationState,
+    ProviderOperationInput, ProviderOperationPlan, RaceArm, ReflectionOperation, TypeMetadataOperation,
+    TypeMetadataTarget,
+};
+pub use enum_declarations::{
+    CallableRepresentation, ClassMethodImplementation, EnumDeclaration, EnumVariantDeclaration,
+    FieldlessEnumDeclaration, FieldlessEnumVariantDeclaration, MethodPartialDefaults, NewtypeDeserialize,
+    NewtypeStringConversion, ValueEnumBacking, ValueEnumDeclaration, ValueEnumVariantDeclaration,
+    native_enum_declaration, native_enum_variant,
+};
+pub use locals_and_places::{
+    GlobalPlace, GlobalWritePolicy, LocalDecl, LocalId, LocalOrigin, Operand, Place, PlaceElem, PlaceOperand,
+    PlaceRoot, ScopeId, ScopeInfo,
+};
+pub use module_declarations::{
+    ConstantDeclaration, DecoratedBinding, DecoratedInitialization, EntrypointEffect, LINKED_STATIC_ACCESSOR_PREFIX,
+    LinkedStaticAccessors, LinkedStaticGuardAccessors, LoafCallable, NativeCallableParameter, NativeUnionDeclaration,
+    RuntimeCallableBinding, StaticDeclaration, StaticInitializer, StringConversionContract, StringConversionSelection,
+    TypeAliasDeclaration, loaf_crate_name, loaf_item_path,
+};
+use nominal_declarations::is_rust_identifier;
+pub use nominal_declarations::{
+    ClassInheritance, FieldMetadata, LifecycleMetadata, NOMINAL_CARRIER_KEY_PREFIX, NominalDeclaration,
+    PrimitiveTraitAdapter, TraitAdoption, TraitFieldImplementation, TraitImplementation, TraitTypeArgument,
+    ValidatedConstructor, constructed_rust_field_items, held_rust_items, native_carrier_nominal, native_nominal_item,
+    native_nominal_module, native_opaque_name, native_opaque_nominal, nominal_carrier_key, record_held_rust_items,
+    rust_item_identity,
+};
+use operations::render_type_arguments;
+pub use operations::{
+    AggregateKind, ArgumentBinding, ArgumentElement, BinOp, BoundArgument, DictEntry, EnumVariantTarget, SpreadElement,
+    SpreadKind,
+};
+pub use patterns_and_formats::{
+    FormatPart, FormatStyle, MatchArm, NominalPatternTarget, Pattern, PatternBinding, UnOp,
+};
+pub use statements::{
+    AssertionKind, Block, HelperOp, IterProtocol, PanicFact, PanicReason, Statement, StatementKind, TryErrorRouting,
+    UnsafeAcknowledgment,
+};
+use statements::{render_block, render_statement};
+pub use values::{
+    Constant, FieldlessEnumVariantTarget, IsInstanceRvalue, IsInstanceTarget, NumericNewtypeConstant, OwnershipFact,
+    Rvalue, TypedNumericConstant, ValueEnumVariantTarget,
+};
 
 // ============================================================================
 // Module / body containers

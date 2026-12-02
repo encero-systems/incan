@@ -1,6 +1,9 @@
 //! Trait, newtype, class-layout and model-field facts recorded for lowering.
 
-use super::*;
+use super::{
+    ClassInfo, CompileError, Declaration, HashMap, HashSet, NewtypeInfo, Program, ResolvedType, Span, SymbolKind,
+    SymbolOrigin, TypeChecker, TypeInfo, Visibility, trait_capabilities, type_info,
+};
 
 impl TypeChecker {
     /// Record each source trait adoption clause's checked type arguments by the clause's span.

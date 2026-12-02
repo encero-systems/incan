@@ -7,6 +7,7 @@ from registry_audit_wire import VerifiedAudit, verify_audit_document
 from registry_checkpoint import Checkpoint, DEFAULT_MAX_AGE_SECONDS
 from registry_trust import Root
 from store_path_conversion import claim, snapshot
+from pub::incan_platform.error_text import store_result
 
 const AUDIT_OBSERVATION: str = "incan.oven.registry-audit-observation/1"
 
@@ -37,8 +38,8 @@ pub def retain_audit(
     """
     # 1. Another reader may have advanced the observation while this reader fetched its response.
     key = observation_key(root)
-    held = claim(store, key).map_err((error) => error.message())?
-    view = snapshot(store).map_err((error) => error.message())?
+    held = store_result(claim(store, key))?
+    view = store_result(snapshot(store))?
 
     # 2. A cached response must authenticate. An absent record is the only first observation.
     previous = observed_text(view, key)?
@@ -51,7 +52,7 @@ pub def retain_audit(
     checked = verify_audit_document(root, text, checkpoint, now, max_age_seconds=max_age_seconds)?
 
     # 3. Publication sees the same snapshot that supplied the rollback and prefix facts.
-    commit(put(begin(view), key, text.encode("utf-8"))).map_err((error) => error.message())?
+    store_result(commit(put(begin(view), key, text.encode("utf-8"))))?
     return Ok(checked)
 
 
@@ -62,7 +63,7 @@ pub def offline_registry_audit(root: Root, now: int) -> Result[VerifiedAudit, st
 
 pub def retained_audit(store: Path, root: Root, now: int) -> Result[VerifiedAudit, str]:
     """Read one immutable Bakery snapshot and reverify its signed response and log."""
-    view = snapshot(store).map_err((error) => error.message())?
+    view = store_result(snapshot(store))?
     match observed_text(view, observation_key(root))?:
         Some(text) => return verify_audit_document(root, text, None, now, online=false)
         None => return Err("no authenticated audit document has been observed for this registry")
@@ -70,7 +71,7 @@ pub def retained_audit(store: Path, root: Root, now: int) -> Result[VerifiedAudi
 
 def observed_text(view: Snapshot, key: str) -> Result[Option[str], str]:
     """Read the saved response as UTF-8, preserving any corruption as a refusal."""
-    match get(view, key).map_err((error) => error.message())?:
+    match store_result(get(view, key))?:
         Some(data) =>
             text = data.decode("utf-8", "strict").map_err((_) => "the observed registry audit document is not UTF-8")?
             return Ok(Some(text))

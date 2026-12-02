@@ -25,6 +25,7 @@ async def countdown(n: int) -> None:
 
 
 async def main() -> None:
+    """Compare awaiting one call with spawning three tasks before joining them."""
     println("=== Async Tasks Demo ===")
     println("")
     

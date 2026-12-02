@@ -1,7 +1,10 @@
 //! Checked targets and explicit construction-time snapshots for local partial callables.
 
 use super::args::fixed_elements;
-use super::*;
+use super::{
+    BodyBuilder, CallableParam, CompilerNodeId, FunctionDefaultSource, HashMap, HirSourceSpan, IncanCallableParam,
+    IncanType, ResolvedType, SemanticSourceTargetKind, ast, bir, hir_span, parameter_types,
+};
 
 /// Own the checked signature while local-frame construction mutates the builder; identities are never reconstructed.
 pub(super) struct PartialTarget<'ast> {

@@ -1,0 +1,257 @@
+"""Decode publisher link records before resolving their authenticated owners or running a compiler."""
+
+from std.toml import TomlValue
+from pub::incan_platform.path_components import names_no_entry
+from cfg_predicate import parse_selector
+from rust_fact_values import OutFile, fact_digest
+from toml_fields import optional_strings, required_string
+from error_text import toml_result
+
+
+pub enum LinkArgument:
+    """One compiler argument: a literal, or a path of the owner, an input or the output."""
+
+    Literal(str)
+    Owner(str)
+    Input(str)
+    Output(str)
+
+
+pub model LinkExecutable:
+    """The compiler a link record selects: its name, owner, path in the owner and digest."""
+
+    pub name: str
+    pub owner: str
+    pub path: str
+    pub digest: str
+
+
+pub model LinkInput:
+    """One named source of a link: its kind, path, digest and members."""
+
+    pub name: str
+    pub kind: str
+    pub path: str
+    pub digest: str
+    pub members: list[OutFile]
+
+
+pub model LinkObject:
+    """One object a link compiles: its language, its arguments and the sources it reads."""
+
+    pub name: str
+    pub language: str
+    pub arguments: list[LinkArgument]
+    pub reads: list[str]
+
+
+pub model LinkRecord:
+    """A publisher's link record: the target, the compiler, the library it builds, and its sources and objects."""
+
+    pub name: str
+    pub target: str
+    pub executable: LinkExecutable
+    pub library: str
+    pub library_kind: str
+    pub sources: list[LinkInput]
+    pub objects: list[LinkObject]
+    pub environment: list[TomlValue]
+
+
+pub def read_links(values: list[TomlValue]) -> Result[list[LinkRecord], str]:
+    """Decode each link record once and refuse two records claiming a single logical archive."""
+    mut links: list[LinkRecord] = []
+    mut libraries: set[str] = set()
+    for value in values:
+        link = read_link(value)?
+        if link.library in libraries:
+            return Err(f"rust.facts.link repeats library {link.library}")
+        libraries.add(link.library)
+        links.append(link)
+    return Ok(links)
+
+
+pub def refuse_tool_out(values: list[TomlValue]) -> Result[None, str]:
+    """The publisher's tool inputs never accept a generated out source."""
+    for value in values:
+        table = toml_result(value.as_table())?
+        for input in items(table, "inputs")?:
+            if required_string(input, "kind")? == "out":
+                return Err("rust.facts.tool inputs cannot select kind out")
+    return Ok(None)
+
+
+def read_link(value: TomlValue) -> Result[LinkRecord, str]:
+    """Decode one link record, refusing unknown fields."""
+    table = toml_result(value.as_table())?
+    closed(table, ["name", "target", "executable", "library", "sources", "objects", "environment"])?
+    executable = read_executable(table)?
+    library = required_string(value, "library.name")?
+    kind = required_string(value, "library.kind")?
+    target = required_string(value, "target")?
+    _ = parse_selector(target)?
+    if library == "" or kind not in ["static", "dynamic"]:
+        return Err("rust.facts.link library must name a static or dynamic carrier")
+    if "library" in table:
+        closed(toml_result(table["library"].as_table())?, ["name", "kind"])?
+    sources = read_sources(items(table, "sources")?)?
+    names = set([source.name for source in sources])
+    objects = read_objects(items(table, "objects")?, names)?
+    environment = items(table, "environment")?
+    return Ok(
+        LinkRecord(
+            name=required_string(value, "name")?, target=target, executable=executable,
+            library=library, library_kind=kind, sources=sources, objects=objects, environment=environment,
+        ),
+    )
+
+
+def read_executable(table: Dict[str, TomlValue]) -> Result[LinkExecutable, str]:
+    """Decode the link's one selected executable."""
+    if "executable" not in table:
+        return Err("rust.facts.link requires one selected executable")
+    value = table["executable"]
+    closed(toml_result(value.as_table())?, ["name", "owner", "path", "digest"])?
+    path = required_string(value, "path")?
+    owner = required_string(value, "owner")?
+    digest = required_string(value, "digest")?
+    if not valid_path(path) or not fact_digest(owner) or not fact_digest(digest):
+        return Err("rust.facts.link executable needs one portable path, owner and payload digest")
+    return Ok(LinkExecutable(name=required_string(value, "name")?, owner=owner, path=path, digest=digest))
+
+
+def read_sources(values: list[TomlValue]) -> Result[list[LinkInput], str]:
+    """Decode the link's declared sources, sorted by unique name, each with its kind and digest."""
+    mut sources: list[LinkInput] = []
+    mut prior = ""
+    for value in values:
+        table = toml_result(value.as_table())?
+        closed(table, ["name", "kind", "path", "digest", "members"])?
+        name = required_string(value, "name")?
+        kind = required_string(value, "kind")?
+        path = required_string(value, "path")?
+        digest = required_string(value, "digest")?
+        members = read_members(items(table, "members")?)?
+        if name <= prior or kind not in ["file", "tree", "out"] or not fact_digest(digest):
+            return Err("rust.facts.link needs sorted unique sources with a kind and canonical digest")
+        if kind == "file" and len(members) > 0:
+            return Err(f"{name}: a file source cannot declare tree members")
+        root_tree = path == "." and (kind == "tree" or (kind == "out" and len(members) > 0))
+        if not valid_path(path) and not root_tree:
+            return Err(f"{name}: link source path is not a contained portable path")
+        sources.append(LinkInput(name=name, kind=kind, path=path, digest=digest, members=members))
+        prior = name
+    if len(sources) == 0:
+        return Err("rust.facts.link requires declared sources")
+    return Ok(sources)
+
+
+def read_members(values: list[TomlValue]) -> Result[list[OutFile], str]:
+    """Decode a source's members, sorted by unique path."""
+    mut members: list[OutFile] = []
+    mut prior = ""
+    for value in values:
+        table = toml_result(value.as_table())?
+        closed(table, ["path", "digest"])?
+        path = required_string(value, "path")?
+        digest = required_string(value, "digest")?
+        if path <= prior or not valid_path(path) or not fact_digest(digest):
+            return Err("link tree members must have sorted unique paths and canonical digests")
+        members.append(OutFile(path=path, digest=digest))
+        prior = path
+    return Ok(members)
+
+
+def read_objects(values: list[TomlValue], sources: set[str]) -> Result[list[LinkObject], str]:
+    """Decode the link's objects: sorted unique names distinct from the sources, which together use every source."""
+    mut objects: list[LinkObject] = []
+    mut reached: set[str] = set()
+    mut prior = ""
+    for value in values:
+        table = toml_result(value.as_table())?
+        closed(table, ["name", "language", "arguments", "reads"])?
+        name = required_string(value, "name")?
+        language = required_string(value, "language")?
+        if name <= prior or name in sources or not valid_path(name) or "/" in name:
+            return Err("link objects need sorted unique single-component names distinct from sources")
+        if language not in ["assembly", "c", "cpp"]:
+            return Err(f"{name}: unsupported link object language {language}")
+        arguments = read_arguments(items(table, "arguments")?)?
+        reads = optional_strings(value, "reads")?.unwrap_or([])
+        selected = used_sources(name, arguments, reads, sources)?
+        for source in selected:
+            reached.add(source)
+        objects.append(LinkObject(name=name, language=language, arguments=arguments, reads=reads))
+        prior = name
+    if len(objects) == 0 or reached != sources:
+        return Err("link objects must use every declared source")
+    return Ok(objects)
+
+
+pub def used_sources(name: str, arguments: list[LinkArgument], reads: list[str], sources: set[str]) -> Result[set[str], str]:
+    """Resolve the object's declared input names and single output without opening any files."""
+    mut inputs: set[str] = set()
+    mut outputs = 0
+    for read in reads:
+        if read in inputs:
+            return Err(f"{name}: repeated implicit source {read}")
+        inputs.add(read)
+    for argument in arguments:
+        match argument:
+            LinkArgument.Input(value) => inputs.add(value)
+            LinkArgument.Output(value) =>
+                if value != name:
+                    return Err(f"{name}: a compile may write only its declared object")
+                outputs += 1
+            _ => pass
+    for source in inputs:
+        if source not in sources:
+            return Err(f"{name}: compile names an undeclared source {source}")
+    if len(inputs) == 0 or outputs != 1:
+        return Err(f"{name}: a compile needs declared sources and exactly one output name")
+    return Ok(inputs)
+
+
+def read_arguments(values: list[TomlValue]) -> Result[list[LinkArgument], str]:
+    """Decode a compiler argument list, each entry one literal, owner, input or output value."""
+    mut arguments: list[LinkArgument] = []
+    for value in values:
+        table = toml_result(value.as_table())?
+        keys = [key for key in table.keys()]
+        if len(keys) != 1:
+            return Err("each link argument needs one literal, owner, input or output value")
+        key = keys[0]
+        data = required_string(value, key)?
+        match key:
+            "literal" => arguments.append(LinkArgument.Literal(data))
+            "owner" =>
+                if not valid_path(data) and data != ".":
+                    return Err("link owner argument needs a portable owner path")
+                arguments.append(LinkArgument.Owner(data))
+            "input" => arguments.append(LinkArgument.Input(data))
+            "output" => arguments.append(LinkArgument.Output(data))
+            _ => return Err(f"rust.facts.link has unknown argument kind {key}")
+    return Ok(arguments)
+
+
+def valid_path(path: str) -> bool:
+    """Whether a path has no empty, `.` or `..` components."""
+    for part in path.split("/"):
+        if names_no_entry(part):
+            return false
+    return true
+
+
+def items(table: Dict[str, TomlValue], name: str) -> Result[list[TomlValue], str]:
+    """Read an optional array field of a link record, which is empty when absent."""
+    if name not in table:
+        return Ok([])
+    return table[name].as_array().map_err((error) => f"rust.facts.link {name}: {error.message()}")
+
+
+def closed(table: Dict[str, TomlValue], keys: list[str]) -> Result[None, str]:
+    """Refuse a link record field outside the known set."""
+    for key in table.keys():
+        if key not in keys:
+            return Err(f"rust.facts.link contains unknown field {key}")
+    return Ok(None)

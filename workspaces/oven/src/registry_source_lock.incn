@@ -1,0 +1,241 @@
+"""Write the staged publisher's authenticated adopted-source graph using the ordinary format-1 lock writer."""
+
+from std.fs import Path
+from std.json import JsonValue
+from closure_installed import BootstrapInstalled, resolve_bootstrap_installed
+from files import json_text, read
+from closure_sources import IssuedManifest, LockedSource, archive_digest, coordinates
+from loaf_local_graph import LocalFacet
+from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_path, read_lock, write_lock
+from observation import file_digest
+from project_lock import LockCommand, LockResult, root_project, selected_mode, toolchain_entry
+from publication import publish
+from rust_activation import DependencyDomain, TargetConfiguration
+
+
+pub model IssuedSourceGraph:
+    """Actual activated facets and their authenticated source admissions, keyed by physical project root."""
+
+    pub facets: list[LocalFacet]
+    pub sources: Dict[str, IssuedManifest]
+    pub untested: list[str] = []
+
+
+pub def lock_issued_project(
+    command: LockCommand, toolchain: LockToolchain, configuration: TargetConfiguration,
+    activate: (Path, TargetConfiguration, str, Dict[str, IssuedManifest]) -> Result[IssuedSourceGraph, str],
+    manifests: Dict[str, IssuedManifest], pins: list[BootstrapUnitPin], installed: BootstrapInstalled,
+) -> Result[LockResult, str]:
+    """Run the same explicit oven lock operands against the staged release's already authenticated source provider."""
+    root = match root_project(Path(command.path))?:
+        None => return Err(f"{command.path}: no root loaf.toml")
+        Some(value) => value
+    path = lock_path(root)
+    mut previous: Option[OvenLock] = None
+    if path.is_file():
+        previous = Some(read_lock(path)?)
+    mode = selected_mode(previous, command.mode)
+    selected = activate(root, configuration, mode, manifests)?
+    lock = source_lock(root, toolchain, configuration.triple, mode, selected, installed)?
+    _ = verify_bootstrap_lock(lock, pins, installed)?
+    resolution = root.joinpath("source-resolution.json")
+    if resolution.is_symlink():
+        return Err(f"{resolution.0}: expected a regular staged source acquisition document")
+    encoded = issued_source_resolution(lock)?
+    changed = match previous:
+        None => true
+        Some(old) => old.format != lock.format or old.mode != lock.mode or old.graph != lock.graph
+    if changed:
+        write_lock(path, lock)?
+    if not resolution.is_file() or read(resolution)? != encoded:
+        publish(resolution, encoded)?
+    for loaf in lock.loaves:
+        if loaf.origin == "root":
+            return Ok(LockResult(name=loaf.name, version=loaf.version, mode=mode, changed=changed, untested=selected.untested))
+    return Err("resolved source lock has no root Loaf")
+
+
+def source_lock(
+    root: Path, toolchain: LockToolchain, target: str, mode: str, selected: IssuedSourceGraph, installed: BootstrapInstalled,
+) -> Result[OvenLock, str]:
+    """Project actual selected aliases, versions and domains without inventing a compiled entry identity."""
+    linked = resolve_bootstrap_installed(installed, selected.facets)?
+    mut by_key: Dict[str, LocalFacet] = {}
+    for facet in selected.facets:
+        key = facet.key()
+        if key in by_key:
+            return Err(f"{facet.project}: source lock retains a duplicate native facet")
+        by_key[key] = facet
+    mut entries: list[LockLoaf] = []
+    for facet in selected.facets:
+        dependencies = source_edges(facet, by_key, target, installed)?
+        features = [selected_features(facet, target)]
+        if facet.project == root.0:
+            if facet.domain != DependencyDomain.Target:
+                return Err(f"{facet.project}: staged source lock requires one target project root")
+            entries.append(
+                LockLoaf(name=facet.package, version=facet.version, origin="root", dependencies=dependencies, features=features),
+            )
+        else:
+            entries.append(issued_entry(facet, dependencies, features, selected.sources)?)
+    entries.append(toolchain_entry(installed.unit, linked.units, selected.facets, linked.bindings, target)?)
+    mut result = OvenLock(format=1, mode=mode, graph="", toolchain=toolchain, loaves=entries)
+    result.graph = graph_identity(result)?
+    return Ok(result)
+
+
+def selected_features(facet: LocalFacet, target: str) -> LockFeatures:
+    """Keep an actually selected default request explicit for future source-only replay."""
+    mut requested = facet.requested
+    if "default" in facet.features and "default" not in requested:
+        requested = sorted(requested + ["default"])
+    return LockFeatures(target=target, domain=facet.domain.value(), requested=requested, enabled=facet.features)
+
+
+def source_edges(
+    facet: LocalFacet, selected: Dict[str, LocalFacet], target: str, installed: BootstrapInstalled,
+) -> Result[list[LockDependency], str]:
+    """Keep every activated alias and the actual chosen child, refusing unresolved or duplicated edges."""
+    mut edges: list[LockDependency] = []
+    mut aliases: set[str] = set()
+    for edge in facet.local:
+        domain = edge.domain.value()
+        key = edge.key()
+        if key not in selected or edge.alias in aliases:
+            return Err(f"{facet.project}: invalid selected source edge `{edge.alias}`")
+        aliases.add(edge.alias)
+        child = selected[key]
+        edges.append(LockDependency(key=edge.alias, loaf=child.package, version=child.version, domain=domain, target=target))
+    for alias in facet.registry_aliases:
+        if alias in aliases:
+            return Err(f"{facet.project}: repeated installed dependency alias `{alias}`")
+        aliases.add(alias)
+        unit = installed.unit
+        edges.append(LockDependency(key=alias, loaf=unit.loaf, version=unit.version, domain=unit.domain, target=target, entry=unit.entry))
+    return Ok(edges)
+
+
+def issued_entry(
+    facet: LocalFacet, edges: list[LockDependency], features: list[LockFeatures], sources: Dict[str, IssuedManifest],
+) -> Result[LockLoaf, str]:
+    """Record only the actual selected issued source bytes under their pinned registry root and revision."""
+    if facet.project not in sources:
+        return Err(f"{facet.project}: source has no admitted registry binding")
+    staged = sources[facet.project]
+    source = staged.source
+    if (
+        staged.root.0 != facet.project or source.loaf != facet.package or source.version != facet.version
+        or not archive_digest(source.issuer) or not archive_digest(source.checksum) or source.revision < 1
+    ):
+        return Err(f"{facet.project}: selected source disagrees with its authenticated Loaf, revision or digest")
+    if file_digest(staged.root.joinpath("loaf.toml"))? != staged.manifest_digest:
+        return Err(f"{facet.project}: the admitted source manifest changed during lock resolution")
+    return Ok(
+        LockLoaf(
+            name=source.loaf, version=source.version, origin="registry", registry=source.issuer,
+            checksum=source.checksum, revision=source.revision, adopted=true, dependencies=edges, features=features,
+        ),
+    )
+
+
+pub model BootstrapUnitPin:
+    """One exact expected source binding from the release's approved offline bootstrap plan."""
+
+    pub source: LockedSource
+    pub target: str
+    pub domain: str
+    pub features: list[str]
+
+
+pub def verify_bootstrap_lock(
+    lock: OvenLock, pins: list[BootstrapUnitPin], installed: BootstrapInstalled,
+) -> Result[LockLoaf, str]:
+    """Stop on missing, extra or different issued native bindings before publication or archive acquisition."""
+    pins_by_key = bootstrap_pin_index(pins)?
+    mut seen: set[str] = set()
+    mut boundary: Option[LockLoaf] = None
+    mut edges = 0
+    for entry in lock.loaves:
+        for edge in entry.dependencies:
+            if edge.entry == installed.unit.entry or edge.loaf == installed.unit.loaf:
+                verify_bootstrap_edge(entry, edge, installed)?
+                edges += 1
+        if entry.origin == "root":
+            continue
+        if entry.origin == "toolchain":
+            if boundary.is_some():
+                return Err("the bootstrap lock contains more than one installed dependency")
+            verify_bootstrap_entry(entry, installed)?
+            boundary = Some(entry)
+            continue
+        if entry.origin != "registry" or entry.entry != "" or not entry.adopted or len(entry.features) != 1:
+            return Err(f"{entry.name} {entry.version}: the bootstrap lock requires one issued adopted source binding")
+        features = entry.features[0]
+        key = coordinates([entry.name, entry.version, features.target, features.domain])
+        if key in seen or key not in pins_by_key:
+            return Err(f"{entry.name} {entry.version}: source binding is repeated or outside the approved offline release plan")
+        pin = pins_by_key[key]
+        if (
+            entry.registry != pin.source.issuer or entry.revision != pin.source.revision or entry.checksum != pin.source.checksum
+            or sorted(features.enabled) != sorted(pin.features)
+        ):
+            return Err(f"{entry.name} {entry.version}: source identity or features disagree with the offline release plan")
+        seen.add(key)
+    if len(seen) != len(pins_by_key) or edges != 1:
+        return Err("the bootstrap lock is missing an approved issued source or installed edge")
+    match boundary:
+        Some(entry) => return Ok(entry)
+        None => return Err("the bootstrap lock is missing its approved installed entry")
+
+
+def verify_bootstrap_entry(entry: LockLoaf, installed: BootstrapInstalled) -> Result[None, str]:
+    """Require the old native leaf as ordinary toolchain origin with its original upstream checksum."""
+    pin = installed.pin
+    if (
+        entry.name != pin.loaf or entry.version != pin.version or entry.entry != pin.entry
+        or entry.registry != pin.registry or entry.checksum != pin.source_checksum or entry.revision != 0 or entry.adopted
+        or entry.path != "" or entry.protocol != "" or entry.source != "" or entry.trust != "" or len(entry.dependencies) != 0
+        or entry.features != [LockFeatures(target=pin.target, domain=pin.domain, requested=["std"], enabled=pin.features)]
+    ):
+        return Err("the bootstrap lock names another installed native dependency")
+    return Ok(None)
+
+
+def verify_bootstrap_edge(parent: LockLoaf, edge: LockDependency, installed: BootstrapInstalled) -> Result[None, str]:
+    """Bind the exact issued object's alias to the old installed leaf, including domain and target."""
+    pin = installed.pin
+    if (
+        parent.origin != "registry" or parent.name != "crates-io/object" or parent.version != "0.39.1"
+        or edge != LockDependency(key="memchr", loaf=pin.loaf, version=pin.version, domain=pin.domain, target=pin.target, entry=pin.entry)
+    ):
+        return Err("the bootstrap lock selects a conflicting installed dependency edge")
+    return Ok(None)
+
+
+def issued_source_resolution(lock: OvenLock) -> Result[str, str]:
+    """Project only the verified issued archive demands into the registry fetcher's existing document shape."""
+    rows = [
+        JsonValue.object(
+            {"loaf": JsonValue.string(entry.name), "version": JsonValue.string(entry.version),
+             "archive_digest": JsonValue.string(entry.checksum),
+             "domain": JsonValue.string(entry.features[0].domain),
+             "features": JsonValue.array([JsonValue.string(feature) for feature in entry.features[0].enabled]),
+             "target_predicates": JsonValue.array([])},
+        ) for entry in lock.loaves if entry.origin == "registry"
+    ]
+    return json_text(
+        JsonValue.object({"schema": JsonValue.string("incan.oven.loaf-resolution/1"), "units": JsonValue.array(rows)}),
+    )
+
+
+def bootstrap_pin_index(pins: list[BootstrapUnitPin]) -> Result[Dict[str, BootstrapUnitPin], str]:
+    """Index release pins without allowing a repeated or absent expected source coordinate."""
+    if len(pins) == 0:
+        return Err("the offline release plan has no issued source binding")
+    mut index: Dict[str, BootstrapUnitPin] = {}
+    for pin in pins:
+        key = coordinates([pin.source.loaf, pin.source.version, pin.target, pin.domain])
+        if key in index:
+            return Err(f"{pin.source.loaf} {pin.source.version}: the offline release plan repeats a source binding")
+        index[key] = pin
+    return Ok(index)

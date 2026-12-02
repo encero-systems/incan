@@ -1,6 +1,6 @@
 //! Protected builtin bindings, loop and await contexts, and branch-value unification.
 
-use super::*;
+use super::{LoopContext, LoopContextKind, ResolvedType, Span, TypeChecker, builtins, check_expr, errors};
 
 impl TypeChecker {
     /// Reject a source binding that would replace a protected builtin spelling.

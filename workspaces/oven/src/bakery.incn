@@ -55,6 +55,7 @@ from pub::incan_platform.store import (
 )
 from pub::incan_platform.store.files import StoreError
 from pub::incan_platform.store.repair import quarantine_record
+from pub::incan_platform.path_components import names_no_entry
 from store_path_conversion import (
     claim as claim_key,
     payload_intact,
@@ -95,6 +96,9 @@ const VERIFY: int = -2
 const OPEN_FILE: u32 = 420
 const OPEN_PROGRAM: u32 = 493
 const RECORD_SUFFIX: str = ".oven-unit"
+# Where the digest and the replacement file sit in `oven bakery repair-payload SHA256 FILE`.
+const REPAIR_DIGEST_ARGUMENT: int = 1
+const REPAIR_FILE_ARGUMENT: int = 2
 # Payload digests verified against exact metadata observations; external changes require a fresh digest.
 static verified: dict[str, str] = {}
 
@@ -238,7 +242,7 @@ def checked_fact(
 
 def launch_predecessor(fact: Borrowed[Fact], name: str) -> Option[str]:
     """Find the one optional predecessor member in the selected executable’s layout."""
-    if name in ["", ".", ".."] or Path(name).name() != name or "\\" in name:
+    if names_no_entry(name) or Path(name).name() != name or "\\" in name:
         return None
     relative = name + ".native-objects.json"
     mut found = false
@@ -459,7 +463,7 @@ def sealed_unit_rows(current: Snapshot, fact: Fact, provenance: str, repairing: 
         Some(file) => file
         None =>
             if len(previous) > 1:
-                return Err("cannot replace retained executable variants without an executable")
+                return Err(f"cannot replace retained executable variants of {fact.identity} without an executable")
             return Ok(encoded)
 
     if len(previous) == 0:
@@ -731,6 +735,7 @@ def swap_in(staged: Path, destination: Path, store: Path, files: list[FactFile],
         retired = Path(f"{destination.0}.retired-{id()}")
         match rename(destination.0, retired.0):
             Ok(_) => _ = retired.remove_tree()
+            # A concurrent command may have retired it first; a destination still in the way fails the swap below.
             Err(_) => pass
     match rename(staged.0, destination.0):
         Ok(_) => return Ok(None)
@@ -768,6 +773,7 @@ def matched_view_stamp(source: Path, view: Path, digest: str) -> Option[str]:
     hashing = begin_work()
     content = match file_digest(view, "sha256"):
         Ok(found) => hexlify(found)
+        # A view that cannot be hashed is not verified; the caller views the unit again, which reports a lasting cause.
         Err(_) => return None
     if file_metadata(view) != Ok(Some(copied)):
         return None
@@ -827,19 +833,19 @@ pub def library_binding(store: Path, directory: Path) -> Result[tuple[Path, Opti
         None => return Ok((directory, None))
     canonical = store.resolve().map_err((error) => f"cannot {error.message()}")?
     fact = library_fact(canonical, marker)?
-    layout, legacy = match marker.layout:
-        "" => (layout_identity(fact, false)?, false)
-        _ => (marker.layout, marker.legacy)
+    layout, legacy = match marker.recorded_layout():
+        None => (layout_identity(fact, false)?, false)
+        Some(recorded) => (recorded, marker.legacy)
     bound = bind_library(canonical, fact, layout, legacy)?
     return Ok((bound, Some(fact)))
 
 
 def library_fact(store: Path, marker: ViewSelection) -> Result[Fact, str]:
     """Read a layout's exact payload snapshot or a project's current unit, verifying its physical payloads."""
-    if marker.layout != "":
+    if marker.recorded_layout() is not None:
         match decode_fact(marker.snapshot):
-            None => return Err("invalid library layout fact")
-            Some(fact) =>
+            Err(reason) => return Err(f"invalid library layout fact {marker.layout}: {reason}")
+            Ok(fact) =>
                 if (
                     marker.identity != fact.identity
                     or marker.layout != layout_identity(fact, marker.legacy)?
@@ -943,7 +949,7 @@ pub def viewed_fact(directory: Path) -> Result[Option[Path], str]:
         Some(existing) => existing
         None => return Ok(None)
     store = bakery()?
-    if marker.layout != "":
+    if marker.recorded_layout() is not None:
         return Ok(Some(library_directory(store, directory)?))
     identity = marker.identity
     match find(store, identity)?:
@@ -1182,9 +1188,10 @@ pub def repair_payload_command(arguments: list[str]) -> Result[i32, str]:
     """Re-admit a payload only from an explicit replacement whose full digest matches its committed name."""
     if len(arguments) != 3:
         return Err("usage: oven bakery repair-payload SHA256 FILE")
-    readmit_payload(bakery()?, Path(arguments[2]), arguments[1]).map_err(store_failure)?
+    replacement, digest = Path(arguments[REPAIR_FILE_ARGUMENT]), arguments[REPAIR_DIGEST_ARGUMENT]
+    readmit_payload(bakery()?, replacement, digest).map_err(store_failure)?
     forget_verified()
-    println(f"re-admitted payload {arguments[1]}")
+    println(f"re-admitted payload {digest}")
     return Ok(0)
 
 

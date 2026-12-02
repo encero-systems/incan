@@ -13,6 +13,7 @@ from std.primitives.crumb.types import (
     VariantShape,
 )
 from std.primitives.crumb.admission import AdmissionFailure, RecordShape, ValuePlan, check_written, plan_adaptation
+from error_text import admission_result, crumb_result
 
 const AGE: bytes = b"\x01?T@\x0c\x82"
 const EMAIL: bytes = b"\x82$D\x17\xf9V"
@@ -62,7 +63,7 @@ def test_failed_spelling_balances_depth_without_refunding_work() -> Result[None,
 
 def test_adaptation_uses_identities_and_declared_ranges() -> Result[None, str]:
     """Requested order changes the plan, while narrowing fails even when a row could hold a small value."""
-    mut budget = Budget.create(bytes=16384, elements=16384, depth=32).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=16384, elements=16384, depth=32))?
     original = RecordShape(
         nominal=b"customer",
         fields=[field(AGE, TypeNode.Scalar(ScalarKind.I32)), field(EMAIL, TypeNode.Scalar(ScalarKind.String))],
@@ -71,7 +72,7 @@ def test_adaptation_uses_identities_and_declared_ranges() -> Result[None, str]:
         nominal=b"customer",
         fields=[field(EMAIL, TypeNode.Scalar(ScalarKind.String)), field(AGE, TypeNode.Scalar(ScalarKind.I64))],
     )
-    plan = plan_adaptation(original, requested, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(original, requested, budget))?
     assert plan[0].source == Some(1)
     assert plan[1].source == Some(0)
     match plan[1].conversion:
@@ -89,12 +90,12 @@ def test_adaptation_uses_identities_and_declared_ranges() -> Result[None, str]:
 
 def test_nested_optional_plan_keeps_the_inner_conversion() -> Result[None, str]:
     """Adding an Option inside an existing Option cannot be flattened to an outer wrapping count."""
-    mut budget = Budget.create(bytes=16384, elements=16384, depth=32).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=16384, elements=16384, depth=32))?
     optional = TypeNode.Container(ContainerKind.Option, [TypeNode.Scalar(ScalarKind.String)])
     nested = TypeNode.Container(ContainerKind.Option, [optional])
     original = RecordShape(nominal=b"customer", fields=[field(EMAIL, optional)])
     requested = RecordShape(nominal=b"customer", fields=[field(EMAIL, nested)])
-    plan = plan_adaptation(original, requested, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(original, requested, budget))?
     match plan[0].conversion:
         ValuePlan.Optional(children) =>
             match children[0]:
@@ -107,7 +108,7 @@ def test_nested_optional_plan_keeps_the_inner_conversion() -> Result[None, str]:
 
 def test_written_corruption_and_limits_cannot_be_hidden_by_projection() -> Result[None, str]:
     """Even an empty request validates the original table, and a caller limit stays a limit."""
-    mut budget = Budget.create(bytes=16384, elements=16384, depth=32).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=16384, elements=16384, depth=32))?
     item = field(EMAIL, TypeNode.Scalar(ScalarKind.String))
     original = RecordShape(nominal=b"customer", fields=[item, item])
     requested = RecordShape(nominal=b"customer", fields=[])
@@ -116,7 +117,7 @@ def test_written_corruption_and_limits_cannot_be_hidden_by_projection() -> Resul
             assert error.kind == AdmissionFailure.DuplicateIdentity
             assert error.path == "/fields/82244417f956"
         _ => return Err("bad written table survived empty projection")
-    mut limited = Budget.create(bytes=0, elements=1, depth=1).map_err((error) => error.message())?
+    mut limited = crumb_result(Budget.create(bytes=0, elements=1, depth=1))?
     match check_written([item], limited):
         Err(error) =>
             assert error.kind == AdmissionFailure.ResourceLimit
@@ -127,13 +128,13 @@ def test_written_corruption_and_limits_cannot_be_hidden_by_projection() -> Resul
 
 def test_nested_nominal_identity_and_record_conversion() -> Result[None, str]:
     """A nested shape evolves only within its own binding; optional children keep their field plans."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     nominal = TypeNode.Nominal(NominalKind.Record, "", Some(EMAIL), [])
     original = TypeNode.Bound([nominal, TypeNode.Record("Old", [field(AGE, TypeNode.Scalar(ScalarKind.I32))])])
     requested = TypeNode.Bound([nominal, TypeNode.Record("New", [field(AGE, TypeNode.Scalar(ScalarKind.I64))])])
     source = RecordShape(nominal=b"root", fields=[field(EMAIL, original)])
     target = RecordShape(nominal=b"root", fields=[field(EMAIL, requested)])
-    plan = plan_adaptation(source, target, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(source, target, budget))?
     match plan[0].conversion:
         ValuePlan.Record(fields) =>
             match fields[0].conversion:
@@ -158,7 +159,7 @@ def test_nested_nominal_identity_and_record_conversion() -> Result[None, str]:
 
 def test_nested_written_order_is_not_repaired_by_shape_sorting() -> Result[None, str]:
     """S sorts for hashing; admission must still reject an unsorted original nested field table."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     bad = TypeNode.Record(
         "Nested",
         [field(EMAIL, TypeNode.Scalar(ScalarKind.String)), field(AGE, TypeNode.Scalar(ScalarKind.I32))],
@@ -173,7 +174,7 @@ def test_nested_written_order_is_not_repaired_by_shape_sorting() -> Result[None,
 
 def test_recursive_adaptation_plan_is_finite() -> Result[None, str]:
     """A recursive reference selects the existing record conversion rather than expanding forever."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     left = TypeNode.Record(
         "Old",
         [
@@ -190,7 +191,7 @@ def test_recursive_adaptation_plan_is_finite() -> Result[None, str]:
     )
     source = RecordShape(nominal=b"root", fields=[field(EMAIL, left)])
     target = RecordShape(nominal=b"root", fields=[field(EMAIL, right)])
-    plan = plan_adaptation(source, target, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(source, target, budget))?
     match plan[0].conversion:
         ValuePlan.Record(fields) =>
             match fields[1].conversion:
@@ -206,7 +207,7 @@ def test_recursive_adaptation_plan_is_finite() -> Result[None, str]:
 
 def test_enum_payload_widening_and_unknown_variant_refusal() -> Result[None, str]:
     """Variants retain their identity while their payload uses ordinary nested field adaptation."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     left = TypeNode.Enum(
         "Old",
         [VariantShape(identity=EMAIL, fields=[field(AGE, TypeNode.Scalar(ScalarKind.I32))], name="", renamed_from=[])],
@@ -217,7 +218,7 @@ def test_enum_payload_widening_and_unknown_variant_refusal() -> Result[None, str
     )
     source = RecordShape(nominal=b"root", fields=[field(EMAIL, left)])
     target = RecordShape(nominal=b"root", fields=[field(EMAIL, right)])
-    plan = plan_adaptation(source, target, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(source, target, budget))?
     match plan[0].conversion:
         ValuePlan.Enum(variants) =>
             assert hexlify(variants[0].identity) == "82244417f956"
@@ -233,7 +234,7 @@ def test_enum_payload_widening_and_unknown_variant_refusal() -> Result[None, str
 
 def test_union_reorder_uses_closed_identity() -> Result[None, str]:
     """Two same-shaped bound records cannot collapse when requested union alternatives are reordered."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     first = TypeNode.Bound([TypeNode.Nominal(NominalKind.Record, "", Some(AGE), []), TypeNode.Record("A", [])])
     second = TypeNode.Bound([TypeNode.Nominal(NominalKind.Record, "", Some(EMAIL), []), TypeNode.Record("B", [])])
     source = RecordShape(
@@ -244,7 +245,7 @@ def test_union_reorder_uses_closed_identity() -> Result[None, str]:
         nominal=b"root",
         fields=[field(EMAIL, TypeNode.Container(ContainerKind.Union, [second, first]))],
     )
-    plan = plan_adaptation(source, target, budget).map_err((error) => error.message())?
+    plan = admission_result(plan_adaptation(source, target, budget))?
     match plan[0].conversion:
         ValuePlan.Union(members) =>
             assert members[0].written_index == 0
@@ -257,7 +258,7 @@ def test_union_reorder_uses_closed_identity() -> Result[None, str]:
 
 def test_missing_definition_and_empty_binding_are_refused() -> Result[None, str]:
     """A selector alone cannot supply fields; even an empty projection cannot authenticate an absent binding."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     unresolved = field(EMAIL, TypeNode.Nominal(NominalKind.Record, "", Some(AGE), []))
     match check_written([unresolved], budget):
         Err(error) =>
@@ -275,7 +276,7 @@ def test_missing_definition_and_empty_binding_are_refused() -> Result[None, str]
 
 def test_malformed_bound_inside_nominal_definition_is_refused() -> Result[None, str]:
     """A valid outer selector cannot hide an invalid nested binding behind its unexpanded fields."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     broken = TypeNode.Bound([])
     outer = TypeNode.Bound(
         [TypeNode.Nominal(NominalKind.Record, "", Some(EMAIL), []), TypeNode.Record("Outer", [field(AGE, broken)])],
@@ -290,7 +291,7 @@ def test_malformed_bound_inside_nominal_definition_is_refused() -> Result[None, 
 
 def test_bound_definition_cannot_hide_ambiguous_union_selectors() -> Result[None, str]:
     """Equal structural shape is legal, but duplicate N inside a nominal definition is still ambiguous."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     ambiguous = TypeNode.Container(ContainerKind.Union, [TypeNode.Scalar(ScalarKind.I8), TypeNode.Scalar(ScalarKind.I8)])
     outer = TypeNode.Bound(
         [TypeNode.Nominal(NominalKind.Record, "", Some(EMAIL), []), TypeNode.Record("Outer", [field(AGE, ambiguous)])],
@@ -301,7 +302,7 @@ def test_bound_definition_cannot_hide_ambiguous_union_selectors() -> Result[None
 
 def test_bound_definition_keeps_outer_recursion_context() -> Result[None, str]:
     """Nested nominal definitions may refer to an outer structural ancestor without losing its context."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     back = TypeNode.Container(ContainerKind.Option, [TypeNode.Recursive("Outer")])
     inner = TypeNode.Bound(
         [
@@ -312,13 +313,13 @@ def test_bound_definition_keeps_outer_recursion_context() -> Result[None, str]:
     outer = TypeNode.Bound(
         [TypeNode.Nominal(NominalKind.Record, "", Some(EMAIL), []), TypeNode.Record("Outer", [field(EMAIL, inner)])],
     )
-    check_written([field(EMAIL, outer)], budget).map_err((error) => error.message())?
+    admission_result(check_written([field(EMAIL, outer)], budget))?
     return Ok(None)
 
 
 def test_generic_argument_cannot_capture_enclosing_shape_recursion() -> Result[None, str]:
     """A field's ancestor is not a substitution for an independently closed generic argument."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=64).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
     inner = TypeNode.Bound(
         [
             TypeNode.Nominal(NominalKind.Record, "", Some(AGE), [TypeNode.Recursive("Outer")]),

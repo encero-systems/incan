@@ -1,6 +1,15 @@
 //! Model, class, trait, enum and newtype infos, fields, properties and methods from manifests.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature, ClassExport,
+    ClassInfo, DictEntry, EnumExport, EnumInfo, EnumValueExport, EnumValueTypeExport, Expr, FieldExport, FieldInfo,
+    FloatLiteral, HashMap, ImplementationTraitBoundInfo, ImplementationTraitBoundOriginExport,
+    ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport, ImplementationTypeParamInfo, IntLiteral,
+    ListEntry, Literal, MethodExport, MethodInfo, MethodScope, ModelExport, ModelInfo, NewtypeExport, NewtypeInfo,
+    ParamDefaultExport, ParamExport, PropertyExport, PropertyInfo, Receiver, ReceiverExport, Span, Spanned,
+    TraitExport, TraitInfo, TypeBoundExport, TypeBoundInfo, TypeChecker, TypeParamExport, ValueEnumBacking,
+    ValueEnumInfo, ValueEnumValue, param_kind_from_manifest, resolved_type_from_manifest_type_ref,
+};
 
 impl TypeChecker {
     /// Convert one manifest model export into semantic model metadata.

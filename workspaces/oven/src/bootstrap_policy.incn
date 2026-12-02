@@ -1,0 +1,127 @@
+"""Read the release-owned offline plan in the seed-only launcher binding."""
+
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from bootstrap_command import BootstrapSources
+from closure_installed import BootstrapInstalledPin
+from closure_sources import LockedSource, SourceIndex, archive_digest
+from files import read_json
+from json_fields import required_items, required_text, strings
+from registry_source_lock import BootstrapUnitPin
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
+
+
+pub def bootstrap_plan() -> Result[BootstrapSources, str]:
+    """Consume the release's single tracked plan and verified Git-object projection at their private locations."""
+    policy_name = get_or("INCAN_RELEASE_ARCHIVE_PLAN", "")
+    index_name = get_or("INCAN_RELEASE_ARCHIVE_INDEX", "")
+    if policy_name == "" or index_name == "":
+        return Err("the staged launcher requires the release archive plan and verified index projection")
+    policy = Path(policy_name)
+    index = Path(index_name)
+    scope = index.parent()
+    if policy.name() != "registry-checksums.json" or not policy.is_file() or policy.is_symlink():
+        return Err(f"{policy.0}: expected the tracked release registry plan")
+    if index.name() != "index" or scope.name() != "archive-writer-bootstrap" or not index.is_dir():
+        return Err(f"{index.0}: expected the release transaction's index projection")
+    if io_result(index.resolve())?.0 != index.0:
+        return Err(f"{index.0}: expected a physical absolute index projection")
+    return decode_plan(read_json(policy)?, index)
+
+
+def decode_plan(policy: JsonValue, index: Path) -> Result[BootstrapSources, str]:
+    """Join each expected unit binding to the one tracked upstream-independent issued source row."""
+    plan = field(policy, "archive_writer_bootstrap")?
+    issuer = required_text(plan, "registry")?
+    if not archive_digest(issuer):
+        return Err("the archive bootstrap registry must be its exact sha256: root identity")
+    if not git_digest(required_text(plan, "index_commit")?) or not git_digest(required_text(plan, "index_tree")?):
+        return Err("the archive bootstrap plan requires exact Git commit and tree identities")
+    public_root = read_json(index.joinpath("keys").joinpath("root.json"))?
+    if "sha256:" + required_text(public_root, "registry")? != issuer:
+        return Err("the release-selected index projection names another registry root")
+    target = required_text(plan, "target")?
+    profile = required_text(plan, "profile")?
+    if target != "aarch64-apple-darwin" or profile != "debug":
+        return Err("the selected archive bootstrap producer must be the approved Apple arm64 target")
+    sources = field(policy, "source_archives")?
+    mut pins: list[BootstrapUnitPin] = []
+    for unit in required_items(plan, "units")?:
+        pins.append(unit_pin(unit, sources, issuer, target)?)
+    expected = ["crates-io/ar_archive_writer@0.5.3", "crates-io/object@0.39.1"]
+    if sorted([pin.source.key() for pin in pins]) != expected:
+        return Err("the staged release requires exactly the writer and object issued source pins")
+    installed = installed_pin(field(plan, "installed")?, field(policy, "checksums")?, target, profile)?
+    scope = index.parent()
+    return Ok(
+        BootstrapSources(
+            project=scope.joinpath("project"), archives=scope.joinpath("sources"), result=scope.joinpath("result"),
+            index=SourceIndex(issuer=issuer, root=index), pins=pins, installed=installed, profile=profile,
+        ),
+    )
+
+
+def unit_pin(row: JsonValue, sources: JsonValue, issuer: str, target: str) -> Result[BootstrapUnitPin, str]:
+    """Read the exact package and feature demand independently of the old compiled asset's checksum domain."""
+    loaf = required_text(row, "loaf")?
+    version = required_text(row, "version")?
+    source = field(field(sources, loaf)?, version)?
+    checksum = required_text(source, "checksum")?
+    if required_text(source, "registry")? != issuer or not archive_digest(checksum):
+        return Err(f"{loaf} {version}: the bootstrap source pin has another registry or malformed archive digest")
+    revision = required_text(source, "revision")?
+    if revision == "" or len(revision) > 9 or revision.startswith("0"):
+        return Err(f"{loaf} {version}: source revision must be a positive decimal string")
+    for octet in revision:
+        if octet not in "0123456789":
+            return Err(f"{loaf} {version}: source revision must be a positive decimal string")
+    domain = required_text(row, "domain")?
+    if domain not in ["host", "target"]:
+        return Err(f"{loaf} {version}: invalid bootstrap compilation domain")
+    features = strings(field(row, "features")?, ["features"]).map_err((_) => "bootstrap features must be strings")?
+    selected = LockedSource(loaf=loaf, version=version, issuer=issuer, revision=int(revision), checksum=checksum)
+    return Ok(BootstrapUnitPin(source=selected, target=target, domain=domain, features=features))
+
+
+def installed_pin(row: JsonValue, upstream: JsonValue, target: str, profile: str) -> Result[BootstrapInstalledPin, str]:
+    """Decode the old compiled boundary with its upstream hash kept separate from issued source pins."""
+    loaf = required_text(row, "loaf")?
+    version = required_text(row, "version")?
+    domain = required_text(row, "domain")?
+    registry = required_text(row, "registry")?
+    features = strings(field(row, "features")?, ["features"]).map_err((_) => "bootstrap installed features must be strings")?
+    entry = required_text(row, "entry")?
+    unit = required_text(row, "native_unit")?
+    payload = required_text(row, "payload_sha256")?
+    checksum = required_text(field(upstream, loaf)?, version)?
+    if (
+        loaf != "crates-io/memchr" or version != "2.8.3" or domain != "target" or registry != ""
+        or required_text(row, "target")? != target or required_text(row, "profile")? != profile
+        or features != ["alloc", "default", "std"] or not archive_digest(entry) or not archive_digest(unit)
+        or not archive_digest("sha256:" + payload) or not archive_digest(checksum)
+    ):
+        return Err("the bootstrap policy does not name the exact installed Debug dependency")
+    return Ok(
+        BootstrapInstalledPin(
+            loaf=loaf, version=version, domain=domain, target=target, profile=profile, features=features,
+            registry=registry, source_checksum=checksum, entry=entry, native_unit=unit,
+            crate_name=required_text(row, "crate_name")?, crate_hash=required_text(row, "crate_hash")?, payload_sha256=payload,
+        ),
+    )
+
+
+def field(value: JsonValue, name: str) -> Result[JsonValue, str]:
+    """Read a required field of the release plan, keeping the JSON diagnostic."""
+    return json_result(value.require(name))
+
+
+def git_digest(value: str) -> bool:
+    """Whether a value is a full lowercase hexadecimal Git object name."""
+    if len(value) != 40:
+        return false
+    for character in value:
+        if character not in "0123456789abcdef":
+            return false
+    return true

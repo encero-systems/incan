@@ -1,0 +1,423 @@
+"""Verify the glob-import rewrite: its readers on captured compiler output, and one fixture Loaf end to end."""
+
+from rust::std::env import var
+from std.tempfile import TemporaryDirectory
+from check_support import filesystem_error, read
+from check_test_support import write
+from glob_import_diagnostics import (
+    ErrorReader, LintReader, NeedKind, project_output, quoted_name, suggested_names, unnameable_name,
+)
+from glob_import_holds import HeldLoaf, Holds, refused_crates
+from glob_import_modules import CrateModules, file_shape
+from glob_import_rewrite import rewrite_loaf
+from glob_import_sources import glob_sites, visibility_levels
+
+# A crate root with a split module, a test-only inline module, a `#[path]` module and braces inside literals.
+const ROOT_SOURCE: str = """//! fixture { not a region
+mod split;
+#[path = "extra/other.rs"]
+mod other;
+const BRACE: char = '{';
+const TEXT: &str = "}{";
+const RAW: &str = r#"mod fake { "#;
+fn lifetime<'a>(value: &'a str) -> &'a str { value }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    mod deeper {
+        use super::*;
+    }
+}
+include!("extra/included.rs");
+"""
+# Captured from rustc 1.98.0 through `incan test --list` on a fixture crate whose globs were emptied.
+const BUILD_OUTPUT: str = """incan test: rustc failed for globprobe:
+error: cannot find macro `twice` in this scope
+ --> source/src/inner.rs:4:45
+  |
+4 | pub fn go() -> String { helper().shout() + &twice!(2).to_string() }
+  |                                             ^^^^^
+  |
+  = help: have you added the `#[macro_use]` on the module/import?
+help: consider importing this macro through its public re-export
+  |
+2 + use crate::twice;
+  |
+
+error[E0432]: unresolved imports `super::Nope`, `super::__glob_probe__`
+  --> source/src/lib.rs:22:39
+   |
+22 |     use super::{helper, twice, Other, Nope, __glob_probe__};
+   |                                       ^^^^ no `Nope` in the root
+   |                                             ^^^^^^^^^^^^^^ no `__glob_probe__` in `split`
+
+warning: unused import: `twice`
+  --> source/src/lib.rs:22:25
+   |
+22 |     use super::{helper, twice, Other};
+   |                         ^^^^^
+
+error[E0599]: no method named `shout` found for type `i32` in the current scope
+ --> source/src/inner.rs:4:34
+  |
+4 | pub fn go() -> String { helper().shout() + &twice!(2).to_string() }
+  |                                  ^^^^^ method not found in `i32`
+  |
+ ::: source/src/lib.rs:8:8
+  |
+8 |     fn shout(&self) -> String; }
+  |        ----- the method is available for `i32` here
+  |
+  = help: items from traits can only be used if the trait is in scope
+help: trait `Shout` which provides `shout` is implemented but not in scope; perhaps you want to import it
+  |
+2 + use crate::Shout;
+  |
+
+error[E0364]: `Hidden` is only public within the crate, and cannot be re-exported outside
+ --> source/src/lib.rs:4:18
+  |
+4 | pub use split::{Hidden};
+  |                 ^^^^^^
+
+error[E0603]: unresolved item import `serde` is private
+  --> source/src/lib.rs:5:24
+   |
+ 5 | pub use split::{Body, serde};
+   |                       ^^^^^ private unresolved item import
+
+error[E0599]: cannot write into `&mut std::string::String`
+   --> source/src/inner.rs:6:13
+    |
+  6 |             &mut out,
+    |             ^^^^^^^^
+    |
+    = help: items from traits can only be used if the trait is in scope
+help: trait `Write` which provides `write_fmt` is implemented but not in scope; perhaps you want to import it
+    |
+  3 + use std::fmt::Write;
+    |
+
+error[E0433]: cannot find `ResultVariantKind` in `super`
+   --> source/src/lib.rs:7:22
+    |
+  7 |     let _ = super::ResultVariantKind::Ok;
+    |                    ^^^^^^^^^^^^^^^^^ could not find `ResultVariantKind` in `super`
+    |
+    = help: consider importing this enum instead:
+            crate::split::ResultVariantKind
+
+error[E0425]: cannot find function `quiet` in module `errors`
+   --> source/src/lib.rs:9:27
+    |
+  9 |     let refusal = errors::quiet();
+    |                           ^^^^^ not found in `errors`
+    |
+note: function `crate::errors::modules::quiet` exists but is inaccessible
+   --> source/src/errors/modules.rs:64:1
+    |
+ 64 | pub fn quiet() -> u8 {
+    | ^^^^^^^^^^^^^^^^^^^^ not accessible
+
+error[E0423]: expected function, found module `exported`
+  --> source/src/lib.rs:11:19
+   |
+11 |     let found = exported(1);
+   |                 ^^^^^^^^ not a function
+
+error: aborting due to 4 previous errors; 1 warning emitted
+"""
+
+# The JSON fields of clippy diagnostics that the reader uses, for one project's library and another's.
+const DIAGNOSTIC_HEAD: str = "{\"$message_type\":\"diagnostic\","
+const WILDCARD_CODE: str = "\"code\":{\"code\":\"clippy::wildcard_imports\"},"
+const UNREACHABLE_HEAD: str = "\"message\":\"unreachable `pub` item\",\"code\":{\"code\":\"unreachable_pub\"},"
+const UNUSED_HEAD: str = "\"message\":\"unused import: `publish_frame`\",\"code\":{\"code\":\"unused_imports\"},"
+
+# A Loaf whose globs supply a split module's items, a trait, a macro and a test module's names.
+const FIXTURE_MANIFEST: str = """[project]
+name = "globfixture"
+version = "0.1.0"
+private = true
+
+[rust]
+name = "globfixture"
+type = "lib"
+edition = "2024"
+"""
+const FIXTURE_LIB: str = """//! Fixture crate.
+pub mod inner;
+mod split;
+pub use split::*;
+
+/// Shouts.
+pub trait Shout {
+    /// Shouts.
+    fn shout(&self) -> String;
+}
+
+impl Shout for i32 {
+    fn shout(&self) -> String {
+        format!("{self}!")
+    }
+}
+
+/// Doubles.
+#[macro_export]
+macro_rules! twice {
+    ($value:expr) => {
+        $value * 2
+    };
+}
+
+/// Three.
+pub fn helper() -> i32 {
+    3
+}
+
+/// Takes a holder.
+pub fn take(holder: Holder) -> bool {
+    let _ = holder;
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shouts() {
+        assert_eq!(helper().shout(), "3!");
+        let _ = Thing;
+    }
+}
+"""
+const FIXTURE_INNER: str = """//! Inner.
+use super::*;
+
+/// Goes.
+pub fn go() -> String {
+    helper().shout() + &twice!(2).to_string()
+}
+"""
+const FIXTURE_SPLIT: str = """//! Split.
+/// A thing.
+pub struct Thing;
+/// Another, exported but unused.
+pub struct Other;
+/// Holds a profile that no code names.
+pub struct Holder {
+    /// The profile, reachable through this field alone.
+    pub profile: Profile,
+}
+/// A profile.
+pub struct Profile;
+"""
+
+
+def test_sites_keep_their_place_and_render_on_one_line() -> Result[None, str]:
+    """A site renders its groups as `use` items on its own line, with test-only names behind `#[cfg(test)]`."""
+    lines = ["use std::fmt;", "pub use members::*;", "", "    #[cfg(test)]", "    use super::*;"]
+    mut sites = glob_sites("src/lib.rs", lines)?
+    assert len(sites) == 2
+    assert sites[0].line == 2 and sites[0].visibility == "pub " and sites[0].path == "members"
+    assert sites[1].line == 5 and sites[1].indent == "    " and sites[1].test_only
+    mut site = sites[0].clone()
+    assert site.add("Beta", false)
+    assert site.add("Alpha", false)
+    assert site.add("Gamma", true)
+    assert not site.add("Alpha", true)
+    assert site.narrow("Beta")
+    levels = visibility_levels("crate::library_manifest::model")
+    assert levels == ["pub ", "pub(crate) ", "pub(in crate::library_manifest) ", ""]
+    assert site.render(false) == Some(
+        "pub use members::{Alpha}; pub(crate) use members::{Beta}; #[cfg(test)] pub use members::{Gamma};"
+    )
+    assert site.add("Gamma", false)
+    assert site.render(true) == Some("pub use members::{Alpha, Gamma}; pub(crate) use members::{Beta};")
+    assert site.add("nested", false)
+    assert site.import_module_only("nested")
+    assert not site.add("nested", false)
+    assert site.import_trait("Delta", "std::fmt::Write", true)
+    assert not site.import_trait("Delta", "std::fmt::Write", true)
+    assert site.render(true) == Some(
+        "pub use members::{Alpha, Gamma, nested::{self}}; pub(crate) use members::{Beta}; "
+        + "#[cfg(test)] use std::fmt::Write as _;"
+    )
+    assert site.gate("Beta")
+    assert site.only_in_tests("Beta") and not site.gate("Beta")
+    assert site.render(true) == Some(
+        "pub use members::{Alpha, Gamma, nested::{self}}; #[cfg(test)] pub(crate) use members::{Beta}; "
+        + "#[cfg(test)] use std::fmt::Write as _;"
+    )
+    mut tests = sites[1].clone()
+    assert tests.add("Alpha", false)
+    assert tests.only_in_tests("Alpha") and not tests.gate("Alpha")
+    return Ok(None)
+
+
+def test_scans_skip_literals_and_find_inline_modules() -> Result[None, str]:
+    """Braces inside comments, strings, raw strings and character literals never open a region."""
+    shape = file_shape(ROOT_SOURCE)
+    names = [region.module for region in shape.regions]
+    assert names == ["", "tests", "deeper"]
+    assert [declaration.name for declaration in shape.declarations] == ["split", "other"]
+    assert shape.declarations[1].path == "extra/other.rs"
+    assert [inclusion.path for inclusion in shape.inclusions] == ["extra/included.rs"]
+    assert [region.test_only for region in shape.regions] == [false, true, false]
+    assert shape.test_region(2)
+    assert shape.inline_modules(shape.innermost(13, 9)) == ["tests", "deeper"]
+    return Ok(None)
+
+
+def test_module_trees_follow_declarations_and_resolve_paths() -> Result[None, str]:
+    """A crate's module tree maps files and lines to modules, and `use` paths to absolute module paths."""
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    write(root, "src/lib.rs", ROOT_SOURCE)?
+    write(root, "src/split.rs", "mod inner;\npub struct Thing;\n")?
+    write(root, "src/split/inner.rs", "use super::*;\n")?
+    write(root, "src/extra/other.rs", "pub fn other() {}\n")?
+    write(root, "src/extra/included.rs", "mod nested_inclusion;\n")?
+    write(root, "src/nested_inclusion.rs", "pub fn nested() {}\n")?
+    mut modules = CrateModules(loaf=root)
+    modules.visit("src/lib.rs", "crate", "src", false)?
+    assert modules.module_at("src/split/inner.rs", 1, 1) == "crate::split::inner"
+    assert modules.module_at("src/extra/other.rs", 1, 1) == "crate::other"
+    assert modules.module_at("src/extra/included.rs", 1, 1) == "crate"
+    assert modules.module_at("src/nested_inclusion.rs", 1, 1) == "crate::nested_inclusion"
+    assert modules.locations["crate"].file == "src/lib.rs"
+    assert modules.module_at("src/lib.rs", 13, 9) == "crate::tests::deeper"
+    assert modules.test_at("src/lib.rs", 13, 9) and not modules.test_at("src/split.rs", 1, 1)
+    assert modules.resolve("crate::split::inner", "super") == "crate::split"
+    assert modules.resolve("crate::tests::deeper", "super::super") == "crate"
+    assert modules.resolve("crate", "split::inner") == "crate::split::inner"
+    assert modules.resolve("crate::split", "tower_lsp::lsp_types") == "tower_lsp::lsp_types"
+    assert modules.resolve("crate::tests", "Step") == "crate::tests::Step"
+    return Ok(None)
+
+
+def test_lint_findings_belong_to_the_project_their_summary_names() -> Result[None, str]:
+    """
+    Clippy's glob suggestion, unreachable items and unused imports are read from JSON and kept only for the named
+    project; an unused name that begins with `pub` is still a name, not a `pub` item head.
+    """
+    mut reader = LintReader.for_project("/work/globprobe")
+    reader.read(lint_output())?
+    findings = reader.findings.clone()
+    assert len(findings.suggestions) == 1
+    assert findings.suggestions[0].file == "src/inner.rs" and findings.suggestions[0].line == 2
+    assert findings.suggestions[0].names == ["twice", "Shout", "helper"]
+    assert [item.name for item in findings.unreachable] == ["Tree", "konst"]
+    assert [item.name for item in findings.unused_names] == ["publish_frame"]
+    assert suggested_names("super::helper") == ["helper"]
+    assert unnameable_name("struct `inner::Profile<T>` is reachable but cannot be named") == "Profile"
+    assert quoted_name("function `py_mod_u64` is never used") == "py_mod_u64"
+    assert quoted_name("fields `a` and `b` are never read") == ""
+    return Ok(None)
+
+
+def test_build_errors_read_as_needs() -> Result[None, str]:
+    """Scope, import, probe, method, re-export, private-item and formatting errors each become one need."""
+    reader = ErrorReader.compiled()?
+    needs = reader.needs(BUILD_OUTPUT)
+    assert [(need.kind, need.name, need.line) for need in needs] == [
+        (NeedKind.Scope, "twice", 4),
+        (NeedKind.Module, "Nope", 22),
+        (NeedKind.Probe, "__glob_probe__", 22),
+        (NeedKind.Method, "shout", 4),
+        (NeedKind.Narrow, "Hidden", 4),
+        (NeedKind.Private, "serde", 5),
+        (NeedKind.Method, "write_fmt", 6),
+        (NeedKind.Module, "ResultVariantKind", 7),
+        (NeedKind.Module, "quiet", 9),
+        (NeedKind.Mismatch, "exported", 11),
+    ]
+    assert needs[0].crate_name == "globprobe" and needs[0].file == "src/inner.rs"
+    assert [need.module for need in needs if need.module != ""] == ["super", "super", "super", "errors"]
+    homes = [(need.home_file, need.home_line) for need in needs if need.home_file != ""]
+    assert homes == [("src/errors/modules.rs", 64)]
+    candidates = [need.candidates for need in needs if len(need.candidates) > 0]
+    assert candidates == [["crate::twice"], ["crate::Shout"], ["std::fmt::Write"], ["crate::split::ResultVariantKind"]]
+    assert project_output(lint_output(), "/work/other")?.contains("Elsewhere")
+    assert not project_output(lint_output(), "/work/other")?.contains("konst")
+    return Ok(None)
+
+
+def test_held_loaves_get_their_original_text_back() -> Result[None, str]:
+    """A refused test build names the crates to hold, whose Loaves get their original text until it is released."""
+    refusal = "incan test: refused\n  = note: the selected sources differ for: incan_lang, incan_semantics_core\n"
+    assert refused_crates(refusal) == ["incan_lang", "incan_semantics_core"]
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path()
+    write(root, "loaves/lang/src/lib.rs", "finished\n")?
+    texts = HeldLoaf(
+        loaf="loaves/lang",
+        crates=["incan_lang"],
+        originals={"loaves/lang/src/lib.rs": "original\n"},
+        finished={"loaves/lang/src/lib.rs": "finished\n"},
+    )
+    mut holds = Holds()
+    holds.add(texts)
+    assert not holds.hold(root, ["incan_other"])?
+    assert holds.hold(root, ["incan_lang"])?
+    assert read(root.joinpath("loaves/lang/src/lib.rs"))? == "original\n"
+    assert not holds.hold(root, ["incan_lang"])?
+    holds.release(root)?
+    assert read(root.joinpath("loaves/lang/src/lib.rs"))? == "finished\n"
+    return Ok(None)
+
+
+def test_a_fixture_loaf_is_rewritten_from_the_compiler() -> Result[None, str]:
+    """
+    Clippy names the split module's glob, `unreachable_pub` and `unnameable_types` restore the unused re-exports,
+    and the test build adds the test module's names, the trait its method call needs included.
+    """
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path().resolve().map_err(filesystem_error)?
+    write(root, "globfixture/loaf.toml", FIXTURE_MANIFEST)?
+    write(root, "globfixture/src/lib.rs", FIXTURE_LIB)?
+    write(root, "globfixture/src/inner.rs", FIXTURE_INNER)?
+    write(root, "globfixture/src/split.rs", FIXTURE_SPLIT)?
+    write(root, "configuration/clippy.toml", "warn-on-all-wildcard-imports = true\n")?
+    incan: str = var("INCAN").unwrap_or("incan")
+    files = ["src/inner.rs", "src/lib.rs"]
+    _ = rewrite_loaf(root, "globfixture", files, incan, root.joinpath("configuration").0, Holds())?
+    lib = read(root.joinpath("globfixture/src/lib.rs"))?
+    inner = read(root.joinpath("globfixture/src/inner.rs"))?
+    assert "\npub use split::{Holder, Other, Profile, Thing};\n" in lib
+    assert "\n    use super::{Shout, Thing, helper};\n" in lib
+    assert "\nuse super::{Shout, helper, twice};\n" in inner
+    return Ok(None)
+
+
+def primary_span(file: str, line: int, column: int, text: str, start: int, end: int) -> str:
+    """A primary JSON span over one highlighted stretch of one source line."""
+    position = f"\"file_name\":\"source/{file}\",\"line_start\":{line},\"column_start\":{column},\"is_primary\":true,"
+    highlight = f"\"text\":[{{\"text\":\"{text}\",\"highlight_start\":{start},\"highlight_end\":{end}}}]"
+    return "{" + position + highlight + "}"
+
+
+def lint_output() -> str:
+    """
+    `incan lint` output in clippy's JSON shape: a glob suggestion, two unreachable items and an unused import of
+    `/work/globprobe`, then an unreachable item of `/work/other`, each project's diagnostics followed by its summary
+    line.
+    """
+    glob_span = primary_span("src/inner.rs", 2, 5, "use super::*;", 5, 13)
+    suggestion = "{\"spans\":[{\"suggested_replacement\":\"super::{twice, Shout, helper}\"}]}"
+    wildcard = f"{DIAGNOSTIC_HEAD}{WILDCARD_CODE}\"spans\":[{glob_span}],\"children\":[{suggestion}]}}"
+    leaf = primary_span("src/split.rs", 10, 37, "pub use std::collections::{HashMap, BTreeMap as Tree};", 37, 45)
+    function = primary_span("src/split.rs", 3, 1, "pub const fn konst() -> i32 { 1 }", 1, 28)
+    unused = primary_span("src/split.rs", 12, 25, "use frames::{malformed, publish_frame};", 25, 38)
+    elsewhere = primary_span("src/other.rs", 1, 1, "pub struct Elsewhere;", 1, 21)
+    return "\n".join([
+        "compiled globprobe (target)",
+        wildcard,
+        f"{DIAGNOSTIC_HEAD}{UNREACHABLE_HEAD}\"spans\":[{leaf}]}}",
+        f"{DIAGNOSTIC_HEAD}{UNREACHABLE_HEAD}\"spans\":[{function}]}}",
+        f"{DIAGNOSTIC_HEAD}{UNUSED_HEAD}\"spans\":[{unused}]}}",
+        "lint globprobe (/work/globprobe): 4 warnings, 0 errors",
+        f"{DIAGNOSTIC_HEAD}{UNREACHABLE_HEAD}\"spans\":[{elsewhere}]}}",
+        "lint other (/work/other): 1 warnings, 0 errors",
+    ])

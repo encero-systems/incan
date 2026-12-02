@@ -1,6 +1,6 @@
 //! Symbol resolution, decorator and namespace, and web route handler errors.
 
-use super::*;
+use super::{BuiltinFnId, CompileError, Span, builtins, conventions};
 
 // -- Symbol resolution -------------------------------------------------------
 

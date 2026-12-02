@@ -266,15 +266,18 @@ impl LoweringDemands {
     pub fn encode(&mut self, inputs: &[String], function: &[u8]) -> Result<Vec<u8>, String> {
         let (mut row, slots) = admit_root(function, PRODUCT_ROOT, &STORED_PRODUCT_SCHEMA, "native plan wire")?;
         let cell = row.field_cell(RUNTIME_FIELD)?;
-        let end = cell.origin.checked_add(cell.length);
-        let within = end.is_some_and(|end| end <= function.len() as i64);
-        if !cell.present || cell.origin < 0 || cell.length < 0 || !within {
+        // The field's bytes, when its origin and length are non-negative and the range lies within the product.
+        let range = usize::try_from(cell.origin)
+            .ok()
+            .zip(usize::try_from(cell.length).ok())
+            .and_then(|(start, length)| Some(start..start.checked_add(length)?))
+            .filter(|range| cell.present && range.end <= function.len());
+        let Some(range) = range else {
             return Err("native plan product has no typed runtime requirements".to_owned());
-        }
+        };
         let mut key = String::new();
         if cell.length <= CACHED_FIELD_BYTES {
-            let start = cell.origin as usize;
-            let bytes = &function[start..start + cell.length as usize];
+            let bytes = &function[range];
             let ordinals: Vec<String> = slots.iter().map(i64::to_string).collect();
             key = format!("{}:{}", ordinals.join(","), hex(bytes));
         }

@@ -288,7 +288,7 @@ fn length_prefix(mut n: usize, buffer: &mut [u8; 21]) -> &[u8] {
     let mut start = 20;
     loop {
         start -= 1;
-        buffer[start] = b'0' + (n % 10) as u8;
+        buffer[start] = b"0123456789"[n % 10];
         n /= 10;
         if n == 0 {
             return &buffer[start..];

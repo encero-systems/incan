@@ -1,0 +1,26 @@
+"""Renderings returned directly, a parse that leaves its import unused, and a long call that must wrap."""
+
+from std.json import JsonValue
+from plumbing import crumb_result, json_text, parse_json
+
+
+def manifest(text: str) -> Result[JsonValue, str]:
+    """A parsed manifest."""
+    return parse_json(text)
+
+
+def budget() -> Result[Budget, str]:
+    """A budget for one document."""
+    return crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=128))
+
+
+def document(value: JsonValue) -> Result[str, str]:
+    """A document as compact text."""
+    return json_text(value)
+
+
+def hashed(value: Value, projection: Projection, budget: Budget) -> Result[HashResult, str]:
+    """The value's digest, with its preimage captured for comparison with the twin."""
+    return crumb_result(
+        value_hash(logical_value(value, projection, budget), Projection.Canonical, budget, true, retained_preimage),
+    )

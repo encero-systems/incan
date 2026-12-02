@@ -6,8 +6,15 @@ from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.fs import Path
 from release_support import ReleaseMember, release_descendant_pids
+from check_support import io_result
 
 const POLL_LIMIT: int = 50
+# Where each field sits in a `ps -o pid=,ppid=,stat=,lstart=,command=` row; the start time takes the five words from
+# `STARTED_FIELD` on, and the command follows the eight header words.
+const PID_FIELD: int = 0
+const PARENT_FIELD: int = 1
+const STATE_FIELD: int = 2
+const STARTED_FIELD: int = 3
 
 
 model ProcessRow:
@@ -36,7 +43,7 @@ def stop_verifier_workers(oven: Path) -> Result[None, str]:
     3. Return only after the OS reports that the private workers are gone.
     """
     # 1. The child invocation has exited, but both resident roles can outlive its process tree.
-    executable = oven.resolve().map_err((error) => error.message())?.0
+    executable = io_result(oven.resolve())?.0
     initial = verifier_workers(executable, [])?
     if len(initial) == 0:
         return Ok(None)
@@ -101,14 +108,14 @@ def verifier_worker(line: str, executable: str) -> Option[ProcessRow]:
         command_offset += len(field) + 1
         if field != "":
             header.append(field)
-    if len(header) != 8 or command_offset >= len(row) or header[2].startswith("Z"):
+    if len(header) != 8 or command_offset >= len(row) or header[STATE_FIELD].startswith("Z"):
         return None
     invocation = row[command_offset:].strip()
     direct = invocation.startswith(executable + " --internal-engine ") or invocation.startswith(
         executable + " --internal-engine-settlement ",
     )
     return Some(ProcessRow(
-        member=ReleaseMember(pid=int(header[0]), started=" ".join(header[3:])),
-        parent=int(header[1]),
+        member=ReleaseMember(pid=int(header[PID_FIELD]), started=" ".join(header[STARTED_FIELD:])),
+        parent=int(header[PARENT_FIELD]),
         verifier=direct,
     ))

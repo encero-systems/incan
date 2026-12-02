@@ -11,17 +11,21 @@ from case_data import CaseOperation, CaseStatus, ExpectedStatus, array, expected
 from fixture_adapter import metadata, record_value
 from corpus import Corpus
 from execute import RunReport
+from error_text import crumb_result, json_result
 
 
-pub def run_writers(corpus: Corpus, inline_descriptions: JsonValue) -> RunReport:
-    """The logical records are independently authored corpus data; expected bytes are never derived here."""
+pub def run_writers(corpus: Corpus, inline_descriptions: JsonValue) -> Result[RunReport, str]:
+    """Compare accepted row vectors and report malformed expected outcomes by case ID."""
     mut results: list[JsonValue] = []
     mut passed = 0
     mut failed = 0
     for example in corpus.cases:
         if example.operation != CaseOperation.BinaryDecode or not example.id.startswith("bytes-"):
             continue
-        if not accepted(example.document.get("expected")):
+        status = field(example.document, "expected")
+            .and_then((value) => expected_status(value))
+            .map_err((error) => f"{example.id}: {error}")?
+        if status != ExpectedStatus.Accepted:
             continue
         mut result: dict[str, JsonValue] = {}
         result["id"] = JsonValue.string(example.id)
@@ -50,17 +54,7 @@ pub def run_writers(corpus: Corpus, inline_descriptions: JsonValue) -> RunReport
     receipt["failed"] = JsonValue.int(failed)
     receipt["decoding_executed"] = JsonValue.bool(false)
     receipt["cases"] = JsonValue.array(results)
-    return RunReport(document=JsonValue.object(receipt), exit_code=code)
-
-
-def accepted(expected: Option[JsonValue]) -> bool:
-    """Select only original accepted row cases, without treating parser errors as successful refusals."""
-    match expected:
-        Some(value) =>
-            match expected_status(value):
-                Ok(status) => return status == ExpectedStatus.Accepted
-                Err(_) => return false
-        None => return false
+    return Ok(RunReport(document=JsonValue.object(receipt), exit_code=code))
 
 
 def check_writer(identity: str, example: JsonValue, inline_descriptions: JsonValue) -> Result[bool, str]:
@@ -68,7 +62,7 @@ def check_writer(identity: str, example: JsonValue, inline_descriptions: JsonVal
     mut source = array(example, "supplied_descriptions")?
     mut mode = DescriptionMode.Reference
     if len(source) == 0:
-        source = field(inline_descriptions, identity)?.expect_array().map_err((e) => e.message())?
+        source = json_result(field(inline_descriptions, identity)?.expect_array())?
         mode = DescriptionMode.Inline
     mut descriptions: list[Description] = []
     for item in source:
@@ -77,8 +71,8 @@ def check_writer(identity: str, example: JsonValue, inline_descriptions: JsonVal
     mut records: list[RowRecord] = []
     for record in array(expected, "records")?:
         records.append(RowRecord(key=hex_bytes(text(record, "selector_hex")?)?, value=record_value(record, source)?))
-    sealed = field(expected, "sealed")?.expect_bool().map_err((e) => e.message())?
-    mut budget = Budget.create(bytes=16777216, elements=1048576, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    encoded = write_rows(descriptions, records, registry, sealed, budget).map_err((e) => e.message())?
+    sealed = json_result(field(expected, "sealed")?.expect_bool())?
+    mut budget = crumb_result(Budget.create(bytes=16777216, elements=1048576, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    encoded = crumb_result(write_rows(descriptions, records, registry, sealed, budget))?
     return Ok(hexlify(encoded) == text(example, "input_hex")?)

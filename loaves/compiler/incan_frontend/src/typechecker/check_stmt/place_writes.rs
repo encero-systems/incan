@@ -1,6 +1,9 @@
 //! Writes through places: read-only bindings, closure captures, `self`, and field and index assignments.
 
-use super::*;
+use super::{
+    CollectionTypeId, Expr, FieldAssignmentStmt, IndexAssignmentStmt, ResolvedType, SelfMutation, Span, Spanned,
+    SymbolId, SymbolKind, TypeChecker, collection_type_id, errors,
+};
 
 impl TypeChecker {
     /// Spell a place expression rooted at the method receiver the way the source reads it (`self.width`,

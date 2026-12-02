@@ -19,7 +19,7 @@ use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::standard_packages::{STANDARD_PACKAGE_NAMESPACE_POLICIES, StandardPackageNamespacePolicy};
 use incan_vocab::{KeywordActivation, KeywordRegistration, KeywordSpec};
 
-use crate::rust_abi_cache::{RustAbiCache, RustTypeAliasLookup, ShippedRustAbiCache};
+use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup, ShippedRustAbiCache};
 
 mod compiler_record_set;
 pub use compiler_record_set::install_directory_reader;
@@ -30,7 +30,7 @@ mod native_reference;
 mod retained;
 
 use lazy_entry::IndexedLoaf;
-pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, PublishedNativeClosure};
+pub use native_reference::{NATIVE_CLOSURE_SCHEMA, NativeAnchors, NonUtf8NativePath, PublishedNativeClosure};
 
 /// What this process keeps of the Loaves it read: each store, how many readings it holds and their files' bytes.
 pub fn retained_inventory() -> [(&'static str, usize, u64); 4] {
@@ -235,7 +235,7 @@ impl LoafArtifact {
         if digest != *expected {
             return Err(unreadable("native ABI cache digest differs from the manifest".into()));
         }
-        match RustAbiCache::decode_shipped(bytes).map_err(unreadable)? {
+        match RustAbiCache::decode_shipped(bytes).map_err(|error| unreadable(error.to_string()))? {
             ShippedRustAbiCache::Current(cache) => Ok((Some(Arc::new(cache)), BTreeSet::new())),
             ShippedRustAbiCache::Previous(paths) => Ok((None, paths)),
         }
@@ -1091,7 +1091,7 @@ impl LoafIndex {
         &self,
         canonical_path: &str,
         project_item: impl Fn(&RustItemMetadata) -> T,
-        read_cache: impl Fn(&RustAbiCache, &str) -> Result<Option<T>, String>,
+        read_cache: impl Fn(&RustAbiCache, &str) -> Result<Option<T>, RustAbiCacheError>,
     ) -> Option<T> {
         let root = canonical_path.split("::").next().unwrap_or(canonical_path);
         let declared = self.declared_rust_crates.contains(root);
@@ -1165,13 +1165,18 @@ impl LoafIndex {
     }
 
     /// Admit one projected cache read while retaining a failure for [`Self::validate_demands`].
-    fn cache_fact<T>(&self, result: Result<Option<T>, String>, origin: impl FnOnce() -> PathBuf) -> Option<T> {
+    fn cache_fact<T>(
+        &self,
+        result: Result<Option<T>, RustAbiCacheError>,
+        origin: impl FnOnce() -> PathBuf,
+    ) -> Option<T> {
         match result {
             Ok(item) => item,
-            Err(reason) => {
-                let _ = self
-                    .rust_abi_failure
-                    .set(LoafIndexError::Unreadable { path: origin(), reason });
+            Err(failure) => {
+                let _ = self.rust_abi_failure.set(LoafIndexError::Unreadable {
+                    path: origin(),
+                    reason: failure.to_string(),
+                });
                 None
             }
         }

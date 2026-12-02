@@ -1,6 +1,6 @@
 //! Import-aware reductions of every real `internal_models` stop exposed by the release-standard relink.
 
-use super::*;
+use super::{InputFlow, flow};
 use crate::test_rows::run_rows;
 
 const PROVIDER: &str = "@derive(Eq)\npub enum Family:\n    Declaration\n    Local\n    Final\n@derive(Eq)\npub model Description:\n    pub profile: str\n@derive(Eq)\npub model RowRecord:\n    pub value: str\n@derive(Eq)\npub model Field:\n    pub family: str\n    pub node: str\n    pub selector: str\n    pub values: list[str]\n@derive(Eq)\npub model Record:\n    pub profile: str\n    pub owner: str\n    pub root: str\n    pub family: Family\n    pub fields: list[Field]\n@derive(Eq)\npub model Outputs:\n    pub namespaces: list[str]\n    pub values: list[str]\n    pub fallbacks: list[str]\npub enum Logical:\n    Text(str)\npub class sha256:\n    @staticmethod\n    pub def digest(value: bytes) -> bytes:\n        return value\npub def encode_rows(description: Description, rows: list[RowRecord], maximum: int) -> Result[bytes, str]:\n    return Ok(b\"row\")\npub def decode_rows(value: bytes, descriptions: list[Description], maximum: int) -> Result[list[str], str]:\n    return Ok([])\npub def operation_budget() -> Result[int, str]:\n    return Ok(1)\n";

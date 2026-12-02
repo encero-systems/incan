@@ -2,6 +2,8 @@
 
 use std::collections::HashSet;
 
+use crate::record_lengths::record_length;
+
 pub const READ_SCHEMA: &str = "incan.compiler-fact-reads/1";
 
 /// Full logical identity; locations, revisions and invocation-local table slots are excluded. `context` defaults to
@@ -295,7 +297,7 @@ impl RecordReads {
             _ => 0,
         };
         // A single Rust byte allocation always fits isize and therefore i64 on supported hosts.
-        self.counters.response_bytes += bytes as i64;
+        self.counters.response_bytes += record_length(bytes);
         match witness(&active.scope, request, &reply) {
             Ok(evidence) => {
                 active.witnesses.push(evidence);
@@ -420,11 +422,11 @@ fn witness(scope: &ReadScope, request: &RecordRequest, reply: &RecordRead) -> Re
         }
         RecordRead::Found(fact) => {
             bind(scope, request, &fact.evidence.scope, &fact.evidence.request)?;
-            if fact.value.len() as i64 > request.byte_limit
+            if record_length(fact.value.len()) > request.byte_limit
                 || fact.evidence.revision.is_empty()
                 || fact.evidence.semantic_digest.is_empty()
                 || fact.selection_digest.is_empty()
-                || matches!(&request.selection, RecordSelection::Payload(p) if p.length != fact.value.len() as i64)
+                || matches!(&request.selection, RecordSelection::Payload(p) if p.length != record_length(fact.value.len()))
             {
                 return Err(ReadFault::InvalidEvidence);
             }
@@ -435,7 +437,7 @@ fn witness(scope: &ReadScope, request: &RecordRequest, reply: &RecordRead) -> Re
             if !matches!(request.selection, RecordSelection::Members(_)) {
                 return Err(ReadFault::SelectionMismatch);
             }
-            if fact.value.len() as i64 > request.byte_limit
+            if record_length(fact.value.len()) > request.byte_limit
                 || fact.membership_digest.is_empty()
                 || fact.continuation.is_empty()
             {

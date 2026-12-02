@@ -5,7 +5,7 @@ from std.tempfile import TemporaryDirectory
 from check_us_english import hits
 from english_spellings import spellings
 from check_test_support import run_check, write
-from check_support import git
+from check_support import filesystem_error, git
 
 
 def test_inflections_are_generated_from_the_base_forms() -> Result[None, str]:
@@ -65,7 +65,7 @@ def test_letters_inside_a_camel_case_word_do_not_match() -> Result[None, str]:
 
 def test_check_reports_path_line_word_and_replacement() -> Result[None, str]:
     """The command names its input for spelling findings and malformed UTF-8."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     initialize(root)?
     tracked(root, "src/lib.rs", "// the colour\nfn behaviour() {}\n")?
@@ -73,8 +73,8 @@ def test_check_reports_path_line_word_and_replacement() -> Result[None, str]:
     assert result.code == 1
     assert "src/lib.rs:1: colour → color" in result.stdout
     assert "src/lib.rs:2: behaviour → behavior" in result.stdout
-    source = root.resolve().map_err((error) => error.message())?.joinpath("src/lib.rs")
-    source.write_bytes(b"\xff").map_err((error) => error.message())?
+    source = root.resolve().map_err(filesystem_error)?.joinpath("src/lib.rs")
+    source.write_bytes(b"\xff").map_err(filesystem_error)?
     malformed = run_check("check_us_english", root)?
     assert malformed.code == 2
     assert malformed.stdout == ""
@@ -85,14 +85,14 @@ def test_check_reports_path_line_word_and_replacement() -> Result[None, str]:
 
 def test_fix_rewrites_in_place_and_keeps_line_endings() -> Result[None, str]:
     """Fix mode keeps CRLF bytes and leaves a clean follow-up check."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     initialize(root)?
     tracked(root, "doc.md", "The colour.\r\nThe Catalogue.\r\n")?
     result = run_check("check_us_english", root, ["--fix"])?
     assert result.code == 0
     assert "doc.md: 2" in result.stdout
-    actual = root.joinpath("doc.md").read_bytes().map_err((error) => error.message())?
+    actual = root.joinpath("doc.md").read_bytes().map_err(filesystem_error)?
     assert actual == b"The color.\r\nThe Catalog.\r\n"
     assert run_check("check_us_english", root)?.code == 0
     return Ok(None)
@@ -100,7 +100,7 @@ def test_fix_rewrites_in_place_and_keeps_line_endings() -> Result[None, str]:
 
 def test_allow_file_exempts_a_path_a_word_or_an_enclosing_phrase() -> Result[None, str]:
     """An exception applies only to its path and exact enclosing occurrence."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     initialize(root)?
     tracked(root, "vendored/x.rs", "colour")?
@@ -116,7 +116,7 @@ def test_allow_file_exempts_a_path_a_word_or_an_enclosing_phrase() -> Result[Non
 
 def test_malformed_allow_line_is_a_configuration_error() -> Result[None, str]:
     """Configuration refusals use status 2 and identify the selected input."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     initialize(root)?
     tracked(root, "scripts/check_us_english.allow", "no tabs here\n")?

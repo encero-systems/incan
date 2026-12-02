@@ -1,6 +1,9 @@
 //! Block and statement lowering, statement temporaries, returns, unsafe regions, `break` and `yield`.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CompilerNodeId, HirSourceSpan, ast, bir, hir_span, may_leave_enclosing_loop,
+    unsupported_stmt_label,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower every statement in `stmts` into `out`, within `scope`. Statements are lowered in source order and each

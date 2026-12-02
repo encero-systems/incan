@@ -14,6 +14,7 @@ open("output.txt", "w").write(content)
 """
 
 def main() -> None:
+    """Write a sample text file and report the result of reading it back."""
     content = "Hello from Incan!\nThis is line 2.\nAnd line 3."
     result = write_file("test_output.txt", content)
     match result:

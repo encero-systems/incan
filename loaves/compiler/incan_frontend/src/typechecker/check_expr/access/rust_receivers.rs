@@ -1,6 +1,10 @@
 //! Rust receiver paths, contextual Rust receivers, and Rust owner type arguments and signatures.
 
-use super::*;
+use super::{
+    Arc, CollectionTypeId, Expr, HashMap, ResolvedType, RustCollectionFamily, RustFunctionSig, RustImportBindingKind,
+    RustItemKind, RustItemMetadata, Spanned, SymbolKind, TypeChecker, TypeInfo, collection_type_id, numerics,
+    render_resolved_type_as_rust_arg, substitute_resolved_type, surface_types, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Return the receiver's Rust item path, keeping instantiated arguments on the checked receiver type.

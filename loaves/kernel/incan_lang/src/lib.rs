@@ -231,7 +231,10 @@ pub fn needs_float_promotion(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        NumericOp, NumericTy, PowExponentKind, needs_float_promotion, python_floor_div_i64, python_mod_i64,
+        result_numeric_type,
+    };
 
     #[test]
     fn python_integer_division_and_modulo_preserve_signed_semantics() {

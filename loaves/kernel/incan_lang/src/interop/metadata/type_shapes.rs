@@ -1,6 +1,6 @@
 //! Rust type shapes: parsing and rendering of Rust type display text.
 
-use super::*;
+use super::{Deserialize, Serialize};
 
 /// Canonical Rust display spelling for the uninhabited never type.
 pub const RUST_NEVER_TYPE_DISPLAY: &str = "!";

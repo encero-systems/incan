@@ -148,9 +148,8 @@ def discover() -> Result[str, str]:
 
 def decode(content: bytes) -> Result[str, str]:
     """Require Unicode discovery output rather than selecting a repaired SDK path."""
-    match RustString.from_utf8(content):
-        Ok(text) => return Ok(str(text))
-        Err(_) => return Err("xcrun returned a non-Unicode SDK path")
+    text = RustString.from_utf8(content).map_err((error) => f"xcrun returned a non-Unicode SDK path: {error}")?
+    return Ok(str(text))
 
 
 def remember(record: Path, basis: str, root: str) -> Result[None, str]:

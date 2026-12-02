@@ -6,6 +6,7 @@ from reference_cache import CensusInputs
 from release_helpers import command_text, manifest_string, read_json
 from release_run import ReleasePaths
 from release_support import TOOLCHAIN_DIRECTORY, digest
+from check_support import io_result
 
 
 pub def verified_installation(
@@ -39,7 +40,7 @@ pub def verified_installation(
     if not log.0.startswith(prefix):
         return Err("installed census is outside the release output")
     sysroot_path = manifest_string(read_json(manifest)?, "sysroot")?
-    sysroot = toolchain.joinpath(sysroot_path).resolve().map_err((error) => error.message())?
+    sysroot = io_result(toolchain.joinpath(sysroot_path).resolve())?
     return Ok(
         JsonValue.object(
             {

@@ -1,6 +1,6 @@
 //! Trait conformance and validate-derive errors.
 
-use super::*;
+use super::{CompileError, DeriveId, Span, derives};
 
 // -- Traits ------------------------------------------------------------------
 

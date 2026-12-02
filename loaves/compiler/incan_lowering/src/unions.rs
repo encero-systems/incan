@@ -1,5 +1,6 @@
 //! Anonymous unions reuse native enum layouts and legacy's normalized payload order and names.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -19,6 +20,7 @@ use crate::frame::{Builder, literal, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_frames::declaration_storage;
+use crate::plan_indices::{plan_index, table_position};
 
 /// Read checked tables through shared entries and retain each union shape once without copying their bodies.
 pub fn collect_unions(module: &BodyIrModule) -> Vec<IncanType> {
@@ -402,7 +404,13 @@ pub fn lower_union_declaration(
             .collect();
     }
     let member_debug = native_item.is_empty() && !members.iter().any(|member| matches!(member, PlanType::Closure(_)));
-    let mut declaration = EnumDeclaration::new(name, true, variants, vec!["Clone".into()], source_span(file, 1, 1));
+    let mut declaration = EnumDeclaration::new(
+        name,
+        true,
+        variants,
+        vec![derives::as_str(DeriveId::Clone).into()],
+        source_span(file, 1, 1),
+    );
     declaration.library_item = native_item;
     declaration.source_type = ty.to_string();
     declaration.semantic_key = Some(authored_plan_checked_type(
@@ -473,11 +481,12 @@ fn native_union_payload(
 
 /// Resolve a union by its exact retained layout slot, independently of neighboring Option and Result layouts.
 pub fn retained_union(unions: &[IncanType], owner: i64, intrinsics: &[EnumDeclaration]) -> Result<IncanType, String> {
-    let index = carrier_position(owner);
-    if index < 0 || index as usize >= intrinsics.len() || intrinsics[index as usize].carrier != Carrier::Declared {
+    let Some(carrier) = intrinsics
+        .get(table_position(carrier_position(owner)))
+        .filter(|carrier| carrier.carrier == Carrier::Declared)
+    else {
         return Err("unsupported Body IR nonunion enum isinstance".into());
-    }
-    let carrier = &intrinsics[index as usize];
+    };
     for ty in unions {
         if semantic_key_matches_native(&carrier.semantic_key, ty)? {
             return Ok(ty.clone());
@@ -508,16 +517,16 @@ pub fn union_test_slot(
     intrinsics: &[EnumDeclaration],
 ) -> Result<i64, String> {
     retained_union(unions, owner, intrinsics)?;
-    let variants = &intrinsics[carrier_position(owner) as usize].variants;
+    let variants = &intrinsics[table_position(carrier_position(owner))].variants;
     for (slot, variant) in variants.iter().enumerate() {
         if variant.fields.len() == 1 && variant.fields[0] == *member {
-            return Ok(slot as i64);
+            return Ok(plan_index(slot));
         }
         if let PlanType::FunctionPointer(signature) = member
             && variant.fields.len() == 1
             && variant.fields[0] == PlanType::Closure(signature.clone())
         {
-            return Ok(slot as i64);
+            return Ok(plan_index(slot));
         }
     }
     Ok(-1)
@@ -535,8 +544,8 @@ pub fn union_projection(builder: &Builder, value: &SourcePlace, span: &SourceSpa
     let Some(local) = value.local_id() else {
         return Err("unsupported Body IR global union narrowing".into());
     };
-    let index = local.index() as i64 + 1 + builder.local_offset;
-    let owner = enum_owner(&builder.locals[index as usize].ty)?;
+    let index = builder.plan_local(local);
+    let owner = enum_owner(&builder.locals[table_position(index)].ty)?;
     let member = native_source_type(
         builder.constructors(),
         builder.nominals(),
@@ -547,7 +556,8 @@ pub fn union_projection(builder: &Builder, value: &SourcePlace, span: &SourceSpa
         "",
     )?;
     let slot = union_slot(&builder.unions, owner, &member, &builder.intrinsics)?;
-    let payload = builder.intrinsics[carrier_position(owner) as usize].variants[slot as usize].fields[0].clone();
+    let payload =
+        builder.intrinsics[table_position(carrier_position(owner))].variants[table_position(slot)].fields[0].clone();
     Ok(Some(Place {
         local: index,
         projection: Projection::VariantField(slot, 0, payload),
@@ -573,14 +583,12 @@ pub fn carrier_injection(
     let PlanType::Enum(owner, _) = target else {
         return Ok(RvalueKind::Use(operand));
     };
-    if *owner < builder.enums().len() as i64 || source == target {
+    if *owner < plan_index(builder.enums().len()) || source == target {
         return Ok(RvalueKind::Use(operand));
     }
-    let index = carrier_position(*owner);
-    if index < 0 || index as usize >= builder.intrinsics.len() {
+    let Some(declaration) = builder.intrinsics.get(table_position(carrier_position(*owner))) else {
         return Err("invalid Body IR union destination owner".into());
-    }
-    let declaration = &builder.intrinsics[index as usize];
+    };
     if declaration.carrier == Carrier::Option {
         if declaration.variants[1].fields.len() != 1 || declaration.variants[1].fields[0] != *source {
             return Err("unsupported Body IR implicit Option payload type".into());
@@ -627,13 +635,13 @@ pub fn union_test_slots(
 ) -> Result<Vec<i64>, String> {
     retained_union(unions, owner, intrinsics)?;
     let text = |ty: &PlanType| matches!(ty, PlanType::String | PlanType::FrozenStr);
-    let variants = &intrinsics[carrier_position(owner) as usize].variants;
+    let variants = &intrinsics[table_position(carrier_position(owner))].variants;
     let mut slots = Vec::new();
     for (slot, variant) in variants.iter().enumerate() {
         let payload = &variant.fields;
         let same_string_identity = text(member) && payload.len() == 1 && text(&payload[0]);
         if (payload.len() == 1 && payload[0] == *member) || same_string_identity {
-            slots.push(slot as i64);
+            slots.push(plan_index(slot));
         }
     }
     Ok(slots)

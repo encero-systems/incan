@@ -1,6 +1,10 @@
 //! Module encoding and decoding, representation versions, and trait field bindings.
 
-use super::*;
+use super::{
+    BTreeSet, Body, BodyIrModule, CompilerNodeId, EXECUTABLE_REPRESENTATION_VERSION, EncodedModuleRepresentation,
+    EncodedOwnerRepresentation, ExecutableRepresentationError, NominalDeclaration, OLDEST_SUPPORTED_VERSION, Serialize,
+    TraitFieldBindings, malformed,
+};
 
 /// Encode an entire checked module for internal round-trip diagnostics.
 ///
@@ -82,8 +86,12 @@ pub fn append_owner_coordinates(encoded: &mut Vec<u8>, coordinates: &[(u32, u32)
     if coordinates.is_empty() || coordinates.len() > MAX_OWNER_COORDINATES {
         return;
     }
+    // The bound above keeps the count within its one-byte field.
+    let Ok(count) = u8::try_from(coordinates.len()) else {
+        return;
+    };
     encoded.extend_from_slice(OWNER_COORDINATES);
-    encoded.push(coordinates.len() as u8);
+    encoded.push(count);
     for &(start, end) in coordinates {
         encoded.extend_from_slice(&start.to_le_bytes());
         encoded.extend_from_slice(&end.to_le_bytes());

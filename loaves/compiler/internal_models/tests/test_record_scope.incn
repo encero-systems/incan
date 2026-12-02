@@ -15,6 +15,8 @@ from record_service import (
 
 
 class Source with RecordSource:
+    """Supply a fixed reply so each scoped reader can verify its own evidence."""
+
     result: RecordRead
 
     @staticmethod
@@ -63,7 +65,7 @@ pub def test_scoped_record_evidence() -> None:
             match receipt.witnesses[1]:
                 ReadWitness.Absent(actual) => assert actual == absent
                 _ => assert false
-        Err(_) => assert false
+        Err(fault) => assert false, f"the reads were refused: {fault:?}"
     assert_fault(reads.read(Source.returning(RecordRead.Found(found)), request), ReadFault.ClosedScope)
     assert refused(reads.finish(), ReadFault.ClosedScope)
     field_controls(scope, request)
@@ -138,7 +140,7 @@ def empty_controls(scope: ReadScope, payload: RecordRequest) -> None:
             assert receipt.scope == scope
             assert len(receipt.witnesses) == 0
             assert receipt.operations == 0
-        Err(_) => assert false
+        Err(fault) => assert false, f"the reads were refused: {fault:?}"
     members = MemberSelection(selector="candidates", order="canonical", lower="", upper="", continuation="end")
     request = RecordRequest(key=payload.key, selection=RecordSelection.Members(members))
     found = SelectedFact(
@@ -152,7 +154,7 @@ def empty_controls(scope: ReadScope, payload: RecordRequest) -> None:
             assert len(receipt.witnesses) == 1
             assert receipt.response_bytes == 0
             assert receipt.operations == 1
-        Err(_) => assert false
+        Err(fault) => assert false, f"the reads were refused: {fault:?}"
 
 
 def refused(result: Result[ReadReceipt, ReadFault], expected: ReadFault) -> bool:
@@ -238,8 +240,8 @@ def preparation_controls(scope: ReadScope, request: RecordRequest, found: Select
             assert_found(reader.read(Source.returning(RecordRead.Found(found)), request), found)
             match reader.finish():
                 Ok(receipt) => assert receipt.scope == scope
-                Err(_) => assert false
-        Err(_) => assert false
+                Err(fault) => assert false, f"the reads were refused: {fault:?}"
+        Err(fault) => assert false, f"the prepared reader was refused: {fault:?}"
     stale = InputSnapshot(root=RecordRoot(digest="stale"))
     match prepared_reader(ready, stale, prepared):
         Err(CompilerFaultKind.SnapshotMismatch) => pass
@@ -269,7 +271,7 @@ def field_controls(scope: ReadScope, payload: RecordRequest) -> None:
             assert receipt.operations == 1
             assert receipt.response_bytes == 2
             assert len(receipt.witnesses) == 1
-        Err(_) => assert false
+        Err(fault) => assert false, f"the reads were refused: {fault:?}"
     small = RecordRequest(key=payload.key, selection=request.selection, byte_limit=1)
     oversized = SelectedFact(
         evidence=RevisionEvidence(scope=scope, request=small, revision="revision", semantic_digest="semantic"),

@@ -19,9 +19,11 @@ from provider_body_work import ProviderBodyCount, ProviderBodyWork
 from scratch import scratch_directory
 from unit import UnitDescription
 from unit_compiler import checked_body_counts, provider_body_evaluations
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_checked_body_sidecars_preserve_observed_work_and_report_replay() -> Result[None, str]:
+    """The typed sidecar is consumed when read, so replays count nothing; legacy JSON counts only under its old name."""
     scratch = scratch_directory()?
     legacy = scratch.path().joinpath("check.checked-bodies")
     current = scratch.path().joinpath("check.checked-bodies.crumb")
@@ -79,7 +81,7 @@ pub def test_a_selected_body_the_compiler_checked_again_counts_as_checked() -> R
     output = scratch.path().joinpath("compiled-body-output")
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
     selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     prepared = prepare_compiled_bodies(begin(empty), unit, output, None, Some(empty), selected)?
     assert prepared.checking_evaluations == 2, f"{prepared.checking_evaluations} checking evaluations, expected 2"
     assert prepared.body_reuses == 0, f"{prepared.body_reuses} reuses, expected none"
@@ -94,7 +96,7 @@ pub def test_a_body_the_compiler_restored_counts_as_reused() -> Result[None, str
     output = scratch.path().joinpath("compiled-body-output")
     publish_output_rows(output, CompiledBodyOutputs(namespaces=[], values=values, fallbacks=[]))?
     selected = [SelectedBodyRecord(identity=value.identity, local=value.local, final=value.final, body_ir=value.body_ir) for value in values]
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     restored = [values[1].identity]
     prepared = prepare_compiled_bodies(begin(empty), unit, output, None, Some(empty), selected, restored)?
     assert prepared.body_ir_evaluations == 2
@@ -109,11 +111,12 @@ pub def test_a_body_the_compiler_restored_counts_as_reused() -> Result[None, str
 def program(scratch: Path) -> Result[UnitDescription, str]:
     """A two-function program whose sidecar the tests publish by hand."""
     root = scratch.joinpath("program")
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
-    source
-        .write_text("def main() -> None:\n    pass\n\n\ndef other() -> None:\n    pass\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    io_result(
+        source
+            .write_text("def main() -> None:\n    pass\n\n\ndef other() -> None:\n    pass\n", "utf-8", "strict", None),
+    )?
     return Ok(
         UnitDescription(
             source=source.0,
@@ -151,7 +154,7 @@ def body_value(name: str) -> Result[CompiledBodyValue, str]:
 
 def publish_output_rows(output: Path, outputs: CompiledBodyOutputs) -> Result[None, str]:
     """Write one independently bounded Crumb row per sidecar page, as the compiler does."""
-    output.mkdir(true, true).map_err((error) => error.message())?
+    io_result(output.mkdir(true, true))?
     rows = encode_compiled_body_rows(outputs).map_err((error) => f"{error:?}")?
     for index in range(len(rows)):
         publish_binary(output.joinpath(str(index) + ".crumb"), rows[index])?

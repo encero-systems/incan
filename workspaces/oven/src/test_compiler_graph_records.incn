@@ -1,6 +1,7 @@
 """Ranked compiler graph records publish their value, receipt and both edge directions atomically."""
 
-from compiler_graph_record_fixtures import count_prefix, family_key, key, record_request, request, required
+from compiler_graph_record_fixtures import count_prefix, family_key, key, projected_owner, record_request, request, required
+from compiler_graph_record_fixtures import verify_documentation_changes_no_record
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 import compiler_source_projection
@@ -93,6 +94,7 @@ from pub::incan_mir_plan import LoweringEvent
 from std.io import BytesIO
 from compiler_source_projection import project_source, publish_source_projection, scope_member, scope_members, signature_record
 from compiler_projection_cache import cached_editable_dependency_signature_record, editable_dependency_projection_key
+from pub::incan_platform.error_text import io_result, store_io_result, store_result
 
 
 pub def test_selected_namespaces_offer_their_headers_beside_their_frames() -> Result[None, str]:
@@ -111,12 +113,16 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     left = "src/left.incn"
     right = "src/right.incn"
     order = certified_namespace_order(origin, {left: [], right: []})?
-    selected = store_snapshot(root).map_err((error) => error.message())?
-    mut graph = commit(put(begin(selected), "incan.compiler.namespace-order\t" + order[left].evidence, order[left].certificate)).map_err((error) => error.message())?
-    graph = commit(put(begin(graph), "incan.compiler.namespace-order\t" + order[right].evidence, order[right].certificate)).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(root))?
+    mut graph = store_result(
+        commit(put(begin(selected), "incan.compiler.namespace-order\t" + order[left].evidence, order[left].certificate)),
+    )?
+    graph = store_result(
+        commit(put(begin(graph), "incan.compiler.namespace-order\t" + order[right].evidence, order[right].certificate)),
+    )?
     dependency = request("namespace-header-selection-input", RecordSelection.Field("value"))
     input_key = encode_record_key(dependency.key)?
-    graph = commit(put(begin(graph), input_key, b"before")).map_err((error) => error.message())?
+    graph = store_result(commit(put(begin(graph), input_key, b"before")))?
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
     mut selected_receipts: list[str] = []
     for file in [left, right]:
@@ -132,7 +138,7 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
             layout = source.receipt(scope, namespace_layout_key(origin, file), [dependency], order[file].evidence)?
             published_layout = prepare_evaluation(transaction, "layout-" + file, rank, b"selected namespace layout", layout)?
             selected_receipts = [published.receipt_key, published_header.receipt_key, published_layout.receipt_key]
-        graph = commit(transaction).map_err((error) => error.message())?
+        graph = store_result(commit(transaction))?
     mut projections = ReceiptProjectionCache.empty()
     unchanged = EditCutoff(active=true)
     offered = select_namespace_inventory_except(graph, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true)?
@@ -145,7 +151,7 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
     assert len(headers) == 1 and headers[0].key == namespace_header_key(origin, left)
     assert len(layouts) == 1 and layouts[0].key == namespace_layout_key(origin, left), "the left namespace requires its layout"
 
-    later = commit(put(begin(graph), "unrelated-generation", b"new")).map_err((error) => error.message())?
+    later = store_result(commit(put(begin(graph), "unrelated-generation", b"new")))?
     assert later.generation > graph.generation, "the unrelated commit must publish a new generation"
     measure_frame_reads(true)
     decoded = read_counts().decoded
@@ -164,12 +170,12 @@ def verify_namespace_receipts(root: StorePath) -> Result[None, str]:
         assert read.key not in selected_receipts, "a warm namespace reopened a verified receipt frame"
         other_values += read.reads * read.value_bytes
 
-    changed = commit(put(begin(later), input_key, b"after")).map_err((error) => error.message())?
+    changed = store_result(commit(put(begin(later), input_key, b"after")))?
     cutoff = edit_cutoff(changed, [dependency.key], [CHECKER_PROFILE])?
     assert cutoff.revalidates(encode_record_key(namespace_key(origin, left))?)
     assert len(select_namespace_inventory_except(changed, CHECKER_PROFILE, origin, [right], projections, true, cutoff, true)?.complete) == 0
     assert reusable_evaluation(later, namespace_key(origin, "missing.incn"), CHECKER_PROFILE, unchanged)? is None
-    incomplete = commit(delete(begin(changed), selected_receipts[0])).map_err((error) => error.message())?
+    incomplete = store_result(commit(delete(begin(changed), selected_receipts[0])))?
     match select_namespace_inventory_except(incomplete, CHECKER_PROFILE, origin, [right], projections, true, unchanged, true):
         Ok(_) => return Err("unchanged namespace selection accepted a missing receipt")
         Err(reason) => assert reason == "selected compiler evaluation is incomplete", reason
@@ -187,8 +193,10 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     left = "src/left.incn"
     right = "src/right.incn"
     order = certified_namespace_order(origin, {left: [right], right: [left]})?
-    selected = store_snapshot(memory_root()).map_err((error) => error.message())?
-    mut graph = commit(put(begin(selected), "incan.compiler.namespace-order\t" + order[left].evidence, order[left].certificate)).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(memory_root()))?
+    mut graph = store_result(
+        commit(put(begin(selected), "incan.compiler.namespace-order\t" + order[left].evidence, order[left].certificate)),
+    )?
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
     for file in [left, right]:
         scope = ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE)
@@ -222,7 +230,7 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
     for product in [function, member]:
         key = body_key("plan-function", origin, product.identity, "body:" + product.function, token)
         encoded = encode_record_key(key)?
-        graph = commit(put(begin(graph), encoded, b"product")).map_err((error) => error.message())?
+        graph = store_result(commit(put(begin(graph), encoded, b"product")))?
         staged_source.add(encoded, b"product")
         reads.append(prepared_product_request(key))
     receipt = staged_source.receipt(scope, plan_module_key(origin, left, value), reads)?
@@ -269,7 +277,7 @@ pub def test_certified_module_owner_overlap_and_partial_cycle() -> Result[None, 
 pub def test_value_evaluation_and_edges_publish_in_one_generation() -> Result[None, str]:
     """No selected snapshot can observe only part of a completed evaluation and its four witness kinds."""
     assert len(encode_body_inventory([])?) == 0
-    before = store_snapshot(memory_root()).map_err((error) => error.message())?
+    before = store_result(store_snapshot(memory_root()))?
     receipt = witnessed_receipt()
     published = publish_evaluation(
         before,
@@ -279,16 +287,16 @@ pub def test_value_evaluation_and_edges_publish_in_one_generation() -> Result[No
         receipt,
     )?
     assert published.snapshot.generation == before.generation + 1
-    assert get(before, published.value_key).map_err((error) => error.message())? is None
-    assert get(before, published.receipt_key).map_err((error) => error.message())? is None
-    assert get(before, published.evaluation_key).map_err((error) => error.message())? is None
-    assert get(published.snapshot, published.value_key).map_err((error) => error.message())? == Some(b"checked local")
+    assert store_result(get(before, published.value_key))? is None
+    assert store_result(get(before, published.receipt_key))? is None
+    assert store_result(get(before, published.evaluation_key))? is None
+    assert store_result(get(published.snapshot, published.value_key))? == Some(b"checked local")
     receipt_bytes = required(before=published.snapshot, key=published.receipt_key)?
     assert receipt_bytes[:4] == b"CRMB"
     assert decode_read_receipt(receipt_bytes)?.operations == receipt.operations
     assert decode_read_receipt(receipt_bytes[:-1].clone()).is_err()
     assert required(before=published.snapshot, key=published.evaluation_key)?[:4] == b"CRMB"
-    selected = keys(published.snapshot).map_err((error) => error.message())?
+    selected = store_result(keys(published.snapshot))?
     assert count_prefix(selected, "incan.engine.edge-out/3\t") == 0
     assert count_prefix(selected, "incan.engine.edge-in/3\t") == 4
     assert published.edge_count == 4
@@ -301,7 +309,7 @@ pub def test_a_selected_value_is_hashed_once_and_a_damaged_frame_is_refused() ->
     the index: publication bound the evaluation's digests to those frames, so selection does not hash them again. A
     damaged frame is still refused.
     """
-    before = store_snapshot(memory_root()).map_err((error) => error.message())?
+    before = store_result(store_snapshot(memory_root()))?
     receipt = witnessed_receipt()
     published = publish_evaluation(
         before,
@@ -331,20 +339,20 @@ pub def test_a_selected_value_is_hashed_once_and_a_damaged_frame_is_refused() ->
 
 def damage_graph_frame(graph: Snapshot, key: str) -> Result[None, str]:
     """Flip one payload byte without changing the authenticated index or the selected frame's address."""
-    location = match locate_value(graph, key).map_err((error) => error.message())?:
+    location = match store_result(locate_value(graph, key))?:
         Some(found) => found
         None => return Err("the published record has no frame")
     segment = graph.root.joinpath("segments").joinpath(f"{location.segment}.seg")
-    stored = segment.store_read_bytes().map_err((error) => error.message())?
+    stored = store_io_result(segment.store_read_bytes())?
     last = location.offset + location.length - 1
     mut flipped = b"\x00"
     if stored[last:last + 1] == b"\x00":
         flipped = b"\x01"
     damaged = BytesIO(b"")
-    damaged.write_bytes(stored[:last]).map_err((error) => error.message())?
-    damaged.write_bytes(flipped).map_err((error) => error.message())?
-    damaged.write_bytes(stored[last + 1:]).map_err((error) => error.message())?
-    segment.store_write_bytes(damaged.getvalue()).map_err((error) => error.message())?
+    io_result(damaged.write_bytes(stored[:last]))?
+    io_result(damaged.write_bytes(flipped))?
+    io_result(damaged.write_bytes(stored[last + 1:]))?
+    store_io_result(segment.store_write_bytes(damaged.getvalue()))?
     return Ok(None)
 
 
@@ -356,9 +364,9 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     origin = "kept"
     token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
-    mut graph = store_snapshot(memory_root()).map_err((error) => error.message())?
+    mut graph = store_result(store_snapshot(memory_root()))?
     seeded = key("kept-plan-input")
-    graph = commit(put(begin(graph), encode_record_key(seeded)?, b"plan input")).map_err((error) => error.message())?
+    graph = store_result(commit(put(begin(graph), encode_record_key(seeded)?, b"plan input")))?
     dependency = record_request(seeded)
     for name in ["left", "right"]:
         function = PlanModuleFunction(identity=f"function:{name}::read|signature", symbol=f"native-{name}", function="read", key=token, event=b"event")
@@ -371,7 +379,9 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     assert len(first.pages) == 2 and len(first.records) == 2 and first.authority is None
     capable = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged, compact_authority=true)?
     assert capable.authority is not None, "the capable selector produced 0 authority pages, expected 1"
-    graph = commit(put(begin(graph), plan_selection_key(origin), encode_plan_selection(origin, first.kept)?)).map_err((error) => error.message())?
+    graph = store_result(
+        commit(put(begin(graph), plan_selection_key(origin), encode_plan_selection(origin, first.kept)?)),
+    )?
     measure_frame_reads(true)
     kept = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged)
     mut reads = finish_frame_reads()
@@ -408,7 +418,7 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
 
 pub def test_build_admits_a_settled_checker_pair_while_body_ir_is_pending() -> Result[None, str]:
     """The build can reuse completed checking before Body IR exists, while an invalidated owner stays excluded."""
-    base = commit(put(begin(store_snapshot(memory_root()).map_err((error) => error.message())?), "seed", b"yes")).map_err((error) => error.message())?
+    base = store_result(commit(put(begin(store_result(store_snapshot(memory_root()))?), "seed", b"yes")))?
     mut local = family_key("local", "pending-body-ir")
     local.identity_profile = "incan.stable-declaration/1"
     mut final = family_key("final", "pending-body-ir")
@@ -425,8 +435,8 @@ pub def test_build_admits_a_settled_checker_pair_while_body_ir_is_pending() -> R
 
 pub def test_selected_checker_products_supply_later_witnesses_once() -> Result[None, str]:
     """Reading one complete owner opens each selected product once, including the inputs of later phases."""
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
-    mut graph = commit(put(begin(empty), "seed", b"present")).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
+    mut graph = store_result(commit(put(begin(empty), "seed", b"present")))?
     mut local = family_key("local", "shared-products")
     local.identity_profile = "incan.stable-declaration/1"
     mut final = local
@@ -459,10 +469,10 @@ pub def test_selected_checker_products_supply_later_witnesses_once() -> Result[N
 
 pub def test_shared_family_witness_opens_each_selection_once() -> Result[None, str]:
     """Independent outputs share one authenticated read, bounded by the request and selected snapshot."""
-    original = store_snapshot(memory_root()).map_err((e) => e.message())?
+    original = store_result(store_snapshot(memory_root()))?
     shared = request("shared-family-witness", RecordSelection.Field("value"))
     shared_key = encode_record_key(shared.key)?
-    start = commit(put(begin(original), shared_key, b"first")).map_err((e) => e.message())?
+    start = store_result(commit(put(begin(original), shared_key, b"first")))?
     first = publish_fixture(start, "shared-consumer-a", shared)?
     second = publish_fixture(first.snapshot, "shared-consumer-b", shared)?
     bounded = RecordRequest(key=shared.key, selection=shared.selection, byte_limit=1024)
@@ -473,7 +483,7 @@ pub def test_shared_family_witness_opens_each_selection_once() -> Result[None, s
     observed = finish_frame_reads()
     assert len(rows) == 3
     assert sum([r.reads for r in observed if r.key == shared_key]) == 2
-    changed = commit(put(begin(third.snapshot), shared_key, b"second")).map_err((e) => e.message())?
+    changed = store_result(commit(put(begin(third.snapshot), shared_key, b"second")))?
     invalid = reusable_family_records(changed, "local", "profile", Some(OutputSlots(origin="package",
         included=Some(["shared-consumer-a", "shared-consumer-b", "shared-consumer-c"]))))?
     assert len(invalid) == 0
@@ -486,12 +496,12 @@ pub def test_an_edit_validates_only_the_readers_of_what_it_changed() -> Result[N
     only those read their witnesses back: an owner the edit leaves alone is reused without reading its input. An edit
     that changes the input an unchanged owner read still validates, and refuses, that owner.
     """
-    original = store_snapshot(memory_root()).map_err((e) => e.message())?
+    original = store_result(store_snapshot(memory_root()))?
     edited_input = request("cutoff-edited-input", RecordSelection.Field("value"))
     kept_input = request("cutoff-kept-input", RecordSelection.Field("value"))
     edited_key = encode_record_key(edited_input.key)?
     kept_key = encode_record_key(kept_input.key)?
-    start = commit(put(put(begin(original), edited_key, b"edited"), kept_key, b"kept")).map_err((e) => e.message())?
+    start = store_result(commit(put(put(begin(original), edited_key, b"edited"), kept_key, b"kept")))?
     owner = publish_fixture(start, "cutoff-edited-owner", edited_input)?
     reader = publish_fixture(owner.snapshot, "cutoff-edited-reader", record_request(key("cutoff-edited-owner")))?
     kept = publish_fixture(reader.snapshot, "cutoff-kept-owner", kept_input)?
@@ -514,7 +524,7 @@ pub def test_an_edit_validates_only_the_readers_of_what_it_changed() -> Result[N
     _ = reusable_family_records(graph, "local", "profile", slots)?
     assert sum([r.reads for r in finish_frame_reads() if r.key == kept_key]) == 1, "without a cutoff every owner validates"
 
-    changed = commit(put(begin(graph), kept_key, b"changed")).map_err((e) => e.message())?
+    changed = store_result(commit(put(begin(graph), kept_key, b"changed")))?
     kept_cutoff = edit_cutoff(changed, [kept_input.key], ["profile"])?
     assert len(kept_cutoff.stale) == 1 and kept_cutoff.revalidates(encode_record_key(key("cutoff-kept-owner"))?)
     remaining = reusable_family_records(changed, "local", "profile", slots, cutoff=kept_cutoff)?
@@ -526,7 +536,7 @@ pub def test_an_edit_validates_only_the_readers_of_what_it_changed() -> Result[N
 
 pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() -> Result[None, str]:
     """Present, deleted, absent and member witnesses admit unchanged values and reject each changed dependency."""
-    before = store_snapshot(memory_root()).map_err((error) => error.message())?
+    before = store_result(store_snapshot(memory_root()))?
     present = request("run43-present", RecordSelection.Field("value"))
     deleted = request("run43-deleted", RecordSelection.Field("value"))
     absent = request("run43-absent", RecordSelection.Field("value"))
@@ -539,7 +549,7 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
     mut transaction = put(begin(before), encode_record_key(present.key)?, b"present")
     transaction = delete(transaction, encode_record_key(deleted.key)?)
     transaction = put(transaction, encode_record_key(members.key)? + "\tleft", b"member")
-    mut selected = commit(transaction).map_err((error) => error.message())?
+    mut selected = store_result(commit(transaction))?
 
     present_value = publish_fixture(selected, "run43-present-output", present)?
     deleted_value = publish_fixture(present_value.snapshot, "run43-deleted-output", deleted)?
@@ -550,7 +560,7 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
         if reused_value(selected, identity)? != Some(("checked " + identity).encode("utf-8")):
             return Err("unchanged evaluation did not reuse: " + identity)
 
-    unrelated = commit(put(begin(selected), "run43-unrelated", b"changed")).map_err((error) => error.message())?
+    unrelated = store_result(commit(put(begin(selected), "run43-unrelated", b"changed")))?
     for identity in ["run43-present-output", "run43-deleted-output", "run43-absent-output", "run43-member-output"]:
         assert reused_value(unrelated, identity)? is not None
 
@@ -558,7 +568,7 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
     changed = put(changed, encode_record_key(deleted.key)?, b"present now")
     changed = put(changed, encode_record_key(absent.key)?, b"present now")
     changed = put(changed, encode_record_key(members.key)? + "\tright", b"member")
-    invalidated = commit(changed).map_err((error) => error.message())?
+    invalidated = store_result(commit(changed))?
     for identity in ["run43-present-output", "run43-deleted-output", "run43-absent-output", "run43-member-output"]:
         if reused_value(invalidated, identity)? is not None:
             return Err("changed dependency did not invalidate: " + identity)
@@ -566,13 +576,15 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
     # One body enters checking only with both graph-admitted stages; either invalidated stage keeps full-source work.
     local_request = request("run44-local-input", RecordSelection.Field("value"))
     final_request = request("run44-final-input", RecordSelection.Field("value"))
-    body_inputs = commit(
-        put(
-            put(begin(invalidated), encode_record_key(local_request.key)?, b"local input"),
-            encode_record_key(final_request.key)?,
-            b"final input",
+    body_inputs = store_result(
+        commit(
+            put(
+                put(begin(invalidated), encode_record_key(local_request.key)?, b"local input"),
+                encode_record_key(final_request.key)?,
+                b"final input",
+            ),
         ),
-    ).map_err((error) => error.message())?
+    )?
     local_key = body_key("local", "package", "run44-body", "checked", "")
     final_key = body_key("final", "package", "run44-body", "checked", "")
     local_receipt = fixture_receipt(body_inputs, local_key, local_request)?
@@ -624,8 +636,8 @@ pub def test_persisted_evaluations_reuse_only_while_every_witness_validates() ->
     assert inventory[0].local == b"local value"
     assert inventory[0].final == b"final value"
     assert inventory[0].body_ir == b"owner-frame"
-    changed_body = commit(put(begin(body_ir.snapshot), encode_record_key(final_request.key)?, b"changed final input")).map_err(
-        (error) => error.message(),
+    changed_body = store_result(
+        commit(put(begin(body_ir.snapshot), encode_record_key(final_request.key)?, b"changed final input")),
     )?
     assert select_body_values(
         changed_body,
@@ -661,10 +673,7 @@ pub def test_editable_dependency_signatures_use_the_captured_projection() -> Res
 
 
 pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[None, str]:
-    """
-    A body edit keeps the module header and sibling owner identities while changing exactly one owner digest; an edit to
-    comments, blank lines or documentation changes none.
-    """
+    """Only a body edit changes its owner digest. The header and sibling identities stay fixed."""
     original = "from std import env\n\ntype Count = int\n\nmodel Item:\n    value: Count\n\ndef first() -> int:\n    return 1\n\ndef second() -> int:\n    return 2\n"
     edited = original.replace("return 1", "return 3")
     before = project_source("package", "src/main.incn", original)?
@@ -703,7 +712,6 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     branches = "def result(first: bool, second: bool) -> int:\n    if first:\n        pass\n    else:\n        pass\n    if second:\n        return 1\n    else:\n        return 2\n"
     branch_projection = project_source("package", "src/branches.incn", branches)?
     assert [owner.key.facet for owner in branch_projection.owners] == ["result"]
-
     projected_bindings = project_source(
         "package",
         "src/bindings.incn",
@@ -730,7 +738,7 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
         "member/variant:engine_messages::Cancelled#in(enum:engine_messages::CompletionStatus)[0]",
     )?.key.facet == "enum:CompletionStatus"
 
-    selected = store_snapshot(memory_root()).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(memory_root()))?
     published = publish_source_projection(selected, before)?
     assert len(published.keys) == 20
     assert before.placements["first"].key == after.placements["first"].key
@@ -755,8 +763,12 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
     assert scope_member(before.census, shadow, "str").text == "model:str"
     assert scope_member(before.census, scope_members("first\nfirst\n"), "first").text == "first\nfirst"
     for key in published.keys:
-        assert get(published.snapshot, key).map_err((error) => error.message())? is not None
+        assert store_result(get(published.snapshot, key))? is not None
+    return verify_model_member_projections(published.snapshot)
 
+
+def verify_model_member_projections(graph: Snapshot) -> Result[None, str]:
+    """Check model member ownership and which edits invalidate the published default body."""
     default_source = "@derive(Eq)\npub model RecordKey:\n    \"\"\"One decorated record with independently witnessed fields.\"\"\"\n\n    pub context: str = \"base\"\n    pub other: int\n\n    pub def rendered(self) -> str:\n        return self.context\n"
     default_projection = project_source("package", "src/default.incn", default_source)?
     default_owner = projected_owner(default_projection, "default:model:RecordKey:context")?
@@ -821,11 +833,11 @@ pub def test_source_projection_changes_only_the_edited_owner_record() -> Result[
         Ok(_) => return Err("identity-less repeated field unexpectedly selected one declaration")
         Err(reason) =>
             assert reason == "compiled field body has no stable declaration identity: src/store.incn:pin", reason
-    projected_default = publish_source_projection(published.snapshot, default_projection)?
+    projected_default = publish_source_projection(graph, default_projection)?
     declaration = family_key("declaration", "model-record-key")
-    declared_default = commit(
-        put(begin(projected_default.snapshot), encode_record_key(declaration)?, b"record key declaration"),
-    ).map_err((error) => error.message())?
+    declared_default = store_result(
+        commit(put(begin(projected_default.snapshot), encode_record_key(declaration)?, b"record key declaration")),
+    )?
     complete_default = publish_owner_pair(
         declared_default,
         "record-key-context",
@@ -958,22 +970,24 @@ pub def test_projected_body_witnesses_drive_early_cutoff_and_signature_invalidat
     first_source = projected_owner(projection, "first")?
     second_source = projected_owner(projection, "second")?
     unrelated_source = projected_owner(projection, "unrelated")?
-    selected = store_snapshot(memory_root()).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(memory_root()))?
     projected = publish_source_projection(selected, projection)?
     first_declaration = family_key("declaration", "first")
     second_declaration = family_key("declaration", "second")
     unrelated_declaration = family_key("declaration", "unrelated")
-    declarations = commit(
-        put(
+    declarations = store_result(
+        commit(
             put(
-                put(begin(projected.snapshot), encode_record_key(first_declaration)?, b"first declaration"),
-                encode_record_key(second_declaration)?,
-                b"second declaration",
+                put(
+                    put(begin(projected.snapshot), encode_record_key(first_declaration)?, b"first declaration"),
+                    encode_record_key(second_declaration)?,
+                    b"second declaration",
+                ),
+                encode_record_key(unrelated_declaration)?,
+                b"unrelated declaration",
             ),
-            encode_record_key(unrelated_declaration)?,
-            b"unrelated declaration",
         ),
-    ).map_err((error) => error.message())?
+    )?
     first_pair = publish_owner_pair(
         declarations,
         "first",
@@ -1021,9 +1035,11 @@ pub def test_projected_body_witnesses_drive_early_cutoff_and_signature_invalidat
     assert signature_projection.census.text == projection.census.text
     changed_signature = projected_owner(signature_projection, "first")?
     signature_source = publish_source_projection(complete, signature_projection)?
-    signature = commit(
-        put(begin(signature_source.snapshot), encode_record_key(first_declaration)?, b"changed first declaration"),
-    ).map_err((error) => error.message())?
+    signature = store_result(
+        commit(
+            put(begin(signature_source.snapshot), encode_record_key(first_declaration)?, b"changed first declaration"),
+        ),
+    )?
     assert invalid_body_owners(
         signature,
         [changed_signature.key, signature_projection.declarations.key, first_declaration],
@@ -1069,8 +1085,10 @@ pub def test_contextual_body_edit_uses_a_certified_receipt_without_opening_prior
     local = body_key("local", origin, identity, "checked", "prior")
     orders = certified_namespace_order(origin, {consumer: [provider], provider: []})?
     order = orders[consumer]
-    before = store_snapshot(memory_root()).map_err((error) => error.message())?
-    certified = commit(put(begin(before), "incan.compiler.namespace-order\t" + order.evidence, order.certificate)).map_err((error) => error.message())?
+    before = store_result(store_snapshot(memory_root()))?
+    certified = store_result(
+        commit(put(begin(before), "incan.compiler.namespace-order\t" + order.evidence, order.certificate)),
+    )?
     scope = ReadScope(snapshot=certified.digest, profile=CHECKER_PROFILE)
     mut prepared = PreparedBodyRecordSource.open(scope)
     prepared.add(encode_record_key(owner.key)?, owner.encoded()?)
@@ -1186,18 +1204,6 @@ def publish_owner_pair(
     )?
     return Ok(final.snapshot)
 
-
-def projected_owner(
-    projection: compiler_source_projection.SourceProjection,
-    owner: str,
-) -> Result[compiler_source_projection.SourceProjectionRecord, str]:
-    """Select one named owner from a fixture projection without relying on source order."""
-    for record in projection.owners:
-        if record.key.facet == owner:
-            return Ok(record)
-    return Err("fixture projection is missing owner " + owner)
-
-
 def projected_header(source: str) -> Result[compiler_source_projection.SourceProjectionRecord, str]:
     """Project and return one fixture module header under the canonical source key."""
     return Ok(project_source("package", "src/main.incn", source)?.header)
@@ -1247,48 +1253,3 @@ def witnessed_receipt() -> ReadReceipt:
         operations=4,
         response_bytes=2,
     )
-
-
-def verify_documentation_changes_no_record(
-    original: str,
-    before: compiler_source_projection.SourceProjection,
-) -> Result[None, str]:
-    """
-    Comments, blank lines and documentation leave every record of `original` unchanged; string literals inside code,
-    a `#` inside a string, a string that can be a value and a docstring before only `pass` still change one.
-    """
-    documented = (
-        "\"\"\"A documented module.\"\"\"\n# leading note\n" + original
-            .replace(
-                "def first() -> int:\n",
-                "def first() -> int:\n    \"\"\"Return one.\"\"\"\n    # the first value\n\n",
-            )
-            .replace("return 2\n", "return 2  # second\n\n\n# trailing note\n")
-    )
-    commented = project_source("package", "src/main.incn", documented)?
-    redocumented = project_source("package", "src/main.incn", documented.replace("Return one.", "Return the value one."))?
-    for projection in [commented, redocumented]:
-        assert projection.header.digest() == before.header.digest(), projection.header.text
-        assert projection.declarations.digest() == before.declarations.digest(), projection.declarations.text
-        assert len(projection.owners) == len(before.owners)
-        for index in range(len(before.owners)):
-            assert projection.owners[index].digest() == before.owners[index].digest(), projection.owners[index].text
-    grouped = original.replace("return 1", "return (\n        \"one\"\n    )")
-    regrouped = project_source("package", "src/main.incn", grouped.replace("\"one\"", "\"two\""))?
-    assert projected_owner(project_source("package", "src/main.incn", grouped)?, "first")?.digest() != projected_owner(
-        regrouped,
-        "first",
-    )?.digest()
-    hashed = project_source("package", "src/main.incn", original.replace("return 1", "return \"a # b\""))?
-    rehashed = project_source("package", "src/main.incn", original.replace("return 1", "return \"a # c\""))?
-    assert projected_owner(hashed, "first")?.digest() != projected_owner(rehashed, "first")?.digest()
-    # A string that can be a block's value, or a docstring before only `pass`, is code and stays.
-    for pair in [
-        ["def name() -> str:\n    count = 1\n    \"text\"\n", "def name() -> str:\n    count = 1\n    \"other\"\n"],
-        ["def name() -> str:\n    \"text\"\n", "def name() -> str:\n    \"other\"\n"],
-        ["def name(self) -> int:\n    \"\"\"Doc.\"\"\"\n    pass\n", "def name(self) -> int:\n    pass\n"],
-    ]:
-        before_owner = projected_owner(project_source("package", "src/value.incn", pair[0])?, "name")?
-        after_owner = projected_owner(project_source("package", "src/value.incn", pair[1])?, "name")?
-        assert before_owner.digest() != after_owner.digest(), before_owner.text
-    return Ok(None)

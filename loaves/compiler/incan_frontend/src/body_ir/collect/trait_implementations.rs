@@ -1,6 +1,10 @@
 //! Local and imported trait implementations, slot implementations and trait argument witnesses.
 
-use super::*;
+use super::{
+    AdoptedTrait, CanonicalSymbolId, HashMap, HashSet, IncanType, ResolvedType, TypeCheckInfo, ast, bir,
+    is_direct_native_enum, is_direct_replacement_checked_class, is_direct_replacement_checked_model,
+    is_direct_replacement_checked_newtype, parameter_types, semantic_type_from_resolved,
+};
 
 /// Find the trait this module declares under `name`.
 pub(super) fn local_trait<'program>(program: &'program ast::Program, name: &str) -> Option<&'program ast::TraitDecl> {

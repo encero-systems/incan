@@ -1,5 +1,6 @@
 //! Native comparison bridge symbols selected exclusively from checked standard trait implementations.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParamDefault, MethodTarget};
 use incan_semantics_core::{
@@ -9,6 +10,7 @@ use incan_semantics_core::{
 use crate::classes::{frame_type, function_name, parameter_local_index};
 use crate::decls::{library_enum_item, library_item};
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 
 const ORDERING: [&str; 4] = ["__lt__", "__le__", "__gt__", "__ge__"];
 
@@ -116,7 +118,7 @@ fn comparison_body(
         }
         let first = &body.locals[parameter_local_index(body, 0)];
         if let Ok(receiver) = frame_type(constructors, nominals, enums, first, intrinsics, "")
-            && receiver == PlanType::ModelRef(owner as i64, declaration.name.clone())
+            && receiver == PlanType::ModelRef(plan_index(owner), declaration.name.clone())
         {
             validate_comparison_body(constructors, module, body, owner, borrowed, intrinsics)?;
             return Ok(function_name(module, body));
@@ -142,10 +144,10 @@ fn validate_comparison_body(
         return Err("unsupported Body IR generic or nonbinary native comparison body".into());
     }
     let name = nominals[owner].name.clone();
-    let reference = PlanType::ModelRef(owner as i64, name.clone());
+    let reference = PlanType::ModelRef(plan_index(owner), name.clone());
     let first = &body.locals[parameter_local_index(body, 0)];
     let second = &body.locals[parameter_local_index(body, 1)];
-    let mut expected = PlanType::Model(owner as i64, name);
+    let mut expected = PlanType::Model(plan_index(owner), name);
     if borrowed {
         expected = reference.clone();
         if !matches!(body.params[1].default, CallableParamDefault::Required) {
@@ -168,7 +170,7 @@ pub fn source_equality_value(module: &BodyIrModule, target: &MethodTarget, body:
     body.canonical.as_ref()?;
     for (owner, declaration) in module.nominal_declarations.iter().enumerate() {
         if target.canonical == body.canonical && declaration.comparison_equality == body.canonical {
-            return Some(PlanType::Model(owner as i64, declaration.name.clone()));
+            return Some(PlanType::Model(plan_index(owner), declaration.name.clone()));
         }
     }
     for (owner, declaration) in module.enum_declarations.iter().enumerate() {
@@ -180,7 +182,7 @@ pub fn source_equality_value(module: &BodyIrModule, target: &MethodTarget, body:
                 && body.params.len() == 2
                 && body.params[1].ty == IncanType::Ref(Box::new(IncanType::Named(declaration.name.clone())))
             {
-                return Some(PlanType::Enum(owner as i64, declaration.name.clone()));
+                return Some(PlanType::Enum(plan_index(owner), declaration.name.clone()));
             }
         }
     }
@@ -250,9 +252,12 @@ pub fn attach_enum_comparisons(
     for owner in 0..module.enum_declarations.len() {
         declarations[owner].comparison_methods = selected[owner].clone();
         if !selected[owner].is_empty() {
-            declarations[owner]
-                .derives
-                .retain(|derive| !matches!(derive.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord"));
+            declarations[owner].derives.retain(|derive| {
+                !matches!(
+                    derives::from_str(derive),
+                    Some(DeriveId::PartialEq | DeriveId::Eq | DeriveId::PartialOrd | DeriveId::Ord)
+                )
+            });
         }
     }
     Ok(())
@@ -294,11 +299,11 @@ fn enum_comparison_body(
         if !body.type_parameters.is_empty() || body.return_type != IncanType::Primitive(IncanPrimitiveType::Bool) {
             return Err("unsupported Body IR generic or nonboolean enum comparison body".into());
         }
-        let reference = PlanType::EnumRef(owner as i64, declaration.name.clone());
+        let reference = PlanType::EnumRef(plan_index(owner), declaration.name.clone());
         let other = if borrowed {
             reference.clone()
         } else {
-            PlanType::Enum(owner as i64, declaration.name.clone())
+            PlanType::Enum(plan_index(owner), declaration.name.clone())
         };
         let first = &body.locals[parameter_local_index(body, 0)];
         let second = &body.locals[parameter_local_index(body, 1)];

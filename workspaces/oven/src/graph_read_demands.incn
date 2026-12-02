@@ -30,10 +30,12 @@ class DemandLog:
     items: list[GraphDemand] = []
 
     pub def begin(mut self, enabled: bool) -> None:
+        """Clear earlier selections and set whether this request captures graph demands."""
         self.items = []
         self.enabled = enabled
 
     pub def select(mut self, role: str, view: Snapshot, key: str) -> None:
+        """When capture is enabled, pair the graph key and role with the selected snapshot identity."""
         if self.enabled:
             self.items.append(GraphDemand(role=role, store=view.root.value, generation=view.generation,
                 manifest=view.digest, view=view.view, key=key))
@@ -44,6 +46,7 @@ class DemandLog:
             self.select("witness", view, f"{receipt_root}\t{ordinal}\t{key}")
 
     pub def finish(mut self) -> list[GraphDemand]:
+        """Stop capture, return the collected selections in order, and clear the request buffer."""
         self.enabled = false
         result = list(self.items)
         self.items = []
@@ -54,10 +57,12 @@ static DEMANDS: DemandLog = DemandLog()
 
 
 pub def begin_graph_demands(enabled: bool) -> None:
+    """Open the active request's graph demand log with the caller's capture setting."""
     DEMANDS.begin(enabled)
 
 
 pub def note_graph_demand(role: str, view: Snapshot, key: str) -> None:
+    """When capture is enabled, record the selected graph role, snapshot, and key."""
     DEMANDS.select(role, view, key)
 
 
@@ -67,4 +72,5 @@ pub def note_graph_witness_demand(view: Snapshot, receipt_root: str, ordinal: in
 
 
 pub def finish_graph_demands() -> list[GraphDemand]:
+    """Close the active request's graph log and return its captured selections."""
     return DEMANDS.finish()

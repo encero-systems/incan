@@ -5,8 +5,10 @@ from std.environ import get_or
 from std.fs import Path
 from files import read
 from freshness_fixtures import write
+from home_paths import TOOLCHAIN
 from rust_target import decoded
 from toolchain_archive import admit_archive_member, require_rust_components, stage_loaves
+from pub::incan_platform.error_text import io_result
 
 
 pub def verify_archive_members(scratch: Path) -> Result[None, str]:
@@ -33,7 +35,7 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
     write(root.joinpath("toolchain.json"), "{\"name\":\"archive-member-probe\"}")?
     archive = scratch.joinpath("members.tar")
     home = scratch.joinpath("archive-home")
-    prior = home.joinpath("toolchains/0.6.0-dev.10/prior")
+    prior = home.joinpath("toolchains").joinpath(TOOLCHAIN).joinpath("prior")
     write(prior, "unchanged")?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     # 3. Each refusal leaves both the prior installation and its sibling staging directory unchanged.
@@ -59,7 +61,7 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
         else:
             assert "archive toolchain archive-member-probe does not match" in message, message
         assert read(prior)? == "unchanged"
-        for entry in home.joinpath("toolchains").iterdir().map_err((error) => error.message())?:
+        for entry in io_result(home.joinpath("toolchains").iterdir())?:
             assert not entry.name().startswith(".install-"), entry.0
     verify_staged_loaf_artifacts(scratch)?
     verify_rust_prerequisites(scratch)?

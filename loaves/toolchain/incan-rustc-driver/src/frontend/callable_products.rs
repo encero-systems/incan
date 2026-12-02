@@ -51,7 +51,9 @@ impl CallableBodySource for StoredCallableBodies {
         if &magic != b"CRMB" {
             return None;
         }
-        let mut bytes = Vec::with_capacity(length as usize);
+        // The length only reserves capacity; a length past this host's range reserves none and the bounded read still
+        // runs.
+        let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or_default());
         bytes.extend_from_slice(&magic);
         file.take(limit + 1 - 4).read_to_end(&mut bytes).ok()?;
         let source = project_source(&self.project_root, module)?;

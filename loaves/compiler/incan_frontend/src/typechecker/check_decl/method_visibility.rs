@@ -1,7 +1,7 @@
 //! Declaration-level method visibility rules (#2570).
 
 use super::super::collect::method_visibility::{HookOwner, hook_owner, is_language_hook_method};
-use super::*;
+use super::{MethodDecl, Spanned, TraitBound, TypeChecker, TypeInfo, Visibility, errors};
 
 impl TypeChecker {
     /// Refuse `pub` on a method whose visibility its declaration does not decide.

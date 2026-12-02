@@ -63,9 +63,11 @@ pub model SendError[T] with Error:
     pub value: T
 
     def message(self) -> str:
+        """Describe the failed send without formatting the unsent value."""
         return "channel send failed"
 
     def source(self) -> Option[str]:
+        """Return no chained error. Recover the unsent payload from `value`."""
         return None
 
 
@@ -81,9 +83,11 @@ pub model RecvError with Error:
             Err(err) => println(err.message())
     """
     def message(self) -> str:
+        """Explain why a one-shot receive cannot produce a value."""
         return "channel closed: no more messages"
 
     def source(self) -> Option[str]:
+        """Return no chained error for a dropped sender."""
         return None
 
 # ============================================================================
@@ -274,9 +278,7 @@ pub type OneshotSender[T] = newtype RawOneshotSender[T]:
 
         Cancellation contract: this operation is synchronous, so it either delivers the value or returns it immediately.
         """
-        match rust_oneshot_sender_send(self.0, value):
-            Ok(_) => return Ok(None)
-            Err(value) => return Err(value)
+        return rust_oneshot_sender_send(self.0, value)
 
 
 pub type OneshotReceiver[T] = newtype RawOneshotReceiver[T]:

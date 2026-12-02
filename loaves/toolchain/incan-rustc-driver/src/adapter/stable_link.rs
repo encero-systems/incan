@@ -627,7 +627,7 @@ fn digest_bytes(_path: &Path, file: &mut File) -> io::Result<String> {
         }
         hash.update(&buffer[..length]);
         #[cfg(test)]
-        tests::record_link_hash(_path, length as u64);
+        tests::record_link_hash(_path, u64::try_from(length).unwrap_or(u64::MAX));
     }
     Ok(hex::encode(hash.finalize()))
 }
@@ -784,7 +784,7 @@ mod tests {
         let store = root.join("store");
         let object = root.join("unit.o");
         let bytes = b"object bytes";
-        let length = bytes.len() as u64;
+        let length = u64::try_from(bytes.len()).map_err(io::Error::other)?;
         fs::write(&object, bytes)?;
         let _ = take_link_work();
         let published = stable_input(&store, &object, "o")?;

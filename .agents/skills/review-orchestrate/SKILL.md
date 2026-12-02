@@ -118,13 +118,13 @@ Workers do **not** write to the canonical report directly. Every worker slice re
    - `blocked`
    - `unverified`
    - `contested`
+
    Do not drop a finding merely because it is `unverified` or `contested`; keep it visible with provenance.
 14. Record disagreement only when it is real and useful:
    - a reviewer explicitly disputes a clean call on a risky surface,
    - reviewers materially disagree on severity, ownership, or whether something is in scope,
    - or a clean/blocked decision depends on the disagreement.
-15. Silence is not disagreement. “Reviewer A found an issue and reviewer B did not mention it” is not consensus and is not
-    disagreement by itself.
+15. Silence is not disagreement. “Reviewer A found an issue and reviewer B did not mention it” is not consensus and is not disagreement by itself.
 16. Review the whole presented worktree. Do not arbitrarily narrow the review surface to the orchestrator's guess at the user's "real task". Findings about adjacent churn, stale docs, or quality regressions are fair game. Relevance and fixability are decided later by `/fix` or the human, not by suppressing the finding.
 17. Apply the `boyscout_gate`: ask whether touched code/docs ended at least as clean as they were.
 18. Mark the canonical report `clean` only when:

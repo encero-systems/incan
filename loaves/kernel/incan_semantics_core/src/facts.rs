@@ -16,10 +16,16 @@ mod canonical_symbols;
 mod registry_values;
 mod source_targets;
 
-pub use authority_decisions::*;
-pub use canonical_symbols::*;
-pub use registry_values::*;
-pub use source_targets::*;
+pub use authority_decisions::{
+    AuthorityDecision, AuthorityDenialReason, AuthorityGrantContext, AuthorityMode, AuthorityOutcome,
+    AuthorityProvenance,
+};
+pub use canonical_symbols::{
+    CanonicalStableDeclarationContext, CanonicalSymbolId, ScopeDiscriminant, SymbolNamespace, SymbolOrigin,
+    canonical_module_identity, module_identity_for_path, package_module_identity,
+};
+pub use registry_values::{SemanticRegistryEntry, SemanticRegistrySubjectKind, SemanticRegistryValue};
+pub use source_targets::{SemanticSourceTarget, SemanticSourceTargetKind};
 
 /// Kind of compiler-owned node that can receive semantic facts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]

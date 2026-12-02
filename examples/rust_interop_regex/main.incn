@@ -1,11 +1,19 @@
+"""Match Incan text with a regex compiled by the Rust regex crate."""
+
 from rust::regex import Regex
 
 
 def contains_number(pattern: Regex, input: str) -> bool:
+    """Use a compiled Rust regex to check whether the input contains digits."""
     return pattern.is_match(input)
 
 
-def main() -> None:
-    pattern = Regex.new("\\d+").unwrap()
+def main() -> Result[None, str]:
+    """Compile the digit pattern, then report which invoice labels match."""
+    pattern = match Regex.new("\\d+"):
+        Ok(compiled) => compiled
+        Err(error) => return Err(f"Cannot compile the invoice digit pattern: {error}")
+
     for sample in ["invoice-42", "invoice-pending"]:
         println(f"{sample}: {contains_number(pattern, sample)}")
+    return Ok(None)

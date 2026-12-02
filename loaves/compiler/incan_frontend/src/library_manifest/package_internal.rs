@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{CanonicalIdentityExport, param_default_from_checked};
 use crate::ast::{Declaration, MethodPartialDecl, Program, Spanned};
 use crate::library_exports::{CheckedExportKind, CheckedMethod, CheckedNamedExport};
+use crate::numeric_conversions::table_position;
 
 /// Stable schema version of the package-internal section.
 pub const PACKAGE_INTERNAL_SCHEMA_VERSION: u32 = 1;
@@ -88,9 +89,13 @@ impl PackageInternalExports {
                     .and_then(Option::as_ref)
                     .and_then(param_default_from_checked);
                 if param.has_default && carried.is_none() {
+                    // The section records a parameter in 32 bits, and no callable has a parameter past that range.
+                    let Ok(parameter) = u32::try_from(index) else {
+                        break;
+                    };
                     self.source_defaults.push(SourceDefaultExport {
                         callable: callable.clone(),
-                        parameter: index as u32,
+                        parameter,
                     });
                 }
             }
@@ -134,7 +139,7 @@ impl PackageInternalExports {
         self.source_defaults
             .iter()
             .filter(|default| default.callable.represents(identity))
-            .map(|default| default.parameter as usize)
+            .map(|default| table_position(default.parameter))
     }
 
     /// Whether a consuming unit may open the package-internal section of the library named `library`: only a unit
@@ -161,7 +166,7 @@ fn member_partial(
                 .params
                 .iter()
                 .position(|param| param.name.as_deref() == Some(arg.name.as_str()))
-                .map(|index| index as u32)
+                .and_then(|index| u32::try_from(index).ok())
         })
         .collect::<Option<Vec<_>>>()?;
     let identity = methods
@@ -187,7 +192,7 @@ impl Default for PackageInternalExports {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::PackageInternalExports;
     use crate::library_manifest::LibraryManifest;
 
     #[test]

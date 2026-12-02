@@ -1,4 +1,4 @@
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, bir};
 
 /// Prepare identical checked inputs for the old module pass and the independent native operations. This whole
 /// seed construction exists only in the verification harness and is never a record producer implementation.

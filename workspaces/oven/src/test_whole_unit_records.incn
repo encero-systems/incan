@@ -12,9 +12,10 @@ from pub::internal_models import NamespaceAtom, NamespaceField, decode_callable_
 from unit_options import parse_options
 from engine_unit_options import decode_unit_options, unit_options_text
 from engine_client import project_view_name
-from files import write
+from files import json_text, read_bytes, write
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_unit_options_name_one_unit_whichever_spelling() -> Result[None, str]:
@@ -47,7 +48,7 @@ pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
     scratch = scratch_directory()?
     project = scratch.path().joinpath("entries")
     source = project.joinpath("src")
-    source.mkdir(true, true).map_err((error) => error.message())?
+    io_result(source.mkdir(true, true))?
     write(
         project.joinpath("loaf.toml"),
         "[project]\nname = \"entries\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
@@ -58,11 +59,11 @@ pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = scratch.path().joinpath("store")
     cold = whole_unit_build(binary, project, store)?
-    cold_text = cold.to_json().map_err((error) => error.message())?
+    cold_text = json_text(cold)?
     assert proof_count(cold, "whole_unit_compiles")? == 1, cold_text
     assert proof_count(cold, "native_bakes")? == 1, cold_text
     warm = whole_unit_build(binary, project, store)?
-    warm_text = warm.to_json().map_err((error) => error.message())?
+    warm_text = json_text(warm)?
     assert proof_count(warm, "unit_evaluations")? == 0, warm_text
     assert proof_count(warm, "native_bakes")? == 0, warm_text
     return stop_example_engine(binary, store)
@@ -93,7 +94,7 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
     """
     scratch = scratch_directory()?
     project = scratch.path().joinpath("graphlib")
-    project.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.joinpath("src").mkdir(true, true))?
     write(project.joinpath("loaf.toml"), "[project]\nname = \"graphlib\"\nversion = \"0.1.0\"\n")?
     scalar = "pub def helper() -> int:\n    return 7\n"
     nominal = "\npub model RetainedInline:\n    pub value: int\n"
@@ -121,17 +122,17 @@ def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     """Open the sole callable inventory written by the completed, isolated graphlib build."""
     root = project.joinpath("target/incan/loaves/graphlib/.products")
     mut inventories: list[Path] = []
-    for context in root.iterdir().map_err((error) => error.message())?:
+    for context in io_result(root.iterdir())?:
         profile = context.joinpath("incan.checker-free-functions/21")
         if not profile.is_dir():
             continue
-        for entry in profile.iterdir().map_err((error) => error.message())?:
+        for entry in io_result(profile.iterdir())?:
             if entry.is_file() and entry.name().endswith(".incnitems"):
                 inventories.append(entry)
     if len(inventories) != 1:
         return Err(f"graphlib build wrote {len(inventories)} callable inventories, expected one")
     item = inventories.pop()
-    inventory = item.read_bytes().map_err((error) => error.message())?
+    inventory = read_bytes(item)?
     product = decode_callable_inventory(inventory)?
     fields = callable_fields(product)?
     match callable_field(fields, 149328980117527u64)?:

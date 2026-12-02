@@ -2,7 +2,8 @@
 
 from rust::std::fs import hard_link, remove_file
 from std.fs import Path
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, read_bytes, write
+from home_paths import TOOLCHAIN
 from scratch import scratch_directory
 from engine_capture import (
     AdmittedHome,
@@ -31,9 +32,11 @@ from engine_programs import ProgramOutcome
 from engine_proofs import retain as retain_report, report as read_report
 from engine_proof_pages import PAGE_ROWS
 from observation import observe
-from std.json import parse
 from trace_adapter import count_frozen_work, finish_frozen_counting
 from unit_sources import SourceGraph
+from error_text import json_result
+from json_fields import required_int, required_items, required_text
+from pub::incan_platform.error_text import io_result, store_result
 
 const PIN: str = """{"schema": "incan.toolchain/1", "driver": "bin/driver", "sysroot": "sysroot",
 "rust_abi": ["rust-abi/std.rustabi"], "externs": [{"name": "runtime", "path": "native/runtime-1/libruntime.rlib"}],
@@ -43,7 +46,7 @@ const PIN: str = """{"schema": "incan.toolchain/1", "driver": "bin/driver", "sys
 def installed_home(scratch: Path) -> Result[AdmittedHome, str]:
     """A home with an installed toolchain, standard Loaf sources and artifacts, and a content-named store."""
     root = scratch.joinpath("home")
-    toolchain = root.joinpath("toolchains").joinpath("0.6.0-dev.10")
+    toolchain = root.joinpath("toolchains").joinpath(TOOLCHAIN)
     for directory in ["loaves/core/debug", "native/runtime-1", "rust-abi", "bin"]:
         make_directory(toolchain.joinpath(directory))?
     write(toolchain.joinpath("toolchain.json"), PIN)?
@@ -163,10 +166,10 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     assert repeated.revision == persisted.revision and repeated.epoch == persisted.epoch
     # The submission boundary resolves a symlinked spelling once, so capture and later source identities share one root.
     alias = scratch.path().joinpath("linked-app")
-    alias.symlink_to(app).map_err((error) => error.message())?
+    io_result(alias.symlink_to(app))?
     submit.requested_roots = alias.joinpath("src/main.incn").0
     linked = capture_submit(scratch.path().joinpath("linked-store"), submit)?
-    canonical_source = app.joinpath("src/main.incn").resolve().map_err((error) => error.message())?
+    canonical_source = io_result(app.joinpath("src/main.incn").resolve())?
     assert linked.epoch.roots == [canonical_source.0]
     submit.requested_roots = canonical_source.0
     # Projection's excluded target directory is captured before publication, so the first rerun writes nothing.
@@ -175,7 +178,7 @@ pub def test_an_unchanged_rerun_makes_zero_reads_and_zero_hashes() -> Result[Non
     make_directory(app.joinpath("src/target/incan"))?
     projected = after_projection(prepared)?
     match projected.transaction:
-        Some(transaction) => _ = commit(transaction).map_err((error) => error.message())?
+        Some(transaction) => _ = store_result(commit(transaction))?
         None => return Err("first capture did not prepare its records")
     first_rerun = prepare_submit(store, submit)?
     assert first_rerun.encodings == 0 and first_rerun.commits == 0
@@ -225,46 +228,48 @@ pub def test_frozen_inputs_get_zero_stats() -> Result[None, str]:
     demand = GraphDemand(role="signature", store="store", generation=7, manifest="manifest", view="view", key="demand-key")
     outcome = ProgramOutcome(code=0, frame_reads=[frame], graph_demands=[demand], artifact_refusals={"changed-signature": 3})
     _ = retain_report(reports, run, counters, outcome)?
-    selected = snapshot(reports).map_err((error) => error.message())?
-    stored = get(selected, f"incan.engine.proofs\t{run}").map_err((error) => error.message())?
+    selected = store_result(snapshot(reports))?
+    stored = store_result(get(selected, f"incan.engine.proofs\t{run}"))?
     match stored:
         Some(encoded) =>
             assert encoded[:4] == b"CRMB"
             other_run = "11111111111111111111111111111111"
-            _ = commit(put(begin(selected), f"incan.engine.proofs\t{other_run}", encoded)).map_err((error) => error.message())?
+            _ = store_result(commit(put(begin(selected), f"incan.engine.proofs\t{other_run}", encoded)))?
             assert read_report(reports, other_run).is_err()
         None => return Err("the requested engine proof was not retained")
     old_run = "22222222222222222222222222222222"
     legacy = "{\"schema\":\"incan.engine.proofs/3\"}"
-    prior = snapshot(reports).map_err((error) => error.message())?
-    _ = commit(put(begin(prior), f"incan.engine.proofs\t{old_run}", legacy.encode("utf-8"))).map_err((error) => error.message())?
+    prior = store_result(snapshot(reports))?
+    _ = store_result(commit(put(begin(prior), f"incan.engine.proofs\t{old_run}", legacy.encode("utf-8"))))?
     assert read_report(reports, old_run)? == legacy
-    proof = parse(read_report(reports, run)?).map_err((error) => error.message())?
-    expected_frames = parse("""[{"key":"read-key","revision":"rev","reads":2,"frame_bytes":57,"value_bytes":21}]""").map_err((error) => error.message())?
-    expected_demands = parse("""[{"role":"signature","store":"store","generation":7,"manifest":"manifest","view":"view","key":"demand-key"}]""").map_err((error) => error.message())?
-    expected_refusals = parse("""{"changed-signature":3}""").map_err((error) => error.message())?
-    assert proof.require("store_reads").map_err((error) => error.message())?.equals(expected_frames)
-    assert proof.require("graph_demands").map_err((error) => error.message())?.equals(expected_demands)
+    proof = parse_json(read_report(reports, run)?)?
+    expected_frames = parse_json(
+        """[{"key":"read-key","revision":"rev","reads":2,"frame_bytes":57,"value_bytes":21}]""",
+    )?
+    expected_demands = parse_json(
+        """[{"role":"signature","store":"store","generation":7,"manifest":"manifest","view":"view","key":"demand-key"}]""",
+    )?
+    expected_refusals = parse_json("""{"changed-signature":3}""")?
+    assert json_result(proof.require("store_reads"))?.equals(expected_frames)
+    assert json_result(proof.require("graph_demands"))?.equals(expected_demands)
     paged_run = "10000000000000000000000000000000"
     mut many: list[FrameRead] = []
     for ordinal in range(PAGE_ROWS + 2):
         many.append(FrameRead(key=f"key-{ordinal}", revision="rev", reads=1, frame_bytes=21, value_bytes=8))
     _ = retain_report(reports, paged_run, counters, ProgramOutcome(code=0, frame_reads=many, graph_demands=[demand]))?
-    rendered = parse(read_report(reports, paged_run)?).map_err((error) => error.message())?
-    rows = rendered.require("store_reads").map_err((error) => error.message())?.expect_array().map_err((error) => error.message())?
+    rendered = parse_json(read_report(reports, paged_run)?)?
+    rows = required_items(rendered, "store_reads")?
     assert len(rows) == PAGE_ROWS + 2
     for ordinal in range(len(rows)):
-        assert rows[ordinal].require("key").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())? == f"key-{ordinal}"
-    assert rendered.require("graph_demands").map_err((error) => error.message())?.equals(expected_demands)
-    retained = snapshot(reports).map_err((error) => error.message())?
-    content = keys_with_prefix(retained, "incan.engine.proof-page/1\t").map_err((error) => error.message())?
+        assert required_text(rows[ordinal], "key")? == f"key-{ordinal}"
+    assert json_result(rendered.require("graph_demands"))?.equals(expected_demands)
+    retained = store_result(snapshot(reports))?
+    content = store_result(keys_with_prefix(retained, "incan.engine.proof-page/1\t"))?
     assert len(content) == 3
     verify_retained_lowering_pages(reports, counters, demand, content)?
     verify_damaged_proof_page(reports, paged_run, content[0])?
-    assert proof.require("artifact_refusals").map_err((error) => error.message())?.equals(expected_refusals)
-    assert proof.require("frozen_stats").map_err((error) => error.message())?.expect_int().map_err(
-        (error) => error.message(),
-    )? == 1
+    assert json_result(proof.require("artifact_refusals"))?.equals(expected_refusals)
+    assert required_int(proof, "frozen_stats")? == 1
     return Ok(None)
 
 
@@ -280,20 +285,20 @@ def verify_retained_lowering_pages(
     functions = ordinary + [helper]
     work = LoweringWork(trace_request="request", body_roots=bodies, functions=functions)
     _ = retain_report(reports, run, counters, ProgramOutcome(code=0, graph_demands=[demand], lowering_work=Some(work)))?
-    selected = snapshot(reports).map_err((error) => error.message())?
-    historical = parse(read_report(reports, run)?).map_err((error) => error.message())?
+    selected = store_result(snapshot(reports))?
+    historical = parse_json(read_report(reports, run)?)?
     assert historical.get("lowering_work").is_none()
     live = ProofSelection(view=selected.view, snapshot=selected.digest)
-    rendered = parse(read_report(reports, run, Some(live))?).map_err((error) => error.message())?
-    lowering = rendered.require("lowering_work").map_err((error) => error.message())?
-    rows = lowering.require("body_roots").map_err((error) => error.message())?.expect_array().map_err((error) => error.message())?
-    observed = lowering.require("functions").map_err((error) => error.message())?.expect_array().map_err((error) => error.message())?
+    rendered = parse_json(read_report(reports, run, Some(live))?)?
+    lowering = json_result(rendered.require("lowering_work"))?
+    rows = required_items(lowering, "body_roots")?
+    observed = required_items(lowering, "functions")?
     assert len(rows) == PAGE_ROWS + 2 and len(observed) == PAGE_ROWS + 3
-    assert lowering.require("snapshot").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())? == selected.digest
-    assert rows[PAGE_ROWS + 1].require("root").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())? == f"root-{PAGE_ROWS + 1}"
-    assert rows[PAGE_ROWS + 1].require("authority").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())? == "compiler-published"
-    assert observed[PAGE_ROWS].require("key").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())? == f"plan-{PAGE_ROWS}"
-    keys = keys_with_prefix(selected, "incan.engine.proof-page/1\t").map_err((error) => error.message())?
+    assert required_text(lowering, "snapshot")? == selected.digest
+    assert required_text(rows[PAGE_ROWS + 1], "root")? == f"root-{PAGE_ROWS + 1}"
+    assert required_text(rows[PAGE_ROWS + 1], "authority")? == "compiler-published"
+    assert required_text(observed[PAGE_ROWS], "key")? == f"plan-{PAGE_ROWS}"
+    keys = store_result(keys_with_prefix(selected, "incan.engine.proof-page/1\t"))?
     content = [key for key in keys if key not in earlier]
     assert len(content) == 3
     return verify_damaged_proof_page(reports, run, content[0])
@@ -301,8 +306,8 @@ def verify_retained_lowering_pages(
 
 def verify_damaged_proof_page(reports: Path, run: str, key: str) -> Result[None, str]:
     """An authentic manifest must refuse content that changed at its retained digest."""
-    retained = snapshot(reports).map_err((error) => error.message())?
-    _ = commit(put(begin(retained), key, b"changed")).map_err((error) => error.message())?
+    retained = store_result(snapshot(reports))?
+    _ = store_result(commit(put(begin(retained), key, b"changed")))?
     match read_report(reports, run):
         Ok(_corrupt) => return Err("engine report accepted changed page content")
         Err(reason) => assert reason.contains("differs from its root")
@@ -355,7 +360,7 @@ def relinking(path: Path) -> Result[bytes, str]:
     Read a file; reading a `helper.incn` adds a hard link to it and removes it again, as a concurrent move does. That
     changes the file's status change time and nothing else.
     """
-    content = path.read_bytes().map_err((error) => error.message())?
+    content = read_bytes(path)?
     if path.name() == "helper.incn":
         link = path.parent().joinpath("helper.moving")
         hard_link(path.0, link.0).map_err((error) => str(error))?
@@ -368,7 +373,7 @@ def disturbing(path: Path, always: bool) -> Result[bytes, str]:
     Read a file; reading a `helper.incn` appends to it afterwards, as a concurrent editor would: every time, or once
     (recorded beside the project, which no `run` reaches).
     """
-    content = path.read_bytes().map_err((error) => error.message())?
+    content = read_bytes(path)?
     marker = path.parent().parent().parent().joinpath("disturbed")
     if path.name() == "helper.incn" and (always or not marker.exists()):
         write(marker, "disturbed")?
@@ -538,7 +543,7 @@ pub def test_build_captures_the_package_membership_without_its_fixtures() -> Res
     write(provider.joinpath("library/lib.incn"), "pub def value() -> int:\n    return 1\n")?
     write(provider.joinpath("native/src/lib.rs"), "pub fn native_value() -> i64 {\n    1\n}\n")?
     write(provider.joinpath("tests/fixture.incn"), "def test_fixture() -> None:\n    pass\n")?
-    canonical_provider = provider.resolve().map_err((error) => error.message())?
+    canonical_provider = io_result(provider.resolve())?
     make_directory(app.joinpath("src/.cache"))?
     write(app.joinpath("src/.cache/stale.incn"), "")?
     request = CaptureRequest(roots=[app.0], selection=InputSelection(command="build", profile="release"))

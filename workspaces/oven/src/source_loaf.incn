@@ -5,10 +5,13 @@ from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
 from std.io import BytesIO, Endian, IoError, _BytesIO
+from pub::incan_platform.path_components import names_no_entry
 from files import make_directory
 from intake import read_project
 from lock_format import OvenLock, lock_text, published_lock, read_lock, read_lock_text
 from publication import publish_binary
+from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 const ARCHIVE_MAGIC: bytes = b"incan.source-loaf/1\x00"
 const MANIFEST: str = "loaf.toml"
@@ -40,7 +43,7 @@ pub def create_source_loaf(
     3. Encode and atomically publish canonical archive bytes, then return their checked view.
     """
     # 1. Read only canonical selected files that remain inside the project.
-    local = read_project(project).map_err((error) => error.message())?
+    local = intake_result(read_project(project))?
     mut contents: Dict[str, bytes] = {}
     for relative in selected:
         validate_member(relative)?
@@ -92,7 +95,7 @@ def validate_member(relative: str) -> Result[None, str]:
     if relative == "" or relative.startswith("/") or "\\" in relative:
         return Err(f"invalid source-Loaf member `{relative}`")
     for part in relative.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err(f"invalid source-Loaf member `{relative}`")
     return Ok(None)
 
@@ -100,7 +103,7 @@ def validate_member(relative: str) -> Result[None, str]:
 def archive_bytes(contents: Dict[str, bytes]) -> Result[bytes, str]:
     """Encode members in canonical name order with checked lengths and no filesystem metadata."""
     buffer = BytesIO(b"")
-    buffer.write_bytes(ARCHIVE_MAGIC).map_err((error) => error.message())?
+    io_result(buffer.write_bytes(ARCHIVE_MAGIC))?
     put_number(buffer, len(contents))?
     for name in sorted([name for name in contents.keys()]):
         put_bytes(buffer, name.encode("utf-8"))?
@@ -144,7 +147,7 @@ def decode_archive(archive: bytes, digest: str, provenance: str) -> Result[Sourc
 def put_bytes(buffer: _BytesIO, data: bytes) -> Result[None, str]:
     """Write one length-prefixed archive field."""
     put_number(buffer, len(data))?
-    buffer.write_bytes(data).map_err((error) => error.message())?
+    io_result(buffer.write_bytes(data))?
     return Ok(None)
 
 
@@ -154,7 +157,7 @@ def put_number(buffer: _BytesIO, value: int) -> Result[None, str]:
     match converted:
         None => return Err("source-Loaf field is too large")
         Some(number) =>
-            buffer.write(number, Endian.Little).map_err((error) => error.message())?
+            io_result(buffer.write(number, Endian.Little))?
             return Ok(None)
 
 

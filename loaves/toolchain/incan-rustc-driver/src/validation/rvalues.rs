@@ -1,6 +1,11 @@
 //! Rvalue result validation, closure constructors, arrays, and binary and shift results.
 
-use super::*;
+use super::{
+    BinaryOp, Callee, CalleeKind, Constant, Function, Leaf, Numeric, Operand, OperandKind, Place, Plan, PlanError,
+    PlanType, Projection, RvalueKind, Scalar, TerminatorKind, UnaryOp, Unwind, enum_declaration, hashable_enum,
+    hashed_model_layout, integer, invalid, local, model, operand, place, range_field_types, require, scalar,
+    scalar_referent, shared_reference, signature, sized_integer, sized_numeric, validate_frozen_values,
+};
 
 /// Validate scalar and aggregate rvalues against their exact destination layout.
 pub(super) fn rvalue(

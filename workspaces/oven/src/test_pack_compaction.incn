@@ -5,9 +5,10 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from pub::incan_platform.store import begin, commit, get, put
-from pub::incan_platform.store.index import read_page
+from pub::incan_platform.store.index import REFERENCE_DIGEST_PART, REFERENCE_LENGTH_PART, REFERENCE_PACK_PART, read_page
 from scratch import scratch_directory
 from store_path_conversion import collect_layouts, snapshot, store_path
+from pub::incan_platform.error_text import io_result, store_result
 
 const KEYS: int = 2048
 const EDITS: int = 24
@@ -38,7 +39,7 @@ pub def test_collection_keeps_no_mostly_dead_index_pack() -> Result[None, str]:
     expected = aged_store(root)?
     before = pack_report(root)?
     assert before.mostly_dead > 1, "the aged store has no mostly-dead packs"
-    collect_layouts(root).map_err((error) => error.message())?
+    store_result(collect_layouts(root))?
     after = pack_report(root)?
     assert after.mostly_dead == 0, f"collection kept {after.mostly_dead} mostly-dead packs of {after.packs}"
     assert after.size <= 2 * after.live, f"collection kept {after.size} pack bytes for {after.live} live page bytes"
@@ -83,7 +84,7 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
     for boundary in boundaries:
         root = scratch.path().joinpath(boundary)
         expected = aged_store(root)?
-        old = snapshot(root).map_err((error) => error.message())?.generation
+        old = store_result(snapshot(root))?.generation
         mut command = proof_command("test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index")?
         command.env("INCAN_STORE_PROOF_CHILD", "repack").env("INCAN_STORE_PROOF_ROOT", root.0)
         command.env("INCAN_STORE_CRASH_AFTER", boundary)
@@ -93,10 +94,10 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
             stopped.append(boundary)
         else:
             assert status.success(), f"collection failed with boundary {boundary} requested"
-        reopened = snapshot(root).map_err((error) => error.message())?.generation
+        reopened = store_result(snapshot(root))?.generation
         assert reopened == old or reopened == old + 1, f"boundary {boundary} left generation {reopened} after {old}"
         verify_contents(root, expected)?
-        collect_layouts(root).map_err((error) => error.message())?
+        store_result(collect_layouts(root))?
         assert pack_report(root)?.mostly_dead == 0, f"after boundary {boundary} collection kept a mostly-dead pack"
         verify_contents(root, expected)?
     # A compaction writes no record frames and takes no execution pin, so it passes every other boundary.
@@ -109,7 +110,7 @@ pub def test_a_pack_compaction_stopped_at_any_boundary_leaves_one_complete_index
 
 def repack_child() -> Result[None, str]:
     """Collect the store the parent aged; the requested publication boundary terminates the process."""
-    collect_layouts(Path(get_or("INCAN_STORE_PROOF_ROOT", ""))).map_err((error) => error.message())?
+    store_result(collect_layouts(Path(get_or("INCAN_STORE_PROOF_ROOT", ""))))?
     return Ok(None)
 
 
@@ -128,20 +129,20 @@ def aged_store(root: Path) -> Result[Dict[str, str], str]:
     leaf of the 35 pages its pack holds. Returns every key's value.
     """
     mut expected: Dict[str, str] = {}
-    mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    mut transaction = begin(store_result(snapshot(root))?)
     for item in range(KEYS):
         expected[key_name(item)] = "initial"
         transaction = put(transaction, key_name(item), b"initial")
-    commit(transaction).map_err((error) => error.message())?
+    store_result(commit(transaction))?
     for edit in range(EDITS):
-        mut changed = begin(snapshot(root).map_err((error) => error.message())?)
+        mut changed = begin(store_result(snapshot(root))?)
         mut items = [32 * edit]
         for leaf in range(32, 64):
             items.append(32 * leaf + edit % 32)
         for item in items:
             expected[key_name(item)] = f"edit {edit}"
             changed = put(changed, key_name(item), f"edit {edit}".encode("utf-8"))
-        commit(changed).map_err((error) => error.message())?
+        store_result(commit(changed))?
     return Ok(expected)
 
 
@@ -152,9 +153,9 @@ def key_name(item: int) -> str:
 
 def verify_contents(root: Path, expected: Dict[str, str]) -> Result[None, str]:
     """Every key reads its expected value in the store's current generation."""
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     for key in sorted([name for name in expected.keys()]):
-        match get(latest, key).map_err((error) => error.message())?:
+        match store_result(get(latest, key))?:
             Some(value) =>
                 assert value == expected[key].encode("utf-8"), f"{key} reads another value"
             None => return Err(f"{key} is missing")
@@ -163,7 +164,7 @@ def verify_contents(root: Path, expected: Dict[str, str]) -> Result[None, str]:
 
 def pack_report(root: Path) -> Result[PackReport, str]:
     """Every pack in the index directory, with the bytes of the pages the current views reach in each."""
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     mut live: Dict[str, int] = {}
     mut leaves: list[str] = []
     mut seen: set[str] = set()
@@ -176,19 +177,21 @@ def pack_report(root: Path) -> Result[PackReport, str]:
             continue
         seen.add(reference)
         parts = reference.split(":")
-        live[parts[0]] = live.get(parts[0]).unwrap_or(0) + int(parts[2])
+        live[parts[REFERENCE_PACK_PART]] = (
+            live.get(parts[REFERENCE_PACK_PART]).unwrap_or(0) + int(parts[REFERENCE_LENGTH_PART])
+        )
         page = read_page(store_path(root), reference).map_err((error) => error.detail)?
         if page.level == 0:
-            leaves.append(parts[3])
+            leaves.append(parts[REFERENCE_DIGEST_PART])
         if page.level > 0:
             for entry in page.entries:
                 pending.append(entry.child)
     mut report = PackReport(leaves=sorted(leaves))
-    for path in root.joinpath("indexes").iterdir().map_err((error) => error.message())?:
+    for path in io_result(root.joinpath("indexes").iterdir())?:
         name = path.name()
         if not name.endswith(".pack"):
             continue
-        size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+        size = io_result(io_result(path.stat())?.size())?
         used = live.get(name[:len(name) - 5]).unwrap_or(0)
         report.packs += 1
         report.size += size

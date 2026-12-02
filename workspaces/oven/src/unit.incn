@@ -20,7 +20,10 @@ from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
+from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 pub const UNIT_DESCRIPTION_SCHEMA: str = "incan.unit/1"
 
@@ -140,13 +143,19 @@ pub model UnitDescription:
     # Preparation retains the selected compiler generation; it is never serialized as a compiler input field.
     pub selected_toolchain: Option[Toolchain] = None
 
+    pub def publication_profile(self) -> Option[str]:
+        """The output contract an ordinary library publishes, or `None` where the stored field is empty."""
+        if self.library_publication == "":
+            return None
+        return Some(self.library_publication)
+
     pub def source_text(self, path: Path) -> Result[str, str]:
         """Read an already captured source from its request, or open a source that has no captured reading."""
         if let Some(readings) = self.source_readings:
             captured = readings.as_ref()
             if path.0 in captured:
                 return Ok(captured[path.0].text)
-        return path.read_text("utf-8", "strict").map_err((error) => error.message())
+        return io_result(path.read_text("utf-8", "strict"))
 
     pub def to_json(self) -> JsonValue:
         """The description as the compiler reads it; only a unit that declares access names `toolchain_access`."""
@@ -282,8 +291,8 @@ pub def manifest_candidates(source: Path) -> list[Path]:
         parent = directory.parent()
         if parent.0 == directory.0:
             return candidates
-        if parent.0 in ["", "."]:
-            if directory.0 not in ["", "."] and not directory.0.startswith("/"):
+        if names_current_directory(parent.0):
+            if not names_current_directory(directory.0) and not directory.0.startswith("/"):
                 candidates.append(Path("./loaf.toml"))
             return candidates
         directory = parent
@@ -361,7 +370,7 @@ def described(
     match discovered_project(entry)?:
         None => return Ok(single_file_unit(entry, profile, standard_loaves("", profile, reader, selected_standard)?))
         Some(found) =>
-            graph = intake(found, reader, purpose).map_err((error) => error.message())?
+            graph = intake_result(intake(found, reader, purpose))?
             root = found.resolve().map_err((error) => f"{found.0}: {error.message()}")?
             active = resolve_features(graph, root.0, request, reader, selected_toolchain, selected_facets, purpose)?
             projects = projects_by_root(graph.projects)
@@ -384,7 +393,7 @@ pub def with_c_abi_target(unit: UnitDescription, triple: str) -> Result[UnitDesc
     match discovered_project(Path(unit.source))?:
         None => return Err(f"`--interop-target {triple}` selects a target a project declares; {unit.source} has none")
         Some(found) =>
-            graph = intake(found, unit.manifests).map_err((error) => error.message())?
+            graph = intake_result(intake(found, unit.manifests))?
             for project in graph.projects:
                 if project.root == unit.project_root:
                     mut target = select_interop_target(project.intent.name, project.intent.c_targets, triple)?

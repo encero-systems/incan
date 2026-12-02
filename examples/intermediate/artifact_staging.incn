@@ -84,6 +84,7 @@ def write_failed(error: IoError) -> StageError:
 
 
 def main() -> None:
+    """Stage a sample log artifact and report its identifier and storage sizes."""
     payload = b"build log line one\nbuild log line two\nbuild log line two\nbuild log line two\n"
 
     match stage(payload):

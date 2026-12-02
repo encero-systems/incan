@@ -6,6 +6,7 @@ use incan_mir_plan_native::{GenericLoan, PlanType};
 use incan_semantics_core::body_ir::Body;
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
+use crate::plan_indices::plan_index;
 use crate::type_parameters::source_nominal_owner;
 
 /// 1. Retain parameter occurrences. 2. Retain result occurrences under the same source type identities.
@@ -19,10 +20,16 @@ pub fn generic_loans(body: &Body, arguments: &[PlanType]) -> Vec<GenericLoan> {
     };
     // 1. A source type parameter keeps its identity at every structural occurrence in an input.
     for (slot, parameter) in body.params.iter().enumerate() {
-        type_generic_loans(&parameter.ty, &scope, slot as i64, &[], &mut loans);
+        type_generic_loans(&parameter.ty, &scope, plan_index(slot), &[], &mut loans);
     }
     // 2. Return occurrences carry exactly the same identity, including loans hidden inside native values.
-    type_generic_loans(&body.return_type, &scope, body.params.len() as i64, &[], &mut loans);
+    type_generic_loans(
+        &body.return_type,
+        &scope,
+        plan_index(body.params.len()),
+        &[],
+        &mut loans,
+    );
     loans
 }
 
@@ -41,7 +48,7 @@ fn type_generic_loans(ty: &IncanType, scope: &LoanScope<'_>, slot: i64, path: &[
                 loans.push(GenericLoan {
                     slot,
                     path: path.to_vec(),
-                    parameter: index as i64,
+                    parameter: plan_index(index),
                     ty: scope.arguments[index].clone(),
                 });
             }
@@ -72,7 +79,7 @@ fn element_generic_loans(
 ) {
     for (index, element) in elements.iter().enumerate() {
         let mut nested = path.to_vec();
-        nested.push(index as i64);
+        nested.push(plan_index(index));
         type_generic_loans(element, scope, slot, &nested, loans);
     }
 }

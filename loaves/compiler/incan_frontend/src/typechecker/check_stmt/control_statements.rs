@@ -1,6 +1,12 @@
 //! Control-flow, loop, assertion and surface statements, and iterator element types.
 
-use super::*;
+use super::{
+    AssertIsPattern, AssertIsPatternKind, AssertKind, AssertStmt, BranchRefinement, CollectionTypeId, Condition,
+    ConstructorId, Expr, ForStmt, IfStmt, LoopContextKind, LoopStmt, Pattern, PatternArg, ResolvedType, ScopeKind,
+    Span, Spanned, Statement, SurfaceStmt, SurfaceStmtPayload, SurfaceStmtTypeCheck, Symbol, SymbolKind, TraitId,
+    TupleShape, Type, TypeChecker, UnsafeStmt, VariableInfo, WhileStmt, builtin_traits, classify_tuple_shape,
+    collection_type_id, constructors, ensure_bool_condition, errors, keywords, runtime_errors,
+};
 
 impl TypeChecker {
     /// Check an acknowledgment body in its surrounding ordinary statement scope.

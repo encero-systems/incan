@@ -1,6 +1,9 @@
 //! Editor quick fixes for compiler-owned source-security diagnostics.
 
-use super::*;
+use super::{
+    CodeAction, CodeActionKind, CodeActionOrCommand, Diagnostic, HashMap, NumberOrString, TextEdit, Url, WorkspaceEdit,
+    position_to_offset,
+};
 
 /// Build the deterministic replacement and removal actions for each exact raw bidirectional-control diagnostic.
 pub(super) fn source_security_code_actions(

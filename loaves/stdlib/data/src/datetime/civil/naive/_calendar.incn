@@ -55,6 +55,7 @@ pub def days_in_month(year: int, month: int) -> int:
 
 
 pub def _min_int(left: int, right: int) -> int:
+    """Choose the lower integer when clamping a day to the end of its destination month."""
     if left < right:
         return left
     return right

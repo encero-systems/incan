@@ -4,6 +4,8 @@ from rust::std::fs import File, OpenOptions
 from std.fs import Path
 from std.json import JsonValue, parse
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.error_text import io_result
+from error_text import json_result
 from jec import begin, record, text_size
 from frozen_inputs import read as frozen_document
 
@@ -17,6 +19,11 @@ pub def read(path: Path) -> Result[str, str]:
             Ok(content) => record(Operation.FileRead, path.0, clock, text_size(content, clock))
             Err(_) => record(Operation.FileRead, path.0, clock)
     return result
+
+
+pub def read_bytes(path: Path) -> Result[bytes, str]:
+    """A file's bytes; a failure is the filesystem's own message, without the `cannot` that `read` adds."""
+    return io_result(path.read_bytes())
 
 
 pub def write(path: Path, text: str) -> Result[None, str]:
@@ -61,10 +68,10 @@ pub def read_json(path: Path) -> Result[JsonValue, str]:
 
 
 pub def parse_json(text: str) -> Result[JsonValue, str]:
-    """A JSON document from text."""
-    return parse(text).map_err((error) => error.message())
+    """A JSON document from text; a failure is the JSON library's message."""
+    return json_result(parse(text))
 
 
 pub def json_text(document: JsonValue) -> Result[str, str]:
-    """A JSON document as compact text."""
-    return document.to_json().map_err((error) => error.message())
+    """A JSON document as compact text; a failure is the JSON library's message."""
+    return json_result(document.to_json())

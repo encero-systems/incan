@@ -42,6 +42,7 @@ impl PlanRecordProducts {
         self.selection
             .map(|digest| PlanModuleSelection::read(&self.root, digest))
             .transpose()
+            .map_err(String::from)
     }
 }
 
@@ -245,7 +246,10 @@ fn encode_handoff<W: Write>(handoff: &RustcHandoff, writer: W) -> Result<W, Box<
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BTreeMap, CompactAdmissionPin, DriverIdentity, Path, PathBuf, Plan, PlanRecordProducts,
+        PreparedLoafPublication, RustcHandoff, ToolchainAccess, UnitKind, write, write_with_proof,
+    };
     use incan_mir_plan_native::{
         ADMITTED_MODULE_NOTE, NativeInterface, PLAN_MODULE_SELECTION_PAGE, POSITIONED_MODULE_PAGE,
         WholeModuleAdmission, compact_admission_pin, decode_lowering_event, decode_plan_function_record,

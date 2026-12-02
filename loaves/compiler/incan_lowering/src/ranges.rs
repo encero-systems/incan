@@ -5,6 +5,7 @@ use incan_semantics_core::body_ir::{AggregateKind, LocalOrigin, PlaceElem};
 use incan_semantics_core::{IncanPrimitiveType, IncanType};
 
 use crate::frame::literal;
+use crate::plan_indices::plan_index;
 
 /// Admit an integer range only in a source binding or temporary, never at a signature or capture boundary.
 pub fn range_value_local(ty: &IncanType, origin: &LocalOrigin) -> bool {
@@ -42,7 +43,10 @@ pub fn range_field(projection: &PlaceElem) -> Result<FieldProjection, String> {
     }
     for (slot, field) in AggregateKind::RANGE_FIELDS.iter().enumerate() {
         if field == name {
-            return Ok(FieldProjection::new(slot as i64, range_field_types()[slot].clone()));
+            return Ok(FieldProjection::new(
+                plan_index(slot),
+                range_field_types()[slot].clone(),
+            ));
         }
     }
     Err("invalid Body IR range field".into())

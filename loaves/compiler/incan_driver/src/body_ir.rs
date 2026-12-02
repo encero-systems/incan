@@ -2,7 +2,7 @@
 
 use crate::session::{CompilationAnalysis, CompilationSession};
 use crate::unit::UnitKind;
-use incan_frontend::body_ir::{ContextModules, DependencyCallTargets, ProviderOperationCatalog};
+use incan_frontend::body_ir::{ContextModules, DependencyCallTargets, ProviderCatalogError, ProviderOperationCatalog};
 use incan_frontend::loaf_index::LoafIndex;
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::typechecker::TypeCheckInfo;
@@ -19,6 +19,49 @@ use std::thread;
 /// workers bound those temporary graphs and stacks conservatively inside the 6 GiB lowering reservation while still
 /// using independent cores.
 const MAX_BODY_IR_WORKERS: usize = 4;
+
+/// Why authored modules cannot be lowered to Body IR, or the dependency declarations they reach cannot be selected or
+/// loaded.
+#[derive(Debug, thiserror::Error)]
+pub enum BodyIrError {
+    /// The compilation's Loaves do not publish a consistent provider operation catalog.
+    #[error(transparent)]
+    ProviderCatalog(#[from] ProviderCatalogError),
+    /// The compilation analysis holds no checked type information for a collected module.
+    #[error("module analysis is missing")]
+    MissingAnalysis,
+    /// The source components still form a cycle after import cycles were grouped.
+    #[error("Body IR source component graph remains cyclic after import-cycle grouping")]
+    CyclicComponents,
+    /// A component reads a source module it imports before that module was lowered.
+    #[error("Body IR source dependency is incomplete")]
+    IncompleteDependency,
+    /// Lowering the components produced one module twice.
+    #[error("Body IR source component produced a module twice")]
+    DuplicateModule,
+    /// Lowering the components left a module out.
+    #[error("Body IR source component omitted a module")]
+    OmittedModule,
+    /// A Body IR worker thread cannot be started.
+    #[error("cannot start Body IR worker: {0}")]
+    Worker(std::io::Error),
+    /// The free-function input baseline that `INCAN_BODY_IR_FREE_BASELINE` selects refused a module's inputs.
+    #[error("Body IR free-function input baseline: {0}")]
+    FreeFunctionBaseline(String),
+    /// A restored namespace supplied a package root that is not a dependency of the unit.
+    #[error("restored namespace supplied a non-dependency package root")]
+    NonDependencyRoot,
+    /// The dependency Loaves cannot supply a requested declaration's executable module.
+    #[error("unsupported Body IR Loaf declaration: {0}")]
+    LoafDeclaration(#[source] incan_frontend::executable_resolution::ExecutableResolutionError),
+}
+
+impl From<BodyIrError> for String {
+    /// Render a Body IR failure as the message a String-reporting driver stage carries.
+    fn from(error: BodyIrError) -> Self {
+        error.to_string()
+    }
+}
 
 /// One strongly connected source component and the completed source modules it imports.
 struct AuthoredComponent<'graph> {
@@ -37,7 +80,7 @@ pub fn lower_authored_modules(
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
-) -> Result<(), String> {
+) -> Result<(), BodyIrError> {
     let namespaces = modules
         .iter()
         .map(|module| analysis.namespace_body_by_path.get(&module.file_path).cloned())
@@ -52,7 +95,7 @@ pub fn lower_compilation_modules(
     analysis: &mut CompilationAnalysis,
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
-) -> Result<BTreeSet<std::path::PathBuf>, String> {
+) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
     let retained = std::mem::take(&mut analysis.namespace_body_by_path);
     let namespaces = modules
         .iter()
@@ -72,7 +115,7 @@ fn lower_with_namespaces(
     session: &CompilationSession,
     bodies: &mut Vec<BodyIrModule>,
     mut namespace_bodies: Vec<Option<Arc<BodyIrModule>>>,
-) -> Result<BTreeSet<std::path::PathBuf>, String> {
+) -> Result<BTreeSet<std::path::PathBuf>, BodyIrError> {
     let authored_start = bodies.len();
     let dependency_calls = DependencyCallTargets::new(bodies);
     let restored = namespace_bodies.iter().map(Option::is_some).collect::<Vec<_>>();
@@ -86,7 +129,7 @@ fn lower_with_namespaces(
         .map(|module| {
             analysis
                 .type_info_for_path(&module.file_path)
-                .ok_or("module analysis is missing")
+                .ok_or(BodyIrError::MissingAnalysis)
         })
         .collect::<Result<Vec<_>, _>>()?;
     let components = authored_components(imports, cycle_peers);
@@ -123,13 +166,13 @@ fn lower_with_namespaces(
                 incan_semantics_core::body_ir::share_equal_identity_maps(&mut module.bodies);
             }
             if authored[index].replace(module).is_some() {
-                return Err("Body IR source component produced a module twice".to_string());
+                return Err(BodyIrError::DuplicateModule);
             }
         }
     }
     let lowered = authored
         .into_iter()
-        .map(|module| module.ok_or("Body IR source component omitted a module"))
+        .map(|module| module.ok_or(BodyIrError::OmittedModule))
         .collect::<Result<Vec<_>, _>>()?;
     drop(dependency_calls);
     bodies.extend(lowered);
@@ -185,7 +228,7 @@ fn authored_components<'graph>(
 ///
 /// Parsed module order is an output-order contract, not a topological-order contract. Standard packages can collect a
 /// consumer before its imported provider, so readiness is derived from the component graph itself.
-fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) -> Result<Vec<Vec<usize>>, String> {
+fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) -> Result<Vec<Vec<usize>>, BodyIrError> {
     let mut component_by_module = vec![usize::MAX; module_count];
     for (component_index, component) in components.iter().enumerate() {
         for &member in &component.members {
@@ -212,7 +255,7 @@ fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) ->
             .map(|(index, _)| index)
             .collect::<Vec<_>>();
         if ready.is_empty() {
-            return Err("Body IR source component graph remains cyclic after import-cycle grouping".to_string());
+            return Err(BodyIrError::CyclicComponents);
         }
         for &index in &ready {
             complete[index] = true;
@@ -224,7 +267,7 @@ fn component_waves(components: &[AuthoredComponent<'_>], module_count: usize) ->
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{AuthoredComponent, BodyIrError, BodyIrModule, Cow, component_waves, imported_modules};
 
     #[test]
     fn component_waves_do_not_require_dependencies_to_precede_consumers() -> Result<(), String> {
@@ -261,6 +304,29 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Components that still depend on each other, and a component whose import was not lowered, are refused by kind
+    /// with the text the driver reports.
+    #[test]
+    fn unready_components_are_refused_by_kind() {
+        let cyclic = vec![
+            AuthoredComponent {
+                members: vec![0],
+                dependencies: Cow::Borrowed(&[1]),
+            },
+            AuthoredComponent {
+                members: vec![1],
+                dependencies: Cow::Borrowed(&[0]),
+            },
+        ];
+        let waves = component_waves(&cyclic, 2);
+        assert!(waves.is_err_and(|error| {
+            matches!(error, BodyIrError::CyclicComponents)
+                && error.to_string() == "Body IR source component graph remains cyclic after import-cycle grouping"
+        }));
+        let imported = imported_modules(&cyclic[0], &[None, None]);
+        assert!(imported.is_err_and(|error| matches!(error, BodyIrError::IncompleteDependency)));
+    }
 }
 
 /// An authored module and whether a retained body's imported call locations changed for this activation.
@@ -288,7 +354,7 @@ fn lower_component_wave(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
-) -> Result<Vec<LoweredSource>, String> {
+) -> Result<Vec<LoweredSource>, BodyIrError> {
     let available = thread::available_parallelism()
         .map(std::num::NonZeroUsize::get)
         .unwrap_or(1);
@@ -312,7 +378,7 @@ fn lower_component_wave(
             let handle = thread::Builder::new()
                 .name(format!("incan-body-ir-{}", batch[0]))
                 .stack_size(incan_frontend::compiler_stack::compiler_stack_bytes())
-                .spawn_scoped(scope, move || -> Result<Vec<LoweredSource>, String> {
+                .spawn_scoped(scope, move || -> Result<Vec<LoweredSource>, BodyIrError> {
                     let mut result = Vec::new();
                     for (component, retained) in jobs {
                         result.extend(lower_component(
@@ -331,7 +397,7 @@ fn lower_component_wave(
                     }
                     Ok(result)
                 })
-                .map_err(|error| format!("cannot start Body IR worker: {error}"))?;
+                .map_err(BodyIrError::Worker)?;
             handles.push(handle);
         }
         let mut lowered = Vec::new();
@@ -362,7 +428,7 @@ fn lower_component(
     registry_package: &str,
     library_package: Option<&str>,
     include_inline_tests: bool,
-) -> Result<Vec<LoweredSource>, String> {
+) -> Result<Vec<LoweredSource>, BodyIrError> {
     // The context is read in place: the dependency Loaves' modules, the imported source modules, this component's
     // completed members and, while a cycle member is lowered, the declarations of the peers that follow it.
     let imported = imported_modules(component, authored)?;
@@ -418,7 +484,7 @@ fn lower_component(
                     &context,
                     std::path::Path::new(&directory),
                 )
-                .map_err(|error| format!("Body IR free-function input baseline: {error}"))?;
+                .map_err(|error| BodyIrError::FreeFunctionBaseline(error.to_string()))?;
             }
             let _invocation = tracing::trace_span!(
                 target: "incan::invocation",
@@ -468,15 +534,11 @@ fn lower_component(
 fn imported_modules<'a>(
     component: &AuthoredComponent<'_>,
     authored: &'a [Option<BodyIrModule>],
-) -> Result<Vec<&'a BodyIrModule>, String> {
+) -> Result<Vec<&'a BodyIrModule>, BodyIrError> {
     component
         .dependencies
         .iter()
-        .map(|&dependency| {
-            authored[dependency]
-                .as_ref()
-                .ok_or_else(|| "Body IR source dependency is incomplete".to_string())
-        })
+        .map(|&dependency| authored[dependency].as_ref().ok_or(BodyIrError::IncompleteDependency))
         .collect()
 }
 
@@ -487,7 +549,7 @@ pub fn checked_modules(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     session: &CompilationSession,
-) -> Result<Vec<BodyIrModule>, String> {
+) -> Result<Vec<BodyIrModule>, BodyIrError> {
     let mut bodies = Vec::new();
     lower_authored_modules(modules, analysis, session, &mut bodies)?;
     Ok(bodies)
@@ -501,21 +563,21 @@ pub fn required_loaf_identities(
     modules: &[ParsedModule],
     analysis: &CompilationAnalysis,
     package_identity: &str,
-) -> Result<BTreeSet<CanonicalSymbolId>, String> {
+) -> Result<BTreeSet<CanonicalSymbolId>, BodyIrError> {
     let checked = modules
         .iter()
         .filter(|module| analysis.namespace_body_for_path(&module.file_path).is_none())
         .map(|module| {
             let info = analysis
                 .type_info_for_path(&module.file_path)
-                .ok_or("module analysis is missing")?;
-            Ok::<_, String>((module.path_segments.as_slice(), info))
+                .ok_or(BodyIrError::MissingAnalysis)?;
+            Ok::<_, BodyIrError>((module.path_segments.as_slice(), info))
         })
         .collect::<Result<Vec<_>, _>>()?;
     let mut requested = checked_package_roots(&checked, package_identity);
     for identity in &analysis.namespace_package_roots {
         if !matches!(&identity.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
-            return Err("restored namespace supplied a non-dependency package root".into());
+            return Err(BodyIrError::NonDependencyRoot);
         }
         requested.insert(identity.clone());
     }
@@ -604,12 +666,12 @@ pub fn load_loaf_modules(
     requested: &BTreeSet<CanonicalSymbolId>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
     layout_admissions: &incan_frontend::executable_resolution::LinkedLayoutAdmissions,
-) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, String> {
+) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, BodyIrError> {
     incan_frontend::executable_resolution::resolve_loaf_declarations_with_layouts(
         loaves,
         requested,
         checked_local,
         layout_admissions,
     )
-    .map_err(|error| format!("unsupported Body IR Loaf declaration: {error}"))
+    .map_err(BodyIrError::LoafDeclaration)
 }

@@ -9,9 +9,15 @@ from crumb_rows import ModelField, model_description, required_value
 from graph_crumb_fields import decode_graph_row, encode_graph_row, integer as signed, number, text
 from records import encode_record_key
 from executable_scope import complete_scope_digest, executable_scope_key
+from pub::incan_platform.error_text import store_result
 
 const ROW: bytes = b"reopen\x00"
 pub const REOPEN_SELECTION: str = "reopen-snapshot.crumb"
+# Where each field of a decoded snapshot descriptor sits: Crumb orders a record's fields by identity.
+const GENERATION_FIELD: int = 0
+const MANIFEST_FIELD: int = 1
+const ORIGIN_FIELD: int = 2
+const VIEW_FIELD: int = 3
 
 
 pub model ExecutableSnapshot:
@@ -49,13 +55,13 @@ pub def executable_snapshot_descriptor(snapshot: Borrowed[Snapshot], origin: Bor
 pub def reopen_executable_snapshot(bakery: Borrowed[str], encoded: Borrowed[bytes]) -> Result[ExecutableSnapshot, str]:
     """Open the named generation and view after admitting the trusted request descriptor."""
     fields = decode_graph_row(encoded, ROW, description(), 4)?
-    generation = number(fields[0].value)?
-    manifest = text(fields[1].value)?
-    origin = text(fields[2].value)?
-    view = text(fields[3].value)?
+    generation = number(fields[GENERATION_FIELD].value)?
+    manifest = text(fields[MANIFEST_FIELD].value)?
+    origin = text(fields[ORIGIN_FIELD].value)?
+    view = text(fields[VIEW_FIELD].value)?
     if generation < 1 or not complete_scope_digest(manifest) or origin == "" or view == "":
-        return Err("invalid pinned graph for reopened peers")
-    graph = read_manifest(disk_root(bakery), generation, manifest, view).map_err((error) => error.message())?
+        return Err(f"invalid pinned graph for reopened peers: generation {generation}, origin {origin}, view {view}")
+    graph = store_result(read_manifest(disk_root(bakery), generation, manifest, view))?
     return Ok(ExecutableSnapshot(graph=graph, origin=origin))
 
 
@@ -67,12 +73,12 @@ pub def select_executable_scope(selected: Borrowed[ExecutableSnapshot], module: 
     immutable value even after compaction relocates it. Otherwise open and authenticate the selected frame.
     """
     key = encode_record_key(executable_scope_key(selected.origin, module, digest)?)?
-    location = match locate_value(selected.graph, key).map_err((error) => error.message())?:
+    location = match store_result(locate_value(selected.graph, key))?:
         Some(found) => found
         None => return Err("selected executable scope is missing")
     if let Some(revision) = retained:
         if revision == location.digest:
             return Ok(ExecutableScopeSelection(revision=location.digest, value=None))
-    match read_frame(selected.graph.root, key, location).map_err((error) => error.message())?:
+    match store_result(read_frame(selected.graph.root, key, location))?:
         Lookup.Found(value) => return Ok(ExecutableScopeSelection(revision=location.digest, value=Some(value)))
         _ => return Err("selected executable scope is missing")

@@ -4,8 +4,11 @@ from rust::std::env import args
 from rust::std::process import exit
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
-from std.fs import Path
-from std.regex import Regex
+from std.fs import IoError, Path
+from std.regex import Regex, RegexError
+
+const COMMAND: str = "incan run workspaces/docs-site/utils/align_markdown_tables.incn --"
+const USAGE: str = "usage: " + COMMAND + " [-h] [--exclude EXCLUDE] paths [paths ...]"
 
 
 model Options:
@@ -33,7 +36,7 @@ def main() -> Result[None, str]:
     mut changed = 0
     for text in options.paths:
         for file in markdown_files(Path(text))?:
-            resolved = file.resolve().map_err((error) => error.message())?
+            resolved = file.resolve().map_err(filesystem_error)?
             if excluded(resolved.0, excludes):
                 continue
             if process_file(file)?:
@@ -45,13 +48,12 @@ def main() -> Result[None, str]:
 
 
 def command_options(arguments: list[str]) -> Options:
-    """Report argument errors using the original utility's usage text and exit status."""
+    """Print usage to stderr and exit with status 2 on a malformed option."""
     match parse_options(arguments):
         Ok(options) => return options
         Err(message) =>
             mut err = stderr()
-            usage = "usage: align_markdown_tables.py [-h] [--exclude EXCLUDE] paths [paths ...]"
-            text = f"{usage}\nalign_markdown_tables.py: error: {message}\n"
+            text = f"{USAGE}\nalign_markdown_tables: error: {message}\n"
             _ = err.write_all(RustString.from(text).into_bytes())
             exit(2)
 
@@ -73,7 +75,7 @@ def parse_options(arguments: list[str]) -> Result[Options, str]:
         elif not positional and argument.startswith("--exclude="):
             options.excludes.append(argument[len("--exclude="):])
         elif not positional and (argument == "--help" or argument == "-h"):
-            println("usage: align_markdown_tables.py [-h] [--exclude EXCLUDE] paths [paths ...]")
+            println(USAGE)
             println("")
             println("positional arguments:")
             println("  paths              Files/directories to process")
@@ -96,7 +98,7 @@ def markdown_files(path: Path) -> Result[list[Path], str]:
     """List Markdown files in walk order, or select a single existing Markdown file."""
     mut files: list[Path] = []
     if path.is_dir():
-        children = path.iterdir().map_err((error) => error.message())?
+        children = path.iterdir().map_err(filesystem_error)?
         for child in children:
             if child.is_file() and child.suffix().lower() == ".md":
                 files.append(child)
@@ -119,12 +121,12 @@ def excluded(path: str, prefixes: list[str]) -> bool:
 
 def exclusion_prefix(path: Path) -> Result[str, str]:
     """Resolve an existing ancestor and retain missing tail components, matching Python's non-strict resolve."""
-    mut directory = path.absolute().map_err((error) => error.message())?
+    mut directory = path.absolute().map_err(filesystem_error)?
     mut missing: list[str] = []
     while not directory.exists() and directory.parent().0 != directory.0:
         missing.append(directory.name())
         directory = directory.parent()
-    mut resolved = directory.resolve().map_err((error) => error.message())?
+    mut resolved = directory.resolve().map_err(filesystem_error)?
     for index in range(len(missing) - 1, -1, -1):
         component = missing[index]
         if component == "..":
@@ -136,13 +138,23 @@ def exclusion_prefix(path: Path) -> Result[str, str]:
 
 pub def process_file(path: Path) -> Result[bool, str]:
     """Align tables and write a final newline only when table contents change."""
-    source = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    source = path.read_text("utf-8", "strict").map_err(filesystem_error)?
     original = source_lines(source)?
     aligned = align_lines(original)
     if aligned == original:
         return Ok(False)
-    path.write_text("\n".join(aligned) + "\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    path.write_text("\n".join(aligned) + "\n", "utf-8", "strict", None).map_err(filesystem_error)?
     return Ok(True)
+
+
+def filesystem_error(error: IoError) -> str:
+    """Keep the filesystem operation, path, and detail in the command diagnostic."""
+    return error.message()
+
+
+def pattern_error(error: RegexError) -> str:
+    """Keep the regex engine's diagnostic for a line-boundary pattern."""
+    return error.message()
 
 
 pub def align_lines(lines: list[str]) -> list[str]:
@@ -301,8 +313,7 @@ def source_lines(source: str) -> Result[list[str], str]:
     """Split the same Unicode line boundaries as Python, without a final empty line."""
     if source == "":
         return Ok([])
-    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")
-        .map_err((error) => error.message())?
+    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]").map_err(pattern_error)?
     mut lines: list[str] = [line for line in separator.split(source)]
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         lines = lines[:-1]

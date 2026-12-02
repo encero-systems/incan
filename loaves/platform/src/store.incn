@@ -20,16 +20,13 @@ format bytes without naming host paths:
 - `payloads/<aa>/<sha256>`: content-named objects, exposed as files by the disk placement.
 - `staging/<transaction>/`, `leases/<lease>`, `locks/publication`, `claims/<key>`.
 
-Views: every generation names an index root per view. A view forked from another starts at the same root and shares
-every page; its first write copies only the pages on the changed path. A read uses its own view's root directly, never
-a chain of parents, and a parent's later writes never reach its forks.
+Views: each generation names an index root per view. A fork shares its parent's root and pages. Its first write
+copies only the changed path. Reads use the view's root directly. Later parent writes never reach its forks.
 
-Reading: a snapshot is one validated generation and one view's root; it holds no decoded records. A lookup reads the
-index pages on one root-to-leaf path and the one frame it finds, checks the page names, the frame digest and the full
-key, and answers `Found`, `Deleted` or `Absent`. Damage is a `StoreError`, never absence, and a read never falls
-through a damaged entry to an older value. Pages, frames and payloads are anchored and checked in place: `Found` holds
-a view of the value inside its segment, and `owned` is the one place a found value is copied into owned bytes. Every
-object read this way is content-named and never rewritten while a view can retain its immutable backing.
+Reading: a snapshot holds one validated generation and view root with no decoded records. A lookup checks index
+page names along one root-to-leaf path, the frame digest and full key. It returns `Found`, `Deleted` or `Absent`.
+Damage is a `StoreError`. Content-named pages, frames and payloads are checked in place on immutable backing.
+`Found` views bytes inside its segment. Only `owned` copies them. Damage never falls back to older bytes.
 
 Writing: under one publication lock, validate preconditions, stage changed records, install their segment, pages and
 manifest, then switch `CURRENT`. Disk syncs each boundary, and memory follows the same order in one state cell.
@@ -71,7 +68,7 @@ from crate.store.files import (
     sync_directory,
 )
 from crate.store.codec import KIND_TOMBSTONE, KIND_VALUE, Write, encoded_frames, leaf_entries
-from crate.store.manifest import MANIFEST_SCHEMA, check_view_key
+from crate.store.manifest import MANIFEST_SCHEMA, VIEW_KEY_WORD, VIEW_ROOT_WORD, check_view_key
 pub from crate.store.manifest import manifest_path
 from crate.store.path import StorePath as Path
 
@@ -220,10 +217,12 @@ class FrameReadMeasurement:
     frames: Dict[str, FrameRead] = {}
 
     pub def start(mut self, enabled: bool) -> None:
+        """Discard any prior counts and enable this process-local observation when requested."""
         self.frames = {}
         self.active = enabled
 
     pub def record(mut self, key: str, location: Location, value_size: int) -> None:
+        """Count one authenticated read by frame revision during the active observation."""
         if self.active:
             revision = hexlify(location.digest)
             if revision in self.frames:
@@ -235,6 +234,7 @@ class FrameReadMeasurement:
                     frame_bytes=location.length, value_bytes=value_size)
 
     pub def finish(mut self) -> list[FrameRead]:
+        """Stop the observation and drain its counts in frame-revision order."""
         self.active = false
         result = [self.frames[revision] for revision in sorted([value for value in self.frames.keys()])]
         self.frames = {}
@@ -473,13 +473,13 @@ def checked_manifest(root: Path, generation: int, digest: str, view: str) -> Res
                     # indexes name the same segments.
                     continue
                 elif len(fields) == 3 and fields[0] == "view":
-                    check_view_key(fields[1])?
-                    views.append(ViewRoot(view=fields[1], root=fields[2]))
-                    if fields[1] == view:
-                        index = fields[2]
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=fields[VIEW_ROOT_WORD]))
+                    if fields[VIEW_KEY_WORD] == view:
+                        index = fields[VIEW_ROOT_WORD]
                 elif len(fields) == 2 and fields[0] == "view":
-                    check_view_key(fields[1])?
-                    views.append(ViewRoot(view=fields[1], root=""))
+                    check_view_key(fields[VIEW_KEY_WORD])?
+                    views.append(ViewRoot(view=fields[VIEW_KEY_WORD], root=""))
                 else:
                     return Err(failure("integrity", path.value, f"malformed manifest line {line}"))
             return Ok(

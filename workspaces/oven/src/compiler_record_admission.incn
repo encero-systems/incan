@@ -9,12 +9,13 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.compiler_export import CompilerExportMember, decode_compiler_export
 from pub::incan_platform.store import begin, commit, stage_put
-from files import read_json
-from json_fields import required_items, required_text
+from files import read_bytes, read_json
+from json_fields import required_items, required_text, string_value
 from observation import file_digest
 from sealed_set import Profile, Record, SetSpec, admit, admit_content_revisions, export_set
 from pub::incan_worker_host.record_directory import directory_member_key, read_directory
 from store_path_conversion import snapshot
+from pub::incan_platform.error_text import store_result
 
 pub const COMPILER_RECORD_PROFILE: str = "incan.compiler-records/2"
 const EXPORT_SCHEMA: str = "incan.compiler-record-export/2"
@@ -54,7 +55,7 @@ pub def convert(driver: str, installed: Path, installation: Path, typed: bool = 
         export_records(driver, installed, converted, typed)?
     members = read_export(converted)?
     source = temporary.path().joinpath("source")
-    mut source_records = begin(snapshot(source).map_err((error) => error.message())?)
+    mut source_records = begin(store_result(snapshot(source))?)
     mut records: list[Record] = []
     mut receipt: list[str] = []
     for member in members:
@@ -67,7 +68,7 @@ pub def convert(driver: str, installed: Path, installation: Path, typed: bool = 
         stage_put(source_records, key, value)
         records.append(Record(key=key, revision=revision, payloads=[], references=[]))
         receipt.append(f"{key}\t{revision}")
-    view = commit(source_records).map_err((error) => error.message())?
+    view = store_result(commit(source_records))?
     profile = compiler_record_profile()
     spec = SetSpec(
         profile=profile,
@@ -80,10 +81,8 @@ pub def convert(driver: str, installed: Path, installation: Path, typed: bool = 
     )
     relative = "compiler-records"
     transport = installation.joinpath(relative)
-    digest = export_set(view, spec, transport).map_err((error) => error.message())?
-    _ = admit(installation.joinpath("compiler-record-store"), transport, digest, profile).map_err(
-        (error) => error.message(),
-    )?
+    digest = store_result(export_set(view, spec, transport))?
+    _ = store_result(admit(installation.joinpath("compiler-record-store"), transport, digest, profile))?
     # The admitted set now holds every shipped object; the shipped transport would be a third copy.
     if converted.0 == shipped.0:
         remove_dir_all(shipped.0).map_err((error) => f"cannot remove shipped compiler records {shipped.0}: {error}")?
@@ -95,7 +94,7 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
     """The declared typed index is authoritative. A predecessor index must name the same canonical object paths."""
     index_path = directory.joinpath("index.crumb")
     if index_path.is_file():
-        return decode_compiler_export(index_path.read_bytes().map_err((error) => error.message())?)
+        return decode_compiler_export(read_bytes(index_path)?)
     index = read_json(directory.joinpath("index.json"))?
     if required_text(index, "schema")? != EXPORT_SCHEMA:
         return Err("candidate compiler returned an unsupported record export")
@@ -106,10 +105,10 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
         revision = required_text(item, "revision")?
         object = required_text(item, "object")?
         if key == "" or key in seen or len(revision) != 64 or object != f"objects/{revision}":
-            return Err("invalid legacy compiler record export membership")
+            return Err(f"invalid legacy compiler record export membership {key} in {directory.0}")
         for digit in revision:
             if digit not in "0123456789abcdef":
-                return Err("invalid legacy compiler record export revision")
+                return Err(f"invalid legacy compiler record export revision {revision} for {key}")
         members.append(CompilerExportMember(key=key, revision=revision))
         seen.add(key)
     return Ok(members)
@@ -117,12 +116,12 @@ def read_export(directory: Path) -> Result[list[CompilerExportMember], str]:
 
 def publish_directory(transport: Path, digest: str, records: list[Record]) -> Result[str, str]:
     """Root one immutable logical-key index in the toolchain's pin; payloads stay in the sealed transport."""
-    view = snapshot(transport.joinpath("selection")).map_err((error) => error.message())?
+    view = store_result(snapshot(transport.joinpath("selection")))?
     mut staged = begin(view)
     stage_put(staged, "@" + digest, b"")
     for item in records:
         stage_put(staged, directory_member_key(digest, item.key, item.revision)?, b"")
-    return Ok(commit(staged).map_err((error) => error.message())?.index)
+    return Ok(store_result(commit(staged))?.index)
 
 
 def validate_directory(transport: Path, pin: CompilerRecordPin, spec: SetSpec) -> Result[None, str]:
@@ -159,15 +158,17 @@ pub def installed_records(
         if transport.joinpath("manifest.json").is_file():
             store = installation.joinpath("compiler-record-store")
             if pin.directory != "":
-                _, spec = admit_content_revisions(
-                    store, transport, pin.digest, compiler_record_profile(), "installed-toolchain", file_digest(Path(driver))?,
-                ).map_err((error) => error.message())?
+                _, spec = store_result(
+                    admit_content_revisions(
+                        store, transport, pin.digest, compiler_record_profile(), "installed-toolchain", file_digest(Path(driver))?,
+                    ),
+                )?
                 validate_directory(transport, pin, spec)?
             else:
-                _ = admit(store, transport, pin.digest, compiler_record_profile()).map_err((error) => error.message())?
+                _ = store_result(admit(store, transport, pin.digest, compiler_record_profile()))?
             return Ok(pin)
         if pin.directory != "":
-            return Err("missing sealed manifest for the shipped compiler directory")
+            return Err(f"missing sealed manifest for the shipped compiler directory {pin.directory}")
     return convert(driver, installation, installation, typed)
 
 
@@ -178,7 +179,7 @@ pub def shipped_pin(document: JsonValue) -> Result[Option[CompilerRecordPin], st
         Some(value) =>
             mut directory = ""
             if let Some(found) = value.get("directory"):
-                directory = found.expect_str().map_err((error) => error.message())?
+                directory = string_value(found)?
                 if directory == "":
                     return Err("empty compiler selector index root")
             return Ok(Some(CompilerRecordPin(root=required_text(value, "root")?, digest=required_text(value, "digest")?, directory=directory)))

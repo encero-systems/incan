@@ -24,6 +24,11 @@ const PEM_BEGIN: str = "-----BEGIN CERTIFICATE-----"
 const PEM_END: str = "-----END CERTIFICATE-----"
 # A checkpoint's signature lines begin with an em dash and a space.
 const NOTE_SIGNATURE_PREFIX: str = "— "
+# The lines of a checkpoint's note that hold the tree size and the root hash, after its origin line.
+const TREE_SIZE_LINE: int = 1
+const ROOT_HASH_LINE: int = 2
+# Where the signature sits in a note signature line `— NAME SIGNATURE`.
+const SIGNATURE_WORD: int = 2
 
 
 pub model Signer:
@@ -213,7 +218,7 @@ def entry(value: JsonValue) -> Result[Entry, str]:
     for item in member_items(proof, "hashes")?:
         match item.as_str():
             Some(encoded) => hashes.append(octets(encoded)?)
-            None => return Err("malformed inclusion proof")
+            None => return Err("malformed inclusion proof: a hash is not a string")
     body_text = member_text(value, "canonicalizedBody")?
     return Ok(
         Entry(
@@ -299,16 +304,19 @@ def included(found: Entry, log: Log) -> Result[None, str]:
     # 2. The checkpoint's note: an origin line, the tree size, the root hash, then a blank line and signatures.
     halves = found.checkpoint.split("\n\n")
     if len(halves) != 2:
-        return Err("malformed transparency-log checkpoint")
+        return Err(f"malformed transparency-log checkpoint: {len(halves)} sections, expected 2")
     note = halves[0] + "\n"
     lines = halves[0].split("\n")
-    if len(lines) < 3 or count(lines[1])? != found.tree_size or octets(lines[2])? != found.root:
+    if (
+        len(lines) < 3 or count(lines[TREE_SIZE_LINE])? != found.tree_size
+        or octets(lines[ROOT_HASH_LINE])? != found.root
+    ):
         return Err("the transparency-log checkpoint is for another tree than the inclusion proof")
     # 3. A signature line by this log: its key's first four identifier octets, then the signature.
     for line in halves[1].split("\n"):
         parts = line.split(" ")
         if line.startswith(NOTE_SIGNATURE_PREFIX) and len(parts) == 3:
-            signed = octets(parts[2])?
+            signed = octets(parts[SIGNATURE_WORD])?
             if len(signed) > 4 and signed[0:4] == log.identifier[0:4]:
                 parsed_signature = signature(signed[4:])?
                 digest = sha256.digest(note.encode("utf-8"))
@@ -372,11 +380,11 @@ def text_of(value: bytes) -> Result[str, str]:
 def count(text: str) -> Result[int, str]:
     """Read a non-negative decimal of at most 18 digits."""
     if len(text) == 0 or len(text) > 18:
-        return Err("malformed signature document: expected a number")
+        return Err(f"malformed signature document: expected a number of 1 to 18 digits, found {len(text)}")
     mut value = 0
     for digit in text.encode("utf-8"):
         if int(digit) < 48 or int(digit) > 57:
-            return Err("malformed signature document: expected a number")
+            return Err(f"malformed signature document: expected a number, found {text}")
         value = value * 10 + int(digit) - 48
     return Ok(value)
 

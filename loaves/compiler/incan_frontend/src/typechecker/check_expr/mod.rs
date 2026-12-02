@@ -7,7 +7,10 @@
 //! ## See also
 //! - [`super::TypeChecker`]: the main type checker entrypoint.
 
-use crate::ast::*;
+use crate::ast::{
+    BinaryOp, CallArg, EmbeddedFragmentExpr, Expr, FStringFormat, FStringPart, FloatLiteral, ImportPath, IntLiteral,
+    Literal, PartialExpr, Receiver, Span, Spanned, SurfaceExpr, SurfaceExprPayload, Type, UnaryOp,
+};
 use crate::diagnostics::{CompileError, errors};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map_call_site};
 use crate::symbols::{

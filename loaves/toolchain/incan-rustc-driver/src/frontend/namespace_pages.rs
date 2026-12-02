@@ -19,6 +19,7 @@ use super::graph_scope_access::GraphScopeAccess;
 use super::namespace_admission::{FrameAccess, ResidentInterfaces, admit_header};
 use super::namespace_crumb;
 use super::namespace_layout_pages::{LayoutPages, admit_layouts, reference_for};
+use crate::byte_lengths::recorded_length;
 
 const RETAINED_BODY_BYTES: usize = 128 * 1024 * 1024;
 const RETAINED_NAMESPACES: usize = 512;
@@ -274,13 +275,21 @@ impl NamespacePages {
             .access
             .as_ref()
             .ok_or_else(|| RecordAdapterFault::InvalidField("namespace frame has no Bakery reader".into()))?;
+        let key = &reference.key;
+        let key_bytes: usize = [
+            &key.family,
+            &key.identity_profile,
+            &key.origin,
+            &key.identity,
+            &key.facet,
+            &key.context,
+        ]
+        .iter()
+        .map(|field| field.len())
+        .sum();
+        // A key held in memory is at most `isize::MAX` bytes, which fits an `i64` on every supported target.
         let bytes = reference.length
-            - reference.key.family.len() as i64
-            - reference.key.identity_profile.len() as i64
-            - reference.key.origin.len() as i64
-            - reference.key.identity.len() as i64
-            - reference.key.facet.len() as i64
-            - reference.key.context.len() as i64
+            - i64::try_from(key_bytes).unwrap_or(i64::MAX)
             - 8 // frame key length prefix
             - 5; // separators in the six-field record key
         let _page = tracing::trace_span!(
@@ -437,7 +446,9 @@ impl NamespacePages {
         let Some(layouts) = &self.layouts else {
             return Ok(Arc::default());
         };
-        let project = project.canonicalize().map_err(|error| error.to_string())?;
+        let project = project
+            .canonicalize()
+            .map_err(|error| format!("cannot resolve project directory {}: {error}", project.display()))?;
         let checked = self
             .checked
             .lock()
@@ -726,7 +737,7 @@ pub(crate) fn resident_inventory() -> (usize, u64) {
         .and_then(|guard| {
             guard
                 .as_ref()
-                .map(|bodies| (bodies.values.len(), bodies.wire_bytes as u64))
+                .map(|bodies| (bodies.values.len(), recorded_length(bodies.wire_bytes)))
         })
         .unwrap_or((0, 0))
 }

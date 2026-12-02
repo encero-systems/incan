@@ -5,24 +5,28 @@ from std.async.time import sleep, timeout
 
 
 async def process_job(name: str, delay: float) -> str:
+    """Simulate work for the requested delay and return the job's completion message."""
     println(f"starting {name}")
     await sleep(delay)
     return f"finished {name}"
 
 
 def show_result(name: str, result: Result[str, TaskJoinError]) -> None:
+    """Print a task's result or name the job whose join failed."""
     match result:
         Ok(value) => println(value)
         Err(error) => println(f"{name} failed: {error.message()}")
 
 
 async def bounded_job() -> None:
+    """Give a slow job less time than it needs and report the deadline result."""
     match await timeout(0.05, process_job("slow", 0.50)):
         Ok(value) => println(value)
         Err(error) => println(f"deadline reached: {error.message()}")
 
 
 async def main() -> None:
+    """Start three jobs, inspect every join, and then run the deadline example."""
     first = spawn(process_job("orders", 0.20))
     second = spawn(process_job("customers", 0.10))
     third = spawn(process_job("inventory", 0.15))

@@ -26,11 +26,12 @@ from engine_endpoint import connect_with
 from engine_messages import Message, Stop
 from engine_wire import Refusal, zero_id
 from features import FeatureRequest
-from files import write
-from json_fields import required_items, required_text
+from files import parse_json, write
+from json_fields import required_int, required_items, required_text
 from scratch import scratch_directory
 from store_path_conversion import store_path
 from unit import describe
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_contract_rechecks_its_callers() -> Result[None, str]:
@@ -42,7 +43,7 @@ pub def test_an_unchanged_namespace_is_admitted_by_its_header_and_a_changed_cont
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     main = project.joinpath("main.incn")
     write(main, caller_source("println(str(first(box)))"))?
     callee = project.joinpath("scale.incn")
@@ -78,12 +79,12 @@ def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee:
     A resident engine and compiler keep tracing into the directory of the run that started them, so every run shares
     one directory and each edit is measured by what it added."""
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     run(binary, store, main, observations, "cold")?
-    before = counts_of(observations)
+    before = counts_of(observations)?
     write(callee, callee_source("return item.value * 1"))?
     run(binary, store, main, observations, "body-edit")?
-    after_body = counts_of(observations)
+    after_body = counts_of(observations)?
     body = after_body.since(before)
     if body.checked_callers != 0:
         return Err("a body edit of the callee checked its unchanged caller")
@@ -93,25 +94,27 @@ def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee:
         return Err("checking opened the frame of a namespace no checked module imports")
 
     mut admission = SnapshotAdmission.for_store(store_path(store))
-    graph = admission.open(HOME_VIEW).map_err((error) => error.message())?
+    graph = store_result(admission.open(HOME_VIEW))?
     expected = check_scale_namespace(graph, main)?
 
     # Prime the callee's interface, then select the same frame while a different caller body is checked.
     write(main, caller_source("println(str(first(box) + 0))"))?
-    seen = {trace_row_key(row): true for row in records(observations)}
+    traced = records(observations)?
+    seen = {trace_row_key(row): true for row in traced}
     proof = match run(binary, store, main, observations, "prime-interface", report=true)?:
         Some(value) => value
         None => return Err("prime-interface did not return its request graph proof")
-    fresh = [row for row in records(observations) if trace_row_key(row) not in seen]
+    latest = records(observations)?
+    fresh = [row for row in latest if trace_row_key(row) not in seen]
     extent_proof = require_prime_scale_extent(proof, graph, expected, fresh, main)
     drop(graph)
-    after_prime = counts_of(observations)
+    after_prime = counts_of(observations)?
     prime = after_prime.since(after_body)
     if prime.checked_callers == 0 or prime.installed_frames != 1:
         return Err(f"first caller edit checked {prime.checked_callers} caller(s) and opened {prime.installed_frames} frames")
     write(main, caller_source("println(str(first(box) * 1))"))?
     run(binary, store, main, observations, "reuse-interface")?
-    after_reuse = counts_of(observations)
+    after_reuse = counts_of(observations)?
     reuse = after_reuse.since(after_prime)
     if reuse.checked_callers == 0 or reuse.installed_frames != 0:
         return Err(f"repeated caller edit checked {reuse.checked_callers} caller(s) and opened {reuse.installed_frames} frames")
@@ -119,12 +122,12 @@ def exercise_admission(binary: str, root: Path, store: Path, main: Path, callee:
     # Passing the parameter on to a function that keeps it consumes it: `first` no longer only reads its argument.
     write(callee, callee_source("return take(item).value"))?
     run(binary, store, main, observations, "contract-edit")?
-    after_contract = counts_of(observations)
+    after_contract = counts_of(observations)?
     if after_contract.since(after_reuse).checked_callers == 0:
         return Err("a changed callee contract did not re-check its caller")
     write(main, caller_source("println(str(first(box) - 0))"))?
     run(binary, store, main, observations, "replace-interface")?
-    replacement = counts_of(observations).since(after_contract)
+    replacement = counts_of(observations)?.since(after_contract)
     if replacement.checked_callers == 0 or replacement.installed_frames != 1:
         return Err(f"replacement caller edit checked {replacement.checked_callers} caller(s) and opened {replacement.installed_frames} frames")
     return extent_proof
@@ -138,7 +141,7 @@ def check_scale_namespace(graph: Snapshot, main: Path) -> Result[NamespaceRefere
     module = "scale.incn"
     key = namespace_key(source_origin(unit), module)
     written = encode_record_key(key)?
-    extent = match locate_value(graph, written).map_err((error) => error.message())?:
+    extent = match store_result(locate_value(graph, written))?:
         Some(value) => value
         None => return Err("the selected callee namespace has no current frame")
     selected = match reusable_evaluation(graph, key, CHECKER_PROFILE)?:
@@ -251,7 +254,7 @@ def require_prime_native(
     fresh: list[JsonValue], main: Path, output: str, route: str, clock: str,
 ) -> Result[None, str]:
     """Require the actual scale header and installed interface under the one completed frontend activation."""
-    source = main.absolute().map_err((error) => error.message())?
+    source = io_result(main.absolute())?
     mut parents: Dict[str, str] = {}
     mut closed: Dict[str, int] = {}
     mut units: list[str] = []
@@ -346,12 +349,12 @@ def trace_row_key(row: JsonValue) -> str:
 def reason_value(row: JsonValue, prefix: str) -> Result[JsonValue, str]:
     """Parse the compact JSON after the exact existing reason prefix."""
     detail = required_text(row, "key")?
-    return parse(detail[len(prefix):]).map_err((error) => error.message())
+    return parse_json(detail[len(prefix):])
 
 
 def integer_field(row: JsonValue, key: str) -> Result[int, str]:
     """Read one required numeric witness without JSON coercion."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def driver_operations(rows: list[JsonValue], operation: str, key: str, clock: str) -> int:
@@ -387,6 +390,7 @@ pub model Counts:
     pub installed_frames: int = 0
 
     pub def since(self, earlier: Counts) -> Counts:
+        """Subtract the earlier totals to isolate work observed between the two trace snapshots."""
         return Counts(
             checked_callers=self.checked_callers - earlier.checked_callers,
             header_admissions=self.header_admissions - earlier.header_admissions,
@@ -394,12 +398,14 @@ pub model Counts:
         )
 
 
-def counts_of(directory: Path) -> Counts:
+def counts_of(directory: Path) -> Result[Counts, str]:
     """Everything the compiler traced into `directory` so far."""
-    return Counts(
-        checked_callers=checked_modules(directory, "main.incn"),
-        header_admissions=invocations(directory, "incan_rustc_driver::admit_namespace_header"),
-        installed_frames=invocations(directory, "incan_rustc_driver::open_installed_namespace_interface"),
+    return Ok(
+        Counts(
+            checked_callers=checked_modules(directory, "main.incn")?,
+            header_admissions=invocations(directory, "incan_rustc_driver::admit_namespace_header")?,
+            installed_frames=invocations(directory, "incan_rustc_driver::open_installed_namespace_interface")?,
+        ),
     )
 
 
@@ -424,28 +430,27 @@ def run(
     parts = output.split("\n")
     if len(parts) != 3 or parts[1] != "3" or parts[2] != "":
         return Err(f"{name} did not return one proof and the exact application output")
-    proof = parse(parts[0]).map_err((error) => error.message())?
+    proof = parse_json(parts[0])?
     return Ok(Some(proof))
 
 
-def records(directory: Path) -> list[JsonValue]:
-    """Every compiler invocation record traced into `directory`."""
+def records(directory: Path) -> Result[list[JsonValue], str]:
+    """
+    Every compiler invocation record traced into `directory`; a trace that cannot be listed or read fails the count.
+    A resident engine keeps tracing there between runs, so a line it is still writing is left for the next count.
+    """
     mut found: list[JsonValue] = []
-    match directory.iterdir():
-        Err(_) => return found
-        Ok(entries) =>
-            for entry in entries:
-                if not entry.is_file():
-                    continue
-                match entry.read_text("utf-8", "strict"):
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if not entry.is_file():
+            continue
+        text = entry.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+        for line in text.split("\n"):
+            if line != "":
+                match parse(line):
+                    Ok(document) => found.append(document)
+                    # A line the resident engine is still writing.
                     Err(_) => continue
-                    Ok(text) =>
-                        for line in text.split("\n"):
-                            if line != "":
-                                match parse(line):
-                                    Ok(document) => found.append(document)
-                                    Err(_) => continue
-    return found
+    return Ok(found)
 
 
 def text_field(document: JsonValue, name: str) -> str:
@@ -458,19 +463,19 @@ def text_field(document: JsonValue, name: str) -> str:
         None => return ""
 
 
-def invocations(directory: Path, function: str) -> int:
+def invocations(directory: Path, function: str) -> Result[int, str]:
     """How many spans of `function` the traced compiler started."""
     mut count = 0
-    for document in records(directory):
+    for document in records(directory)?:
         if text_field(document, "kind") == "begin" and text_field(document, "function") == function:
             count += 1
-    return count
+    return Ok(count)
 
 
-def checked_modules(directory: Path, module: str) -> int:
+def checked_modules(directory: Path, module: str) -> Result[int, str]:
     """How many times the traced compiler checked the module whose source file is named `module`."""
     mut count = 0
-    for document in records(directory):
+    for document in records(directory)?:
         if text_field(document, "kind") != "begin" or text_field(document, "function") != "incan_driver::typecheck_module":
             continue
         match document.get("fields"):
@@ -478,7 +483,7 @@ def checked_modules(directory: Path, module: str) -> int:
                 if text_field(fields, "module").endswith("/" + module):
                     count += 1
             None => continue
-    return count
+    return Ok(count)
 
 
 def stop_engine(store: Path, binary: str) -> Result[None, str]:

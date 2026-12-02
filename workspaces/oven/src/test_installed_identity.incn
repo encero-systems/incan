@@ -7,7 +7,7 @@ from compiler_record_admission import CompilerRecordPin
 from compiler_worker import generation_for
 from core_process import executable
 from engine_client import service_generation
-from files import json_text, read_json
+from files import json_text, read_bytes, read_json
 from freshness_fixtures import compiler_fingerprint, fixture, unit_key, write
 from observation import file_digest, observe
 from frozen_inputs import Document, admit_observations, clear, select
@@ -25,6 +25,8 @@ from unit_publication import (
     record_path,
     record_payload,
 )
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_compiler_record_pin_leaves_unit_identities_alone() -> Result[None, str]:
@@ -73,7 +75,7 @@ pub def test_a_transported_loaf_keys_its_consumers_as_where_it_was_built() -> Re
     built_program = unit_key(setup.unit, setup.toolchain)?.digest
     built_library = unit_key(library, setup.toolchain)?.digest
     # 2. The pack keeps the producer identity and payload proof, and drops the observation of the builder's file.
-    mut shipped = read_json(record_path(manifest))?.expect_object().map_err((error) => error.message())?
+    mut shipped = json_result(read_json(record_path(manifest))?.expect_object())?
     shipped["observation"] = JsonValue.string("")
     write(record_path(manifest), json_text(JsonValue.object(shipped))?)?
     import_publication(manifest)?
@@ -149,6 +151,7 @@ pub def test_a_selected_registry_entry_is_named_from_its_admission_without_an_ob
 
 
 pub def test_replacing_a_staged_payload_rechecks_its_new_transport_proof() -> Result[None, str]:
+    """Require a replacement payload to prove its new producer even when its bytes match the old payload."""
     scratch = scratch_directory()?
     staged = scratch.path().joinpath("standard.incnbody")
     incoming = scratch.path().joinpath("incoming.incnbody")
@@ -180,14 +183,13 @@ pub def test_service_generation_follows_binary_bytes_not_its_path() -> Result[No
     scratch = scratch_directory()?
     binary = Path(executable()?)
     relocated = scratch.path().joinpath("relocated-oven")
-    relocated.write_bytes(binary.read_bytes().map_err((error) => error.message())?).map_err(
-        (error) => error.message(),
-    )?
+    io_result(relocated.write_bytes(read_bytes(binary)?))?
     assert service_generation(binary.0)? == service_generation(relocated.0)?
     return Ok(None)
 
 
 def write_portable_producer(path: Path, identity: str, digest: str) -> Result[None, str]:
+    """Write a producer claim for the staged payload before the import verifies the claim."""
     record = JsonValue.object({
         "schema": JsonValue.string(PUBLICATION_SCHEMA),
         "unit": JsonValue.string(identity),

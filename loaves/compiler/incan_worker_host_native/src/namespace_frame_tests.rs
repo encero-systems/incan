@@ -34,7 +34,7 @@ fn namespace_key() -> RecordKey {
 fn stored_namespace(name: &str, payload: &[u8]) -> Result<(Scratch, NamespaceReference), String> {
     let directory = std::env::temp_dir().join(format!("iwhn-frames-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    std::fs::create_dir_all(&directory).map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
     let scratch = Scratch(directory);
     let root = scratch.0.to_string_lossy().into_owned();
     let view = store_snapshot(disk_root(root.clone()), "view".to_owned()).map_err(|error| store_error_text(&error))?;
@@ -71,12 +71,14 @@ fn a_namespace_frame_whose_payload_changed_is_refused() -> Result<(), String> {
     assert_eq!(owned(&view), payload);
 
     let segment = scratch.0.join("segments").join(format!("{}.seg", reference.segment));
-    let mut bytes = std::fs::read(&segment).map_err(|error| error.to_string())?;
-    let last = usize::try_from(reference.offset + reference.length - 1).map_err(|error| error.to_string())?;
+    let mut bytes = std::fs::read(&segment).map_err(|error| format!("cannot read {}: {error}", segment.display()))?;
+    let last = usize::try_from(reference.offset + reference.length - 1)
+        .map_err(|error| format!("the frame end does not fit a position: {error}"))?;
     *bytes.get_mut(last).ok_or("the frame runs past its segment")? ^= 0x01;
     use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o644)).map_err(|error| error.to_string())?;
-    std::fs::write(&segment, bytes).map_err(|error| error.to_string())?;
+    std::fs::set_permissions(&segment, std::fs::Permissions::from_mode(0o644))
+        .map_err(|error| format!("cannot make {} writable: {error}", segment.display()))?;
+    std::fs::write(&segment, bytes).map_err(|error| format!("cannot write {}: {error}", segment.display()))?;
     let refused = read_namespace_frame(&mut namespace_frame_reader(&root), &reference).err();
     assert!(
         refused

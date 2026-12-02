@@ -16,6 +16,8 @@ from files import write
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
 from home_paths import TOOLCHAIN
+from error_text import hash_result, json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub model ReportRequest:
@@ -87,7 +89,7 @@ pub def reported_build(surface: str, request: ReportRequest, expected: list[str]
     if code == 0 and len(paths) == 0:
         paths = expected
     document = report(path, profile, code, paths, seconds)?
-    text = document.to_pretty_json().map_err((error) => error.message())?
+    text = json_result(document.to_pretty_json())?
     match request.output:
         Some(destination) => write(Path(destination), text + "\n")?
         None => println(text)
@@ -125,10 +127,10 @@ def report(path: str, profile: str, code: i32, paths: list[str], seconds: float)
         mut fields: Dict[str, JsonValue] = {"kind": JsonValue.string(kind), "path": JsonValue.string(artifact)}
         if file.is_file():
             fields["size"] = JsonValue.int(
-                file.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?,
+                io_result(io_result(file.stat())?.size())?,
             )
             fields["sha256"] = JsonValue.string(
-                hexlify(file_digest(file, "sha256").map_err((error) => error.message())?),
+                hexlify(hash_result(file_digest(file, "sha256"))?),
             )
         artifacts.append(JsonValue.object(fields))
     mut status = "succeeded"

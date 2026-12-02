@@ -65,7 +65,7 @@ pub use nominal_carriers::{linked_enum_item, linked_model_item, publish_linked_l
 pub(crate) use nominal_carriers::{retain_published_frame, retain_published_module};
 pub use primitive_adapter_requirements::required as required_primitive_adapters;
 pub use settled_call_inputs::needs_call_witness;
-pub use settled_call_inputs::{SettledCallInputs, SettledCallRead};
+pub use settled_call_inputs::{SettledCallError, SettledCallInputs, SettledCallRead};
 pub use source_comparison::required_published_defaults as required_comparison_defaults;
 
 use incan_lang::lang::keywords::KeywordId;
@@ -701,13 +701,29 @@ mod numeric_destinations;
 mod rest_args;
 mod variadics;
 
-use bodies::*;
-use collect::*;
-pub use direct_replacement::*;
-use module_seed::*;
-pub use provider_ops::ProviderOperationCatalog;
+use bodies::{
+    lower_constant_initializer_body, lower_function_body, lower_method_body, lower_owner_member_bodies,
+    lower_owner_method_bodies, lower_static_initializer_body, owner_self_type,
+};
+use collect::{
+    collect_function_default_sources, collect_local_enum_declarations, collect_local_fieldless_enum_declarations,
+    collect_local_function_declarations, collect_local_nominal_declarations,
+    collect_local_nongeneric_function_identities, collect_local_receiver_methods,
+    collect_local_value_enum_declarations,
+};
+pub(crate) use direct_replacement::method_partial_target;
+pub use direct_replacement::{
+    has_direct_native_enum_derives, has_direct_replacement_literal_trait_partials,
+    has_direct_replacement_method_partials, has_direct_replacement_properties, is_direct_native_enum,
+    is_direct_native_rusttype_alias, is_direct_replacement_checked_class, is_direct_replacement_checked_model,
+    is_direct_replacement_checked_newtype, is_direct_replacement_fieldless_enum,
+    is_direct_replacement_metadata_decorator, is_direct_replacement_method_decorator,
+    is_direct_replacement_model_derive, is_direct_replacement_value_enum,
+};
+use module_seed::{build_module_seed, build_module_seed_observed, named_leaf_paths, retain_module_representations};
 use provider_ops::ProviderOperationRecord;
-use reads::*;
+pub use provider_ops::{ProviderCatalogError, ProviderOperationCatalog};
+use reads::{count_reads_in_expr, count_reads_in_stmts};
 
 #[cfg(test)]
 mod representation_tests;

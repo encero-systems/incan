@@ -1,9 +1,78 @@
 //! Native input ABI follows explicit checked access without changing inferred parameter behavior.
 
 use incan_mir_plan_native::{ListLeaf, PlanType};
-use incan_semantics_core::{IncanCallableParamKind, IncanInputAccess};
+use incan_semantics_core::body_ir::{CallableParam, CallableParamDefault, LocalId, ReturnedView};
+use incan_semantics_core::{HirSourceSpan, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType};
 
+use super::bodies::empty_body;
+use crate::call_arguments::stored_parameter_type;
 use crate::closures::{packed_input, semantic_input, signature_input};
+
+/// An ordinary required list parameter of `access`, `mut` when `mutable`.
+fn list_parameter(access: IncanInputAccess, mutable: bool) -> CallableParam {
+    CallableParam {
+        local: LocalId(0),
+        name: "values".into(),
+        ty: IncanType::Generic {
+            base: "list".into(),
+            args: vec![IncanType::Primitive(IncanPrimitiveType::Int)],
+        },
+        kind: IncanCallableParamKind::Normal,
+        span: HirSourceSpan::new(0, 10),
+        default: CallableParamDefault::Required,
+        mutable,
+        native_owned: false,
+        input_access: access,
+    }
+}
+
+/// A frame lends an immutable list input, inferred or explicitly shared, as a slice of the caller's list. A `mut`,
+/// exclusive or owned input, a defaulted one, the source of a returned view or any input of a frame whose result holds
+/// a reference, an async frame's and a byte string keep their vector carriers.
+#[test]
+fn read_only_list_frame_slots_are_slices() -> Result<(), String> {
+    let list = PlanType::List(ListLeaf::Int, 1);
+    let slice = PlanType::SliceRef(vec![PlanType::Int]);
+    let body = empty_body("read");
+    for access in [
+        IncanInputAccess::Inferred,
+        IncanInputAccess::InferredShared,
+        IncanInputAccess::Shared,
+    ] {
+        assert!(stored_parameter_type(&body, &list_parameter(access, false), list.clone())? == slice);
+    }
+    let inferred = IncanInputAccess::Inferred;
+    let exclusive = PlanType::ListMutRef(ListLeaf::Int, 1);
+    assert!(stored_parameter_type(&body, &list_parameter(inferred, true), list.clone())? == exclusive);
+    let exclusive_input = list_parameter(IncanInputAccess::Exclusive, false);
+    assert!(stored_parameter_type(&body, &exclusive_input, list.clone())? == exclusive);
+    let owned = list_parameter(IncanInputAccess::Owned, false);
+    assert!(stored_parameter_type(&body, &owned, list.clone())? == list);
+    let mut defaulted = list_parameter(inferred, false);
+    defaulted.default = CallableParamDefault::PartialPreset { capture: LocalId(1) };
+    let vector = PlanType::ListRef(ListLeaf::Int, 1);
+    assert!(stored_parameter_type(&body, &defaulted, list.clone())? == vector);
+    let source = list_parameter(IncanInputAccess::Shared, false);
+    let mut viewed = empty_body("first");
+    viewed.params = vec![source.clone()];
+    viewed.returned_view = Some(ReturnedView {
+        slot: 0,
+        access: IncanInputAccess::Shared,
+        component: Vec::new(),
+        carried: None,
+    });
+    assert!(stored_parameter_type(&viewed, &source, list.clone())? == vector);
+    let mut borrowing = empty_body("first_value");
+    borrowing.return_type = IncanType::Ref(Box::new(IncanType::Primitive(IncanPrimitiveType::Int)));
+    assert!(stored_parameter_type(&borrowing, &source, list.clone())? == vector);
+    let mut deferred = empty_body("read_later");
+    deferred.is_async = true;
+    assert!(stored_parameter_type(&deferred, &list_parameter(inferred, false), list)? == vector);
+    let bytes = PlanType::List(ListLeaf::U8, 1);
+    let lent_bytes = PlanType::ListRef(ListLeaf::U8, 1);
+    assert!(stored_parameter_type(&body, &list_parameter(inferred, false), bytes)? == lent_bytes);
+    Ok(())
+}
 
 /// An explicit scalar loan keeps caller storage even though ordinary mutable scalars are local copies.
 #[test]

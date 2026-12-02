@@ -1,0 +1,191 @@
+"""Verify the publisher-selected native compiler owner without probing or invoking a compiler."""
+
+from rust::std::fs import read_link
+from rust::std::os::unix::ffi import OsStrExt
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.environ import get_or
+from std.fs import Path
+from std.hash import sha256
+from pub::incan_platform.path_components import names_no_entry
+from observation import file_digest
+from rust_link_records import LinkArgument, LinkRecord
+from pub::incan_platform.error_text import io_result
+
+# Where each field sits in an inventory entry `KIND\tPATH\tVALUE`: a file's value is its digest, a link's its target.
+const ENTRY_KIND_FIELD: int = 0
+const ENTRY_VALUE_FIELD: int = 2
+
+
+model PublisherOwner:
+    """The explicit producer selection after authenticating its Clang transport and physical root."""
+
+    pub root: Path
+    pub resource: str
+    pub sysroot: str
+
+
+pub model VerifiedLinkOwner:
+    """The real compiler and exact selected portable owner arguments for normal process framing."""
+
+    pub executable: Path
+    pub identity: str
+    pub paths: Dict[str, Path]
+    pub reads: Dict[str, str]
+
+
+pub def select_link_owner(link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
+    """Look only at the publisher operator's explicit candidates and prove each under the same recorded fact."""
+    resource, sysroot = owner_representation(link)?
+    mut refused: list[str] = []
+    for directory in get_or("INCAN_OVEN_LINK_OWNERS", "").split(":"):
+        if directory == "":
+            continue
+        match verify_link_owner(PublisherOwner(root=Path(directory), resource=resource, sysroot=sysroot), link):
+            Ok(verified) => return Ok(verified)
+            Err(reason) => refused.append(f"{directory}: {reason}")
+    return Err(f"{link.name}: no configured link owner matches {link.executable.owner}\n{"\n".join(refused)}")
+
+
+def owner_representation(link: LinkRecord) -> Result[Tuple[str, str], str]:
+    """Read the canonical resource and SDK role paths from all recorded compiler argument vectors."""
+    mut resources: set[str] = set()
+    mut sysroots: set[str] = set()
+    for object in link.objects:
+        resources.add(owner_argument(object.arguments, ["-resource-dir"])?)
+        sysroots.add(owner_argument(object.arguments, ["-isysroot", "--sysroot"])?)
+    if len(resources) != 1 or len(sysroots) != 1:
+        return Err(f"{link.name}: the recorded objects disagree on compiler resource or SDK owner paths")
+    return Ok((list(resources)[0], list(sysroots)[0]))
+
+
+def owner_argument(arguments: list[LinkArgument], flags: list[str]) -> Result[str, str]:
+    """Require exactly one canonical flag and its typed owner-relative location."""
+    mut matches: list[str] = []
+    for position in range(len(arguments)):
+        if let LinkArgument.Literal(flag) = arguments[position]:
+            if flag not in flags:
+                continue
+            if position + 1 >= len(arguments):
+                return Err(f"{flag}: recorded compiler owner argument has no location")
+            match arguments[position + 1]:
+                LinkArgument.Owner(path) => matches.append(path)
+                _ => return Err(f"{flag}: the recorded location is outside the compiler owner")
+    if len(matches) != 1:
+        return Err(f"{flags[0]}: expected exactly one recorded compiler owner location")
+    return Ok(matches[0])
+
+
+def verify_link_owner(selected: PublisherOwner, link: LinkRecord) -> Result[VerifiedLinkOwner, str]:
+    """Join the recipe to the already authorized physical owner and every owned compiler input."""
+    root = io_result(selected.root.resolve())?
+    if root.0 != selected.root.0 or not root.is_dir():
+        return Err("the selected native compiler owner is not a physical directory")
+    paths = owner_paths(link, selected.resource, selected.sysroot)
+    mut inventory: Dict[str, str] = {}
+    mut links: Dict[str, str] = {}
+    for relative in paths:
+        safe_owner_path(relative)?
+        inventoried(root, relative, inventory, links)?
+    ordered = sorted([path for path in inventory.keys()])
+    lines = [inventory[path] for path in ordered]
+    identity = "sha256:" + hexlify(sha256.digest(("\n".join(lines) + "\n").encode("utf-8")))
+    if identity != link.executable.owner:
+        return Err(f"{link.name}: selected compiler owner inventory has {identity}; its record names {link.executable.owner}")
+    check_link_reach(root, ordered, links)?
+    executable = root.joinpath(link.executable.path)
+    physical = io_result(executable.resolve())?
+    if physical.0 != executable.0 or not physical.is_file():
+        return Err(f"{link.name}: the recorded compiler executable is not a physical regular owner member")
+    actual = "sha256:" + file_digest(executable)?
+    if actual != link.executable.digest:
+        return Err(f"{link.name}: selected compiler executable digest differs from its record")
+    mut resolved: Dict[str, Path] = {}
+    for relative in paths:
+        resolved[relative] = root.joinpath(relative)
+    mut reads: Dict[str, str] = {}
+    for relative in ordered:
+        fields = inventory[relative].split("\t")
+        if fields[ENTRY_KIND_FIELD] == "file":
+            reads[root.joinpath(without_dot(relative)).0] = fields[ENTRY_VALUE_FIELD]
+    return Ok(VerifiedLinkOwner(executable=executable, identity=identity, paths=resolved, reads=reads))
+
+
+def owner_paths(link: LinkRecord, resource: str, sysroot: str) -> list[str]:
+    """Use the registry producer's executable, resource directory, sysroot and explicit owner argument set."""
+    mut paths: set[str] = set([link.executable.path, resource, sysroot])
+    for object in link.objects:
+        for argument in object.arguments:
+            match argument:
+                LinkArgument.Owner(relative) => paths.add(relative)
+                _ => pass
+    return sorted([relative for relative in paths])
+
+
+def inventoried(root: Path, relative: str, mut entries: Dict[str, str], mut links: Dict[str, str]) -> Result[None, str]:
+    """Use the registry's sorted kind/path/value wire while refusing ambiguous lines and special files."""
+    if relative in entries:
+        return Ok(None)
+    location = root.joinpath(relative)
+    if location.is_symlink():
+        physical_parent = io_result(location.parent().resolve())?
+        if physical_parent.0 != root.joinpath(without_dot(relative)).parent().0:
+            return Err(f"{relative}: compiler owner link crosses an unrecorded parent link")
+        raw = read_link(location.0).map_err((error) => error.to_string())?
+        target = str(from_utf8(raw.as_os_str().as_bytes()).map_err((error) => error.to_string())?)
+        if not inventory_text(target):
+            return Err(f"{relative}: compiler owner link target cannot be represented in the inventory")
+        entries[relative] = f"symlink\t{relative}\t{target}"
+        links[relative] = target
+        return Ok(None)
+    physical = io_result(location.resolve())?
+    expected = root.joinpath(without_dot(relative))
+    if physical.0 != expected.0 and relative != ".":
+        return Err(f"{relative}: compiler owner path crosses an unrecorded link")
+    if location.is_file():
+        entries[relative] = f"file\t{relative}\tsha256:{file_digest(location)?}"
+        return Ok(None)
+    if not location.is_dir():
+        return Err(f"{relative}: compiler owner inventory contains a special member")
+    entries[relative] = f"dir\t{relative}\t"
+    for child in io_result(location.iterdir())?:
+        name = child.name()
+        if not inventory_text(name):
+            return Err(f"{relative}: compiler owner member name cannot be represented in the inventory")
+        inventoried(root, relative + "/" + name, entries, links)?
+    return Ok(None)
+
+
+def check_link_reach(root: Path, paths: list[str], links: Dict[str, str]) -> Result[None, str]:
+    """A selected owner link must resolve within the same already inventoried physical owner."""
+    admitted = set([without_dot(path) for path in paths])
+    prefix = root.0 + "/"
+    for relative in links.keys():
+        target = io_result(root.joinpath(relative).resolve())?
+        if target.0 == root.0 and "." in admitted:
+            continue
+        if not target.0.startswith(prefix) or target.0[len(prefix):] not in admitted:
+            return Err(f"{relative}: compiler owner link leads outside the verified inventory")
+    return Ok(None)
+
+
+def without_dot(relative: str) -> str:
+    """A relative path without its leading `./`."""
+    if relative.startswith("./"):
+        return relative[2:]
+    return relative
+
+
+def safe_owner_path(relative: str) -> Result[None, str]:
+    """Refuse an owner path with empty, `.` or `..` components or with inventory separators."""
+    if relative == ".":
+        return Ok(None)
+    for part in relative.split("/"):
+        if names_no_entry(part) or not inventory_text(part):
+            return Err(f"{relative}: expected a portable compiler owner path")
+    return Ok(None)
+
+
+def inventory_text(value: str) -> bool:
+    """Whether a value has no tab or line break, so it fits one inventory field."""
+    return "\t" not in value and "\n" not in value and "\r" not in value

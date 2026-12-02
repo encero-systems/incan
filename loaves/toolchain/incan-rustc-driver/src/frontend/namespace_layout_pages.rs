@@ -85,9 +85,16 @@ impl LayoutPages {
                 layouts,
             })?;
             let directory = output.join(namespace_layout_output_directory());
-            std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+            std::fs::create_dir_all(&directory).map_err(|error| {
+                format!(
+                    "cannot create namespace layout directory {}: {error}",
+                    directory.display()
+                )
+            })?;
             let key = hex::encode(Sha256::digest(source.as_bytes()));
-            std::fs::write(directory.join(key), bytes).map_err(|error| error.to_string())?;
+            let page = directory.join(key);
+            std::fs::write(&page, bytes)
+                .map_err(|error| format!("cannot write namespace layout page {}: {error}", page.display()))?;
         }
         Ok(())
     }

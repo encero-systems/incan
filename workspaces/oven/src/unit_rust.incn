@@ -194,7 +194,7 @@ def compile_retained_library(
     register_root(store, library.project_root, f"library\t{library.package}", [identity])?
     label = f"unit {library.package} library"
     if let Some(fact) = find(store, identity)?:
-        if library.library_publication != "":
+        if library.publication_profile() is not None:
             _ = provider_call_shapes_member(store, fact)?
         view_directory(store, fact, directory)?
         trace(f"{label}: reused")
@@ -202,7 +202,7 @@ def compile_retained_library(
     # 2. A concurrent bake of the same identity is waited for, not repeated.
     held = claim(store, identity)?
     if let Some(fact) = find(store, identity)?:
-        if library.library_publication != "":
+        if library.publication_profile() is not None:
             _ = provider_call_shapes_member(store, fact)?
         view_directory(store, fact, directory)?
         trace(f"{label}: reused (built meanwhile by another command)")
@@ -211,9 +211,9 @@ def compile_retained_library(
     staged = staging(store, identity, prior_size(store, unit_name(library)))?
     stage_vocabulary(library, staged)?
     # Graph rows and the checker report are private to this invocation; only the admitted member reaches the Fact.
-    capture = match library.library_publication:
-        "" => None
-        _ => Some(scratch_directory()?)
+    capture = match library.publication_profile():
+        None => None
+        Some(_) => Some(scratch_directory()?)
     let private: Borrowed[Option[TemporaryDirectory]] = capture
     rows = match private:
         Some(directory) => Some(directory.path().joinpath("library-local" + LIBRARY_OWNER_OUTPUT_SUFFIX))
@@ -273,12 +273,15 @@ def compile_unbaked(
 
 
 def library_reason(store: Path, library: UnitDescription) -> str:
-    """Why a library is baked: nothing was baked under its name yet, or what was is for other inputs."""
+    """
+    Why a library is baked: nothing was baked under its name yet, what was is for other inputs, or the stored name
+    cannot be read, with the cause.
+    """
     match lookup(store, unit_name(library)):
         Ok(found) =>
             if found is not None:
                 return "inputs changed"
-        Err(_) => pass
+        Err(reason) => return f"the stored build cannot be read: {reason}"
     return "no stored build"
 
 

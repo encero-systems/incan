@@ -1,6 +1,9 @@
 //! Public namespace materialization over checked API metadata packages (issue 948).
 
-use super::super::*;
+use super::super::{
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadataPackage, checked_api_public_module_paths,
+    checked_api_public_namespace, materialize_checked_api_public_namespaces,
+};
 use super::metadata_for;
 
 #[test]

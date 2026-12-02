@@ -50,6 +50,9 @@ pub class App:
         This method blocks until the server is shut down.
         Compiles to axum::serve() with Tokio runtime.
 
+        A server that cannot start, because `host` and `port` do not form a bind address or the port cannot be bound,
+        or that stops with an error, raises a runtime error naming the failure, and the program stops.
+
         Args:
             host: Bind address (default: "127.0.0.1")
             port: Port number (default: 8080)

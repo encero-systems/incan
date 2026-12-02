@@ -10,11 +10,34 @@ from std.json import JsonValue
 from benchmark_body_ranges import BodyDemand, Surface, indexed_surface, needed_ranges, range_key
 from benchmark_graph_frames import GraphFrames, required_graph_frames
 from compiler_record_admission import compiler_record_profile
-from files import parse_json, read, read_json, write
-from json_fields import array_value, required_items, required_text, string_value
+from files import parse_json, read, read_bytes, read_json, write
+from home_paths import TOOLCHAIN
+from json_fields import array_value, required_flag, required_int, required_items, required_text, string_value
 from observation import file_digest
+from sealed_set import (
+    MANIFEST_ENTRIES_PART,
+    MANIFEST_FORMAT_PART,
+    MANIFEST_OBJECTS_PART,
+    MANIFEST_ORIGIN_PART,
+    MANIFEST_PRODUCER_PART,
+    MANIFEST_PROFILE_PART,
+)
+from sealed_set_types import ENTRY_KEY_PART, ENTRY_REVISION_PART, ENTRY_VALUE_PART
 from unit_transport import descriptor_path, read_unit_document
 from toolchain import located
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
+
+# The lines of the measured build's `identity.txt`, as the module-edit benchmark writes them, that name the digests of
+# the measured Oven, its compiler driver and the toolchain manifest.
+const OVEN_DIGEST_LINE: int = 2
+const DRIVER_DIGEST_LINE: int = 4
+const MANIFEST_DIGEST_LINE: int = 5
+# An installed compiler record's key is `loaf/PROFILE/NAME/FAMILY/ORDINAL/SELECTOR`; its facet leaves the ordinal out.
+const KEY_ORDINAL_PART: int = 4
+const KEY_SELECTOR_PART: int = 5
+# The column of a native plan report's `plan\tfunctions` line that counts the emitted functions.
+const PLAN_FUNCTIONS_COLUMN: int = 2
 
 
 model Selection:
@@ -25,16 +48,6 @@ model Selection:
     directory_root: str
     lengths: Dict[str, int] = {}
     facets: Dict[str, list[str]] = {}
-
-
-model Census:
-    """Keep all measured reads and all failures, including repeats of one key."""
-
-    overhead_bytes: int = 0
-    counts: Dict[str, int] = {}
-    sizes: Dict[str, int] = {}
-    problems: list[str] = []
-    rows: list[str] = ["class\treads\tbytes\tkey"]
 
 
 def main() -> None:
@@ -58,22 +71,44 @@ def main() -> None:
 
 
 def compare(hello: Path, output: Path) -> Result[None, str]:
-    """Use a separate dependency inspection and bakery after the timed cold build has finished."""
+    """
+    Compare the measured cold build with evidence collected by a separate dependency inspection.
+
+    1. Authenticate the installed toolchain and inspect the pinned source.
+    2. Compute the required reads from the inspected dependency trace.
+    3. Compare those requirements with the measured reads and write the verdict.
+    """
+    # 1. Run inspection only after checking the measured input's identity.
+    selected, trace, source, unit = inspect_dependencies(hello, output)?
+    # 2. Resolve requirements from the independent trace and published artifact ranges.
+    mut census = Census(selected=selected)
+    expected, surfaces = census.expected_reads(trace, source, unit)?
+    # 3. Join the independent requirements to the measurements of the cold build.
+    return census.write_comparison(hello, output, surfaces, expected)
+
+
+def inspect_dependencies(hello: Path, output: Path) -> Result[tuple[Selection, Path, Path, JsonValue], str]:
+    """Check the measured pins, then inspect the same source with a separate Bakery."""
     oven = Path(get_or("INCAN", ""))
     home = Path(get_or("INCAN_HOME", ""))
-    toolchain = home.joinpath("toolchains/0.6.0-dev.10")
+    toolchain = home.joinpath("toolchains").joinpath(TOOLCHAIN)
     manifest = read_json(toolchain.joinpath("toolchain.json"))?
     provenance = read(hello.parent().joinpath("identity.txt"))?.split("\n")
-    if len(provenance) < 6 or provenance[2] != file_digest(oven)? or provenance[4] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))? or provenance[5] != file_digest(toolchain.joinpath("toolchain.json"))?:
+    if (
+        len(provenance) < 6
+        or provenance[OVEN_DIGEST_LINE] != file_digest(oven)?
+        or provenance[DRIVER_DIGEST_LINE] != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?
+        or provenance[MANIFEST_DIGEST_LINE] != file_digest(toolchain.joinpath("toolchain.json"))?
+    ):
         return Err("candidate client, compiler or toolchain pin differs from the measured build")
     selected = sealed_selection(toolchain, manifest)?
     trace = output.joinpath("dependency-trace")
-    trace.mkdir(false, false).map_err((error) => error.message())?
+    io_result(trace.mkdir(false, false))?
     source = hello.joinpath("src/hello.incn")
     if file_digest(source)? != read(hello.joinpath("cold.source.sha256"))?.strip():
         return Err("hello source differs from the measured input")
     inspector = home.joinpath("bin/oven")
-    if file_digest(inspector)? != provenance[2]:
+    if file_digest(inspector)? != provenance[OVEN_DIGEST_LINE]:
         return Err("installed Oven operational surface differs from the measured client")
     executed = Command.new(inspector.0).args(["inspect", "dependencies", source.0, "--profile", "release"])
         .env("INCAN_HOME", home.0).env("INCAN_ENGINE_TRACE", trace.0)
@@ -86,170 +121,11 @@ def compare(hello: Path, output: Path) -> Result[None, str]:
         return Err("dependency inspection refused; see dependencies.stderr")
     mut typed = false
     if let Some(flag) = manifest.get("unit_descriptor_crumb"):
-        typed = flag.expect_bool().map_err((error) => error.message())?
+        typed = json_result(flag.expect_bool())?
     unit = read_unit_document(descriptor_path(hello.joinpath("src/target/incan/units"), "hello", typed))?
     if required_text(unit, "source")? != source.0 or required_text(unit, "profile")? != "release":
         return Err("dependency inspector selected a different source or profile")
-    mut profiles: Dict[str, set[str]] = {}
-    mut directories: Dict[str, Path] = {}
-    for loaf in required_items(unit, "loaves")?:
-        name = required_text(loaf, "name")?
-        directory = Path(required_text(loaf, "dir")?)
-        if name in directories and directories[name].0 != directory.0:
-            return Err(f"ambiguous installed loaf: {name}")
-        directories[name] = directory
-        standard = loaf.require("standard").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?
-        profile = directory.name()
-        if standard and profile in ["release", "debug"]:
-            mut names = profiles.get(profile).unwrap_or(set())
-            names.add(name)
-            profiles[profile] = names
-    mut roots: list[BodyDemand] = []
-    mut surfaces: Dict[str, Surface] = {}
-    mut fragment_digests: Dict[str, str] = {}
-    mut expected: Dict[str, int] = {}
-    mut census = Census()
-    mut runtime: set[str] = set()
-    for profile in sorted([key for key in profiles.keys()]):
-        names = profiles[profile]
-        roster = "\n".join(sorted([name for name in names]))
-        selector = f"loaf/{profile}/@compiler/capabilities/" + name_hash(roster)
-        records = selected.facets.get(selector, [])
-        if len(records) > 1:
-            return Err("ambiguous capabilities for the unit's admitted package names")
-        for key in records:
-            expected[key] = selected.lengths[key]
-            census.rows.append(f"required-global-capabilities\t1\t{selected.lengths[key]}\t{key}")
-    mut reached: set[str] = set()
-    mut declared = -1
-    for row in events(trace)?:
-        phase = required_text(row, "phase")?
-        if phase == "dependency_roots_complete":
-            if declared >= 0 or required_text(row, "source")? != source.0:
-                return Err("mixed dependency-root completions")
-            declared = number(row, "roots")?
-            continue
-        if phase == "body_fragment_read":
-            match row.get("fragment_digest"):
-                Some(value) =>
-                    member = required_text(row, "loaf")? + "\t" + required_text(row, "identity")?
-                    digest = string_value(value)?
-                    if member in fragment_digests and fragment_digests[member] != digest:
-                        return Err("conflicting fragment digests for " + member)
-                    fragment_digests[member] = digest
-                None => pass
-            continue
-        if phase not in ["dependency_root", "dependency_fact", "dependency_family", "body_surface_open"]:
-            continue
-        name = required_text(row, "loaf")?
-        if name not in directories:
-            return Err(f"dependency inspector referenced unprepared Loaf {name}")
-        prefix = "loaf/" + directories[name].name() + "/" + name + "/"
-        if phase in ["dependency_root", "dependency_family"]:
-            reached.add(name)
-        if phase == "body_surface_open":
-            if name not in surfaces:
-                surfaces[name] = indexed_surface(row, directories[name])?
-            elif surfaces[name].digest != required_text(row, "digest")?:
-                return Err(f"dependency inspector selected conflicting surfaces for {name}")
-        elif phase == "dependency_root":
-            if required_text(row, "source")? != source.0:
-                return Err("dependency root has a different source")
-            identity = required_text(row, "identity")?
-            roots.append(BodyDemand(identity=identity))
-            binding = required_text(row, "runtime")?
-            census.rows.append(f"semantic-root\t1\tunknown\t{name}\t{identity}")
-            if binding != "":
-                runtime.add(name + "/" + binding)
-        elif phase == "dependency_family":
-            family = required_text(row, "family")?
-            if family != "vocabulary":
-                return Err(f"unrecognized singleton dependency family: {family}")
-            keys = [key for key in selected.lengths.keys() if key.startswith(prefix + family + "/")]
-            if len(keys) != 1:
-                census.problems.append(f"missing or ambiguous {family} for {name}")
-            for key in keys:
-                expected[key] = selected.lengths[key]
-        elif phase == "dependency_fact":
-            family = required_text(row, "family")?
-            member = required_text(row, "name")?
-            selector = prefix + family + "/" + name_hash(member)
-            for key in selected.facets.get(selector, []):
-                reached.add(name)
-                expected[key] = selected.lengths[key]
-            if selector not in selected.facets:
-                census.rows.append(f"absent-named-fact\t0\t0\t{selector}\t{member}")
-                if family in ["public-namespace", "type-scope"]:
-                    census.problems.append(f"fallback needed for unaddressed {family}: {name}/{member}")
-    if declared != len(roots) or declared < 0:
-        census.problems.append("semantic root inventory is incomplete")
-    mut selected_surfaces: set[str] = set()
-    mut ranges: Dict[str, int] = {}
-    mut members: set[str] = set()
-    match needed_ranges(roots, surfaces, fragment_digests):
-        Ok((found, owners, identities)) =>
-            ranges = found
-            selected_surfaces = owners
-            members = identities
-        Err(reason) => census.problems.append("body range closure unresolved: " + reason)
-    for owner in selected_surfaces:
-        reached.add(owner)
-    for name in reached:
-        prefix = "loaf/" + directories[name].name() + "/" + name + "/"
-        for key in selected.facets.get(prefix + "metadata/" + name_hash(name), []):
-            expected[key] = selected.lengths[key]
-        if name in selected_surfaces:
-            heads = selected.facets.get(prefix + "executable-range-set/" + name_hash(name), [])
-            if len(heads) == 1:
-                expected[heads[0]] = selected.lengths[heads[0]]
-                for member in members:
-                    pair = member.split("\t")
-                    if pair[0] == name:
-                        addressed = selected.facets.get(prefix + "executable-range/" + name_hash(pair[1]), [])
-                        if len(addressed) != 1:
-                            census.problems.append(f"missing or ambiguous executable member: {member}")
-                        for key in addressed:
-                            expected[key] = selected.lengths[key]
-            else:
-                census.problems.append("installed package lacks a unique authenticated range head: " + name)
-                for key in selected.facets.get(prefix + "executable-descriptor/" + name_hash(name), []):
-                    expected[key] = selected.lengths[key]
-    for binding in sorted([item for item in runtime]):
-        parts = binding.split("/")
-        if len(parts) != 2:
-            return Err(f"unexpected runtime binding identity: {binding}")
-        selector = "loaf/" + directories[parts[0]].name() + "/" + parts[0] + "/runtime-binding/" + name_hash(parts[1])
-        matches = selected.facets.get(selector, [])
-        if len(matches) == 0:
-            census.rows.append(f"selected-runtime-binding\t1\tunknown\t{binding}")
-            census.problems.append(f"installed runtime group lacks a separately addressed binding: {binding}")
-        for key in matches:
-            expected[key] = selected.lengths[key]
-            census.rows.append(f"selected-runtime-binding\t1\t{selected.lengths[key]}\t{binding}")
-    for key in ranges.keys():
-        expected["body/" + key] = ranges[key]
-    observed(hello.joinpath("cold-trace"), selected, surfaces, census)?
-    reconcile(expected, census)
-    frames(hello.joinpath("cold.stdout"), hello.joinpath("cold-store"), census)?
-    match read(hello.joinpath("cold.native-plan.tsv")):
-        Err(reason) => census.problems.append("missing emitted function report: " + reason)
-        Ok(plan) =>
-            mut count = 0
-            mut reported = ""
-            for line in plan.split("\n"):
-                fields = line.split("\t")
-                if line.startswith("plan\tfunctions\t") and len(fields) >= 3:
-                    reported = fields[2]
-                if line.startswith("plan-function\t") and len(fields) >= 4:
-                    count += 1
-                    census.rows.append("emitted-function\t1\tunknown\t" + fields[len(fields) - 2] + "\t" + fields[len(fields) - 1])
-            if count == 0 or str(count) != reported:
-                census.problems.append("emitted function inventory is incomplete")
-    write(output.joinpath("census.tsv"), "\n".join(census.rows) + "\n")?
-    if len(census.problems) > 0:
-        return Err("\n".join(sorted([item for item in set(census.problems)])))
-    write(output.joinpath("verdict.txt"), "passed\n")?
-    return Ok(None)
+    return Ok((selected, trace, source, unit))
 
 
 def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, str]:
@@ -257,23 +133,28 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
     pin = manifest.require("compiler_records").map_err((error) => "installed compiler record pin missing: " + error.message())?
     directory = toolchain.joinpath(required_text(pin, "root")?)
     path = directory.joinpath("manifest.json")
-    encoded = path.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(path)?
     directory_digest = required_text(pin, "digest")?
     directory_bytes = len(encoded)
     if hexlify(sha256.digest(encoded)) != directory_digest:
         return Err("installed directory differs from the measured toolchain pin")
     table = array_value(parse_json(str(RustString.from_utf8(encoded).map_err((error) => str(error))?))?)?
-    if len(table) != 10 or string_value(table[0])? != "incan.sealed-set/2":
+    if len(table) != 10 or string_value(table[MANIFEST_FORMAT_PART])? != "incan.sealed-set/2":
         return Err("unrecognized installed directory format")
     expected = compiler_record_profile()
-    profile = [string_value(field)? for field in array_value(table[1])?]
-    if profile != [expected.identity, expected.schema, expected.codec] or string_value(table[2])? != "installed-toolchain" or string_value(table[3])? != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?:
+    profile = [string_value(field)? for field in array_value(table[MANIFEST_PROFILE_PART])?]
+    if (
+        profile != [expected.identity, expected.schema, expected.codec]
+        or string_value(table[MANIFEST_ORIGIN_PART])? != "installed-toolchain"
+        or string_value(table[MANIFEST_PRODUCER_PART])?
+        != file_digest(Path(located(toolchain, required_text(manifest, "driver")?)))?
+    ):
         return Err("sealed set has an unrelated profile, origin or compiler producer")
     mut sizes: Dict[str, int] = {}
-    for item in array_value(table[8])?:
+    for item in array_value(table[MANIFEST_OBJECTS_PART])?:
         pair = array_value(item)?
         digest = string_value(pair[0])?
-        size = pair[1].expect_int().map_err((error) => error.message())?
+        size = json_result(pair[1].expect_int())?
         if digest in sizes or len(digest) != 64 or size < 0:
             return Err("duplicated or malformed object in the authenticated directory")
         sizes[digest] = size
@@ -283,194 +164,406 @@ def sealed_selection(toolchain: Path, manifest: JsonValue) -> Result[Selection, 
         if top == "":
             return Err("empty installed record directory root")
     mut selected = Selection(directory_digest=directory_digest, directory_bytes=directory_bytes, directory_root=top)
-    for item in array_value(table[5])?:
+    for item in array_value(table[MANIFEST_ENTRIES_PART])?:
         entry = array_value(item)?
-        key = string_value(entry[0])?
-        value = string_value(entry[2])?
+        key = string_value(entry[ENTRY_KEY_PART])?
+        value = string_value(entry[ENTRY_VALUE_PART])?
         parts = key.split("/")
-        if len(parts) != 6 or parts[0] != "loaf" or key in selected.lengths or value not in sizes or value != string_value(entry[1])?:
+        if (
+            len(parts) != 6 or parts[0] != "loaf" or key in selected.lengths or value not in sizes
+            or value != string_value(entry[ENTRY_REVISION_PART])?
+        ):
             return Err(f"unrecognized installed compiler record {key}")
         selected.lengths[key] = sizes[value]
-        selector = "/".join(parts[:4]) + "/" + parts[5]
+        selector = "/".join(parts[:KEY_ORDINAL_PART]) + "/" + parts[KEY_SELECTOR_PART]
         selected.facets[selector] = selected.facets.get(selector, []) + [key]
     return Ok(selected)
 
 
-def observed(trace: Path, selected: Selection, surfaces: Dict[str, Surface], mut census: Census) -> Result[None, str]:
-    """Read physical events from the timed build only, including whole-surface authentication and repeat opens."""
-    mut paths: Dict[str, str] = {}
-    mut reads = 0
-    mut directory_reads = 0
-    mut directory_bytes = 0
-    mut sealed: set[str] = set()
-    for row in events(trace)?:
-        phase = required_text(row, "phase")?
-        if phase == "record_directory_pages":
-            size = number(row, "bytes")?
-            top = required_text(row, "root")?
-            if selected.directory_root == "" or top != selected.directory_root or required_text(row, "digest")? != selected.directory_digest or size < 0:
-                census.problems.append("compiler read pages outside the toolchain's authenticated directory")
-            directory_reads += 1
-            directory_bytes += size
-            census.overhead_bytes += size
-            selector = required_text(row, "selector")?
-            if selector.endswith("/runtime-binding/"):
-                mut limit = 0
-                match row.get("limit"):
-                    Some(_) => limit = number(row, "limit")?
+model Census:
+    """Keep all measured reads and all failures, including repeats of one key."""
+
+    # The installed toolchain's sealed records, indexed independently of the measured build.
+    selected: Selection
+    overhead_bytes: int = 0
+    counts: Dict[str, int] = {}
+    sizes: Dict[str, int] = {}
+    problems: list[str] = []
+    rows: list[str] = ["class\treads\tbytes\tkey"]
+
+    def expected_reads(
+        mut self, trace: Path, source: Path, unit: JsonValue,
+    ) -> Result[tuple[Dict[str, int], Dict[str, Surface]], str]:
+        """Resolve the compiler, runtime binding, and body fragment reads required by the inspected source."""
+        mut expected: Dict[str, int] = {}
+        directories = self.admitted_reads(unit, expected)?
+        mut roots: list[BodyDemand] = []
+        mut surfaces: Dict[str, Surface] = {}
+        mut fragment_digests: Dict[str, str] = {}
+        mut runtime: set[str] = set()
+        mut reached: set[str] = set()
+        mut declared = -1
+        for row in events(trace)?:
+            phase = required_text(row, "phase")?
+            if phase == "dependency_roots_complete":
+                if declared >= 0 or required_text(row, "source")? != source.0:
+                    return Err("mixed dependency-root completions")
+                declared = number(row, "roots")?
+                continue
+            if phase == "body_fragment_read":
+                match row.get("fragment_digest"):
+                    Some(value) =>
+                        member = required_text(row, "loaf")? + "\t" + required_text(row, "identity")?
+                        digest = string_value(value)?
+                        if member in fragment_digests and fragment_digests[member] != digest:
+                            return Err("conflicting fragment digests for " + member)
+                        fragment_digests[member] = digest
                     None => pass
-                if limit != 1:
-                    census.problems.append("enumerated runtime bindings beyond the selected calls: " + selector)
-            census.rows.append(f"directory-page-selection\t1\t{size}\t{selector}")
-        elif phase == "record_directory_read":
-            if selected.directory_root != "":
-                census.problems.append("compiler read the entire manifest despite an authenticated lookup index")
-            size = number(row, "bytes")?
-            if required_text(row, "digest")? != selected.directory_digest or size != selected.directory_bytes:
-                census.problems.append("opened a compiler directory that differs from the independently pinned manifest")
-            directory_reads += 1
-            census.overhead_bytes += size
-            directory_bytes += size
-            census.rows.append(f"sealed-directory\t1\t{size}\t{selected.directory_digest}")
-        elif phase == "body_surface_open":
-            path = required_text(row, "path")?
-            digest = required_text(row, "digest")?
-            package = required_text(row, "loaf")?
-            if package not in surfaces or surfaces[package].digest != digest:
-                census.problems.append("measured a surface outside authenticated selection: " + path)
-            paths[path] = digest
-            header = number(row, "header_bytes")?
-            verified = number(row, "verified_bytes")?
-            match row.get("proof"):
-                Some(proof) =>
-                    if proof.as_str().unwrap_or("") == "sealed-range":
-                        sealed.add(path)
-                None => pass
-            census.overhead_bytes += verified + header
-            if verified > 0 or header > 0:
-                census.problems.append(f"whole-sidecar verification read {verified} bytes and header read {header} bytes: {path}")
-            census.rows.append(f"verification-scan\t1\t{verified}\t{path}")
-            census.rows.append(f"surface-header\t1\t{header}\t{path}")
-        elif phase in ["body_fragment_read", "record_read"]:
-            mut key = ""
-            if phase == "record_read":
-                key = required_text(row, "record")?
-                if key not in selected.lengths:
-                    census.problems.append("read outside installed pin: " + key)
-            else:
+                continue
+            if phase not in ["dependency_root", "dependency_fact", "dependency_family", "body_surface_open"]:
+                continue
+            name = required_text(row, "loaf")?
+            if name not in directories:
+                return Err(f"dependency inspector referenced unprepared Loaf {name}")
+            prefix = "loaf/" + directories[name].name() + "/" + name + "/"
+            if phase in ["dependency_root", "dependency_family"]:
+                reached.add(name)
+            if phase == "body_surface_open":
+                if name not in surfaces:
+                    surfaces[name] = indexed_surface(row, directories[name])?
+                elif surfaces[name].digest != required_text(row, "digest")?:
+                    return Err(f"dependency inspector selected conflicting surfaces for {name}")
+            elif phase == "dependency_root":
+                if required_text(row, "source")? != source.0:
+                    return Err("dependency root has a different source")
+                identity = required_text(row, "identity")?
+                roots.append(BodyDemand(identity=identity))
+                binding = required_text(row, "runtime")?
+                self.rows.append(f"semantic-root\t1\tunknown\t{name}\t{identity}")
+                if binding != "":
+                    runtime.add(name + "/" + binding)
+            elif phase == "dependency_family":
+                family = required_text(row, "family")?
+                if family != "vocabulary":
+                    return Err(f"unrecognized singleton dependency family: {family}")
+                keys = [key for key in self.selected.lengths.keys() if key.startswith(prefix + family + "/")]
+                if len(keys) != 1:
+                    self.problems.append(f"missing or ambiguous {family} for {name}")
+                for key in keys:
+                    expected[key] = self.selected.lengths[key]
+            elif phase == "dependency_fact":
+                family = required_text(row, "family")?
+                member = required_text(row, "name")?
+                selector = prefix + family + "/" + name_hash(member)
+                for key in self.selected.facets.get(selector, []):
+                    reached.add(name)
+                    expected[key] = self.selected.lengths[key]
+                if selector not in self.selected.facets:
+                    self.rows.append(f"absent-named-fact\t0\t0\t{selector}\t{member}")
+                    if family in ["public-namespace", "type-scope"]:
+                        self.problems.append(f"fallback needed for unaddressed {family}: {name}/{member}")
+        if declared != len(roots) or declared < 0:
+            self.problems.append("semantic root inventory is incomplete")
+        mut selected_surfaces: set[str] = set()
+        mut ranges: Dict[str, int] = {}
+        mut members: set[str] = set()
+        match needed_ranges(roots, surfaces, fragment_digests):
+            Ok((found, owners, identities)) =>
+                ranges = found
+                selected_surfaces = owners
+                members = identities
+            Err(reason) => self.problems.append("body range closure unresolved: " + reason)
+        for owner in selected_surfaces:
+            reached.add(owner)
+        for name in reached:
+            prefix = "loaf/" + directories[name].name() + "/" + name + "/"
+            for key in self.selected.facets.get(prefix + "metadata/" + name_hash(name), []):
+                expected[key] = self.selected.lengths[key]
+            if name in selected_surfaces:
+                heads = self.selected.facets.get(prefix + "executable-range-set/" + name_hash(name), [])
+                if len(heads) == 1:
+                    expected[heads[0]] = self.selected.lengths[heads[0]]
+                    for member in members:
+                        pair = member.split("\t")
+                        if pair[0] == name:
+                            addressed = self.selected.facets.get(prefix + "executable-range/" + name_hash(pair[1]), [])
+                            if len(addressed) != 1:
+                                self.problems.append(f"missing or ambiguous executable member: {member}")
+                            for key in addressed:
+                                expected[key] = self.selected.lengths[key]
+                else:
+                    self.problems.append("installed package lacks a unique authenticated range head: " + name)
+                    for key in self.selected.facets.get(prefix + "executable-descriptor/" + name_hash(name), []):
+                        expected[key] = self.selected.lengths[key]
+        for binding in sorted([item for item in runtime]):
+            parts = binding.split("/")
+            if len(parts) != 2:
+                return Err(f"unexpected runtime binding identity: {binding}")
+            selector = f"loaf/{directories[parts[0]].name()}/{parts[0]}/runtime-binding/" + name_hash(parts[1])
+            matches = self.selected.facets.get(selector, [])
+            if len(matches) == 0:
+                self.rows.append(f"selected-runtime-binding\t1\tunknown\t{binding}")
+                self.problems.append(f"installed runtime group lacks a separately addressed binding: {binding}")
+            for key in matches:
+                expected[key] = self.selected.lengths[key]
+                self.rows.append(f"selected-runtime-binding\t1\t{self.selected.lengths[key]}\t{binding}")
+        for key in ranges.keys():
+            expected["body/" + key] = ranges[key]
+        return Ok((expected, surfaces))
+
+    def admitted_reads(mut self, unit: JsonValue, mut expected: Dict[str, int]) -> Result[Dict[str, Path], str]:
+        """Index the admitted Loaves and record capabilities for each standard profile."""
+        mut profiles: Dict[str, set[str]] = {}
+        mut directories: Dict[str, Path] = {}
+        for loaf in required_items(unit, "loaves")?:
+            name = required_text(loaf, "name")?
+            directory = Path(required_text(loaf, "dir")?)
+            if name in directories and directories[name].0 != directory.0:
+                return Err(f"ambiguous installed loaf: {name}")
+            directories[name] = directory
+            standard = required_flag(loaf, "standard")?
+            profile = directory.name()
+            if standard and profile in ["release", "debug"]:
+                mut names = profiles.get(profile).unwrap_or(set())
+                names.add(name)
+                profiles[profile] = names
+        for profile in sorted([key for key in profiles.keys()]):
+            names = profiles[profile]
+            roster = "\n".join(sorted([name for name in names]))
+            selector = f"loaf/{profile}/@compiler/capabilities/" + name_hash(roster)
+            records = self.selected.facets.get(selector, [])
+            if len(records) > 1:
+                return Err("ambiguous capabilities for the unit's admitted package names")
+            for key in records:
+                expected[key] = self.selected.lengths[key]
+                self.rows.append(f"required-global-capabilities\t1\t{self.selected.lengths[key]}\t{key}")
+        return Ok(directories)
+
+    def write_comparison(
+        mut self, hello: Path, output: Path, surfaces: Dict[str, Surface], expected: Dict[str, int],
+    ) -> Result[None, str]:
+        """Compare the cold trace and graph frames with the required reads, then write the result."""
+        self.observe(hello.joinpath("cold-trace"), surfaces)?
+        self.reconcile(expected)
+        self.cross_check_frames(hello.joinpath("cold.stdout"), hello.joinpath("cold-store"))?
+        match read(hello.joinpath("cold.native-plan.tsv")):
+            Err(reason) => self.problems.append("missing emitted function report: " + reason)
+            Ok(plan) =>
+                mut count = 0
+                mut reported = ""
+                for line in plan.split("\n"):
+                    fields = line.split("\t")
+                    if line.startswith("plan\tfunctions\t") and len(fields) >= 3:
+                        reported = fields[PLAN_FUNCTIONS_COLUMN]
+                    if line.startswith("plan-function\t") and len(fields) >= 4:
+                        count += 1
+                        function = fields[len(fields) - 2] + "\t" + fields[len(fields) - 1]
+                        self.rows.append("emitted-function\t1\tunknown\t" + function)
+                if count == 0 or str(count) != reported:
+                    self.problems.append("emitted function inventory is incomplete")
+        write(output.joinpath("census.tsv"), "\n".join(self.rows) + "\n")?
+        if len(self.problems) > 0:
+            return Err("\n".join(sorted([item for item in set(self.problems)])))
+        write(output.joinpath("verdict.txt"), "passed\n")?
+        return Ok(None)
+
+    def observe(mut self, trace: Path, surfaces: Dict[str, Surface]) -> Result[None, str]:
+        """Read physical events from the timed build only, including whole-surface authentication and repeat opens."""
+        mut paths: Dict[str, str] = {}
+        mut reads = 0
+        mut directory_reads = 0
+        mut directory_bytes = 0
+        mut sealed: set[str] = set()
+        for row in events(trace)?:
+            phase = required_text(row, "phase")?
+            if phase == "record_directory_pages":
+                size = number(row, "bytes")?
+                top = required_text(row, "root")?
+                if (
+                    self.selected.directory_root == "" or top != self.selected.directory_root
+                    or required_text(row, "digest")? != self.selected.directory_digest or size < 0
+                ):
+                    self.problems.append("compiler read pages outside the toolchain's authenticated directory")
+                directory_reads += 1
+                directory_bytes += size
+                self.overhead_bytes += size
+                selector = required_text(row, "selector")?
+                if selector.endswith("/runtime-binding/"):
+                    mut limit = 0
+                    match row.get("limit"):
+                        Some(_) => limit = number(row, "limit")?
+                        None => pass
+                    if limit != 1:
+                        self.problems.append("enumerated runtime bindings beyond the selected calls: " + selector)
+                self.rows.append(f"directory-page-selection\t1\t{size}\t{selector}")
+            elif phase == "record_directory_read":
+                if self.selected.directory_root != "":
+                    self.problems.append("compiler read the entire manifest despite an authenticated lookup index")
+                size = number(row, "bytes")?
+                if (
+                    required_text(row, "digest")? != self.selected.directory_digest
+                    or size != self.selected.directory_bytes
+                ):
+                    self.problems.append(
+                        "opened a compiler directory that differs from the independently pinned manifest",
+                    )
+                directory_reads += 1
+                self.overhead_bytes += size
+                directory_bytes += size
+                self.rows.append(f"sealed-directory\t1\t{size}\t{self.selected.directory_digest}")
+            elif phase == "body_surface_open":
                 path = required_text(row, "path")?
-                if path not in paths:
-                    census.problems.append("unverified body range: " + path)
-                if path in sealed:
-                    if not row.require("range_authenticated").map_err((error) => error.message())?.expect_bool().map_err((error) => error.message())?:
-                        census.problems.append("selected fragment has no range authentication: " + path)
-                key = "body/" + range_key(paths.get(path, "unknown"), required_text(row, "identity")?, number(row, "offset")?, number(row, "absolute_offset")?)
-            size = number(row, "bytes")?
-            census.counts[key] = census.counts.get(key, 0) + 1
-            census.sizes[key] = census.sizes.get(key, 0) + size
-            reads += 1
-    census.rows.append(f"directory-physical-total\t{directory_reads}\t{directory_bytes}\t{selected.directory_digest}")
-    if directory_reads == 0 or directory_bytes == 0:
-        census.problems.append("missing physical read witness for the installed record directory")
-    if reads == 0:
-        census.problems.append("no measured compiler reads")
-    return Ok(None)
+                digest = required_text(row, "digest")?
+                package = required_text(row, "loaf")?
+                if package not in surfaces or surfaces[package].digest != digest:
+                    self.problems.append("measured a surface outside authenticated selection: " + path)
+                paths[path] = digest
+                header = number(row, "header_bytes")?
+                verified = number(row, "verified_bytes")?
+                match row.get("proof"):
+                    Some(proof) =>
+                        if proof.as_str().unwrap_or("") == "sealed-range":
+                            sealed.add(path)
+                    None => pass
+                self.overhead_bytes += verified + header
+                if verified > 0 or header > 0:
+                    self.problems.append(
+                        f"whole-sidecar verification read {verified} bytes and header read {header} bytes: {path}",
+                    )
+                self.rows.append(f"verification-scan\t1\t{verified}\t{path}")
+                self.rows.append(f"surface-header\t1\t{header}\t{path}")
+            elif phase in ["body_fragment_read", "record_read"]:
+                mut key = ""
+                if phase == "record_read":
+                    key = required_text(row, "record")?
+                    if key not in self.selected.lengths:
+                        self.problems.append("read outside installed pin: " + key)
+                else:
+                    path = required_text(row, "path")?
+                    if path not in paths:
+                        self.problems.append("unverified body range: " + path)
+                    if path in sealed:
+                        authenticated = required_flag(row, "range_authenticated")?
+                        if not authenticated:
+                            self.problems.append("selected fragment has no range authentication: " + path)
+                    key = "body/" + range_key(
+                        paths.get(path, "unknown"), required_text(row, "identity")?, number(row, "offset")?,
+                        number(row, "absolute_offset")?,
+                    )
+                size = number(row, "bytes")?
+                self.counts[key] = self.counts.get(key, 0) + 1
+                self.sizes[key] = self.sizes.get(key, 0) + size
+                reads += 1
+        total = f"directory-physical-total\t{directory_reads}\t{directory_bytes}\t{self.selected.directory_digest}"
+        self.rows.append(total)
+        if directory_reads == 0 or directory_bytes == 0:
+            self.problems.append("missing physical read witness for the installed record directory")
+        if reads == 0:
+            self.problems.append("no measured compiler reads")
+        return Ok(None)
 
+    def reconcile(mut self, expected: Dict[str, int]) -> None:
+        """Require one exact-length read per independently selected key or covered range and no unexplained reads."""
+        mut total_required = 0
+        mut total_observed = 0
+        mut read_count = 0
+        mut duplicates = 0
+        for key in sorted([item for item in expected.keys()]):
+            needed = expected[key]
+            total_required += needed
+            actual = self.sizes.get(key, 0)
+            reads = self.counts.get(key, 0)
+            self.rows.append(f"required\t1\t{needed}\t{key}")
+            if reads != 1 or actual != needed:
+                self.problems.append(f"requested {key}: required 1/{needed}, observed {reads}/{actual}")
+        for key in sorted([item for item in self.counts.keys()]):
+            actual = self.sizes[key]
+            reads = self.counts[key]
+            total_observed += actual
+            read_count += reads
+            duplicates += reads - 1
+            mut label = "observed"
+            if key not in expected:
+                label = "unexplained"
+                if "/runtime-bindings/" in key or "/public-identities/" in key or "/contract-metadata/" in key:
+                    label = "unresolved-group"
+                self.problems.append(f"{label}: {reads} reads/{actual} bytes for {key}")
+            self.rows.append(f"{label}\t{reads}\t{actual}\t{key}")
+        records = "sealed-records-and-body-fragments"
+        self.rows.append(f"known-required-total\t{len(expected)}\t{total_required}\t{records}")
+        self.rows.append(f"observed-total\t{read_count}\t{total_observed}\t{records}")
+        extra_reads = read_count - len(expected)
+        extra_bytes = total_observed - total_required
+        self.rows.append(f"observed-minus-known-required\t{extra_reads}\t{extra_bytes}\t{records}")
+        physical = total_observed + self.overhead_bytes
+        self.rows.append(
+            f"observed-physical-bytes\tunknown\t{physical}\tsealed-directory-record-values-and-executable-reads",
+        )
+        self.rows.append(f"repeated-reads\t{duplicates}\tunknown\t{records}")
+        if len(expected) == 0:
+            self.problems.append("empty required record inventory")
 
-def reconcile(expected: Dict[str, int], mut census: Census) -> None:
-    """Require one exact-length read per independently selected key or covered range and no unexplained reads."""
-    mut total_required = 0
-    mut total_observed = 0
-    mut read_count = 0
-    mut duplicates = 0
-    for key in sorted([item for item in expected.keys()]):
-        needed = expected[key]
-        total_required += needed
-        actual = census.sizes.get(key, 0)
-        reads = census.counts.get(key, 0)
-        census.rows.append(f"required\t1\t{needed}\t{key}")
-        if reads != 1 or actual != needed:
-            census.problems.append(f"requested {key}: required 1/{needed}, observed {reads}/{actual}")
-    for key in sorted([item for item in census.counts.keys()]):
-        actual = census.sizes[key]
-        reads = census.counts[key]
-        total_observed += actual
-        read_count += reads
-        duplicates += reads - 1
-        mut label = "observed"
-        if key not in expected:
-            label = "unexplained"
-            if "/runtime-bindings/" in key or "/public-identities/" in key or "/contract-metadata/" in key:
-                label = "unresolved-group"
-            census.problems.append(f"{label}: {reads} reads/{actual} bytes for {key}")
-        census.rows.append(f"{label}\t{reads}\t{actual}\t{key}")
-    census.rows.append(f"known-required-total\t{len(expected)}\t{total_required}\tsealed-records-and-body-fragments")
-    census.rows.append(f"observed-total\t{read_count}\t{total_observed}\tsealed-records-and-body-fragments")
-    census.rows.append(f"observed-minus-known-required\t{read_count - len(expected)}\t{total_observed - total_required}\tsealed-records-and-body-fragments")
-    census.rows.append(f"observed-physical-bytes\tunknown\t{total_observed + census.overhead_bytes}\tsealed-directory-record-values-and-executable-reads")
-    census.rows.append(f"repeated-reads\t{duplicates}\tunknown\tsealed-records-and-body-fragments")
-    if len(expected) == 0:
-        census.problems.append("empty required record inventory")
-
-
-def frames(path: Path, store: Path, mut census: Census) -> Result[None, str]:
-    """Cross-check graph read totals, preserve framing overhead and refuse frames without a selected-value witness."""
-    mut reports = 0
-    for line in read(path)?.split("\n"):
-        if not line.startswith("{") or "\"store_reads\"" not in line:
-            continue
-        report = parse_json(line)?
-        reports += 1
-        mut selection = GraphFrames()
-        match required_graph_frames(report, store):
-            Ok(verified) => selection = verified
-            Err(reason) => census.problems.append("graph selections unresolved: " + reason)
-        for root in selection.roots:
-            census.rows.append("semantic-graph-selection\t1\tunknown\t" + root)
-        census.problems += selection.unknown
-        mut covered: set[str] = set()
-        mut count = 0
-        mut physical = 0
-        mut logical = 0
-        for item in required_items(report, "store_reads")?:
-            key = required_text(item, "key")?
-            revision = required_text(item, "revision")?
-            reads = number(item, "reads")?
-            size = number(item, "value_bytes")?
-            frame = number(item, "frame_bytes")?
-            identity = revision + "\t" + key
-            if identity in covered:
-                census.problems.append(f"duplicate observed graph frame: {key} {revision}")
-            covered.add(identity)
-            if identity not in selection.lengths:
-                census.problems.append(f"graph frame outside the independently selected roots: {key} {revision}")
-            elif reads != 1 or selection.lengths[identity] != frame:
-                census.problems.append(f"required graph frame {key} {revision}: 1/{selection.lengths[identity]}, measured {reads}/{reads * frame}")
-            count += reads
-            physical += reads * frame
-            logical += reads * size
-            if reads < 1 or size < 0 or frame - size != 8 + len(key.encode("utf-8")):
-                census.problems.append("invalid graph store accounting: " + key)
-            census.rows.append(f"graph-frame\t{reads}\t{reads * frame}\t{key}\t{revision}")
-            census.rows.append(f"graph-value\t{reads}\t{reads * size}\t{key}\t{revision}")
-            census.rows.append(f"frame-overhead\t{reads}\t{reads * (frame - size)}\t{key}\t{revision}")
-        if count != number(report, "store_frames_read")? or physical != number(report, "store_frame_bytes")?:
-            census.problems.append("graph frame totals do not reconcile")
-        copied = number(report, "store_decoded_bytes")?
-        census.rows.append(f"graph-owned-copies\tunknown\t{copied}\tall-owned-values")
-        for identity in sorted([item for item in selection.lengths.keys()]):
-            census.rows.append(f"required-graph-frame\t1\t{selection.lengths[identity]}\t{identity}")
-            if identity not in covered:
-                census.problems.append("required graph frame was not read: " + identity)
-    if reports != 1:
-        census.problems.append(f"expected one engine proof, received {reports}")
-    return Ok(None)
+    def cross_check_frames(mut self, path: Path, store: Path) -> Result[None, str]:
+        """Cross-check graph read totals, keep framing overhead and refuse frames without a selected-value witness."""
+        mut reports = 0
+        for line in read(path)?.split("\n"):
+            if not line.startswith("{") or "\"store_reads\"" not in line:
+                continue
+            report = parse_json(line)?
+            reports += 1
+            mut selection = GraphFrames()
+            match required_graph_frames(report, store):
+                Ok(verified) => selection = verified
+                Err(reason) => self.problems.append("graph selections unresolved: " + reason)
+            for root in selection.roots:
+                self.rows.append("semantic-graph-selection\t1\tunknown\t" + root)
+            self.problems += selection.unknown
+            mut covered: set[str] = set()
+            mut count = 0
+            mut physical = 0
+            mut logical = 0
+            for item in required_items(report, "store_reads")?:
+                key = required_text(item, "key")?
+                revision = required_text(item, "revision")?
+                reads = number(item, "reads")?
+                size = number(item, "value_bytes")?
+                frame = number(item, "frame_bytes")?
+                identity = revision + "\t" + key
+                if identity in covered:
+                    self.problems.append(f"duplicate observed graph frame: {key} {revision}")
+                covered.add(identity)
+                if identity not in selection.lengths:
+                    self.problems.append(f"graph frame outside the independently selected roots: {key} {revision}")
+                elif reads != 1 or selection.lengths[identity] != frame:
+                    required = selection.lengths[identity]
+                    self.problems.append(
+                        f"required graph frame {key} {revision}: 1/{required}, measured {reads}/{reads * frame}",
+                    )
+                count += reads
+                physical += reads * frame
+                logical += reads * size
+                if reads < 1 or size < 0 or frame - size != 8 + len(key.encode("utf-8")):
+                    self.problems.append("invalid graph store accounting: " + key)
+                self.rows.append(f"graph-frame\t{reads}\t{reads * frame}\t{key}\t{revision}")
+                self.rows.append(f"graph-value\t{reads}\t{reads * size}\t{key}\t{revision}")
+                self.rows.append(f"frame-overhead\t{reads}\t{reads * (frame - size)}\t{key}\t{revision}")
+            if count != number(report, "store_frames_read")? or physical != number(report, "store_frame_bytes")?:
+                self.problems.append("graph frame totals do not reconcile")
+            copied = number(report, "store_decoded_bytes")?
+            self.rows.append(f"graph-owned-copies\tunknown\t{copied}\tall-owned-values")
+            for identity in sorted([item for item in selection.lengths.keys()]):
+                self.rows.append(f"required-graph-frame\t1\t{selection.lengths[identity]}\t{identity}")
+                if identity not in covered:
+                    self.problems.append("required graph frame was not read: " + identity)
+        if reports != 1:
+            self.problems.append(f"expected one engine proof, received {reports}")
+        return Ok(None)
 
 
 def events(trace: Path) -> Result[list[JsonValue], str]:
     """Read just the source-owned selection and physical I/O event kinds from each compiler trace."""
     mut result: list[JsonValue] = []
-    for name in sorted([path.0 for path in trace.iterdir().map_err((error) => error.message())?]):
+    for name in sorted([path.0 for path in io_result(trace.iterdir())?]):
         path = Path(name)
         if not path.name().startswith("engine-compiler-") or not path.name().endswith(".jsonl"):
             continue
@@ -479,14 +572,14 @@ def events(trace: Path) -> Result[list[JsonValue], str]:
                 continue
             for phase in ["dependency_root", "dependency_roots_complete", "dependency_fact", "dependency_family", "body_surface_open", "body_fragment_read", "record_read", "record_directory_read", "record_directory_pages"]:
                 if f"\"phase\":\"{phase}\"" in line:
-                    result.append(parse_json(line)?.require("fields").map_err((error) => error.message())?)
+                    result.append(json_result(parse_json(line)?.require("fields"))?)
                     break
     return Ok(result)
 
 
 def number(row: JsonValue, key: str) -> Result[int, str]:
     """Integer-valued trace or report field."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def name_hash(name: str) -> str:

@@ -23,6 +23,7 @@ use crate::frame::{
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_values::value_operand;
 use crate::models::constructor_index;
+use crate::plan_indices::plan_index;
 use crate::ranges::range_aggregate;
 use crate::result_carriers::frozen_operand;
 use crate::statements::{authenticated_component_operand, borrowed_payload, carrier_payload};
@@ -68,7 +69,7 @@ pub fn checked_aggregate(
                     operands.push(boundary_operand(builder, value, &ty, span)?);
                 }
             }
-            Ok(RvalueKind::Enum(owner as i64, variant as i64, operands))
+            Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), operands))
         }
         AggregateKind::Tuple => tuple_value(builder, elements, expected, span),
         AggregateKind::Constructor(target) => {
@@ -77,13 +78,13 @@ pub fn checked_aggregate(
                 ArgumentBinding::Resolved { defaulted_slots, .. } => {
                     if defaulted_slots.is_empty() {
                         let operands = model_field_operands(builder, index, elements, span)?;
-                        return Ok(RvalueKind::Model(index as i64, operands));
+                        return Ok(RvalueKind::Model(plan_index(index), operands));
                     }
                 }
                 _ => return Err("unsupported Body IR unresolved model constructor".into()),
             }
             let operands = model_default_arguments(module, builder, index, &target.binding, elements, span)?;
-            Ok(RvalueKind::Model(index as i64, operands))
+            Ok(RvalueKind::Model(plan_index(index), operands))
         }
         AggregateKind::Range => range_value(builder, elements, expected, span),
         _ => Err("unsupported Body IR Aggregate outside plain models".into()),
@@ -286,7 +287,7 @@ pub fn lower_string_field_assignment(
         TerminatorKind::Drop(destination.clone(), continuation, Unwind::Cleanup(cleanup)),
         span,
     );
-    builder.current = continuation as usize;
+    builder.select(continuation);
     forget_owned(builder, replacement.local);
     builder.emit(plan_assign(
         destination,

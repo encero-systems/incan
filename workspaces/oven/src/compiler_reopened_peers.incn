@@ -13,6 +13,16 @@ from compiler_body_values import SelectedBodyPage, encode_body_inventory, select
 from compiler_graph_records import reusable_owner_records
 from compiler_plan_values import LOWERING_PROFILE
 from publication import publish_binary
+from files import read_bytes
+
+# Where each operand of a reopened-peer supply sits: the bakery, the request directory, the private output directory and
+# the module, followed by the changed readers.
+const BAKERY_ARGUMENT: int = 0
+const DIRECTORY_ARGUMENT: int = 1
+const DESTINATION_ARGUMENT: int = 2
+const MODULE_ARGUMENT: int = 3
+const FIRST_READER_ARGUMENT: int = 4
+
 
 pub def selection(snapshot: Snapshot, origin: str) -> Result[SelectedBodyPage, str]:
     """Keep the identity of the request's pinned view. Each owner payload stays in the store until requested."""
@@ -24,12 +34,12 @@ pub def supply(arguments: list[str]) -> Result[None, str]:
     """Validate the exact previously selected module and materialize only its unaffected checker-backed owners."""
     if len(arguments) < 5:
         return Err("reopened peer selection needs a bakery, a request directory, a private output directory, a module and its changed readers")
-    bakery = Path(arguments[0])
-    directory = Path(arguments[1])
-    destination = Path(arguments[2])
-    source = arguments[3]
-    changed = set(arguments[4:])
-    raw = directory.joinpath(REOPEN_SELECTION).read_bytes().map_err((error) => error.message())?
+    bakery = Path(arguments[BAKERY_ARGUMENT])
+    directory = Path(arguments[DIRECTORY_ARGUMENT])
+    destination = Path(arguments[DESTINATION_ARGUMENT])
+    source = arguments[MODULE_ARGUMENT]
+    changed = set(arguments[FIRST_READER_ARGUMENT:])
+    raw = read_bytes(directory.joinpath(REOPEN_SELECTION))?
     selected = reopen_executable_snapshot(bakery.0, raw)?
     origin = selected.origin
     graph = selected.graph
@@ -46,7 +56,7 @@ pub def supply(arguments: list[str]) -> Result[None, str]:
             continue
         if len(offered) != 1:
             return Err("reopened module has conflicting placement pages")
-        if offered[0].read_bytes().map_err((error) => error.message())? != retained.value:
+        if read_bytes(offered[0])? != retained.value:
             return Err("reopened plan module differs from the selected snapshot")
         mut witnessed: set[str] = set()
         for read in retained.receipt.witnesses:

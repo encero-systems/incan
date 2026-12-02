@@ -4,16 +4,17 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import parse
 from engine_protocol_fixtures import stop_engine
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, write
 from scratch import scratch_directory
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_proof_reuses_the_settlement_manifest_before_publication() -> Result[None, str]:
     """Observe the worker between native completion and publication of the requested proof."""
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     project = root.joinpath("project")
     trace = root.joinpath("trace")
     store = root.joinpath("bakery")
@@ -55,7 +56,7 @@ def run_program(binary: str, project: Path, store: Path, trace: Path, options: l
 
 def check_manifest_reads(trace: Path, store: Path) -> Result[None, str]:
     """Count pre-commit manifest opens in the settlement process that produced both units."""
-    for log in trace.iterdir().map_err((error) => error.message())?:
+    for log in io_result(trace.iterdir())?:
         if not log.name().startswith("engine-oven-") or not log.name().endswith(".jsonl"):
             continue
         mut units = 0
@@ -64,22 +65,16 @@ def check_manifest_reads(trace: Path, store: Path) -> Result[None, str]:
         for line in read(log)?.split("\n"):
             if line == "":
                 continue
-            event = parse(line).map_err((error) => error.message())?
-            kind = event.require("kind").map_err((error) => error.message())?.expect_str().map_err(
-                (error) => error.message(),
-            )?
+            event = parse_json(line)?
+            kind = required_text(event, "kind")?
             if kind != "span":
                 continue
-            operation = event.require("operation").map_err((error) => error.message())?.expect_str().map_err(
-                (error) => error.message(),
-            )?
+            operation = required_text(event, "operation")?
             if operation == "engine_unit":
                 units += 1
             if units != 2:
                 continue
-            key = event.require("key").map_err((error) => error.message())?.expect_str().map_err(
-                (error) => error.message(),
-            )?
+            key = required_text(event, "key")?
             if operation == "store_lock" and key == store.0:
                 commits += 1
                 break

@@ -1,6 +1,9 @@
 //! Function overload selection and overload call validation.
 
-use super::*;
+use super::{
+    CallArg, CompileError, FunctionInfo, FunctionOverloadInfo, HashMap, ParamKind, ResolvedType, Span, Spanned, Type,
+    TypeChecker, errors,
+};
 
 impl TypeChecker {
     /// Resolve a direct source overload call and publish only the selected declaration at the callee token.

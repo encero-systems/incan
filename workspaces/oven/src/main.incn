@@ -32,8 +32,10 @@ from rust_registry import read_registry_units
 from rust_activation import ActivationPurpose
 from rust_manifest import rust_facet
 from rust_testing import build_rust_tests
-from project_lock import ensure_project_lock_with_admission, lock_project, locked_report, parse_lock_command
+from project_lock import ensure_project_lock_with_admission, locked_report, parse_lock_command
 from dependency_commands import dependency_command, parse_dependency_command
+from closure_compile import closure_options
+from closure_launcher_binding import lock_project, run_compile_closure
 from toolchain import load_toolchain, readmit_relinked_installation, rust_compiler
 from formatting import format_paths, parse_arguments as format_options
 from testing import (
@@ -93,11 +95,20 @@ const INSTALLATION_COMMANDS: FrozenList[str] = [
     "fmt",
     "inspect",
     "lock",
+    "compile-closure",
     "add",
     "dependency",
     "update",
     "trust",
 ]
+# Where each operand of an internal Rust unit request sits: its facet, inputs and output, followed by its options.
+const FACET_OPERAND: int = 0
+const INPUTS_OPERAND: int = 1
+const OUTPUT_OPERAND: int = 2
+const FIRST_OPTION_OPERAND: int = 3
+# Where the run and the flag sit in `oven inspect run RUN --proofs`.
+const PROOF_RUN_OPERAND: int = 1
+const PROOFS_FLAG_OPERAND: int = 2
 
 
 def main() -> None:
@@ -206,6 +217,7 @@ def dispatch(command: str, rest: list[str]) -> None:
                 if options.direct:
                     run(rest)
                     return
+            # Options that do not parse are reported by the records route below, which parses them again.
             Err(_) => pass
     if command == "trust":
         match trust_command(rest):
@@ -314,6 +326,11 @@ def dispatch_tool_command(command: str, rest: list[str]) -> bool:
     if command in ["lock", "add", "dependency", "update"]:
         lock(command, rest)
         return true
+    if command == "compile-closure":
+        match closure_options(rest):
+            Err(reason) => syntax_error(command, reason)
+            Ok(options) => finish(command, run_compile_closure(options))
+        return true
     return false
 
 
@@ -397,10 +414,10 @@ def scheduled_unit_command(arguments: list[str]) -> None:
     """Run one parent-admitted Rust facet without exposing the scheduler protocol as a public command."""
     if len(arguments) < 4:
         fail("oven internal Rust unit request is incomplete", 2)
-    facet = arguments[0]
-    inputs = Path(arguments[1])
-    output = Path(arguments[2])
-    match parse_options(arguments[3:]):
+    facet = arguments[FACET_OPERAND]
+    inputs = Path(arguments[INPUTS_OPERAND])
+    output = Path(arguments[OUTPUT_OPERAND])
+    match parse_options(arguments[FIRST_OPTION_OPERAND:]):
         Err(reason) => fail(f"oven internal Rust unit request: {reason}", 2)
         Ok(options) => finish(
             "internal Rust unit",
@@ -506,8 +523,11 @@ def fail(message: str, code: i32) -> None:
 
 def records_command(command: str, arguments: list[str]) -> None:
     """Dispatch a project command to the engine; a Rust project without an Incan entry builds here."""
-    if command == "inspect" and len(arguments) == 3 and arguments[0] == "run" and arguments[2] == "--proofs":
-        match bakery().and_then((store) => proof_report(store, arguments[1])):
+    if (
+        command == "inspect" and len(arguments) == 3 and arguments[0] == "run"
+        and arguments[PROOFS_FLAG_OPERAND] == "--proofs"
+    ):
+        match bakery().and_then((store) => proof_report(store, arguments[PROOF_RUN_OPERAND])):
             Ok(text) => println(text)
             Err(reason) => fail(f"oven inspect: {reason}", 1)
         return
@@ -697,7 +717,8 @@ def prepared_lock_with_admission(command: str, options: Options, mut admission: 
 def warn_tolerated_entries(command: str, path: Path) -> None:
     """
     Warn once for each entry of the selected project's manifest that 0.5.1 accepted and this toolchain tolerates
-    without reading (`manifest_tolerance`): so does 0.6, but never silently.
+    without reading (`manifest_tolerance`): so does 0.6, but never silently. A manifest that cannot be read or that
+    intake refuses gets no warnings here: the command itself reads it next and reports why.
     """
     mut root = project_root_of(path)
     if path.is_dir() and path.joinpath("loaf.toml").is_file():
@@ -827,6 +848,7 @@ def module_cases(options: Options, runner: RunnerOptions, sources: list[Path], r
     mut here = root
     match Path.cwd():
         Ok(directory) => here = directory
+        # Only how reports name modules depends on it: without a readable working directory they name them from `root`.
         Err(_) => pass
     mut collected = Collected()
     mut found: list[list[TestCase]] = []

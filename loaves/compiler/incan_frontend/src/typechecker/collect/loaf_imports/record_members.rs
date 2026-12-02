@@ -5,7 +5,10 @@
 use serde_json::Value;
 
 use super::record_types::RecordSpellings;
-use super::*;
+use super::{
+    ApiDeclaration, CanonicalSymbolId, FunctionOverloadInfo, HashMap, ImportItem, LoafImport, PublicModuleMember,
+    ResolvedPublicModuleSymbol, SemanticSourceTargetKind, Span, Symbol, SymbolKind, SymbolOrigin, TypeChecker,
+};
 use crate::library_manifest::declaration_records::{DeclarationFacet, OVERLOAD_FIELD, restored_declaration};
 use crate::library_manifest::{CanonicalIdentityExport, ExportIdentity, LibraryIdentityGraph, PackageInternalExports};
 
@@ -404,7 +407,7 @@ fn restored_declarations(signatures: &[Value], defaults: &[Value]) -> Option<Vec
         if entries
             .iter()
             .any(|entry| entry.get(OVERLOAD_FIELD).and_then(Value::as_u64) != Some(overload))
-            || overload >= signatures.len() as u64
+            || !usize::try_from(overload).is_ok_and(|overload| overload < signatures.len())
             || by_overload.insert(overload, record).is_some()
         {
             return None;

@@ -10,6 +10,7 @@ use incan_semantics_core::{IncanPrimitiveType, IncanType, NumericTypeId};
 
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call, value_type};
 use crate::models::runtime_storage_marker;
+use crate::plan_indices::table_position;
 use crate::text_plan::clone_text_reference;
 use crate::tuples::{generic_tuple_type, tuple_type};
 
@@ -300,7 +301,7 @@ pub fn insert_collection(
 
 /// Allocate a typed owner for a checked literal without overwriting a live destination.
 pub fn begin_collection(builder: &mut Builder, destination: &Place, span: &SourceSpan) -> Result<Place, String> {
-    let ty = builder.locals[destination.local as usize].ty.clone();
+    let ty = builder.locals[table_position(destination.local)].ty.clone();
     if ty != collection_owned(&ty) {
         return Err("unsupported Body IR whole borrowed collection assignment".into());
     }
@@ -337,7 +338,7 @@ pub fn transfer_collection(
     argument: Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let ty = &builder.locals[destination.local as usize].ty;
+    let ty = &builder.locals[table_position(destination.local)].ty;
     if *ty != collection_owned(ty) {
         return Err("unsupported Body IR whole borrowed collection assignment".into());
     }
@@ -401,8 +402,8 @@ pub fn extend_collection(
     let OperandKind::Move(source_place) = &source.kind else {
         return Err("unsupported Body IR collection spread without owned source".into());
     };
-    let ty = builder.locals[destination.local as usize].ty.clone();
-    let source_type = builder.locals[source_place.local as usize].ty.clone();
+    let ty = builder.locals[table_position(destination.local)].ty.clone();
+    let source_type = builder.locals[table_position(source_place.local)].ty.clone();
     let mut operation = "extend";
     let mut source_reference_type = collection_reference(&source_type, false);
     if source_type != collection_owned(&ty) {

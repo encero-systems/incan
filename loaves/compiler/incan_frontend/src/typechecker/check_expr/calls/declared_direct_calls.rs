@@ -1,6 +1,11 @@
 //! Direct calls to declared types, functions, Rust items, legacy constructors, decorated generics and values.
 
-use super::*;
+use super::{
+    CallArg, DeriveId, DirectCallSite, Expr, FieldInfo, FunctionInfo, IdentKind, ResolvedType, RustItemInfo,
+    RustItemKind, RustTypeInfo, Span, Spanned, SurfaceTypeId, SymbolKind, TypeArgumentOrigin, TypeChecker, TypeInfo,
+    compiler_owned_function_signature, derives, errors, metadata_free_function_signature,
+    rust_path_last_segment_looks_like_type, stdlib, substitute_resolved_type,
+};
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
 impl TypeChecker {

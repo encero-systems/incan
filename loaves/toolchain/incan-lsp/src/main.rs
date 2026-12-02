@@ -86,7 +86,7 @@ fn handle_cli_args(args: &[OsString]) -> Result<Arc<str>, ExitCode> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ExitCode, OsString, handle_cli_args};
 
     /// Construct an operating-system argument for the standalone flag checks.
     fn arg(value: &str) -> OsString {

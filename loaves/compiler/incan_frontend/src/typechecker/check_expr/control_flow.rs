@@ -3,7 +3,7 @@
 //! These helpers validate expressions that affect control flow or propagate errors, such as the `?` operator and
 //! `if` expressions (treated as statement-like blocks in the current checker).
 
-use crate::ast::*;
+use crate::ast::{Expr, IfExpr, LoopExpr, RaceForBody, RaceForExpr, Span, Spanned, Statement};
 use crate::diagnostics::errors;
 use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo, VariableInfo, union_ty};
 

@@ -324,6 +324,7 @@ pub def run_separate(
         if fixture.case_name() in outcomes or fixture.family in ["format", "graph"]:
             continue
         match isolated_request(incan, scratch, fixture):
+            # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
             Err(_) => pass
             Ok(None) => pass
             Ok(Some(request)) =>
@@ -361,27 +362,6 @@ def isolated_request(
     )
 
 
-model Discovery:
-    """A family's compilation groups in flight: what each request of the pool compiles or runs, and what settled."""
-
-    incan: str
-    scratch: Path
-    costs: Costs
-    # How many parts a group refused without a named case splits into: a job's worth, so the parts build side by side.
-    parts: int
-    # The cases given their own command so far.
-    queued: set[str]
-    # Each group build's request index and its group.
-    attempts: dict[int, GroupProject] = {}
-    # Each group build's request index, the request index of its first entry and the cases its entries run.
-    executions: dict[int, tuple[int, list[str]]] = {}
-    # Each own command's request index and its case.
-    own: dict[int, str] = {}
-    # Each build taken, by request index, with the cases its entries are taken for.
-    taken: list[tuple[int, GroupProject]] = []
-    sharing: bool = true
-
-
 def compile_groups(
     incan: str,
     scratch: Path,
@@ -408,13 +388,13 @@ def compile_groups(
     mut pool = open_pool(jobs)
     mut discovery = Discovery(incan=incan, scratch=scratch, costs=costs, parts=max([2, jobs]), queued=set())
     # 1. The partition's groups and the isolated cases share one pool.
-    submit(pool, discovery, groups, separate, partition, projects, false)
+    discovery.submit(pool, groups, separate, partition, projects, false)
     # 2. A settled build's retries join the pool at once, ahead of the requests still queued.
     while pool.busy():
         for index in pool.step():
             if index in discovery.attempts:
-                retry = settled_group(discovery, index, pool_outcome(index), built, notes)
-                submit(pool, discovery, retry, [], partition, projects, true)
+                retry = discovery.settled_group(index, pool_outcome(index), built, notes)
+                discovery.submit(pool, retry, [], partition, projects, true)
     # 3. Outcomes are recorded once every request settled.
     results = close_pool(pool)
     for index in discovery.own.keys():
@@ -425,109 +405,191 @@ def compile_groups(
     return discovery.sharing
 
 
-def submit(
-    mut pool: Pool,
-    mut discovery: Discovery,
-    groups: list[list[Entry]],
-    separate: list[Fixture],
-    mut partition: list[str],
-    mut projects: list[Path],
-    urgent: bool,
-) -> None:
-    """
-    Add each shared group's build and gated entries, and each newly isolated case's own command, to the pool; a
-    retry is `urgent` and goes ahead of the requests still queued, since a build it unlocks may unlock further work.
+model Discovery:
+    """A family's compilation groups in flight: what each request of the pool compiles or runs, and what settled."""
 
-    1. A singleton keeps its own command; a group that cannot be prepared is split and prepared again.
-    2. Each prepared group contributes one build, and each isolated case one own command.
-    3. Each build's entries follow it, gated on its success.
-    """
-    mut pending = groups
-    if not discovery.sharing:
-        pending = dissolved(pending)
-    mut isolated: list[Fixture] = []
-    for fixture in separate:
-        isolate(discovery, fixture, isolated)
-    mut requests: list[Invocation] = []
-    mut builds: list[int] = []
-    base = pool.size()
-    # 1. Singletons keep their own command, and a group that cannot be prepared is split.
-    while len(pending) > 0:
-        mut again: list[list[Entry]] = []
-        for entries in pending:
-            if len(entries) == 1:
-                partition.append(entries[0].fixture.case_name())
-                isolate(discovery, entries[0].fixture, isolated)
-            if len(entries) < 2:
-                continue
-            match prepare_group(discovery.scratch, entries):
-                Err(_) => split_group(entries, again, "combined preparation failed", discovery.parts)
-                Ok(group) =>
-                    # 2. One build per prepared group.
-                    discovery.attempts[base + len(requests)] = group
-                    builds.append(base + len(requests))
-                    arguments = group_arguments("build", group.project, entries)
-                    duration = discovery.costs.duration(group.project)
-                    requests.append(group_compilation_request(discovery.incan, arguments, group.project, duration))
-                    projects.append(group.project)
-        pending = again
-    # 2. One own command per isolated case. A case's own command may run beside its entry in a build kept for the
-    # others, so it captures its streams under its own name.
-    for fixture in isolated:
-        duration = discovery.costs.duration(fixture.project_path(discovery.scratch))
-        match isolated_request(discovery.incan, discovery.scratch, fixture, duration):
-            Err(_) => pass
-            Ok(None) => pass
-            Ok(Some(request)) =>
-                mut own = request
-                own.capture = "-own"
-                discovery.own[base + len(requests)] = fixture.case_name()
-                requests.append(own)
-                projects.append(own.project)
-    # 3. Each build's entries follow it.
-    for build in builds:
-        first = base + len(requests)
-        selected = queue_entries(discovery.scratch, discovery.attempts[build], build, requests)
-        discovery.executions[build] = (first, selected)
-    pool.add(requests, urgent)
+    incan: str
+    scratch: Path
+    costs: Costs
+    # How many parts a group refused without a named case splits into: a job's worth, so the parts build side by side.
+    parts: int
+    # The cases given their own command so far.
+    queued: set[str]
+    # Each group build's request index and its group.
+    attempts: dict[int, GroupProject] = {}
+    # Each group build's request index, the request index of its first entry and the cases its entries run.
+    executions: dict[int, tuple[int, list[str]]] = {}
+    # Each own command's request index and its case.
+    own: dict[int, str] = {}
+    # Each build taken, by request index, with the cases its entries are taken for.
+    taken: list[tuple[int, GroupProject]] = []
+    sharing: bool = true
+
+    def submit(
+        mut self,
+        mut pool: Pool,
+        groups: list[list[Entry]],
+        separate: list[Fixture],
+        mut partition: list[str],
+        mut projects: list[Path],
+        urgent: bool,
+    ) -> None:
+        """
+        Add each shared group's build and gated entries, and each newly isolated case's own command, to the pool; a
+        retry is `urgent` and goes ahead of the requests still queued, since a build it unlocks may unlock further
+        work.
+
+        1. A singleton keeps its own command; a group that cannot be prepared is split and prepared again.
+        2. Each prepared group contributes one build, and each isolated case one own command.
+        3. Each build's entries follow it, gated on its success.
+        """
+        mut pending = groups
+        if not self.sharing:
+            pending = dissolved(pending)
+        mut isolated: list[Fixture] = []
+        for fixture in separate:
+            self.isolate(fixture, isolated)
+        mut requests: list[Invocation] = []
+        mut builds: list[int] = []
+        base = pool.size()
+        # 1. Singletons keep their own command, and a group that cannot be prepared is split.
+        while len(pending) > 0:
+            mut again = GroupQueue(parts=self.parts)
+            for entries in pending:
+                if len(entries) == 1:
+                    partition.append(entries[0].fixture.case_name())
+                    self.isolate(entries[0].fixture, isolated)
+                if len(entries) < 2:
+                    continue
+                match prepare_group(self.scratch, entries):
+                    Err(reason) => again.split(entries, f"combined preparation failed: {reason}")
+                    Ok(group) =>
+                        # 2. One build per prepared group.
+                        self.attempts[base + len(requests)] = group
+                        builds.append(base + len(requests))
+                        arguments = group_arguments("build", group.project, entries)
+                        duration = self.costs.duration(group.project)
+                        requests.append(group_compilation_request(self.incan, arguments, group.project, duration))
+                        projects.append(group.project)
+            pending = again.groups
+        # 2. One own command per isolated case. A case's own command may run beside its entry in a build kept for the
+        # others, so it captures its streams under its own name.
+        for fixture in isolated:
+            duration = self.costs.duration(fixture.project_path(self.scratch))
+            match isolated_request(self.incan, self.scratch, fixture, duration):
+                # A case that cannot be prepared here gets no outcome, so it runs on its own later, which reports why.
+                Err(_) => pass
+                Ok(None) => pass
+                Ok(Some(request)) =>
+                    mut own = request
+                    own.capture = "-own"
+                    self.own[base + len(requests)] = fixture.case_name()
+                    requests.append(own)
+                    projects.append(own.project)
+        # 3. Each build's entries follow it.
+        for build in builds:
+            entries, selected = entry_requests(self.scratch, self.attempts[build], build)
+            self.executions[build] = (base + len(requests), selected)
+            requests.extend(entries)
+        pool.add(requests, urgent)
+
+    def isolate(mut self, fixture: Fixture, mut isolated: list[Fixture]) -> None:
+        """Give `fixture` its own command, once."""
+        if fixture.case_name() not in self.queued:
+            self.queued.add(fixture.case_name())
+            isolated.append(fixture)
+
+    def settled_group(
+        mut self,
+        index: int,
+        result: Result[Outcome, str],
+        mut built: list[GroupProject],
+        mut notes: list[str],
+    ) -> list[list[Entry]]:
+        """
+        Take a group's quiet build, keep a build whose output names cases for the others, or refine its refusal; the
+        groups to compile or run next.
+        """
+        group = self.attempts[index]
+        for note in unit_notes(trace_file(group.project)):
+            notes.append(note)
+        refusal, evidence = compilation_refusal(result)
+        mut retry = GroupQueue(parts=self.parts)
+        if refusal == "":
+            built.append(group)
+            self.taken.append((index, group))
+        elif refusal == OUTPUT_ATTRIBUTION:
+            if let Some(kept) = retry.keep_build(group, evidence):
+                built.append(kept)
+                self.taken.append((index, kept))
+        elif refusal == SHARED_ENTRIES_REFUSED:
+            self.sharing = false
+            retry.groups = dissolved([group.entries])
+        else:
+            retry.refine(group, refusal, evidence)
+        return retry.groups
 
 
-def isolate(mut discovery: Discovery, fixture: Fixture, mut isolated: list[Fixture]) -> None:
-    """Give `fixture` its own command, once."""
-    if fixture.case_name() not in discovery.queued:
-        discovery.queued.add(fixture.case_name())
-        isolated.append(fixture)
+model GroupQueue:
+    """The groups to compile or run again after a group could not be prepared, was refused or printed output."""
 
+    # How many parts a group refused without a named case splits into.
+    parts: int
+    groups: list[list[Entry]] = []
 
-def settled_group(
-    mut discovery: Discovery,
-    index: int,
-    result: Result[Outcome, str],
-    mut built: list[GroupProject],
-    mut notes: list[str],
-) -> list[list[Entry]]:
-    """
-    Take a group's quiet build, keep a build whose output names cases for the others, or refine its refusal; the
-    groups to compile or run next.
-    """
-    group = discovery.attempts[index]
-    for note in unit_notes(trace_file(group.project)):
-        notes.append(note)
-    refusal, evidence = compilation_refusal(result)
-    mut retry: list[list[Entry]] = []
-    if refusal == "":
-        built.append(group)
-        discovery.taken.append((index, group))
-    elif refusal == OUTPUT_ATTRIBUTION:
-        if let Some(kept) = kept_build(group, evidence, retry, discovery.parts):
-            built.append(kept)
-            discovery.taken.append((index, kept))
-    elif refusal == SHARED_ENTRIES_REFUSED:
-        discovery.sharing = false
-        retry = dissolved([group.entries])
-    else:
-        refine_group(group, retry, refusal, evidence, discovery.parts)
-    return retry
+    def keep_build(mut self, group: GroupProject, evidence: str) -> Option[GroupProject]:
+        """
+        Keep a successful shared build whose output names some of its cases, and show that output. The program it
+        built is valid for every case: the cases the output does not name run from it, and each named case runs its
+        own command, whose output is then its own. Output that names no case cannot be attributed, so the group is
+        split instead.
+        """
+        named, kept = owners(group, evidence)
+        if len(named) == 0:
+            self.split(group.entries, OUTPUT_ATTRIBUTION)
+            return None
+        first = group.entries[0].fixture.case_name()
+        last = group.entries[-1].fixture.case_name()
+        mut shown = f"BATCH-KEEP {first} .. {last} ({len(group.entries)} cases): {len(kept)} run from the build; "
+        shown += f"its output names {len(named)}, which run their own command:"
+        println(shown)
+        for line in evidence.strip().split("\n"):
+            println(f"  {line}")
+        for candidate in named:
+            self.groups.append([candidate])
+        if len(kept) == 0:
+            return None
+        return Some(GroupProject(entries=kept, project=group.project))
+
+    def refine(mut self, group: GroupProject, refusal: str, evidence: str) -> None:
+        """Use diagnostic paths only as partition advice; recompile the remainder and run named cases in isolation."""
+        named, remaining = owners(group, evidence)
+        if len(named) == 0 or len(remaining) == 0:
+            self.split(group.entries, refusal)
+            return
+        retried = len(remaining)
+        println(
+            f"BATCH-REFINE {len(group.entries)} cases: {len(named)} diagnostic owners isolated; {retried} retried",
+        )
+        for candidate in named:
+            self.groups.append([candidate])
+        self.groups.append(remaining)
+
+    def split(mut self, entries: list[Entry], refusal: str) -> None:
+        """
+        Retain canonical isolation when preparation, compilation or compiler-output attribution refuses sharing. No
+        case is named, so the group splits at once into `parts` parts of nearly equal size, at least two and at most
+        one per case, which then build side by side instead of being halved one wave after another.
+        """
+        first = entries[0].fixture.case_name()
+        last = entries[-1].fixture.case_name()
+        count = max([2, min([self.parts, len(entries)])])
+        println(f"BATCH-SPLIT {first} .. {last} ({len(entries)} cases): {refusal}; retrying in {count} parts")
+        mut start = 0
+        for part in range(count):
+            end = len(entries) * (part + 1) // count
+            self.groups.append(entries[start:end])
+            start = end
 
 
 def dissolved(groups: list[list[Entry]]) -> list[list[Entry]]:
@@ -546,7 +608,7 @@ def dissolved(groups: list[list[Entry]]) -> list[list[Entry]]:
 pub def compilation_refusal(result: Result[Outcome, str]) -> tuple[str, str]:
     """The refusal and its diagnostic evidence; an empty refusal means compilation succeeded without output."""
     match result:
-        Err(_) => return ("combined compilation refused", "")
+        Err(reason) => return (f"combined compilation refused: {reason}", "")
         Ok(outcome) =>
             evidence = outcome.stdout + outcome.stderr
             if "contract invocation timed out" in outcome.stderr:
@@ -582,35 +644,6 @@ def record_entries(
             outcomes[selected[offset]] = results[first + offset]
 
 
-def kept_build(
-    group: GroupProject,
-    evidence: str,
-    mut retry: list[list[Entry]],
-    parts: int,
-) -> Option[GroupProject]:
-    """
-    Keep a successful shared build whose output names some of its cases, and show that output. The program it built
-    is valid for every case: the cases the output does not name run from it, and each named case runs its own command,
-    whose output is then its own. Output that names no case cannot be attributed, so the group is split instead.
-    """
-    named, kept = owners(group, evidence)
-    if len(named) == 0:
-        split_group(group.entries, retry, OUTPUT_ATTRIBUTION, parts)
-        return None
-    first = group.entries[0].fixture.case_name()
-    last = group.entries[-1].fixture.case_name()
-    mut shown = f"BATCH-KEEP {first} .. {last} ({len(group.entries)} cases): {len(kept)} run from the build; "
-    shown += f"its output names {len(named)}, which run their own command:"
-    println(shown)
-    for line in evidence.strip().split("\n"):
-        println(f"  {line}")
-    for candidate in named:
-        retry.append([candidate])
-    if len(kept) == 0:
-        return None
-    return Some(GroupProject(entries=kept, project=group.project))
-
-
 def owners(group: GroupProject, evidence: str) -> tuple[list[Entry], list[Entry]]:
     """The cases of `group` whose source paths `evidence` names, and the others."""
     mut named: list[Entry] = []
@@ -624,20 +657,6 @@ def owners(group: GroupProject, evidence: str) -> tuple[list[Entry], list[Entry]
     return (named, remaining)
 
 
-def refine_group(group: GroupProject, mut retry: list[list[Entry]], refusal: str, evidence: str, parts: int) -> None:
-    """Use diagnostic paths only as partition advice; recompile the remainder and run named cases in isolation."""
-    named, remaining = owners(group, evidence)
-    if len(named) == 0 or len(remaining) == 0:
-        split_group(group.entries, retry, refusal, parts)
-        return
-    println(
-        f"BATCH-REFINE {len(group.entries)} cases: {len(named)} diagnostic owners isolated; {len(remaining)} retried",
-    )
-    for candidate in named:
-        retry.append([candidate])
-    retry.append(remaining)
-
-
 def prepare_group(scratch: Path, entries: list[Entry]) -> Result[GroupProject, str]:
     """Materialize one attempt without starting a child outside the shared worker budget."""
     first = entries[0].fixture
@@ -647,34 +666,20 @@ def prepare_group(scratch: Path, entries: list[Entry]) -> Result[GroupProject, s
     return Ok(GroupProject(entries=entries, project=project))
 
 
-def split_group(entries: list[Entry], mut retry: list[list[Entry]], refusal: str, parts: int) -> None:
+def entry_requests(scratch: Path, group: GroupProject, parent: int) -> tuple[list[Invocation], list[str]]:
     """
-    Retain canonical isolation when preparation, compilation or compiler-output attribution refuses sharing. No case
-    is named, so the group splits at once into `parts` parts of nearly equal size, at least two and at most one per
-    case, which then build side by side instead of being halved one wave after another.
-    """
-    first = entries[0].fixture.case_name()
-    last = entries[-1].fixture.case_name()
-    count = max([2, min([parts, len(entries)])])
-    println(f"BATCH-SPLIT {first} .. {last} ({len(entries)} cases): {refusal}; retrying in {count} parts")
-    mut start = 0
-    for part in range(count):
-        end = len(entries) * (part + 1) // count
-        retry.append(entries[start:end])
-        start = end
-
-
-def queue_entries(scratch: Path, group: GroupProject, parent: int, mut requests: list[Invocation]) -> list[str]:
-    """
-    Prepare fresh selected executions gated on their group's successful build in the owning worker pool.
+    Fresh selected executions gated on their group's successful build `parent` in the owning worker pool, and the
+    case each one runs.
 
     The build verified the group's program, so each selected case starts it directly under the case's own program name,
     with the arguments, environment and exit status `incan run` gives a program.
     """
+    mut requests: list[Invocation] = []
     mut names: list[str] = []
     executable = built_program(group.project, "contract_batch")
     for index in range(len(group.entries)):
         fixture = group.entries[index].fixture
+        # A case whose project cannot be prepared gets no outcome here, so it runs on its own later, which reports why.
         match materialize(fixture, scratch):
             Err(_) => pass
             Ok(case_project) =>
@@ -694,7 +699,7 @@ def queue_entries(scratch: Path, group: GroupProject, parent: int, mut requests:
                     ),
                 )
                 names.append(fixture.case_name())
-    return names
+    return (requests, names)
 
 
 def group_arguments(command: str, project: Path, entries: list[Entry]) -> list[str]:

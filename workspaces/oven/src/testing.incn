@@ -14,7 +14,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from std.json import JsonValue
-from files import parse_json, read
+from files import parse_json, read, read_bytes
 from incan_units import compile_unit, stored_executable, test_report, test_source_name
 from intake import read_project, source_root_of
 from json_fields import array, text_field
@@ -26,6 +26,7 @@ from runner_selection import keyword_matches, keyword_may_select, markers_match,
 from rust_target import decoded
 from toolchain import Toolchain
 from unit import UnitDescription
+from error_text import intake_result
 
 
 pub def test_sources(project: Path) -> Result[list[Path], str]:
@@ -36,7 +37,7 @@ pub def test_sources(project: Path) -> Result[list[Path], str]:
     2. Return each path once in stable order.
     """
     # 1. The manifest owns the source root; the test role additionally owns the tests directory.
-    root = source_root_of(read_project(project).map_err((error) => error.message())?)
+    root = source_root_of(intake_result(read_project(project))?)
     mut paths: list[str] = []
     for directory in [Path(root), project.joinpath("tests")]:
         for source in directory_test_sources(directory)?:
@@ -244,8 +245,8 @@ pub model TestCase:
         3. An expected failure holds when it fails and does not when it passes, unless `--run-xfail` runs it plainly.
         4. Any other test passed or failed by its status.
         """
-        printed = item.output.read_bytes().map_err((error) => error.message())?
-        complained = item.errors.read_bytes().map_err((error) => error.message())?
+        printed = read_bytes(item.output)?
+        complained = read_bytes(item.errors)?
         mut finished = Finished(outcome=self.outcome(Status.Passed, "", elapsed), output=printed, errors=complained)
         # 1. An exact selection that names no native test runs nothing and still succeeds; that never counts as a pass.
         if passed and not ran_one_test(printed):
@@ -275,8 +276,8 @@ pub model TestCase:
 
     pub def timed_out(self, item: Running, elapsed: int, limit: int) -> Result[Finished, str]:
         """A test stopped at its time limit failed, with what it printed before it was stopped."""
-        printed = item.output.read_bytes().map_err((error) => error.message())?
-        complained = item.errors.read_bytes().map_err((error) => error.message())?
+        printed = read_bytes(item.output)?
+        complained = read_bytes(item.errors)?
         reason = f"timed out after {limit}ms"
         return Ok(Finished(outcome=self.outcome(Status.Failed, reason, elapsed), output=printed, errors=complained))
 
@@ -322,7 +323,7 @@ pub model TestCase:
         # 1. The group ended before this case finished.
         if not found.finished:
             finished.outcome.status = Status.Failed
-            finished.errors = item.errors.read_bytes().map_err((error) => error.message())?
+            finished.errors = read_bytes(item.errors)?
             finished.note = f"{self.binary} ended before {self.member} finished\n"
             return Ok(finished)
         # 2. An expected failure inverts the observed outcome.
@@ -784,6 +785,7 @@ pub def group_case(printed: str, entry: str, native: str) -> GroupCase:
             if len(parts) > 1:
                 match count("duration", parts[1]):
                     Ok(milliseconds) => found.duration_ms = milliseconds
+                    # A duration not printed as a count leaves the case unmeasured; its verdict still stands.
                     Err(_) => pass
             if len(parts) > 2:
                 found.message = " ".join(parts[2:])
@@ -851,7 +853,7 @@ def settle_group(
     mut settled: list[Option[Finished]],
 ) -> Result[None, str]:
     """Settle every case of an ended file group; the last case's output ends with what the group printed after it."""
-    printed = decoded(item.output.read_bytes().map_err((error) => error.message())?)
+    printed = decoded(read_bytes(item.output)?)
     native = selected[item.position].native
     tail = group_tail(printed, native)
     last = len(item.members) - 1

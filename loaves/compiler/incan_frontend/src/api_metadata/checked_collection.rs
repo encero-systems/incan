@@ -1,6 +1,13 @@
 //! Collection of checked API metadata and alias metadata for one module.
 
-use super::*;
+use super::{
+    ApiAlias, ApiCallableMetadata, ApiDeclaration, ApiProjectedFunction, ApiStatic,
+    CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadata, CheckedExportKind, CheckedExportProjection,
+    CheckedFunctionExport, CheckedNamedExport, Declaration, HashMap, Program, Span, Spanned, SymbolOrigin, TypeChecker,
+    anchor, api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait,
+    api_type_alias, callable_from_function, checked_api_aliases_for_declaration, checked_kind,
+    collect_checked_public_exports, public, type_ref_from_resolved,
+};
 
 /// Collect checked public API metadata for one parsed and typechecked module.
 pub fn collect_checked_api_metadata(

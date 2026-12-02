@@ -5,9 +5,11 @@ from std.io import BytesIO
 from manifest_cache import (
     ManifestInventory, decode_manifest_cache, decode_manifest_inventory, encode_manifest_cache, encode_manifest_inventory,
 )
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_retained_manifest_evidence() -> Result[None, str]:
+    """Round-trip manifest summaries and reject evidence with a changed guard, kind or facts payload."""
     guard = sha256.digest(b"observed source and compiler")
     other = sha256.digest(b"changed source or compiler")
     digest = sha256.digest(b"public manifest")
@@ -43,8 +45,8 @@ pub def test_retained_manifest_evidence() -> Result[None, str]:
             break
     assert index >= 0
     damaged = BytesIO(b"")
-    damaged.write_bytes(facts[:index]).map_err((error) => error.message())?
-    damaged.write_bytes(b"changed! native facts").map_err((error) => error.message())?
-    damaged.write_bytes(facts[index + len(payload):]).map_err((error) => error.message())?
+    io_result(damaged.write_bytes(facts[:index]))?
+    io_result(damaged.write_bytes(b"changed! native facts"))?
+    io_result(damaged.write_bytes(facts[index + len(payload):]))?
     assert decode_manifest_cache("facts", guard, damaged.getvalue()).is_err()
     return Ok(None)

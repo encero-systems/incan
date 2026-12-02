@@ -15,17 +15,18 @@ from benchmark_graph_frames import required_graph_frames
 from graph_read_demands import GraphDemand, begin_graph_demands, finish_graph_demands, note_graph_demand
 from scratch import scratch_directory
 from store_path_conversion import snapshot
+from pub::incan_platform.error_text import store_result
 
 
 pub def test_graph_oracle_selects_a_past_revision_without_read_counters() -> Result[None, str]:
     """Check generation, index-only and typed payload selections in the same pinned oracle fixture."""
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
-    empty = snapshot(store).map_err((error) => error.message())?
+    empty = store_result(snapshot(store))?
     mut transaction = begin(empty)
     transaction = put(transaction, "wanted", b"a")
     transaction = put(transaction, "other", b"b")
-    selected = commit(transaction).map_err((error) => error.message())?
+    selected = store_result(commit(transaction))?
     old = match find(selected.root, selected.index, "wanted").map_err((error) => f"{error.object}: {error.detail}")?:
         Some(found) => found
         None => return Err("missing selected test frame")
@@ -36,7 +37,7 @@ pub def test_graph_oracle_selects_a_past_revision_without_read_counters() -> Res
     note_graph_demand("baked-unit", selected, "wanted")
     note_graph_demand("baked-unit", selected, "missing")
     requests = finish_graph_demands()
-    later = commit(put(begin(selected), "wanted", b"much longer")).map_err((error) => error.message())?
+    later = store_result(commit(put(begin(selected), "wanted", b"much longer")))?
     assert later.digest != selected.digest
     # Deliberately give the oracle just the semantic selectors. There are no observed rows to repeat.
     result = required_graph_frames(JsonValue.object({"graph_demands": JsonValue.array([item.to_json() for item in requests])}), store)?
@@ -79,7 +80,7 @@ def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:
         facet="value", context="")
     encoded = encode_record_key(key)?
     input = b"selected witness"
-    seeded = commit(put(begin(start), encoded, input)).map_err((error) => error.message())?
+    seeded = store_result(commit(put(begin(start), encoded, input)))?
     request = RecordRequest(key=key, selection=RecordSelection.Field("value"), byte_limit=65536)
     scope = ReadScope(snapshot=seeded.digest, profile="oracle")
     preparation = PreparationEvidence(output=key, rank_certificate="fixture", selector_witnesses="fixture")
@@ -91,7 +92,7 @@ def typed_receipt_controls(store: Path, start: Snapshot) -> Result[None, str]:
     receipt = encode_read_receipt(reads.finish().map_err((_) => "fixture receipt did not complete")?)?
     root = hexlify(sha256.digest(receipt))
     receipt_key = "incan.engine.receipt\t" + root
-    selected = commit(put(begin(seeded), receipt_key, receipt)).map_err((error) => error.message())?
+    selected = store_result(commit(put(begin(seeded), receipt_key, receipt)))?
 
     begin_graph_demands(true)
     note_graph_demand("capture-mode", selected, "".join(list.repeat("a", 64)))

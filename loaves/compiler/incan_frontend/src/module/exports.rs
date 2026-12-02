@@ -1,6 +1,6 @@
 //! Exported symbols and exported type-like documentation of a module.
 
-use super::*;
+use super::{Declaration, ExportedSymbol, ExportedTypeLikeDoc, ExportedTypeLikeKind, ImportKind, Program, Visibility};
 
 /// Extract symbols exported by a module.
 ///

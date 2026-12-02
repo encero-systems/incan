@@ -6,10 +6,25 @@ from rust::std::process import Command, exit
 from rust::std::string import String as RustString
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
-from std.environ import args
-from std.fs import Path
-from std.hash import file_digest
+from std.environ import EnvironError, args
+from std.fs import IoError, Path
+from std.hash import HashError, file_digest
 from std.json import JsonValue
+
+# Where each operand sits on the command line `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`.
+const SAMPLES_ARGUMENT: int = 0
+const REPORT_ARGUMENT: int = 1
+const OVEN_ARGUMENT: int = 2
+const HOME_ARGUMENT: int = 3
+const TABLE_ARGUMENT: int = 4
+# Where each column sits in a row of the seven-column timing table.
+const SUBJECT_COLUMN: int = 0
+const METRIC_COLUMN: int = 1
+const SAMPLE_COLUMN: int = 2
+const FIRST_COLUMN: int = 3
+const COMPLETION_COLUMN: int = 4
+const STATUS_COLUMN: int = 5
+const TARGET_COLUMN: int = 6
 
 
 pub model Settings:
@@ -36,8 +51,8 @@ pub model Sample:
 
 def main() -> None:
     """Parse the historical operands, write the Markdown report, and refuse any failed sample."""
-    arguments = args().unwrap_or([])
-    match parse(arguments[1:]):
+    parsed = environ_result(args()).and_then((arguments) => parse(arguments[1:]))
+    match parsed:
         Ok(settings) =>
             match render(settings):
                 Ok(path) =>
@@ -55,16 +70,16 @@ pub def parse(arguments: list[str]) -> Result[Settings, str]:
     """Parse `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`."""
     if len(arguments) < 4 or len(arguments) > 5:
         return Err("expected SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]")
-    samples = Path(arguments[0])
+    samples = Path(arguments[SAMPLES_ARGUMENT])
     mut table = samples.joinpath("times.tsv")
     if len(arguments) == 5:
-        table = Path(arguments[4])
+        table = Path(arguments[TABLE_ARGUMENT])
     return Ok(
         Settings(
             samples=samples,
-            report=Path(arguments[1]),
-            oven=Path(arguments[2]),
-            home=Path(arguments[3]),
+            report=Path(arguments[REPORT_ARGUMENT]),
+            oven=Path(arguments[OVEN_ARGUMENT]),
+            home=Path(arguments[HOME_ARGUMENT]),
             table=table,
         ),
     )
@@ -74,24 +89,30 @@ pub def render(settings: Settings) -> Result[Path, str]:
     """
     Render one development-loop report.
 
+    The retained manifest identifies the measured toolchain for both live and standalone reports.
+
     1. Read and group retained TSV samples without changing them.
     2. Identify the exact harness, driver, Oven, and host.
     3. Write medians, spread, target counts, and successful sample counts.
     4. Refuse the run after publishing its report when any measured command failed.
     """
     # 1. The retained table is the only timing authority.
-    samples = parse_samples(read(settings.table)?)?
+    samples = parse_samples(read(settings.table)?).map_err((error) => f"{settings.table.0}: {error}")?
     groups = grouped(samples)
 
     # 2. Report identities make independently rendered corrections auditable.
     root = repository_root()?
-    manifest = JsonValue.parse(read(settings.samples.joinpath("toolchain.json"))?).map_err((error) => error.message())?
-    driver_value = required_text(manifest, "driver")?
+    manifest_path = settings.samples.joinpath("toolchain.json")
+    manifest = JsonValue
+        .parse(read(manifest_path)?)
+        .map_err((error) => f"invalid retained toolchain manifest {manifest_path.0}: {error.message()}")?
+    driver_value = required_text(manifest, manifest_path, "driver")?
     mut driver = Path(driver_value)
     if not driver_value.startswith("/"):
-        driver = settings.home.joinpath(f"toolchains/0.6.0-dev.10/{driver_value}")
-    driver_digest = hexlify(file_digest(driver, "sha256").map_err((error) => error.message())?)
-    oven_digest = hexlify(file_digest(settings.oven, "sha256").map_err((error) => error.message())?)
+        version = required_text(manifest, manifest_path, "name")?
+        driver = toolchain_directory(settings.home, version)?.joinpath(driver_value)
+    driver_digest = hexlify(hash_result(file_digest(driver, "sha256"))?)
+    oven_digest = hexlify(hash_result(file_digest(settings.oven, "sha256"))?)
     commit = require("git", ["rev-parse", "HEAD"], root)?.stdout.strip()
 
     # 3. Each row uses passing samples for timing and every sample for its success denominator.
@@ -120,8 +141,8 @@ pub def render(settings: Settings) -> Result[Path, str]:
     lines.append("| --- | --- | ---: | --- | ---: | --- | --- | --- |")
     for key in sorted([key for key in groups.keys()]):
         lines.append(render_group(groups[key]))
-    settings.report.parent().mkdir(true, true).map_err((error) => error.message())?
-    settings.report.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    settings.report.parent().mkdir(true, true).map_err(filesystem_error)?
+    settings.report.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err(filesystem_error)?
 
     # 4. The report remains useful evidence even when one or more commands refused.
     failed = [sample for sample in samples if sample.status != 0]
@@ -142,13 +163,13 @@ def parse_samples(source: str) -> Result[list[Sample], str]:
             return Err(f"timing row {index + 1} has {len(fields)} fields")
         samples.append(
             Sample(
-                subject=fields[0],
-                metric=fields[1],
-                sample=decimal(fields[2], "sample")?,
-                first_ms=optional_float(fields[3])?,
-                completion_ms=number(fields[4], "completion")?,
-                status=decimal(fields[5], "status")?,
-                target=optional_float(fields[6])?,
+                subject=fields[SUBJECT_COLUMN],
+                metric=fields[METRIC_COLUMN],
+                sample=decimal(fields[SAMPLE_COLUMN], "sample")?,
+                first_ms=optional_float(fields[FIRST_COLUMN])?,
+                completion_ms=number(fields[COMPLETION_COLUMN], "completion")?,
+                status=decimal(fields[STATUS_COLUMN], "status")?,
+                target=optional_float(fields[TARGET_COLUMN])?,
             ),
         )
     if len(samples) == 0:
@@ -259,14 +280,37 @@ def thousandths(value: float) -> str:
     return f"{scaled // 1000}.{fraction}"
 
 
+pub def filesystem_error(error: IoError) -> str:
+    """Report the failed filesystem operation with its path and detail."""
+    return error.message()
+
+
 def read(path: Path) -> Result[str, str]:
     """Read one strict UTF-8 retained artifact."""
     return path.read_text("utf-8", "strict").map_err((error) => f"{path.0}: {error.message()}")
 
 
-def required_text(value: JsonValue, key: str) -> Result[str, str]:
-    """Read one required JSON string field without leaking the JSON error type."""
-    return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => error.message())
+def required_text(value: JsonValue, path: Path, key: str) -> Result[str, str]:
+    """Read one required manifest string field and identify its file if invalid."""
+    return value
+        .require(key)
+        .and_then((entry) => entry.expect_str())
+        .map_err((error) => f"{path.0}, field {key}: {error.message()}")
+
+
+pub def selected_toolchain(oven: Path, home: Path, working_directory: Path) -> Result[Path, str]:
+    """Locate the installed toolchain selected by the benchmark's Oven binary."""
+    version_fields = require(oven.0, ["--version"], working_directory)?.stdout.strip().split(" ")
+    if len(version_fields) != 2 or version_fields[0] not in ["incan", "oven"]:
+        return Err(f"unexpected version output from {oven.0}")
+    return toolchain_directory(home, version_fields[1])
+
+
+def toolchain_directory(home: Path, version: str) -> Result[Path, str]:
+    """Join a single installed version component under the toolchains directory."""
+    if version in ["", ".", ".."] or Path(version).name() != version or "\\" in version:
+        return Err(f"invalid toolchain version {version} for {home.0}")
+    return Ok(home.joinpath("toolchains").joinpath(version))
 
 
 pub model Captured:
@@ -292,11 +336,26 @@ def require(command: str, arguments: list[str], directory: Path) -> Result[Captu
 def repository_root() -> Result[Path, str]:
     """Find the repository above this report program's output directory."""
     binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
+    executable = Path(binary.to_string_lossy().into_owned())
+    mut directory = executable.parent()
     while true:
         if directory.joinpath("AGENTS.md").is_file() and directory.joinpath("workspaces/benchmarks").is_dir():
             return Ok(directory)
         parent = directory.parent()
         if parent.0 in [directory.0, "", "."]:
-            return Err("cannot find the repository above the dev-loop report program")
+            return Err(f"cannot find the dev-loop report repository above {executable.0}")
         directory = parent
+
+
+def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """`result` with a digest failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

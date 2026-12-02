@@ -211,7 +211,7 @@ fn hir_span_decl_id(module_identity: &str, span: ast::Span) -> CompilerNodeId {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{HirDeclarationKind, build_hir_v0, build_semantic_module_snapshot_v0};
     use crate::typechecker::TypeChecker;
     use crate::{lexer, parser};
 

@@ -1,6 +1,11 @@
 //! Type alias registration and expansion, and public-library nominal canonicalization.
 
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, Declaration, HashSet, PUBLIC_LIBRARY_NAMESPACE, ResolvedType, Spanned, Type,
+    TypeAliasDecl, TypeAliasTarget, TypeChecker, UNION_TYPE_NAME, canonical_public_library_type_name,
+    render_resolved_type_as_rust_arg, split_canonical_public_library_type_name, substitute_resolved_type,
+    type_param_subst_map, union_ty,
+};
 
 impl TypeChecker {
     /// Collect transparent alias names before source-order signature collection begins.

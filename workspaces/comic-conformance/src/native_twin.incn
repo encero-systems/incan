@@ -54,6 +54,7 @@ from corpus import CorpusCase
 from encoding_test_support import backing
 from fixture_adapter import integer, logical, logical_items, metadata, record
 from text_cases import case_context, corpus_document
+from error_text import binary_result, column_result, comic_text_result, crumb_result, json_result
 
 
 pub def twin_encode(item: CorpusCase) -> Result[Option[bytes], str]:
@@ -61,7 +62,7 @@ pub def twin_encode(item: CorpusCase) -> Result[Option[bytes], str]:
     match item.operation:
         CaseOperation.MemberIdentity =>
             mut budget = twin_budget()?
-            identity = member_identity(text(item.document, "earliest_name")?, budget).map_err((e) => e.message())?
+            identity = crumb_result(member_identity(text(item.document, "earliest_name")?, budget))?
             return Ok(Some(identity))
         CaseOperation.NominalIdentity => return Ok(Some(nominal_twin(item.document)?))
         CaseOperation.TypeSelector => return Ok(Some(selector_twin(item.document)?))
@@ -87,7 +88,7 @@ pub def twin_decode(item: CorpusCase, encoded: bytes) -> Result[bytes, str]:
 
 def twin_budget() -> Result[Budget, str]:
     """Give every twin operation the same generous independent allowance."""
-    return Budget.create(bytes=1048576, elements=1048576, depth=128).map_err((error) => error.message())
+    return crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=128))
 
 
 def nominal_twin(document: JsonValue) -> Result[bytes, str]:
@@ -96,16 +97,14 @@ def nominal_twin(document: JsonValue) -> Result[bytes, str]:
     registry = text(document, "registry")?
     package = text(document, "package")?
     earliest_path = text(document, "earliest_path")?
-    identity = declaration_identity(registry, package, earliest_path, budget).map_err((error) => error.message())?
-    preimage = declaration_preimage(registry, package, earliest_path, budget).map_err((error) => error.message())?
+    identity = crumb_result(declaration_identity(registry, package, earliest_path, budget))?
+    preimage = crumb_result(declaration_preimage(registry, package, earliest_path, budget))?
     digest = sha256.digest(preimage)
     mut output = EncodingBuffer.create()
-    output.append(identity, budget).map_err((error) => error.message())?
-    output
-        .append(frame(preimage, budget).map_err((error) => error.message())?, budget)
-        .map_err((error) => error.message())?
-    output.append(digest, budget).map_err((error) => error.message())?
-    return output.finish(budget).map_err((error) => error.message())
+    crumb_result(output.append(identity, budget))?
+    crumb_result(output.append(crumb_result(frame(preimage, budget))?, budget))?
+    crumb_result(output.append(digest, budget))?
+    return crumb_result(output.finish(budget))
 
 
 def selector_twin(document: JsonValue) -> Result[bytes, str]:
@@ -114,24 +113,21 @@ def selector_twin(document: JsonValue) -> Result[bytes, str]:
     input = field(document, "input")?
     mut arguments: list[TypeNode] = []
     if let Some(items) = input.get("arguments"):
-        arguments = nodes(items.expect_array().map_err((error) => error.message())?)?
+        arguments = nodes(json_result(items.expect_array())?)?
     kind = match NominalKind.from_value(text(input, "kind")?):
         Some(value) => value
         None => return Err("unknown nominal kind")
 
     selector = TypeNode.Nominal(kind, "", Some(hex_bytes(text(input, "declaration_hex")?)?), arguments)
     if let Some(parameters) = input.get("parameter_names"):
-        check_arity(selector, len(parameters.expect_array().map_err((error) => error.message())?)).map_err(
-            (error) => error.message(),
-        )?
-    spelling = encode_utf8(selector_spelling(selector, budget).map_err((error) => error.message())?)
-    key = closed_selector(selector, budget).map_err((error) => error.message())?
+        crumb_result(check_arity(selector, len(json_result(parameters.expect_array())?)))?
+    spelled = crumb_result(selector_spelling(selector, budget))?
+    spelling = encode_utf8(spelled)
+    key = crumb_result(closed_selector(selector, budget))?
     mut output = EncodingBuffer.create()
-    output
-        .append(frame(spelling, budget).map_err((error) => error.message())?, budget)
-        .map_err((error) => error.message())?
-    output.append(key, budget).map_err((error) => error.message())?
-    return output.finish(budget).map_err((error) => error.message())
+    crumb_result(output.append(crumb_result(frame(spelling, budget))?, budget))?
+    crumb_result(output.append(key, budget))?
+    return crumb_result(output.finish(budget))
 
 
 def admission_twin(document: JsonValue) -> Result[bytes, str]:
@@ -141,23 +137,17 @@ def admission_twin(document: JsonValue) -> Result[bytes, str]:
         Ok(_) => return Ok(b"\x00")
         Err(error) =>
             mut output = EncodingBuffer.create()
-            output.octet(1, budget).map_err((failure) => failure.message())?
-            output
-                .append(frame(encode_utf8(error.kind.value()), budget).map_err((failure) => failure.message())?, budget)
-                .map_err((failure) => failure.message())?
-            output
-                .append(frame(encode_utf8(error.path), budget).map_err((failure) => failure.message())?, budget)
-                .map_err((failure) => failure.message())?
-            return output.finish(budget).map_err((failure) => failure.message())
+            crumb_result(output.octet(1, budget))?
+            crumb_result(output.append(crumb_result(frame(encode_utf8(error.kind.value()), budget))?, budget))?
+            crumb_result(output.append(crumb_result(frame(encode_utf8(error.path), budget))?, budget))?
+            return crumb_result(output.finish(budget))
 
 
 def relation_twin(document: JsonValue) -> Result[bytes, str]:
     """Compare independently derived production object hashes without reading the expected relation."""
     mut budget = twin_budget()?
-    left = value_hash(logical(field(document, "left")?)?, Projection.Object, budget).map_err((error) => error.message())?
-    right = value_hash(logical(field(document, "right")?)?, Projection.Object, budget).map_err(
-        (error) => error.message(),
-    )?
+    left = crumb_result(value_hash(logical(field(document, "left")?)?, Projection.Object, budget))?
+    right = crumb_result(value_hash(logical(field(document, "right")?)?, Projection.Object, budget))?
     if left.digest == right.digest:
         return Ok(b"\x00")
     return Ok(b"\x01")
@@ -174,11 +164,9 @@ def hash_twin(document: JsonValue) -> Result[bytes, str]:
     match result.preimage:
         Some(preimage) =>
             mut output = EncodingBuffer.create()
-            output
-                .append(frame(preimage, budget).map_err((error) => error.message())?, budget)
-                .map_err((error) => error.message())?
-            output.append(result.digest, budget).map_err((error) => error.message())?
-            return output.finish(budget).map_err((error) => error.message())
+            crumb_result(output.append(crumb_result(frame(preimage, budget))?, budget))?
+            crumb_result(output.append(result.digest, budget))?
+            return crumb_result(output.finish(budget))
         None => return Err("hash request did not capture its derived preimage")
 
 
@@ -186,21 +174,21 @@ def projected_hash(kind: HashKind, input: JsonValue, mut budget: Budget) -> Resu
     """Dispatch one hash domain over its logical input, never over expected bytes."""
     match kind:
         HashKind.Object =>
-            return value_hash(logical(input)?, Projection.Object, budget, true).map_err((e) => e.message())
+            return crumb_result(value_hash(logical(input)?, Projection.Object, budget, true))
         HashKind.Canonical =>
-            return value_hash(logical(input)?, Projection.Canonical, budget, true).map_err((e) => e.message())
-        HashKind.Model => return model_hash(node(field(input, "type")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(value_hash(logical(input)?, Projection.Canonical, budget, true))
+        HashKind.Model => return crumb_result(model_hash(node(field(input, "type")?)?, budget, true))
         HashKind.Description =>
-            return description_hash(metadata(field(input, "description")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(description_hash(metadata(field(input, "description")?)?, budget, true))
         HashKind.Seal =>
-            return seal_hash(logical_items(array(input, "values")?)?, budget, true).map_err((e) => e.message())
+            return crumb_result(seal_hash(logical_items(array(input, "values")?)?, budget, true))
 
 
 def hash_decode(encoded: bytes) -> Result[bytes, str]:
     """Read the preimage frame back, require the trailing digest to match it, and rebuild the comparison bytes."""
     mut budget = twin_budget()?
     mut reader = Reader.from_bytes(encoded)
-    preimage = reader.read_frame(budget).map_err((error) => error.message())?
+    preimage = crumb_result(reader.read_frame(budget))?
     mut trailing: list[u8] = []
     for index in range(reader.position(), len(encoded)):
         trailing.append(encoded[index])
@@ -208,9 +196,9 @@ def hash_decode(encoded: bytes) -> Result[bytes, str]:
     if sha256.digest(preimage) != digest:
         return Err("hash twin digest does not match its preimage")
     mut output = EncodingBuffer.create()
-    output.append(frame(preimage, budget).map_err((error) => error.message())?, budget).map_err((e) => e.message())?
-    output.append(digest, budget).map_err((error) => error.message())?
-    return output.finish(budget).map_err((error) => error.message())
+    crumb_result(output.append(crumb_result(frame(preimage, budget))?, budget))?
+    crumb_result(output.append(digest, budget))?
+    return crumb_result(output.finish(budget))
 
 
 def adaptation_twin(document: JsonValue) -> Result[bytes, str]:
@@ -223,14 +211,10 @@ def adaptation_twin(document: JsonValue) -> Result[bytes, str]:
     match plan_adaptation(source, target, budget):
         Err(error) =>
             mut refused = EncodingBuffer.create()
-            refused.octet(1, budget).map_err((failure) => failure.message())?
-            refused
-                .append(frame(encode_utf8(error.kind.value()), budget).map_err((failure) => failure.message())?, budget)
-                .map_err((failure) => failure.message())?
-            refused
-                .append(frame(encode_utf8(error.path), budget).map_err((failure) => failure.message())?, budget)
-                .map_err((failure) => failure.message())?
-            return refused.finish(budget).map_err((failure) => failure.message())
+            crumb_result(refused.octet(1, budget))?
+            crumb_result(refused.append(crumb_result(frame(encode_utf8(error.kind.value()), budget))?, budget))?
+            crumb_result(refused.append(crumb_result(frame(encode_utf8(error.path), budget))?, budget))?
+            return crumb_result(refused.finish(budget))
         Ok(plan) =>
             values = array(document, "values")?
             mut adapted: list[JsonValue] = []
@@ -240,27 +224,23 @@ def adaptation_twin(document: JsonValue) -> Result[bytes, str]:
                     None => adapted.append(absent_value(item)?)
             before = record(written, values)?
             after = record(requested, adapted)?
-            after_object = value_hash(after, Projection.Object, budget, true).map_err((e) => e.message())?
+            after_object = crumb_result(value_hash(after, Projection.Object, budget, true))?
             preimage = match after_object.preimage:
                 Some(captured) => captured
                 None => return Err("adaptation twin did not capture its object preimage")
 
-            before_object = value_hash(before, Projection.Object, budget).map_err((e) => e.message())?
-            before_canonical = value_hash(before, Projection.Canonical, budget).map_err((e) => e.message())?
-            after_canonical = value_hash(after, Projection.Canonical, budget).map_err((e) => e.message())?
-            source_model = model_hash(TypeNode.Record("source", fixture_fields(written)?), budget).map_err(
-                (e) => e.message(),
-            )?
-            target_model = model_hash(TypeNode.Record("target", fixture_fields(requested)?), budget).map_err(
-                (e) => e.message(),
-            )?
+            before_object = crumb_result(value_hash(before, Projection.Object, budget))?
+            before_canonical = crumb_result(value_hash(before, Projection.Canonical, budget))?
+            after_canonical = crumb_result(value_hash(after, Projection.Canonical, budget))?
+            source_model = crumb_result(model_hash(TypeNode.Record("source", fixture_fields(written)?), budget))?
+            target_model = crumb_result(model_hash(TypeNode.Record("target", fixture_fields(requested)?), budget))?
             mut output = EncodingBuffer.create()
-            output.octet(0, budget).map_err((e) => e.message())?
-            output.append(frame(preimage, budget).map_err((e) => e.message())?, budget).map_err((e) => e.message())?
-            output.octet(changed(before_object, after_object), budget).map_err((e) => e.message())?
-            output.octet(changed(before_canonical, after_canonical), budget).map_err((e) => e.message())?
-            output.octet(changed(source_model, target_model), budget).map_err((e) => e.message())?
-            return output.finish(budget).map_err((e) => e.message())
+            crumb_result(output.octet(0, budget))?
+            crumb_result(output.append(crumb_result(frame(preimage, budget))?, budget))?
+            crumb_result(output.octet(changed(before_object, after_object), budget))?
+            crumb_result(output.octet(changed(before_canonical, after_canonical), budget))?
+            crumb_result(output.octet(changed(source_model, target_model), budget))?
+            return crumb_result(output.finish(budget))
 
 
 def changed(left: HashResult, right: HashResult) -> int:
@@ -275,7 +255,7 @@ def print_twin(document: JsonValue) -> Result[bytes, str]:
     mut budget = twin_budget()?
     context = case_context(document, budget)?
     typed = corpus_document(field(document, "document")?, context, budget)?
-    return print_comic(typed, context, budget).map_err((error) => error.message())
+    return comic_text_result(print_comic(typed, context, budget))
 
 
 def column_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
@@ -290,15 +270,15 @@ def column_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
     if operation != CaseOperation.ColumnDictionary.value():
         return Ok(None)
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     name = text(document, "type")?
-    node = parse_type(name, setup).map_err((e) => e.message())?
+    node = crumb_result(parse_type(name, setup))?
     keys = key_values(field(document, "expected")?, name, "keys_hex", "values")?
     if len(keys) == 0:
         return Ok(Some(b""))
-    built = build_keys(node, keys, dictionary, setup).map_err((e) => e.message())?
-    return Ok(Some(encode_keys(node, built, dictionary, setup).map_err((e) => e.message())?))
+    built = crumb_result(build_keys(node, keys, dictionary, setup))?
+    return Ok(Some(crumb_result(encode_keys(node, built, dictionary, setup))?))
 
 
 def column_twin_decode(document: JsonValue) -> Result[bytes, str]:
@@ -310,9 +290,9 @@ def column_twin_decode(document: JsonValue) -> Result[bytes, str]:
     if text(document, "operation")? == CaseOperation.ColumnBlock.value():
         return block_twin_decode(document)
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
-    node = parse_type(text(document, "type")?, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
+    node = crumb_result(parse_type(text(document, "type")?, setup))?
     data = hex_bytes(text(document, "input_hex")?)?
     mut lengths: list[int] = [len(data)]
     if document.get("transform").is_some():
@@ -322,27 +302,25 @@ def column_twin_decode(document: JsonValue) -> Result[bytes, str]:
         mut budget = case_budget(document)?
         match read_keys(node, backing(data[:length])?, 0, dictionary, budget):
             Err(error) =>
-                output.octet(1, setup).map_err((e) => e.message())?
-                output
-                    .append(frame(encode_utf8(category(error)?), setup).map_err((e) => e.message())?, setup)
-                    .map_err((e) => e.message())?
+                crumb_result(output.octet(1, setup))?
+                crumb_result(output.append(crumb_result(frame(encode_utf8(category(error)?), setup))?, setup))?
             Ok(keys) =>
                 mut values: list[Value] = []
                 for code in range(keys.count):
-                    values.append(key_at(keys, code, dictionary, setup).map_err((e) => e.message())?)
-                result = value_hash(Value.List(values), Projection.Object, setup, true).map_err((e) => e.message())?
+                    values.append(column_result(key_at(keys, code, dictionary, setup))?)
+                result = crumb_result(value_hash(Value.List(values), Projection.Object, setup, true))?
                 preimage = match result.preimage:
                     Some(captured) => captured
                     None => return Err("column twin did not capture its keys preimage")
 
-                output.octet(0, setup).map_err((e) => e.message())?
-                output.append(frame(preimage, setup).map_err((e) => e.message())?, setup).map_err((e) => e.message())?
-    return output.finish(setup).map_err((e) => e.message())
+                crumb_result(output.octet(0, setup))?
+                crumb_result(output.append(crumb_result(frame(preimage, setup))?, setup))?
+    return crumb_result(output.finish(setup))
 
 
 def column_setup() -> Result[Budget, str]:
     """The harness's separate setup allowance for type parsing, expectations and re-encoding."""
-    return Budget.create(bytes=134217728, elements=8388608, depth=128).map_err((error) => error.message())
+    return crumb_result(Budget.create(bytes=134217728, elements=8388608, depth=128))
 
 
 def block_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
@@ -351,23 +329,23 @@ def block_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
     if expected.get("values").is_none():
         return Ok(Some(b""))
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = block_type(document, setup)?
     absent = block_absence(document)?
     writer_keys, _ = block_keys(document, node, absent, dictionary, setup)?
     values = logical_items(array(expected, "values")?)?
     selected = encoding(integer(expected, "encoding")?)?
     return Ok(
-        Some(write_block(node, absent, values, selected, writer_keys, dictionary, setup).map_err((e) => e.message())?),
+        Some(crumb_result(write_block(node, absent, values, selected, writer_keys, dictionary, setup))?),
     )
 
 
 def block_twin_decode(document: JsonValue) -> Result[bytes, str]:
     """Read the literal block into its encoding and logical values, or one typed refusal category."""
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = block_type(document, setup)?
     absent = block_absence(document)?
     _, keys = block_keys(document, node, absent, dictionary, setup)?
@@ -381,20 +359,18 @@ def block_twin_decode(document: JsonValue) -> Result[bytes, str]:
         mut budget = case_budget(document)?
         match read_block(node, absent, rows, backing(data[:length])?, 0, keys, dictionary, budget):
             Err(error) =>
-                output.octet(1, setup).map_err((e) => e.message())?
-                output
-                    .append(frame(encode_utf8(category(error)?), setup).map_err((e) => e.message())?, setup)
-                    .map_err((e) => e.message())?
+                crumb_result(output.octet(1, setup))?
+                crumb_result(output.append(crumb_result(frame(encode_utf8(category(error)?), setup))?, setup))?
             Ok((block, values)) =>
-                result = value_hash(Value.List(values), Projection.Object, setup, true).map_err((e) => e.message())?
+                result = crumb_result(value_hash(Value.List(values), Projection.Object, setup, true))?
                 preimage = match result.preimage:
                     Some(captured) => captured
                     None => return Err("block twin did not capture its values preimage")
 
-                output.octet(0, setup).map_err((e) => e.message())?
-                output.count(block.encoding.value(), setup).map_err((e) => e.message())?
-                output.append(frame(preimage, setup).map_err((e) => e.message())?, setup).map_err((e) => e.message())?
-    return output.finish(setup).map_err((e) => e.message())
+                crumb_result(output.octet(0, setup))?
+                crumb_result(output.count(block.encoding.value(), setup))?
+                crumb_result(output.append(crumb_result(frame(preimage, setup))?, setup))?
+    return crumb_result(output.finish(setup))
 
 
 def block_type(document: JsonValue, mut setup: Budget) -> Result[TypeNode, str]:
@@ -402,13 +378,13 @@ def block_type(document: JsonValue, mut setup: Budget) -> Result[TypeNode, str]:
     mut name = text(document, "type")?
     if let Some(alias) = FixtureScalarAlias.from_value(name):
         name = alias.scalar_kind().value()
-    return parse_type(name, setup).map_err((e) => e.message())
+    return crumb_result(parse_type(name, setup))
 
 
 def block_absence(document: JsonValue) -> Result[AbsentPolicy, str]:
     """The declared absence policy, required when the case names none."""
     if let Some(value) = document.get("absent"):
-        return absence(value.expect_str().map_err((e) => e.message())?)
+        return absence(json_result(value.expect_str())?)
     return Ok(AbsentPolicy.Required)
 
 
@@ -420,17 +396,17 @@ def block_keys(
     mut setup: Budget,
 ) -> Result[tuple[Option[ColumnDictionary], Option[ColumnKeys]], str]:
     """Build the case's external dictionary for the writer and admit its encoding for the reader."""
-    stored_type = cell_type(node, absent, setup).map_err((e) => e.message())?
+    stored_type = crumb_result(cell_type(node, absent, setup))?
     input_keys = key_values(document, text(document, "type")?, "dictionary_keys_hex", "dictionary_values")?
     if len(input_keys) == 0:
         return Ok((None, None))
     mut key_type = stored_type.clone()
     if not dictionary_type(stored_type):
         supplied = array(document, "dictionary_values")?
-        key_type = parse_type(text(supplied[0], "type")?, setup).map_err((e) => e.message())?
-    built = build_keys(key_type, input_keys, dictionary, setup).map_err((e) => e.message())?
-    raw = encode_keys(key_type, built, dictionary, setup).map_err((e) => e.message())?
-    keys = read_keys(key_type, backing(raw)?, 0, dictionary, setup).map_err((e) => e.message())?
+        key_type = crumb_result(parse_type(text(supplied[0], "type")?, setup))?
+    built = crumb_result(build_keys(key_type, input_keys, dictionary, setup))?
+    raw = crumb_result(encode_keys(key_type, built, dictionary, setup))?
+    keys = column_result(read_keys(key_type, backing(raw)?, 0, dictionary, setup))?
     return Ok((Some(built), Some(keys)))
 
 
@@ -440,22 +416,22 @@ def data_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
     if expected.get("values").is_none():
         return Ok(Some(b""))
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = block_type(document, setup)?
     absent = block_absence(document)?
     mut choices = ColumnChoice(blocks=[])
     for item in array(expected, "encodings")?:
-        choices.blocks.append(encoding(item.expect_int().map_err((e) => e.message())?)?)
+        choices.blocks.append(encoding(json_result(item.expect_int())?)?)
     values = logical_items(array(expected, "values")?)?
-    return Ok(Some(write_column(node, absent, values, choices, dictionary, setup).map_err((e) => e.message())?))
+    return Ok(Some(crumb_result(write_column(node, absent, values, choices, dictionary, setup))?))
 
 
 def data_twin_decode(document: JsonValue) -> Result[bytes, str]:
     """Read a complete column into its block encodings and logical values, or one typed refusal category."""
     mut setup = column_setup()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
-    dictionary = admit_dictionary([], registry, setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
+    dictionary = crumb_result(admit_dictionary([], registry, setup))?
     node = block_type(document, setup)?
     absent = block_absence(document)?
     data = hex_bytes(text(document, "input_hex")?)?
@@ -463,32 +439,30 @@ def data_twin_decode(document: JsonValue) -> Result[bytes, str]:
     mut output = EncodingBuffer.create()
     match read_column(node, absent, integer(document, "logical_count")?, backing(data)?, 0, dictionary, budget):
         Err(error) =>
-            output.octet(1, setup).map_err((e) => e.message())?
-            output
-                .append(frame(encode_utf8(category(error)?), setup).map_err((e) => e.message())?, setup)
-                .map_err((e) => e.message())?
+            crumb_result(output.octet(1, setup))?
+            crumb_result(output.append(crumb_result(frame(encode_utf8(category(error)?), setup))?, setup))?
         Ok(column) =>
             mut values: list[Value] = []
             for position in range(column.rows):
-                values.append(column_at(column, position, dictionary, setup).map_err((e) => e.message())?)
-            result = value_hash(Value.List(values), Projection.Object, setup, true).map_err((e) => e.message())?
+                values.append(column_result(column_at(column, position, dictionary, setup))?)
+            result = crumb_result(value_hash(Value.List(values), Projection.Object, setup, true))?
             preimage = match result.preimage:
                 Some(captured) => captured
                 None => return Err("column data twin did not capture its values preimage")
 
-            output.octet(0, setup).map_err((e) => e.message())?
-            output.count(len(column.blocks), setup).map_err((e) => e.message())?
+            crumb_result(output.octet(0, setup))?
+            crumb_result(output.count(len(column.blocks), setup))?
             for block in column.blocks:
-                output.count(block.encoding.value(), setup).map_err((e) => e.message())?
-            output.append(frame(preimage, setup).map_err((e) => e.message())?, setup).map_err((e) => e.message())?
-    return output.finish(setup).map_err((e) => e.message())
+                crumb_result(output.count(block.encoding.value(), setup))?
+            crumb_result(output.append(crumb_result(frame(preimage, setup))?, setup))?
+    return crumb_result(output.finish(setup))
 
 
 pub def with_input(item: CorpusCase, texts: dict[str, bytes]) -> Result[CorpusCase, str]:
     """Carry a text-read case's pinned source bytes inside its document, so both codecs read the same input."""
     if item.operation != CaseOperation.TextRead:
         return Ok(item)
-    mut object = item.document.expect_object().map_err((error) => error.message())?
+    mut object = json_result(item.document.expect_object())?
     object["input_hex"] = JsonValue.string(hexlify(texts[text(item.document, "input_file")?]))
     return Ok(CorpusCase(id=item.id, operation=item.operation, document=JsonValue.object(object)))
 
@@ -501,19 +475,15 @@ def read_twin(document: JsonValue) -> Result[bytes, str]:
     mut output = EncodingBuffer.create()
     match read_comic(source, context, budget):
         Ok(document_value) =>
-            printed = print_comic(document_value, context, budget).map_err((error) => error.message())?
-            output.octet(0, budget).map_err((error) => error.message())?
-            output
-                .append(frame(printed, budget).map_err((error) => error.message())?, budget)
-                .map_err((error) => error.message())?
+            printed = comic_text_result(print_comic(document_value, context, budget))?
+            crumb_result(output.octet(0, budget))?
+            crumb_result(output.append(crumb_result(frame(printed, budget))?, budget))?
         Err(error) =>
-            output.octet(1, budget).map_err((failure) => failure.message())?
-            output
-                .append(frame(encode_utf8(error.kind.value()), budget).map_err((failure) => failure.message())?, budget)
-                .map_err((failure) => failure.message())?
-            output.count(error.position.line, budget).map_err((failure) => failure.message())?
-            output.count(error.position.column, budget).map_err((failure) => failure.message())?
-    return output.finish(budget).map_err((error) => error.message())
+            crumb_result(output.octet(1, budget))?
+            crumb_result(output.append(crumb_result(frame(encode_utf8(error.kind.value()), budget))?, budget))?
+            crumb_result(output.count(error.position.line, budget))?
+            crumb_result(output.count(error.position.column, budget))?
+    return crumb_result(output.finish(budget))
 
 
 def row_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
@@ -521,17 +491,17 @@ def row_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
     data = hex_bytes(text(document, "input_hex")?)?
     supplied = row_supplied(document)?
     mut budget = row_budget(document)?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], budget))?
     match read_twin_rows(backing(data)?, supplied, registry, row_require_sealed(document)?, budget):
         Err(_) => return Ok(Some(b""))
         Ok(rows) =>
-            mut setup = Budget.create(bytes=67108864, elements=4194304, depth=128).map_err((e) => e.message())?
-            descriptions = rows.descriptions(setup).map_err((e) => e.message())?
+            mut setup = crumb_result(Budget.create(bytes=67108864, elements=4194304, depth=128))?
+            descriptions = binary_result(rows.descriptions(setup))?
             mut records: list[RowRecord] = []
             for index in range(rows.len()):
-                records.append(rows.read_record(index, setup).map_err((e) => e.message())?)
-            writer = KindRegistry.create([], setup).map_err((e) => e.message())?
-            encoded = write_twin_rows(descriptions, records, writer, rows.is_sealed(), setup).map_err((e) => e.message())?
+                records.append(binary_result(rows.read_record(index, setup))?)
+            writer = crumb_result(KindRegistry.create([], setup))?
+            encoded = crumb_result(write_twin_rows(descriptions, records, writer, rows.is_sealed(), setup))?
             return Ok(Some(encoded))
 
 
@@ -542,44 +512,38 @@ def row_twin_decode(document: JsonValue) -> Result[bytes, str]:
     mut lengths: list[int] = [len(data)]
     if document.get("transform").is_some():
         lengths = [length for length in range(len(data))]
-    mut setup = Budget.create(bytes=67108864, elements=4194304, depth=128).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=67108864, elements=4194304, depth=128))?
     mut output = EncodingBuffer.create()
     for length in lengths:
         mut budget = row_budget(document)?
-        registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+        registry = crumb_result(KindRegistry.create([], budget))?
         match read_twin_rows(backing(data[:length])?, supplied, registry, row_require_sealed(document)?, budget):
             Err(error) =>
-                output.octet(1, setup).map_err((e) => e.message())?
+                crumb_result(output.octet(1, setup))?
                 row_refusal(output, error, setup)?
             Ok(rows) =>
-                output.octet(0, setup).map_err((e) => e.message())?
+                crumb_result(output.octet(0, setup))?
                 mut sealed = 0
                 if rows.is_sealed():
                     sealed = 1
-                output.octet(sealed, setup).map_err((e) => e.message())?
-                output.count(rows.len(), setup).map_err((e) => e.message())?
+                crumb_result(output.octet(sealed, setup))?
+                crumb_result(output.count(rows.len(), setup))?
                 for index in range(rows.len()):
-                    record = rows.read_record(index, setup).map_err((e) => e.message())?
-                    result = value_hash(record.value, Projection.Object, setup, true).map_err((e) => e.message())?
+                    record = binary_result(rows.read_record(index, setup))?
+                    result = crumb_result(value_hash(record.value, Projection.Object, setup, true))?
                     preimage = match result.preimage:
                         Some(captured) => captured
                         None => return Err("row twin did not capture its record preimage")
 
-                    output
-                        .append(frame(record.key, setup).map_err((e) => e.message())?, setup)
-                        .map_err((e) => e.message())?
-                    output
-                        .append(frame(preimage, setup).map_err((e) => e.message())?, setup)
-                        .map_err((e) => e.message())?
-    return output.finish(setup).map_err((e) => e.message())
+                    crumb_result(output.append(crumb_result(frame(record.key, setup))?, setup))?
+                    crumb_result(output.append(crumb_result(frame(preimage, setup))?, setup))?
+    return crumb_result(output.finish(setup))
 
 
 def row_refusal(mut output: EncodingBuffer, error: BinaryError, mut setup: Budget) -> Result[None, str]:
     """Write a refusal's category, envelope offset, and stored field and variant when known."""
-    output
-        .append(frame(encode_utf8(error.kind.value()), setup).map_err((e) => e.message())?, setup)
-        .map_err((e) => e.message())?
-    output.count(error.offset, setup).map_err((e) => e.message())?
+    crumb_result(output.append(crumb_result(frame(encode_utf8(error.kind.value()), setup))?, setup))?
+    crumb_result(output.count(error.offset, setup))?
     refusal_member(output, error.field, setup)?
     return refusal_member(output, error.variant, setup)
 
@@ -588,9 +552,9 @@ def refusal_member(mut output: EncodingBuffer, member: Option[bytes], mut setup:
     """Write a zero for an unknown member, or a one and the member's framed identity."""
     match member:
         Some(identity) =>
-            output.octet(1, setup).map_err((e) => e.message())?
-            output.append(frame(identity, setup).map_err((e) => e.message())?, setup).map_err((e) => e.message())?
-        None => output.octet(0, setup).map_err((e) => e.message())?
+            crumb_result(output.octet(1, setup))?
+            crumb_result(output.append(crumb_result(frame(identity, setup))?, setup))?
+        None => crumb_result(output.octet(0, setup))?
     return Ok(None)
 
 
@@ -605,7 +569,7 @@ def row_supplied(document: JsonValue) -> Result[list[Description], str]:
 def row_require_sealed(document: JsonValue) -> Result[bool, str]:
     """Whether the case requires a sealed envelope."""
     if let Some(value) = document.get("require_sealed"):
-        return value.expect_bool().map_err((e) => e.message())
+        return json_result(value.expect_bool())
     return Ok(false)
 
 
@@ -616,12 +580,12 @@ def row_budget(document: JsonValue) -> Result[Budget, str]:
     mut depth = 128
     if let Some(limits) = document.get("limits"):
         if let Some(value) = limits.get("bytes"):
-            bytes = value.expect_int().map_err((e) => e.message())?
+            bytes = json_result(value.expect_int())?
         if let Some(value) = limits.get("elements"):
-            elements = value.expect_int().map_err((e) => e.message())?
+            elements = json_result(value.expect_int())?
         if let Some(value) = limits.get("depth"):
-            depth = value.expect_int().map_err((e) => e.message())?
-    return Budget.create(bytes=bytes, elements=elements, depth=depth).map_err((e) => e.message())
+            depth = json_result(value.expect_int())?
+    return crumb_result(Budget.create(bytes=bytes, elements=elements, depth=depth))
 
 
 def envelope_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
@@ -629,20 +593,18 @@ def envelope_twin_encode(document: JsonValue) -> Result[Option[bytes], str]:
     data = hex_bytes(text(document, "input_hex")?)?
     supplied = envelope_supplied(document)?
     mut budget = case_budget(document)?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], budget))?
     match read_columns(backing(data)?, supplied, registry, row_require_sealed(document)?, budget):
         Err(_) => return Ok(Some(b""))
         Ok(rows) =>
-            mut setup = Budget.create(bytes=134217728, elements=8388608, depth=128).map_err((e) => e.message())?
-            descriptions = rows.descriptions(setup).map_err((e) => e.message())?
+            mut setup = crumb_result(Budget.create(bytes=134217728, elements=8388608, depth=128))?
+            descriptions = column_result(rows.descriptions(setup))?
             mut records: list[RowRecord] = []
             for index in range(rows.len()):
-                records.append(rows.read_record(index, setup).map_err((e) => e.message())?)
-            choices = rows.choices(setup).map_err((e) => e.message())?
-            writer = KindRegistry.create([], setup).map_err((e) => e.message())?
-            encoded = write_columns(descriptions, records, writer, rows.is_sealed(), choices, setup).map_err(
-                (e) => e.message(),
-            )?
+                records.append(column_result(rows.read_record(index, setup))?)
+            choices = column_result(rows.choices(setup))?
+            writer = crumb_result(KindRegistry.create([], setup))?
+            encoded = crumb_result(write_columns(descriptions, records, writer, rows.is_sealed(), choices, setup))?
             return Ok(Some(encoded))
 
 
@@ -653,38 +615,32 @@ def envelope_twin_decode(document: JsonValue) -> Result[bytes, str]:
     mut lengths: list[int] = [len(data)]
     if document.get("transform").is_some():
         lengths = [length for length in range(len(data))]
-    mut setup = Budget.create(bytes=134217728, elements=8388608, depth=128).map_err((e) => e.message())?
+    mut setup = crumb_result(Budget.create(bytes=134217728, elements=8388608, depth=128))?
     mut output = EncodingBuffer.create()
     for length in lengths:
         mut budget = case_budget(document)?
-        registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+        registry = crumb_result(KindRegistry.create([], budget))?
         match read_columns(backing(data[:length])?, supplied, registry, row_require_sealed(document)?, budget):
             Err(error) =>
-                output.octet(1, setup).map_err((e) => e.message())?
-                output
-                    .append(frame(encode_utf8(category(error)?), setup).map_err((e) => e.message())?, setup)
-                    .map_err((e) => e.message())?
+                crumb_result(output.octet(1, setup))?
+                crumb_result(output.append(crumb_result(frame(encode_utf8(category(error)?), setup))?, setup))?
             Ok(rows) =>
-                output.octet(0, setup).map_err((e) => e.message())?
+                crumb_result(output.octet(0, setup))?
                 mut sealed = 0
                 if rows.is_sealed():
                     sealed = 1
-                output.octet(sealed, setup).map_err((e) => e.message())?
-                output.count(rows.len(), setup).map_err((e) => e.message())?
+                crumb_result(output.octet(sealed, setup))?
+                crumb_result(output.count(rows.len(), setup))?
                 for index in range(rows.len()):
-                    record = rows.read_record(index, setup).map_err((e) => e.message())?
-                    result = value_hash(record.value, Projection.Object, setup, true).map_err((e) => e.message())?
+                    record = column_result(rows.read_record(index, setup))?
+                    result = crumb_result(value_hash(record.value, Projection.Object, setup, true))?
                     preimage = match result.preimage:
                         Some(captured) => captured
                         None => return Err("envelope twin did not capture its record preimage")
 
-                    output
-                        .append(frame(record.key, setup).map_err((e) => e.message())?, setup)
-                        .map_err((e) => e.message())?
-                    output
-                        .append(frame(preimage, setup).map_err((e) => e.message())?, setup)
-                        .map_err((e) => e.message())?
-    return output.finish(setup).map_err((e) => e.message())
+                    crumb_result(output.append(crumb_result(frame(record.key, setup))?, setup))?
+                    crumb_result(output.append(crumb_result(frame(preimage, setup))?, setup))?
+    return crumb_result(output.finish(setup))
 
 
 def envelope_supplied(document: JsonValue) -> Result[list[Description], str]:

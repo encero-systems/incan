@@ -1,6 +1,11 @@
 //! Suffixed, contextual and exact numeric literal checking.
 
-use super::*;
+use super::{
+    BinaryOp, CompileError, Expr, FloatLiteral, IntLiteral, IntegerBounds, Literal, NumericFamily, NumericTypeId,
+    ResolvedType, Span, Spanned, TypeChecker, UnaryOp, decimal_literal_digit_counts, decimal_precision_scale,
+    integer_bounds, numerics, signed_int_literal_value, unsigned_int_literal_magnitude,
+};
+use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 impl TypeChecker {
     /// Typecheck an explicitly suffixed integer token, preserving its named type and validating its signed value.
@@ -16,12 +21,14 @@ impl TypeChecker {
         let target_ty = ResolvedType::from_numeric_id(target);
         let fits = match integer_bounds(target) {
             Some(IntegerBounds::Signed { minimum, .. }) if negative => value.magnitude <= minimum.unsigned_abs(),
-            Some(IntegerBounds::Signed { maximum, .. }) => value.magnitude <= maximum as u128,
+            Some(IntegerBounds::Signed { maximum, .. }) => {
+                u128::try_from(maximum).is_ok_and(|maximum| value.magnitude <= maximum)
+            }
             Some(IntegerBounds::Unsigned { .. }) if negative => false,
             Some(IntegerBounds::Unsigned { maximum }) => value.magnitude <= maximum,
             None if numerics::info_for(target).family == NumericFamily::BinaryFloat => match target {
-                NumericTypeId::F32 => (value.magnitude as f32).is_finite(),
-                NumericTypeId::F64 => (value.magnitude as f64).is_finite(),
+                NumericTypeId::F32 => nearest_f32(value.magnitude).is_finite(),
+                NumericTypeId::F64 => nearest_f64(value.magnitude).is_finite(),
                 _ => false,
             },
             None => false,
@@ -92,13 +99,17 @@ impl TypeChecker {
         ) {
             let finite = match signed_int_literal_value(expr) {
                 Some(value) => match target {
-                    incan_lang::lang::types::numerics::NumericTypeId::F32 => (value as f32).is_finite(),
-                    incan_lang::lang::types::numerics::NumericTypeId::F64 => (value as f64).is_finite(),
+                    incan_lang::lang::types::numerics::NumericTypeId::F32 => {
+                        nearest_f32(value.unsigned_abs()).is_finite()
+                    }
+                    incan_lang::lang::types::numerics::NumericTypeId::F64 => {
+                        nearest_f64(value.unsigned_abs()).is_finite()
+                    }
                     _ => false,
                 },
                 None => unsigned_int_literal_magnitude(expr).is_some_and(|value| match target {
-                    incan_lang::lang::types::numerics::NumericTypeId::F32 => (value as f32).is_finite(),
-                    incan_lang::lang::types::numerics::NumericTypeId::F64 => (value as f64).is_finite(),
+                    incan_lang::lang::types::numerics::NumericTypeId::F32 => nearest_f32(value).is_finite(),
+                    incan_lang::lang::types::numerics::NumericTypeId::F64 => nearest_f64(value).is_finite(),
                     _ => false,
                 }),
             };
@@ -122,7 +133,7 @@ impl TypeChecker {
                     expr.span,
                 ));
             }
-            Some(IntegerBounds::Unsigned { maximum }) if value < 0 || (value as u128) > maximum => {
+            Some(IntegerBounds::Unsigned { maximum }) if !u128::try_from(value).is_ok_and(|value| value <= maximum) => {
                 self.errors.push(CompileError::type_error(
                     format!("Integer literal {value} does not fit in {expected_ty}; valid range is 0..={maximum}"),
                     expr.span,

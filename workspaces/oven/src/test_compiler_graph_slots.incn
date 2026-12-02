@@ -49,14 +49,19 @@ from compiler_source_projection import (
     scope_members,
     signature_record,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_slots() -> Result[None, str]:
+    """
+    A removed function loses its source records. Its outputs and a re-signed function's outputs leave selection and the
+    reverse index, keeping their values only at their slots; an owner without a stable identity keeps its outputs.
+    """
     origin = "app"
     module = "main.incn"
     before = project_source(origin, module, "def gone():\n    pass\ndef same():\n    pass\ndef unknown():\n    pass\n")?
     after = project_source(origin, module, "def same(value: int):\n    pass\ndef unknown(value: int):\n    pass\n")?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     mut graph = publish_source_projection(empty, before)?.snapshot
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     products = [("local", CHECKER_PROFILE), ("final", CHECKER_PROFILE), ("body-ir", CHECKER_PROFILE),
@@ -81,11 +86,11 @@ pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_sl
     mut next = begin(graph)
     retire_missing_functions(graph, next, origin, changes, {module: after}, [module], current)?
     supersede_outputs(graph, next)?
-    edited = commit(next).map_err((error) => error.message())?
+    edited = store_result(commit(next))?
     for row in before.owners:
         for key in [row.key, signature_record(row).key, before.placements[row.key.facet].key]:
-            present_before = get(graph, encode_record_key(key)?).map_err((error) => error.message())?
-            present_after = get(edited, encode_record_key(key)?).map_err((error) => error.message())?
+            present_before = store_result(get(graph, encode_record_key(key)?))?
+            present_after = store_result(get(edited, encode_record_key(key)?))?
             assert present_before is not None
             assert (present_after is None) == (row.key.facet == "gone")
     for row in before.owners:
@@ -99,17 +104,23 @@ pub def test_removed_and_replaced_functions_leave_only_their_historical_graph_sl
             else:
                 assert len(selected) == 0
                 assert len(readers_of(edited, [row.key], profile)?) == 0
-                assert get(edited, encode_record_key(body_key(family, origin, owner, "owned", "prior"))?).map_err((error) => error.message())? == Some(b"prior-value")
+                assert store_result(
+                    get(edited, encode_record_key(body_key(family, origin, owner, "owned", "prior"))?),
+                )? == Some(b"prior-value")
     return Ok(None)
 
 
 pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result[None, str]:
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    """
+    A scope-name record survives retiring one of two readers and a transfer to a new reader, which writes one reverse
+    edge and no forward copy, and leaves the current view only when its last reader is retired.
+    """
+    empty = store_result(store_snapshot(memory_root()))?
     projection = project_source("app", "main.incn", "def f():\n    pass\n")?
     binding = scope_member(projection.census, scope_members(projection.census.text), "str")
     key = encode_record_key(binding.key)?
     encoded = binding.encoded()?
-    initial = commit(put(begin(empty), key, encoded)).map_err((error) => error.message())?
+    initial = store_result(commit(put(begin(empty), key, encoded)))?
     rank = ProducerRank(namespace=0, stage=ProducerStage.CheckBody, dependency=0)
     owners = [body_key("local", "app", name, "checked", "current") for name in ["first", "second", "third"]]
     mut graph = initial
@@ -122,8 +133,8 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
     mut first = begin(graph)
     retire_output(first, CHECKER_PROFILE, owners[0])?
     supersede_outputs(graph, first)?
-    shared = commit(first).map_err((error) => error.message())?
-    assert get(shared, key).map_err((error) => error.message())? == Some(encoded)
+    shared = store_result(commit(first))?
+    assert store_result(get(shared, key))? == Some(encoded)
     scope = ReadScope(snapshot=shared.digest, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     source.add(key, encoded)
@@ -144,19 +155,23 @@ pub def test_scope_name_leaves_only_after_its_last_reader_is_retired() -> Result
             edges += 1
     assert edges == 1
     supersede_outputs(shared, transfer)?
-    moved = commit(transfer).map_err((error) => error.message())?
-    assert get(moved, key).map_err((error) => error.message())? == Some(encoded)
+    moved = store_result(commit(transfer))?
+    assert store_result(get(moved, key))? == Some(encoded)
     mut last = begin(moved)
     retire_output(last, CHECKER_PROFILE, owners[2])?
     supersede_outputs(moved, last)?
-    final_view = commit(last).map_err((error) => error.message())?
-    assert get(final_view, key).map_err((error) => error.message())? is None
-    assert get(graph, key).map_err((error) => error.message())? == Some(encoded)
+    final_view = store_result(commit(last))?
+    assert store_result(get(final_view, key))? is None
+    assert store_result(get(graph, key))? == Some(encoded)
     assert len(positions) == edges, f"retirement indexed {len(positions) - edges} non-edge writes"
     return Ok(None)
 
 
 pub def test_checked_declaration_slots_separate_actual_receivers_and_signature_reads() -> None:
+    """
+    A declaration slot changes when a signature digest is added but not when the digest changes, separates members of
+    different receivers, and keys a receiver that carries a signature by its whole symbol.
+    """
     bare = "function:apple_sdk::selected_sdk"
     first = "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
     next = "|incan.source-signature/2:sha256:1afbf05e3e945151320b9294edf7fc24ac471db805ece1c9c010f3c3669ca4c5"
@@ -171,7 +186,7 @@ pub def test_checked_declaration_slots_separate_actual_receivers_and_signature_r
 
 pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_source() -> Result[None, str]:
     """Old compiler indexes leave the current view while another program and prior snapshot keep their values."""
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     projection = project_source("app", "main.incn", "def pick() -> int:\n    return 1\n")?
     mut graph = publish_source_projection(empty, projection)?.snapshot
     dependency = projection.owners[0]
@@ -187,13 +202,13 @@ pub def test_toolchain_transition_retires_only_previous_profiles_of_the_same_sou
     mut tx = begin(graph)
     retire_compiler_versions(graph, tx, "app", "checker/19")?
     supersede_outputs(graph, tx)?
-    current = commit(tx).map_err((error) => error.message())?
+    current = store_result(commit(tx))?
     app = encode_record_key(body_key("local", "app", "checker/18", "checked", "context"))?
     other = encode_record_key(body_key("local", "other", "checker/18", "checked", "context"))?
     assert family_outputs(current, "local", "checker/18")? == [other]
     assert len(family_outputs(current, "local", "unrelated/18")?) == 1
     assert app in family_outputs(older, "local", "checker/18")?
-    assert get(older, app).map_err((error) => error.message())? == Some(b"old")
+    assert store_result(get(older, app))? == Some(b"old")
     assert len(readers_of(current, [dependency.key], "checker/18")?) == 1
     assert len(readers_of(older, [dependency.key], "checker/18")?) == 2
     return Ok(None)
@@ -216,7 +231,7 @@ pub def test_a_reevaluated_slot_keeps_exactly_its_current_reverse_edges() -> Res
     second_index = reverse_index(second)?
     assert second_index == reverse_index(fresh)?, f"second {second_index} fresh {reverse_index(fresh)?}"
     assert reverse_index(second)? != reverse_index(first)?, "re-evaluation kept the earlier reverse index"
-    forward_copies = count_prefix(keys(second).map_err((error) => error.message())?, "incan.engine.edge-out/3\t")
+    forward_copies = count_prefix(store_result(keys(second))?, "incan.engine.edge-out/3\t")
     assert forward_copies == 0, "an evaluation stored a forward copy of its read"
 
     # An earlier Oven also kept the first evaluation's read as an outgoing edge under its slot.
@@ -224,9 +239,9 @@ pub def test_a_reevaluated_slot_keeps_exactly_its_current_reverse_edges() -> Res
     output = encode_record_key(key("reeval-owner"))?
     leftover = "incan.engine.edge-out/3\tprofile\t" + "\t".join(output.split("\t")[:5]) + "\t0"
     forward = OutgoingEdge(reader=output, profile="profile", kind="present", request=first_input, evidence="earlier")
-    older = commit(put(begin(earlier), leftover, encode_outgoing(forward)?)).map_err((error) => error.message())?
+    older = store_result(commit(put(begin(earlier), leftover, encode_outgoing(forward)?)))?
     migrated = evaluate_slot(older, second_input)?
-    assert get(migrated, leftover).map_err((error) => error.message())? is None, "a leftover outgoing edge stayed"
+    assert store_result(get(migrated, leftover))? is None, "a leftover outgoing edge stayed"
     migrated_index = reverse_index(migrated)?
     assert migrated_index == reverse_index(fresh)?, f"migrated {migrated_index} fresh {reverse_index(fresh)?}"
     return Ok(None)
@@ -245,7 +260,7 @@ pub def test_retirement_refuses_a_pointer_or_receipt_bound_to_another_output() -
     slot = "incan.engine.output/2\tprofile\t" + "\t".join(output.split("\t")[:5])
     owned = evaluate_slot(seeded(first_input, second_input)?, first_input)?
     pointed = evaluate_slot(owned, second_input, "reeval-other")?
-    misbound = commit(put(begin(pointed), slot, encode_pointer(other)?)).map_err((error) => error.message())?
+    misbound = store_result(commit(put(begin(pointed), slot, encode_pointer(other)?)))?
     match evaluate_slot(misbound, second_input):
         Ok(_) => return Err("retirement followed a pointer to a record of another slot")
         Err(message) => assert "another slot" in message, message
@@ -257,7 +272,7 @@ pub def test_retirement_refuses_a_pointer_or_receipt_bound_to_another_output() -
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
     swapped = encode_evaluation("profile", output, "claim-reeval-owner", own.value_digest, foreign.receipt_root, rank)?
     crossing = put(begin(receipted), evaluation_record_key("profile", output), swapped)
-    crossed = commit(crossing).map_err((error) => error.message())?
+    crossed = store_result(commit(crossing))?
     match evaluate_slot(crossed, second_input):
         Ok(_) => return Err("retirement trusted a receipt of another output")
         Err(message) => assert "does not describe its evaluation" in message, message
@@ -266,16 +281,16 @@ pub def test_retirement_refuses_a_pointer_or_receipt_bound_to_another_output() -
 
 def required_bytes(selected: Snapshot, record: str) -> Result[bytes, str]:
     """One record the fixture store must hold."""
-    match get(selected, record).map_err((error) => error.message())?:
+    match store_result(get(selected, record))?:
         Some(value) => return Ok(value)
         None => return Err(f"fixture store has no {record}")
 
 
 def seeded(first: RecordRequest, second: RecordRequest) -> Result[Snapshot, str]:
     """A new memory store holding both fixture inputs."""
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     inputs = put(begin(empty), encode_record_key(first.key)?, b"first")
-    return commit(put(inputs, encode_record_key(second.key)?, b"second")).map_err((error) => error.message())
+    return store_result(commit(put(inputs, encode_record_key(second.key)?, b"second")))
 
 
 def evaluate_slot(selected: Snapshot, dependency: RecordRequest, owner: str = "reeval-owner") -> Result[Snapshot, str]:
@@ -293,15 +308,15 @@ def evaluate_slot(selected: Snapshot, dependency: RecordRequest, owner: str = "r
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=3)
     _ = prepare_evaluation(transaction, "claim-" + owner, rank, ("checked " + owner).encode("utf-8"), receipt)?
     supersede_outputs(selected, transaction)?
-    return commit(transaction).map_err((error) => error.message())
+    return store_result(commit(transaction))
 
 
 def reverse_index(selected: Snapshot) -> Result[list[str], str]:
     """Every reverse edge's key with its exact value bytes."""
     mut entries: list[str] = []
-    for indexed in keys(selected).map_err((error) => error.message())?:
+    for indexed in store_result(keys(selected))?:
         if indexed.startswith("incan.engine.edge-in/3\t"):
-            match get(selected, indexed).map_err((error) => error.message())?:
+            match store_result(get(selected, indexed))?:
                 Some(value) => entries.append(indexed + "\n" + hexlify(value))
                 None => return Err("a listed reverse edge has no value")
     return Ok(entries)

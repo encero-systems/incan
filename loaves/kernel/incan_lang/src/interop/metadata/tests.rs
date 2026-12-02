@@ -1,4 +1,10 @@
-use super::*;
+use super::{
+    RUST_NEVER_TYPE_DISPLAY, RustCollectionFamily, RustItemKind, RustItemMetadata, RustTypeInfo, RustTypeShape,
+    RustTypeShapePathFallback, RustVisibility, compiler_owned_function_signature, metadata_free_function_signature,
+    parse_rust_type_shape_text, render_rust_type_shape, rust_display_is_callable_bound,
+    rust_source_borrowed_type_param_bound_display, rust_source_callable_bound_for_type_param,
+    rust_source_type_param_has_as_fd_bound, split_top_level_rust_args,
+};
 
 /// Construct a nongeneric, lifetime-free type fixture for metadata shape classification tests.
 fn dummy_type_metadata(path: &str) -> RustItemMetadata {

@@ -1,0 +1,378 @@
+"""
+POSIX tar: reading a crates.io package archive and writing a source Loaf archive.
+
+Reading accepts what package archives contain: ustar and GNU headers, GNU long names, and pax extended headers that
+carry a `path` or a `size`. Directories are skipped; any other entry kind (a link, a device, a FIFO) is refused rather
+than guessed at, and so is a pax size that disagrees with its header, a path that is not relative printable ASCII
+with plain components, and two paths that name one file where case folds (`path_problem`, `checked_paths`), as
+crates.io itself refuses them, without relying on it having done so. Integrity is the caller's business: an archive
+is read only after its digest has been checked, so header checksums are not re-checked.
+
+Writing produces the one deterministic form RFC 125 fixes for source Loaves: uncompressed ustar, entries sorted by
+path bytes, regular files only, mode 0644 or 0755, mtime 0, uid and gid 0, empty owner names, a pax `path` record
+before any entry whose path ustar cannot hold, and two zero blocks at the end. The same entries always produce the
+same bytes, which is what makes the archive digest a source Loaf's identity.
+"""
+
+from std.io import BytesIO, Endian, IoError, _BytesIO
+from pub::incan_platform.path_components import names_no_entry
+
+const BLOCK: int = 512
+const NAME_WIDTH: int = 100
+const PREFIX_WIDTH: int = 155
+
+
+@derive(Clone)
+pub model TarEntry:
+    """One regular file: its path relative to the archive root, whether it is executable, and its bytes."""
+
+    pub path: str
+    pub executable: bool
+    pub data: bytes
+
+
+pub def read_archive(data: bytes) -> Result[list[TarEntry], str]:
+    """Every regular file in `data`, in archive order."""
+    stream = BytesIO(data)
+    mut entries: list[TarEntry] = []
+    mut pending_path: Option[str] = None
+    mut pending_size: Option[str] = None
+    while stream.remaining() >= BLOCK:
+        header = read_exact(stream, BLOCK, "a header")?
+        if is_zero(header)?:
+            break
+        fields = BytesIO(header)
+        name = text_field(fields, NAME_WIDTH)?
+        mode = octal_field(fields, 8, name)?
+        skip(fields, 16, name)?
+        size = octal_field(fields, 12, name)?
+        skip(fields, 20, name)?
+        typeflag = text_field(fields, 1)?
+        skip(fields, 100, name)?
+        magic = text_field(fields, 6)?
+        skip(fields, 82, name)?
+        prefix = text_field(fields, PREFIX_WIDTH)?
+        content = read_exact(stream, size, name)?
+        skip(stream, padding(size), name)?
+        # Only POSIX ustar has a prefix field; a GNU header ("ustar " plus a space) uses those bytes for times.
+        mut path = name
+        if magic == "ustar" and len(prefix) > 0:
+            path = prefix + "/" + name
+        match pending_path:
+            Some(long_path) => path = long_path
+            None => pass
+        if typeflag == "L":
+            pending_path = Some(before_nul(decode_text(content, "a GNU long name")?))
+            continue
+        if typeflag == "x":
+            pending_path = pax_value(content, "path")?
+            pending_size = pax_value(content, "size")?
+            continue
+        if typeflag == "g":
+            continue
+        # A pax `size` that disagrees with the header's is two readings of one entry; refuse rather than pick one.
+        match pending_size:
+            Some(stated) =>
+                if stated != str(size):
+                    return Err(f"{path}: its pax size {stated} disagrees with its header's {size}")
+            None => pass
+        pending_path = None
+        pending_size = None
+        if typeflag == "5":
+            continue
+        if typeflag == "0" or typeflag == "" or typeflag == "7":
+            entries.append(TarEntry(path=path, executable=(mode & 73) != 0, data=content))
+            continue
+        return Err(f"{path}: entry type `{typeflag}` is neither a regular file nor a directory")
+    return checked_paths(entries)
+
+
+pub def write_archive(entries: list[TarEntry]) -> Result[bytes, str]:
+    """The deterministic archive of `entries`; refuses two entries with one path."""
+    mut by_path: Dict[str, TarEntry] = {}
+    for entry in entries:
+        if entry.path in by_path:
+            return Err(f"{entry.path}: two entries with one path")
+        by_path[entry.path] = entry
+    out = BytesIO()
+    # `str` ordering compares Unicode scalars, which is the order of their UTF-8 bytes.
+    for path in sorted(list(by_path.keys())):
+        entry = by_path[path]
+        match ustar_split(path):
+            Some(split) => write_header(out, split[1], split[0], file_mode(entry.executable), len(entry.data), "0")?
+            None =>
+                record = pax_record("path", path)
+                write_header(out, "PaxHeader", "", "0000644", len(record), "x")?
+                write_data(out, record)?
+                write_header(out, last_component(path, NAME_WIDTH), "", file_mode(entry.executable), len(entry.data), "0")?
+        write_data(out, entry.data)?
+    write_zeros(out, 2 * BLOCK)?
+    return Ok(out.getvalue())
+
+
+def file_mode(executable: bool) -> str:
+    """The canonical octal mode of an executable or a plain file member."""
+    if executable:
+        return "0000755"
+    return "0000644"
+
+
+def write_header(out: _BytesIO, name: str, prefix: str, mode: str, size: int, typeflag: str) -> Result[None, str]:
+    """One ustar header block; the checksum is the byte sum with its own field read as eight spaces."""
+    if size >= 8589934592:
+        return Err(f"{name}: a ustar entry holds less than 8 GiB")
+    unsummed = header_block(name, prefix, mode, size, typeflag, "        ")?
+    write_bytes(out, header_block(name, prefix, mode, size, typeflag, checksum_field(byte_sum(unsummed)?))?)?
+    return Ok(None)
+
+
+def checksum_field(total: int) -> str:
+    """Six octal digits, a NUL and a space, as every tar writer spells the checksum."""
+    return octal(total, 6) + nul() + " "
+
+
+def header_block(name: str, prefix: str, mode: str, size: int, typeflag: str, checksum: str) -> Result[bytes, str]:
+    """Encode one ustar header block with the given checksum field."""
+    block = BytesIO()
+    field(block, name, NAME_WIDTH, name)?
+    field(block, mode + nul(), 8, name)?
+    field(block, "0000000" + nul(), 8, name)?
+    field(block, "0000000" + nul(), 8, name)?
+    field(block, octal(size, 11) + nul(), 12, name)?
+    field(block, "00000000000" + nul(), 12, name)?
+    field(block, checksum, 8, name)?
+    field(block, typeflag, 1, name)?
+    field(block, "", 100, name)?
+    field(block, "ustar" + nul(), 6, name)?
+    field(block, "00", 2, name)?
+    field(block, "", 32, name)?
+    field(block, "", 32, name)?
+    field(block, "0000000" + nul(), 8, name)?
+    field(block, "0000000" + nul(), 8, name)?
+    field(block, prefix, PREFIX_WIDTH, name)?
+    field(block, "", 12, name)?
+    return Ok(block.getvalue())
+
+
+def field(block: _BytesIO, text: str, width: int, label: str) -> Result[None, str]:
+    """`text` as UTF-8, NUL-padded to `width` bytes."""
+    encoded = text.encode()
+    if len(encoded) > width:
+        return Err(f"{label}: `{text}` does not fit a {width}-byte header field")
+    write_bytes(block, encoded)?
+    write_zeros(block, width - len(encoded))?
+    return Ok(None)
+
+
+def write_data(out: _BytesIO, data: bytes) -> Result[None, str]:
+    """Write a member's bytes and pad them to the block size."""
+    write_bytes(out, data)?
+    write_zeros(out, padding(len(data)))?
+    return Ok(None)
+
+
+def ustar_split(path: str) -> Option[list[str]]:
+    """`[prefix, name]` when ustar can hold `path`: the whole of it in `name`, or split at a `/` across both."""
+    if len(path.encode()) <= NAME_WIDTH:
+        return Some(["", path])
+    parts = path.split("/")
+    mut index = len(parts) - 1
+    while index > 0:
+        prefix = "/".join(parts[0:index])
+        name = "/".join(parts[index:])
+        if len(prefix.encode()) <= PREFIX_WIDTH and len(name.encode()) <= NAME_WIDTH and len(name) > 0:
+            return Some([prefix, name])
+        index -= 1
+    return None
+
+
+def last_component(path: str, width: int) -> str:
+    """A short stand-in name for an entry a pax record names in full; readers take the pax path."""
+    parts = path.split("/")
+    mut name = parts[len(parts) - 1]
+    while len(name.encode()) > width:
+        name = name[1:]
+    return name
+
+
+pub def pax_record(key: str, value: str) -> bytes:
+    """One pax record, `<length> <key>=<value>\\n`, where the length counts its own digits."""
+    body = " " + key + "=" + value + "\n"
+    base = len(body.encode())
+    mut length = base + 1
+    while len(str(length)) + base != length:
+        length = len(str(length)) + base
+    return (str(length) + body).encode()
+
+
+def pax_value(content: bytes, key: str) -> Result[Option[str], str]:
+    """The value a pax extended header sets for `key`, if it sets one."""
+    text = decode_text(content, "a pax header")?
+    mut found: Option[str] = None
+    for line in text.split("\n"):
+        pieces = line.split(" ")
+        if len(pieces) < 2:
+            continue
+        record = " ".join(pieces[1:])
+        if record.startswith(key + "="):
+            found = Some(record[len(key) + 1:])
+    return Ok(found)
+
+
+pub def path_problem(path: str) -> Option[str]:
+    """
+    Why an archive path cannot be extracted as written, or `None`. A path is relative, its components are neither
+    empty, `.` nor `..`, and it is printable ASCII without a backslash: a name no platform reads two ways, and every
+    archive adopted so far has only such names.
+    """
+    if len(path) == 0 or path.startswith("/"):
+        return Some("is not a relative path")
+    for character in path:
+        if character < " " or character > "~" or character == "\\":
+            return Some("holds a character other than printable ASCII, or a backslash")
+    for component in path.split("/"):
+        if names_no_entry(component):
+            return Some("has an empty, `.` or `..` component")
+    return None
+
+
+def checked_paths(entries: list[TarEntry]) -> Result[list[TarEntry], str]:
+    """Refuse a path no file system extracts as written, and two paths a case-folding file system takes for one file."""
+    mut folded: Dict[str, str] = {}
+    for entry in entries:
+        match path_problem(entry.path):
+            Some(problem) => return Err(f"{entry.path}: {problem}")
+            None => pass
+        key = entry.path.lower()
+        if key in folded:
+            return Err(f"{entry.path}: names the same file as `{folded[key]}` where case folds")
+        folded[key] = entry.path
+    return Ok(entries)
+
+
+def padding(size: int) -> int:
+    """The number of zero bytes that complete a block after `size` bytes."""
+    remainder = size % BLOCK
+    if remainder == 0:
+        return 0
+    return BLOCK - remainder
+
+
+def octal(value: int, width: int) -> str:
+    """`value` in octal, zero-padded to `width` digits."""
+    mut digits = ""
+    mut rest = value
+    while rest > 0:
+        digits = str(rest % 8) + digits
+        rest = rest // 8
+    while len(digits) < width:
+        digits = "0" + digits
+    return digits
+
+
+def nul() -> str:
+    """The one-character NUL string."""
+    # `"\0"` is two characters, and `unwrap` on a decode result has no Debug lowering in 0.6.0-dev.8.
+    match b"\0".decode():
+        Ok(text) => return text
+        Err(_) => return ""
+
+
+def before_nul(text: str) -> str:
+    """The text before its first NUL."""
+    return text.split(nul())[0]
+
+
+def decode_text(data: bytes, label: str) -> Result[str, str]:
+    """Decode UTF-8 bytes, naming the field that is not UTF-8."""
+    match data.decode():
+        Ok(text) => return Ok(text)
+        Err(error) => return Err(f"{label} is not UTF-8: {error}")
+
+
+def text_field(fields: _BytesIO, width: int) -> Result[str, str]:
+    """Read a NUL-terminated text field of `width` bytes."""
+    return Ok(before_nul(decode_text(read_exact(fields, width, "a header field")?, "a header field")?))
+
+
+def octal_field(fields: _BytesIO, width: int, label: str) -> Result[int, str]:
+    """A NUL- or space-terminated octal number; GNU's base-256 form for huge values is refused."""
+    text = text_field(fields, width)?.strip()
+    mut value = 0
+    for character in text:
+        mut digit = -1
+        for index, candidate in enumerate("01234567"):
+            if candidate == character:
+                digit = index
+        if digit < 0:
+            return Err(f"{label}: header number `{text}` is not octal")
+        value = value * 8 + digit
+    return Ok(value)
+
+
+def is_zero(block: bytes) -> Result[bool, str]:
+    """Whether a block is all zero bytes."""
+    return Ok(byte_sum(block)? == 0)
+
+
+def byte_sum(data: bytes) -> Result[int, str]:
+    """The sum of a block's bytes, as the header checksum counts them."""
+    stream = BytesIO(data)
+    mut total = 0
+    while stream.remaining() > 0:
+        read: Result[u8, IoError] = stream.read(Endian.Little)
+        match read:
+            Ok(byte) =>
+                wide: int = byte
+                total += wide
+            Err(error) => return Err(f"reading a header: {error.message()}")
+    return Ok(total)
+
+
+def write_zeros(out: _BytesIO, count: int) -> Result[None, str]:
+    """Write `count` zero bytes: tar header padding and the end-of-archive blocks."""
+    for _ in range(count):
+        write_bytes(out, b"\0")?
+    return Ok(None)
+
+
+def read_exact(stream: _BytesIO, size: int, label: str) -> Result[bytes, str]:
+    """Read exactly `size` bytes, refusing an archive that ends early."""
+    match stream.read_exact(size):
+        Ok(data) => return Ok(data)
+        Err(error) => return Err(f"{label}: the archive ends early ({error.message()})")
+
+
+def skip(stream: _BytesIO, size: int, label: str) -> Result[None, str]:
+    """Skip exactly `size` bytes."""
+    read_exact(stream, size, label)?
+    return Ok(None)
+
+
+def write_bytes(out: _BytesIO, data: bytes) -> Result[None, str]:
+    """Write bytes to the archive, keeping the I/O diagnostic."""
+    match out.write_bytes(data):
+        Ok(_) => return Ok(None)
+        Err(error) => return Err(f"writing an archive: {error.message()}")
+
+
+@derive(Clone)
+pub model RawEntry:
+    """One header of any entry type and its data, as `raw_archive` writes it."""
+
+    pub name: str
+    pub typeflag: str
+    pub data: bytes
+
+
+pub def raw_archive(entries: list[RawEntry]) -> Result[bytes, str]:
+    """
+    An archive of headers of any type, in the order given: what a test writes a malformed archive with, since
+    `write_archive` writes only the regular files it accepts.
+    """
+    out = BytesIO()
+    for entry in entries:
+        write_header(out, entry.name, "", "0000644", len(entry.data), entry.typeflag)?
+        write_data(out, entry.data)?
+    write_zeros(out, 2 * BLOCK)?
+    return Ok(out.getvalue())

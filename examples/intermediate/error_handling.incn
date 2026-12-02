@@ -20,22 +20,27 @@ def process(a: int, b: int) -> float:
 """
 
 enum MathError:
+    """Distinguish division by zero and overflow in a math result."""
+
     DivisionByZero
     Overflow
 
 
 def divide(a: int, b: int) -> Result[float, MathError]:
+    """Divide two integers or return a typed zero-divisor error."""
     if b == 0:
         return Err(MathError.DivisionByZero)
     return Ok(a / b)
 
 
 def calculate(a: int, b: int) -> Result[float, MathError]:
+    """Double the quotient after propagating any division error."""
     result = divide(a, b)?
     return Ok(result * 2)
 
 
 def main() -> None:
+    """Show successful results and the division error on a zero divisor."""
     match divide(100, 5):
         Ok(value) => println(f"100 / 5 = {value}")
         Err(e) => println(f"Division failed: {e.message()}")

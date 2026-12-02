@@ -2,10 +2,13 @@
 
 from std.json import JsonValue, parse
 from unit_document import decode_unit_document, encode_unit_document
+from error_text import json_result
 
 
 pub def test_unit_document() -> Result[None, str]:
-    document = parse("""{
+    """Verify the compiler unit's typed round trip and reject truncated, untyped or unexpected fields."""
+    document = json_result(
+        parse("""{
         "active_features": [],
         "c_abi_target": {"api_level": 34, "definitions": [], "deployment_target": "17", "sdk": {"capability": "sdk", "version": "latest"}, "target": "android", "toolchain": {"capability": "clang", "version": "9"}},
         "c_headers": [],
@@ -44,15 +47,16 @@ pub def test_unit_document() -> Result[None, str]:
         "vocab_entry": null,
         "vocab_policy": "",
         "vocabulary": false
-    }""").map_err((error) => error.message())?
+    }"""),
+    )?
     encoded = encode_unit_document(document)?
     assert encoded[:4] == b"CRMB"
     decoded = decode_unit_document(encoded)?
-    assert decoded.dumps().map_err((error) => error.message())? == document.dumps().map_err((error) => error.message())?
+    assert json_result(decoded.dumps())? == json_result(document.dumps())?
     assert encode_unit_document(decoded)? == encoded
     assert decode_unit_document(encoded[:19]).is_err()
     assert decode_unit_document(b"{}").is_err()
-    mut fields = document.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(document.expect_object())?
     fields["program_checks"] = JsonValue.string("false")
     assert encode_unit_document(JsonValue.object(fields)).is_err()
     fields["program_checks"] = JsonValue.bool(false)

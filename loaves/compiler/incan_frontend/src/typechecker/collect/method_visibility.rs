@@ -10,7 +10,9 @@
 use incan_lang::lang::conventions;
 use incan_lang::lang::derives::{self, DeriveId};
 
-use super::*;
+use super::{
+    Declaration, HashMap, HashSet, MethodInfo, MethodScope, Spanned, SymbolKind, TypeChecker, TypeInfo, Visibility,
+};
 
 /// A method's name and the trait it names as its target, which decide the trait method it implements.
 type ImplementationKey = (String, Option<String>);

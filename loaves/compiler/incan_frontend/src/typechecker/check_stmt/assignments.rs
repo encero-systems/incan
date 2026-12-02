@@ -1,6 +1,9 @@
 //! Assignment statements and the bindings they declare, refine or write.
 
-use super::*;
+use super::{
+    AssignmentStmt, BindingKind, CollectionTypeId, DeriveId, DeriveSupport, Expr, ResolvedType, Span, Spanned, Symbol,
+    SymbolKind, Type, TypeChecker, VariableInfo, collection_type_id, errors, module_qualified_nominal_name,
+};
 
 impl TypeChecker {
     /// Validate an assignment statement, then remember a local bound directly to a module static (see

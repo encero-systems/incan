@@ -1,6 +1,15 @@
 //! Checked API records for methods, type parameters, bounds, fields and properties.
 
-use super::*;
+use super::{
+    ApiCallableMetadata, ApiMethod, ApiProperty, CanonicalIdentityExport, CanonicalSymbolId, CheckedField,
+    CheckedMethod, CheckedProperty, CheckedTypeBound, CheckedTypeParam, FieldDecl, FieldExport, HashMap, HashSet,
+    ImplementationAssociatedTypeExport, ImplementationTraitBoundExport, ImplementationTraitBoundInfo,
+    ImplementationTraitBoundOriginExport, ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport,
+    ImplementationTypeParamInfo, MethodAliasDecl, MethodDecl, ReceiverExport, Span, Spanned, SymbolOrigin,
+    TypeBoundExport, TypeChecker, TypeParamExport, VecDeque, Visibility, anchor, checked_api_ownership,
+    decorators_metadata, function_docstring, param_default_from_checked, params_from_checked, parse_docstring,
+    type_ref_from_resolved,
+};
 
 /// Project authored, aliased and compiler-generated checked methods into API metadata without losing callable facts.
 pub(super) fn methods(

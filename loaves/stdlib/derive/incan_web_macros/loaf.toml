@@ -1,6 +1,6 @@
 [project]
 name = "incan_web_macros"
-version = "0.6.0-dev.10"
+version = "0.6.0-dev.11"
 license = "Apache-2.0"
 private = true
 

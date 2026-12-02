@@ -1,6 +1,14 @@
 //! Body snapshot rendering of locals, rvalues, aggregates, iteration, closures and generators.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, AggregateKind, ArgumentBinding, ArgumentElement, Block, Body, BodyIrModule, CallableParam,
+    CallableParamDefault, CallableTarget, Callee, ClosureBody, CompilerNodeId, CompilerNodeKind, Constant,
+    DefaultComputation, DictEntry, FormatPart, FormatStyle, GeneratorBody, HelperOp, HirSourceSpan,
+    IncanCallableParamKind, IncanPrimitiveType, IncanType, IterProtocol, LocalCallableTarget, LocalDecl, LocalId,
+    LocalOrigin, Operand, OwnershipFact, PanicFact, PanicReason, Place, PlaceElem, PlaceOperand, PlaceRoot, Rvalue,
+    ScopeId, SpreadElement, SpreadKind, Statement, StatementKind, StringConversionContract, TryErrorRouting, UnOp,
+    sample_body,
+};
 use crate::test_rows::{MutRow, run_mut_rows};
 
 #[test]

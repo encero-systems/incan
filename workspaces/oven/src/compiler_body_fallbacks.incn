@@ -5,6 +5,7 @@ from rust::incan_semantics_core import SymbolNamespace, SymbolOrigin, decode_inc
 from std.fs import Path
 from cfg_predicate import identifier
 from unit import UnitDescription
+from pub::incan_platform.error_text import io_result
 
 
 pub def fallback_reasons(fallbacks: list[CompiledBodyFallback]) -> list[str]:
@@ -68,8 +69,8 @@ def event_owner(identity: str) -> Result[Option[EventOwner], str]:
 
 def source_module_of(unit: UnitDescription, module: str) -> Result[Option[str], str]:
     """Name a project-relative module file as a canonical module origin does, when it lies under the source root."""
-    source_root = Path(unit.source_root).resolve().map_err((error) => error.message())?.0 + "/"
-    path = Path(unit.project_root).joinpath(module).resolve().map_err((error) => error.message())?.0
+    source_root = io_result(Path(unit.source_root).resolve())?.0 + "/"
+    path = io_result(Path(unit.project_root).joinpath(module).resolve())?.0
     if not path.startswith(source_root):
         return Ok(None)
     return Ok(Some(source_module(path[len(source_root):])))

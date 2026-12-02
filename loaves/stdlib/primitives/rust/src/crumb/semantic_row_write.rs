@@ -7,6 +7,7 @@ use sha2::{Digest, Sha256};
 use super::columns::{self, Budget};
 use super::hash::{self, Node, Value};
 use super::rows::{Meta, Rows, Stored, StoredField, encode_metadata};
+use crate::crumb::wide_count;
 
 type Refused = &'static str;
 
@@ -97,7 +98,7 @@ fn encode_stored_fields_charged(
 fn metadata_bytes_charged(value: &Meta, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     let mut output = Vec::new();
     encode_metadata(value, &mut output, budget)?;
-    budget.bytes(output.len() as u64)?;
+    budget.bytes(output.len())?;
     Ok(output)
 }
 
@@ -111,7 +112,7 @@ fn without_charged(value: &Meta, name: &str, budget: &mut Budget) -> Result<Meta
     for (key, child) in entries {
         budget.elements(1)?;
         if key != name {
-            (0..4).try_for_each(|_| budget.bytes(key.len() as u64))?;
+            (0..4).try_for_each(|_| budget.bytes(key.len()))?;
             charge_meta_copy(child, budget)?;
             retained.push((key.clone(), child.clone()));
         }
@@ -127,12 +128,12 @@ fn charge_meta_copy(value: &Meta, budget: &mut Budget) -> Result<(), Refused> {
     let result = match value {
         Meta::Null | Meta::Boolean(_) => budget.bytes(1),
         Meta::Integer(_) => budget.bytes(16),
-        Meta::Text(text) | Meta::Symbol(text) => (0..4).try_for_each(|_| budget.bytes(text.len() as u64)),
-        Meta::Binary(data) => budget.bytes(data.len() as u64),
+        Meta::Text(text) | Meta::Symbol(text) => (0..4).try_for_each(|_| budget.bytes(text.len())),
+        Meta::Binary(data) => budget.bytes(data.len()),
         Meta::List(items) => items.iter().try_for_each(|item| charge_meta_copy(item, budget)),
         Meta::Map(entries) => entries.iter().try_for_each(|(key, item)| {
             budget.elements(1)?;
-            (0..4).try_for_each(|_| budget.bytes(key.len() as u64))?;
+            (0..4).try_for_each(|_| budget.bytes(key.len()))?;
             charge_meta_copy(item, budget)
         }),
     };
@@ -255,7 +256,7 @@ fn write_cell_charged(
 /// Find the dictionary entry whose key is `key`, charging the comparison; no match is `invalid_cell`.
 fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Result<usize, Refused> {
     budget.elements(1)?;
-    budget.bytes(2 * key.len() as u64)?;
+    budget.bytes(key.len().saturating_mul(2))?;
     dictionary
         .iter()
         .position(|entry| entry.key == key)
@@ -267,7 +268,7 @@ fn dictionary_slot(dictionary: &[Stored], key: &[u8], budget: &mut Budget) -> Re
 fn write_scalar_charged(kind: &str, value: &Value, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
     if let Some(key_type @ columns::KeyType::Integer(..)) = columns::key_type(kind) {
         let data = columns::key_cell(key_type, value).ok_or("invalid_cell")?;
-        budget.bytes(data.len() as u64)?;
+        budget.bytes(data.len())?;
         return Ok(data);
     }
     match (kind, value) {
@@ -278,7 +279,7 @@ fn write_scalar_charged(kind: &str, value: &Value, budget: &mut Budget) -> Resul
         ("fp32", Value::Float(bits)) => float_cell(bits, 32, budget),
         ("fp64", Value::Float(bits)) => float_cell(bits, 64, budget),
         ("string", Value::Text(text)) => {
-            (0..4).try_for_each(|_| budget.bytes(text.len() as u64))?;
+            (0..4).try_for_each(|_| budget.bytes(text.len()))?;
             frame_charged(text.as_bytes(), budget)
         }
         ("binary", Value::Binary(data)) => frame_charged(data.as_ref(), budget),
@@ -308,6 +309,7 @@ fn float_cell(bits: &[u8], target: i64, budget: &mut Budget) -> Result<Vec<u8>, 
         budget.bytes(8)?;
         return Ok(wide.to_bits().to_le_bytes().to_vec());
     }
+    // Rust names no other f64 to f32 narrowing; `as` rounds to the nearest `f32`, and an inexact one is refused below.
     let narrow = wide as f32;
     if !wide.is_nan() && f64::from(narrow).to_bits() != wide.to_bits() {
         return Err("invalid_cell");
@@ -339,7 +341,7 @@ fn write_decimal_charged(precision: i64, scale: i64, value: &Value, budget: &mut
         return Err("invalid_cell");
     }
     let extra = scale - normalized_scale;
-    budget.elements(extra as u64)?;
+    budget.elements(extra)?;
     for _ in 0..extra {
         coefficient = coefficient.checked_mul(10).ok_or("invalid_cell")?;
     }
@@ -552,7 +554,7 @@ impl ChargedWriter {
     /// Append raw bytes and charge their length; a size overflow is `limit_exceeded`.
     fn append(&mut self, value: &[u8], budget: &mut Budget) -> Result<(), Refused> {
         self.data.len().checked_add(value.len()).ok_or("limit_exceeded")?;
-        budget.bytes(value.len() as u64)?;
+        budget.bytes(value.len())?;
         self.data.extend_from_slice(value);
         Ok(())
     }
@@ -566,7 +568,7 @@ impl ChargedWriter {
 
     /// Append `value` as shortest U, charging both the encoder's work and the emitted bytes.
     fn count(&mut self, value: usize, budget: &mut Budget) -> Result<(), Refused> {
-        let encoded = crate::crumb::encode_native_unsigned(value as u128);
+        let encoded = crate::crumb::encode_native_unsigned(wide_count(value));
         charge_encoded(&encoded, budget)?;
         self.append(&encoded.data, budget)
     }
@@ -579,7 +581,7 @@ impl ChargedWriter {
 
     /// Charge one copy of the assembled bytes and hand them over.
     fn finish(self, budget: &mut Budget) -> Result<Vec<u8>, Refused> {
-        budget.bytes(self.data.len() as u64)?;
+        budget.bytes(self.data.len())?;
         Ok(self.data)
     }
 }
@@ -587,15 +589,15 @@ impl ChargedWriter {
 /// Write the decoded descriptions in their original modes, every record and any seal.
 pub(super) fn write_rows(rows: &Rows) -> Option<Vec<u8>> {
     let mut body = Vec::new();
-    hash::unsigned(&mut body, rows.dictionary.len() as u128);
+    hash::unsigned(&mut body, wide_count(rows.dictionary.len()));
     for entry in rows.dictionary.iter() {
         body.extend(encode_entry(entry)?);
     }
-    hash::unsigned(&mut body, rows.records.len() as u128);
+    hash::unsigned(&mut body, wide_count(rows.records.len()));
     let mut seal = b"crumb1\x00\x04".to_vec();
-    hash::unsigned(&mut seal, rows.records.len() as u128);
+    hash::unsigned(&mut seal, wide_count(rows.records.len()));
     for record in &rows.records {
-        hash::unsigned(&mut body, record.slot as u128);
+        hash::unsigned(&mut body, wide_count(record.slot));
         hash::frame(
             &mut body,
             &write_root(&rows.dictionary[record.slot], &record.value, &rows.dictionary)?,
@@ -605,7 +607,7 @@ pub(super) fn write_rows(rows: &Rows) -> Option<Vec<u8>> {
         hash::frame(&mut seal, &contribution);
     }
     if rows.sealed {
-        hash::unsigned(&mut body, rows.records.len() as u128);
+        hash::unsigned(&mut body, wide_count(rows.records.len()));
         body.extend_from_slice(&Sha256::digest(&seal));
     }
     let mut output = b"CRMB\x01\x01".to_vec();
@@ -633,7 +635,7 @@ pub(super) fn encode_entry(entry: &Stored) -> Option<Vec<u8>> {
     if entry.record {
         encode_fields(&entry.fields, &mut body, &mut budget)?;
     } else {
-        hash::unsigned(&mut body, entry.variants.len() as u128);
+        hash::unsigned(&mut body, wide_count(entry.variants.len()));
         for variant in &entry.variants {
             let mut payload = Vec::new();
             hash::frame(
@@ -641,7 +643,7 @@ pub(super) fn encode_entry(entry: &Stored) -> Option<Vec<u8>> {
                 &metadata_bytes(&without(&variant.metadata, "fields")?, &mut budget)?,
             );
             encode_fields(&variant.fields, &mut payload, &mut budget)?;
-            hash::unsigned(&mut body, variant.position as u128);
+            hash::unsigned(&mut body, wide_count(variant.position));
             hash::frame(&mut body, &payload);
         }
     }
@@ -652,9 +654,9 @@ pub(super) fn encode_entry(entry: &Stored) -> Option<Vec<u8>> {
 
 /// Write identity-ordered fields with their declaration positions.
 fn encode_fields(fields: &[StoredField], output: &mut Vec<u8>, budget: &mut Budget) -> Option<()> {
-    hash::unsigned(output, fields.len() as u128);
+    hash::unsigned(output, wide_count(fields.len()));
     for field in fields {
-        hash::unsigned(output, field.position as u128);
+        hash::unsigned(output, wide_count(field.position));
         hash::frame(output, &metadata_bytes(&field.metadata, budget)?);
     }
     Some(())
@@ -685,7 +687,7 @@ pub(super) fn write_root(entry: &Stored, value: &Value, dictionary: &[Stored]) -
                 .iter()
                 .position(|variant| variant.identity == *identity)?;
             let mut output = Vec::new();
-            hash::unsigned(&mut output, index as u128);
+            hash::unsigned(&mut output, wide_count(index));
             output.extend(write_fields(&entry.variants[index].fields, fields, dictionary)?);
             Some(output)
         }
@@ -751,7 +753,7 @@ fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> Option<Vec<u
                 .iter()
                 .filter(|other| hash::selector_key(other).is_some_and(|key| key < member_key))
                 .count();
-            hash::unsigned(&mut output, rank as u128);
+            hash::unsigned(&mut output, wide_count(rank));
             output.extend(write_cell(member, inner, dictionary)?);
         }
         (Node::Container(kind, arguments), Value::List(items) | Value::Tuple(items) | Value::Set(items)) => {
@@ -764,7 +766,7 @@ fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> Option<Vec<u
                 };
                 cells.push(write_cell(element, item, dictionary)?);
             }
-            hash::unsigned(&mut output, items.len() as u128);
+            hash::unsigned(&mut output, wide_count(items.len()));
             output.extend(columns::indexed(&cells));
         }
         (Node::Container(_, arguments), Value::Map(entries)) => {
@@ -773,7 +775,7 @@ fn write_cell(node: &Node, value: &Value, dictionary: &[Stored]) -> Option<Vec<u
                 cells.push(write_cell(arguments.first()?, key, dictionary)?);
                 cells.push(write_cell(arguments.get(1)?, item, dictionary)?);
             }
-            hash::unsigned(&mut output, entries.len() as u128);
+            hash::unsigned(&mut output, wide_count(entries.len()));
             output.extend(columns::indexed(&cells));
         }
         _ => return None,
@@ -794,6 +796,7 @@ fn write_scalar(kind: &str, value: &Value) -> Option<Vec<u8>> {
             let narrow = if wide.is_nan() {
                 f32::from_bits(0x7fc0_0000)
             } else {
+                // Rust names no other f64 to f32 narrowing; `as` rounds to the nearest `f32`.
                 wide as f32
             };
             output.extend_from_slice(&narrow.to_bits().to_le_bytes());

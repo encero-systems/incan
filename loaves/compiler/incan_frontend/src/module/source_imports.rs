@@ -1,6 +1,9 @@
 //! Source module import resolution, source roots, and logical module paths.
 
-use super::*;
+use super::{
+    Declaration, ImportDecl, ImportKind, ImportPath, MissingSourceModule, Path, PathBuf, Program,
+    ResolvedProgramSourceImport, SourceModuleImportResolution, SourceModuleRef, stdlib,
+};
 
 /// Resolve every import declaration in `program` through the canonical source-module resolver.
 ///

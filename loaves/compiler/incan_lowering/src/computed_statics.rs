@@ -15,6 +15,7 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin, canonical_module_identity};
 
 use crate::frame::{Builder, external_call, literal, temporary, terminate_call};
+use crate::plan_indices::{plan_index, table_position};
 
 const BEGIN_MODULE_INITIALIZATION: &str = "incan_native_runtime::begin_unit_module_initialization";
 const END_MODULE_INITIALIZATION: &str = "incan_native_runtime::end_unit_module_initialization";
@@ -50,7 +51,7 @@ pub(crate) fn guarded_static_call(
 ) -> Result<CalleeKind, String> {
     let declaration = &builder.program.statics[slot];
     let Some(accessors) = linked_static(declaration) else {
-        return Ok(CalleeKind::StaticMethod(slot as i64, method));
+        return Ok(CalleeKind::StaticMethod(plan_index(slot), method));
     };
     let guard = accessors
         .guarded
@@ -77,7 +78,7 @@ pub fn static_owner(declaration: &StaticDeclaration) -> String {
 pub fn module_static_key(statics: &[StaticDeclaration], owner: &str) -> i64 {
     for (slot, declaration) in statics.iter().enumerate() {
         if matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner {
-            return slot as i64;
+            return plan_index(slot);
         }
     }
     -1
@@ -250,17 +251,17 @@ fn initializer_call(
 /// 2. Use the runtime claim to force computed statics once in declaration order; reentrant calls return.
 /// 3. Publish completion only after initialization succeeds.
 pub fn module_initializer(statics: &[StaticDeclaration], key: i64, span: &SourceSpan) -> Function {
-    let owner = static_owner(&statics[key as usize]);
+    let owner = static_owner(&statics[table_position(key)]);
     let forced: Vec<i64> = statics
         .iter()
         .enumerate()
         .filter(|(_, declaration)| {
             matches!(declaration.initial, StaticInitializer::Computed(_)) && static_owner(declaration) == owner
         })
-        .map(|(slot, _)| slot as i64)
+        .map(|(slot, _)| plan_index(slot))
         .collect();
     // 1. Completed modules return after a single native atomic load.
-    let done = 4 + forced.len() as i64 + 2;
+    let done = 4 + plan_index(forced.len()) + 2;
     let probe = initializer_call(CalleeKind::ModuleInitialized(key), Vec::new(), 1, 1, span);
     let claim = initializer_call(
         CalleeKind::External(BEGIN_MODULE_INITIALIZATION.into()),
@@ -281,7 +282,13 @@ pub fn module_initializer(statics: &[StaticDeclaration], key: i64, span: &Source
     ];
     // 2. The original claim still controls first entry and reentrancy, in declaration order.
     for (index, slot) in forced.iter().enumerate() {
-        let force = initializer_call(CalleeKind::StaticForce(*slot), Vec::new(), 2, 5 + index as i64, span);
+        let force = initializer_call(
+            CalleeKind::StaticForce(*slot),
+            Vec::new(),
+            2,
+            5 + plan_index(index),
+            span,
+        );
         blocks.push(plan_block(Vec::new(), force, span));
     }
     let complete = initializer_call(

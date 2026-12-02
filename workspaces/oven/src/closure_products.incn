@@ -1,0 +1,104 @@
+"""Read the exact finished Rust library and companions from the producer's selected store layout."""
+
+from std.fs import Path
+from bakery_records import Fact, decode_fact
+from bakery_views import ViewSelection, layout_identity, read_view
+from closure_compile import ProductFile
+from closure_sources import archive_digest
+from observation import file_digest, observe
+from rust_build import BuiltUnit
+from unit_publication import publication
+from pub::incan_platform.error_text import io_result
+
+
+pub model NativeProducts:
+    """A native producer identity, crate metadata, and three matching verified transport members."""
+
+    pub unit: str
+    pub crate_name: str
+    pub metadata_name: str
+    pub crate_hash: str
+    pub library: ProductFile
+    pub graph: ProductFile
+    pub portable: ProductFile
+
+
+pub def native_products(
+    built: BuiltUnit, qualified_name: str, store: Path, rustc: str, identify: (str, str) -> Result[Tuple[str, str], str],
+) -> Result[NativeProducts, str]:
+    """Join the exact bound library view to its finished producer metadata and companion payloads."""
+    directory = Path(built.directory)
+    library = Path(built.artifact)
+    if library.parent().0 != directory.0 or built.crate_name == "" or library.stem() != f"lib{qualified_name}":
+        return Err(f"{library.0}: native result did not select its own library layout")
+    marker = selected_layout(directory, store)?
+    fact = decode_fact(marker.snapshot).map_err(
+        (reason) => f"{directory.0}: invalid native library membership: {reason}",
+    )?
+    if fact.kind != "rust" or fact.identity != marker.identity or layout_identity(fact, marker.legacy)? != marker.layout:
+        return Err(f"{directory.0}: native library names another payload set")
+    graph = directory.joinpath(built.crate_name + ".incngraph")
+    portable = directory.joinpath("library.portable-inputs")
+    members = [library, graph, portable]
+    before = member_stamps(members)?
+    unit, payload = publication(library)?
+    graph_unit, graph_payload = publication(graph)?
+    if not archive_digest(unit) or graph_unit != unit:
+        return Err(f"{library.0}: checked graph names another native producer")
+    library_product = member_product(fact, library)?
+    graph_product = member_product(fact, graph)?
+    portable_product = member_product(fact, portable)?
+    if "sha256:" + payload != library_product.digest or "sha256:" + graph_payload != graph_product.digest:
+        return Err(f"{library.0}: native producer record and selected payload set disagree")
+    name, crate_hash = identify(library.0, rustc)?
+    require_metadata_name(library, qualified_name, name, crate_hash)?
+    if member_stamps(members)? != before:
+        return Err(f"{library.0}: native result changed while reading its crate identity")
+    current = selected_layout(directory, store)?
+    if current.identity != marker.identity or current.snapshot != marker.snapshot or current.layout != marker.layout:
+        return Err(f"{directory.0}: native library selection changed during export")
+    return Ok(
+        NativeProducts(
+            unit=unit, crate_name=built.crate_name, metadata_name=name, crate_hash=crate_hash, library=library_product,
+            graph=graph_product, portable=portable_product,
+        ),
+    )
+
+
+pub def require_metadata_name(
+    library: Path, qualified_name: str, name: str, crate_hash: str,
+) -> Result[None, str]:
+    """Bind the raw compiler root record to the selected artifact context."""
+    if name != qualified_name or crate_hash == "":
+        return Err(f"{library.0}: compiler metadata does not match the selected crate filename")
+    return Ok(None)
+
+
+def selected_layout(directory: Path, store: Path) -> Result[ViewSelection, str]:
+    """A retained result must be the authenticated store-owned layout the compiler selected."""
+    value = match read_view(directory)?:
+        Some(found) => found
+        None => return Err(f"{directory.0}: native result has no finished library view")
+    physical = io_result(store.resolve())?
+    if value.recorded_layout() is None or directory.0 != physical.joinpath("libraries").joinpath(value.layout).0:
+        return Err(f"{directory.0}: native result is outside the selected library layout")
+    return Ok(value)
+
+
+def member_stamps(paths: list[Path]) -> Result[list[str], str]:
+    """The filesystem stamp of each product member, in order."""
+    mut result: list[str] = []
+    for path in paths:
+        result.append(observe(path)?.stamp)
+    return Ok(result)
+
+
+def member_product(fact: Fact, path: Path) -> Result[ProductFile, str]:
+    """Verify exactly one named leaf and its selected layout payload digest."""
+    members = [member for member in fact.files if member.path == path.name()]
+    if len(members) != 1:
+        return Err(f"{path.0}: expected exactly one member in the selected native publication")
+    digest = "sha256:" + members[0].digest
+    if not archive_digest(digest) or "sha256:" + file_digest(path)? != digest:
+        return Err(f"{path.0}: native product disagrees with the selected payload")
+    return Ok(ProductFile(path=path, digest=digest))

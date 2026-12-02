@@ -29,6 +29,7 @@ from toolchain_types import NativeCrate
 from unit import UnitDescription
 from unit_transport import CompilerSourceCapture
 from unit_freshness import Key, fingerprint, unit_key
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_development_executables_link_installed_carriers_from_the_home() -> Result[None, str]:
@@ -62,8 +63,8 @@ pub def test_development_executables_link_installed_carriers_from_the_home() -> 
         search=[],
         registry_units="",
     )
-    store = bakery()?.joinpath("native-shared").absolute().map_err((error) => error.message())?
-    installed = home()?.absolute().map_err((error) => error.message())?
+    store = io_result(bakery()?.joinpath("native-shared").absolute())?
+    installed = io_result(home()?.absolute())?
     expected = [
         "--shared-native",
         store.0,
@@ -205,7 +206,7 @@ pub def test_a_reused_development_executable_is_linked_again_when_a_carrier_it_l
     assert original.identity == first.identity
     assert restore_program(store, original)?
     # 2. A removed carrier: the stored executable would fail to load it, so it is linked again.
-    carrier.unlink().map_err((error) => error.message())?
+    io_result(carrier.unlink())?
     restored = restore_program(store, original)?
     assert not restored, "the engine restored a unit whose carrier is gone"
     made = obtain_executable(unit, toolchain, output, key, true, Some(store))?
@@ -256,7 +257,7 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     assert read(root.joinpath("attempts"))? == "x"
 
     # 2. A removed carrier: linked again, to different bytes.
-    carrier.unlink().map_err((error) => error.message())?
+    io_result(carrier.unlink())?
     assert not restore_program(store, first)?
     second = captured_link(store, unit, toolchain)?
     assert second.identity == first.identity and second.payload == test_payload.digest
@@ -264,9 +265,9 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     assert read(root.joinpath("attempts"))? == "xx" and carrier.is_file()
 
     if old_reader != "":
-        variants = snapshot(store).map_err((error) => error.message())?
+        variants = store_result(snapshot(store))?
         require_old_bakery(Path(old_reader), store, true)?
-        after = snapshot(store).map_err((error) => error.message())?
+        after = store_result(snapshot(store))?
         assert after.digest == variants.digest and after.generation == variants.generation
     # The ordinary project registration must keep both payloads reachable during collection.
     _ = collect(store, 0)?
@@ -286,7 +287,7 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
     assert first_restored and second_restored and ambiguity == "ambiguous", f"same-unit payload resolution: {observed}"
 
     # An ordinary retry must still link when the selected variant loses its carrier again.
-    carrier.unlink().map_err((error) => error.message())?
+    io_result(carrier.unlink())?
     assert not restore_program(store, second)?
     assert indexed_payload(store)? == second.payload
     retried = captured_link(store, unit, toolchain).map_err(
@@ -327,14 +328,14 @@ def verify_project_view_retry(
     unit = program_unit(project.joinpath("app"))?
     first = captured_link(store, unit, toolchain, select_view=true)?
     assert first.payload == launcher_payload.digest
-    carrier.unlink().map_err((error) => error.message())?
+    io_result(carrier.unlink())?
     second = captured_link(store, unit, toolchain, select_view=true)?
     assert second.identity == first.identity and second.payload == test_payload.digest
-    selected = snapshot(store).map_err((error) => error.message())?
-    indexes = keys_with_prefix(selected, "incan.engine.standalone-program\t").map_err((error) => error.message())?
+    selected = store_result(snapshot(store))?
+    indexes = store_result(keys_with_prefix(selected, "incan.engine.standalone-program\t"))?
     assert len(indexes) == 0, "the manifest-backed request unexpectedly has a standalone index"
     assert lookup_ambiguity(store, first, second) == "ambiguous"
-    carrier.unlink().map_err((error) => error.message())?
+    io_result(carrier.unlink())?
     assert not restore_program(store, second)?
     retried = captured_link(store, unit, toolchain, select_view=true, prior=Some(second)).map_err(
         (reason) => f"request-view retry lost its selected payload: {reason}",
@@ -508,17 +509,17 @@ def captured_link(
                 selection = prepare_selection(admission, view, linked, handle)?
                 if let Some(transaction) = selection.transaction:
                     group.append(transaction)
-            _ = commit_group(group).map_err((error) => error.message())?
+            _ = store_result(commit_group(group))?
             return Ok(linked)
 
 
 def indexed_payload(store: Path) -> Result[str, str]:
     """Read the single exact selector the normal request published for this fixture."""
-    selected = snapshot(store).map_err((error) => error.message())?
-    indexes = keys_with_prefix(selected, "incan.engine.standalone-program\t").map_err((error) => error.message())?
+    selected = store_result(snapshot(store))?
+    indexes = store_result(keys_with_prefix(selected, "incan.engine.standalone-program\t"))?
     assert len(indexes) == 1, "the standalone request did not publish exactly one index"
     selector = indexes[0]
-    match get(selected, selector).map_err((error) => error.message())?:
+    match store_result(get(selected, selector))?:
         None => return Err("the standalone index disappeared")
         Some(data) =>
             assert data[:4] == b"CRMB", "the standalone index must carry a typed descriptor"

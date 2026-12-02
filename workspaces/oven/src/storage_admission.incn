@@ -126,6 +126,7 @@ model Pressure:
         document = self.decision_document(collectable)
         match json_text(document):
             Ok(text) => decided["document"] = text
+            # The document holds only text, integers, booleans, arrays and objects, which always encode.
             Err(_) => decided["document"] = ""
         decided["summary"] = summary
         decided["text"] = decision_text(summary, self, collectable)
@@ -547,6 +548,7 @@ def configuration_file() -> str:
     """The configuration file whose `[storage]` table sets the reserve, whether or not it exists yet."""
     match home():
         Ok(directory) => return policy_file(directory).0
+        # This names the file in a refusal's advice; a home that cannot be located is reported where the store is.
         Err(_) => return "config.toml in the Incan home"
 
 

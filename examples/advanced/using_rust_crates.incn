@@ -23,6 +23,8 @@ from rust::serde @ "1.0" import Deserialize
 
 @derive(Deserialize)
 model UserData:
+    """Represent the name and email returned by the imported JSON parser."""
+
     name: str
     email: str
 

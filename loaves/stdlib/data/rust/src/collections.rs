@@ -14,7 +14,8 @@ pub mod __private {
     #[inline]
     #[must_use]
     pub fn ordinal_key_hash_bytes(data: &[u8]) -> i64 {
-        (::xxhash_rust::xxh3::xxh3_64(data) % 9_223_372_036_854_775_807u64) as i64
+        // The remainder is below `i64::MAX`, so its bits read the same as an `i64`.
+        (::xxhash_rust::xxh3::xxh3_64(data) % 9_223_372_036_854_775_807u64).cast_signed()
     }
 
     /// Decode an exact-width little-endian `OrdinalKey` payload.
@@ -30,7 +31,7 @@ pub mod __private {
     /// Decode a UTF-8 string `OrdinalKey` payload.
     #[inline]
     pub fn ordinal_key_string_from_bytes(data: Vec<u8>) -> Result<String, String> {
-        String::from_utf8(data).map_err(|err| err.to_string())
+        String::from_utf8(data).map_err(|err| format!("OrdinalMap string key bytes are not UTF-8: {err}"))
     }
 
     /// Encode a decimal `OrdinalKey` into its canonical coefficient/scale payload.

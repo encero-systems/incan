@@ -583,7 +583,7 @@ fn native_input_digest(path: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod relocation_tests {
-    use super::*;
+    use super::{Library, Recipe, cached, fs, observed, publish};
 
     /// A carrier published in one home is read, not derived again, after that home moves to another path.
     #[test]

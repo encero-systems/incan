@@ -1,6 +1,9 @@
 //! Function, partition module, external crate and model items, and name and keyword tokens.
 
-use super::*;
+use super::{
+    DeriveId, Function, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident,
+    placeholder, thin_vec, tuple_element_type, ty, type_tokens, visibility,
+};
 
 /// Inject one source-named function's declaration with no authored body in the AST. Future boxing constructors tie
 /// their explicit reference inputs and boxed result to the same lifetime before rustc checks the native call; a

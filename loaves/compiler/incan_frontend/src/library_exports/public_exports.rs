@@ -1,6 +1,14 @@
 //! Collection of checked public exports, ownership contracts, export identities, and import and alias exports.
 
-use super::*;
+use super::{
+    AliasDecl, CanonicalSymbolId, CheckedAliasExport, CheckedExportIdentity, CheckedExportKind, CheckedFunctionExport,
+    CheckedNamedExport, Declaration, DefaultPathContext, FunctionInfo, ImportDecl, ImportItem, ImportKind, Program,
+    ResolvedType, SemanticSourceTargetKind, Span, SymbolKind, TypeChecker, VariableInfo, Visibility,
+    canonicalize_source_module_segments, checked_class_export, checked_const_export, checked_enum_export,
+    checked_function_export, checked_function_type_params, checked_model_export, checked_newtype_export,
+    checked_partial_export, checked_static_export, checked_trait_export, checked_type_alias_export,
+    decorator_resolution,
+};
 
 /// Collect private nominal declarations whose compiler-owned decorator preserves migration guidance for consumers.
 pub fn collect_checked_made_private_types(
@@ -43,108 +51,7 @@ pub fn collect_checked_public_exports(program: &Program, checker: &TypeChecker) 
     let mut exports = Vec::new();
 
     for decl in &program.declarations {
-        match &decl.node {
-            Declaration::Function(function) if matches!(function.visibility, Visibility::Public) => {
-                if let Some(export) = checked_function_export(function, checker, decl.span) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity_at_span(checker, &export.name, decl.span),
-                        kind: CheckedExportKind::Function(export),
-                    });
-                }
-            }
-            Declaration::TypeAlias(alias) if matches!(alias.visibility, Visibility::Public) => {
-                exports.push(CheckedNamedExport {
-                    name: alias.name.clone(),
-                    identity: checked_direct_identity(checker, &alias.name),
-                    kind: CheckedExportKind::TypeAlias(checked_type_alias_export(alias, checker)),
-                });
-            }
-            Declaration::Model(model) if matches!(model.visibility, Visibility::Public) => {
-                if let Some(export) = checked_model_export(model, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Model(export),
-                    });
-                }
-            }
-            Declaration::Class(class) if matches!(class.visibility, Visibility::Public) => {
-                if let Some(export) = checked_class_export(class, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Class(export),
-                    });
-                }
-            }
-            Declaration::Trait(trait_decl) if matches!(trait_decl.visibility, Visibility::Public) => {
-                if let Some(export) = checked_trait_export(trait_decl, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Trait(export),
-                    });
-                }
-            }
-            Declaration::Enum(enum_decl) if matches!(enum_decl.visibility, Visibility::Public) => {
-                if let Some(export) = checked_enum_export(enum_decl, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Enum(export),
-                    });
-                }
-            }
-            Declaration::Newtype(newtype_decl) if matches!(newtype_decl.visibility, Visibility::Public) => {
-                if let Some(export) = checked_newtype_export(newtype_decl, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Newtype(export),
-                    });
-                }
-            }
-            Declaration::Const(konst) if matches!(konst.visibility, Visibility::Public) => {
-                if let Some(export) = checked_const_export(konst.name.as_str(), checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Const(export),
-                    });
-                }
-            }
-            Declaration::Static(static_decl) if matches!(static_decl.visibility, Visibility::Public) => {
-                if let Some(export) = checked_static_export(static_decl.name.as_str(), checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: checked_direct_identity(checker, &export.name),
-                        kind: CheckedExportKind::Static(export),
-                    });
-                }
-            }
-            Declaration::Alias(alias) if matches!(alias.visibility, Visibility::Public) => {
-                exports.extend(checked_alias_exports(alias, checker));
-            }
-            Declaration::Import(import) if matches!(import.visibility, Visibility::Public) => {
-                exports.extend(checked_import_exports(import, checker));
-            }
-            Declaration::Partial(partial) if matches!(partial.visibility, Visibility::Public) => {
-                if let Some(export) = checked_partial_export(partial, checker) {
-                    exports.push(CheckedNamedExport {
-                        name: export.name.clone(),
-                        identity: CheckedExportIdentity::partial(
-                            checked_export_source_path(checker, &export.name),
-                            export.target_path.clone(),
-                            export.target_kind,
-                        )
-                        .with_canonical(checked_binding_canonical(checker, &export.name)),
-                        kind: CheckedExportKind::Partial(export),
-                    });
-                }
-            }
-            _ => {}
-        }
+        exports.extend(declaration_exports(decl, checker));
     }
 
     let type_origins = checker.checked_nominal_type_origins();
@@ -161,6 +68,123 @@ pub fn collect_checked_public_exports(program: &Program, checker: &TypeChecker) 
     }
     exports.sort_by(|a, b| a.name.cmp(&b.name));
     exports
+}
+
+/// The checked public exports one declaration contributes.
+fn declaration_exports(decl: &crate::ast::Spanned<Declaration>, checker: &TypeChecker) -> Vec<CheckedNamedExport> {
+    let mut exports = Vec::new();
+    match &decl.node {
+        Declaration::Function(function) if matches!(function.visibility, Visibility::Public) => {
+            if let Some(export) = checked_function_export(function, checker, decl.span) {
+                exports.push(CheckedNamedExport {
+                    name: export.name.clone(),
+                    identity: checked_direct_identity_at_span(checker, &export.name, decl.span),
+                    kind: CheckedExportKind::Function(export),
+                });
+            }
+        }
+        Declaration::TypeAlias(alias) if matches!(alias.visibility, Visibility::Public) => {
+            exports.push(CheckedNamedExport {
+                name: alias.name.clone(),
+                identity: checked_direct_identity(checker, &alias.name),
+                kind: CheckedExportKind::TypeAlias(checked_type_alias_export(alias, checker)),
+            });
+        }
+        Declaration::Model(model) if matches!(model.visibility, Visibility::Public) => {
+            if let Some(export) = checked_model_export(model, checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Model(export),
+                ));
+            }
+        }
+        Declaration::Class(class) if matches!(class.visibility, Visibility::Public) => {
+            if let Some(export) = checked_class_export(class, checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Class(export),
+                ));
+            }
+        }
+        Declaration::Trait(trait_decl) if matches!(trait_decl.visibility, Visibility::Public) => {
+            if let Some(export) = checked_trait_export(trait_decl, checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Trait(export),
+                ));
+            }
+        }
+        Declaration::Enum(enum_decl) if matches!(enum_decl.visibility, Visibility::Public) => {
+            if let Some(export) = checked_enum_export(enum_decl, checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Enum(export),
+                ));
+            }
+        }
+        Declaration::Newtype(newtype_decl) if matches!(newtype_decl.visibility, Visibility::Public) => {
+            if let Some(export) = checked_newtype_export(newtype_decl, checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Newtype(export),
+                ));
+            }
+        }
+        Declaration::Const(konst) if matches!(konst.visibility, Visibility::Public) => {
+            if let Some(export) = checked_const_export(konst.name.as_str(), checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Const(export),
+                ));
+            }
+        }
+        Declaration::Static(static_decl) if matches!(static_decl.visibility, Visibility::Public) => {
+            if let Some(export) = checked_static_export(static_decl.name.as_str(), checker) {
+                exports.push(named_export(
+                    checker,
+                    export.name.clone(),
+                    CheckedExportKind::Static(export),
+                ));
+            }
+        }
+        Declaration::Alias(alias) if matches!(alias.visibility, Visibility::Public) => {
+            exports.extend(checked_alias_exports(alias, checker));
+        }
+        Declaration::Import(import) if matches!(import.visibility, Visibility::Public) => {
+            exports.extend(checked_import_exports(import, checker));
+        }
+        Declaration::Partial(partial) if matches!(partial.visibility, Visibility::Public) => {
+            if let Some(export) = checked_partial_export(partial, checker) {
+                exports.push(CheckedNamedExport {
+                    name: export.name.clone(),
+                    identity: CheckedExportIdentity::partial(
+                        checked_export_source_path(checker, &export.name),
+                        export.target_path.clone(),
+                        export.target_kind,
+                    )
+                    .with_canonical(checked_binding_canonical(checker, &export.name)),
+                    kind: CheckedExportKind::Partial(export),
+                });
+            }
+        }
+        _ => {}
+    }
+    exports
+}
+
+/// A checked export whose identity is its name's direct declaration.
+fn named_export(checker: &TypeChecker, name: String, kind: CheckedExportKind) -> CheckedNamedExport {
+    CheckedNamedExport {
+        identity: checked_direct_identity(checker, &name),
+        name,
+        kind,
+    }
 }
 
 /// Attach the declaration-owned contract after resolving aliases and members, never by guessing a displayed name.

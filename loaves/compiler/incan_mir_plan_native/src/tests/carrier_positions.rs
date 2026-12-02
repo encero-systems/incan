@@ -8,6 +8,7 @@ use crate::nominal::{
 use crate::plan::{Carrier, EnumDeclaration, EnumVariant, Function, Plan};
 use crate::record_types::{CanonicalSymbolId, DeclarationKind, HirSourceSpan, SymbolNamespace, SymbolOrigin};
 use crate::types::{PlanType, SourceSpan, source_span};
+use incan_lang::lang::derives::{self, DeriveId};
 
 /// A described enum or carrier declaration.
 fn nominal(identity: &str) -> ProductNominal {
@@ -103,7 +104,7 @@ fn publication_folds_each_carrier_after_the_source_enums() -> Result<(), String>
             variant("None", Vec::new()),
             variant("Some", vec![PlanType::Enum(0, "Tone".to_owned())]),
         ],
-        &["Clone"],
+        &[derives::as_str(DeriveId::Clone)],
         &span,
     );
     option.carrier = Carrier::Option;
@@ -155,7 +156,7 @@ fn publication_keeps_a_trait_type_a_frame_names() -> Result<(), String> {
     let mut option = declaration(
         "__IncanCarrier0",
         vec![variant("None", Vec::new()), variant("Some", vec![PlanType::Int])],
-        &["Clone"],
+        &[derives::as_str(DeriveId::Clone)],
         &span,
     );
     option.carrier = Carrier::Option;

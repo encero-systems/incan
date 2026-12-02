@@ -1,0 +1,158 @@
+"""Verify the message-plumbing rewrite on fixtures of each call shape it handles, and that a second run is a no-op."""
+
+from std.json import JsonValue
+from check_support import json_result, read, repository_root
+from message_plumbing_projects import ANY, Failures, Form, Member, Operation, Project, file_operations, member_helpers
+from rewrite_message_plumbing import closure_accessor, rewrite
+
+const FIXTURES: str = "scripts/fixtures/rewrite_message_plumbing"
+const CASES: FrozenList[str] = ["single_line", "continuation", "chained", "returned", "kept", "unknown"]
+
+
+def test_single_line_sites_become_their_helpers() -> Result[None, str]:
+    """A strict read, a strict write and a directory with parents each become the helper that performs them."""
+    return matches_fixture("single_line", fixture_project(), [])
+
+
+def test_continuation_lines_join_into_one_call() -> Result[None, str]:
+    """A rendering on its own line, after a fluent chain or as a wrapped closure, joins the call onto one line."""
+    return matches_fixture("continuation", fixture_project(), [])
+
+
+def test_member_reads_and_nested_renderings() -> Result[None, str]:
+    """Both spellings of a checked member read become one helper; a rendering inside another rewrites first."""
+    return matches_fixture("chained", fixture_project(), [])
+
+
+def test_returned_results_drop_unused_imports_and_wrap_long_calls() -> Result[None, str]:
+    """A returned rendering is rewritten in place, an import left unused is dropped, and a long call wraps."""
+    return matches_fixture("returned", fixture_project(), [])
+
+
+def test_strings_comments_and_local_names_are_kept() -> Result[None, str]:
+    """String and comment text stays, and a helper whose name the file binds is not called there."""
+    return matches_fixture("kept", fixture_project(), [])
+
+
+def test_failures_differ_by_function_and_an_unknown_call_is_kept() -> Result[None, str]:
+    """A key scoped to a function takes that function's converter; a call the table does not name stays listed."""
+    return matches_fixture("unknown", fixture_project(), [14])
+
+
+def test_a_program_calls_its_own_helpers_but_never_inside_them() -> Result[None, str]:
+    """A self-contained program calls the helpers it defines, imports nothing, and a helper's body keeps its call."""
+    matches_fixture("local", program_project(), [])?
+    expected = fixture("local", "after")?
+    assert rewrite(expected, program_project(), fixture_failures(), "fixture/local.incn").text == expected
+    return Ok(None)
+
+
+def test_a_second_run_changes_nothing() -> Result[None, str]:
+    """Every rewritten fixture is already in its final form."""
+    for name in CASES:
+        expected = fixture(name, "after")?
+        again = rewrite(expected, fixture_project(), fixture_failures(), f"fixture/{name}.incn")
+        if again.text != expected or again.rewritten != 0:
+            return Err(f"{name}: a second run rewrote {again.rewritten} sites")
+    return Ok(None)
+
+
+def test_a_program_without_its_own_helpers_keeps_and_lists_its_sites() -> Result[None, str]:
+    """A self-contained program that defines no helpers keeps every site as written and reports each line."""
+    original = fixture("single_line", "before")?
+    result = rewrite(original, program_project(), fixture_failures(), "fixture/single_line.incn")
+    assert result.text == original
+    assert result.rewritten == 0
+    assert result.kept == [9, 10, 11]
+    return Ok(None)
+
+
+def test_the_failure_table_prefers_a_function_then_a_file_then_a_project() -> Result[None, str]:
+    """A table document reads into its three sections, and the narrowest entry for a key wins."""
+    document = json_result(
+        JsonValue.parse(
+            "{\"calls\": {\".open\": \"IoError\"}, \"projects\": {\"oven\": {\".open\": \"StoreError\"}}, "
+            + "\"files\": {\"a.incn\": {\".open\": \"JsonError\", \"main::.open\": \"TomlError\"}}}",
+        ),
+    )?
+    failures = Failures.read(document)
+    assert failures.of("oven", "a.incn", "main", ".open") == "TomlError"
+    assert failures.of("oven", "a.incn", "other", ".open") == "JsonError"
+    assert failures.of("oven", "b.incn", "main", ".open") == "StoreError"
+    assert failures.of("scripts", "b.incn", "main", ".open") == "IoError"
+    assert failures.of("scripts", "b.incn", "main", ".close") == ""
+    return Ok(None)
+
+
+def test_closure_accessor_reads_only_a_single_accessor_call() -> Result[None, str]:
+    """`(item) => item.expect_str()` names its accessor; any other closure names none."""
+    assert closure_accessor("(item) => item.expect_str()") == "expect_str"
+    assert closure_accessor("(item) => other.expect_str()") == ""
+    assert closure_accessor("(item) => item.require(\"a\")") == ""
+    assert closure_accessor("(item) => item.value.expect_str()") == ""
+    return Ok(None)
+
+
+def matches_fixture(name: str, project: Project, kept: list[int]) -> Result[None, str]:
+    """Rewrite the case's `before` fixture for `project`, compare it with its `after` fixture and its kept lines."""
+    result = rewrite(fixture(name, "before")?, project, fixture_failures(), f"fixture/{name}.incn")
+    expected = fixture(name, "after")?
+    if result.text != expected:
+        return Err(f"{name} differs from its after fixture:\n{result.text}")
+    if result.kept != kept:
+        return Err(f"{name} kept sites on lines {result.kept}, not {kept}")
+    return Ok(None)
+
+
+def fixture(name: str, stage: str) -> Result[str, str]:
+    """The text of one fixture: `stage` is `before` or `after`."""
+    return read(repository_root()?.joinpath(FIXTURES).joinpath(f"{name}.{stage}.txt"))
+
+
+def fixture_project() -> Project:
+    """The fixtures' project, whose helpers live in `plumbing`."""
+    return Project(
+        name="fixture",
+        directories=[],
+        helper_files=[],
+        converter="plumbing",
+        operations=file_operations("plumbing") + [
+            Operation(form=Form.Function, name="parse", owner="std.json", arguments=[ANY], helper="parse_json",
+                module="plumbing"),
+            Operation(form=Form.Method, name="to_json", helper="json_text", module="plumbing"),
+        ],
+        members=member_helpers("plumbing"),
+    )
+
+
+def program_project() -> Project:
+    """A self-contained program's project: each file defines the helpers it calls."""
+    return Project(
+        name="program",
+        directories=[],
+        helper_files=[],
+        converter="",
+        operations=file_operations(""),
+        members=[Member(accessor="expect_str", helper="json_text", module="")],
+    )
+
+
+def fixture_failures() -> Failures:
+    """The failure type of each call the fixtures render, and the one key whose type differs by function."""
+    return Failures(
+        calls={
+            ".append": "BinaryError",
+            ".copy": "IoError",
+            ".read_bytes": "IoError",
+            ".read_text": "IoError",
+            ".require": "JsonError",
+            "Budget.create": "CrumbError",
+            "JsonValue.parse": "JsonError",
+            "Pair.of": "CrumbError",
+            "file_digest": "HashError",
+            "frame": "CrumbError",
+            "value_hash": "CrumbError",
+        },
+        projects={},
+        files={"fixture/unknown.incn": {"first::.read_record": "BinaryError", "second::.read_record": "ColumnError"}},
+    )

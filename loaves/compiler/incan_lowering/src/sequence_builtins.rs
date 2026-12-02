@@ -1,5 +1,6 @@
 //! Lower sequence builtins: sorting, repetition, concatenation, truth, powers, and text splitting and joining.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     BinaryOp, Constant, ListLeaf, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign,
     tuple_element_type,
@@ -12,10 +13,11 @@ use incan_semantics_core::body_ir::{
 use crate::builtin_calls::{coerce_numeric_operand, validate_exact_float};
 use crate::builtins::{emit_power_operator, list_call, scalar_builtin};
 use crate::call_arguments::call_argument_operand;
+use crate::calls::instantiated_external_call;
 use crate::checked_values::scalar_place;
 use crate::collections::{borrow_collection, collection_call, collection_reference, is_collection};
 use crate::computed_statics::has_native_static_cell;
-use crate::decls::static_slot;
+use crate::decls::{has_derive, static_slot};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, external_call, literal, place_type, read_place, temporary, value_type};
 use crate::list_iteration::shared_sequence_receiver;
@@ -26,6 +28,8 @@ use crate::models::model_type;
 use crate::numerics::{integer_carrier, numeric_carrier, numeric_name};
 use crate::operand_borrows::borrow_text_operand;
 use crate::operators::scalar_operator_operand;
+use crate::plan_indices::table_position;
+use crate::slice_inputs::{require_viewed_list_shape, slice_argument, slice_length, slice_view};
 use crate::static_storage::computed_static_type;
 use crate::text_ownership::drop_borrowed_text_temporaries;
 
@@ -158,9 +162,9 @@ pub fn lower_sequence_builtin(
 fn require_sort_order(builder: &Builder, element: &PlanType) -> Result<(), String> {
     match element {
         PlanType::Model(owner, _) => {
-            let owner = *owner as usize;
+            let owner = table_position(*owner);
             let ordered = owner < builder.nominals().len()
-                && (builder.nominals()[owner].derives.iter().any(|name| name == "Ord")
+                && (has_derive(&builder.nominals()[owner].derives, DeriveId::Ord)
                     || builder.program.comparison_functions[owner].len() == 5);
             if !ordered {
                 return Err("unsupported Body IR Sorted nominal without a retained Ord derive".into());
@@ -231,7 +235,8 @@ pub fn lower_list_repeat(
     Ok(())
 }
 
-/// Classify both input carriers without reading them, then borrow each value once for concatenation.
+/// Classify both input carriers without reading them, then borrow each value once for concatenation. A lent slice is
+/// read through a copy, since the runtime concatenates vectors.
 pub fn lower_list_concat(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -242,9 +247,9 @@ pub fn lower_list_concat(
         return Err("unsupported Body IR list_concat arity".into());
     }
     let source_type = argument_type(builder, arguments, 0, span)?;
-    let (leaf, depth) = require_list_shape(&source_type, "unsupported Body IR list_concat type")?;
+    let (leaf, depth) = require_viewed_list_shape(&source_type, "unsupported Body IR list_concat type")?;
     let other_type = argument_type(builder, arguments, 1, span)?;
-    let (other_leaf, other_depth) = require_list_shape(&other_type, "unsupported Body IR list_concat type")?;
+    let (other_leaf, other_depth) = require_viewed_list_shape(&other_type, "unsupported Body IR list_concat type")?;
     if leaf != other_leaf || depth != other_depth {
         return Err("unsupported Body IR mixed list_concat type".into());
     }
@@ -311,6 +316,20 @@ pub fn lower_truth_builtin(
             length.clone(),
             span,
         )?;
+        let nonempty = RvalueKind::Binary(
+            BinaryOp::NotEqual,
+            read_place(length, false, span),
+            literal(Constant::Int(0), span),
+        );
+        builder.emit(plan_assign(output, nonempty, span));
+        return Ok(());
+    }
+    // A lent slice is true when it holds an element, measured in place without a copy.
+    if let Some(place) = slice_argument(builder, arguments, 0, span)?
+        && let Some((view, element)) = slice_view(builder, &place, span)
+    {
+        let length = temporary(builder, PlanType::Int, span);
+        slice_length(builder, view, &element, length.clone(), span)?;
         let nonempty = RvalueKind::Binary(
             BinaryOp::NotEqual,
             read_place(length, false, span),
@@ -490,7 +509,8 @@ pub fn lower_split_helper(
     Ok(())
 }
 
-/// Join an admitted flat string list, materializing a projected element or slice once before borrowing it.
+/// Join an admitted flat string list, materializing a projected element or slice once before borrowing it. A lent
+/// slice of strings is joined in place by the slice join the runtime's vector join calls.
 pub fn lower_join_helper(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -499,6 +519,25 @@ pub fn lower_join_helper(
 ) -> Result<(), String> {
     if arguments.len() != 2 {
         return Err("invalid Body IR str_join arity".into());
+    }
+    if let Some(place) = slice_argument(builder, arguments, 1, span)?
+        && let Some((view, element)) = slice_view(builder, &place, span)
+    {
+        if element != PlanType::String {
+            return Err("unsupported Body IR str_join element".into());
+        }
+        let operands = vec![text_argument(builder, arguments, 0, span)?, view];
+        let output = call_destination(builder, destination, PlanType::String, span)?;
+        return instantiated_external_call(
+            builder,
+            "incan_std_primitives::strings::str_join",
+            vec![PlanType::StringRef],
+            vec![PlanType::StringRef, PlanType::SliceRef(vec![PlanType::String])],
+            PlanType::String,
+            operands,
+            output,
+            span,
+        );
     }
     let values = shared_receiver_place(builder, arguments, 1, span)?;
     let (leaf, depth) = require_list_shape(

@@ -33,7 +33,10 @@ pub model ProtocolRunner:
 
 
 pub def protocol_case(fixture: Fixture) -> bool:
-    """Whether comparing the case runs a sequence of its own commands rather than one command."""
+    """
+    Whether comparing the case runs a sequence of its own commands rather than one command. An unreadable case is not
+    one, so its ordinary comparison reports why it cannot be read.
+    """
     if fixture.family == "graph":
         return true
     if fixture.family != "project" and fixture.family != "check":
@@ -91,25 +94,23 @@ pub def forwarded_lines(result: Result[Outcome, str]) -> Result[list[str], str]:
     The lines a protocol case's runner reported for its case: its verdict, reasons, notes and timings, without the
     area and total summaries its parent prints. A runner that did not complete, or exited unlike its verdict, is refused.
     """
-    match result:
-        Err(reason) => return Err(reason)
-        Ok(outcome) =>
-            mut lines: list[str] = []
-            mut completed = 0
-            mut failed = false
-            for line in outcome.stdout.split("\n"):
-                if line == COMPLETE:
-                    completed += 1
-                elif not summary_line(line):
-                    if line.startswith("FAIL ") or line.startswith("REFUSED "):
-                        failed = true
-                    lines.append(line)
-            mut expected = Some(0)
-            if failed:
-                expected = Some(1)
-            if completed != 1 or outcome.code != expected or outcome.stderr != "":
-                return Err(f"the case's runner did not complete its report (exit {outcome.exit_text()}): {outcome.stderr}")
-            return Ok(lines)
+    outcome = result?
+    mut lines: list[str] = []
+    mut completed = 0
+    mut failed = false
+    for line in outcome.stdout.split("\n"):
+        if line == COMPLETE:
+            completed += 1
+        elif not summary_line(line):
+            if line.startswith("FAIL ") or line.startswith("REFUSED "):
+                failed = true
+            lines.append(line)
+    mut expected = Some(0)
+    if failed:
+        expected = Some(1)
+    if completed != 1 or outcome.code != expected or outcome.stderr != "":
+        return Err(f"the case's runner did not complete its report (exit {outcome.exit_text()}): {outcome.stderr}")
+    return Ok(lines)
 
 
 def summary_line(line: str) -> bool:

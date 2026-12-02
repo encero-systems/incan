@@ -5,7 +5,7 @@
 //! settlement consumes those outputs without rechecking an expression or statement. Settled outputs store their
 //! diagnostics as anchored semantic values, and the published diagnostics are rendered from those values.
 
-use super::diagnostic_values::{AnchorFault, AnchoredDiagnostic, DiagnosticPositions};
+use super::diagnostic_values::{AnchorFault, AnchoredDiagnostic, DiagnosticPositions, DiagnosticValueFault};
 use super::ownership_contracts::CallableSource;
 use super::ownership_contracts::mutation::{self, MutationLocal};
 use super::type_info::{
@@ -135,7 +135,10 @@ mod checked_views;
 mod declaration_owners;
 pub(crate) mod records;
 
-use artifact_merge::*;
+use artifact_merge::{
+    append_c_abi, append_calls, append_local_expressions, append_protocols, append_references, append_rust,
+    append_traits,
+};
 #[cfg(test)]
 mod tests;
 

@@ -6,6 +6,7 @@ from json_fields import field
 from intake import library_source, read_project, ManifestReader
 from toml_fields import optional_string, required_string
 from toolchain_access import BINARY_SEPARATOR, ToolchainAccess, read_access
+from error_text import intake_result, toml_result
 
 
 pub model RustFacet:
@@ -55,7 +56,7 @@ pub def rust_facet(
     """
     root = Path(project)
     # 1. The package, its crate name and its edition come from the manifest, with the documented fallbacks.
-    project_intent = read_project(root, reader).map_err((error) => error.message())?
+    project_intent = intake_result(read_project(root, reader))?
     document = project_intent.parsed
     package = project_intent.intent.name
     crate_name = project_intent.intent.rust_name
@@ -122,22 +123,22 @@ def read_binaries(document: TomlValue, root: Path) -> Result[list[RustBinary], s
         binary = binaries[index]
         name = required_string(binary, "name")?
         path = required_string(binary, "path")?
-        values = binary.as_table().map_err((error) => error.message())?
+        values = toml_result(binary.as_table())?
         field = ["rust", "bin", str(index)]
-        access = read_access(values, BINARY_SEPARATOR, manifest, field).map_err((error) => error.message())?
+        access = intake_result(read_access(values, BINARY_SEPARATOR, manifest, field))?
         crates.append(RustBinary(name=name, source=root.joinpath(path).0, access=access))
     return Ok(crates)
 
 
 def declared_binaries(document: TomlValue) -> Result[list[TomlValue], str]:
     """The `[[rust.bin]]` tables of a manifest."""
-    root = document.as_table().map_err((error) => error.message())?
+    root = toml_result(document.as_table())?
     if "rust" not in root:
         return Ok([])
-    facet = root["rust"].as_table().map_err((error) => error.message())?
+    facet = toml_result(root["rust"].as_table())?
     if "bin" not in facet:
         return Ok([])
-    return facet["bin"].as_array().map_err((error) => error.message())
+    return toml_result(facet["bin"].as_array())
 
 
 pub def package_environment(project: str, declared: RustFacet, crate_name: str) -> Dict[str, str]:

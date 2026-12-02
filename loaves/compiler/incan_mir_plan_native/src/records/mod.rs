@@ -23,9 +23,16 @@ pub(crate) mod wire_schema;
 /// Everything the profile's shape projections name.
 mod prelude {
     pub(crate) use super::layout::{read_source_span, wire_source_span};
-    pub(crate) use super::wire_body_records::*;
-    pub(crate) use super::wire_layout_type_records::*;
-    pub(crate) use super::wire_nominal_identities::*;
+    pub(crate) use super::wire_body_records::{
+        StoredOperand, StoredPlace, StoredSpan, StoredStatement, StoredType, read_stored_operand, read_stored_place,
+        read_stored_span, read_stored_statement, read_stored_type, wire_stored_operand, wire_stored_place,
+        wire_stored_span, wire_stored_statement, wire_stored_type,
+    };
+    pub(crate) use super::wire_layout_type_records::{
+        read_carrier, read_checked_type, read_plan_type, read_tuple_element, wire_carrier, wire_checked_type,
+        wire_plan_type, wire_tuple_element,
+    };
+    pub(crate) use super::wire_nominal_identities::{read_product_nominal, wire_product_nominal};
     pub(crate) use crate::body::{FieldLifecycle, FieldMetadata, Parameter};
     pub(crate) use crate::nominal::{NominalKind, ProductNominal};
     pub(crate) use crate::plan::{

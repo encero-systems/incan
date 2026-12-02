@@ -43,9 +43,8 @@ pub model DiGraph[T]:
 
     pub def add_edge(mut self, from_: NodeId, to: NodeId) -> Result[None, GraphError]:
         """Add `from_ -> to`, refusing a duplicate."""
-        match self.insert_edge(from_, to, false):
-            Ok(_) => return Ok(None)
-            Err(error) => return Err(error)
+        _ = self.insert_edge(from_, to, false)?
+        return Ok(None)
 
     pub def remove_edge(mut self, from_: NodeId, to: NodeId) -> Result[None, GraphError]:
         """Remove `from_ -> to`."""
@@ -71,6 +70,7 @@ pub model DiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -82,6 +82,7 @@ pub model DiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -98,12 +99,10 @@ pub model DiGraph[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                            queue.append(successor)
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            for successor in nodes:
+                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
+                    queue.append(successor)
         return Ok(order)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
@@ -117,15 +116,13 @@ pub model DiGraph[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    mut index = len(nodes) - 1
-                    while index >= 0:
-                        successor = nodes[index]
-                        if not contains_node_id(order, successor):
-                            stack.append(successor)
-                        index -= 1
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            mut index = len(nodes) - 1
+            while index >= 0:
+                successor = nodes[index]
+                if not contains_node_id(order, successor):
+                    stack.append(successor)
+                index -= 1
         return Ok(order)
 
     pub def topological_order(self) -> Result[list[NodeId], GraphError]:
@@ -136,9 +133,7 @@ pub model DiGraph[T]:
             for _ in range(active[len(active) - 1].to_int() + 1):
                 indegrees.append(0)
         for node in active:
-            match self.predecessors(node):
-                Ok(nodes) => indegrees[node.to_int()] = len(nodes)
-                Err(error) => return Err(error)
+            indegrees[node.to_int()] = len(self.predecessors(node)?)
         stride = len(indegrees)
         mut order: list[NodeId] = []
         mut ready: list[int] = []
@@ -151,17 +146,15 @@ pub model DiGraph[T]:
             pass_index = priority // stride
             node = NodeId(index)
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        successor_index = successor.to_int()
-                        indegrees[successor_index] -= 1
-                        if indegrees[successor_index] == 0:
-                            mut successor_pass = pass_index
-                            if successor_index <= index:
-                                successor_pass += 1
-                            ready_push(ready, successor_pass * stride + successor_index)
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            for successor in nodes:
+                successor_index = successor.to_int()
+                indegrees[successor_index] -= 1
+                if indegrees[successor_index] == 0:
+                    mut successor_pass = pass_index
+                    if successor_index <= index:
+                        successor_pass += 1
+                    ready_push(ready, successor_pass * stride + successor_index)
         if len(order) == len(active):
             return Ok(order)
         return Err(GraphError(detail="graph contains a cycle"))
@@ -238,9 +231,8 @@ pub model Dag[T]:
             return Err(duplicate_edge(from_, to))
         if self.can_reach(to, from_):
             return Err(GraphError(detail=f"graph edge would create a cycle: {from_.to_int()} -> {to.to_int()}"))
-        match self.graph.insert_edge(from_, to, false):
-            Ok(_) => return Ok(None)
-            Err(error) => return Err(error)
+        _ = self.graph.insert_edge(from_, to, false)?
+        return Ok(None)
 
     pub def remove_edge(mut self, from_: NodeId, to: NodeId) -> Result[None, GraphError]:
         """Remove `from_ -> to`."""
@@ -266,6 +258,7 @@ pub model Dag[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -277,6 +270,7 @@ pub model Dag[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -293,12 +287,10 @@ pub model Dag[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                            queue.append(successor)
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            for successor in nodes:
+                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
+                    queue.append(successor)
         return Ok(order)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
@@ -312,15 +304,13 @@ pub model Dag[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    mut index = len(nodes) - 1
-                    while index >= 0:
-                        successor = nodes[index]
-                        if not contains_node_id(order, successor):
-                            stack.append(successor)
-                        index -= 1
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            mut index = len(nodes) - 1
+            while index >= 0:
+                successor = nodes[index]
+                if not contains_node_id(order, successor):
+                    stack.append(successor)
+                index -= 1
         return Ok(order)
 
     pub def topological_order(self) -> list[NodeId]:
@@ -333,6 +323,7 @@ pub model Dag[T]:
         for node in active:
             match self.predecessors(node):
                 Ok(nodes) => indegrees[node.to_int()] = len(nodes)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => return []
         stride = len(indegrees)
         mut order: list[NodeId] = []
@@ -356,11 +347,12 @@ pub model Dag[T]:
                             if successor_index <= index:
                                 successor_pass += 1
                             ready_push(ready, successor_pass * stride + successor_index)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => return []
         return order
 
     pub def can_reach(self, start: NodeId, target: NodeId) -> bool:
-        """Return whether `target` is reachable from `start`."""
+        """Return whether `target` is reachable from `start`; an unknown `start` reaches nothing."""
         match self.bfs_nodes(start):
             Ok(nodes) => return contains_node_id(nodes, target)
             Err(_) => return false
@@ -436,6 +428,7 @@ pub model MultiDiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -447,6 +440,7 @@ pub model MultiDiGraph[T]:
                 Ok(nodes) =>
                     if len(nodes) == 0:
                         found.append(node)
+                # A live node is always known, so reading its neighbors cannot fail.
                 Err(_) => pass
         return found
 
@@ -463,12 +457,10 @@ pub model MultiDiGraph[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
-                            queue.append(successor)
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            for successor in nodes:
+                if not contains_node_id(order, successor) and not contains_node_id(queue, successor):
+                    queue.append(successor)
         return Ok(order)
 
     pub def dfs_preorder_nodes(self, start: NodeId) -> Result[list[NodeId], GraphError]:
@@ -482,15 +474,13 @@ pub model MultiDiGraph[T]:
             if contains_node_id(order, node):
                 continue
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    mut index = len(nodes) - 1
-                    while index >= 0:
-                        successor = nodes[index]
-                        if not contains_node_id(order, successor):
-                            stack.append(successor)
-                        index -= 1
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            mut index = len(nodes) - 1
+            while index >= 0:
+                successor = nodes[index]
+                if not contains_node_id(order, successor):
+                    stack.append(successor)
+                index -= 1
         return Ok(order)
 
     pub def topological_order(self) -> Result[list[NodeId], GraphError]:
@@ -501,9 +491,7 @@ pub model MultiDiGraph[T]:
             for _ in range(active[len(active) - 1].to_int() + 1):
                 indegrees.append(0)
         for node in active:
-            match self.predecessors(node):
-                Ok(nodes) => indegrees[node.to_int()] = len(nodes)
-                Err(error) => return Err(error)
+            indegrees[node.to_int()] = len(self.predecessors(node)?)
         stride = len(indegrees)
         mut order: list[NodeId] = []
         mut ready: list[int] = []
@@ -516,17 +504,15 @@ pub model MultiDiGraph[T]:
             pass_index = priority // stride
             node = NodeId(index)
             order.append(node)
-            match self.successors(node):
-                Ok(nodes) =>
-                    for successor in nodes:
-                        successor_index = successor.to_int()
-                        indegrees[successor_index] -= 1
-                        if indegrees[successor_index] == 0:
-                            mut successor_pass = pass_index
-                            if successor_index <= index:
-                                successor_pass += 1
-                            ready_push(ready, successor_pass * stride + successor_index)
-                Err(error) => return Err(error)
+            nodes = self.successors(node)?
+            for successor in nodes:
+                successor_index = successor.to_int()
+                indegrees[successor_index] -= 1
+                if indegrees[successor_index] == 0:
+                    mut successor_pass = pass_index
+                    if successor_index <= index:
+                        successor_pass += 1
+                    ready_push(ready, successor_pass * stride + successor_index)
         if len(order) == len(active):
             return Ok(order)
         return Err(GraphError(detail="graph contains a cycle"))

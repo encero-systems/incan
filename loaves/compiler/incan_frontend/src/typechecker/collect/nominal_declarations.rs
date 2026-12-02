@@ -1,6 +1,15 @@
 //! Collection of consts, statics, models, classes, newtypes, method partials and enums.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ClassDecl, ClassInfo, CompileError, ConstDecl, EnumDecl, EnumInfo, EnumVariantAliasDecl, Expr,
+    HashMap, Ident, InheritedMembers, MethodInfo, MethodPartialDecl, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo,
+    ResolvedType, SemanticSourceTargetKind, Span, Spanned, StaticDecl, StaticInfo, Symbol, SymbolKind, TraitBound,
+    TypeBoundInfo, TypeChecker, TypeInfo, TypeParam, ValueEnumInfo, VariableInfo, VariantDecl, VariantInfo, Visibility,
+    collect_fields, collect_method_aliases, collect_method_overloads, collect_methods_from_overloads,
+    collect_properties, freeze_const_type, inject_validate_methods, newtype_allows_implicit_coercion,
+    newtype_constraints, owner_resolved_type, resolve_declared_type, type_param_name_set, value_enum_backing,
+    value_enum_value_from_literal,
+};
 
 impl TypeChecker {
     /// Register a module-level const binding (first pass).

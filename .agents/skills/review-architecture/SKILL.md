@@ -68,6 +68,7 @@ Do not create a snapshot for clean reviews. The snapshot is raw corpus for later
    - concrete bugs,
    - maintainability warnings,
    - or design tensions.
+
    All three are valid findings. Classify them so downstream fixers know how to treat them, but do not suppress them.
 8. If the report contains findings, create `FINDINGS_ROOT` if needed and write a new snapshot containing only the review source metadata, Scope, and Findings sections. Copy the finding blocks verbatim from `.agents/state/review-report.architecture.md`; do not generalize them into policy or rewrite them as fix summaries. Preserve exact file:line evidence when the report has it; if a finding is only file-level, make that explicit in the finding text. Do not overwrite an existing snapshot path; add a suffix if needed.
 

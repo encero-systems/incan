@@ -12,7 +12,7 @@
 //! transfer here when nothing reads the owner afterward. Inside a loop the owner must be declared in that loop, so
 //! each round reads a value of its own.
 
-use super::*;
+use super::{BodyBuilder, CanonicalSymbolId, HashSet, IncanType, bir};
 
 /// Locals some statement on some later path still reads.
 type Live = HashSet<bir::LocalId>;

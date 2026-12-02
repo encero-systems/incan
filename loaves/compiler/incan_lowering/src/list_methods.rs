@@ -1,5 +1,6 @@
 //! Lower checked list arguments, list methods and builtins, and indexed list mutation.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::iterator_methods::IteratorMethodId;
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
@@ -19,7 +20,7 @@ use crate::calls::instantiated_external_call;
 use crate::carrier_operands::{boundary_operand, element_plan_operand};
 use crate::checked_values::{scalar_operand, scalar_place};
 use crate::collections::is_collection;
-use crate::decls::library_item;
+use crate::decls::{has_derive, library_item};
 use crate::element_borrows::{borrow_element_mut, shared_element_place};
 use crate::element_places::is_element_place;
 use crate::frame::{
@@ -39,7 +40,11 @@ use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::model_lists::prefix_place;
 use crate::operand_borrows::{borrow_slice_operand, list_slice_view, lower_text_helper};
 use crate::options::none_operand;
+use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
+use crate::slice_inputs::{
+    lower_slice_method, slice_argument, slice_length, slice_view, snapshot_slice_place, viewed_list_shape,
+};
 use crate::static_storage::{persist_static_value, read_static};
 
 /// A static receiver's identity and the snapshot a method reads or changes before it is committed.
@@ -49,6 +54,7 @@ type StaticReceiver = Option<(GlobalPlace, Place)>;
 ///
 /// 1. Check the argument position.
 /// 2. Retain its exact local projection, refusing constants and spreads.
+/// 3. Read a copy of a lent slice's elements: a construct reaching this vector route has no slice route.
 pub fn argument_place(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -60,11 +66,13 @@ pub fn argument_place(
         return Err("invalid Body IR list call arity".into());
     };
     // 2. Retain its exact local projection.
-    match argument.as_one() {
-        Some(SourceOperand::Place(read)) => list_root_place(builder, &read.place, span),
-        Some(_) => Err("unsupported Body IR list receiver constant".into()),
-        None => Err("unsupported Body IR list spread argument".into()),
-    }
+    let place = match argument.as_one() {
+        Some(SourceOperand::Place(read)) => list_root_place(builder, &read.place, span)?,
+        Some(_) => return Err("unsupported Body IR list receiver constant".into()),
+        None => return Err("unsupported Body IR list spread argument".into()),
+    };
+    // 3. Copy a lent slice for the vector route.
+    snapshot_slice_place(builder, place, span)
 }
 
 /// Like `argument_place` for a receiver read only through a shared borrow, retaining indexed storage in place.
@@ -161,14 +169,12 @@ pub fn lower_list_iter(
     if arguments.len() != 1 {
         return Err("invalid Body IR list iter arguments".into());
     }
-    let (leaf, depth) = require_list_shape(
-        &argument_type(builder, arguments, 0, span)?,
-        "unsupported Body IR iter on non-list",
-    )?;
+    let (leaf, depth) = viewed_list_shape(&argument_type(builder, arguments, 0, span)?)
+        .ok_or("unsupported Body IR iter on non-list")?;
     let element = list_element(&leaf, depth);
     let result = PlanType::Generator(leaf.clone(), depth - 1);
     let output = call_destination(builder, destination, result.clone(), span)?;
-    if builder.locals[output.local as usize].ty != result {
+    if builder.locals[table_position(output.local)].ty != result {
         return Err("unsupported Body IR list iter destination".into());
     }
     drop_owned(builder, output.local, span);
@@ -176,7 +182,10 @@ pub fn lower_list_iter(
     match arguments[0].as_one() {
         Some(SourceOperand::Place(read)) => {
             let root = list_root_place(builder, &read.place, span)?;
-            if read.fact == OwnershipFact::Move && place_type(&builder.locals, &root) == list {
+            // A lent slice is already the view the borrowed cursor reads.
+            if let Some((view, _)) = slice_view(builder, &root, span) {
+                borrowed_list_generator_call(builder, view, &leaf, depth, &output, span)?;
+            } else if read.fact == OwnershipFact::Move && place_type(&builder.locals, &root) == list {
                 generator_runtime_call(
                     builder,
                     "list_generator",
@@ -325,7 +334,8 @@ fn list_method_signature(
     })
 }
 
-/// Lower one checker-selected list operation without interpreting its source or canonical spelling.
+/// Lower one checker-selected list operation without interpreting its source or canonical spelling. A lent slice
+/// receiver reads through its slice route (`lower_slice_method`).
 pub fn lower_list_method(
     builder: &mut Builder,
     method: ListMethodId,
@@ -339,6 +349,9 @@ pub fn lower_list_method(
     }
     if method == ListMethodId::Contains {
         return lower_list_helper(builder, false, arguments, destination, span);
+    }
+    if let Some(receiver) = slice_argument(builder, arguments, 0, span)? {
+        return lower_slice_method(builder, method, receiver, arguments, destination, span);
     }
     let receiver_type = argument_type(builder, arguments, 0, span)?;
     let description = format!(
@@ -518,7 +531,8 @@ fn frozen_length(
     )
 }
 
-/// Read string, list, and hashed-collection lengths through the legacy runtime contracts.
+/// Read string, list, and hashed-collection lengths through the legacy runtime contracts, and a lent slice's through
+/// the native slice length.
 pub fn lower_list_builtin(
     builder: &mut Builder,
     arguments: &[ArgumentElement],
@@ -527,6 +541,13 @@ pub fn lower_list_builtin(
 ) -> Result<(), String> {
     if arguments.len() != 1 {
         return Err("unsupported Body IR len arity".into());
+    }
+    // A lent slice is measured in place.
+    if let Some(place) = slice_argument(builder, arguments, 0, span)?
+        && let Some((view, element)) = slice_view(builder, &place, span)
+    {
+        let output = call_destination(builder, destination, PlanType::Int, span)?;
+        return slice_length(builder, view, &element, output, span);
     }
     // An indexed nested list, such as `len(rows[1])`, is measured through the copy a shared list argument reads.
     if indexes_nested_list(builder, arguments) {
@@ -615,7 +636,7 @@ fn indexes_nested_list(builder: &Builder, arguments: &[ArgumentElement]) -> bool
     let Some(local) = read.place.local_id() else {
         return false;
     };
-    let slot = (local.index() as i64 + 1 + builder.local_offset) as usize;
+    let slot = table_position(builder.plan_local(local));
     matches!(list_shape(&builder.locals[slot].ty), Some((_, depth)) if depth > 1)
 }
 
@@ -657,11 +678,13 @@ pub fn lower_list_helper(
     if frozen_text_membership(builder, negated, arguments, destination, span)? {
         return Ok(());
     }
-    let receiver = shared_sequence_receiver(builder, arguments, span, true)?;
-    let (leaf, depth) = require_list_shape(
-        &place_type(&builder.locals, &receiver),
-        "unsupported Body IR membership on non-list",
-    )?;
+    // A lent slice is probed in place.
+    let receiver = match slice_argument(builder, arguments, 0, span)? {
+        Some(place) => place,
+        None => shared_sequence_receiver(builder, arguments, span, true)?,
+    };
+    let (leaf, depth) = viewed_list_shape(&place_type(&builder.locals, &receiver))
+        .ok_or("unsupported Body IR membership on non-list")?;
     admit_membership_equality(builder, &leaf)?;
     let element = list_element(&leaf, depth);
     let needle_type = match shared_receiver_type(element.clone()) {
@@ -677,9 +700,14 @@ pub fn lower_list_helper(
         return Err("unsupported Body IR list membership needle spread".into());
     };
     let argument = call_argument_operand(builder, value, &needle_type, span, false, IncanInputAccess::Inferred)?;
-    let reference = list_borrow(builder, receiver, false, span)?;
     let slice_type = PlanType::SliceRef(vec![element.clone()]);
-    let slice_reference = list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?;
+    let slice_reference = match slice_view(builder, &receiver, span) {
+        Some((view, _)) => view,
+        None => {
+            let reference = list_borrow(builder, receiver, false, span)?;
+            list_slice_view(builder, reference, std::slice::from_ref(&element), false, span)?
+        }
+    };
     let output = call_destination(builder, destination, PlanType::Bool, span)?;
     instantiated_external_call(
         builder,
@@ -704,8 +732,8 @@ pub fn lower_list_helper(
 fn admit_membership_equality(builder: &Builder, leaf: &ListLeaf) -> Result<(), String> {
     match leaf {
         ListLeaf::Model(owner, _) => {
-            let declaration = &builder.nominals()[*owner as usize];
-            if library_item(declaration).is_empty() && !declaration.derives.iter().any(|name| name == "PartialEq") {
+            let declaration = &builder.nominals()[table_position(*owner)];
+            if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::PartialEq) {
                 return Err("unsupported Body IR list membership nominal equality".into());
             }
             Ok(())

@@ -1,6 +1,6 @@
 //! Checking a chained assignment, `x = y = value` (#1806).
 
-use crate::ast::*;
+use crate::ast::{BindingKind, ChainedAssignmentStmt, Span};
 use crate::diagnostics::{CompileError, errors};
 use crate::symbols::ResolvedType;
 use crate::typechecker::TypeChecker;

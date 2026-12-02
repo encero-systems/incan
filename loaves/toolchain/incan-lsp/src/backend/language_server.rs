@@ -1,6 +1,31 @@
 //! The `LanguageServer` protocol implementation.
 
-use super::*;
+use super::{
+    ADD_TRUST_COMMAND, Arc, CallHierarchyIncomingCall, CallHierarchyIncomingCallsParams, CallHierarchyItem,
+    CallHierarchyOutgoingCall, CallHierarchyOutgoingCallsParams, CallHierarchyPrepareParams,
+    CallHierarchyServerCapability, CheckedIdentityOccurrence, CodeActionParams, CodeActionProviderCapability,
+    CodeActionResponse, CompletionItem, CompletionItemKind, CompletionOptions, CompletionParams, CompletionResponse,
+    ContractModelCommandFormat, DidChangeTextDocumentParams, DidCloseTextDocumentParams, DidOpenTextDocumentParams,
+    DidSaveTextDocumentParams, DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse,
+    EMIT_CONTRACT_MODEL_COMMAND, ExecuteCommandOptions, ExecuteCommandParams, GotoDefinitionParams,
+    GotoDefinitionResponse, HashSet, Hover, HoverParams, HoverProviderCapability, IncanLanguageServer,
+    InitializeParams, InitializeResult, InitializedParams, LanguageServer, Location, MessageType, OneOf, Program,
+    ReferenceParams, ResolvedValueHover, Result, SemanticTokens, SemanticTokensFullOptions, SemanticTokensOptions,
+    SemanticTokensParams, SemanticTokensResult, SemanticTokensServerCapabilities, ServerCapabilities, ServerInfo,
+    SignatureHelp, SignatureHelpOptions, SignatureHelpParams, TextDocumentSyncCapability, TextDocumentSyncKind,
+    TextDocumentSyncOptions, TextDocumentSyncSaveOptions, Type, Url, api_metadata_preview_at_offset,
+    c_binding_preview_at_offset, call_site_type_args, checked_identity_at_offset, checked_identity_hover,
+    collect_import_aliases, declaration_active_for_lsp, definition_location_for_identity, diagnostic_is_not_trusted,
+    embedded_dsl_ownership_at_offset, emit_contract_model_command_payload, engine_overlay,
+    find_pub_library_import_span, format_type, graph_navigation, identifier_at_offset,
+    inactive_declaration_note_at_offset, json, line_text_before_cursor, local_signature_help_at_offset,
+    lsp_document_symbol_name_and_detail, lsp_symbol_kind_for_decl, parse_emit_contract_model_command_args,
+    path_from_lsp_uri_or_path, position_to_offset, push_builtin_completions, push_completion,
+    push_contextual_completions, push_document_completions, push_rust_binding_completions, registry_preview_at_offset,
+    resolved_value_hover, scoped_symbol_at_offset, scoped_symbol_hover_markdown, semantic_tokens,
+    source_markdown_hover, source_security_code_actions, source_surface_hover, span_to_range,
+    specific_completion_items, trust_code_action,
+};
 
 #[tower_lsp::async_trait]
 impl LanguageServer for IncanLanguageServer {
@@ -239,29 +264,22 @@ impl LanguageServer for IncanLanguageServer {
             }
 
             if let Some(preview) = api_metadata_preview_at_offset(&doc.api_metadata_previews, offset) {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: preview.markdown.clone(),
-                    }),
-                    range: Some(span_to_range(&doc.source, preview.span.start, preview.span.end)),
-                }));
+                return Ok(Some(source_markdown_hover(
+                    &doc.source,
+                    preview.markdown.clone(),
+                    Some(preview.span),
+                )));
             }
 
             if let Some(scoped_symbol) =
                 scoped_symbol_at_offset(ast, &doc.source, &doc.library_imported_dsl_surfaces, offset)
             {
-                return Ok(Some(Hover {
-                    contents: HoverContents::Markup(MarkupContent {
-                        kind: MarkupKind::Markdown,
-                        value: scoped_symbol_hover_markdown(scoped_symbol.dependency_key, scoped_symbol.descriptor),
-                    }),
-                    range: Some(span_to_range(
-                        &doc.source,
-                        scoped_symbol.symbol_span.start,
-                        scoped_symbol.symbol_span.end,
-                    )),
-                }));
+                let markdown = scoped_symbol_hover_markdown(scoped_symbol.dependency_key, scoped_symbol.descriptor);
+                return Ok(Some(source_markdown_hover(
+                    &doc.source,
+                    markdown,
+                    Some(scoped_symbol.symbol_span),
+                )));
             }
         }
 
@@ -294,13 +312,7 @@ impl LanguageServer for IncanLanguageServer {
                 markdown.push_str(&format!("\n\n**Package feature state:** {note}"));
             }
 
-            return Ok(Some(Hover {
-                contents: HoverContents::Markup(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: markdown,
-                }),
-                range: Some(span_to_range(&doc.source, info.span.start, info.span.end)),
-            }));
+            return Ok(Some(source_markdown_hover(&doc.source, markdown, Some(info.span))));
         }
 
         Ok(None)

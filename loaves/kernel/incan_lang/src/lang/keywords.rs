@@ -20,7 +20,7 @@
 //! ## See also
 //! - [`crate::lang::operators`] for operator precedence/fixity metadata.
 
-use super::registry::{Example, RFC, RfcId, Since, Stability};
+use super::registry::{Example, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for every reserved keyword.
 ///
@@ -174,7 +174,8 @@ pub struct KeywordDescriptor {
 /// Registry of all keywords.
 ///
 /// ## Notes
-/// - The ordering is not semantically meaningful, but is grouped for readability.
+/// - Entries follow the declaration order of [`KeywordId`], grouped for readability; [`info_for`] reads each entry at
+///   that position, and a compile-time check keeps the two in step.
 pub const KEYWORDS: &[KeywordDescriptor] = &[
     // Control flow / statements
     info(
@@ -743,14 +744,77 @@ pub fn is_hard(id: KeywordId) -> bool {
 /// ## Returns
 /// - The associated [`KeywordDescriptor`] from [`KEYWORDS`].
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: KeywordId) -> &'static KeywordDescriptor {
-    match KEYWORDS.iter().find(|k| k.id == id) {
-        Some(info) => info,
-        None => panic!("keyword info missing for {:?}", id),
+/// ## Notes
+/// - The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the compiler
+///   checks against the length of [`KEYWORDS`], so the lookup cannot miss. The check after this function proves at
+///   compile time that every entry is the one its own id reads.
+pub const fn info_for(id: KeywordId) -> &'static KeywordDescriptor {
+    match id {
+        KeywordId::If => const { &KEYWORDS[0] },
+        KeywordId::Else => const { &KEYWORDS[1] },
+        KeywordId::Elif => const { &KEYWORDS[2] },
+        KeywordId::Match => const { &KEYWORDS[3] },
+        KeywordId::Case => const { &KEYWORDS[4] },
+        KeywordId::Loop => const { &KEYWORDS[5] },
+        KeywordId::While => const { &KEYWORDS[6] },
+        KeywordId::For => const { &KEYWORDS[7] },
+        KeywordId::Break => const { &KEYWORDS[8] },
+        KeywordId::Continue => const { &KEYWORDS[9] },
+        KeywordId::Return => const { &KEYWORDS[10] },
+        KeywordId::Yield => const { &KEYWORDS[11] },
+        KeywordId::Pass => const { &KEYWORDS[12] },
+        KeywordId::Assert => const { &KEYWORDS[13] },
+        KeywordId::When => const { &KEYWORDS[14] },
+        KeywordId::Def => const { &KEYWORDS[15] },
+        KeywordId::Async => const { &KEYWORDS[16] },
+        KeywordId::Await => const { &KEYWORDS[17] },
+        KeywordId::Capability => const { &KEYWORDS[18] },
+        KeywordId::Class => const { &KEYWORDS[19] },
+        KeywordId::Model => const { &KEYWORDS[20] },
+        KeywordId::Trait => const { &KEYWORDS[21] },
+        KeywordId::Enum => const { &KEYWORDS[22] },
+        KeywordId::Type => const { &KEYWORDS[23] },
+        KeywordId::Newtype => const { &KEYWORDS[24] },
+        KeywordId::With => const { &KEYWORDS[25] },
+        KeywordId::Extends => const { &KEYWORDS[26] },
+        KeywordId::Pub => const { &KEYWORDS[27] },
+        KeywordId::Alias => const { &KEYWORDS[28] },
+        KeywordId::Import => const { &KEYWORDS[29] },
+        KeywordId::From => const { &KEYWORDS[30] },
+        KeywordId::As => const { &KEYWORDS[31] },
+        KeywordId::Rust => const { &KEYWORDS[32] },
+        KeywordId::Python => const { &KEYWORDS[33] },
+        KeywordId::Super => const { &KEYWORDS[34] },
+        KeywordId::Crate => const { &KEYWORDS[35] },
+        KeywordId::Const => const { &KEYWORDS[36] },
+        KeywordId::Static => const { &KEYWORDS[37] },
+        KeywordId::Let => const { &KEYWORDS[38] },
+        KeywordId::Mut => const { &KEYWORDS[39] },
+        KeywordId::SelfKw => const { &KEYWORDS[40] },
+        KeywordId::Cls => const { &KEYWORDS[41] },
+        KeywordId::True => const { &KEYWORDS[42] },
+        KeywordId::False => const { &KEYWORDS[43] },
+        KeywordId::None => const { &KEYWORDS[44] },
+        KeywordId::And => const { &KEYWORDS[45] },
+        KeywordId::Or => const { &KEYWORDS[46] },
+        KeywordId::Not => const { &KEYWORDS[47] },
+        KeywordId::In => const { &KEYWORDS[48] },
+        KeywordId::Is => const { &KEYWORDS[49] },
     }
 }
+
+/// Every entry of [`KEYWORDS`] is the one [`info_for`] returns for its id, so no arm reads another keyword's entry.
+const _: () = {
+    let mut index = 0;
+    while index < KEYWORDS.len() {
+        let entry = &KEYWORDS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a keyword lookup arm reads another keyword's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Lookup by spelling (canonical or alias).
 ///
@@ -930,7 +994,10 @@ const fn info_contextual_binding(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        KeywordActivation, KeywordId, activation, activation_kind, activations, from_str, from_str_hard_only, is_hard,
+        is_soft, soft_keywords_for_namespace,
+    };
 
     #[test]
     fn assert_keyword_is_contextual_and_not_import_activated() {

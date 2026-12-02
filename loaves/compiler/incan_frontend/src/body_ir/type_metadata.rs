@@ -1,6 +1,6 @@
 //! Pure generated type metadata retains the checker's member and owner identities through generic closure.
 
-use super::*;
+use super::{BodyBuilder, CanonicalSymbolId, IncanType, ast, bir, hir_span, parameter_types};
 use incan_lang::lang::builtins::BuiltinFnId;
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {

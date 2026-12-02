@@ -1,0 +1,49 @@
+"""Bind an explicit publisher index checkout to its already admitted registry public root."""
+
+from std.fs import Path
+from closure_legacy_selection import installed_selection
+from closure_sources import SourceIndex
+from files import read_json
+from json_fields import required_text
+from registry_configuration import configured_registries, configured_root
+from registry_units import RegistryUnits
+from pub::incan_platform.error_text import io_result
+
+
+pub def selected_operator_index(index: str, admitted: RegistryUnits) -> Result[SourceIndex, str]:
+    """Join the operator's explicit index to an installed issued root or independent operator registration."""
+    root = io_result(Path(index).resolve())?
+    keys = root.joinpath("keys")
+    document = keys.joinpath("root.json")
+    if not keys.is_dir() or keys.is_symlink() or not document.is_file() or document.is_symlink():
+        return Err(f"{index}: the explicitly selected index has no physical registry public root")
+    value = read_json(document)?
+    if required_text(value, "schema")? != "loaves.pub/root/1":
+        return Err(f"{document.0}: invalid registry public root schema")
+    issuer = "sha256:" + required_text(value, "registry")?
+    verified = configured_root(issuer, required_text(value, "root")?)?
+    if installed_loaves_pub(issuer, admitted)?:
+        return Ok(SourceIndex(root=root, issuer=issuer, allow_legacy=true))
+    for registration in configured_registries(root)?:
+        if registration.root.registry == verified.registry:
+            return Ok(SourceIndex(root=root, issuer=issuer))
+    return Err(f"{document.0}: no admitted registry root for the explicitly selected publisher index")
+
+
+def installed_loaves_pub(issuer: str, admitted: RegistryUnits) -> Result[bool, str]:
+    """The release's selected archive writer entry supplies the canonical Loaves.pub root."""
+    candidates = [
+        unit
+        for unit in admitted.units
+        if (
+            unit.loaf == "crates-io/ar_archive_writer" and unit.version == "0.5.3" and unit.registry == issuer
+            and unit.domain == "target" and unit.source_digest != "" and unit.recorded
+            and (unit.domain, unit.entry) in admitted.installation_bindings
+        )
+    ]
+    if len(candidates) == 0:
+        return Ok(false)
+    if len(candidates) != 1:
+        return Err("the installed archive writer does not bind a unique enrolled issuer")
+    _ = installed_selection(admitted, candidates[0].domain, candidates[0].entry)?
+    return Ok(true)

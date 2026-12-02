@@ -1,6 +1,10 @@
 //! Builtin list repetition, selected string helpers, membership probes, dict defaults, and text codecs.
 
-use super::*;
+use super::{
+    BuiltinCollectionHelperId, CallArg, CollectionTypeId, DecodeErrorsPolicy, Expr, Literal, ResolvedType,
+    SelectedStringMethodArgumentKind, Span, Spanned, StringMethodId, SymbolKind, TypeChecker, TypeInfo,
+    collection_helpers, collection_type_id, errors, is_str_like, list_ty, string_methods, text_codecs,
+};
 
 impl TypeChecker {
     /// Bind `list.repeat(...)` arguments to the helper's fixed `value` and `count` parameters.

@@ -1,7 +1,7 @@
 //! Result method surface vocabulary.
 
 use super::LangItemInfo;
-use crate::lang::registry::{RFC, RfcId, Since, Stability};
+use crate::lang::registry::{RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for an RFC 070 `Result[T, E]` combinator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -117,11 +117,37 @@ pub fn as_str(id: ResultMethodId) -> &'static str {
 
 /// Return the full metadata entry for a result method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: ResultMethodId) -> &'static ResultMethodInfo {
-    super::info_for_impl(RESULT_METHODS, id, "result method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`RESULT_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: ResultMethodId) -> &'static ResultMethodInfo {
+    match id {
+        ResultMethodId::Map => const { &RESULT_METHODS[0] },
+        ResultMethodId::MapErr => const { &RESULT_METHODS[1] },
+        ResultMethodId::AndThen => const { &RESULT_METHODS[2] },
+        ResultMethodId::OrElse => const { &RESULT_METHODS[3] },
+        ResultMethodId::Inspect => const { &RESULT_METHODS[4] },
+        ResultMethodId::InspectErr => const { &RESULT_METHODS[5] },
+        ResultMethodId::Unwrap => const { &RESULT_METHODS[6] },
+        ResultMethodId::UnwrapOr => const { &RESULT_METHODS[7] },
+        ResultMethodId::IsOk => const { &RESULT_METHODS[8] },
+        ResultMethodId::IsErr => const { &RESULT_METHODS[9] },
+    }
 }
+
+/// Every entry of [`RESULT_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's
+/// entry.
+const _: () = {
+    let mut index = 0;
+    while index < RESULT_METHODS.len() {
+        let entry = &RESULT_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a result method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Construct result method metadata for the static registry.
 const fn info(

@@ -1,0 +1,34 @@
+"""A self-contained program that defines its own helpers, whose bodies must not call themselves."""
+
+from std.fs import IoError, Path
+from std.json import JsonError, JsonValue
+
+
+def program_name(path: Path) -> Result[str, str]:
+    """The program's name."""
+    document = json_result(JsonValue.parse(read(path)?))?
+    return json_text(document, "name")
+
+
+def json_text(value: JsonValue, key: str) -> Result[str, str]:
+    """One required string member."""
+    return json_result(value.require(key).and_then((entry) => entry.expect_str()))
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """A filesystem failure as its message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """A JSON failure as its message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def read(path: Path) -> Result[str, str]:
+    """A strict read."""
+    return io_result(path.read_text("utf-8", "strict"))

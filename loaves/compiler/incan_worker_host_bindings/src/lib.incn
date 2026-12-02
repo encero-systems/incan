@@ -53,17 +53,17 @@ pub def connection_descriptor(connection: Connection) -> int:
     return connection.descriptor()
 
 
-pub def send_frame(mut connection: Connection, payload: bytes) -> Result[None, str]:
+pub def send_frame(connection: Connection, payload: bytes) -> Result[None, str]:
     """Write one length-framed payload."""
     return connection.send(payload)
 
 
-pub def receive_frame(mut connection: Connection) -> Result[bytes, str]:
+pub def receive_frame(connection: Connection) -> Result[bytes, str]:
     """Read one length-framed payload within the frame bound."""
     return connection.receive()
 
 
-pub def write_raw(mut connection: Connection, part: bytes) -> Result[None, str]:
+pub def write_raw(connection: Connection, part: bytes) -> Result[None, str]:
     """Write exactly these bytes, as a broken client does."""
     return connection.write_part(part, "raw bytes")
 
@@ -73,7 +73,7 @@ pub def bound_reads(mut connection: Connection, seconds: u64) -> None:
     connection.wait_at_most(seconds)
 
 
-pub def bound_writes(mut connection: Connection, seconds: u64) -> None:
+pub def bound_writes(connection: Connection, seconds: u64) -> None:
     """Bound each write by `seconds`."""
     connection.write_at_most(seconds)
 

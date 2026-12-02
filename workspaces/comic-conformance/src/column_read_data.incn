@@ -6,6 +6,7 @@ from std.primitives.crumb.column_errors import ColumnError, ColumnFailure
 from std.primitives.crumb.hashes import value_hash
 from std.primitives.crumb.values import Value, Projection
 from case_data import ExpectedStatus, expected_status, field, text
+from error_text import crumb_result, json_result
 
 
 pub def category(error: ColumnError) -> Result[str, str]:
@@ -35,10 +36,10 @@ pub def case_budget(example: JsonValue) -> Result[Budget, str]:
     if let Some(limits) = example.get("limits"):
         for key in ["elements", "records", "dictionary_entries", "bits"]:
             if let Some(value) = limits.get(key):
-                elements = min([elements, value.expect_int().map_err((e) => e.message())?])
+                elements = min([elements, json_result(value.expect_int())?])
         if let Some(value) = limits.get("dictionary_bytes"):
-            bytes = value.expect_int().map_err((e) => e.message())?
-    return Budget.create(bytes=bytes, elements=elements, depth=128).map_err((e) => e.message())
+            bytes = json_result(value.expect_int())?
+    return crumb_result(Budget.create(bytes=bytes, elements=elements, depth=128))
 
 
 pub def same_values(actual: list[Value], expected: list[Value], mut budget: Budget) -> Result[None, str]:
@@ -47,8 +48,8 @@ pub def same_values(actual: list[Value], expected: list[Value], mut budget: Budg
         return Err("decoded logical count differs")
     # Object hashes compare normalized logical projections, not structural Value equality.
     for index in range(len(actual)):
-        left = value_hash(actual[index], Projection.Object, budget).map_err((e) => e.message())?
-        right = value_hash(expected[index], Projection.Object, budget).map_err((e) => e.message())?
+        left = crumb_result(value_hash(actual[index], Projection.Object, budget))?
+        right = crumb_result(value_hash(expected[index], Projection.Object, budget))?
         if left.digest != right.digest:
             return Err("decoded logical value differs at " + str(index))
     return Ok(None)

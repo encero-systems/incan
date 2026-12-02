@@ -37,14 +37,48 @@ mod rust_interop_facts;
 mod semantic_artifacts;
 mod semantic_facts;
 
-pub use binding_facts::*;
-pub use c_abi_facts::*;
-pub use call_facts::*;
-pub use declaration_artifacts::*;
-pub use registry_and_layout_facts::*;
-pub use rust_interop_facts::*;
-pub use semantic_artifacts::*;
-pub use semantic_facts::*;
+pub use binding_facts::{
+    BodyIrPropertyBindingInfo, BodyIrReexportCallInfo, ConstructorFieldBinding, DecoratedFunctionBindingInfo,
+    DecoratedMethodBindingInfo, FunctionBindingInfo, PartialProjectionInfo, PartialProjectionPreset,
+    PartialProjectionTargetKind, QualifiedTypeReferenceInfo, RustArgCoercionInfo, RustArgCoercionKind,
+    SourceTargetInfo, ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep,
+};
+pub use c_abi_facts::{
+    CAbiBridgeCall, CAbiInteropArtifacts, CAbiOutputSlot, CAbiSpanKind, CBindingBuffer, CBindingDescriptor,
+    CBindingEnum, CBindingEnumAccess, CBindingEnumVariant, CBindingFacade, CBindingFunctionCall, CBindingOutcome,
+    CBindingParameter, CBindingRawCall, CBindingRawCallOwner, CBindingResource, CBindingStruct, CBindingStructField,
+    CBindingSymbol, CBindingType, COutputMode, CResourceAccess, c_binding_descriptor_identity,
+};
+pub(crate) use call_facts::MethodLookup;
+pub use call_facts::{
+    BodyIrIterationHooksInfo, BodyIrProtocolCallInfo, CallArtifacts, ComputedPropertyAccessInfo, ErrorMessageDisplay,
+    FixedUnpackPlan, IdentKind, IsInstanceTargetInfo, ProtocolArtifacts, ProtocolIterationInfo, ResolvedMethodCall,
+    ResolvedMethodDispatch, ResolvedOperatorCall, ResolvedOperatorKind, RustMethodTraitImportUse, RustTraitImportInfo,
+};
+pub use declaration_artifacts::{
+    BodyIrCheckedTraitAdoption, BodyIrClassInheritance, BodyIrDecoratorApplication, BodyIrDecoratorStaticReceiver,
+    BodyIrDerivedMethod, CapabilityDeclarationInfo, CheckedSourceBinding, DeclarationArtifacts,
+    MethodDecoratorReceiverRole, MethodDecoratorReceiverSlot, ProviderOperationDeclarationInfo,
+};
+pub use registry_and_layout_facts::{
+    ClassFieldDefaultInfo, ClassFieldLayoutInfo, ClassLayoutInfo, ImportedRegistryDefinitionInfo,
+    NewtypeConstructionInfo, RegistryArtifacts, RegistryDefinitionInfo, RegistryDescriptionInfo,
+    RegistryDescriptionRegistry, RegistryExplicitEntryInfo, StandardRegistryTypes,
+};
+pub(crate) use rust_interop_facts::RustDeclaredConversion;
+pub use rust_interop_facts::{
+    RustCheckedCall, RustCheckedEnum, RustCheckedFieldValue, RustCheckedLayout, RustCheckedSignature,
+    RustInteropArtifacts, RustIterationHooks, rust_field_default_function,
+};
+pub(crate) use semantic_artifacts::{
+    BodyIrEmptyListRequirement, BodyIrNewtypeConstantValue, BodyIrOpenCall, BodyIrOpenValue,
+};
+pub use semantic_artifacts::{
+    ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
+};
+use semantic_facts::callable_param_needs_boundary_snapshot;
+pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;
+pub use semantic_facts::semantic_type_from_resolved;
 
 /// Capture reusable typechecking output for later compiler stages.
 ///

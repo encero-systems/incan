@@ -10,7 +10,9 @@ use crate::lang::types::numerics::{self, NumericFamily, NumericTypeId};
 
 /// The inclusive value domain of one sized integer identity.
 ///
-/// Pointer-sized identities use the bounds of the current host platform.
+/// Pointer-sized identities use the bounds of the current host platform. A pointer-sized integer is at most 64 bits
+/// wide on every target Rust supports, so its bounds always fit the 128-bit domain; a wider target would saturate to it
+/// instead of truncating.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegerBounds {
     /// A signed integer whose values lie between `minimum` and `maximum`, inclusive.
@@ -21,47 +23,47 @@ pub enum IntegerBounds {
 
 /// Return the canonical host-platform bounds for one integer numeric identity.
 #[must_use]
-pub const fn integer_bounds(kind: NumericTypeId) -> Option<IntegerBounds> {
+pub fn integer_bounds(kind: NumericTypeId) -> Option<IntegerBounds> {
     match kind {
         NumericTypeId::I8 => Some(IntegerBounds::Signed {
-            minimum: i8::MIN as i128,
-            maximum: i8::MAX as i128,
+            minimum: i128::from(i8::MIN),
+            maximum: i128::from(i8::MAX),
         }),
         NumericTypeId::I16 => Some(IntegerBounds::Signed {
-            minimum: i16::MIN as i128,
-            maximum: i16::MAX as i128,
+            minimum: i128::from(i16::MIN),
+            maximum: i128::from(i16::MAX),
         }),
         NumericTypeId::I32 => Some(IntegerBounds::Signed {
-            minimum: i32::MIN as i128,
-            maximum: i32::MAX as i128,
+            minimum: i128::from(i32::MIN),
+            maximum: i128::from(i32::MAX),
         }),
         NumericTypeId::I64 => Some(IntegerBounds::Signed {
-            minimum: i64::MIN as i128,
-            maximum: i64::MAX as i128,
+            minimum: i128::from(i64::MIN),
+            maximum: i128::from(i64::MAX),
         }),
         NumericTypeId::I128 => Some(IntegerBounds::Signed {
             minimum: i128::MIN,
             maximum: i128::MAX,
         }),
         NumericTypeId::ISize => Some(IntegerBounds::Signed {
-            minimum: isize::MIN as i128,
-            maximum: isize::MAX as i128,
+            minimum: i128::try_from(isize::MIN).unwrap_or(i128::MIN),
+            maximum: i128::try_from(isize::MAX).unwrap_or(i128::MAX),
         }),
         NumericTypeId::U8 => Some(IntegerBounds::Unsigned {
-            maximum: u8::MAX as u128,
+            maximum: u128::from(u8::MAX),
         }),
         NumericTypeId::U16 => Some(IntegerBounds::Unsigned {
-            maximum: u16::MAX as u128,
+            maximum: u128::from(u16::MAX),
         }),
         NumericTypeId::U32 => Some(IntegerBounds::Unsigned {
-            maximum: u32::MAX as u128,
+            maximum: u128::from(u32::MAX),
         }),
         NumericTypeId::U64 => Some(IntegerBounds::Unsigned {
-            maximum: u64::MAX as u128,
+            maximum: u128::from(u64::MAX),
         }),
         NumericTypeId::U128 => Some(IntegerBounds::Unsigned { maximum: u128::MAX }),
         NumericTypeId::USize => Some(IntegerBounds::Unsigned {
-            maximum: usize::MAX as u128,
+            maximum: u128::try_from(usize::MAX).unwrap_or(u128::MAX),
         }),
         NumericTypeId::F32 | NumericTypeId::F64 | NumericTypeId::Bool => None,
     }
@@ -284,7 +286,11 @@ pub fn format_decimal_value(coefficient: i128, literal_scale: u8) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        IntegerBounds, NumericTypeId, Ordering, canonical_decimal_value, common_lossless_integer_type,
+        compare_decimal_values, decimal_type_losslessly_widens_to, decimal_value_fits, format_decimal_value,
+        integer_bounds, numeric_type_losslessly_widens_to, parse_decimal_literal_body,
+    };
 
     /// Integer-bound lookup distinguishes signed, unsigned, and non-integer registry ids.
     #[test]
@@ -301,6 +307,14 @@ mod tests {
             Some(IntegerBounds::Unsigned { maximum: u128::MAX })
         );
         assert_eq!(integer_bounds(NumericTypeId::F64), None);
+    }
+
+    /// Pointer-sized identities keep the host's exact bounds, which a 64-bit host shares with `i64` and `u64`.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn pointer_sized_bounds_are_the_host_bounds() {
+        assert_eq!(integer_bounds(NumericTypeId::ISize), integer_bounds(NumericTypeId::I64));
+        assert_eq!(integer_bounds(NumericTypeId::USize), integer_bounds(NumericTypeId::U64));
     }
 
     /// Widening admits only value domains wholly representable by the target.

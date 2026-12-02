@@ -7,6 +7,8 @@ const SOLAR_MASS: float = 4.0 * PI * PI
 const DAYS_PER_YEAR: float = 365.24
 
 model Body:
+    """Represent a body's position, velocity, and mass in the simulation."""
+
     x: float
     y: float
     z: float
@@ -16,6 +18,7 @@ model Body:
     mass: float
 
 def advance(mut bodies: List[Body], dt: float, steps: int) -> None:
+    """Update velocities for pairwise gravity, then advance positions each step."""
     for _ in range(steps):
         # Update velocities
         for i in range(len(bodies)):
@@ -41,6 +44,7 @@ def advance(mut bodies: List[Body], dt: float, steps: int) -> None:
             body.z += dt * body.vz
 
 def energy(bodies: List[Body]) -> float:
+    """Sum the kinetic energy and each pair's gravitational potential energy."""
     mut e = 0.0
 
     for i in range(len(bodies)):
@@ -62,6 +66,7 @@ def energy(bodies: List[Body]) -> float:
     return e
 
 def offset_momentum(mut bodies: List[Body]) -> None:
+    """Set the Sun's velocity from the system momentum to balance the initial state."""
     mut px = 0.0
     mut py = 0.0
     mut pz = 0.0
@@ -76,6 +81,7 @@ def offset_momentum(mut bodies: List[Body]) -> None:
     bodies[0].vz = -pz / SOLAR_MASS
 
 def main() -> None:
+    """Advance the five-body solar system and print its final energy."""
     mut bodies = [
         # Sun
         Body(x=0.0, y=0.0, z=0.0, vx=0.0, vy=0.0, vz=0.0, mass=SOLAR_MASS),

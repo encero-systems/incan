@@ -1,18 +1,30 @@
 """Bound native descriptors and selected program handles for ordinary and standalone execution."""
 
 from rust::std::str import from_utf8
-from std.json import parse
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from json_fields import required_text
+from files import parse_json
+from pub::incan_platform.error_text import store_result
 
 const DESCRIPTOR_ROW: bytes = b"natun3\x00"
 const OLD_DESCRIPTOR_ROW: bytes = b"natuni\x00"
 const SELECTION_ROW: bytes = b"natsel\x00"
 pub const SELECTION_KEY: str = "incan.engine.selected-native-unit/2"
+# Where each field of a decoded native descriptor sits, in both of its versions: Crumb orders a record's fields by
+# identity, and the earlier version has no warnings.
+const DESCRIPTOR_BINARY_FIELD: int = 0
+const DESCRIPTOR_IDENTITY_FIELD: int = 1
+const DESCRIPTOR_KEY_FIELD: int = 2
+const DESCRIPTOR_PAYLOAD_FIELD: int = 3
+const DESCRIPTOR_WARNINGS_FIELD: int = 4
+# Where each field of a decoded native selection sits.
+const SELECTION_HANDLE_FIELD: int = 0
+const SELECTION_KEY_FIELD: int = 1
+const SELECTION_VIEW_FIELD: int = 2
 
 
 @derive(Eq)
@@ -53,6 +65,7 @@ pub model RestoredProgramSelection:
 
 
 def descriptor_description() -> Description:
+    """The current native descriptor: its binary, unit identity, retrieval key, payload and checked warnings."""
     return model_description(DESCRIPTOR_ROW, "incan.engine.native-unit/3", [
         ModelField(identity=b"binary", name="binary", storage="string"),
         ModelField(identity=b"ident_", name="identity", storage="string"),
@@ -76,23 +89,30 @@ pub def decode_program(key: str, data: bytes) -> Result[NativeUnit, str]:
     """Open a keyed descriptor or validate the predecessor's native-unit JSON schema."""
     if data[:4] == b"CRMB":
         if let Ok(fields) = decode_graph_row(data, DESCRIPTOR_ROW, descriptor_description(), 5):
-            if text(fields[2].value)? != key:
+            if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
                 return Err("native descriptor was stored under a different key")
             return Ok(NativeUnit(
-                binary=text(fields[0].value)?, identity=text(fields[1].value)?, payload=text(fields[3].value)?,
-                warnings=text(fields[4].value)?,
+                binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+                identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+                payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+                warnings=text(fields[DESCRIPTOR_WARNINGS_FIELD].value)?,
             ))
         fields = decode_graph_row(data, OLD_DESCRIPTOR_ROW, old_descriptor_description(), 4)?
-        if text(fields[2].value)? != key:
+        if text(fields[DESCRIPTOR_KEY_FIELD].value)? != key:
             return Err("native descriptor was stored under a different key")
-        return Ok(NativeUnit(binary=text(fields[0].value)?, identity=text(fields[1].value)?, payload=text(fields[3].value)?))
-    value = parse(str(from_utf8(data).map_err((error) => str(error))?)).map_err((error) => error.message())?
+        return Ok(NativeUnit(
+            binary=text(fields[DESCRIPTOR_BINARY_FIELD].value)?,
+            identity=text(fields[DESCRIPTOR_IDENTITY_FIELD].value)?,
+            payload=text(fields[DESCRIPTOR_PAYLOAD_FIELD].value)?,
+        ))
+    value = parse_json(str(from_utf8(data).map_err((error) => str(error))?))?
     if required_text(value, "schema")? != "incan.engine.native-unit/1":
         return Err("unsupported native unit descriptor")
     return Ok(NativeUnit(identity=required_text(value, "unit")?, payload=required_text(value, "payload")?, binary=required_text(value, "binary")?))
 
 
 def selection_description() -> Description:
+    """The typed native selection: a program handle bound to the selection key and its project view."""
     return model_description(SELECTION_ROW, "incan.engine.selected-native-unit/3", [
         ModelField(identity=b"handle", name="handle", storage="string"),
         ModelField(identity=b"key___", name="key", storage="string"),
@@ -116,9 +136,12 @@ pub def decode_selection(view: str, data: bytes) -> Result[str, str]:
     mut handle = ""
     if data[:4] == b"CRMB":
         fields = decode_graph_row(data, SELECTION_ROW, selection_description(), 3)?
-        if text(fields[1].value)? != SELECTION_KEY or text(fields[2].value)? != view:
+        if (
+            text(fields[SELECTION_KEY_FIELD].value)? != SELECTION_KEY
+            or text(fields[SELECTION_VIEW_FIELD].value)? != view
+        ):
             return Err("native selection was stored under a different key or view")
-        handle = text(fields[0].value)?
+        handle = text(fields[SELECTION_HANDLE_FIELD].value)?
     else:
         handle = str(from_utf8(data).map_err((error) => str(error))?)
     if program_view(handle)? != view:
@@ -128,7 +151,7 @@ pub def decode_selection(view: str, data: bytes) -> Result[str, str]:
 
 pub def selected_program_handle(selected: Borrowed[Snapshot]) -> Result[Option[str], str]:
     """Read the current native selection in this view and verify the handle's view binding."""
-    match get(selected, SELECTION_KEY).map_err((error) => error.message())?:
+    match store_result(get(selected, SELECTION_KEY))?:
         Some(pointer) => return Ok(Some(decode_selection(selected.view, pointer)?))
         None => return Ok(None)
 
@@ -136,8 +159,13 @@ pub def selected_program_handle(selected: Borrowed[Snapshot]) -> Result[Option[s
 pub def program_view(handle: str) -> Result[str, str]:
     """Decode only the bounded view locator of an opaque handle."""
     if len(handle) < 74 or not handle.startswith("program:") or handle[72:73] != ":":
-        return Err("invalid native program handle")
+        return Err(f"invalid native program handle {handle}")
     for character in handle[8:72]:
         if character not in "0123456789abcdef":
-            return Err("invalid native program identity")
+            return Err(f"invalid native program identity in handle {handle}")
     return Ok(handle[73:])
+
+
+pub def program_key(handle: str) -> str:
+    """The one record family that maps captured program inputs to a finalized native descriptor."""
+    return f"incan.engine.native-unit\t{handle}"

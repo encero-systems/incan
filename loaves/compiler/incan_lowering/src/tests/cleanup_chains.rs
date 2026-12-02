@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 
 use crate::frame::{Builder, cleanup_exit};
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -42,7 +43,7 @@ fn cleanup_builder() -> Builder {
 
 /// The drop a block ends in: its place's local and projection, its target and its unwind action.
 fn drop_of(builder: &Builder, block: i64) -> Option<(i64, Projection, i64, Unwind)> {
-    match &builder.blocks[block as usize].terminator.kind {
+    match &builder.blocks[table_position(block)].terminator.kind {
         TerminatorKind::Drop(place, target, action) => {
             Some((place.local, place.projection.clone(), *target, action.clone()))
         }
@@ -52,7 +53,7 @@ fn drop_of(builder: &Builder, block: i64) -> Option<(i64, Projection, i64, Unwin
 
 /// Growing owner states share tails while a partially moved tuple keeps reverse initialized-field order.
 #[test]
-fn cleanup_chains_share_predecessor_tails() {
+fn cleanup_chains_share_predecessor_tails() -> Result<(), String> {
     let span = source_span("cleanup_chains.incn", 1, 1);
     let mut builder = cleanup_builder();
     let mut final_root = -1;
@@ -69,14 +70,14 @@ fn cleanup_chains_share_predecessor_tails() {
     let mut current = final_root;
     for expected in (1..9).rev() {
         let Some((local, projection, target, action)) = drop_of(&builder, current) else {
-            panic!("block {current} does not drop owner {expected}");
+            return Err(format!("block {current} does not drop owner {expected}"));
         };
         assert_eq!(local, expected);
         assert!(projection == Projection::Whole);
         assert!(action == Unwind::Terminate);
         current = target;
     }
-    assert!(builder.blocks[current as usize].terminator.kind == TerminatorKind::UnwindResume);
+    assert!(builder.blocks[table_position(current)].terminator.kind == TerminatorKind::UnwindResume);
 
     builder.locals.push(Local {
         ty: PlanType::Tuple(vec![TupleElement::String, TupleElement::String, TupleElement::String]),
@@ -91,16 +92,17 @@ fn cleanup_chains_share_predecessor_tails() {
     assert_eq!(builder.blocks.len(), 11);
     assert_eq!(builder.cleanup_chains.len(), 10);
     let Some((local, projection, target, action)) = drop_of(&builder, partial_root) else {
-        panic!("the partial root does not drop the tuple");
+        return Err("the partial root does not drop the tuple".to_string());
     };
     assert_eq!(local, 9);
     assert!(projection == Projection::Field(2, PlanType::String));
     assert!(action == Unwind::Terminate);
     let Some((local, projection, target, action)) = drop_of(&builder, target) else {
-        panic!("the partial chain does not drop the tuple's first field");
+        return Err("the partial chain does not drop the tuple's first field".to_string());
     };
     assert_eq!(local, 9);
     assert!(projection == Projection::Field(0, PlanType::String));
     assert!(action == Unwind::Terminate);
     assert_eq!(target, final_root);
+    Ok(())
 }

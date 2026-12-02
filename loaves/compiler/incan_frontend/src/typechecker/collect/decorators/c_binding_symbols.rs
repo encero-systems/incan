@@ -1,6 +1,10 @@
 //! C binding resources, symbol data, bounds, buffer contracts and outcomes.
 
-use super::*;
+use super::{
+    CBindingBuffer, CBindingEnum, CBindingOutcome, CBindingParameter, CBindingType, COutputMode, CompileError, HashMap,
+    HashSet, RawCBindingOutcome, RawCBindingSymbolData, ResourceArgumentId, Span, SymbolArgumentId,
+    SymbolOutcomeArgumentId, TypeChecker, c_abi,
+};
 
 impl TypeChecker {
     /// Extract the native opaque spelling and release symbol from one resource declaration.

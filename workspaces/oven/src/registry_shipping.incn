@@ -9,6 +9,7 @@ from registry_units import RegistryUnit
 from intake import read_manifest_snapshot
 from loaf_identity import crate_name
 from manifest_intent import intent_from_snapshot
+from error_text import intake_result, toml_result
 
 
 pub def shipped_entries(units: list[RegistryUnit], checkout: Path) -> Result[set[str], str]:
@@ -105,11 +106,12 @@ def declared_crates(checkout: Path) -> Result[set[str], str]:
 
 def manifest_crates(project: Path) -> Result[list[str], str]:
     """The registry crates one admitted project intent declares; a workspace-only manifest declares none."""
-    snapshot = read_manifest_snapshot(project).map_err((error) => error.message())?
-    root = snapshot.parsed.as_table().map_err((error) => error.message())?
+    snapshot = intake_result(read_manifest_snapshot(project))?
+    root = toml_result(snapshot.parsed.as_table())?
     if "project" not in root:
         return Ok([])
     intent = match intent_from_snapshot(snapshot):
+        # A manifest intake refuses, such as a refusal fixture's in the checkout, is no admitted project to prune by.
         Err(_) => return Ok([])
         Ok(admitted) => admitted
 

@@ -5,9 +5,9 @@ The workload models a wide-table column index: keys are stable `field_00000000`-
 congruential sequence, and every lookup path contributes to a checksum so optimized builds cannot drop the work.
 """
 
-from std.collections import OrdinalMap, OrdinalMapError
+from std.collections import OrdinalMap
 from std.datetime import Instant
-from std.environ import args
+from std.environ import EnvironError, args
 
 
 def zero_padded(value: int, width: int) -> str:
@@ -40,10 +40,12 @@ def main() -> Result[None, str]:
     2. Construct the map from deterministic keys.
     3. Time safe, required, unchecked, and batch lookup paths.
     """
-    # 1. The runner validates and normalizes both counts before invoking Incan.
-    arguments = args().map_err((error) => error.message())?
+    # 1. Validate direct invocations before allocating the corpus.
+    arguments = environ_result(args())?
     key_count = requested_count(arguments, 1, 100_000)
     probe_count = requested_count(arguments, 2, 1_000_000)
+    if key_count <= 0 or probe_count <= 0:
+        return Err(f"OrdinalMap benchmark needs positive counts, got {key_count} keys and {probe_count} probes")
 
     # 2. Every lookup uses the same deterministic key corpus.
     keys = make_keys(key_count)
@@ -53,10 +55,8 @@ def main() -> Result[None, str]:
     build_nanoseconds = build_started.elapsed().total_nanoseconds()
 
     # 3. Report every lookup path against the constructed map.
-    match map_result:
-        Ok(columns) => run_lookup(columns, keys, key_count, probe_count, build_nanoseconds)
-        Err(err) => println(err.message())
-    return Ok(None)
+    columns = map_result.map_err((error) => f"OrdinalMap construction for {key_count} keys: {error.message()}")?
+    return run_lookup(columns, keys, key_count, probe_count, build_nanoseconds)
 
 
 def requested_count(arguments: list[str], index: int, default: int) -> int:
@@ -72,8 +72,8 @@ def run_lookup(
     key_count: int,
     probe_count: int,
     build_nanoseconds: int,
-) -> None:
-    """Time lookup variants over the same probe sequence and report checksum-preserving durations."""
+) -> Result[None, str]:
+    """Time lookup variants over the same probes and report durations only for a complete workload."""
     probe_indexes = make_probe_indexes(key_count, probe_count)
 
     get_started = Instant.now()
@@ -81,7 +81,7 @@ def run_lookup(
     for index in probe_indexes:
         match columns.get(keys[index]):
             Some(value) => get_checksum += value
-            None => println("missing key")
+            None => return Err(f"OrdinalMap get did not find {keys[index]}")
     get_nanoseconds = get_started.elapsed().total_nanoseconds()
 
     require_started = Instant.now()
@@ -89,7 +89,7 @@ def run_lookup(
     for index in probe_indexes:
         match columns.require(keys[index]):
             Ok(value) => require_checksum += value
-            Err(err) => println(err.message())
+            Err(error) => return Err(f"OrdinalMap require for {keys[index]}: {error.message()}")
     require_nanoseconds = require_started.elapsed().total_nanoseconds()
 
     unchecked_started = Instant.now()
@@ -103,31 +103,31 @@ def run_lookup(
         probe_keys.append(keys[index])
 
     batch_started = Instant.now()
-    batch_values = columns.require_many(probe_keys)
+    batch_result = columns.require_many(probe_keys)
     batch_require_nanoseconds = batch_started.elapsed().total_nanoseconds()
+    batch_values = batch_result.map_err((error) => f"OrdinalMap require_many: {error.message()}")?
 
     batch_unchecked_started = Instant.now()
     batch_unchecked_values = columns.get_many_unchecked(probe_keys)
     batch_unchecked_nanoseconds = batch_unchecked_started.elapsed().total_nanoseconds()
 
-    match batch_values:
-        Ok(values) => print_results(
-            columns,
-            get_checksum,
-            require_checksum,
-            unchecked_checksum,
-            sum(values),
-            sum(batch_unchecked_values),
-            key_count,
-            probe_count,
-            build_nanoseconds,
-            get_nanoseconds,
-            require_nanoseconds,
-            unchecked_nanoseconds,
-            batch_require_nanoseconds,
-            batch_unchecked_nanoseconds,
-        )
-        Err(err) => println(err.message())
+    print_results(
+        columns,
+        get_checksum,
+        require_checksum,
+        unchecked_checksum,
+        sum(batch_values),
+        sum(batch_unchecked_values),
+        key_count,
+        probe_count,
+        build_nanoseconds,
+        get_nanoseconds,
+        require_nanoseconds,
+        unchecked_nanoseconds,
+        batch_require_nanoseconds,
+        batch_unchecked_nanoseconds,
+    )
+    return Ok(None)
 
 
 def print_results(
@@ -163,3 +163,10 @@ def print_results(
     println(f"batch_unchecked_nanoseconds={batch_unchecked_nanoseconds}")
     println(f"storage_bytes={columns.storage_bytes()}")
     println(f"serialized_size={columns.serialized_size()}")
+
+
+def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

@@ -7,7 +7,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue, parse
 from bakery import bakery, claim
-from files import make_directory, read
+from files import json_text, make_directory, parse_json, read
 from home import home
 from driver_command import driver_command
 from toolchain import Toolchain
@@ -16,11 +16,16 @@ from graph_queries import relationship_keys, text
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
 from frozen_inputs import observation as frozen_observation
+from error_text import json_result
+from json_fields import array_value
 
 
 # The prepared form of a published graph's relationships; a change to its files or keys selects new entries.
 const RELATIONSHIP_DOMAIN: str = "incan.codegraph.relationships/1"
 const HEX_DIGITS: FrozenList[str] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+# Where the record range sits in a relationship index row `MARK\tOFFSET\tLENGTH`.
+const OFFSET_COLUMN: int = 1
+const LENGTH_COLUMN: int = 2
 
 
 @derive(Eq)
@@ -204,8 +209,8 @@ pub def parse_origins(answer: str) -> Result[Dict[str, list[str]], str]:
         graph = text(document, "graph")
         mut records: list[str] = []
         listed = document.get("origins").unwrap_or(JsonValue.array([]))
-        for record in listed.expect_array().map_err((error) => error.message())?:
-            records.append(record.to_json().map_err((error) => error.message())?)
+        for record in array_value(listed)?:
+            records.append(json_text(record)?)
         origins[graph] = records
     return Ok(origins)
 
@@ -226,9 +231,8 @@ pub def read_origins_of(units: list[GraphUnit], toolchain: Toolchain) -> Result[
 
 pub def output_text(content: bytes) -> Result[str, str]:
     """Graph query output is a UTF-8 protocol; invalid bytes refuse instead of silently replacing characters."""
-    match RustString.from_utf8(content):
-        Ok(value) => return Ok(str(value))
-        Err(_) => return Err("graph reader returned non-UTF-8 output")
+    value = RustString.from_utf8(content).map_err((error) => f"graph reader returned non-UTF-8 output: {error}")?
+    return Ok(str(value))
 
 
 pub def tree_inputs(root: Path) -> Result[list[str], str]:
@@ -356,7 +360,7 @@ pub def write_relationships(location: Path, document: str) -> Result[None, str]:
     for line in document.split("\n"):
         if line == "":
             continue
-        record = parse(line).map_err((error) => error.message())?
+        record = parse_json(line)?
         if text(record, "record") == "header":
             continue
         length = len(line.encode("utf-8"))
@@ -397,7 +401,7 @@ pub def relationship_candidates(location: Path, keys: list[str]) -> Result[list[
             fields = row.split("\t")
             if len(fields) != 3:
                 return Err(f"malformed relationship index row in {location.0}")
-            ranges[whole(fields[1])?] = whole(fields[2])?
+            ranges[whole(fields[OFFSET_COLUMN])?] = whole(fields[LENGTH_COLUMN])?
     # 2. Only the selected ranges are read, in the order the graph recorded them.
     mut lines: list[str] = []
     if len(ranges) == 0:
@@ -414,15 +418,16 @@ pub def relationship_candidates(location: Path, keys: list[str]) -> Result[list[
             Ok(_) => pass
             Err(error) => return Err(str(error))
         position = offset + length
-        match RustString.from_utf8(buffer):
-            Ok(value) => lines.append(str(value))
-            Err(_) => return Err("prepared relationship is not UTF-8")
+        value = RustString
+            .from_utf8(buffer)
+            .map_err((error) => f"prepared relationship at {offset} in {location.0}.records is not UTF-8: {error}")?
+        lines.append(str(value))
     return Ok(lines)
 
 
 def whole(value: str) -> Result[int, str]:
     """Require a whole number in a private index row."""
-    return parse(value).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return json_result(parse_json(value)?.expect_int())
 
 
 def filler(count: int) -> bytes:

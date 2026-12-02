@@ -16,11 +16,12 @@ from std.primitives.crumb.values import IntegerValue, Value
 from std.primitives.text import encode_utf8
 from std.primitives.views import MappedFile, MappedView
 from bench_data import descriptions, fields, json_rows, row_value, rows, text_rows, value_sum
+from error_text import binary_result, column_result, comic_text_result, crumb_result, json_result
 
 
 pub def budget() -> Result[Budget, str]:
     """A declared cumulative-work allowance, independent of the sampler's physical-memory ceiling."""
-    return Budget.create(bytes=8_589_934_592, elements=1_000_000_000, depth=64).map_err((e) => e.message())
+    return crumb_result(Budget.create(bytes=8_589_934_592, elements=1_000_000_000, depth=64))
 
 
 pub def report(stage: str, elapsed: float, count: int, size: int, checksum: int) -> None:
@@ -67,15 +68,15 @@ pub def binary(codec: str, workload: str, count: int, sealed: bool, choice: str)
     input = rows(workload, count)
     report("materialize", started.elapsed().as_secs_f64(), count, 0, 0)
     mut setup = budget()?
-    registry = KindRegistry.create([], setup).map_err((e) => e.message())?
+    registry = crumb_result(KindRegistry.create([], setup))?
     selected = choices(workload, count, choice)?
     mut write_budget = budget()?
     encoded_at = Instant.now()
     mut data: bytes = b""
     if codec == "row":
-        data = write_rows(declared, input, registry, sealed, write_budget).map_err((e) => e.message())?
+        data = crumb_result(write_rows(declared, input, registry, sealed, write_budget))?
     else:
-        data = write_columns(declared, input, registry, sealed, selected, write_budget).map_err((e) => e.message())?
+        data = crumb_result(write_columns(declared, input, registry, sealed, selected, write_budget))?
     size = len(data)
     report("encode", encoded_at.elapsed().as_secs_f64(), count, size, 0)
     backed_at = Instant.now()
@@ -85,25 +86,25 @@ pub def binary(codec: str, workload: str, count: int, sealed: bool, choice: str)
     admitted_at = Instant.now()
     mut checksum = 0
     if codec == "row":
-        decoded = read_rows(view, [], registry, sealed, read_budget).map_err((e) => e.message())?
+        decoded = binary_result(read_rows(view, [], registry, sealed, read_budget))?
         report("admit", admitted_at.elapsed().as_secs_f64(), count, size, 0)
         if decoded.len() != count or decoded.is_sealed() != sealed:
             return Err("row admission changed count or seal")
         mut scan_budget = budget()?
         scanned_at = Instant.now()
         for index in range(count):
-            record = decoded.read_record(index, scan_budget).map_err((e) => e.message())?
+            record = binary_result(decoded.read_record(index, scan_budget))?
             checksum += value_sum(record.value)?
         report("decode_scan_checksum", scanned_at.elapsed().as_secs_f64(), count, size, checksum)
     else:
-        decoded = read_columns(view, [], registry, sealed, read_budget).map_err((e) => e.message())?
+        decoded = column_result(read_columns(view, [], registry, sealed, read_budget))?
         report("admit", admitted_at.elapsed().as_secs_f64(), count, size, 0)
         if decoded.len() != count or decoded.is_sealed() != sealed:
             return Err("column admission changed count or seal")
         mut scan_budget = budget()?
         scanned_at = Instant.now()
         for index in range(count):
-            record = decoded.read_record(index, scan_budget).map_err((e) => e.message())?
+            record = column_result(decoded.read_record(index, scan_budget))?
             checksum += value_sum(record.value)?
         report("decode_scan_checksum", scanned_at.elapsed().as_secs_f64(), count, size, checksum)
     return Ok(checksum)
@@ -136,15 +137,15 @@ pub def text(workload: str, count: int) -> Result[int, str]:
     document = text_rows(workload, count)?
     report("materialize", started.elapsed().as_secs_f64(), count, 0, 0)
     mut setup = budget()?
-    context = TextContext.create([], [], setup).map_err((e) => e.message())?
+    context = crumb_result(TextContext.create([], [], setup))?
     mut write_budget = budget()?
     encoded_at = Instant.now()
-    data = print_comic(document, context, write_budget).map_err((e) => e.message())?
+    data = comic_text_result(print_comic(document, context, write_budget))?
     size = len(data)
     report("encode", encoded_at.elapsed().as_secs_f64(), count, size, 0)
     mut read_budget = budget()?
     decoded_at = Instant.now()
-    decoded = read_comic(data, context, read_budget).map_err((e) => e.message())?
+    decoded = comic_text_result(read_comic(data, context, read_budget))?
     report("decode_materialize", decoded_at.elapsed().as_secs_f64(), count, size, 0)
     if len(decoded.values) != count:
         return Err("text record count changed")
@@ -159,14 +160,14 @@ pub def text(workload: str, count: int) -> Result[int, str]:
 pub def json_sum(value: JsonValue) -> Result[int, str]:
     """Use public JSON accessors; their copying cost is part of the measured baseline scan."""
     if value.is_int():
-        return value.expect_int().map_err((e) => e.message())
+        return json_result(value.expect_int())
     if value.is_str():
-        return Ok(len(value.expect_str().map_err((e) => e.message())?))
+        return Ok(len(json_result(value.expect_str())?))
     if value.is_null():
         return Ok(0)
     mut result = 0
     if value.is_array():
-        for child in value.expect_array().map_err((e) => e.message())?:
+        for child in json_result(value.expect_array())?:
             result += json_sum(child)?
         return Ok(result)
     if value.is_object():
@@ -182,10 +183,10 @@ pub def json(workload: str, count: int) -> Result[int, str]:
     input = json_rows(workload, count)?
     report("materialize", started.elapsed().as_secs_f64(), count, 0, 0)
     encoded_at = Instant.now()
-    data = input.to_json().map_err((e) => e.message())?
+    data = json_result(input.to_json())?
     report("encode", encoded_at.elapsed().as_secs_f64(), count, len(data), 0)
     decoded_at = Instant.now()
-    decoded = JsonValue.parse(data).map_err((e) => e.message())?
+    decoded = json_result(JsonValue.parse(data))?
     report("decode_materialize", decoded_at.elapsed().as_secs_f64(), count, len(data), 0)
     if decoded.len() != count:
         return Err("JSON record count changed")

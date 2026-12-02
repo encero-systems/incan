@@ -5,11 +5,19 @@ from crate.datetime.civil.naive._calendar import _DAYS_PER_WEEK, _MONTHS_PER_YEA
 
 
 pub model _ParsedNumber:
+    """A parsed integer, or a directive's index for `_read_directive`, and the input index just past it."""
+
     pub value: int
     pub next: int
 
 
 pub def _read_directive(format: str, start: int) -> Result[_ParsedNumber, DateTimeError]:
+    """
+    Locate the directive character after the `%` at `start`, skipping one `-`, `_`, `0` or `:` modifier.
+
+    The result's `value` is the directive's index and `next` the index after it. A format that ends before the
+    directive is refused.
+    """
     mut index = start + 1
     if index >= len(format):
         return Err(DateTimeError(detail="unexpected end of strftime format"))
@@ -22,6 +30,7 @@ pub def _read_directive(format: str, start: int) -> Result[_ParsedNumber, DateTi
 
 
 pub def _expand_format_aliases(format: str) -> Result[str, DateTimeError]:
+    """Replace the `%F`, `%D`, `%x`, `%R`, `%T`, `%X`, `%r` and `%c` aliases with their parts; they take no modifier."""
     mut out = ""
     mut index = 0
     while index < len(format):
@@ -98,6 +107,7 @@ pub def _parse_clock_number(value: str, start: int, directive: str) -> Result[_P
 
 
 pub def _parse_number(value: str, start: int, min_digits: int, max_digits: int) -> Result[_ParsedNumber, DateTimeError]:
+    """Read up to `max_digits` unsigned digits at `start`; refuses fewer than `min_digits`."""
     mut index = start
     mut digits = 0
     while index < len(value) and digits < max_digits and _is_digit(value[index:index + 1]):
@@ -109,6 +119,7 @@ pub def _parse_number(value: str, start: int, min_digits: int, max_digits: int) 
 
 
 pub def _parse_fixed_digits(value: str, start: int, digits: int, detail: str) -> Result[int, DateTimeError]:
+    """Read exactly `digits` digits at `start` as an integer; an absent or non-digit character fails with `detail`."""
     mut index = start
     while index < start + digits:
         if not _is_digit(value[index:index + 1]):
@@ -118,6 +129,7 @@ pub def _parse_fixed_digits(value: str, start: int, digits: int, detail: str) ->
 
 
 def _parse_day_number(value: str, start: int) -> Result[_ParsedNumber, DateTimeError]:
+    """Read a one- or two-digit day, skipping one leading space as `%e` renders it."""
     mut index = start
     if value[index:index + 1] == " ":
         index += 1
@@ -125,6 +137,7 @@ def _parse_day_number(value: str, start: int) -> Result[_ParsedNumber, DateTimeE
 
 
 def _parse_fractional_number(value: str, start: int) -> Result[_ParsedNumber, DateTimeError]:
+    """Read 1 to 9 fraction digits scaled to nanoseconds; refuses a tenth digit."""
     number = _parse_number(value, start, 1, 9)?
     if number.next < len(value) and _is_digit(value[number.next:number.next + 1]):
         return Err(DateTimeError(detail="fractional seconds must have at most 9 digits"))
@@ -137,6 +150,7 @@ def _parse_fractional_number(value: str, start: int) -> Result[_ParsedNumber, Da
 
 
 def _parse_month_name(value: str, start: int, long: bool) -> Result[_ParsedNumber, DateTimeError]:
+    """Match an English month name, full when `long` and abbreviated otherwise, ignoring case; returns `1..12`."""
     mut month = 1
     while month <= _MONTHS_PER_YEAR:
         mut name = _month_short(month)
@@ -149,6 +163,7 @@ def _parse_month_name(value: str, start: int, long: bool) -> Result[_ParsedNumbe
 
 
 def _parse_weekday_name(value: str, start: int, long: bool) -> Result[_ParsedNumber, DateTimeError]:
+    """Match an English weekday name, full when `long` and abbreviated otherwise, ignoring case; Monday is 1."""
     mut weekday = 1
     while weekday <= _DAYS_PER_WEEK:
         mut name = _weekday_short(weekday)
@@ -161,6 +176,7 @@ def _parse_weekday_name(value: str, start: int, long: bool) -> Result[_ParsedNum
 
 
 pub def _format_padded(value: int, width: int, padding: str) -> str:
+    """Pad `value` to `width`: no padding for `-`, spaces for `_`, and zeros for any other flag."""
     mut out = str(value)
     if padding == "-":
         return out
@@ -173,12 +189,14 @@ pub def _format_padded(value: int, width: int, padding: str) -> str:
 
 
 def _is_digit(value: str) -> bool:
+    """Decide whether `value` is exactly one ASCII digit; an empty slice past the input end is not."""
     match value:
         "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" => return true
         _ => return false
 
 
 pub def _is_date_directive(directive: str) -> bool:
+    """Decide whether `directive` reads or writes a date field, including weekday, week and ISO-year fields."""
     match directive:
         "Y" | "y" | "m" | "d" | "e" | "j" | "a" | "A" | "b" | "h" | "B" | "w" | "u" | "U" | "W" | "V" | "G" | "g" =>
             return true
@@ -186,24 +204,28 @@ pub def _is_date_directive(directive: str) -> bool:
 
 
 pub def _is_time_directive(directive: str) -> bool:
+    """Decide whether `directive` reads or writes a clock field: hour, minute, second, fraction or AM/PM."""
     match directive:
         "H" | "I" | "M" | "S" | "f" | "p" | "P" => return true
         _ => return false
 
 
 pub def _is_timezone_directive(directive: str) -> bool:
+    """Decide whether `directive` is `z` (fixed offset) or `Z` (named timezone, always refused)."""
     match directive:
         "z" | "Z" => return true
         _ => return false
 
 
 def _is_compound_format_alias(directive: str) -> bool:
+    """Decide whether `directive` is one of the aliases `_expand_format_aliases` replaces with several directives."""
     match directive:
         "F" | "D" | "R" | "T" | "c" | "x" | "X" | "r" => return true
         _ => return false
 
 
 pub def _hour_12(hour: int) -> int:
+    """Map a 24-hour `hour` to the 12-hour clock, where midnight and noon are 12."""
     value = hour % 12
     if value == 0:
         return 12
@@ -211,18 +233,21 @@ pub def _hour_12(hour: int) -> int:
 
 
 pub def _period_upper(hour: int) -> str:
+    """Return `AM` for hours before 12 and `PM` from noon on."""
     if hour < 12:
         return "AM"
     return "PM"
 
 
 pub def _period_lower(hour: int) -> str:
+    """Return `am` for hours before 12 and `pm` from noon on."""
     if hour < 12:
         return "am"
     return "pm"
 
 
 pub def _month_short(month: int) -> str:
+    """Return the three-letter English name of `month` in `1..12`; any other value yields `Dec`."""
     match month:
         1 => return "Jan"
         2 => return "Feb"
@@ -239,6 +264,7 @@ pub def _month_short(month: int) -> str:
 
 
 pub def _month_long(month: int) -> str:
+    """Return the full English name of `month` in `1..12`; any other value yields `December`."""
     match month:
         1 => return "January"
         2 => return "February"
@@ -255,6 +281,7 @@ pub def _month_long(month: int) -> str:
 
 
 pub def _weekday_short(weekday: int) -> str:
+    """Return the three-letter English name of an ISO weekday, Monday as 1; any value outside `1..6` yields `Sun`."""
     match weekday:
         1 => return "Mon"
         2 => return "Tue"
@@ -266,6 +293,7 @@ pub def _weekday_short(weekday: int) -> str:
 
 
 pub def _weekday_long(weekday: int) -> str:
+    """Return the full English name of an ISO weekday, Monday as 1; any value outside `1..6` yields `Sunday`."""
     match weekday:
         1 => return "Monday"
         2 => return "Tuesday"
@@ -277,12 +305,14 @@ pub def _weekday_long(weekday: int) -> str:
 
 
 pub def _pad2(value: int) -> str:
+    """Zero-pad a non-negative `value` to two digits; wider values print in full."""
     if value < 10:
         return "0" + str(value)
     return str(value)
 
 
 pub def _pad4(value: int) -> str:
+    """Zero-pad a non-negative `value` to four digits; wider values print in full."""
     if value < 10:
         return "000" + str(value)
     if value < 100:
@@ -293,6 +323,7 @@ pub def _pad4(value: int) -> str:
 
 
 pub def _pad9(value: int) -> str:
+    """Zero-pad a nanosecond count to the nine digits of a fractional second."""
     mut out = str(value)
     while len(out) < 9:
         out = "0" + out
@@ -300,6 +331,7 @@ pub def _pad9(value: int) -> str:
 
 
 pub def _parse_fractional_nanos(value: str) -> Result[int, DateTimeError]:
+    """Scale the whole of `value`, 1 to 9 digits after a decimal point, to nanoseconds; refuses other text."""
     if len(value) < 1 or len(value) > 9:
         return Err(DateTimeError(detail="fractional seconds must have 1 to 9 digits"))
     mut out = 0

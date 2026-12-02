@@ -4,6 +4,7 @@ booleans and numbers are never coerced into one another or into text.
 """
 
 from std.json import JsonValue
+from error_text import json_result
 
 
 pub def field(value: JsonValue, name: str, path: list[str]) -> Result[JsonValue, list[str]]:
@@ -48,19 +49,29 @@ pub def boolean(value: JsonValue, path: list[str]) -> Result[bool, list[str]]:
 
 pub def required_text(value: JsonValue, key: str) -> Result[str, str]:
     """The string at `key` of an object; a failure is the JSON library's message."""
-    return value.require(key).map_err((error) => error.message())?.expect_str().map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
 
 
 pub def required_items(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
     """The array at `key` of an object; a failure is the JSON library's message."""
-    return value.require(key).map_err((error) => error.message())?.expect_array().map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_array()))
+
+
+pub def required_int(value: JsonValue, key: str) -> Result[int, str]:
+    """The integer at `key` of an object; a failure is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_int()))
+
+
+pub def required_flag(value: JsonValue, key: str) -> Result[bool, str]:
+    """The boolean at `key` of an object; a failure is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_bool()))
 
 
 pub def string_value(value: JsonValue) -> Result[str, str]:
     """A JSON string; a failure is the JSON library's message."""
-    return value.expect_str().map_err((error) => error.message())
+    return json_result(value.expect_str())
 
 
 pub def array_value(value: JsonValue) -> Result[list[JsonValue], str]:
     """A JSON array; a failure is the JSON library's message."""
-    return value.expect_array().map_err((error) => error.message())
+    return json_result(value.expect_array())

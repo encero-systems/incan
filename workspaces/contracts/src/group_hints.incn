@@ -21,7 +21,8 @@ pub def hint_path(root: Path, family: str) -> Option[Path]:
         Ok(value) => toolchain_home = value
     if not toolchain_home.startswith("/"):
         return None
-    # 2. The corpus's canonical path scopes the file name, so another corpus never reads these hints.
+    # 2. The corpus's canonical path scopes the file name, so another corpus never reads these hints. A corpus
+    # without a canonical path has none, which only costs the scheduling advice.
     match root.resolve():
         Err(_) => return None
         Ok(canonical) =>

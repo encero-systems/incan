@@ -76,7 +76,10 @@ pub fn integer(item: i64) -> Value {
 pub fn number(value: &Value) -> Result<i64, String> {
     match value {
         // The field contract admits only i64 values; the reference keeps the low 64 bits.
-        Value::Integer(IntegerValue::Signed(item)) => Ok(*item as i64),
+        Value::Integer(IntegerValue::Signed(item)) => {
+            let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = item.to_le_bytes();
+            Ok(i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]))
+        }
         _ => Err("expected signed compiler graph integer".into()),
     }
 }

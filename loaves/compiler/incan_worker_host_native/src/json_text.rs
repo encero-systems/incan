@@ -17,6 +17,7 @@ pub(crate) enum Field {
 fn quoted(text: &str) -> String {
     match serde_json::to_string(text) {
         Ok(quoted) => quoted,
+        // Serializing a string cannot fail: JSON escapes every character, so this arm is never taken.
         Err(_) => "\"\"".to_owned(),
     }
 }

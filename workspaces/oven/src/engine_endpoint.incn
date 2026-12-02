@@ -22,6 +22,11 @@ const STARTUP_POLLS: int = 2500
 pub const HANDSHAKE_SECONDS: u64 = 5
 # Each running engine's identity record: `identity-` and its endpoint's short name.
 const IDENTITY_RECORD: str = "identity-"
+# The line of an identity record that holds each field, in the order `record_identity` writes them.
+const STORE_ID_LINE: int = 0
+const PROFILE_LINE: int = 1
+const SERVICE_GENERATION_LINE: int = 2
+const COMPILER_GENERATION_LINE: int = 3
 # A stopping engine first finishes the request it is serving; a stop waits as long as an engine may stay idle.
 const STOP_SECONDS: int = 600
 
@@ -100,6 +105,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
     held = Path(selected.startup_lock).lock_exclusive().map_err((error) => transport(error.message()))?
     match dial(selected.socket):
         Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+        # No engine answers there yet: the steps below reach the one that holds the lock or start one.
         Err(_) => pass
     # The service holds this lock for its entire lifetime, including its final drain.
     if not service_available(selected.lock)?:
@@ -109,6 +115,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
             if recorded != selected.socket:
                 match dial(recorded):
                     Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+                    # Its recorded socket does not answer either, which the refusal below states.
                     Err(_) => pass
         return Err(
             Refusal(kind=RefusalKind.Identity, detail="this generation's engine holds its lock but answers no socket; drain it first"),
@@ -126,6 +133,7 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
     for _poll in range(STARTUP_POLLS):
         match dial(selected.socket):
             Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
+            # The engine is still starting; the poll ends when it exits or the startup bound passes.
             Err(_) => pass
         if not running(child).map_err(transport)?:
             return Err(transport("engine exited before Welcome"))
@@ -283,10 +291,10 @@ def recorded_identity(root: Path, record: Path) -> Result[Identity, Refusal]:
         return Err(Refusal(kind=RefusalKind.Schema, detail=f"engine identity record {record.0} is malformed"))
     return Ok(
         Identity(
-            store_id=fields[0],
-            profile=fields[1],
-            service_generation=fields[2],
-            compiler_generation=fields[3],
+            store_id=fields[STORE_ID_LINE],
+            profile=fields[PROFILE_LINE],
+            service_generation=fields[SERVICE_GENERATION_LINE],
+            compiler_generation=fields[COMPILER_GENERATION_LINE],
             uid=owner_uid(root)?,
         ),
     )

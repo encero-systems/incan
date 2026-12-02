@@ -1,6 +1,10 @@
 //! Const calls, newtype constants, model constructors and literals.
 
-use super::*;
+use super::{
+    CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral, Literal, PartialPresetRef,
+    PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors, frozen_bytes_ty,
+    frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
+};
 
 impl TypeChecker {
     /// Validate a const model, partial constructor or expected numeric newtype call without explicit type arguments.

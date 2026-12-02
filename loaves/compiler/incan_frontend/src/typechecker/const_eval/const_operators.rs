@@ -1,6 +1,11 @@
 //! Const unary, binary, numeric, bitwise, comparison and logical operators, collections, indexing and slicing.
 
-use super::*;
+use super::{
+    BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy, ResolvedType,
+    SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, const_int, const_str, errors, frozen_str_ty,
+    is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
+    pow_exponent_kind_from_ast, result_numeric_type, strings,
+};
 
 impl TypeChecker {
     /// Convert a negative integer literal by its exact signed magnitude before ordinary unary constant evaluation.

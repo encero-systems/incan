@@ -18,8 +18,9 @@ from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest
+from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 
-pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.10"
+pub const TOOLCHAIN_VERSION: str = "0.6.0-dev.11"
 pub const TOOLCHAIN_DIRECTORY: str = "toolchains/" + TOOLCHAIN_VERSION
 pub const FAMILIES: FrozenList[str] = [
     "behavior",
@@ -44,6 +45,22 @@ pub const STANDARD_PACKAGES: FrozenList[str] = [
     "vocab",
     "interop",
 ]
+# Where each operand of the internal reference worker sits, in the order `reference_worker_arguments` passes them.
+pub const REFERENCE_SOURCE_ARGUMENT: int = 0
+pub const REFERENCE_OUTPUT_ARGUMENT: int = 1
+pub const REFERENCE_SEED_HOME_ARGUMENT: int = 2
+pub const REFERENCE_SEED_LSP_ARGUMENT: int = 3
+pub const REFERENCE_JOBS_ARGUMENT: int = 4
+pub const REFERENCE_TIMEOUT_ARGUMENT: int = 5
+pub const REFERENCE_CACHE_ARGUMENT: int = 6
+# Where each word sits in the runner's final line `total: N passed, N failed, N pending` once its commas are removed.
+const TOTAL_LABEL_WORD: int = 0
+const PASSED_COUNT_WORD: int = 1
+const PASSED_LABEL_WORD: int = 2
+const FAILED_COUNT_WORD: int = 3
+const FAILED_LABEL_WORD: int = 4
+const PENDING_COUNT_WORD: int = 5
+const PENDING_LABEL_WORD: int = 6
 
 
 pub model ReleaseOptions:
@@ -221,7 +238,7 @@ def open_release_trace_state(
     executable: str,
 ) -> Result[Rc[RefCell[ReleaseTraceState]], str]:
     """Open one unique invocation stream and return its private shared state."""
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(directory)?
     epoch = epoch_nanoseconds()?
     process = int(id())
     path = directory.joinpath(f"{process}-{epoch}.jsonl")
@@ -235,9 +252,7 @@ def open_release_trace_state(
             "main",
         ), "time_ns": JsonValue.int(0)},
     )
-    path
-        .write_text(process_record.to_json().map_err((error) => error.message())? + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(path, json_result(process_record.to_json())? + "\n")?
     return Ok(
         Rc.new(
             RefCell.new(ReleaseTraceState(path=path, started=Instant.now(), process=process, inherited_parent=parent)),
@@ -281,13 +296,13 @@ def trace_write_end(
 
 def trace_write(state: BorrowedMut[ReleaseTraceState], value: JsonValue) -> Result[None, str]:
     """Append one invocation record with this process's shared monotonic clock."""
-    mut record = value.expect_object().map_err((error) => error.message())?
+    mut record = json_result(value.expect_object())?
     record["pid"] = JsonValue.int(state.process)
     record["thread"] = JsonValue.string("main")
     record["time_ns"] = JsonValue.int(int(state.started.elapsed().as_nanos()))
-    mut text = state.path.read_text("utf-8", "strict").map_err((error) => error.message())?
-    text += JsonValue.object(record).to_json().map_err((error) => error.message())? + "\n"
-    return state.path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    mut text = read(state.path)?
+    text += json_result(JsonValue.object(record).to_json())? + "\n"
+    return write(state.path, text)
 
 
 pub model Step:
@@ -458,8 +473,8 @@ pub def parse_verification_options(arguments: list[str]) -> Result[VerificationO
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
     """Require a complete eight-family census and every committed baseline key to remain `PASS`."""
-    valid = Regex("^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$").map_err(
-        (error) => error.message(),
+    valid = compile_pattern(
+        "^(behavior|check|library|interop|testing|project|format|graph)/[a-z_][a-z0-9_]*/[a-z_][a-z0-9_]*$",
     )?
     baseline_keys = parse_baseline_keys(baseline, valid)?
     results, families, counts, totals = parse_results(log, valid)?
@@ -558,7 +573,7 @@ pub def seed_toolchain_directory(seed_home: Path) -> Result[str, str]:
     A seed of the previous dev line builds the next one, so the two names differ exactly when the line's version moved.
     """
     toolchains = seed_home.joinpath("toolchains")
-    entries = toolchains.iterdir().map_err((error) => error.message())?
+    entries = io_result(toolchains.iterdir())?
     versions = sorted([entry.name() for entry in entries if entry.joinpath("toolchain.json").is_file()])
     if len(versions) == 0:
         return Err(f"no installed toolchain in the seed home {seed_home.0}")
@@ -632,7 +647,7 @@ pub def tree_bytes(root: Path) -> Result[int, str]:
 def directory_bytes(directory: Path) -> Result[int, str]:
     """Use one metadata observation to count or descend into each owned child."""
     mut total = 0
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         match symlink_metadata(RustPath.new(entry.0)):
             Ok(metadata) =>
                 if metadata.is_dir():
@@ -661,15 +676,15 @@ pub def record_tree_sample(root: Path, evidence: Path, label: str) -> Result[int
     measured = tree_bytes(root)?
     mut samples = ""
     if evidence.is_file():
-        samples = evidence.read_text("utf-8", "strict").map_err((error) => error.message())?
+        samples = read(evidence)?
     samples += f"{label}\t{measured}\n"
-    evidence.write_text(samples, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(evidence, samples)?
     peak = evidence.parent().joinpath("tree-peak.txt")
     mut largest = 0
     if peak.is_file():
-        largest = int(peak.read_text("utf-8", "strict").map_err((error) => error.message())?.strip())
+        largest = int(read(peak)?.strip())
     if measured > largest:
-        peak.write_text(f"{measured}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+        write(peak, f"{measured}\n")?
     return Ok(measured)
 
 
@@ -693,7 +708,7 @@ pub def log_tail(path: Path, limit: int = 30) -> str:
 
 pub def run_step(step: Step) -> Result[int, str]:
     """Run one child with file-backed streams, kill it at its deadline, and return its exact status code."""
-    step.log.parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(step.log.parent())?
     log = File.create(step.log.0).map_err((error) => f"{step.log.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
     mut command = Command.new(step.executable)
@@ -861,7 +876,7 @@ pub def reserved_admitted(
 
 def start_step(step: Step) -> Result[Child, str]:
     """Start one fully described step with its stdout and stderr sharing the durable step log."""
-    step.log.parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(step.log.parent())?
     log = File.create(step.log.0).map_err((error) => f"{step.log.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
     mut command = Command.new(step.executable)
@@ -984,6 +999,7 @@ def confirmed_signals(
     """
     mut signals = [ReleaseSignal(pid=termination.root, group=true)]
     match identities:
+        # Without the process table no member is confirmed, and an unconfirmed pid may name another process by now.
         Err(_) => return signals
         Ok(known) =>
             for member in termination.members:
@@ -1092,16 +1108,16 @@ pub def append_timing(path: Path, phase: str, elapsed_seconds: float) -> Result[
     """Append one phase duration to the release's stable TSV evidence."""
     mut text = ""
     if path.is_file():
-        text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = read(path)?
     text += f"{phase}\t{elapsed_seconds}\n"
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, text)
 
 
 pub def append_timing_file(destination: Path, source: Path) -> Result[None, str]:
     """Append a completed worker's timing rows after its exclusive writer has exited."""
-    mut text = destination.read_text("utf-8", "strict").map_err((error) => error.message())?
-    text += source.read_text("utf-8", "strict").map_err((error) => error.message())?
-    return destination.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    mut text = read(destination)?
+    text += read(source)?
+    return write(destination, text)
 
 
 pub def reference_census_jobs(release_jobs: int) -> int:
@@ -1140,15 +1156,15 @@ pub def append_bytes(path: Path, tree: str, bytes: int) -> Result[None, str]:
     """Append one measured tree size to the release's stable TSV evidence."""
     mut text = ""
     if path.is_file():
-        text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = read(path)?
     text += f"bytes/{tree}\t{bytes}\n"
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, text)
 
 
 pub def write_json(path: Path, value: JsonValue) -> Result[None, str]:
     """Write pretty JSON with one trailing newline."""
-    text = value.to_pretty_json().map_err((error) => error.message())? + "\n"
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    text = json_result(value.to_pretty_json())? + "\n"
+    return write(path, text)
 
 
 pub def full_sha(value: str) -> bool:
@@ -1236,17 +1252,17 @@ def parse_total(line: str) -> Result[Counts, str]:
     fields = line.replace(",", "").split(" ")
     if (
         len(fields) != 7
-        or fields[0] != "total:"
-        or fields[2] != "passed"
-        or fields[4] != "failed"
-        or fields[6] != "pending"
+        or fields[TOTAL_LABEL_WORD] != "total:"
+        or fields[PASSED_LABEL_WORD] != "passed"
+        or fields[FAILED_LABEL_WORD] != "failed"
+        or fields[PENDING_LABEL_WORD] != "pending"
     ):
         return Err(f"invalid final total: {line}")
     return Ok(
         Counts(
-            passed=positive_or_zero(fields[1])?,
-            failed=positive_or_zero(fields[3])?,
-            pending=positive_or_zero(fields[5])?,
+            passed=positive_or_zero(fields[PASSED_COUNT_WORD])?,
+            failed=positive_or_zero(fields[FAILED_COUNT_WORD])?,
+            pending=positive_or_zero(fields[PENDING_COUNT_WORD])?,
         ),
     )
 

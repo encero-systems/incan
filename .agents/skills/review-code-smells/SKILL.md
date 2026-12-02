@@ -46,6 +46,7 @@ Do not write to the canonical `.agents/state/review-report.md`.
    - `maintainability`
    - `design-tension`
    - or `bug`
+
    This classification is for downstream handling only. It must not be used to hide the finding.
 
 ## Slice report shape

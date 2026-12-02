@@ -14,11 +14,28 @@ from compiler_plan_values import LOWERING_PROFILE
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.checker_records import CHECKER_PROFILE, record_root
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
-from files import write
+from files import json_text, parse_json, write
 from lowering_record_fixtures import proof_count, report_fixture_build, stop_example_engine
 from scratch import scratch_directory
 from store_path_conversion import snapshot as store_snapshot
 from pub::incan_platform.store import Snapshot, get
+from error_text import json_result
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result, store_result
+
+# Where each field sits in a `ranked-stage` work key: the stage's identity and its family.
+const STAGE_IDENTITY_COLUMN: int = 1
+const STAGE_FAMILY_COLUMN: int = 2
+# Where each field sits in a `ranked-reader` work key: the reader, its local and final Body records before and after
+# the edit, its declaration signature before and after, and the readers its frontier still holds.
+const READER_IDENTITY_COLUMN: int = 1
+const PRIOR_LOCAL_COLUMN: int = 2
+const CURRENT_LOCAL_COLUMN: int = 3
+const PRIOR_FINAL_COLUMN: int = 4
+const CURRENT_FINAL_COLUMN: int = 5
+const PRIOR_SIGNATURE_COLUMN: int = 6
+const CURRENT_SIGNATURE_COLUMN: int = 7
+const FRONTIER_COLUMN: int = 8
 
 
 pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result[None, str]:
@@ -26,13 +43,13 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("importer")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     fixture = Path("../../examples/pro/codegraph_importer")
-    fixture.joinpath("src").copy(project.joinpath("src"), false, false).map_err((error) => error.message())?
-    fixture.joinpath("tests").copy(project.joinpath("tests"), false, false).map_err((error) => error.message())?
-    fixture.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), false, false).map_err((error) => error.message())?
+    io_result(fixture.joinpath("src").copy(project.joinpath("src"), false, false))?
+    io_result(fixture.joinpath("tests").copy(project.joinpath("tests"), false, false))?
+    io_result(fixture.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), false, false))?
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     store = root.joinpath("store")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     cold = report_fixture_build(binary, project, store, Some(trace))?
@@ -40,9 +57,9 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     assert len(importer_ranked_completions(trace)?) == 0, "a cold build completed ranked work"
     stop_example_engine(binary, store)?
     warm_trace = root.joinpath("warm-trace")
-    warm_trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(warm_trace.mkdir(true, true))?
     file = project.joinpath("src/importer.incn")
-    original = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+    original = io_result(file.read_text("utf-8", "strict"))?
     edited = original.replace("supported_schema(version: int)", "supported_schema(schema_version: int)").replace(
         "return version >= 1 and version <= 9", "return schema_version >= 1 and schema_version <= 9",
     )
@@ -50,13 +67,13 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     write(file, edited)?
     warm = report_fixture_build(binary, project, store, Some(warm_trace))?
     stop_example_engine(binary, store)?
-    diagnostic = warm.to_json().map_err((error) => error.message())?
-    cold_diagnostic = cold.to_json().map_err((error) => error.message())?
-    assert proof_count(cold, "all_declarations")? == 8, cold_diagnostic
-    assert proof_count(cold, "reusable_declarations")? == 8, cold_diagnostic
-    assert len(cold_checks) == 6, f"cold statement checks: {cold_checks:?}"
+    diagnostic = json_text(warm)?
+    cold_diagnostic = json_text(cold)?
+    assert proof_count(cold, "all_declarations")? == 10, cold_diagnostic
+    assert proof_count(cold, "reusable_declarations")? == 10, cold_diagnostic
+    assert len(cold_checks) == 8, f"cold statement checks: {cold_checks:?}"
     cold_statements = importer_physical_statement_count(trace)?
-    assert cold_statements == 8, f"cold physical statements: {cold_statements}"
+    assert cold_statements == 10, f"cold physical statements: {cold_statements}"
     assert importer_physical_statement_count(warm_trace)? == 2, diagnostic
     assert proof_count(warm, "lowering_demand_evaluations")? == 1, diagnostic
     assert proof_count(warm, "plan_function_evaluations")? == 1, diagnostic
@@ -69,19 +86,19 @@ pub def test_importer_rename_checks_only_its_direct_signature_reader() -> Result
     assert proof_count(warm, "body_evaluations")? == 2, diagnostic
     assert proof_count(warm, "plan_function_reuses")? > 0, diagnostic
     warm_values = importer_checked_values(store)?
-    project.joinpath("target").move(root.joinpath("warm-target")).map_err((error) => error.message())?
+    io_result(project.joinpath("target").move(root.joinpath("warm-target")))?
     control = root.joinpath("cold-edited-store")
     control_trace = root.joinpath("cold-edited-trace")
-    control_trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(control_trace.mkdir(true, true))?
     control_proof = report_fixture_build(binary, project, control, Some(control_trace))?
     stop_example_engine(binary, control)?
-    control_diagnostic = control_proof.to_json().map_err((error) => error.message())?
-    assert proof_count(control_proof, "body_evaluations")? == 8, control_diagnostic
-    assert proof_count(control_proof, "reusable_declarations")? == 8, control_diagnostic
+    control_diagnostic = json_text(control_proof)?
+    assert proof_count(control_proof, "body_evaluations")? == 10, control_diagnostic
+    assert proof_count(control_proof, "reusable_declarations")? == 10, control_diagnostic
     control_checks = sorted(importer_statement_checks(control_trace)?)
     assert control_checks == sorted(cold_checks), f"fresh statement checks {control_checks:?}, cold {cold_checks:?}"
     control_statements = importer_physical_statement_count(control_trace)?
-    assert control_statements == 8, f"fresh physical statements: {control_statements}"
+    assert control_statements == 10, f"fresh physical statements: {control_statements}"
     control_completions = importer_ranked_completions(control_trace)?
     assert len(control_completions) == 0, f"a fresh build completed ranked work: {control_completions:?}"
     assert importer_checked_values(control)? == warm_values, "the warm checked values differ from a fresh build's"
@@ -97,24 +114,24 @@ pub def test_importer_rename_rebuilds_after_a_nominal_reader_declines_ranked_che
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("importer")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     fixture = Path("../../examples/pro/codegraph_importer")
-    fixture.joinpath("src").copy(project.joinpath("src"), false, false).map_err((error) => error.message())?
-    fixture.joinpath("tests").copy(project.joinpath("tests"), false, false).map_err((error) => error.message())?
-    fixture.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), false, false).map_err((error) => error.message())?
+    io_result(fixture.joinpath("src").copy(project.joinpath("src"), false, false))?
+    io_result(fixture.joinpath("tests").copy(project.joinpath("tests"), false, false))?
+    io_result(fixture.joinpath("loaf.toml").copy(project.joinpath("loaf.toml"), false, false))?
     importer = project.joinpath("src/importer.incn")
     seed = importer_nominal_reader_source(project, importer)?
     input = root.joinpath("snapshot.jsonl")
     write(input, '{"record":"header","schema_version":1,"mode":"strict","degraded":false}\n{"record":"file","degraded":false}\n')?
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     store = root.joinpath("store")
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     cold = report_fixture_build(binary, project, store, Some(trace))?
     assert proof_count(cold, "native_bakes")? == 1
     executable = project.joinpath("target/incan/release/bin/codegraph_importer_experiment")
     expected = importer_summary(executable, input)?
-    summary = parse(expected).map_err((error) => error.message())?
+    summary = parse_json(expected)?
     assert proof_count(summary, "schema_version")? == 1
     assert proof_count(summary, "file_count")? == 1 and proof_count(summary, "fact_count")? == 1
     assert importer_nominal_declines(trace)? == 0
@@ -138,13 +155,13 @@ pub def test_importer_rename_rebuilds_after_a_nominal_reader_declines_ranked_che
 
 def importer_nominal_reader_source(project: Path, importer: Path) -> Result[str, str]:
     """Add a prior method caller and an unchanged independent module to the ordinary importer fixture."""
-    original = importer.read_text("utf-8", "strict").map_err((error) => error.message())?
+    original = io_result(importer.read_text("utf-8", "strict"))?
     increment = "        self.fact_count += 1\n"
     assert len(original.split(increment)) == 2
     seed = original.replace(increment, "        if not supported_schema(1):\n            return\n" + increment)
     write(importer, seed)?
     main = project.joinpath("src/main.incn")
-    text = main.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(main.read_text("utf-8", "strict"))?
     imports = "from importer import GraphSummary, import_jsonl\n"
     summary = "    println(json_stringify(summary))\n"
     assert len(text.split(imports)) == 2 and len(text.split(summary)) == 2
@@ -172,14 +189,16 @@ def importer_nominal_declines(trace: Path) -> Result[int, str]:
     """Count the ordinary rank reader outcome for GraphSummary.add_fact."""
     reader = "ranked-declined\tnominal-reader\tmember/method:importer::add_fact#in(model:importer::GraphSummary)[0]"
     mut declines = 0
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-oven-"):
             continue
-        contents = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        contents = io_result(file.read_text("utf-8", "strict"))?
         for line in contents.split("\n"):
             if "ranked-declined" not in line:
                 continue
-            key = parse(line).and_then((record) => record.require("key")).and_then((field) => field.expect_str()).map_err((error) => error.message())?
+            key = json_result(
+                parse(line).and_then((record) => record.require("key")).and_then((field) => field.expect_str()),
+            )?
             if key == reader:
                 declines += 1
     return Ok(declines)
@@ -187,7 +206,7 @@ def importer_nominal_declines(trace: Path) -> Result[int, str]:
 
 def importer_rank_errors(store: Path) -> Result[list[str], str]:
     """main.incn imports importer.incn. Each of its two demands reads its own Body IR at namespace rank one."""
-    selected = store_snapshot(store).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(store))?
     scope = OutputSlots(origin="codegraph_importer_experiment", identity_profile=IDENTITY_PROFILE)
     mut owners: list[str] = []
     mut errors: list[str] = []
@@ -221,7 +240,7 @@ def importer_rank_matches(
 ) -> Result[bool, str]:
     """The production reader admits the roots. Re-encode the canonical row to check the rank it does not expose."""
     output = encode_record_key(key)?
-    encoded = match get(selected, evaluation_record_key(profile, output)).map_err((error) => error.message())?:
+    encoded = match store_result(get(selected, evaluation_record_key(profile, output)))?:
         Some(value) => value
         None => return Err("missing importer evaluation: " + output)
 
@@ -235,7 +254,7 @@ def importer_rank_matches(
 
 def importer_checked_values(store: Path) -> Result[Dict[str, list[bytes]], str]:
     """Read six free owners and both GraphSummary methods' complete checked products from the build-selected graph."""
-    selected = store_snapshot(store).map_err((error) => error.message())?
+    selected = store_result(store_snapshot(store))?
     origin = "codegraph_importer_experiment"
     scope = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE)
     mut declarations: Dict[str, bytes] = {}
@@ -245,68 +264,82 @@ def importer_checked_values(store: Path) -> Result[Dict[str, list[bytes]], str]:
                 key = prior.request.key
                 if key.family == "declaration" and key.identity == local.key.identity and key.origin == origin:
                     assert key.identity not in declarations, f"two declarations for {key.identity}"
-                    match get(selected, encode_record_key(key)?).map_err((error) => error.message())?:
+                    match store_result(get(selected, encode_record_key(key)?))?:
                         None => return Err("a published importer local lost its declaration")
                         Some(value) =>
                             root = record_root(value).map_err((error) => f"invalid importer declaration: {error:?}")?
                             assert root == key.context, f"the declaration of {key.identity} has another root"
                             declarations[key.identity] = value
-    assert len(declarations) == 8, f"{len(declarations)} importer declarations were published"
+    assert len(declarations) == 10, f"{len(declarations)} importer declarations were published"
     mut values: Dict[str, list[bytes]] = {}
     for row in select_body_inventory_except(selected, CHECKER_PROFILE, origin, [])?:
         assert row.identity in declarations and row.identity not in values, f"an unmatched body row: {row.identity}"
         values[row.identity] = [declarations[row.identity], row.local, row.final, row.body_ir]
     owners = sorted([owner for owner in values.keys()])
-    assert len([owner for owner in owners if owner.startswith("function:")]) == 6, f"checked owners: {owners:?}"
+    assert len([owner for owner in owners if owner.startswith("function:")]) == 8, f"checked owners: {owners:?}"
     assert "member/method:importer::empty#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
     assert "member/method:importer::add_fact#in(model:importer::GraphSummary)[0]" in values, f"checked owners: {owners:?}"
-    assert len(values) == 8, f"checked owners: {owners:?}"
+    assert len(values) == 10, f"checked owners: {owners:?}"
     return Ok(values)
 
 
 def importer_frontier_order(trace: Path) -> Result[list[str], str]:
     """Read the claim owner's ordered completions, checking the equal caller signature and empty frontier."""
     mut result: list[str] = []
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-oven-"):
             continue
-        contents = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        contents = io_result(file.read_text("utf-8", "strict"))?
         for line in contents.split("\n"):
             if "ranked-stage" not in line and "ranked-reader" not in line:
                 continue
-            key = parse(line).and_then((record) => record.require("key")).and_then((field) => field.expect_str()).map_err((error) => error.message())?
+            key = json_result(
+                parse(line).and_then((record) => record.require("key")).and_then((field) => field.expect_str()),
+            )?
             fields = key.split("\t")
             if fields[0] == "ranked-stage":
                 assert len(fields) == 3, f"a ranked stage key has {len(fields)} fields: {key}"
-                result.append(fields[1].split("|")[0] + "\t" + fields[2])
+                result.append(fields[STAGE_IDENTITY_COLUMN].split("|")[0] + "\t" + fields[STAGE_FAMILY_COLUMN])
             elif fields[0] == "ranked-reader":
                 assert len(fields) == 9, f"a ranked reader key has {len(fields)} fields: {key}"
                 # The resolved call stores its parameter label in both body records.
-                assert len(fields[2]) == 64 and len(fields[3]) == 64 and fields[2] != fields[3], f"local records: {key}"
-                assert len(fields[4]) == 64 and len(fields[5]) == 64 and fields[4] != fields[5], f"final records: {key}"
+                assert changed_digest(fields[PRIOR_LOCAL_COLUMN], fields[CURRENT_LOCAL_COLUMN]), f"local records: {key}"
+                assert changed_digest(fields[PRIOR_FINAL_COLUMN], fields[CURRENT_FINAL_COLUMN]), f"final records: {key}"
                 # Downstream callers read import_jsonl's own declaration, whose signature stays equal.
-                assert len(fields[6]) == 64 and fields[6] == fields[7], f"the reader's signature changed: {key}"
-                assert fields[8] == "0", f"a ranked reader left a frontier: {key}"
-                result.append(fields[1].split("|")[0] + "\treader")
+                assert same_digest(
+                    fields[PRIOR_SIGNATURE_COLUMN], fields[CURRENT_SIGNATURE_COLUMN],
+                ), f"the reader's signature changed: {key}"
+                assert fields[FRONTIER_COLUMN] == "0", f"a ranked reader left a frontier: {key}"
+                result.append(fields[READER_IDENTITY_COLUMN].split("|")[0] + "\treader")
     return Ok(result)
+
+
+def changed_digest(before: str, after: str) -> bool:
+    """Whether a record's digests before and after the edit are full SHA-256 names that differ."""
+    return len(before) == 64 and len(after) == 64 and before != after
+
+
+def same_digest(before: str, after: str) -> bool:
+    """Whether a signature's digests before and after the edit are one full SHA-256 name."""
+    return len(before) == 64 and before == after
 
 
 def importer_ranked_completions(trace: Path) -> Result[list[str], str]:
     """Use compiler-side successful production events to distinguish a ranked run from a whole-unit recheck."""
     mut stages: list[str] = []
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-compiler-"):
             continue
-        records = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        records = io_result(file.read_text("utf-8", "strict"))?
         for line in records.split("\n"):
             if "completed ranked checking producer" not in line:
                 continue
-            fields = parse(line).and_then((record) => record.require("fields")).map_err((error) => error.message())?
-            identity = fields.require("owner").and_then((value) => value.expect_str()).map_err((error) => error.message())?
-            root = fields.require("root").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            fields = json_result(parse(line).and_then((record) => record.require("fields")))?
+            identity = required_text(fields, "owner")?
+            root = required_text(fields, "root")?
             if len(root) != 64:
                 return Err("ranked importer producer did not emit a content root")
-            family = fields.require("family").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            family = required_text(fields, "family")?
             stages.append(identity.split("|")[0] + "\t" + family)
     return Ok(stages)
 
@@ -314,15 +347,15 @@ def importer_ranked_completions(trace: Path) -> Result[list[str], str]:
 def importer_physical_statement_count(trace: Path) -> Result[int, str]:
     """Count all callable and property source entries, including methods without a free-function trace."""
     mut total = 0
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-compiler-"):
             continue
-        records = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        records = io_result(file.read_text("utf-8", "strict"))?
         for line in records.split("\n"):
             if '"action":"body"' not in line or '"phase":"checking"' not in line:
                 continue
-            fields = parse(line).and_then((record) => record.require("fields")).map_err((error) => error.message())?
-            module = fields.require("module").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            fields = json_result(parse(line).and_then((record) => record.require("fields")))?
+            module = required_text(fields, "module")?
             if module in ['Some(["importer"])', 'Some(["main"])']:
                 total += 1
     return Ok(total)
@@ -331,16 +364,16 @@ def importer_physical_statement_count(trace: Path) -> Result[int, str]:
 def importer_statement_checks(trace: Path) -> Result[list[str], str]:
     """Read free-function statement owner names for the two project modules."""
     mut checked: list[str] = []
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-compiler-"):
             continue
-        records = file.read_text("utf-8", "strict").map_err((error) => error.message())?
+        records = io_result(file.read_text("utf-8", "strict"))?
         for line in records.split("\n"):
             if "checked owner statements" not in line:
                 continue
-            fields = parse(line).and_then((record) => record.require("fields")).map_err((error) => error.message())?
-            module = fields.require("module").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            fields = json_result(parse(line).and_then((record) => record.require("fields")))?
+            module = required_text(fields, "module")?
             if module in ["main", "importer"]:
-                owner = fields.require("owner").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+                owner = required_text(fields, "owner")?
                 checked.append(module + "::" + owner)
     return Ok(checked)

@@ -1,0 +1,85 @@
+"""
+Carry a typed failure as exactly its own message, so `?` passes it on through Oven's text error channel.
+
+Each converter takes one failure type and renders it as the inline closure it replaces did; the file helpers of
+`files` add `cannot` instead. The filesystem and store converters are the platform's, in
+`pub::incan_platform.error_text`, shared with every consumer of the store.
+"""
+
+from std.encoding import EncodingError
+from std.hash import HashError
+from std.json import JsonError
+from std.primitives.crumb.errors import CrumbError
+from std.toml import TomlError
+from pub::incan_worker_host.record_snapshot import ResolvedSnapshot, SnapshotFault, StagedCompilerOutputs
+from manifest_errors import IntakeError
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """`result` with a TOML failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """`result` with a text-encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """`result` with a digest failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def intake_result[T](result: Result[T, IntakeError]) -> Result[T, str]:
+    """`result` with a manifest intake failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """`result` with a COMIC failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def snapshot_result(result: Result[ResolvedSnapshot, SnapshotFault]) -> Result[ResolvedSnapshot, str]:
+    """
+    A resolved worker-host snapshot, or its fault as its own message.
+
+    The snapshot is a native value with no `Clone`, which a generic converter cannot take, so each native result type
+    the worker host returns has its own converter.
+    """
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def snapshot_value_result(result: Result[Option[bytes], SnapshotFault]) -> Result[Option[bytes], str]:
+    """A value read from a resolved worker-host snapshot, or the read's fault as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def staged_outputs_result(
+    result: Result[StagedCompilerOutputs, SnapshotFault],
+) -> Result[StagedCompilerOutputs, str]:
+    """A worker host's staged compiler outputs, or the staging fault as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

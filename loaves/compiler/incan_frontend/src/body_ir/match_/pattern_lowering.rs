@@ -1,6 +1,10 @@
 //! Pattern lowering for constructor, Rust enum, union, nominal, fieldless enum, result, option and generic patterns.
 
-use super::*;
+use super::{
+    BodyBuilder, CollectionTypeId, ConstructorId, HashMap, IncanType, PatternReadScope, SemanticSourceTargetKind, ast,
+    bir, canonical_pattern_field, constructors, hir_span, is_optional_union, lower_checked_literal, result_type_parts,
+    result_variant_kind, tuple_element_types,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Recursively lower one source `ast::Pattern` node into a [`bir::Pattern`], declaring a fresh local in

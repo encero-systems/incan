@@ -6,6 +6,7 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.text import decode_utf8
 from case_data import CaseOperation, CaseStatus, ReceiptStatus
+from error_text import io_result, json_result
 
 
 pub model CorpusCase:
@@ -87,7 +88,7 @@ def append_cases(
     if content_operation != operation:
         return Err("corpus operation differs from manifest")
     entries = array(contents, "cases")?
-    expected = entry.require("cases").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+    expected = json_result(entry.require("cases").and_then((value) => value.expect_int()))?
     if len(entries) != expected:
         return Err("corpus case count differs from manifest")
     for item in entries:
@@ -149,16 +150,16 @@ def read_pinned(path: Path, expected: str) -> Result[bytes, str]:
 
 def read_bytes(path: Path) -> Result[bytes, str]:
     """Own one file snapshot and convert only the test runner's filesystem errors to text."""
-    return path.read_bytes().map_err((error) => error.message())
+    return io_result(path.read_bytes())
 
 
 def checked_path(root: Path, entry: JsonValue, mut seen: set[str]) -> Result[Path, str]:
     """Keep manifest members relative to the corpus root and disallow repeated members."""
     relative = text(entry, "path")?
     if relative == "" or relative in seen or "\\" in relative or ":" in relative:
-        return Err("invalid or duplicate corpus path")
+        return Err(f"invalid or duplicate corpus path {relative}")
     for segment in relative.split("/"):
-        if segment == "" or segment == "." or segment == "..":
+        if segment in ["", ".", ".."]:
             return Err("corpus path escapes its declared root")
     seen.add(relative)
     return Ok(root.joinpath(relative))
@@ -169,14 +170,14 @@ def read_json(raw: bytes) -> Result[JsonValue, str]:
     valid, contents = decode_utf8(raw, false)
     if not valid:
         return Err("corpus document is not valid UTF-8")
-    return parse(contents).map_err((error) => error.message())
+    return json_result(parse(contents))
 
 
 def text(value: JsonValue, key: str) -> Result[str, str]:
     """Read one required string without coercing numeric or missing values."""
-    return value.require(key).and_then((item) => item.expect_str()).map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
 
 
 def array(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
     """Read one required array, preserving independently authored case data."""
-    return value.require(key).and_then((item) => item.expect_array()).map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_array()))

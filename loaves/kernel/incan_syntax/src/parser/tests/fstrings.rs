@@ -1,7 +1,10 @@
 //! F-string interpolation spans: multiple interpolations, nested expressions, closures, the debug format marker, direct
 //! zero-argument calls, method calls with indexing and comprehension filters.
 
-use super::*;
+use super::{
+    CompileError, Declaration, Expr, FStringFormat, FStringPart, ParseCase, Span, Statement, parse_str,
+    require_source_span, run_parse_cases, test_failure,
+};
 
 /// Build a structured fixture-shape failure for fallible parser tests.
 fn parser_test_error(message: &str) -> Vec<CompileError> {
@@ -98,38 +101,38 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
         check: |source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
 
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return with expression"),
+                _ => return Err(test_failure("Expected return with expression")),
             };
 
             let parts = match &return_expr.node {
                 Expr::FString(parts) => parts,
-                _ => panic!("Expected f-string expression"),
+                _ => return Err(test_failure("Expected f-string expression")),
             };
 
             let first_expected_start = match source.find("{title}") {
                 Some(start) => start,
-                None => panic!("Could not find first interpolation in source"),
+                None => return Err(test_failure("Could not find first interpolation in source")),
             };
             let second_expected_start = match source.find("{name}") {
                 Some(start) => start,
-                None => panic!("Could not find second interpolation in source"),
+                None => return Err(test_failure("Could not find second interpolation in source")),
             };
 
             let first_expr = match &parts[1] {
                 FStringPart::Expr { expr, .. } => expr,
-                _ => panic!("Expected first interpolation expression"),
+                _ => return Err(test_failure("Expected first interpolation expression")),
             };
             assert_eq!(first_expr.span.start, first_expected_start);
             assert_eq!(first_expr.span.end, first_expected_start + "{title}".len());
 
             let second_expr = match &parts[3] {
                 FStringPart::Expr { expr, .. } => expr,
-                _ => panic!("Expected second interpolation expression"),
+                _ => return Err(test_failure("Expected second interpolation expression")),
             };
             assert_eq!(second_expr.span.start, second_expected_start);
             assert_eq!(second_expr.span.end, second_expected_start + "{name}".len());
@@ -142,27 +145,27 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
         check: |source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
 
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return with expression"),
+                _ => return Err(test_failure("Expected return with expression")),
             };
 
             let parts = match &return_expr.node {
                 Expr::FString(parts) => parts,
-                _ => panic!("Expected f-string expression"),
+                _ => return Err(test_failure("Expected f-string expression")),
             };
 
             let expected_start = match source.find("{x + y * z}") {
                 Some(start) => start,
-                None => panic!("Could not find interpolation in source"),
+                None => return Err(test_failure("Could not find interpolation in source")),
             };
 
             let interpolation = match &parts[1] {
                 FStringPart::Expr { expr, .. } => expr,
-                _ => panic!("Expected interpolation expression"),
+                _ => return Err(test_failure("Expected interpolation expression")),
             };
 
             assert_eq!(interpolation.span.start, expected_start);
@@ -211,29 +214,29 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
         check: |source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
 
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return with expression"),
+                _ => return Err(test_failure("Expected return with expression")),
             };
 
             let parts = match &return_expr.node {
                 Expr::FString(parts) => parts,
-                _ => panic!("Expected f-string expression"),
+                _ => return Err(test_failure("Expected f-string expression")),
             };
 
             let expected_start = match source.find("{columns:?}") {
                 Some(start) => start,
-                None => panic!("Could not find interpolation in source"),
+                None => return Err(test_failure("Could not find interpolation in source")),
             };
             let interpolation = match &parts[1] {
                 FStringPart::Expr { expr, format } => {
                     assert!(matches!(format, FStringFormat::Debug));
                     expr
                 }
-                _ => panic!("Expected interpolation expression"),
+                _ => return Err(test_failure("Expected interpolation expression")),
             };
 
             assert_eq!(interpolation.span.start, expected_start);
@@ -248,27 +251,27 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
         check: |source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
 
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return with expression"),
+                _ => return Err(test_failure("Expected return with expression")),
             };
 
             let parts = match &return_expr.node {
                 Expr::FString(parts) => parts,
-                _ => panic!("Expected f-string expression"),
+                _ => return Err(test_failure("Expected f-string expression")),
             };
 
             let expected_start = match source.find("{users[unknown_idx].upper()}") {
                 Some(start) => start,
-                None => panic!("Could not find interpolation in source"),
+                None => return Err(test_failure("Could not find interpolation in source")),
             };
 
             let interpolation = match &parts[1] {
                 FStringPart::Expr { expr, .. } => expr,
-                _ => panic!("Expected interpolation expression"),
+                _ => return Err(test_failure("Expected interpolation expression")),
             };
             assert_eq!(interpolation.span.start, expected_start);
             assert_eq!(
@@ -278,7 +281,7 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
 
             let (base, method, args) = match &interpolation.node {
                 Expr::MethodCall(base, method, _, args) => (base, method, args),
-                _ => panic!("Expected method call interpolation"),
+                _ => return Err(test_failure("Expected method call interpolation")),
             };
             assert_eq!(method, "upper");
             assert!(args.is_empty());
@@ -288,12 +291,12 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
                     assert!(matches!(collection.node, Expr::Ident(ref name) if name == "users"));
                     (collection, index)
                 }
-                _ => panic!("Expected index expression as method base"),
+                _ => return Err(test_failure("Expected index expression as method base")),
             };
 
             let expected_index_start = match source.find("unknown_idx") {
                 Some(start) => start,
-                None => panic!("Could not find unknown_idx in source"),
+                None => return Err(test_failure("Could not find unknown_idx in source")),
             };
             assert!(matches!(index.node, Expr::Ident(ref name) if name == "unknown_idx"));
             assert_eq!(index.span.start, expected_index_start);
@@ -307,27 +310,27 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
         check: |source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
 
             let return_expr = match &function.body[0].node {
                 Statement::Return(Some(expr)) => expr,
-                _ => panic!("Expected return with expression"),
+                _ => return Err(test_failure("Expected return with expression")),
             };
 
             let parts = match &return_expr.node {
                 Expr::FString(parts) => parts,
-                _ => panic!("Expected f-string expression"),
+                _ => return Err(test_failure("Expected f-string expression")),
             };
 
             let expected_start = match source.find("{[x for x in items if unknown_pred(x)]}") {
                 Some(start) => start,
-                None => panic!("Could not find interpolation in source"),
+                None => return Err(test_failure("Could not find interpolation in source")),
             };
 
             let interpolation = match &parts[1] {
                 FStringPart::Expr { expr, .. } => expr,
-                _ => panic!("Expected interpolation expression"),
+                _ => return Err(test_failure("Expected interpolation expression")),
             };
             assert_eq!(interpolation.span.start, expected_start);
             assert_eq!(
@@ -337,20 +340,20 @@ const FSTRING_PARSE_CASES: &[ParseCase] = &[
 
             let comp = match &interpolation.node {
                 Expr::ListComp(comp) => comp,
-                _ => panic!("Expected list comprehension interpolation"),
+                _ => return Err(test_failure("Expected list comprehension interpolation")),
             };
             let filter = match &comp.filter {
                 Some(filter) => filter,
-                None => panic!("Expected list comprehension filter"),
+                None => return Err(test_failure("Expected list comprehension filter")),
             };
             let callee = match &filter.node {
                 Expr::Call(callee, _, _args) => callee,
-                _ => panic!("Expected filter call expression"),
+                _ => return Err(test_failure("Expected filter call expression")),
             };
 
             let expected_callee_start = match source.find("unknown_pred") {
                 Some(start) => start,
-                None => panic!("Could not find unknown_pred in source"),
+                None => return Err(test_failure("Could not find unknown_pred in source")),
             };
             assert!(matches!(callee.node, Expr::Ident(ref name) if name == "unknown_pred"));
             assert_eq!(callee.span.start, expected_callee_start);

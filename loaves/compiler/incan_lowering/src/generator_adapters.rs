@@ -11,6 +11,7 @@ use crate::closure_lifting::{step_callable, synthesize};
 use crate::frame::{Builder, external_call, read_place, temporary, terminate_call, value_type};
 use crate::generator_expressions::construct_chain;
 use crate::generators::{generator_element, generator_runtime_call, generator_shape};
+use crate::plan_indices::table_position;
 
 /// Report whether a checker-selected iterator operation chains a lazy adapter.
 pub fn is_generator_adapter(method: IteratorMethodId) -> bool {
@@ -81,7 +82,7 @@ fn count_adapter(
         let (leaf, depth) = require_generator(&source_type)?;
         result = PlanType::Generator(leaf, depth + 1);
     }
-    if builder.locals[output.local as usize].ty != result {
+    if builder.locals[table_position(output.local)].ty != result {
         return Err("unsupported Body IR generator count-adapter types".into());
     }
     let name = match method {
@@ -112,7 +113,9 @@ fn chain_adapter(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if owned_generator(builder, &second)? != source_type || builder.locals[output.local as usize].ty != source_type {
+    if owned_generator(builder, &second)? != source_type
+        || builder.locals[table_position(output.local)].ty != source_type
+    {
         return Err("unsupported Body IR generator chain types".into());
     }
     let element = source_element(&source_type)?;
@@ -139,7 +142,7 @@ fn predicate_adapter(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if builder.locals[output.local as usize].ty != source_type {
+    if builder.locals[table_position(output.local)].ty != source_type {
         return Err("unsupported Body IR generator predicate-adapter types".into());
     }
     let element = source_element(&source_type)?;
@@ -175,7 +178,7 @@ fn map_adapter(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let result = builder.locals[output.local as usize].ty.clone();
+    let result = builder.locals[table_position(output.local)].ty.clone();
     let mapped = source_element(&result)?;
     let element = source_element(&source_type)?;
     let signature = vec![element.clone(), mapped.clone()];
@@ -311,7 +314,7 @@ fn flat_map_adapter(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let result = builder.locals[output.local as usize].ty.clone();
+    let result = builder.locals[table_position(output.local)].ty.clone();
     let (leaf, depth) = require_generator(&result)?;
     let mapped = generator_element(&leaf, depth);
     if source_type == PlanType::Generator(ListLeaf::Str, 0) {
@@ -488,7 +491,7 @@ pub fn zip_generators(
 /// Require the generator of pairs the frame laid out for a pair adapter's checked destination.
 fn pair_output(builder: &Builder, output: &Place, left: TupleElement, right: TupleElement) -> Result<PlanType, String> {
     let result = PlanType::Generator(ListLeaf::Tuple(vec![left, right]), 0);
-    if builder.locals[output.local as usize].ty != result {
+    if builder.locals[table_position(output.local)].ty != result {
         return Err("unsupported Body IR generator pair destination".into());
     }
     Ok(result)

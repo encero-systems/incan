@@ -1,6 +1,6 @@
 //! Rust constants read from Incan source.
 
-use super::*;
+use super::{ResolvedType, Span, TypeChecker};
 
 /// A Rust `&'static str` constant reads as Incan text, while Body IR keeps its native borrow; other constants keep
 /// their native type.

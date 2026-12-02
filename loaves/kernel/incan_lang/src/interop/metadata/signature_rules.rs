@@ -1,6 +1,6 @@
 //! Compiler-owned and metadata-free Rust function signature rules.
 
-use super::*;
+use super::{RustFunctionSig, RustParam};
 
 /// One parameter in a registry-backed Rust free-function signature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

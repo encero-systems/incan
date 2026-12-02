@@ -6,7 +6,7 @@ from rust::std::time import Duration
 from rust::std::string import String as RustString
 from std.environ import get_or
 from std.fs import Path
-from files import write, json_text
+from files import write, json_text, parse_json
 from bakery_roots import Collected, collect
 from compiler_graph_records import ReceiptProjectionCache
 from engine_programs import (
@@ -54,6 +54,9 @@ from engine_protocol_fixtures import (
     await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result, stop_engine,
 )
 from trace_adapter import count_work, finish_counting
+from error_text import json_result
+from json_fields import required_int, required_text, string_value
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Result[None, str]:
@@ -91,7 +94,7 @@ pub def test_records_engine_check_uses_the_build_route_without_codegen() -> Resu
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     source = project.joinpath("main.incn")
     write(
         source,
@@ -147,7 +150,7 @@ def exercise_records_check(binary: str, source: Path, store: Path, project: Path
 def check_explicit_standard_sources(binary: str, root: Path) -> Result[None, str]:
     """An explicit empty standard source root supplies no standard packages to a records check."""
     standard = root.joinpath("empty-standard")
-    standard.mkdir(true, true).map_err((error) => error.message())?
+    io_result(standard.mkdir(true, true))?
     source = root.joinpath("use_fs.incn")
     write(source, "from std.fs import Path\n\ndef main() -> None:\n    println(Path(\".\").0)\n")?
     store = root.joinpath("override-store")
@@ -180,7 +183,7 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
     source = root.joinpath("hello.incn")
     store = root.joinpath("store")
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     for edit in range(2):
         write(source, f"def main() -> None:\n    println(\"fresh {edit}\")\n")?
         # Each activation retires its worker, so the second edit is compiled by a fresh one.
@@ -199,24 +202,22 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
             return Err(f"fresh-worker run {edit}: status={outcome.status.code()} stderr={error}")
     stop_engine(store, binary)?
     mut hashed_by: Dict[str, int] = {}
-    for entry in observations.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(observations.iterdir())?:
         if not entry.is_file():
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         mut inputs: set[str] = set()
         for line in text.split("\n"):
             if line == "":
                 continue
-            document = parse(line).map_err((error) => error.message())?
+            document = parse_json(line)?
             if json_text_is(document, "kind", "begin") and json_text_is(
                 document,
                 "function",
                 "incan_rustc_driver::native_input_digest",
             ):
-                fields = document.require("fields").map_err((error) => error.message())?.expect_object().map_err(
-                    (error) => error.message(),
-                )?
-                inputs.add(fields["input"].expect_str().map_err((error) => error.message())?)
+                fields = json_result(json_result(document.require("fields"))?.expect_object())?
+                inputs.add(string_value(fields["input"])?)
         for input in inputs:
             hashed_by[input] = hashed_by.get(input, 0) + 1
     println(f"native inputs hashed: {len(hashed_by)}")
@@ -224,8 +225,8 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
     digest = file_digest(Path(load_toolchain()?.driver))?
     receipts = home()?.joinpath("cache").joinpath("native-shared").joinpath("link-inputs").joinpath("identities")
     mut recorded = false
-    for receipt in receipts.iterdir().map_err((error) => error.message())?:
-        text = receipt.read_text("utf-8", "strict").map_err((error) => error.message())?
+    for receipt in io_result(receipts.iterdir())?:
+        text = io_result(receipt.read_text("utf-8", "strict"))?
         if text.strip().endswith(f" {digest}"):
             recorded = true
     assert recorded, "the home recorded no digest of the driver its carriers derive from"
@@ -237,12 +238,12 @@ pub def test_a_fresh_worker_hashes_no_native_input_an_earlier_worker_hashed() ->
 def check_native_program_records(store: Path, unit: NativeUnit, handle: str, view: str) -> Result[None, str]:
     """Reopen typed and legacy views, reject swapped rows, and preserve unchanged legacy descriptor bytes."""
     key = f"incan.engine.native-unit\t{handle}"
-    selected = snapshot(store, view).map_err((error) => error.message())?
+    selected = store_result(snapshot(store, view))?
     expected = unit.encoded(key)?
     assert expected[:4] == b"CRMB"
-    assert get(selected, key).map_err((error) => error.message())? == Some(expected)
+    assert store_result(get(selected, key))? == Some(expected)
     pointer = encode_selection(view, handle)?
-    assert get(selected, SELECTION_KEY).map_err((error) => error.message())? == Some(pointer)
+    assert store_result(get(selected, SELECTION_KEY))? == Some(pointer)
     assert read_program(store, handle)? == Some(unit)
     assert decode_program(key + "other", expected).is_err()
     assert decode_program(key, pointer).is_err()
@@ -254,18 +255,18 @@ def check_native_program_records(store: Path, unit: NativeUnit, handle: str, vie
     legacy_handle = program_handle("epoch", "compiler", legacy_view)?
     legacy_key = f"incan.engine.native-unit\t{legacy_handle}"
     legacy = b'{"schema":"incan.engine.native-unit/1","unit":"unit","binary":"program","payload":"payload"}'
-    initial = snapshot(store, legacy_view).map_err((error) => error.message())?
+    initial = store_result(snapshot(store, legacy_view))?
     mut transaction = put(begin(initial), legacy_key, legacy)
     transaction = put(transaction, SELECTION_KEY, legacy_handle.encode("utf-8"))
-    prior = commit(transaction).map_err((error) => error.message())?
+    prior = store_result(commit(transaction))?
     assert read_program(store, legacy_handle)? == Some(unit)
     repeat = select_program(store, legacy_view, unit, legacy_handle)?
     assert repeat.encodings == 0 and repeat.commits == 0 and repeat.snapshot.digest == prior.digest
     next_handle = program_handle("second epoch", "compiler", legacy_view)?
     select_program(store, legacy_view, unit, next_handle)?
     restored = select_program(store, legacy_view, unit, legacy_handle)?
-    assert get(restored.snapshot, legacy_key).map_err((error) => error.message())? == Some(legacy)
-    assert get(restored.snapshot, SELECTION_KEY).map_err((error) => error.message())? == Some(encode_selection(legacy_view, legacy_handle)?)
+    assert store_result(get(restored.snapshot, legacy_key))? == Some(legacy)
+    assert store_result(get(restored.snapshot, SELECTION_KEY))? == Some(encode_selection(legacy_view, legacy_handle)?)
     return Ok(None)
 
 
@@ -278,11 +279,11 @@ pub def test_a_finished_request_s_spans_reach_the_trace_while_its_engine_runs() 
     root = scratch.path()
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     source = project.joinpath("hello.incn")
     store = root.joinpath("store")
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     for edit in range(2):
         write(source, f"def main() -> None:\n    println(\"traced {edit}\")\n")?
         # A build, as a cold build is: its caller exits as soon as it hears the build finished.
@@ -310,7 +311,7 @@ pub def test_a_finished_request_s_spans_reach_the_trace_while_its_engine_runs() 
     ended = Command.new("/bin/kill").arg("-KILL").arg(pid).status().map_err((error) => str(error))?
     if not ended.success():
         return Err("the resident engine could not be ended")
-    text = engine.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(engine.read_text("utf-8", "strict"))?
     units = len(text.split("\"operation\":\"engine_unit\"")) - 1
     if units != 2:
         return Err(f"the engine's trace held {units} of the two finished builds' unit spans when it ended")
@@ -321,18 +322,18 @@ pub def test_service_handshake_drain_and_idle() -> Result[None, str]:
     """Full identities gate admission, drain settles existing work, and every live interest prevents idle exit."""
     admission = scratch_directory()?
     store = admission.path().joinpath("store")
-    store.mkdir(true, true).map_err((error) => error.message())?
+    io_result(store.mkdir(true, true))?
     installed = service_identity(store)?
-    prefix = toolchain_directory()?.resolve().map_err((error) => error.message())?.0 + "/"
+    prefix = io_result(toolchain_directory()?.resolve())?.0 + "/"
     count_work(prefix)
-    assert snapshot(store).map_err((error) => error.message())?.generation == 0
+    assert store_result(snapshot(store))?.generation == 0
     assert service_identity(store)?.compiler_generation == installed.compiler_generation
     repeated = finish_counting()
     assert repeated.stats == 0 and repeated.reads == 0 and repeated.hashes == 0, f"repeated service identity touched frozen inputs: stats={repeated.stats} reads={repeated.reads} hashes={repeated.hashes}"
-    assert snapshot(store).map_err((error) => error.message())?.generation == 0
+    assert store_result(snapshot(store))?.generation == 0
     admissions = durable_commits()
     other = admission.path().joinpath("another-store")
-    other.mkdir(true, true).map_err((error) => error.message())?
+    io_result(other.mkdir(true, true))?
     assert service_identity(other)?.compiler_generation == installed.compiler_generation
     assert durable_commits() == admissions, "a fresh store repeated installation admission in the same home"
     assert service_identity(Path(f"{store.0}/."))?.store_id == installed.store_id
@@ -419,7 +420,7 @@ def check_project_directory_selection() -> Result[None, str]:
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
-    project.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.joinpath("src").mkdir(true, true))?
     write(
         project.joinpath("loaf.toml"),
         "[project]\nname = \"engine-project\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n",
@@ -474,9 +475,7 @@ def check_worker_residency_case(inject_failure: bool) -> Result[None, str]:
                     Err(error) => return Err(f"{error}; engine cleanup failed: {cleanup}")
                     Ok(_) => return Err(cleanup)
             Ok(_) => pass
-    match checked:
-        Err(error) => return Err(error)
-        Ok(_) => pass
+    checked?
     check_frozen_installation_reads(root.joinpath("jec"))?
     # Stop acknowledges that the resident service drained its buffered observations.
     lines = observed_lines(root.joinpath("observations"))?
@@ -502,22 +501,23 @@ def check_worker_residency_case(inject_failure: bool) -> Result[None, str]:
 
 def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> Result[None, str]:
     """Exercise the resident worker; the caller owns unconditional engine retirement."""
-    mut runtime = root.joinpath("var/folders/yd/1lgl20914vn4nhg0hgpjd4gr0000gn/T")
+    # A per-user temporary directory of macOS's shape, deepened past the length a socket path may have.
+    mut runtime = root.joinpath("var/folders/xx/per-user-temporary-directory/T")
     while len(runtime.0) <= 100:
         runtime = runtime.joinpath("a-runtime-directory-deeper-than-a-socket-path-may-be")
-    runtime.mkdir(true, true).map_err((error) => error.message())?
+    io_result(runtime.mkdir(true, true))?
     # The engine gets a runtime root other than this process's, as another shell's environment would give it: this
     # process must still find the engine it stops, wherever that engine listens.
     fallback_runtime = "/tmp"
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     source = project.joinpath("hello.incn")
     write(source, "def main() -> None:\n    println(\"hello\")\n")?
     observations = root.joinpath("observations")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     _ = load_toolchain()?
     jec = root.joinpath("jec")
-    jec.mkdir(true, true).map_err((error) => error.message())?
+    io_result(jec.mkdir(true, true))?
     outcome = Command
         .new(binary)
         .arg("run")
@@ -537,11 +537,11 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
         return Err(f"initial records run: status={outcome.status.code()} stderr={error}")
     if inject_failure:
         return Err("injected worker-residency failure")
-    initial_manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")
-    initial_record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")
+    initial_manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")?
+    initial_record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")?
     initial_records = compiler_records_read(observations)?
     initial_digests = link_input_digests(observations)?
-    initial_abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")
+    initial_abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")?
     if initial_abi_opens == 0:
         return Err("the initial build recorded no open of the Rust ABI index")
     write(source, "def main() -> None:\n    println(\"hullo\")\n")?
@@ -562,17 +562,17 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
     if not edited.status.success() or edited.stdout != b"hullo\x0a" or edited.stderr != b"":
         error = RustString.from_utf8(edited.stderr).map_err((decode_error) => str(decode_error))?
         return Err(f"edited records run: status={edited.status.code()} stderr={error}")
-    manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest") - initial_manifest_reads
+    manifest_reads = invocation_count(observations, "incan_frontend::read_loaf_manifest")? - initial_manifest_reads
     if manifest_reads != 0:
         return Err(f"one-body edit reopened {manifest_reads} whole Loaf manifests")
-    record_reads = invocation_count(observations, "incan_frontend::read_compiler_records") - initial_record_reads
+    record_reads = invocation_count(observations, "incan_frontend::read_compiler_records")? - initial_record_reads
     if record_reads > 6:
         return Err(f"one-body edit reconstructed {record_reads} compiler-record groups")
     records = compiler_records_read(observations)? - initial_records
     if records > 86:
         return Err(f"one-body edit opened {records} compiler records")
     # The resident compiler keeps the unchanged Rust ABI index it opened, so the edit opens none.
-    abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index") - initial_abi_opens
+    abi_opens = invocation_count(observations, "incan_frontend::open_rust_abi_index")? - initial_abi_opens
     if abi_opens != 0:
         return Err(f"one-body edit opened the unchanged Rust ABI index {abi_opens} times")
     processes = invocation_processes(observations, "incan_rustc_driver::compile_unit")?
@@ -594,8 +594,8 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
         if not Path(linker).name().startswith("incan-link"):
             return Err(f"a development link ran {linker} instead of the dedicated linker")
     # A trace splits each of the two links into preparing its inputs and running ld.
-    prepared = invocation_count(observations, "incan_rustc_driver::link_inputs")
-    ran = invocation_count(observations, "incan_rustc_driver::run_linker")
+    prepared = invocation_count(observations, "incan_rustc_driver::link_inputs")?
+    ran = invocation_count(observations, "incan_rustc_driver::run_linker")?
     if prepared < 2 or ran < 2:
         return Err(f"the two development links recorded {prepared} input preparations and {ran} linker runs")
     return Ok(None)
@@ -604,88 +604,79 @@ def exercise_worker_residency(root: Path, binary: str, inject_failure: bool) -> 
 def observed_lines(directory: Path) -> Result[list[str], str]:
     """Every line of every engine trace file in `directory`, the files in name order."""
     mut names: list[str] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if entry.is_file():
             names.append(entry.0)
     mut lines: list[str] = []
     for name in sorted(names):
-        lines.extend(Path(name).read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"))
+        lines.extend(io_result(Path(name).read_text("utf-8", "strict"))?.split("\n"))
     return Ok(lines)
 
 
 def engine_trace(directory: Path) -> Result[Path, str]:
     """The trace file the engine process writes: the one with a plan-module selection and no client request span."""
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if not entry.is_file() or not entry.name().startswith("engine-oven-"):
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         if "\"key\":\"plan-modules\"" in text and "\"operation\":\"engine_request\"" not in text:
             return Ok(entry)
     return Err("no trace file of the resident engine")
 
 
-def invocation_count(directory: Path, function: str) -> int:
-    """Count completed compiler invocation-span starts with the exact instrumented function name."""
+def invocation_count(directory: Path, function: str) -> Result[int, str]:
+    """
+    Count completed compiler invocation-span starts with the exact instrumented function name; a trace that cannot be
+    listed, read or parsed fails the count, as `compiler_records_read` fails it.
+    """
     mut count = 0
-    match directory.iterdir():
-        Err(_) => return count
-        Ok(entries) =>
-            for entry in entries:
-                if not entry.is_file():
-                    continue
-                match entry.read_text("utf-8", "strict"):
-                    Err(_) => continue
-                    Ok(text) =>
-                        for line in text.split("\n"):
-                            if line == "":
-                                continue
-                            match parse(line):
-                                Err(_) => continue
-                                Ok(document) =>
-                                    if (
-                                        json_text_is(document, "kind", "begin")
-                                        and json_text_is(document, "function", function)
-                                    ):
-                                        count += 1
-    return count
+    for entry in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if not entry.is_file():
+            continue
+        text = entry.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+        for line in text.split("\n"):
+            if line == "":
+                continue
+            document = parse(line).map_err((error) => f"trace {entry.0}: {error.message()}")?
+            if json_text_is(document, "kind", "begin") and json_text_is(document, "function", function):
+                count += 1
+    return Ok(count)
 
 
 def compiler_records_read(directory: Path) -> Result[int, str]:
     """Sum the independently addressed values opened by completed compiler-record group demands."""
     mut count = 0
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if not entry.is_file():
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         for line in text.split("\n"):
             if line == "":
                 continue
-            document = parse(line).map_err((error) => error.message())?
+            document = parse_json(line)?
             if (
                 not json_text_is(document, "kind", "begin")
                 or not json_text_is(document, "function", "incan_frontend::read_compiler_records")
             ):
                 continue
-            fields = document.require("fields").map_err((error) => error.message())?.expect_object().map_err(
-                (error) => error.message(),
-            )?
-            count += fields["records"].expect_int().map_err((error) => error.message())?
+            fields = json_result(json_result(document.require("fields"))?.expect_object())?
+            count += json_result(fields["records"].expect_int())?
     return Ok(count)
 
 
 def link_processes(directory: Path) -> Result[list[str], str]:
     """The executables of the processes that hashed link inputs, from their invocation trace files."""
     mut executables: list[str] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if not entry.is_file():
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         mut executable = ""
         mut linked = false
         for line in text.split("\n"):
             if line == "":
                 continue
-            document = parse(line).map_err((error) => error.message())?
+            document = parse_json(line)?
             if json_text_is(document, "kind", "process"):
                 match document.get("executable"):
                     Some(value) => executable = value.as_str().unwrap_or("")
@@ -704,23 +695,21 @@ def link_processes(directory: Path) -> Result[list[str], str]:
 def link_input_digests(directory: Path) -> Result[Dict[str, int], str]:
     """How often the development linker hashed each input path, from its invocation spans."""
     mut counts: Dict[str, int] = {}
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if not entry.is_file():
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         for line in text.split("\n"):
             if line == "":
                 continue
-            document = parse(line).map_err((error) => error.message())?
+            document = parse_json(line)?
             if (
                 not json_text_is(document, "kind", "begin")
                 or not json_text_is(document, "function", "incan_rustc_driver::link_input_digest")
             ):
                 continue
-            fields = document.require("fields").map_err((error) => error.message())?.expect_object().map_err(
-                (error) => error.message(),
-            )?
-            input = fields["input"].expect_str().map_err((error) => error.message())?
+            fields = json_result(json_result(document.require("fields"))?.expect_object())?
+            input = string_value(fields["input"])?
             counts[input] = counts.get(input, 0) + 1
     return Ok(counts)
 
@@ -728,15 +717,15 @@ def link_input_digests(directory: Path) -> Result[Dict[str, int], str]:
 def invocation_processes(directory: Path, function: str) -> Result[int, str]:
     """Count invocation files containing the requested compiler entry; one resident process owns one such file."""
     mut count = 0
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if not entry.is_file():
             continue
-        text = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(entry.read_text("utf-8", "strict"))?
         mut found = false
         for line in text.split("\n"):
             if line == "":
                 continue
-            document = parse(line).map_err((error) => error.message())?
+            document = parse_json(line)?
             if (json_text_is(document, "kind", "begin") and json_text_is(document, "function", function)):
                 found = true
         if found:
@@ -774,19 +763,19 @@ model InstallationReadCounts:
 
 def check_frozen_installation_reads(directory: Path) -> Result[None, str]:
     """After first admission, a service request selects installed facts without touching a frozen input."""
-    prefix = toolchain_directory()?.resolve().map_err((error) => error.message())?.0 + "/"
+    prefix = io_result(toolchain_directory()?.resolve())?.0 + "/"
     mut events = 0
     mut reads = 0
     mut frozen_accesses = 0
     mut completed: Dict[str, int] = {}
     mut counts = InstallationReadCounts()
-    for file in directory.iterdir().map_err((error) => error.message())?:
+    for file in io_result(directory.iterdir())?:
         # The events just before a refused access name the work that reached for the frozen input.
         mut recent: list[str] = []
-        for line in file.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(file.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            event = parse(line).map_err((error) => error.message())?
+            event = parse_json(line)?
             events += 1
             category = trace_text(event, "category")?
             counts.observe(event, category)?
@@ -814,11 +803,11 @@ def check_worker_clock(directory: Path) -> Result[None, str]:
     """The engine's request encloses its real compiler worker's activation on one host clock across two processes."""
     mut engines: list[JsonValue] = []
     mut workers: list[JsonValue] = []
-    for file in directory.iterdir().map_err((error) => error.message())?:
-        for line in file.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+    for file in io_result(directory.iterdir())?:
+        for line in io_result(file.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if not json_text_is(row, "operation", "driver_request"):
                 continue
             assert trace_text(row, "clock")? == "host-monotonic-raw"
@@ -843,12 +832,12 @@ def check_worker_clock(directory: Path) -> Result[None, str]:
 
 def trace_text(row: JsonValue, key: str) -> Result[str, str]:
     """Read a required schema string without accepting an absent field."""
-    return row.require(key).map_err((error) => error.message())?.expect_str().map_err((error) => error.message())
+    return required_text(row, key)
 
 
 def trace_number(row: JsonValue, key: str) -> Result[int, str]:
     """Read a required nanosecond or process field without coercion."""
-    return row.require(key).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, key)
 
 
 def check_collection_before_selection() -> Result[None, str]:
@@ -856,7 +845,7 @@ def check_collection_before_selection() -> Result[None, str]:
     scratch = scratch_directory()?
     root = scratch.path()
     project = root.joinpath("project")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     source = project.joinpath("hello.incn")
     write(source, "def main() -> None:\n    println(\"hello\")\n")?
     store = root.joinpath("store")
@@ -888,7 +877,7 @@ def check_collection_before_selection() -> Result[None, str]:
             Some(captured.selected),
         )?
         if produced.code != 0:
-            console = root.joinpath("console.err").read_text("utf-8", "strict").map_err((error) => error.message())?
+            console = io_result(root.joinpath("console.err").read_text("utf-8", "strict"))?
             return Err(f"turn {turn} refused with code {produced.code}: {console}")
         assert produced.evaluations == 1 - turn and produced.native_bakes == 1 - turn, f"turn {turn}: {produced.evaluations} evaluations, {produced.native_bakes} native bakes"
         mut group: list[Transaction] = []
@@ -896,7 +885,7 @@ def check_collection_before_selection() -> Result[None, str]:
             group.append(transaction)
         if let Some(transaction) = produced.transaction:
             group.append(transaction)
-        committed = commit_group(group).map_err((error) => error.message())?
+        committed = store_result(commit_group(group))?
         view_sealed(store, produced.sealed)?
         # The publication handle pins the result while no caller view has selected it.
         collect(store, -1)?
@@ -958,15 +947,15 @@ model Barrier:
 
     def reset(self) -> Result[None, str]:
         """Remove all three markers before the next turn."""
-        self.started.unlink().map_err((error) => error.message())?
-        self.release.unlink().map_err((error) => error.message())?
-        self.finished.unlink().map_err((error) => error.message())?
+        io_result(self.started.unlink())?
+        io_result(self.release.unlink())?
+        io_result(self.finished.unlink())?
         return Ok(None)
 
 
 def write_barrier_program(project: Path, barrier: Barrier) -> Result[Path, str]:
     """Write a program that signals `started`, waits for `release`, then signals `finished`."""
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     started = json_text(JsonValue.string(barrier.started.0))?
     release = json_text(JsonValue.string(barrier.release.0))?
     finished = json_text(JsonValue.string(barrier.finished.0))?
@@ -1018,15 +1007,13 @@ def run_to_barrier(binary: str, source: Path, store: Path, barrier: Barrier) -> 
 
 def collect_superseded(store: Path) -> Result[Collected, str]:
     """Supersede and compact layouts while another process holds an execution lease over the old generation."""
-    fields = store.joinpath("CURRENT").read_text("utf-8", "strict").map_err((error) => error.message())?.strip().split(
+    fields = io_result(store.joinpath("CURRENT").read_text("utf-8", "strict"))?.strip().split(
         " ",
     )
     manifest = store.joinpath(f"snapshots/{fields[0]}.{fields[1][:16]}.manifest")
     for turn in range(4):
-        commit(
-            put(begin(snapshot(store).map_err((error) => error.message())?), "execution-test", str(turn).encode("utf-8")),
-        ).map_err((error) => error.message())?
-    compact(store).map_err((error) => error.message())?
+        store_result(commit(put(begin(store_result(snapshot(store))?), "execution-test", str(turn).encode("utf-8"))))?
+    store_result(compact(store))?
     reclaimed = collect(store, -1)?
     assert manifest.is_file(), "collection discarded a running program's leased generation"
     return Ok(reclaimed)
@@ -1042,7 +1029,7 @@ def process_lifecycle() -> Result[None, str]:
     await_exit(configured, true)?
     scratch = scratch_directory()?
     root = scratch.path()
-    root.joinpath("project").mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.joinpath("project").mkdir(true, true))?
     source = root.joinpath("project/hello.incn")
     write(source, "def main() -> None:\n    println(\"hello\")\n")?
     identity = Identity(
@@ -1123,7 +1110,7 @@ def process_lifecycle() -> Result[None, str]:
                 assert value.status == CompletionStatus.Success
                 assert value.admission_proof.startswith("sha256:")
                 # Capture, the shared unit and this caller's selection publish atomically once.
-                publications = snapshot(root).map_err((error) => error.message())?.generation
+                publications = store_result(snapshot(root))?.generation
                 assert publications == 1, f"native request published {publications} generations instead of 1"
                 completed = true
             Message.Refused(value) =>
@@ -1148,15 +1135,15 @@ def check_idle_service_reuse(binary: str, root: Path, identity: Identity, source
     mut idle_channel = await_service(root, identity)?
     check_unchanged_request(idle_channel, root, source)?
     another = root.joinpath("another-project")
-    another.mkdir(true, true).map_err((error) => error.message())?
+    io_result(another.mkdir(true, true))?
     copied_source = another.joinpath("hello.incn")
-    write(copied_source, source.read_text("utf-8", "strict").map_err((error) => error.message())?)?
+    write(copied_source, io_result(source.read_text("utf-8", "strict"))?)?
     for turn in range(50):
         check_service_reuse(idle_channel, root, copied_source, turn)?
     observations = another.joinpath("target/incan/observations")
     mut ledgers: list[str] = []
     if observations.is_dir():
-        ledgers = sorted([entry.name() for entry in observations.iterdir().map_err((error) => error.message())?])
+        ledgers = sorted([entry.name() for entry in io_result(observations.iterdir())?])
     assert not observations.exists(), f"a native hit repeated unit preparation: {ledgers:?}"
     idle_channel.transport.close()?
     await_exit(idle, true)?
@@ -1165,7 +1152,7 @@ def check_idle_service_reuse(binary: str, root: Path, identity: Identity, source
 
 def check_unchanged_request(mut channel: Channel, root: Path, source: Path) -> Result[None, str]:
     """The first rerun after projection publishes zero durable generations and performs zero capture encodings."""
-    before = snapshot(root).map_err((error) => error.message())?
+    before = store_result(snapshot(root))?
     request = joined([scalar(20, 8), scalar(0, 8)])
     submit = Submit(
         command="run",
@@ -1184,7 +1171,7 @@ def check_unchanged_request(mut channel: Channel, root: Path, source: Path) -> R
         match frame.message:
             Message.Complete(value) =>
                 assert value.status == CompletionStatus.Success
-                assert snapshot(root).map_err((error) => error.message())?.generation == before.generation
+                assert store_result(snapshot(root))?.generation == before.generation
                 complete = true
             Message.Refused(value) => return Err(value.detail)
             _ => pass
@@ -1223,18 +1210,17 @@ def check_service_reuse(mut channel: Channel, root: Path, source: Path, turn: in
                 assert captured
                 assert value.binding_outcome == BindingOutcome.Selected
                 assert value.status == CompletionStatus.Success
-                proof = parse(report(root, value.observation_handle)?).map_err((error) => error.message())?
+                proof = parse_json(report(root, value.observation_handle)?)?
                 mut counters = ["unit_evaluations", "native_bakes"]
                 if turn > 0:
                     counters.extend(["source_reads", "source_hashes", "epoch_reads"])
                 else:
-                    assert proof.require("epoch_reads").map_err((error) => error.message())?.expect_int().map_err(
-                        (error) => error.message(),
+                    assert required_int(
+                        proof,
+                        "epoch_reads",
                     )? == 0, "the new virtual view reread its already captured epoch"
                 for name in counters:
-                    assert proof.require(name).map_err((error) => error.message())?.expect_int().map_err(
-                        (error) => error.message(),
-                    )? == 0
+                    assert required_int(proof, name)? == 0
                 match read_program(root, value.result_handles)?:
                     None => return Err("completed program descriptor is missing")
                     Some(unit) =>

@@ -2,7 +2,7 @@
 
 from rust::std::time import Instant
 from std.fs import Path
-from check_support import git
+from check_support import git, io_result, make_directory
 from reference_cache import CensusInputs
 from release import PreparedInstallation, installed_verification
 from release_helpers import manifest_string
@@ -24,14 +24,14 @@ pub def assert_installed_verification_retention(output: Path, starting_sha: str,
     evidence = output.joinpath("ci/run.fixture")
     log = evidence.joinpath("contracts.log")
     oven = home.joinpath("bin/incan")
-    oven.parent().mkdir(true, true).map_err((error) => error.message())?
-    _ = Path("/usr/bin/true").copy(oven, true, true).map_err((error) => error.message())?
+    make_directory(oven.parent())?
+    _ = io_result(Path("/usr/bin/true").copy(oven, true, true))?
     runner = evidence.joinpath("runner/target/incan/debug/bin/contracts")
     dependency = home.joinpath("bakery/runner-dependency")
     verifier = verification.joinpath("scripts/verify_installation.incn")
     scratch = evidence.joinpath("scratch")
     for path in [verifier, runner, dependency, log, scratch.joinpath("consumed")]:
-        path.parent().mkdir(true, true).map_err((error) => error.message())?
+        make_directory(path.parent())?
         write(path, "fixture\n")?
     inputs = CensusInputs(
         oven="", lsp="", manifest="", fixtures="", runner="", runner_manifest="", stdlib="", timeout_seconds=1,
@@ -79,9 +79,9 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     manifest = toolchain.joinpath("toolchain.json")
     sysroot = home.parent().joinpath("relocated-rust")
     lsp = home.joinpath("bin/incan-lsp")
-    sysroot.mkdir(true, true).map_err((error) => error.message())?
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("sysroot").symlink_to(sysroot).map_err((error) => error.message())?
+    make_directory(sysroot)?
+    make_directory(toolchain)?
+    io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
     write(manifest, "{\"sysroot\":\"sysroot\"}\n")?
     write(lsp, "language server fixture\n")?
     inputs = CensusInputs(
@@ -97,7 +97,7 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     assert manifest_string(receipt, "launcher_sha256")? == inputs.oven and manifest_string(receipt, "lsp_sha256")? == inputs.lsp
     assert manifest_string(receipt, "contracts_log")? == "ci/run.fixture/contracts.log"
     assert manifest_string(receipt, "contracts_log_sha256")? == digest(log)?
-    assert manifest_string(receipt, "sysroot")? == sysroot.resolve().map_err((error) => error.message())?.0
+    assert manifest_string(receipt, "sysroot")? == io_result(sysroot.resolve())?.0
 
     assert verified_installation(home, source, wrong_sha, log, inputs).is_err()
     outside_log = source.parent().parent().joinpath("outside-census.log")
@@ -114,4 +114,4 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
 
 def write(path: Path, text: str) -> Result[None, str]:
     """Write a small UTF-8 fixture to an already prepared directory."""
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(text, "utf-8", "strict", None))

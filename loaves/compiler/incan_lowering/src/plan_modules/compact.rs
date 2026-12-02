@@ -14,6 +14,7 @@ use internal_models_bindings::{complete_view, single_row_reference_prefix, take_
 use sha2::{Digest, Sha256};
 
 use super::{FRAME_LIST, ListedFrame, PlanModuleSelection, framed_bytes, parse_frame_list, read_selection_file};
+use crate::plan_indices::recorded_length;
 
 // A row header, maximum encoded payload length, first reference and seven-byte selector fit in this prefix.
 const NOTE_PREFIX_BYTES: usize = 32;
@@ -49,7 +50,7 @@ pub fn read_plan_module_admissions(
     let mut scalar = BTreeSet::new();
     let frames = OnceCell::new();
     for entry in paths {
-        let entry = entry.map_err(|error| error.to_string())?;
+        let entry = entry.map_err(|error| format!("cannot list {}: {error}", directory.display()))?;
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
         let Some(suffix) = [ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE]
@@ -104,7 +105,7 @@ fn note_prefix(entry: &std::fs::DirEntry) -> Option<Vec<u8>> {
     let mut prefix = Vec::with_capacity(NOTE_PREFIX_BYTES);
     std::fs::File::open(entry.path())
         .ok()?
-        .take(NOTE_PREFIX_BYTES as u64)
+        .take(recorded_length(NOTE_PREFIX_BYTES))
         .read_to_end(&mut prefix)
         .ok()?;
     #[cfg(test)]
@@ -114,7 +115,10 @@ fn note_prefix(entry: &std::fs::DirEntry) -> Option<Vec<u8>> {
 
 /// Decode one bounded note and retain exactly the bytes its settled fingerprint names.
 fn read_note(entry: &std::fs::DirEntry) -> Result<(RequestModuleNote, Vec<u8>), String> {
-    if !entry.file_type().map_err(|error| error.to_string())?.is_file() {
+    let kind = entry
+        .file_type()
+        .map_err(|error| format!("cannot inspect {}: {error}", entry.path().display()))?;
+    if !kind.is_file() {
         return Err("module admission is not an ordinary staged file".into());
     }
     let encoded = read_selection_file(&entry.path(), MAX_PLAN_MODULE_SELECTION_BYTES)?;
@@ -191,14 +195,17 @@ fn selected_module_definitions(
             let frame = offered
                 .get(&basename)
                 .ok_or("selected positioned module has no staged page")?;
-            if hex::encode(frame.content) != selected.digest || frame.length as u64 > MAX_PLAN_MODULE_SELECTION_BYTES {
+            if hex::encode(frame.content) != selected.digest
+                || recorded_length(frame.length) > MAX_PLAN_MODULE_SELECTION_BYTES
+            {
                 return Err("positioned Plan frame does not name a bounded selected page".into());
             }
-            let segment = std::fs::metadata(&frame.segment).map_err(|error| error.to_string())?;
+            let segment = std::fs::metadata(&frame.segment)
+                .map_err(|error| format!("cannot inspect {}: {error}", frame.segment.display()))?;
             if !segment.is_file()
                 || frame
                     .offset
-                    .checked_add(frame.length as u64)
+                    .checked_add(recorded_length(frame.length))
                     .is_none_or(|end| end > segment.len())
             {
                 return Err("selected positioned Plan frame is outside its segment".into());
@@ -236,7 +243,8 @@ fn selected_module_definitions(
 /// Admit this request's actual frame inventory once before reading any offered positioned ranges.
 fn current_frame_list(products: &Path) -> Result<HashMap<String, ListedFrame>, String> {
     let bytes = read_selection_file(&products.join(FRAME_LIST), MAX_PLAN_MODULE_SELECTION_BYTES)?;
-    let text = std::str::from_utf8(&bytes).map_err(|error| error.to_string())?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| format!("selected Plan frame list {FRAME_LIST} is not UTF-8 text: {error}"))?;
     let frames = parse_frame_list(text).ok_or("malformed selected Plan frame list")?;
     if frames.len() != text.lines().count() {
         return Err("selected Plan frame list repeats a page name".into());
@@ -246,7 +254,6 @@ fn current_frame_list(products: &Path) -> Result<HashMap<String, ListedFrame>, S
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
     use std::path::Path;
 
     use incan_mir_plan_native::{
@@ -263,6 +270,7 @@ mod tests {
         AdmittedDefinition, DECODED_NOTES, NOTE_PREFIX_BYTES, POSITIONED_BACKING_BYTES, PREFIX_BYTES,
         WHOLE_ADMISSION_SELECTOR, read_plan_module_admissions,
     };
+    use crate::file_access;
     use crate::plan_modules::{FRAME_LIST, PlanModuleSelection, tests::directory};
 
     /// Build one native positioned page with an independently known definition and nonempty product.
@@ -395,13 +403,12 @@ mod tests {
         note: &Path,
         whole_bytes: Vec<u8>,
     ) -> Result<(), String> {
-        let write = |path: &Path, value: &[u8]| fs::write(path, value).map_err(|error| error.to_string());
         let ordinary = admissions.join(format!("{}{ADMITTED_MODULE_NOTE}", hex::encode("ordinary")));
         let ordinary_note = ordinary_complete_note();
-        write(&ordinary, &encode_module_note(&ordinary_note)?)?;
+        file_access::write_file(&ordinary, &encode_module_note(&ordinary_note)?)?;
         let malformed_scalar = admissions.join(format!("{}{ADMITTED_MODULE_NOTE}", hex::encode("old")));
         let malformed = b"malformed legacy diagnostic";
-        write(&malformed_scalar, malformed)?;
+        file_access::write_file(&malformed_scalar, malformed)?;
         DECODED_NOTES.with(|read| read.set((0, 0)));
         PREFIX_BYTES.with(|read| read.set(0));
         assert!(read_plan_module_admissions(root, None)?.is_empty());
@@ -414,9 +421,9 @@ mod tests {
             PREFIX_BYTES.with(std::cell::Cell::get),
             2 * NOTE_PREFIX_BYTES + malformed.len()
         );
-        write(note, &whole_bytes)?;
+        file_access::write_file(note, &whole_bytes)?;
         assert!(read_plan_module_admissions(root, None).is_err());
-        write(note, &whole_bytes[..whole_bytes.len() - 1])?;
+        file_access::write_file(note, &whole_bytes[..whole_bytes.len() - 1])?;
         assert!(
             read_plan_module_admissions(root, None).is_err(),
             "an unpinned whole-module note with a damaged body was ignored"
@@ -427,7 +434,7 @@ mod tests {
             .ok_or("whole module note omitted its reference selector")?;
         let mut damaged_digest = whole_bytes;
         damaged_digest[dictionary + WHOLE_ADMISSION_SELECTOR.len()] ^= 1;
-        write(note, &damaged_digest)?;
+        file_access::write_file(note, &damaged_digest)?;
         assert!(
             read_plan_module_admissions(root, None).is_err(),
             "an unpinned whole-module note with a damaged description digest was ignored"
@@ -439,9 +446,9 @@ mod tests {
     /// Require the current staged positioned bytes and independent note, preserving an old scalar in the same scan.
     #[test]
     fn compact_notes_resolve_one_exact_positioned_page() -> Result<(), String> {
-        let root = directory("compact-positioned");
+        let root = directory("compact-positioned")?;
         let admissions = root.join("admissions");
-        fs::create_dir_all(&admissions).map_err(|error| error.to_string())?;
+        file_access::create_dir(&admissions)?;
         let (encoded, definition) = positioned_fixture()?;
         let page_digest = hex::encode(Sha256::digest(&encoded));
         let pin = [0x6cu8; 32];
@@ -459,13 +466,12 @@ mod tests {
         let page_name = format!("{}{POSITIONED_MODULE_PAGE}", hex::encode("probe"));
         let page = root.join(&page_name);
         let companion = root.join(format!("{page_name}.digest"));
-        let write = |path: &Path, value: &[u8]| fs::write(path, value).map_err(|error| error.to_string());
-        write(&note, &whole_bytes)?;
-        write(&page, &encoded)?;
-        write(&companion, page_digest.as_bytes())?;
+        file_access::write_file(&note, &whole_bytes)?;
+        file_access::write_file(&page, &encoded)?;
+        file_access::write_file(&companion, page_digest.as_bytes())?;
         let scalar = legacy_scalar_note();
         let scalar_path = admissions.join(format!("{}{PARTIAL_MODULE_NOTE}", hex::encode("legacy")));
-        write(&scalar_path, &encode_module_note(&scalar)?)?;
+        file_access::write_file(&scalar_path, &encode_module_note(&scalar)?)?;
         write_module_placement(&format!("{}.placement", scalar_path.display()), &scalar)?;
         assert_eq!(read_module_admission(&scalar_path.to_string_lossy())?, scalar);
         let read = || read_plan_module_admissions(&root, Some(&selected));
@@ -481,26 +487,26 @@ mod tests {
             output: "foreign-output".into(),
             ..compact.clone()
         };
-        write(&note, &encode_whole_module_admission(&foreign_output)?)?;
+        file_access::write_file(&note, &encode_whole_module_admission(&foreign_output)?)?;
         assert!(
             read().is_err(),
             "another output key matched the accepted compact selection"
         );
-        write(&note, &whole_bytes)?;
+        file_access::write_file(&note, &whole_bytes)?;
 
         let mut damaged = encoded.clone();
         damaged[0] ^= 1;
-        write(&page, &damaged)?;
+        file_access::write_file(&page, &damaged)?;
         assert!(
             read().is_err(),
             "the selected positioned digest companion masked damaged bytes"
         );
-        fs::remove_file(&page).map_err(|error| error.to_string())?;
-        fs::remove_file(&companion).map_err(|error| error.to_string())?;
+        file_access::remove_file(&page)?;
+        file_access::remove_file(&companion)?;
         assert!(read().is_err(), "the selected positioned page disappeared");
 
         let segment = root.join("segment");
-        write(&segment, &[b"segment".as_slice(), &encoded].concat())?;
+        file_access::write_file(&segment, &[b"segment".as_slice(), &encoded].concat())?;
         let frame = root.join(FRAME_LIST);
         let indexed = |offset| {
             format!(
@@ -509,26 +515,26 @@ mod tests {
                 encoded.len(),
             )
         };
-        write(&frame, indexed(7).as_bytes())?;
+        file_access::write_file(&frame, indexed(7).as_bytes())?;
         POSITIONED_BACKING_BYTES.with(|count| count.set((0, 0)));
         let framed = read()?;
         let frame_backing = POSITIONED_BACKING_BYTES.with(|count| count.replace((0, 0)));
         assert_eq!(framed.len(), 1);
         assert!(framed[0].definitions == [definition]);
-        write(&frame, indexed(encoded.len() + 20).as_bytes())?;
+        file_access::write_file(&frame, indexed(encoded.len() + 20).as_bytes())?;
         assert!(read().is_err(), "an out-of-range compact frame was admitted");
-        write(&frame, indexed(7).as_bytes())?;
+        file_access::write_file(&frame, indexed(7).as_bytes())?;
         let stale = admissions.join(format!("{}{ADMITTED_MODULE_NOTE}.placement", hex::encode("probe")));
-        write(&stale, b"legacy placement")?;
+        file_access::write_file(&stale, b"legacy placement")?;
         assert!(
             read().is_err(),
             "the complete positioned note accepted a stale placement"
         );
-        fs::remove_file(&stale).map_err(|error| error.to_string())?;
-        fs::remove_file(&note).map_err(|error| error.to_string())?;
+        file_access::remove_file(&stale)?;
+        file_access::remove_file(&note)?;
 
         assert_unpinned_requests_skip_scalar_notes(&root, &admissions, &note, whole_bytes)?;
-        fs::remove_dir_all(&root).map_err(|error| error.to_string())?;
+        file_access::remove_dir(&root)?;
         assert_eq!(
             [copy_backing, frame_backing],
             [(encoded.len(), 0); 2],

@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 use incan_semantics_core::body_ir::loaf_item_path;
 use incan_semantics_core::{SemanticSourceTargetKind, SymbolNamespace, decode_incan_symbol_identity};
+use internal_models_native::record_lengths::record_length;
 
 use crate::body::{
     BasicBlock, Callee, CalleeKind, Local, Operand, Parameter, Place, Terminator, TerminatorKind, Unwind,
@@ -305,7 +306,7 @@ pub fn valid_ordinal_product(encoded: &[u8]) -> bool {
         .nominals
         .iter()
         .enumerate()
-        .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, ordinal as i64))
+        .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, record_length(ordinal)))
         .collect();
     restore_product(&stored, &ordinals).is_ok()
 }
@@ -494,7 +495,7 @@ impl PlacedRecord {
             .nominals
             .iter()
             .enumerate()
-            .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, ordinal as i64))
+            .map(|(ordinal, nominal)| NominalReference::unnamed(nominal.kind, record_length(ordinal)))
             .collect();
         restore_product(&self.stored, &ordinals).is_ok()
     }
@@ -759,11 +760,18 @@ pub(crate) fn store_binding(path: &str) -> Result<String, String> {
     // `from rust::std::vec import Vec` does. A function of another crate the unit links, as a Loaf's Rust facet
     // exports one, keeps the path that crate exports it at: a product is restored only under the producer profile
     // that keyed it, which fingerprints every dependency interface and Rust facet, and only by a unit that links the
-    // crate (`PlacedRecord::restore`).
-    if native_crate(path).is_some() {
+    // crate (`PlacedRecord::restore`). A slice's inherent method (`[]::len`, `[]::to_vec`) is Rust's own item, as a
+    // primitive's `f64::powf` is.
+    if native_crate(path).is_some() || slice_method(path) {
         return Ok(format!("{RUST_BINDING}{path}"));
     }
     Err(UNBOUND_EXTERNAL.to_owned())
+}
+
+/// Whether `path` names an inherent method of Rust's primitive slice, by the `[]` owner the driver resolves it under.
+fn slice_method(path: &str) -> bool {
+    path.split_once("::")
+        .is_some_and(|(owner, method)| owner == "[]" && !method.is_empty())
 }
 
 /// The crate a native item path `<crate>::<item>` names, when its first segment is a Rust crate name.

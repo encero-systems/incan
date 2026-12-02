@@ -13,6 +13,7 @@ from std.fs import Path
 from std.json import JsonValue
 from cli_help import render
 from home_paths import TOOLCHAIN, home
+from error_text import json_result
 
 pub const DOCTOR_USAGE: str = "incan tools doctor [--format text|json]"
 const PROGRAMS: FrozenList[str] = ["incan", "oven", "incan-lsp"]
@@ -66,7 +67,9 @@ pub def doctor(format: str) -> Result[i32, str]:
         Err(reason) => home_text = f"(unavailable: {reason})"
         Ok(directory) =>
             home_text = directory.0
-            installed = toolchains(directory)
+            match toolchains(directory):
+                Ok(found) => installed = found
+                Err(reason) => home_text = f"{directory.0} (toolchains unavailable: {reason})"
             for program in PROGRAMS:
                 bin[program] = entry(directory.joinpath("bin").joinpath(program).0)
     mut resolved: Dict[str, Option[Entry]] = {}
@@ -74,9 +77,7 @@ pub def doctor(format: str) -> Result[i32, str]:
         resolved[program] = on_path(program)
     if format == "json":
         println(
-            document(running, working.0, home_text, installed, resolved, bin)
-                .to_pretty_json()
-                .map_err((error) => error.message())?,
+            json_result(document(running, working.0, home_text, installed, resolved, bin).to_pretty_json())?,
         )
         return Ok(0)
     mut lines = ["Incan tools doctor", f"version: {TOOLCHAIN}", f"current_exe: {running}", f"cwd: {working.0}"]
@@ -103,16 +104,19 @@ def state(installed: list[str]) -> str:
     return "not installed; run `incan toolchain install ARCHIVE`"
 
 
-def toolchains(directory: Path) -> list[str]:
-    """The toolchain versions installed in the home."""
+def toolchains(directory: Path) -> Result[list[str], str]:
+    """
+    The toolchain versions installed in the home; none when it has no `toolchains` directory yet, and the listing
+    failure when that directory cannot be listed.
+    """
+    installed = directory.joinpath("toolchains")
+    if not installed.is_dir():
+        return Ok([])
     mut names: list[str] = []
-    match directory.joinpath("toolchains").iterdir():
-        Err(_) => return names
-        Ok(entries) =>
-            for item in entries:
-                if item.is_dir() and not item.name().startswith("."):
-                    names.append(item.name())
-    return sorted(names)
+    for item in installed.iterdir().map_err((error) => f"cannot {error.message()}")?:
+        if item.is_dir() and not item.name().startswith("."):
+            names.append(item.name())
+    return Ok(sorted(names))
 
 
 def entry(path: str) -> Entry:

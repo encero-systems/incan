@@ -2,7 +2,10 @@
 //! its own canonical identity, so a consumer checked against the published namespace resolves and refuses each call
 //! exactly as a consumer checked against the provider's source does.
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, CheckedNamespaceInterface, CompileError, FunctionOverloadInfo, ModuleDependencyInterface,
+    Program, Symbol, SymbolKind, TypeChecker,
+};
 
 /// A provider with two overload sets: `convert` selects by its argument type, and any call of `pick` with one
 /// argument matches both of its overloads.

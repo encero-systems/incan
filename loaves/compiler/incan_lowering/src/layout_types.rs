@@ -1,5 +1,6 @@
 //! Resolve complete checked carrier and collection types against one retained native layout context.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::types::collections::{CollectionTypeId, as_str as collection_name, from_str as collection_type};
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
 use incan_mir_plan_native::{
@@ -13,12 +14,13 @@ use incan_semantics_core::{
 
 use crate::closures::semantic_input;
 use crate::compiler_record_adapters::{authored_plan_symbol_id, semantic_key_matches_native};
-use crate::decls::{library_enum_item, library_item};
+use crate::decls::{has_derive, library_enum_item, library_item};
 use crate::enums::enum_type;
 use crate::lists::{exclusive_reference, list_parameter_type};
 use crate::models::{hashed_element, model_type};
 use crate::native_type_identity::{ConstructorIndex, OWNED_CALLABLE_STORAGE, constructor_index};
 use crate::numerics::sized_numeric;
+use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::tuple_element;
 
 /// Require a retained nominal carrier and unchanged loan mode; rustc proves exact type equality before any move.
@@ -63,7 +65,7 @@ fn alias_reference_mode(ty: &PlanType) -> i64 {
 fn retained_nominal_carrier(nominals: &[NominalDeclaration], ty: &PlanType) -> bool {
     match ty {
         PlanType::Model(owner, _) | PlanType::ModelRef(owner, _) | PlanType::ModelMutRef(owner, _) => {
-            let declaration = &nominals[*owner as usize];
+            let declaration = &nominals[table_position(*owner)];
             if !library_item(declaration).is_empty() {
                 return true;
             }
@@ -96,7 +98,10 @@ pub fn native_source_type(
     if intrinsic_carrier(ty) {
         for (index, declaration) in intrinsics.iter().enumerate() {
             if semantic_key_matches_native(&declaration.semantic_key, ty)? {
-                return Ok(PlanType::Enum(carrier_index(index as i64), declaration.name.clone()));
+                return Ok(PlanType::Enum(
+                    carrier_index(plan_index(index)),
+                    declaration.name.clone(),
+                ));
             }
         }
     }
@@ -112,14 +117,10 @@ pub fn native_source_type(
             return Ok(PlanType::NativeTraitObject(path.clone(), *send, *sync));
         }
         IncanType::NativeArray { element, length } => {
-            let count = *length;
-            if count > 9_223_372_036_854_775_807u64 {
+            let Ok(count) = i64::try_from(*length) else {
                 return Err("unsupported Body IR native array length exceeds the plan integer range".into());
-            }
-            return Ok(PlanType::NativeArray(
-                vec![resolve(element, source_file)?],
-                count as i64,
-            ));
+            };
+            return Ok(PlanType::NativeArray(vec![resolve(element, source_file)?], count));
         }
         IncanType::RustInteropPath(path) => {
             if path == "str" {
@@ -345,7 +346,7 @@ pub fn stored_field_type(
         intrinsics,
         "",
     )?;
-    if declaration.owns_callable_field(slot as i64) {
+    if declaration.owns_callable_field(plan_index(slot)) {
         return match ty {
             PlanType::FunctionPointer(signature) => Ok(PlanType::Closure(signature)),
             _ => Err("invalid Body IR owned callable field without a function signature".into()),
@@ -383,7 +384,7 @@ fn layout_reaches(
 ) -> bool {
     match ty {
         PlanType::Model(index, _) => {
-            let reached = &nominals[*index as usize];
+            let reached = &nominals[table_position(*index)];
             if reached.canonical == owner.canonical {
                 return true;
             }
@@ -401,10 +402,10 @@ fn layout_reaches(
             false
         }
         PlanType::Enum(index, _) => {
-            if !is_carrier_index(*index) || carrier_position(*index) as usize >= intrinsics.len() {
+            if !is_carrier_index(*index) || table_position(carrier_position(*index)) >= intrinsics.len() {
                 return false;
             }
-            for variant in &intrinsics[carrier_position(*index) as usize].variants {
+            for variant in &intrinsics[table_position(carrier_position(*index))].variants {
                 for payload in &variant.fields {
                     if layout_reaches(constructors, nominals, enums, unions, intrinsics, owner, payload, path) {
                         return true;
@@ -550,7 +551,7 @@ fn numeric_newtype_iterator(
             return None;
         }
         return match model_type(constructors, nominals, &declaration.field_types[0], "") {
-            Ok(PlanType::Int) => Some(PlanType::Generator(ListLeaf::Model(index as i64, name.clone()), 0)),
+            Ok(PlanType::Int) => Some(PlanType::Generator(ListLeaf::Model(plan_index(index), name.clone()), 0)),
             _ => None,
         };
     }
@@ -568,12 +569,12 @@ fn hashed_leaf(
     if let Some(found) = enum_type(enums, ty) {
         return match found {
             PlanType::Enum(index, name) => {
-                let declaration = &enums[index as usize];
+                let declaration = &enums[table_position(index)];
                 if !library_enum_item(declaration).is_empty() {
                     return Err(format!("unsupported Body IR stdlib enum hashed key {name}"));
                 }
-                let derived = |derive: &str| declaration.derives.iter().any(|retained| retained == derive);
-                if !derived("Eq") || !derived("Hash") {
+                let derived = |id: DeriveId| has_derive(&declaration.derives, id);
+                if !derived(DeriveId::Eq) || !derived(DeriveId::Hash) {
                     return Err(format!(
                         "unsupported Body IR enum hashed key {name} without derived Eq and Hash"
                     ));
@@ -591,7 +592,7 @@ fn hashed_leaf(
         }
         for (index, carrier) in intrinsics.iter().enumerate() {
             if carrier.carrier != Carrier::Declared && semantic_key_matches_native(&carrier.semantic_key, ty)? {
-                return Ok(ListLeaf::Enum(carrier_index(index as i64), carrier.name.clone()));
+                return Ok(ListLeaf::Enum(carrier_index(plan_index(index)), carrier.name.clone()));
             }
         }
         return Err(format!("unsupported Body IR unretained carrier hashed key {ty}"));

@@ -2,4 +2,5 @@
 
 
 pub def encode_report(name: str, value: int) -> str:
+    """Format the report name and integer value as a JSON object."""
     return f'{{"name": "{name}", "value": {value}}}'

@@ -8,6 +8,7 @@ from driver_evidence import DriverEvidence
 from release_helpers import manifest_string, read_json
 from release_support import digest
 from relink_driver import paired_driver_suffix
+from check_support import json_result, required_flag, required_int, required_items
 
 pub model PortableBinaryFact:
     """An exact Bakery Fact and the mode of its placed executable, as observed by the producer."""
@@ -32,9 +33,9 @@ pub model DriverReceipts:
     pub def attach(self, mut receipt: JsonValue) -> Result[None, str]:
         """Attach the available evidence to the final receipt."""
         if not self.diagnostics.is_null():
-            receipt.set("driver_diagnostics", self.diagnostics).map_err((error) => error.message())?
+            json_result(receipt.set("driver_diagnostics", self.diagnostics))?
         if not self.portable_pair.is_null():
-            receipt.set("portable_driver_pair", self.portable_pair).map_err((error) => error.message())?
+            json_result(receipt.set("portable_driver_pair", self.portable_pair))?
         return Ok(None)
 
 
@@ -74,9 +75,9 @@ pub def read_driver_pair(path: Path) -> Result[PortableDriverPair, str]:
 
 def read_binary_fact(document: JsonValue, role: str) -> Result[PortableBinaryFact, str]:
     """Read one original Fact and the executable mode observed at its release build view."""
-    record = document.require(role).map_err((error) => error.message())?
-    fact = record.require("fact").map_err((error) => error.message())?
-    mode = record.require("mode").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+    record = json_result(document.require(role))?
+    fact = json_result(record.require("fact"))?
+    mode = required_int(record, "mode")?
     return Ok(PortableBinaryFact(fact=fact, mode=mode))
 
 
@@ -91,8 +92,8 @@ pub def bind_driver_pair(
     if digest(manifest)? != evidence.manifest_sha256:
         return Err("driver evidence manifest changed before archive binding")
     diagnostics = read_json(manifest)?
-    binary = diagnostics.require("binary").map_err((error) => error.message())?
-    companion = diagnostics.require("companion").map_err((error) => error.message())?
+    binary = json_result(diagnostics.require("binary"))?
+    companion = json_result(diagnostics.require("companion"))?
     driver_digest = manifest_string(binary, "executable_sha256")?
     linker_digest = manifest_string(companion, "executable_sha256")?
     suffix = paired_driver_suffix(driver_digest, linker_digest)
@@ -149,17 +150,17 @@ def fact_member(fact: JsonValue, name: str, program: bool) -> Result[PortableMem
     for member in required_array(fact, "payload")?:
         if manifest_string(member, "path")? != name:
             continue
-        observed = member.require("program").and_then((value) => value.expect_bool()).map_err((error) => error.message())?
+        observed = required_flag(member, "program")?
         if observed != program:
             return Err(f"incorrect portable driver Fact mode for {name}")
-        size = member.require("size").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        size = required_int(member, "size")?
         return Ok(PortableMember(digest=manifest_string(member, "sha256")?, size=size))
     return Err(f"portable driver Fact does not contain {name}")
 
 
 def required_array(document: JsonValue, name: str) -> Result[list[JsonValue], str]:
     """Read a required JSON array from the producer's Fact representation."""
-    return document.require(name).and_then((value) => value.expect_array()).map_err((error) => error.message())
+    return required_items(document, name)
 
 
 def require_member(path: Path, member: PortableMember, executable_mode: Option[int]) -> Result[None, str]:

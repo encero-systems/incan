@@ -26,6 +26,7 @@ use crate::list_values::{checked_list_argument, has_slice_projection, list_borro
 use crate::lists::is_list;
 use crate::lists::{list_element, require_list_shape};
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::plan_index;
 use crate::static_storage::read_static;
 use crate::strings::{emit_text_helper, text_helper_arity};
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -184,7 +185,7 @@ pub fn lower_text_helper(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    if arguments.len() as i64 != text_helper_arity(name) {
+    if plan_index(arguments.len()) != text_helper_arity(name) {
         return Err("invalid Body IR string helper arity".into());
     }
     let incoming = builder.owned.clone();
@@ -249,6 +250,25 @@ pub fn borrow_slice_operand(
             let sliced = checked_list_argument(builder, value, false, span)?;
             return list_slice_view(builder, sliced, elements, false, span);
         }
+        // A static list is lent through the loan of its storage that the vector route takes.
+        if read.place.global().is_some() {
+            let reference = checked_list_argument(builder, value, mutable, span)?;
+            return list_slice_view(builder, reference, elements, mutable, span);
+        }
+        // A list stored as an element is lent in place under a shared read; any other element read lends the copy
+        // the vector route reads.
+        if is_element_place(builder, &read.place)? {
+            let stored = if read.fact == OwnershipFact::Borrow && !mutable {
+                shared_element_place(builder, &read.place, span)?
+            } else {
+                None
+            };
+            let reference = match stored {
+                Some(element) => list_borrow(builder, element, false, span)?,
+                None => checked_list_argument(builder, value, mutable, span)?,
+            };
+            return list_slice_view(builder, reference, elements, mutable, span);
+        }
         let place = scalar_place(builder, &read.place, span)?;
         let actual = place_type(&builder.locals, &place);
         if let Some(view) = borrow_array_slice(builder, &place, elements, mutable, &read.fact, span)? {
@@ -290,7 +310,8 @@ pub fn borrow_slice_operand(
     list_slice_view(builder, reference, elements, mutable, span)
 }
 
-/// Convert an already selected vector loan to its exact slice view without reading or copying its elements.
+/// Convert an already selected vector loan to its exact slice view without reading or copying its elements. A shared
+/// slice view of the same elements, a lent slice input, already is that view.
 pub fn list_slice_view(
     builder: &mut Builder,
     reference: Operand,
@@ -307,6 +328,9 @@ pub fn list_slice_view(
         (PlanType::SliceRef(elements.to_vec()), "core::convert::AsRef::as_ref")
     };
     let parameter = value_type(builder, &reference)?;
+    if parameter == reference_type && !mutable {
+        return Ok(reference);
+    }
     let (element, depth) = require_list_shape(&parameter, "unsupported Body IR native slice owner")?;
     if depth < 1 || list_element(&element, depth) != elements[0] {
         return Err("unsupported Body IR native slice element mismatch".into());

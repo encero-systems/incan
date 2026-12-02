@@ -1,6 +1,6 @@
 //! Syntactic regions collected from declarations, methods and bodies, and their resolution per byte.
 
-use super::*;
+use super::{Declaration, Program, Region, RegionCollector, RegionKind, Spanned, Statement};
 
 /// Collect every AST byte region that refines the token stream's default identifier classification.
 ///

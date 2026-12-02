@@ -1,5 +1,7 @@
 """Verify the installed-verification gate plan and the checks the census carries for the other gates."""
 
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from std.tempfile import TemporaryDirectory
 from oven_tests import PROJECT_RESERVATION_BYTES, selected_builder_bakery
 from release_support import TOOLCHAIN_DIRECTORY, builder_bakery, check_baseline, installed_builder_bakery
@@ -20,6 +22,7 @@ from verify_installation import (
     verification_phase_names,
     verification_phase_plans,
 )
+from check_support import io_result, make_directory, write
 
 const BASELINE: str = "behavior/a/a\n"
 
@@ -70,19 +73,19 @@ def test_installed_tests_reuse_build_units_only_while_the_installation_has_their
     the builder's bakery only while the installed toolchain carries every native generation the build home holds;
     otherwise it asks the installation's own bakery, so no unit naming a generation the installation lacks is reused.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     build = root.joinpath("build-home")
     installed = root.joinpath("verification-home")
     built = build.joinpath(TOOLCHAIN_DIRECTORY).joinpath("native")
     carried = installed.joinpath(TOOLCHAIN_DIRECTORY).joinpath("native")
     for generation in ["runtime-a", "std-b"]:
-        built.joinpath(generation).mkdir(true, true).map_err((error) => error.message())?
+        make_directory(built.joinpath(generation))?
     for generation in ["runtime-a", "std-b", "std-c"]:
-        carried.joinpath(generation).mkdir(true, true).map_err((error) => error.message())?
+        make_directory(carried.joinpath(generation))?
     selected = root.joinpath("release-bakery")
     assert installed_builder_bakery(selected.0, build, installed)? == selected.0
-    built.joinpath("seed-runtime").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(built.joinpath("seed-runtime"))?
     assert installed_builder_bakery(selected.0, build, installed)? == installed.joinpath("bakery").0
     return Ok(None)
 
@@ -92,7 +95,7 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
     The release names the bakery its builds used: the one `INCAN_BAKERY` selected, else the build home's own. The
     installed Loaf and Rust-facet tests ask that bakery, and the build home's only when the release named none.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     selected = root.joinpath("selected-bakery")
     home = root.joinpath("build-home")
@@ -100,10 +103,10 @@ def test_installed_release_tests_reuse_the_bakery_the_builder_compiled_into() ->
     assert builder_bakery("", home) == home.joinpath("bakery").0
     assert selected_builder_bakery("", "") == ""
     assert selected_builder_bakery(selected.0, home.0) == ""
-    selected.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(selected)?
     assert selected_builder_bakery(selected.0, home.0) == selected.0
     assert selected_builder_bakery("", home.0) == ""
-    home.joinpath("bakery").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(home.joinpath("bakery"))?
     assert selected_builder_bakery("", home.0) == home.joinpath("bakery").0
     assert selected_builder_bakery(selected.0, home.0) == selected.0
     return Ok(None)
@@ -117,31 +120,31 @@ def test_every_installed_gate_starts_at_once_and_bounds_its_own_children() -> Re
     for jobs in [1, 2, 6]:
         assert verification_gate_width(jobs) == len(verification_phase_names(jobs))
     assert verification_phase_arguments("census", Path("/run"), 2, 900)[3] == "2"
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     run = temporary.path()
     cause = run.joinpath("census-runner-failure.txt")
     runner_log = run.joinpath("runner-build.log")
     refusal = f"runner-build failed with status 7; log: {runner_log.0}"
     aggregate = "installed verification phase failures: oven, census, memory"
     failures = ["oven", "census", "memory"]
-    cause.write_text(refusal, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(cause, refusal)?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + refusal
     mixed_endings = refusal + "\r\ncompiler detail\ra second detail"
-    cause.write_bytes(mixed_endings.encode("utf-8")).map_err((error) => error.message())?
+    io_result(cause.write_bytes(mixed_endings.encode("utf-8")))?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + mixed_endings
     assert installed_verification_failure(run, ["oven"]) == "installed verification phase failures: oven"
     phase_log = run.joinpath("phase-census.log")
     fallback = aggregate + f"\nCensus phase log: {phase_log.0}"
-    cause.write_bytes(b"\xff").map_err((error) => error.message())?
+    io_result(cause.write_bytes(b"\xff"))?
     assert installed_verification_failure(run, failures) == fallback
     byte_limit = "".join(list.repeat("x", 8190)) + "\r\n"
-    cause.write_bytes(byte_limit.encode("utf-8")).map_err((error) => error.message())?
+    io_result(cause.write_bytes(byte_limit.encode("utf-8")))?
     assert installed_verification_failure(run, failures) == aggregate + "\n" + byte_limit
     oversized = (byte_limit + "x").encode("utf-8")
     assert len(oversized) == 8193
-    cause.write_bytes(oversized).map_err((error) => error.message())?
+    io_result(cause.write_bytes(oversized))?
     assert installed_verification_failure(run, failures) == fallback
-    empty = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    empty = io_result(TemporaryDirectory.try_new())?
     empty_log = empty.path().joinpath("phase-census.log")
     assert installed_verification_failure(empty.path(), failures) == aggregate + f"\nCensus phase log: {empty_log.0}"
     return Ok(None)
@@ -183,24 +186,29 @@ def test_the_oven_step_runs_twice_the_release_jobs_and_reserves_a_project_share_
 def test_the_relocation_audit_refuses_text_naming_any_builder_path() -> Result[None, str]:
     """
     Installed text naming the build home or the build source below it is refused, by whichever path it names; content
-    that is not UTF-8 text is not read as records, so it is not refused.
+    that is not UTF-8 text is not read as records, so it is not refused, and a file that cannot be read fails the audit.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     home = temporary.path().joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     notes = toolchain.joinpath("share")
-    notes.mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("toolchain.json").write_text("{}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(notes)?
+    write(toolchain.joinpath("toolchain.json"), "{}\n")?
     builders = ["/build/home", "/build/source"]
     audit_relocation(home, builders)?
     note = notes.joinpath("note.txt")
     for builder in builders:
-        note.write_text(f"made in {builder}/loaves/x\n", "utf-8", "strict", None).map_err((error) => error.message())?
+        write(note, f"made in {builder}/loaves/x\n")?
         match audit_relocation(home, builders):
             Ok(_) => return Err(f"installed text naming {builder} passed the relocation audit")
             Err(message) => assert message == f"installed records name the builder: {builder}", message
-    note.write_bytes(b"\xff\xfe/build/home/x").map_err((error) => error.message())?
+    io_result(note.write_bytes(b"\xff\xfe/build/home/x"))?
     audit_relocation(home, builders)?
+    set_permissions(note.0, Permissions.from_mode(0)).map_err((error) => str(error))?
+    match audit_relocation(home, builders):
+        Ok(_) => return Err("an unreadable installed file passed the relocation audit")
+        Err(message) => assert message.startswith("cannot audit installed file: "), message
+    set_permissions(note.0, Permissions.from_mode(420)).map_err((error) => str(error))?
     return Ok(None)
 
 

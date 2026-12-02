@@ -3,7 +3,7 @@
 use crate::error::PlanError;
 use crate::plan::SourceSpan;
 use rustc_span::source_map::SourceMap;
-use rustc_span::{BytePos, DUMMY_SP, FileName, SourceFile, Span, StableSourceFileId, SyntaxContext};
+use rustc_span::{BytePos, DUMMY_SP, FileName, Pos, SourceFile, Span, StableSourceFileId, SyntaxContext};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -190,8 +190,8 @@ impl<'a> Sources<'a> {
         // rustc's line table, computed once per file, locates the line; rescanning the text before it for every
         // span made span construction quadratic in the file's length.
         let starts = source.lines();
-        let offset = starts.get(line).ok_or_else(invalid)?.0 as usize;
-        let end = starts.get(line + 1).map_or(text.len(), |next| next.0 as usize);
+        let offset = starts.get(line).ok_or_else(invalid)?.to_usize();
+        let end = starts.get(line + 1).map_or(text.len(), Pos::to_usize);
         let text = text.get(offset..end).ok_or_else(invalid)?;
         let (within, character) = text.char_indices().nth(column).ok_or_else(invalid)?;
         let start = source.start_pos + BytePos(u32::try_from(offset + within).map_err(|_| invalid())?);
@@ -202,7 +202,7 @@ impl<'a> Sources<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PathBuf, checked_copy, checked_texts, retain_checked_sources};
 
     /// A plan compiled in another process takes its checked texts along: recording them where nothing is recorded
     /// restores a copy with the generated entries.
@@ -217,7 +217,9 @@ mod tests {
 
         retain_checked_sources(&carried)?;
         let copy = checked_copy(name).ok_or("the carried text restored no copy")?;
-        assert_eq!(std::fs::read_to_string(copy).map_err(|error| error.to_string())?, text);
+        let restored =
+            std::fs::read_to_string(&copy).map_err(|error| format!("cannot read {}: {error}", copy.display()))?;
+        assert_eq!(restored, text);
         retain_checked_sources(&[])
     }
 }

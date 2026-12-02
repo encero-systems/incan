@@ -1,8 +1,31 @@
 """Share filesystem and content-pattern operations across documentation contract checks."""
 
 from rust::std::env import current_exe
-from std.fs import Path
-from std.regex import Regex
+from std.fs import IoError, Path
+from std.json import JsonError
+from std.regex import Regex, RegexError
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def regex_result[T](result: Result[T, RegexError]) -> Result[T, str]:
+    """`result` with a pattern failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
 
 
 pub def site_root() -> Result[Path, str]:
@@ -16,7 +39,7 @@ pub def site_root() -> Result[Path, str]:
 
 pub def read(path: Path) -> Result[str, str]:
     """Read one docs contract input as strict UTF-8."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return io_result(path.read_text("utf-8", "strict"))
 
 
 pub def require(mut errors: list[str], condition: bool, message: str) -> None:
@@ -27,13 +50,13 @@ pub def require(mut errors: list[str], condition: bool, message: str) -> None:
 
 pub def matches(pattern: str, text: str) -> Result[bool, str]:
     """Evaluate a content pattern with the standard regex engine."""
-    regex = Regex(pattern).map_err((error) => error.message())?
+    regex = compile_pattern(pattern)?
     return Ok(regex.is_match(text))
 
 
 pub def captures(pattern: str, text: str) -> Result[list[str], str]:
     """Read each first capture in source order."""
-    regex = Regex(pattern).map_err((error) => error.message())?
+    regex = compile_pattern(pattern)?
     return Ok([capture.group(1).unwrap_or("") for capture in regex.captures_iter(text)])
 
 
@@ -49,3 +72,8 @@ pub def distinct(values: list[str]) -> list[str]:
 pub def quoted_list(values: list[str]) -> str:
     """Render apostrophe-free contract paths like the original Python diagnostics."""
     return "[" + ", ".join([f"'{value}'" for value in values]) + "]"
+
+
+pub def compile_pattern(pattern: str) -> Result[Regex, str]:
+    """Compile a content pattern and preserve the regex diagnostic on refusal."""
+    return regex_result(Regex(pattern))

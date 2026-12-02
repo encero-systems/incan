@@ -1,7 +1,10 @@
 //! Statements and suite layout: assert statement forms, the single top-level indent error, blank lines at the start of
 //! and between suites, `if` / `elif` / `else` suite bodies, and `for` tuple bindings.
 
-use super::*;
+use super::{
+    AssertKind, CompileError, Declaration, Expr, Literal, ParseCase, Pattern, PatternArg, Span, Statement, TokenKind,
+    Type, lexer, parse_str, require_function_decl, run_parse_cases, test_failure,
+};
 
 #[test]
 fn test_assert_keyword_lexes_as_identifier() -> Result<(), Vec<CompileError>> {
@@ -17,12 +20,12 @@ fn test_assert_keyword_lexes_as_identifier() -> Result<(), Vec<CompileError>> {
 }
 
 #[test]
-fn test_unexpected_indent_at_toplevel_is_single_clear_error() {
+fn test_unexpected_indent_at_toplevel_is_single_clear_error() -> Result<(), Vec<CompileError>> {
     // We intentionally allow the lexer to emit INDENT/DEDENT tokens at the top-level.
     // The parser should produce a single clear error and avoid cascading failures.
     let source = "  x = 1\n";
     let Err(err) = parse_str(source) else {
-        panic!("Top-level indentation should be rejected by the parser");
+        return Err(test_failure("Top-level indentation should be rejected by the parser"));
     };
     assert_eq!(err.len(), 1, "Parser should return exactly one error (no cascade)");
     assert!(
@@ -30,6 +33,7 @@ fn test_unexpected_indent_at_toplevel_is_single_clear_error() {
         "Error message should clearly indicate the unexpected INDENT token; got: {}",
         err[0].message
     );
+    Ok(())
 }
 
 #[test]
@@ -422,7 +426,7 @@ def f(kind: str) -> int:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             assert_eq!(func.body.len(), 1);
             assert!(matches!(func.body[0].node, Statement::If(_)));
@@ -434,13 +438,13 @@ def f(kind: str) -> int:
         source: "def bind(xs: list[str]) -> list[str]:\n  mut out: list[str] = []\n  for idx, name in enumerate(xs):\n    out.append(name)\n  return out\n",
         check: |_source, program| {
             let Declaration::Function(function) = &program.declarations[0].node else {
-                panic!("expected function declaration");
+                return Err(test_failure("expected function declaration"));
             };
             let Statement::For(for_stmt) = &function.body[1].node else {
-                panic!("expected for statement");
+                return Err(test_failure("expected for statement"));
             };
             let Pattern::Tuple(items) = &for_stmt.pattern.node else {
-                panic!("expected tuple binding pattern");
+                return Err(test_failure("expected tuple binding pattern"));
             };
 
             assert_eq!(items.len(), 2);

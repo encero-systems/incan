@@ -12,8 +12,12 @@ from std.fs import Path
 from observation import FileMetadata, SETTLE_SECONDS, file_metadata, trace
 from publication import publish_binary
 from std.json import JsonValue, parse
+from pub::incan_platform.path_components import names_current_directory
 from intake import ManifestReader, entry_source
 from unit_freshness import fingerprint
+from error_text import json_result
+from files import json_text
+from json_fields import array_value, required_items
 
 # The prefix of every editor view, which the producer recognizes to keep the overlay's records in that view.
 pub const EDITOR_VIEW_PREFIX: str = "editor-"
@@ -130,7 +134,7 @@ pub def mirror_into(
         if path in state.files:
             state.files[path] = None
         mut parent = Path(path).parent()
-        while parent.0 not in ["", "."] and parent.0 not in virtual_directories:
+        while not names_current_directory(parent.0) and parent.0 not in virtual_directories:
             virtual_directories.add(parent.0)
             parent = parent.parent()
     mut written = mirror_directory(state, program, overlay, "", buffers)?
@@ -241,7 +245,7 @@ pub def preparation_stop_report(stopped: OverlayDiagnostic) -> Result[str, str]:
         "severity": JsonValue.string(stopped.severity),
         "primary_span": JsonValue.object({"file": JsonValue.string(stopped.path)}),
     })
-    return JsonValue.object({"diagnostics": JsonValue.array([entry])}).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object({"diagnostics": JsonValue.array([entry])}))
 
 
 pub def report_diagnostics(
@@ -256,9 +260,7 @@ pub def report_diagnostics(
     modules that failed its check so the editor can report the cause on the requesting document too.
     """
     document = parse(report).map_err((error) => f"the check answered no report ({error.message()})")?
-    entries = document.require("diagnostics").map_err((error) => error.message())?.expect_array().map_err(
-        (error) => error.message(),
-    )?
+    entries = required_items(document, "diagnostics")?
     mut found: list[OverlayDiagnostic] = []
     mut imported: set[str] = set()
     for entry in entries:
@@ -304,15 +306,15 @@ def authored_diagnostic(entry: JsonValue, overlay: str, program: str) -> Result[
     """Retain the stable compiler diagnostic while moving its source spans into authored coordinates."""
     mut data = entry
     if let Some(span) = data.get("primary_span"):
-        data.set("primary_span", authored_span(span, overlay, program)?).map_err((error) => error.message())?
+        json_result(data.set("primary_span", authored_span(span, overlay, program)?))?
     if let Some(related) = data.get("related_spans"):
         mut locations: list[JsonValue] = []
-        for location in related.expect_array().map_err((error) => error.message())?:
-            span = location.require("span").map_err((error) => error.message())?
+        for location in array_value(related)?:
+            span = json_result(location.require("span"))?
             mut authored = location
-            authored.set("span", authored_span(span, overlay, program)?).map_err((error) => error.message())?
+            json_result(authored.set("span", authored_span(span, overlay, program)?))?
             locations.append(authored)
-        data.set("related_spans", JsonValue.array(locations)).map_err((error) => error.message())?
+        json_result(data.set("related_spans", JsonValue.array(locations)))?
     return Ok(data)
 
 
@@ -323,7 +325,7 @@ def authored_span(span: JsonValue, overlay: str, program: str) -> Result[JsonVal
     if path == authored:
         return Ok(span)
     mut rewritten = span
-    rewritten.set("file", JsonValue.string(authored)).map_err((error) => error.message())?
+    json_result(rewritten.set("file", JsonValue.string(authored)))?
     return Ok(rewritten)
 
 

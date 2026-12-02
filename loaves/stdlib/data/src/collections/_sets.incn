@@ -113,6 +113,7 @@ pub model OrderedSet[T with (Clone, Eq)]:
         return self.items
 
     pub def index_of(self, value: T) -> int:
+        """Return the insertion position of `value`, or -1 when it is absent."""
         return _value_index(self.items, value)
 
 
@@ -240,9 +241,11 @@ pub model SortedSet[T with (Clone, Ord)]:
         return self.items
 
     pub def index_of(self, value: T) -> int:
+        """Return the sorted position of `value`, found by a linear scan, or -1 when it is absent."""
         return _value_index(self.items, value)
 
     pub def bubble_value_left(mut self, start: int) -> None:
+        """Move the value at `start` left past every greater value, restoring sorted order after an append."""
         mut index = start
         while index > 0 and self.items[index] < self.items[index - 1]:
             self.items.swap(index, index - 1)

@@ -22,10 +22,16 @@ from engine_epochs import prepare_admitted_submit
 from engine_messages import Event, Message, Submit
 from engine_replies import send, send_request_refusal
 from engine_state import service_generation
-from engine_wire import Refusal, zero_id
+from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
 from store_path_conversion import store_path
+
+# Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
+const STORE_ARGUMENT: int = 0
+const PRODUCER_ARGUMENT: int = 1
+const RECORDS_ARGUMENT: int = 2
+const GENERATION_ARGUMENT: int = 3
 
 
 pub model SettlementProgram:
@@ -59,14 +65,16 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     if len(arguments) != 4:
         return Err(transport("settlement requires its store and compiler, records, and service generations"))
     binary = executable().map_err(transport)?
-    if service_generation(binary).map_err(transport)? != arguments[3]:
+    if service_generation(binary).map_err(transport)? != arguments[GENERATION_ARGUMENT]:
         return Err(transport("the installed Oven changed before settlement started"))
     socket = stdin().as_fd().try_clone_to_owned().map_err((error) => transport(str(error)))?
     channel = Channel(transport=Connection.from_stream(UnixStream.from(socket)))
-    return Settlement.run(Path(arguments[0]), arguments[1], arguments[2], channel)
+    return Settlement.run(
+        Path(arguments[STORE_ARGUMENT]), arguments[PRODUCER_ARGUMENT], arguments[RECORDS_ARGUMENT], channel,
+    )
 
 
-class Settlement:
+pub class Settlement:
     """Own one process's request scopes, live execution pins, and bounded deferred receipt metadata."""
 
     store: Path
@@ -85,14 +93,20 @@ class Settlement:
         return settlement.serve()
 
     def serve(mut self) -> Result[None, Refusal]:
-        """Read one command at a time and reap every compiler worker that retires while this process is idle."""
+        """
+        Read one command at a time and reap every compiler worker that retires while this process is idle. A closed
+        stream ends the worker; any other refusal of a frame, such as a malformed header, is returned.
+        """
         while true:
             _ = reap_retained_children().map_err(transport)?
             if not self.channel.transport.readable().map_err(transport)?:
                 sleep(Duration.from_millis(2))
                 continue
             match self.channel.receive():
-                Err(_) => return Ok(None)
+                Err(refusal) =>
+                    if closed_stream(refusal):
+                        return Ok(None)
+                    return Err(refusal)
                 Ok(frame) =>
                     self.channel.acknowledge(frame)?
                     request = frame.header.request
@@ -186,3 +200,11 @@ class Settlement:
         """Acknowledge release only after dropping the store lock in its owning process."""
         self.pins = [pin for pin in self.pins if pin.token != token]
         return send(self.channel, request, Message.Event(Event(status="Released", trace_handle=token)))
+
+
+def closed_stream(refusal: Refusal) -> bool:
+    """Whether a refused frame is the coordinator closing the private stream, which reads as a short or failed read."""
+    match refusal.kind:
+        RefusalKind.ShortRead => return true
+        RefusalKind.Transport => return true
+        _ => return false

@@ -9,6 +9,8 @@ from std.async.time import sleep
 from std.async.task import spawn, yield_now
 
 model Message:
+    """A sample message with a numeric identifier and a text payload."""
+
     id: int
     text: str
 
@@ -40,6 +42,7 @@ async def worker(name: str, iterations: int) -> str:
 
 
 async def main() -> None:
+    """Spawn independent tasks and let two workers take turns at explicit yields."""
     println("=== Async Concurrency Demo ===")
     println("")
     

@@ -45,11 +45,16 @@ mod namespace_crumb;
 mod namespace_layout_pages;
 pub(crate) mod namespace_pages;
 mod runtime_plan_records;
+mod unit_compilation;
 
-use checked_program::*;
-use declaration_validation::*;
+use checked_program::{
+    RuntimeDependencyContext, apply_runtime_requirements, checked_modules, prepare_runtime_layouts,
+    prepare_runtime_requirements, satisfy_runtime_requirements,
+};
+use declaration_validation::{validate_module_declarations, validate_retained_storage};
 use graph_body_pages::read_graph_body_records;
 use runtime_plan_records::{RuntimeCompletion, RuntimePlanRecords, same_requirements};
+use unit_compilation::compile_unit;
 
 /// Environment variable naming the file where the census receives every refusal of one compilation, one per line.
 ///
@@ -331,13 +336,7 @@ fn parse_dependencies(
                 if plan_module_selection.is_some() {
                     return Err("plan module selection digest was supplied more than once".into());
                 }
-                let mut digest = [0; 32];
-                if !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-                    || hex::decode_to_slice(value, &mut digest).is_err()
-                {
-                    return Err("plan module selection digest must be a canonical SHA-256".into());
-                }
-                plan_module_selection = Some(digest);
+                plan_module_selection = Some(canonical_sha256(value)?);
             }
             "--toolchain-root" => anchors.toolchain = Some(PathBuf::from(value)),
             "--bakery-root" => anchors.bakery = Some(PathBuf::from(value)),
@@ -354,25 +353,13 @@ fn parse_dependencies(
     if shared_native.is_some() && unit.toolchain_access.links_sysroot() {
         return Err("shared native linking cannot link the toolchain's own libraries".into());
     }
-    let (graph_body_records, namespace_pages) = match graph_body_directory {
-        Some(path) => {
-            let (records, pages) = read_graph_body_records(
-                path,
-                anchors.bakery.clone(),
-                &unit.project_root,
-                graph_body_output.is_some()
-                    && unit.kind == UnitKind::Program
-                    && (checking || plan_record_products.is_some()),
-            )?;
-            if let Some(output) = graph_body_output.as_deref()
-                && pages.typed_executable != graph_body_output::typed_executable_output(output)
-            {
-                return Err("selected executable graph input and output formats disagree".into());
-            }
-            (records, Some(pages))
-        }
-        None => (incan_frontend::checker_records::GraphBodyRecords::default(), None),
-    };
+    let (graph_body_records, namespace_pages) = graph_body_inputs(
+        unit,
+        graph_body_directory,
+        anchors.bakery.clone(),
+        graph_body_output.as_deref(),
+        checking || plan_record_products.is_some(),
+    )?;
     Ok(Dependencies {
         externs,
         directories: unit.search.clone(),
@@ -395,6 +382,49 @@ fn parse_dependencies(
         }),
         anchors,
     })
+}
+
+/// The 32 bytes of a canonical lowercase SHA-256 spelling.
+fn canonical_sha256(value: &str) -> Result<[u8; 32], String> {
+    let mut digest = [0; 32];
+    if !value.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+        || hex::decode_to_slice(value, &mut digest).is_err()
+    {
+        return Err("plan module selection digest must be a canonical SHA-256".into());
+    }
+    Ok(digest)
+}
+
+/// The selected graph body records and their namespace pages, or none without a records directory. A program that
+/// writes graph output and lowers keeps the namespace pages it restores.
+fn graph_body_inputs(
+    unit: &UnitDescription,
+    directory: Option<&Path>,
+    bakery: Option<PathBuf>,
+    output: Option<&Path>,
+    lowers: bool,
+) -> Result<
+    (
+        incan_frontend::checker_records::GraphBodyRecords,
+        Option<Arc<namespace_pages::NamespacePages>>,
+    ),
+    String,
+> {
+    let Some(path) = directory else {
+        return Ok((incan_frontend::checker_records::GraphBodyRecords::default(), None));
+    };
+    let (records, pages) = read_graph_body_records(
+        path,
+        bakery,
+        &unit.project_root,
+        output.is_some() && unit.kind == UnitKind::Program && lowers,
+    )?;
+    if let Some(output) = output
+        && pages.typed_executable != graph_body_output::typed_executable_output(output)
+    {
+        return Err("selected executable graph input and output formats disagree".into());
+    }
+    Ok((records, Some(pages)))
 }
 
 /// Validate the exact externs in declaration order before reading compiler options.
@@ -501,7 +531,7 @@ pub(crate) fn check_ranked_reader(arguments: &[String]) -> Result<(), Box<dyn st
     if !path.is_file() || path.metadata()?.len() > 65536 {
         return Err("ranked reader requires a bounded work page".into());
     }
-    let demand = internal_models::decode_demand_page(&std::fs::read(path)?).map_err(|error| error.to_string())?;
+    let demand = internal_models::decode_demand_page(&std::fs::read(path)?)?;
     let [owner, triggers @ ..] = demand.keys.as_slice() else {
         return Err("empty ranked reader work".into());
     };
@@ -572,232 +602,6 @@ pub(crate) fn compile_resident(
     hands_off: &dyn Fn() -> bool,
 ) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
     compile_unit(arguments, true, Some(hands_off))
-}
-
-/// Compile one unit with the invocation's immutable-input retention policy; source checking and native execution
-/// remain fresh for both short-lived and resident callers. A leading `--certify PATH` option names where a refusal
-/// that unchanged inputs reproduce writes its receipt. Checking, lowering and native compilation retain their
-/// separate refusal boundaries; only successful compilation publishes library artifacts. Native compilation runs in
-/// this process unless `hands_off` answers yes after lowering, when the unit's handoff goes to the caller instead
-/// (`crate::rustc_process`).
-fn compile_unit(
-    arguments: &[String],
-    resident: bool,
-    hands_off: Option<&dyn Fn() -> bool>,
-) -> Result<UnitCompiled, Box<dyn std::error::Error>> {
-    if arguments.len() < 4 {
-        return Err(
-            "usage: --unit UNIT CRATE OUTPUT SYSROOT [--certify PATH] [--rustc-arg ARG] [--library] [--shared-native DIR] [--toolchain-root DIR] [--bakery-root DIR] [--graph-body-records PATH] [--graph-body-output PATH]"
-                .into(),
-        );
-    }
-
-    // ---- Checked source and Incan plan ----
-    let mut timing = crate::native_timing::Timing::requested();
-    let mut unit = UnitDescription::read(Path::new(&arguments[0])).map_err(|error| error.message)?;
-    timing.mark("unit_descriptor");
-    let source_path = unit.source.clone();
-    let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::compile_unit", input = %source_path.display()).entered();
-    crate::native_timing::observe_frontend(true);
-    let identity = crate::identity::verify(Path::new(&arguments[3]))?;
-    let output = Path::new(&arguments[2]);
-    let (certificate, options) = crate::certified_options(&arguments[4..]);
-    let (captured_sources, options) = incan_driver::sources::captured_source_options(options)?;
-    let captured_sources = captured_sources.map(Path::to_path_buf);
-    // Checking owns the unit and may release it before rustc runs; both stages need the directory path, not a copy of
-    // its contents.
-    unit.captured_sources = captured_sources.clone();
-    let receipt = RefusalReceipt(certificate.map(Path::to_path_buf));
-    let mut dependencies = parse_dependencies(&unit, options, false, true)?;
-    let selection = match &dependencies.plan_record_products {
-        Some(products) => products.read_selection()?,
-        None => None,
-    };
-    if dependencies.library {
-        if unit.kind == UnitKind::Test {
-            return Err("a test unit cannot also be a library".into());
-        }
-        unit.kind = UnitKind::Library;
-    }
-    let kind = unit.kind;
-    if dependencies.compile_body_count_report.is_some() && kind != UnitKind::Library {
-        return Err("the compilation count companion requires a library unit".into());
-    }
-    let project_root = unit.project_root.clone();
-    let overflow_checks = unit.profile != "release";
-    let loaves = unit.loaves.clone();
-    // A library's closure publishes only the directories beyond the toolchain generation's search index.
-    let published_search = unit.own_search.clone();
-    let loaf_links: std::collections::BTreeSet<String> =
-        unit.loaves.iter().map(|loaf| native_crate_name(&loaf.name)).collect();
-    // The grant comes only from the description, read after the identity check and the bootstrap refusal.
-    let access = unit.toolchain_access.clone();
-    let cloves = unit.cloves.clone();
-    let rust = dependencies.rust_facts(&unit, Path::new(&arguments[3]));
-    let native_products = dependencies
-        .plan_products()
-        .map(|path| path.to_string_lossy().into_owned())
-        .or_else(|| callable_products::native_directory(&unit));
-    let mut program = check_compilation_source(
-        unit,
-        rust,
-        resident,
-        receipt.clone(),
-        dependencies.graph_body_records.clone(),
-        dependencies.graph_body_output.clone(),
-        dependencies.collect_codegraph,
-    )?;
-    dependencies.graph_body_records.report_contextual_ranked_owner();
-    if census_complete(&mut program, kind, overflow_checks)? {
-        return Ok(UnitCompiled::InProcess);
-    }
-    let recorded_layouts = match (&dependencies.namespace_pages, &dependencies.graph_body_output) {
-        (Some(pages), Some(output)) => pages.prepare_layouts(&program, &project_root, output)?,
-        _ => Arc::default(),
-    };
-    // Checking is done, and the Rust items it decoded are not lowering inputs. Lowering keeps the index for runtime
-    // resolution, so release the items rather than carry them through lowering and rustc.
-    program.dependencies.loaves.release_resolved_rust_items();
-    // Checking freed its analysis and the session; return those pages before lowering allocates its contexts.
-    incan_platform::release_free_heap();
-    timing.mark("checked_heap_released");
-    let mut surface = prepare_native_executable_surface(&program)?;
-    let linked_static_exports = surface.as_mut().map_or_else(Arc::default, |surface| {
-        Arc::new(std::mem::take(&mut surface.linked_statics))
-    });
-    let mut published_unions = Vec::new();
-    let mut runtime_records = RuntimePlanRecords::read(dependencies.plan_products());
-    let mut plan_admissions = PlanAdmissions::with_selection(selection);
-    let plan = lower_compilation_plan(
-        &mut program,
-        kind,
-        overflow_checks,
-        &source_path,
-        &receipt,
-        &mut published_unions,
-        &linked_static_exports,
-        native_products,
-        recorded_layouts,
-        dependencies
-            .plan_record_report
-            .as_ref()
-            .map(|path| path.to_string_lossy().into_owned()),
-        &mut runtime_records,
-        &mut plan_admissions,
-    )?;
-    timing.mark("plan_lowered");
-    let tests = crate::test_unit::report(&program.tests, &plan.tests)?;
-    if let (Some(products), Some(report)) = (&mut dependencies.plan_record_products, &dependencies.plan_record_report) {
-        let _publication = tracing::trace_span!(
-            target: "incan::invocation", "incan_rustc_driver::publish_plan_records",
-        )
-        .entered();
-        products.compact_notes = incan_lowering::publish_plan_records(
-            &plan,
-            &products.root.to_string_lossy(),
-            &report.to_string_lossy(),
-            &plan_admissions,
-        )?;
-        runtime_records.publish(&products.root)?;
-    }
-    drop(plan_admissions);
-
-    // ---- Exact native dependencies, including checked Loaf implementation layouts ----
-    let library_facades = crate::library_exports::resolve_facades(&plan, program.manifest.as_ref())?;
-    let native_externs = crate::native_crates::link_externs(
-        &plan,
-        &library_facades,
-        &dependencies.externs,
-        &loaves,
-        &reached_names(&program),
-        &dependencies.anchors,
-    )?;
-    let publication = if let Some(mut manifest) = program.manifest.take() {
-        publish_native_unions(&mut manifest, published_unions).map_err(|error| error.to_string())?;
-        let directory = output.parent().ok_or("library output has no directory")?.to_path_buf();
-        let closure = LoafNativeClosure {
-            externs: native_externs.clone(),
-            search: published_search,
-            macro_externs: macro_externs(&manifest, &dependencies.externs, &loaf_links),
-        };
-        let mut checker = incan_frontend::typechecker::TypeChecker::new();
-        checker.set_loaves(std::sync::Arc::clone(&program.dependencies.loaves));
-        let install = checker.loaf_install_record(&manifest.name, &manifest);
-        program
-            .dependencies
-            .loaves
-            .validate_demands()
-            .map_err(|error| error.to_string())?;
-        let prepared = prepare_loaf_publication(
-            &directory,
-            manifest,
-            surface.ok_or("library plan has no prepared executable surface")?.bytes,
-            &closure,
-            &dependencies.anchors,
-            program.graph.as_deref(),
-            Some(&install),
-        )
-        .map_err(|error| error.to_string())?;
-        Some((directory, prepared))
-    } else {
-        None
-    };
-    timing.mark("native_inputs_prepared");
-    checked_program::return_retained_namespaces(&mut program, &dependencies.graph_body_records);
-    dependencies.graph_body_records.settle_namespace_retention();
-    let body_evaluations = program.body_evaluations;
-    let captured_texts = checked_program::take_captured_texts(&mut program);
-    drop(program);
-    drop(dependencies.graph_body_records);
-    drop(dependencies.namespace_pages);
-    // The checked program, its Body IR and the lowering's temporaries are gone; return their pages before rustc runs
-    // here or the footprint that decides a handoff is read, so neither counts the frontend's freed heap.
-    incan_platform::release_free_heap();
-    timing.mark("frontend_heap_released");
-    // Clove archives a checked binding links are found in the directories Oven compiled them into (RFC 159).
-    let mut rustc_args = dependencies.rustc_args;
-    rustc_args.extend(crate::foreign::clove_link_arguments(&plan, &cloves).map_err(|error| {
-        receipt.deterministic();
-        error.to_string()
-    })?);
-    let handoff = crate::rustc_process::RustcHandoff {
-        plan,
-        crate_name: arguments[1].clone(),
-        output: output.to_path_buf(),
-        sysroot: PathBuf::from(&arguments[3]),
-        externs: native_externs,
-        dependency_search_paths: dependencies.directories,
-        rustc_args,
-        access,
-        shared_store: dependencies.shared_native,
-        installed: dependencies.installed_native,
-        kind,
-        overflow_checks,
-        library_facades,
-        plan_record_report: dependencies.plan_record_report,
-        plan_record_products: dependencies.plan_record_products,
-        tests: (kind == UnitKind::Test)
-            .then(|| serde_json::to_vec(&tests))
-            .transpose()?,
-        publication,
-        checked_sources: Vec::new(),
-        captured_sources,
-        captured_texts,
-    };
-    // A worker over its footprint ceiling answers with the handoff and retires; its caller runs rustc fresh.
-    let completed = if hands_off.is_some_and(|hands_off| hands_off()) {
-        UnitCompiled::HandedOff(handoff.hand_off(&mut timing)?)
-    } else {
-        handoff.compile(&identity)?;
-        UnitCompiled::InProcess
-    };
-    // The caller admits this observation only after the original native work succeeds, including when handed off.
-    if let Some(report) = dependencies.compile_body_count_report
-        && let Err(reason) = crate::checked_body_counts::publish_provider(&report, &arguments[0], body_evaluations)
-    {
-        tracing::warn!(target: "incan::invocation", %reason, "provider body tally unavailable");
-    }
-    Ok(completed)
 }
 
 /// Check owned invocation inputs on the compiler stack and preserve the source refusal report on failure. The
@@ -877,6 +681,15 @@ fn lower_compilation_plan(
     let mut continuation = None;
     let mut retry_indices: Option<Vec<usize>> = None;
     let tests: Vec<_> = program.tests.iter().map(|test| test.entry.clone()).collect();
+    let request = LoweringRequest {
+        kind_name: &kind_name,
+        overflow_checks,
+        plan_record_report,
+        linked_static_exports,
+        native_products,
+        recorded_layouts,
+        receipt,
+    };
     let completion = RuntimeCompletion {
         kind: &kind_name,
         tests: &tests,
@@ -896,66 +709,14 @@ fn lower_compilation_plan(
         let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::lower_program", modules = program.modules.len()).entered();
         tracing::debug!(target: "incan::invocation", held = %held_modules(&program.modules), "lowering Body IR modules");
         let mut attempt_unions = Vec::new();
-        let mut planning = match continuation.take() {
-            Some(preserved) => {
-                let selected = retry_indices
-                    .take()
-                    .ok_or("lowering continuation has no resolved module delta")?;
-                let retry = lowering_retry_inputs(program, &selected)?;
-                let inputs = SourceInputs {
-                    scalar_products: None,
-                    scalar_bodies: Vec::new(),
-                    member_owners: Arc::default(),
-                    sources: retry.sources,
-                    files: retry.files,
-                    tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
-                    package_versions: program.dependencies.package_versions.clone(),
-                    overflow_checks,
-                    record_report: plan_record_report.clone(),
-                    linked_static_exports: Arc::clone(linked_static_exports),
-                    recorded_layouts: Arc::default(),
-                };
-                resume_unit_plan(
-                    preserved,
-                    &retry.modules,
-                    // #3022: remove this borrow when an owned model field can transfer through the Incan wrapper.
-                    &inputs,
-                    retry.entry.try_into()?,
-                    &kind_name,
-                    &mut attempt_unions,
-                )
-            }
-            None => {
-                let entry = program.entry.try_into()?;
-                // SourceInputs owns its buffers. Lend those already in the checked program for this call.
-                let inputs = SourceInputs {
-                    scalar_products: native_products.clone(),
-                    scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
-                    member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
-                    sources: std::mem::take(&mut program.sources),
-                    files: std::mem::take(&mut program.files),
-                    tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
-                    package_versions: std::mem::take(&mut program.dependencies.package_versions),
-                    overflow_checks,
-                    record_report: plan_record_report.clone(),
-                    linked_static_exports: Arc::clone(linked_static_exports),
-                    recorded_layouts: Arc::clone(&recorded_layouts),
-                };
-                let planned = unit_plan(
-                    &program.modules,
-                    &inputs,
-                    entry,
-                    &kind_name,
-                    &mut attempt_unions,
-                    admissions,
-                );
-                program.sources = inputs.sources;
-                program.files = inputs.files;
-                program.dependencies.package_versions = inputs.package_versions;
-                planned
-            }
-        }
-        .inspect_err(|_| receipt.deterministic())?;
+        let mut planning = plan_lowering_attempt(
+            program,
+            &request,
+            continuation.take(),
+            retry_indices.take(),
+            &mut attempt_unions,
+            admissions,
+        )?;
         // Resolve a recorded batch before lowering, but install it only after these ordinary frames demand it.
         // The checked delta can finish directly with borrowed modules in the very same frame order as a retry.
         if let (Some((loaves, prepared)), UnitPlanning::NeedsRuntime(_, requirements)) = (prepared, &planning)
@@ -995,6 +756,87 @@ fn lower_compilation_plan(
     report_missing_entrypoint(source)?;
     receipt.deterministic();
     Err(SourceFailure::MissingEntrypoint.into())
+}
+
+/// The inputs every lowering attempt of one unit shares.
+struct LoweringRequest<'a> {
+    kind_name: &'a str,
+    overflow_checks: bool,
+    plan_record_report: Option<String>,
+    linked_static_exports: &'a Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
+    native_products: Option<String>,
+    recorded_layouts: Arc<RecordedLayouts>,
+    receipt: &'a RefusalReceipt,
+}
+
+/// One lowering attempt: resume a preserved continuation over the modules its runtime requirements changed, or plan
+/// the whole checked program, lending it the program's source buffers for the call.
+fn plan_lowering_attempt(
+    program: &mut CheckedProgram,
+    request: &LoweringRequest<'_>,
+    continuation: Option<incan_lowering::UnitContinuation>,
+    retry_indices: Option<Vec<usize>>,
+    attempt_unions: &mut Vec<NativeUnionDeclaration>,
+    admissions: &mut PlanAdmissions,
+) -> Result<UnitPlanning, Box<dyn std::error::Error>> {
+    let planned = match continuation {
+        Some(preserved) => {
+            let selected = retry_indices.ok_or("lowering continuation has no resolved module delta")?;
+            let retry = lowering_retry_inputs(program, &selected)?;
+            let inputs = SourceInputs {
+                scalar_products: None,
+                scalar_bodies: Vec::new(),
+                member_owners: Arc::default(),
+                sources: retry.sources,
+                files: retry.files,
+                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+                package_versions: program.dependencies.package_versions.clone(),
+                overflow_checks: request.overflow_checks,
+                record_report: request.plan_record_report.clone(),
+                linked_static_exports: Arc::clone(request.linked_static_exports),
+                recorded_layouts: Arc::default(),
+            };
+            resume_unit_plan(
+                preserved,
+                &retry.modules,
+                // #3022: remove this borrow when an owned model field can transfer through the Incan wrapper.
+                &inputs,
+                retry.entry.try_into()?,
+                request.kind_name,
+                attempt_unions,
+            )
+        }
+        None => {
+            let entry = program.entry.try_into()?;
+            // SourceInputs owns its buffers. Lend those already in the checked program for this call.
+            let inputs = SourceInputs {
+                scalar_products: request.native_products.clone(),
+                scalar_bodies: std::mem::take(&mut program.cacheable_bodies),
+                member_owners: Arc::new(std::mem::take(&mut program.member_owners)),
+                sources: std::mem::take(&mut program.sources),
+                files: std::mem::take(&mut program.files),
+                tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
+                package_versions: std::mem::take(&mut program.dependencies.package_versions),
+                overflow_checks: request.overflow_checks,
+                record_report: request.plan_record_report.clone(),
+                linked_static_exports: Arc::clone(request.linked_static_exports),
+                recorded_layouts: Arc::clone(&request.recorded_layouts),
+            };
+            let planned = unit_plan(
+                &program.modules,
+                &inputs,
+                entry,
+                request.kind_name,
+                attempt_unions,
+                admissions,
+            );
+            program.sources = inputs.sources;
+            program.files = inputs.files;
+            program.dependencies.package_versions = inputs.package_versions;
+            planned
+        }
+    };
+    Ok(planned.inspect_err(|_| request.receipt.deterministic())?)
 }
 
 /// Name each Body IR module one lowering attempt holds, with its body count, for an invocation trace.

@@ -6,6 +6,8 @@ use std::fmt::Display;
 use incan_std_primitives::errors::raise_key_error;
 use incan_std_primitives::frozen::{FrozenDict, FrozenList, FrozenSet};
 
+use crate::integer_helpers::int_length;
+
 /// Keep a list computed once, a computed constant's value, as frozen storage for the rest of the program.
 pub fn freeze_list<T: 'static>(values: Vec<T>) -> FrozenList<T> {
     FrozenList::leak(values)
@@ -13,22 +15,22 @@ pub fn freeze_list<T: 'static>(values: Vec<T>) -> FrozenList<T> {
 
 /// Measure static list storage.
 pub fn frozen_list_length<T: 'static>(value: FrozenList<T>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Measure borrowed static list storage.
 pub fn frozen_list_length_ref<T: 'static>(value: &FrozenList<T>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Measure borrowed static set storage.
 pub fn frozen_set_length_ref<T: 'static>(value: &FrozenSet<T>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Measure borrowed static dictionary storage, duplicate keys included.
 pub fn frozen_dict_length_ref<K: 'static, V: 'static>(value: &FrozenDict<K, V>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Owned elements in baked order through their Clone implementations.
@@ -53,7 +55,7 @@ pub fn own_static_bytes<Source: Into<Vec<u8>>>(value: Source) -> Vec<u8> {
 
 /// Measure baked set storage.
 pub fn frozen_set_length<T: 'static>(value: FrozenSet<T>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Owned set elements in baked order.
@@ -68,7 +70,7 @@ pub fn frozen_set_text_items<T: Display + 'static>(value: FrozenSet<T>) -> Vec<S
 
 /// Measure baked entries, including duplicate-key storage.
 pub fn frozen_dict_length<K: 'static, V: 'static>(value: FrozenDict<K, V>) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Copy keys in baked order without reading values.

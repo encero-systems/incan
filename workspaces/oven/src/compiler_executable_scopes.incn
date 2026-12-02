@@ -15,6 +15,8 @@ from compiler_executable_metadata import (
     typed_owner_metadata, typed_owner_reader,
 )
 from compiler_prepared_records import PreparedBodyRecordSource
+from files import read_bytes
+from pub::incan_platform.error_text import io_result
 
 const MAX_SCOPE_BYTES: int = 67108864
 
@@ -75,10 +77,10 @@ def read_scope_values(directory: Path, wanted: Borrowed[Dict[str, RecordKey]]) -
         path = directory.joinpath(digest + ".crumb")
         if not path.is_file():
             return Err("compiled executable scope is missing from the sidecar")
-        size = path.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+        size = io_result(io_result(path.stat())?.size())?
         if size <= 0 or size > MAX_SCOPE_BYTES:
             return Err("compiled executable scope exceeds its byte bound")
-        data = path.read_bytes().map_err((error) => error.message())?
+        data = read_bytes(path)?
         if len(data) != size or hexlify(sha256.digest(data)) != digest:
             return Err("compiled executable scope disagrees with its sidecar digest")
         if read_executable_scope_source(reader, executable_view(data)?)? != key.identity:

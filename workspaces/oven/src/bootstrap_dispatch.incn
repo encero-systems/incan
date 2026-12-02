@@ -1,0 +1,16 @@
+"""Bind existing ordinary command entrypoints to the first release launcher role."""
+
+from bootstrap_command import bootstrap_compile, bootstrap_lock
+from bootstrap_policy import bootstrap_plan
+from closure_compile import ClosureOptions, ClosureProducer
+from project_lock import LockCommand, LockResult
+
+
+pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
+    """Use the checked adopted source backend with the ordinary lock command grammar."""
+    return bootstrap_lock(command, bootstrap_plan()?)
+
+
+pub def run_bootstrap_closure(options: ClosureOptions, producer: ClosureProducer) -> Result[i32, str]:
+    """Run the common closure command with the admitted staged native producer."""
+    return bootstrap_compile(options, bootstrap_plan()?, producer)

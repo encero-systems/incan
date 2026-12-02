@@ -1,6 +1,10 @@
 //! Literal argument retyping, argument type bindings and conflicting type arguments.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CollectionTypeId, ConstructorId, Expr, ResolvedType, Span, Spanned, TypeChecker,
+    collection_type_id, errors, first_open_type_param, is_built_from_literals, is_collection_literal,
+    is_integer_literal, is_none_literal, is_open_binding, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Recheck an open native call argument after this source call has closed its parameter type.

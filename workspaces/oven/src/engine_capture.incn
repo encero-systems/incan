@@ -26,26 +26,64 @@ its inputs, so touching a file without changing its bytes leaves the identity as
 from rust::std::mem import take
 from rust::std::rc import Rc
 from std.encoding.hex import hexlify
-from std.environ import get_or
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from engine_capture_identity import capture_identity
-from home import StandardPackage, home, standard_library_dir, standard_packages
+from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import parse_document
 from loaf_local_graph import unique
 from observation import SETTLE_SECONDS, FileMetadata, SourceReading, children, file_metadata, source_reading
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_components import names_current_directory
 from jec import begin as begin_work, record as record_work
 from toolchain import Toolchain, installation, toolchain_file
 from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
+from files import parse_json
 
 const EPOCH_SCHEMA: str = "incan.engine.build-epoch/2"
 # How many times a file that changes while it is read is read before it is reported unstable.
 pub const READ_ATTEMPTS: int = 3
+# Where each part of an epoch saved by earlier installations sits in its encoded array.
+const EPOCH_SCHEMA_PART: int = 0
+const EPOCH_ROOTS_PART: int = 1
+const EPOCH_SELECTION_PART: int = 2
+const EPOCH_INPUTS_PART: int = 3
+const EPOCH_ABSENT_PART: int = 4
+const EPOCH_LISTINGS_PART: int = 5
+const EPOCH_DECLARATIONS_PART: int = 6
+const EPOCH_ADMITTED_PART: int = 7
+# Where each part of what a manifest declares sits in the encoding of earlier installations.
+const DECLARED_MANIFEST_PART: int = 0
+const DECLARED_FILES_PART: int = 1
+const DECLARED_ROOTS_PART: int = 2
+const DECLARED_DEPENDENCIES_PART: int = 3
+# Where each part of a selection sits in its encoded tuple, in both epoch encodings.
+pub const SELECTION_COMMAND_PART: int = 0
+pub const SELECTION_PROFILE_PART: int = 1
+pub const SELECTION_FEATURES_PART: int = 2
+# Where each part of a captured input sits in its encoded tuple, in both epoch encodings.
+pub const INPUT_PATH_PART: int = 0
+pub const INPUT_ROLE_PART: int = 1
+pub const INPUT_METADATA_PART: int = 2
+pub const INPUT_DIGEST_PART: int = 3
+pub const INPUT_SETTLED_PART: int = 4
+# Where each part of a membership listing sits in its encoded tuple, in both epoch encodings.
+pub const LISTING_PATH_PART: int = 0
+pub const LISTING_METADATA_PART: int = 1
+pub const LISTING_SETTLED_PART: int = 2
+pub const LISTING_FILES_PART: int = 3
+pub const LISTING_DIRECTORIES_PART: int = 4
+# Where each file observation sits in an encoded metadata tuple, in both epoch encodings.
+pub const METADATA_DEVICE_PART: int = 0
+pub const METADATA_INODE_PART: int = 1
+pub const METADATA_SIZE_PART: int = 2
+pub const METADATA_MODE_PART: int = 3
+pub const METADATA_MODIFIED_PART: int = 4
+pub const METADATA_CHANGED_PART: int = 5
 
 
 @derive(Eq)
@@ -345,9 +383,9 @@ pub def selected_home() -> Result[SelectedHome, str]:
     admission = match admitted_identity(pin.parent())?:
         Some(identity) => identity
         None => return Err("toolchain installation has no admitted page")
-    standard = match get_or("INCAN_STDLIB", ""):
-        "" => [StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests]
-        _ => standard_packages()?
+    standard = match configured_stdlib():
+        None => [StandardPackage(name=manifest.intent.name, root=manifest.root) for manifest in page.manifests]
+        Some(_) => standard_packages()?
 
     return Ok(
         SelectedHome(
@@ -777,7 +815,7 @@ model Capture:
             if current.0 in self.frozen or sorted_contains(self.pinned, current.0):
                 return true
             parent = current.parent()
-            if parent.0 == current.0 or parent.0 in ["", "."]:
+            if parent.0 == current.0 or names_current_directory(parent.0):
                 return false
             current = parent
         return false
@@ -908,6 +946,7 @@ def absolute(path: str) -> str:
     """A path made absolute against the working directory, without resolving links."""
     match Path(path).absolute():
         Ok(found) => return found.0
+        # Only an unreadable working directory fails here; the relative spelling is kept, and reading it reports that.
         Err(_) => return path
 
 
@@ -929,35 +968,35 @@ pub def decoded_epoch(text: str) -> Result[BuildEpoch, str]:
     An epoch from its encoding. Anything but a complete epoch of this schema is refused, so a damaged record is never
     taken for an empty one.
     """
-    parts = fields(parse(text).map_err((error) => error.message())?, 8)?
-    if string_of(parts[0])? != EPOCH_SCHEMA:
+    parts = fields(parse_json(text)?, 8)?
+    if string_of(parts[EPOCH_SCHEMA_PART])? != EPOCH_SCHEMA:
         return Err("not a build epoch of this schema")
-    selection = fields(parts[2], 3)?
+    selection = fields(parts[EPOCH_SELECTION_PART], 3)?
     mut inputs: list[CapturedInput] = []
-    for value in elements(parts[3])?:
+    for value in elements(parts[EPOCH_INPUTS_PART])?:
         inputs.append(decoded_input(value)?)
     mut absent: list[InputPath] = []
-    for value in elements(parts[4])?:
+    for value in elements(parts[EPOCH_ABSENT_PART])?:
         absent.append(decoded_path(value)?)
     mut listings: list[CapturedListing] = []
-    for value in elements(parts[5])?:
+    for value in elements(parts[EPOCH_LISTINGS_PART])?:
         listings.append(decoded_listing(value)?)
     mut declarations: list[Declarations] = []
-    for value in elements(parts[6])?:
+    for value in elements(parts[EPOCH_DECLARATIONS_PART])?:
         declarations.append(decoded_declarations(value)?)
     return Ok(
         BuildEpoch(
-            roots=strings_of(parts[1])?,
+            roots=strings_of(parts[EPOCH_ROOTS_PART])?,
             selection=InputSelection(
-                command=string_of(selection[0])?,
-                profile=string_of(selection[1])?,
-                features=strings_of(selection[2])?,
+                command=string_of(selection[SELECTION_COMMAND_PART])?,
+                profile=string_of(selection[SELECTION_PROFILE_PART])?,
+                features=strings_of(selection[SELECTION_FEATURES_PART])?,
             ),
             inputs=inputs,
             absent=absent,
             listings=listings,
             declarations=declarations,
-            admitted=strings_of(parts[7])?,
+            admitted=strings_of(parts[EPOCH_ADMITTED_PART])?,
         ),
     )
 
@@ -967,11 +1006,11 @@ def decoded_input(value: JsonValue) -> Result[CapturedInput, str]:
     parts = fields(value, 5)?
     return Ok(
         CapturedInput(
-            path=string_of(parts[0])?,
-            role=role_of(string_of(parts[1])?)?,
-            metadata=decoded_metadata(parts[2])?,
-            digest=string_of(parts[3])?,
-            settled=bool_of(parts[4])?,
+            path=string_of(parts[INPUT_PATH_PART])?,
+            role=role_of(string_of(parts[INPUT_ROLE_PART])?)?,
+            metadata=decoded_metadata(parts[INPUT_METADATA_PART])?,
+            digest=string_of(parts[INPUT_DIGEST_PART])?,
+            settled=bool_of(parts[INPUT_SETTLED_PART])?,
         ),
     )
 
@@ -980,23 +1019,23 @@ def decoded_declarations(value: JsonValue) -> Result[Declarations, str]:
     """What one manifest declares, from its encoding."""
     parts = fields(value, 4)?
     mut files: list[InputPath] = []
-    for item in elements(parts[1])?:
+    for item in elements(parts[DECLARED_FILES_PART])?:
         files.append(decoded_path(item)?)
     mut source_root = ""
     mut rust_source_root = ""
-    match parts[2].as_str():
+    match parts[DECLARED_ROOTS_PART].as_str():
         Some(legacy) => source_root = legacy
         None =>
-            roots = fields(parts[2], 2)?
+            roots = fields(parts[DECLARED_ROOTS_PART], 2)?
             source_root = string_of(roots[0])?
             rust_source_root = string_of(roots[1])?
     return Ok(
         Declarations(
-            manifest=string_of(parts[0])?,
+            manifest=string_of(parts[DECLARED_MANIFEST_PART])?,
             files=files,
             source_root=source_root,
             rust_source_root=rust_source_root,
-            dependencies=strings_of(parts[3])?,
+            dependencies=strings_of(parts[DECLARED_DEPENDENCIES_PART])?,
         ),
     )
 
@@ -1006,11 +1045,11 @@ def decoded_listing(value: JsonValue) -> Result[CapturedListing, str]:
     parts = fields(value, 5)?
     return Ok(
         CapturedListing(
-            path=string_of(parts[0])?,
-            metadata=decoded_metadata(parts[1])?,
-            settled=bool_of(parts[2])?,
-            files=strings_of(parts[3])?,
-            directories=strings_of(parts[4])?,
+            path=string_of(parts[LISTING_PATH_PART])?,
+            metadata=decoded_metadata(parts[LISTING_METADATA_PART])?,
+            settled=bool_of(parts[LISTING_SETTLED_PART])?,
+            files=strings_of(parts[LISTING_FILES_PART])?,
+            directories=strings_of(parts[LISTING_DIRECTORIES_PART])?,
         ),
     )
 
@@ -1026,12 +1065,12 @@ def decoded_metadata(value: JsonValue) -> Result[FileMetadata, str]:
     parts = fields(value, 6)?
     return Ok(
         FileMetadata(
-            device=int_of(parts[0])?,
-            inode=int_of(parts[1])?,
-            size=int_of(parts[2])?,
-            mode=int_of(parts[3])?,
-            modified_ns=int_of(parts[4])?,
-            changed_ns=int_of(parts[5])?,
+            device=int_of(parts[METADATA_DEVICE_PART])?,
+            inode=int_of(parts[METADATA_INODE_PART])?,
+            size=int_of(parts[METADATA_SIZE_PART])?,
+            mode=int_of(parts[METADATA_MODE_PART])?,
+            modified_ns=int_of(parts[METADATA_MODIFIED_PART])?,
+            changed_ns=int_of(parts[METADATA_CHANGED_PART])?,
         ),
     )
 

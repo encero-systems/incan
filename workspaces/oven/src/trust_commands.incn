@@ -15,26 +15,31 @@ from trust_policy import (
     user_config,
 )
 
+# Where each operand sits in `oven trust add|remove KIND VALUE`.
+const ACTION_ARGUMENT: int = 0
+const KIND_ARGUMENT: int = 1
+const VALUE_ARGUMENT: int = 2
+
 
 pub def trust_command(arguments: list[str]) -> Result[str, str]:
     """Run `oven trust list|add|remove`, returning its complete stable stdout text."""
-    if len(arguments) == 1 and arguments[0] == "list":
+    if len(arguments) == 1 and arguments[ACTION_ARGUMENT] == "list":
         return Ok(list_policy(load()?))
-    if len(arguments) != 3 or arguments[0] not in ["add", "remove"]:
+    if len(arguments) != 3 or arguments[ACTION_ARGUMENT] not in ["add", "remove"]:
         return Err("expected `list`, `add publisher|loaf|project VALUE`, or `remove publisher|loaf|project VALUE`")
-    kind = str(arguments[1])
+    kind = str(arguments[KIND_ARGUMENT])
     if kind != PUBLISHER and kind != LOAF and kind != PROJECT:
         return Err(f"unknown trust entry kind `{kind}`; expected publisher, loaf or project")
     file = user_config()?
-    selected = normalize(kind, arguments[2], file)?
+    selected = normalize(kind, arguments[VALUE_ARGUMENT], file)?
     effective = load()?
     editable = read_policy(file, None, toolchain_defaults()?, None)?
     mut values = editable.values(kind)
     mut changed = false
-    if arguments[0] == "add" and selected not in values:
+    if arguments[ACTION_ARGUMENT] == "add" and selected not in values:
         values.append(selected)
         changed = true
-    if arguments[0] == "remove":
+    if arguments[ACTION_ARGUMENT] == "remove":
         if selected in values:
             values = [value for value in values if value != selected]
             changed = true
@@ -53,7 +58,7 @@ pub def trust_command(arguments: list[str]) -> Result[str, str]:
     if changed:
         write_user_policy(file, publishers, loaves, projects)?
     mut action = "removed"
-    if arguments[0] == "add":
+    if arguments[ACTION_ARGUMENT] == "add":
         action = "added"
     if not changed:
         action = "unchanged"

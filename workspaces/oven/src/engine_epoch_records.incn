@@ -14,6 +14,25 @@ from pub::internal_models.graph_crumb_fields import (
     tuple_items,
 )
 from engine_capture import (
+    INPUT_DIGEST_PART,
+    INPUT_METADATA_PART,
+    INPUT_PATH_PART,
+    INPUT_ROLE_PART,
+    INPUT_SETTLED_PART,
+    LISTING_DIRECTORIES_PART,
+    LISTING_FILES_PART,
+    LISTING_METADATA_PART,
+    LISTING_PATH_PART,
+    LISTING_SETTLED_PART,
+    METADATA_CHANGED_PART,
+    METADATA_DEVICE_PART,
+    METADATA_INODE_PART,
+    METADATA_MODE_PART,
+    METADATA_MODIFIED_PART,
+    METADATA_SIZE_PART,
+    SELECTION_COMMAND_PART,
+    SELECTION_FEATURES_PART,
+    SELECTION_PROFILE_PART,
     BuildEpoch,
     CapturedInput,
     CapturedListing,
@@ -29,6 +48,21 @@ const EPOCH: bytes = b"bldepo\x00"
 const HEAD: bytes = b"bldhd3\x00"
 const LEGACY_HEAD: bytes = b"bldhea\x00"
 const META: str = "tuple<i64,i64,i64,i64,i64,i64>"
+# Where each field of an epoch row sits once decoded: Crumb orders a record's fields by identity.
+const EPOCH_ABSENT_FIELD: int = 0
+const EPOCH_ADMITTED_FIELD: int = 1
+const EPOCH_DECLARATIONS_FIELD: int = 2
+const EPOCH_INPUTS_FIELD: int = 3
+const EPOCH_LISTINGS_FIELD: int = 4
+const EPOCH_ROOTS_FIELD: int = 5
+const EPOCH_SELECTION_FIELD: int = 6
+# Where each part of what a manifest declares sits in its encoded tuple.
+const DECLARED_MANIFEST_PART: int = 0
+const DECLARED_FILES_PART: int = 1
+const DECLARED_SOURCE_ROOT_PART: int = 2
+const DECLARED_RUST_SOURCE_ROOT_PART: int = 3
+const DECLARED_DEPENDENCIES_PART: int = 4
+const DECLARED_SCRIPTS_PART: int = 5
 
 
 def epoch_description(scripted: bool = false) -> Description:
@@ -70,10 +104,12 @@ def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-hea
 
 
 def texts(values: list[str]) -> Value:
+    """Encode an ordered list of captured names as Crumb text elements."""
     return Value.List([Value.Text(item) for item in values])
 
 
 def read_texts(value: Value) -> Result[list[str], str]:
+    """Read the capture's text elements in order and reject values of any other type."""
     mut found: list[str] = []
     for item in items(value)?:
         found.append(text(item)?)
@@ -81,12 +117,14 @@ def read_texts(value: Value) -> Result[list[str], str]:
 
 
 def flag(value: Value) -> Result[bool, str]:
+    """Read a capture flag only from a boolean value."""
     match value:
         Value.Boolean(found) => return Ok(found)
         _ => return Err("expected capture flag")
 
 
 def metadata(value: FileMetadata) -> Value:
+    """Encode the physical file observations retained by this epoch revision."""
     return Value.Tuple(
         [
             signed(value.device),
@@ -100,24 +138,27 @@ def metadata(value: FileMetadata) -> Value:
 
 
 def read_metadata(value: Value) -> Result[FileMetadata, str]:
+    """Restore device, inode, size, mode and both timestamps from the fixed-width metadata tuple."""
     p = tuple_items(value, 6)?
     return Ok(
         FileMetadata(
-            device=number(p[0])?,
-            inode=number(p[1])?,
-            size=number(p[2])?,
-            mode=number(p[3])?,
-            modified_ns=number(p[4])?,
-            changed_ns=number(p[5])?,
+            device=number(p[METADATA_DEVICE_PART])?,
+            inode=number(p[METADATA_INODE_PART])?,
+            size=number(p[METADATA_SIZE_PART])?,
+            mode=number(p[METADATA_MODE_PART])?,
+            modified_ns=number(p[METADATA_MODIFIED_PART])?,
+            changed_ns=number(p[METADATA_CHANGED_PART])?,
         ),
     )
 
 
 def paths(values: list[InputPath]) -> Value:
+    """Encode declared or absent input paths alongside their roles."""
     return Value.List([Value.Tuple([Value.Text(p.path), Value.Text(p.role.value())]) for p in values])
 
 
 def read_paths(value: Value) -> Result[list[InputPath], str]:
+    """Restore input paths and require a recognized role for each entry."""
     mut found: list[InputPath] = []
     for item in items(value)?:
         p = tuple_items(item, 2)?
@@ -196,61 +237,66 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         Ok(previous) => (previous, 5)
         Err(_) => (decode_graph_row(data, EPOCH, epoch_description(true), 7)?, 6)
     mut declarations: list[Declarations] = []
-    for item in items(f[2].value)?:
+    for item in items(f[EPOCH_DECLARATIONS_FIELD].value)?:
         p = tuple_items(item, declaration_fields)?
         mut scripts: list[str] = []
         if declaration_fields == 6:
-            scripts = read_texts(p[5])?
+            scripts = read_texts(p[DECLARED_SCRIPTS_PART])?
         declarations.append(
             Declarations(
-                manifest=text(p[0])?,
-                files=read_paths(p[1])?,
-                source_root=text(p[2])?,
-                rust_source_root=text(p[3])?,
-                dependencies=read_texts(p[4])?,
+                manifest=text(p[DECLARED_MANIFEST_PART])?,
+                files=read_paths(p[DECLARED_FILES_PART])?,
+                source_root=text(p[DECLARED_SOURCE_ROOT_PART])?,
+                rust_source_root=text(p[DECLARED_RUST_SOURCE_ROOT_PART])?,
+                dependencies=read_texts(p[DECLARED_DEPENDENCIES_PART])?,
                 scripts=scripts,
             ),
         )
     mut inputs: list[CapturedInput] = []
-    for item in items(f[3].value)?:
+    for item in items(f[EPOCH_INPUTS_FIELD].value)?:
         p = tuple_items(item, 5)?
         inputs.append(
             CapturedInput(
-                path=text(p[0])?,
-                role=role_of(text(p[1])?)?,
-                metadata=read_metadata(p[2])?,
-                digest=text(p[3])?,
-                settled=flag(p[4])?,
+                path=text(p[INPUT_PATH_PART])?,
+                role=role_of(text(p[INPUT_ROLE_PART])?)?,
+                metadata=read_metadata(p[INPUT_METADATA_PART])?,
+                digest=text(p[INPUT_DIGEST_PART])?,
+                settled=flag(p[INPUT_SETTLED_PART])?,
             ),
         )
     mut listings: list[CapturedListing] = []
-    for item in items(f[4].value)?:
+    for item in items(f[EPOCH_LISTINGS_FIELD].value)?:
         p = tuple_items(item, 5)?
         listings.append(
             CapturedListing(
-                path=text(p[0])?,
-                metadata=read_metadata(p[1])?,
-                settled=flag(p[2])?,
-                files=read_texts(p[3])?,
-                directories=read_texts(p[4])?,
+                path=text(p[LISTING_PATH_PART])?,
+                metadata=read_metadata(p[LISTING_METADATA_PART])?,
+                settled=flag(p[LISTING_SETTLED_PART])?,
+                files=read_texts(p[LISTING_FILES_PART])?,
+                directories=read_texts(p[LISTING_DIRECTORIES_PART])?,
             ),
         )
-    selected = tuple_items(f[6].value, 3)?
-    selection = InputSelection(command=text(selected[0])?, profile=text(selected[1])?, features=read_texts(selected[2])?)
+    selected = tuple_items(f[EPOCH_SELECTION_FIELD].value, 3)?
+    selection = InputSelection(
+        command=text(selected[SELECTION_COMMAND_PART])?,
+        profile=text(selected[SELECTION_PROFILE_PART])?,
+        features=read_texts(selected[SELECTION_FEATURES_PART])?,
+    )
     return Ok(
         BuildEpoch(
-            roots=read_texts(f[5].value)?,
+            roots=read_texts(f[EPOCH_ROOTS_FIELD].value)?,
             selection=selection,
             inputs=inputs,
-            absent=read_paths(f[0].value)?,
+            absent=read_paths(f[EPOCH_ABSENT_FIELD].value)?,
             listings=listings,
             declarations=declarations,
-            admitted=read_texts(f[1].value)?,
+            admitted=read_texts(f[EPOCH_ADMITTED_FIELD].value)?,
         ),
     )
 
 
 pub def encode_head(revision: str, identity: str) -> Result[bytes, str]:
+    """Write the current capture head with separate physical revision and semantic identity fields."""
     return encode_graph_row(
         HEAD,
         head_description(),
@@ -274,13 +320,13 @@ pub def read_head(data: bytes) -> Result[tuple[str, str], str]:
     else:
         fields = str(from_utf8(data).map_err((error) => str(error))?).split(" ")
     if len(fields) not in [1, 2]:
-        return Err("malformed capture head")
+        return Err(f"malformed capture head: {len(fields)} fields, expected 1 or 2")
     for field in fields:
         if len(field) != 64:
-            return Err("malformed capture identity")
+            return Err(f"malformed capture identity {field}")
         for character in field:
             if character not in "0123456789abcdef":
-                return Err("malformed capture identity")
+                return Err(f"malformed capture identity {field}")
     if not current_identity:
         # The prior epoch remains readable. Recompute its JSON-derived identity once under the Crumb schema.
         return Ok((fields[0], ""))

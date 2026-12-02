@@ -23,7 +23,7 @@ from pub::incan_platform.store import Transaction
 from bakery import claim, fact_file, find, lookup, prepare_seal, seal, staging, unit_name
 from driver_command import driver_command
 from compiler_worker import Completion, captured_resident, observe_plan_module_dispatch
-from files import json_text, open_stream
+from files import json_text, open_stream, read_bytes
 from observation import trace
 from core_process import status_code
 from publication import publish_binary
@@ -34,6 +34,11 @@ from pub::incan_platform.trace import Operation
 from jec import begin, record, invocation_key
 
 const RECORD_SCHEMA: str = "incan.oven.outcome/2"
+# Where each number sits in an outcome record's `code:output:error` header: the exit code and the byte lengths of the
+# two streams that follow it.
+const CODE_FIELD: int = 0
+const OUTPUT_LENGTH_FIELD: int = 1
+const ERROR_LENGTH_FIELD: int = 2
 const REFUSAL_RECEIPT: str = "incan.compiler-refusal/1\n"
 const CHECK_RECEIPT: str = "incan.compiler-check/1\n"
 const CHECK_DOMAIN: str = "incan.oven.check/2"
@@ -85,7 +90,7 @@ pub def compile_or_replay(
     withdraw(certificate)
     if let Some(destination) = checked_warnings:
         if refusal.exited and refusal.code == 0 and companion.is_file():
-            warning_bytes = companion.read_bytes().map_err((error) => error.message())?
+            warning_bytes = read_bytes(companion)?
             publish_binary(destination, warning_bytes)?
     withdraw(companion)
     return show(refusal, toolchain.console)
@@ -236,12 +241,15 @@ def reported(report: Completion) -> bool:
 
 
 def check_reason(store: Path, name: str) -> str:
-    """Why a check runs: no report was stored for the unit yet, or the stored one is for other inputs."""
+    """
+    Why a check runs: no report was stored for the unit yet, the stored one is for other inputs, or the stored name
+    cannot be read, with the cause.
+    """
     match lookup(store, name):
         Ok(found) =>
             if found is not None:
                 return "inputs changed"
-        Err(_) => pass
+        Err(reason) => return f"the stored report cannot be read: {reason}"
     return "no stored report"
 
 
@@ -402,6 +410,7 @@ def relocatable_root(root: str) -> bool:
         return false
     match json_text(JsonValue.string(root)):
         Ok(text) => return text == f"\"{root}\""
+        # One string always encodes; failing closed keeps a root that would not out of relocation.
         Err(_) => return false
 
 
@@ -504,9 +513,9 @@ def read_outcome(path: Path, identity: str) -> Result[Option[Completion], str]:
     fields = header.split(":")
     if len(fields) != 3:
         return Ok(None)
-    code = decimal(fields[0])?
-    output = decimal(fields[1])?
-    error = decimal(fields[2])?
+    code = decimal(fields[CODE_FIELD])?
+    output = decimal(fields[OUTPUT_LENGTH_FIELD])?
+    error = decimal(fields[ERROR_LENGTH_FIELD])?
     first = end + 1
     if code > MAX_STATUS or len(content) != first + output + error:
         return Ok(None)
@@ -518,8 +527,8 @@ def read_outcome(path: Path, identity: str) -> Result[Option[Completion], str]:
 def decimal(text: str) -> Result[int, str]:
     """Accept only bounded decimal numbers before converting an untrusted record header."""
     if len(text) == 0 or len(text) > 9:
-        return Err("invalid outcome record number")
+        return Err(f"invalid outcome record number of {len(text)} characters")
     for character in text:
         if character not in "0123456789":
-            return Err("invalid outcome record number")
+            return Err(f"invalid outcome record number {text}")
     return Ok(int(text))

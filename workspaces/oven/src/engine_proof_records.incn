@@ -8,6 +8,26 @@ from pub::internal_models.graph_crumb_fields import decode_graph_row, items, num
 from files import json_text
 
 pub const PROOF: bytes = b"engprf\x00"
+# Where each field of a decoded proof row sits: Crumb orders a record's fields by identity.
+const PROOF_CHECKER_REUSE_FIELD: int = 0
+const PROOF_COUNTERS_FIELD: int = 1
+const PROOF_DEMANDS_FIELD: int = 2
+const PROOF_FRAMES_FIELD: int = 3
+const PROOF_REFUSALS_FIELD: int = 4
+const PROOF_RUN_FIELD: int = 5
+# Where each part of a store read sits in its encoded tuple.
+const FRAME_KEY_PART: int = 0
+const FRAME_REVISION_PART: int = 1
+const FRAME_READS_PART: int = 2
+const FRAME_BYTES_PART: int = 3
+const FRAME_VALUE_BYTES_PART: int = 4
+# Where each part of a graph demand sits in its encoded tuple.
+const DEMAND_ROLE_PART: int = 0
+const DEMAND_STORE_PART: int = 1
+const DEMAND_GENERATION_PART: int = 2
+const DEMAND_MANIFEST_PART: int = 3
+const DEMAND_VIEW_PART: int = 4
+const DEMAND_KEY_PART: int = 5
 
 
 pub def proof_description() -> Description:
@@ -23,6 +43,7 @@ pub def proof_description() -> Description:
 
 
 def read_counts(value: Value) -> Result[Dict[str, JsonValue], str]:
+    """Read `(name, count)` pairs as JSON integers keyed by name, refusing a repeated name."""
     mut result: Dict[str, JsonValue] = {}
     for entry in items(value)?:
         pair = tuple_items(entry, 2)?
@@ -34,11 +55,14 @@ def read_counts(value: Value) -> Result[Dict[str, JsonValue], str]:
 
 
 pub model ProofEvidence:
+    """A proof's store reads and graph demands as report objects, gathered in captured order across its pages."""
+
     pub frames: list[JsonValue] = []
     pub demands: list[JsonValue] = []
 
 
 pub def report_json(encoded: bytes, run: str) -> Result[str, str]:
+    """Render the public report of an unpaged proof record, whose reads and demands travel inline."""
     mut evidence = ProofEvidence()
     return render_report(encoded, run, evidence)
 
@@ -48,20 +72,22 @@ pub def render_report(
 ) -> Result[str, str]:
     """Render the public report only after the expected schema and run are admitted."""
     fields = decode_graph_row(encoded, PROOF, proof_description(), 6)?
-    if text(fields[5].value)? != run:
+    if text(fields[PROOF_RUN_FIELD].value)? != run:
         return Err("proof record names another run")
-    mut document = read_counts(fields[1].value)?
+    mut document = read_counts(fields[PROOF_COUNTERS_FIELD].value)?
     for reserved in ["schema", "run", "granularity", "checker_reuse", "artifact_refusals", "store_reads", "graph_demands", "lowering_work"]:
         if reserved in document:
             return Err(f"invalid engine proof counter {reserved}")
     document["schema"] = JsonValue.string("incan.engine.proofs/3")
     document["run"] = JsonValue.string(run)
     document["granularity"] = JsonValue.string("unit-record")
-    document["checker_reuse"] = JsonValue.string(text(fields[0].value)?)
-    document["artifact_refusals"] = JsonValue.object(read_counts(fields[4].value)?)
-    if (len(evidence.frames) > 0 or len(evidence.demands) > 0) and (len(items(fields[3].value)?) > 0 or len(items(fields[2].value)?) > 0):
+    document["checker_reuse"] = JsonValue.string(text(fields[PROOF_CHECKER_REUSE_FIELD].value)?)
+    document["artifact_refusals"] = JsonValue.object(read_counts(fields[PROOF_REFUSALS_FIELD].value)?)
+    if (len(evidence.frames) > 0 or len(evidence.demands) > 0) and (
+        len(items(fields[PROOF_FRAMES_FIELD].value)?) > 0 or len(items(fields[PROOF_DEMANDS_FIELD].value)?) > 0
+    ):
         return Err("paged engine proof summary carries extra observations")
-    append_evidence(fields[3].value, fields[2].value, evidence)?
+    append_evidence(fields[PROOF_FRAMES_FIELD].value, fields[PROOF_DEMANDS_FIELD].value, evidence)?
     document["store_reads"] = JsonValue.array(evidence.frames)
     document["graph_demands"] = JsonValue.array(evidence.demands)
     if let Some(work) = lowering:
@@ -73,11 +99,21 @@ pub def append_evidence(frames: Value, demands: Value, mut evidence: ProofEviden
     """Preserve every witnessed row in its captured order, including repeated keys."""
     for value in items(frames)?:
         frame = tuple_items(value, 5)?
-        evidence.frames.append(JsonValue.object({"key": JsonValue.string(text(frame[0])?), "revision": JsonValue.string(text(frame[1])?),
-            "reads": JsonValue.int(number(frame[2])?), "frame_bytes": JsonValue.int(number(frame[3])?), "value_bytes": JsonValue.int(number(frame[4])?)}))
+        evidence.frames.append(JsonValue.object({
+            "key": JsonValue.string(text(frame[FRAME_KEY_PART])?),
+            "revision": JsonValue.string(text(frame[FRAME_REVISION_PART])?),
+            "reads": JsonValue.int(number(frame[FRAME_READS_PART])?),
+            "frame_bytes": JsonValue.int(number(frame[FRAME_BYTES_PART])?),
+            "value_bytes": JsonValue.int(number(frame[FRAME_VALUE_BYTES_PART])?),
+        }))
     for value in items(demands)?:
         demand = tuple_items(value, 6)?
-        evidence.demands.append(JsonValue.object({"role": JsonValue.string(text(demand[0])?), "store": JsonValue.string(text(demand[1])?),
-            "generation": JsonValue.int(number(demand[2])?), "manifest": JsonValue.string(text(demand[3])?),
-            "view": JsonValue.string(text(demand[4])?), "key": JsonValue.string(text(demand[5])?)}))
+        evidence.demands.append(JsonValue.object({
+            "role": JsonValue.string(text(demand[DEMAND_ROLE_PART])?),
+            "store": JsonValue.string(text(demand[DEMAND_STORE_PART])?),
+            "generation": JsonValue.int(number(demand[DEMAND_GENERATION_PART])?),
+            "manifest": JsonValue.string(text(demand[DEMAND_MANIFEST_PART])?),
+            "view": JsonValue.string(text(demand[DEMAND_VIEW_PART])?),
+            "key": JsonValue.string(text(demand[DEMAND_KEY_PART])?),
+        }))
     return Ok(None)

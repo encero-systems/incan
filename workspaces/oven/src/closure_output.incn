@@ -1,0 +1,235 @@
+"""Publish the complete checked registry closure without exposing partial results."""
+
+from rust::std::fs import copy as copy_file
+from std.fs import Path
+from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.path_components import names_no_entry
+from closure_installed import verify_bootstrap_payload
+from closure_compile import (
+    CLOSURE_DOCUMENT, ClosureInputs, ClosureProducer, CompletedClosure, DemandResult, FactContext, ProductFile, RealizedUnit,
+    NativeClosureContext, complete_closure,
+)
+from closure_sources import StagedSource
+from files import json_text, make_directory
+from observation import file_digest
+from publication import place
+from unit_publication import publication
+from pub::incan_platform.error_text import io_result
+
+
+pub model ClosureToolchain:
+    """The current compiler identity, version and target under the ordinary installed selection."""
+
+    pub rustc: str
+    pub target: str
+    pub compiler: str
+
+
+model PackedUnit:
+    """A compiled unit's artifact name and the record published beside it."""
+
+    artifact: str
+    record: JsonValue
+
+
+model FactRefusal:
+    """A Loaf version whose Rust facts were refused, with every reason."""
+
+    loaf: str
+    version: str
+    reasons: set[str]
+
+
+pub def publish_closure_result(
+    inputs: ClosureInputs, staged: Dict[str, StagedSource], producer: ClosureProducer, toolchain: ClosureToolchain,
+    native: NativeClosureContext, require_complete: bool,
+) -> Result[str, str]:
+    """Validate all graph and policy results, then atomically place a verified build beside its private staging parent."""
+    if toolchain.rustc == "" or toolchain.target == "" or toolchain.compiler == "":
+        return Err("compile-closure has no admitted installed compiler binding")
+    context = FactContext(toolchain=toolchain.rustc, profile=inputs.options.profile)
+    completed = complete_closure(inputs, staged, producer, context, native)?
+    if require_complete:
+        require_complete_generation(completed)?
+    refused = refused_rows(completed)
+    requested = io_result(Path(inputs.options.out).absolute())?
+    name = requested.name()
+    if names_no_entry(name):
+        return Err(f"{inputs.options.out}: expected a new closure output directory")
+    parent = requested.parent()
+    make_directory(parent)?
+    physical = parent.resolve().map_err((error) => f"{parent.0}: {error.message()}")?
+    output = physical.joinpath(name)
+    held = output.lock_exclusive().map_err((error) => f"{output.0}: {error.message()}")?
+    require_absent(output)?
+    scratch = io_result(TemporaryDirectory.try_new_with(".compile-closure-", "", Some(physical)))?
+    private = scratch.path().joinpath("result")
+    make_directory(private)?
+    write_result(private, inputs.options.profile, toolchain, completed, refused)?
+    if let Some(boundary) = native.borrowed:
+        verify_bootstrap_payload(boundary)?
+    require_absent(output)?
+    place(private, output)?
+    _ = held
+    return Ok(f"compiled {len(completed.units)} units into {inputs.options.out}; refused {len(refused)}")
+
+
+def require_complete_generation(result: CompletedClosure) -> Result[None, str]:
+    """A release bootstrap may publish only the complete observed, no-refusal compiled generation."""
+    if len(result.locks) != 1:
+        return Err("the staged release requires one complete source lock")
+    lock = result.locks[0]
+    mut entries: set[str] = set()
+    for demand in lock.demands:
+        match demand.result:
+            DemandResult.Compiled(unit) => entries.add(unit)
+            DemandResult.Refused(reason) => return Err(f"the selected release source Unit was refused: {reason}")
+    if len(entries) == 0 or len(entries) != len(lock.demands) or len(entries) != len(result.units):
+        return Err("the selected release lock and compiled producer generation disagree")
+    for result_unit in result.units:
+        if result_unit.unit not in entries:
+            return Err("the compiled release generation contains an unselected producer")
+    return Ok(None)
+
+
+def require_absent(path: Path) -> Result[None, str]:
+    """Refuse an output path that already exists, since compile-closure writes a new directory."""
+    if path.exists() or path.is_symlink():
+        return Err(f"{path.0} exists; compile-closure writes a new directory")
+    return Ok(None)
+
+
+def write_result(
+    directory: Path, profile: str, toolchain: ClosureToolchain, result: CompletedClosure, refused: list[JsonValue],
+) -> Result[None, str]:
+    """Write the existing closure document, relative entry manifests and verified portable artifacts."""
+    mut units: list[JsonValue] = []
+    mut externs: Dict[str, JsonValue] = {}
+    for unit in result.units:
+        packed = write_unit(directory, unit, profile, toolchain.target)?
+        units.append(packed.record)
+        externs[unit.unit] = JsonValue.object(
+            {"path": JsonValue.string(packed.artifact), "payload_digest": JsonValue.string(unit.library.digest[7:])},
+        )
+    binding = JsonValue.object(
+        {"rustc": JsonValue.string(toolchain.rustc), "target": JsonValue.string(toolchain.target),
+         "compiler": JsonValue.string(toolchain.compiler)},
+    )
+    document = JsonValue.object(
+        {"schema": JsonValue.string(CLOSURE_DOCUMENT), "profile": JsonValue.string(profile), "toolchain": binding,
+         "locks": JsonValue.array([JsonValue.string(lock.digest) for lock in result.locks]),
+         "units": JsonValue.array(units), "externs": JsonValue.object(externs), "refused": JsonValue.array(refused)},
+    )
+    return write_verified_json(directory.joinpath("closure.json"), document)
+
+
+def write_unit(directory: Path, unit: RealizedUnit, profile: str, target: str) -> Result[PackedUnit, str]:
+    """Copy the exact completed library, checked graph and portable inputs under the existing layout."""
+    verify_library_publication(unit)?
+    library = unit.library.path.name()
+    graph = unit.graph.path.name()
+    portable = unit.portable.path.name()
+    if not plain_name(library) or not plain_name(unit.crate_name) or not plain_name(unit.metadata_name):
+        return Err(f"{unit.unit}: compiled library has an invalid filename or crate name")
+    if unit.crate_hash == "" or unit.kind == "":
+        return Err(f"{unit.unit}: compiled library has incomplete filename or compiler metadata")
+    if graph != unit.crate_name + ".incngraph" or portable != "library.portable-inputs" or library in [graph, portable]:
+        return Err(f"{unit.unit}: compiled library has unexpected companion names")
+    root = f"entries/sha256-{unit.unit[7:]}/artifacts/"
+    artifacts = directory.joinpath(root)
+    make_directory(artifacts)?
+    for file in [unit.library, unit.graph, unit.portable]:
+        copy_product(file, artifacts.joinpath(file.path.name()))?
+    verify_library_publication(unit)?
+    relative = root + library
+    record = unit_record(unit, profile, target, relative)
+    write_verified_json(artifacts.parent().joinpath("artifact.json"), record)?
+    return Ok(PackedUnit(artifact=relative, record=record))
+
+
+def verify_library_publication(unit: RealizedUnit) -> Result[None, str]:
+    """Join the selected logical library locator to its existing publication identity and file generation."""
+    identity, digest = publication(unit.library.path)?
+    if identity != unit.unit or "sha256:" + digest != unit.library.digest:
+        return Err(f"{unit.library.path.0}: native publication disagrees with the selected Unit or payload")
+    return Ok(None)
+
+
+def copy_product(file: ProductFile, target: Path) -> Result[None, str]:
+    """Copy through an authenticated Bakery view and check the actual bytes staged for transport."""
+    source = file.path.resolve().map_err((error) => f"{file.path.0}: {error.message()}")?
+    if not source.is_file() or target.exists() or target.is_symlink():
+        return Err(f"{file.path.0}: cannot place the native product at {target.0}")
+    _ = copy_file(source.0, target.0).map_err((error) => f"{file.path.0}: {error.to_string()}")?
+    current = file.path.resolve().map_err((error) => f"{file.path.0}: {error.message()}")?
+    actual = "sha256:" + file_digest(target)?
+    if current.0 != source.0 or actual != file.digest:
+        return Err(f"{file.path.0}: native product changed while staging")
+    return Ok(None)
+
+
+def unit_record(unit: RealizedUnit, profile: str, target: str, relative: str) -> JsonValue:
+    """Encode precisely the original portable Unit row, including a decimal-string revision."""
+    source = unit.binding.source
+    mut fields: Dict[str, JsonValue] = {}
+    for key, value in [
+        ("entry", unit.unit), ("unit", unit.unit), ("payload_digest", unit.library.digest),
+        ("loaf", source.loaf), ("version", source.version), ("registry", source.issuer),
+        ("revision", str(source.revision)), ("checksum", source.checksum), ("domain", unit.binding.domain),
+        ("kind", unit.kind), ("profile", profile), ("target", target), ("name", unit.metadata_name),
+        ("crate_hash", unit.crate_hash), ("artifact", relative), ("refusal", ""),
+    ]:
+        fields[key] = JsonValue.string(value)
+    fields["features"] = JsonValue.array([JsonValue.string(feature) for feature in unit.binding.features])
+    fields["dependencies"] = JsonValue.array(
+        [JsonValue.object({"entry": JsonValue.string(edge.unit)}) for edge in unit.edges]
+        + [JsonValue.object({"entry": JsonValue.string(edge.entry)}) for edge in unit.installed_edges],
+    )
+    return JsonValue.object(fields)
+
+
+def refused_rows(result: CompletedClosure) -> list[JsonValue]:
+    """Retain one legacy refusal row per Loaf version while preserving every demand in the checked result."""
+    mut rows: Dict[str, FactRefusal] = {}
+    for lock in result.locks:
+        for demand in lock.demands:
+            match demand.result:
+                DemandResult.Compiled(_) => pass
+                DemandResult.Refused(reason) =>
+                    source = demand.binding.source
+                    key = source.key()
+                    if key not in rows:
+                        rows[key] = FactRefusal(loaf=source.loaf, version=source.version, reasons=set())
+                    mut row = rows[key]
+                    row.reasons.add(reason)
+                    rows[key] = row
+    mut selected: list[JsonValue] = []
+    for key in sorted([key for key in rows.keys()]):
+        row = rows[key]
+        reasons = sorted([reason for reason in row.reasons])
+        selected.append(
+            JsonValue.object({"loaf": JsonValue.string(row.loaf), "version": JsonValue.string(row.version),
+                              "reason": JsonValue.string(" | ".join(reasons))}),
+        )
+    return selected
+
+
+def write_verified_json(path: Path, document: JsonValue) -> Result[None, str]:
+    """Check the actual private manifest bytes that will be made visible by the final rename."""
+    encoded = json_text(document)?.encode("utf-8")
+    path.write_bytes(encoded).map_err((error) => f"{path.0}: {error.message()}")?
+    saved = path.read_bytes().map_err((error) => f"{path.0}: {error.message()}")?
+    if saved != encoded:
+        return Err(f"{path.0}: closure metadata changed while staging")
+    return Ok(None)
+
+
+def plain_name(name: str) -> bool:
+    """Whether a name is one portable path component of letters, digits, `-`, `_` and `.`."""
+    if names_no_entry(name):
+        return false
+    for character in name:
+        if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.":
+            return false
+    return true

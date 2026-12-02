@@ -12,6 +12,8 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
+use crate::numeric_conversions::recorded_length;
+
 /// Maximum encoded digest proof size; oversized optional records never bypass the full content hash.
 const MAX_DIGEST_RECORD_BYTES: u64 = 8192;
 
@@ -172,7 +174,7 @@ pub(super) fn read_cache(path: &Path, kind: &str, guard: [u8; 32], maximum: u64)
     }
     let mut bytes = Vec::new();
     File::open(path).ok()?.take(maximum + 1).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > maximum {
+    if recorded_length(bytes.len()) > maximum {
         return None;
     }
     let value = internal_models::decode_manifest_cache(&kind.to_owned(), &guard.to_vec(), &bytes).ok()?;

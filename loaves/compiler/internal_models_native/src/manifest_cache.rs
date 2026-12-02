@@ -2,6 +2,7 @@
 
 use crate::crumb_rows::{ModelField, encode_rows_within, model_description, operation_budget, required_value};
 use crate::graph_crumb_fields::{admit_graph_row, decode_graph_row, encode_graph_row, items, text};
+use crate::record_lengths::record_length;
 use internal_models_bindings::{Description, RowRecord, Value, binary_message, read_record_at};
 use sha2::{Digest, Sha256};
 
@@ -58,7 +59,7 @@ pub fn encode_manifest_cache(kind: &str, guard: &[u8], digest: &[u8], payload: &
     let (key, maximum) = family(kind)?;
     if guard.len() != 32
         || digest.len() != 32
-        || payload.len() as i64 > maximum
+        || record_length(payload.len()) > maximum
         || ((kind == "identity") != payload.is_empty())
     {
         return Err("invalid Loaf manifest cache fields".into());
@@ -83,7 +84,7 @@ pub fn encode_manifest_cache(kind: &str, guard: &[u8], digest: &[u8], payload: &
 /// Accept exactly one matching row with an intact checksum and the independently observed generation.
 pub fn decode_manifest_cache(kind: &str, guard: &[u8], encoded: &[u8]) -> Result<ManifestCacheValue, String> {
     let (key, maximum) = family(kind)?;
-    if guard.len() != 32 || encoded.len() as i64 > maximum {
+    if guard.len() != 32 || record_length(encoded.len()) > maximum {
         return Err("invalid Loaf manifest cache size".into());
     }
     let mut budget = operation_budget(maximum * WORK_PER_BOUND_BYTE)?;

@@ -3,7 +3,7 @@
 from rust::std::process import exit
 from std.fs import Path
 from std.json import JsonValue, parse
-from docs_check_support import site_root, read, require, matches, distinct, quoted_list
+from docs_check_support import site_root, read, require, matches, distinct, quoted_list, json_result
 
 const POOLS: FrozenList[str] = [
     "tip", "hint", "info", "warning", "neutral", "easter-egg", "javascript", "python", "rust",
@@ -113,7 +113,7 @@ def object_key_order(source: str, member: str) -> Result[list[str], str]:
             while next < len(source) and source[next].strip() == "":
                 next += 1
             if next < len(source) and source[next] == ":":
-                key = parse(source[index:end]).map_err((error) => error.message())?.as_str().unwrap_or("")
+                key = json_result(parse(source[index:end]))?.as_str().unwrap_or("")
                 if depth == 1 and key == member:
                     pending = True
                 elif depth == selected and key not in keys:
@@ -152,8 +152,8 @@ def render_pools(pools: JsonValue, keys: list[str]) -> Result[str, str]:
         return Ok("{}")
     mut entries: list[str] = []
     for key in keys:
-        label = JsonValue.string(key).to_json().map_err((error) => error.message())?
-        value = pools.get(key).unwrap_or(JsonValue.null()).to_pretty_json().map_err((error) => error.message())?
+        label = json_result(JsonValue.string(key).to_json())?
+        value = json_result(pools.get(key).unwrap_or(JsonValue.null()).to_pretty_json())?
         lines = value.split("\n")
         mut rendered = f"  {label}: {lines[0]}"
         for line in lines[1:]:

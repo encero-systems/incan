@@ -1,6 +1,10 @@
 //! API alias projections, public namespace materialization, and alias target resolution.
 
-use super::*;
+use super::{
+    ApiAliasProjectionRequest, ApiCallableMetadata, ApiDeclaration, ApiFunction, ApiProjectedFunction,
+    CheckedApiMetadata, CheckedApiMetadataPackage, CheckedApiPublicNamespace, CheckedApiPublicNamespaceError,
+    CheckedApiPublicNamespaceMember, CheckedExportKind, CheckedNamedExport, HashMap, HashSet, Visibility,
+};
 
 /// Attach checked function projections to public aliases that target decorated or ordinary public functions.
 ///

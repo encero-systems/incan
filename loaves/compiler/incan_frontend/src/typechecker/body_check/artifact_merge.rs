@@ -1,6 +1,9 @@
 //! Merging of a body's local checked artifacts into the enclosing artifacts.
 
-use super::*;
+use super::{
+    CAbiInteropArtifacts, CallArtifacts, ExpressionArtifacts, ProtocolArtifacts, ReferenceArtifacts,
+    RustInteropArtifacts, TraitArtifacts,
+};
 
 /// Relocate one local expression projection into its receiving index space before the exhaustive field join. Native
 /// read-only assembly and compatibility publication share this operation so open-value groups cannot drift.

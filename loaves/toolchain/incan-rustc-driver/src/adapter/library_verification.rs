@@ -1,6 +1,10 @@
 //! Source-backed declarations, native bridges and statics, and library layout, enum and argument verification.
 
-use super::*;
+use super::{
+    CalleeKind, Carrier, Plan, PlanError, PlanType, Sources, TerminatorKind, TyCtxt, ast, callees, declarations, types,
+    union_debug, validation, value_enum_serde,
+};
+use incan_lang::lang::derives::{self, DeriveId};
 
 /// Append source-backed carrier and nominal declarations in their established order. The shared source cache maps
 /// each declaration span before construction; typed failures return to the callback's existing fatal boundary.
@@ -170,7 +174,8 @@ pub(super) fn verify_library_layout(
     }
     let arguments = callees::arguments(tcx, def, &model.library_type_arguments)?;
     callees::verify_bounds(tcx, def, arguments)?;
-    if model.derives.iter().any(|derive| derive == "Copy") {
+    let copy = derives::as_str(DeriveId::Copy);
+    if model.derives.iter().any(|derive| derive == copy) {
         let native = tcx.type_of(def).instantiate(tcx, arguments).skip_normalization();
         if !tcx.type_is_copy_modulo_regions(rustc_middle::ty::TypingEnv::fully_monomorphized(), native) {
             return Err(invalid("native Copy capability differs from metadata"));

@@ -9,6 +9,7 @@ from std.primitives.views import MappedView
 from compiler_graph_rows import Evaluation
 from graph_read_demands import note_graph_demand
 from jec import begin as begin_work, record as record_work
+from pub::incan_platform.error_text import store_result
 
 const MAX_RECEIPT_PROJECTIONS: int = 1024
 const RECEIPT_PROJECTION_BYTES: int = 2097152
@@ -23,7 +24,7 @@ pub def authenticated_receipt(selected: Snapshot, receipt_root: str) -> Result[M
 
 def receipt_location(selected: Snapshot, key: str) -> Result[Location, str]:
     """Require a live receipt in the authenticated index before using its physical location."""
-    match locate_value(selected, key).map_err((error) => error.message())?:
+    match store_result(locate_value(selected, key))?:
         Some(location) => return Ok(location)
         None => return Err("selected compiler evaluation is incomplete")
 
@@ -31,7 +32,7 @@ def receipt_location(selected: Snapshot, key: str) -> Result[Location, str]:
 def receipt_frame(selected: Snapshot, key: str, location: Location) -> Result[MappedView, str]:
     """Authenticate the selected key and digest against the physical frame."""
     note_graph_demand("receipt-frame", selected, key)
-    match read_frame(selected.root, key, location).map_err((error) => error.message())?:
+    match store_result(read_frame(selected.root, key, location))?:
         Lookup.Found(mapped) => return Ok(mapped)
         Lookup.Deleted | Lookup.Absent => return Err("selected compiler evaluation is incomplete")
 

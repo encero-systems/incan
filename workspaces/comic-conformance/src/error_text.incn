@@ -1,0 +1,66 @@
+"""Carry a typed failure as exactly its own message, so `?` passes it on through the corpus runner's text errors."""
+
+from std.encoding import EncodingError
+from std.fs import IoError
+from std.json import JsonError
+from std.primitives.crumb.admission import AdmissionError
+from std.primitives.crumb.column_errors import ColumnError
+from std.primitives.crumb.encoding_errors import BinaryError
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.text_types import TextError
+
+
+pub def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """`result` with a COMIC failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def binary_result[T](result: Result[T, BinaryError]) -> Result[T, str]:
+    """`result` with a binary encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def column_result[T](result: Result[T, ColumnError]) -> Result[T, str]:
+    """`result` with a column encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def comic_text_result[T](result: Result[T, TextError]) -> Result[T, str]:
+    """`result` with a COMIC text failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def admission_result[T](result: Result[T, AdmissionError]) -> Result[T, str]:
+    """`result` with a record admission failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """`result` with a text-encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

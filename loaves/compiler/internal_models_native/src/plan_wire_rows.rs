@@ -3,6 +3,7 @@
 use crate::crumb_rows::{ModelField, admit_rows, description_field, entry, operation_budget};
 use crate::encoded_descriptions::encoded_descriptions;
 use crate::graph_crumb_fields::graph_read_budget;
+use crate::record_lengths::record_length;
 use internal_models_bindings::{
     Budget, Description, DescriptionMode, MappedView, Metadata, RowAdmission, RowRecord, RowRequest, RowSet, Value,
     binary_message, build_value, charge_bytes, charge_elements, codec_allowance, crumb_message, depth_allowance,
@@ -13,14 +14,14 @@ use internal_models_bindings::{
 const MAX_WIRE_BYTES: i64 = 67_108_864;
 
 /// Write a schema-checked row under the same byte, element and nesting limits as other graph records.
-pub fn write_wire(key: &[u8], descriptions: &Vec<Description>, value: Value) -> Result<Vec<u8>, String> {
+pub fn write_wire(key: &[u8], descriptions: &[Description], value: Value) -> Result<Vec<u8>, String> {
     write_wire_with_budget(key, descriptions, value, &mut graph_read_budget()?)
 }
 
 /// Write a compiler record using the depth and work limits selected by its format.
 pub(crate) fn write_wire_with_budget(
     key: &[u8],
-    descriptions: &Vec<Description>,
+    descriptions: &[Description],
     value: Value,
     budget: &mut Budget,
 ) -> Result<Vec<u8>, String> {
@@ -32,7 +33,7 @@ pub(crate) fn write_wire_with_budget(
     let encoded_set = encoded_descriptions(descriptions)?;
     let encoded =
         write_encoded_rows(&encoded_set, &rows, &registry, false, budget).map_err(|error| crumb_message(&error))?;
-    if encoded.len() as i64 > MAX_WIRE_BYTES {
+    if record_length(encoded.len()) > MAX_WIRE_BYTES {
         return Err("native plan wire exceeds its byte limit".into());
     }
     Ok(encoded)
@@ -75,7 +76,7 @@ impl PreparedWireReader {
     /// Authenticate complete owned bytes against the compiler's closed reference dictionary. `slots` receives the
     /// supplied-description position of each dictionary entry.
     pub fn admit(&self, encoded: &[u8], budget: &mut Budget, slots: &mut Vec<i64>) -> Result<RowAdmission, String> {
-        if encoded.len() as i64 > MAX_WIRE_BYTES {
+        if record_length(encoded.len()) > MAX_WIRE_BYTES {
             return Err(format!("{} exceeds its byte limit", self.name));
         }
         self.admit_request(RowRequest::new(encoded.to_vec(), false, true), budget, slots)
@@ -115,7 +116,10 @@ impl PreparedWireReader {
             );
             return Err(binary_message(&error));
         }
-        if row.records != 1 || row.key(0) != self.root || row.description_count() != self.dictionary.len() as i64 {
+        if row.records != 1
+            || row.key(0) != self.root
+            || row.description_count() != record_length(self.dictionary.len())
+        {
             return Err(format!(
                 "{} requires one root and its complete declaration dictionary",
                 self.name

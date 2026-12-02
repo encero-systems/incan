@@ -4,6 +4,7 @@ slowest durations and a summary line, each in 0.5.1's shape.
 """
 
 from std.json import JsonValue
+from files import json_text
 
 pub const SCHEMA: str = "incan.test.v1"
 
@@ -64,7 +65,7 @@ pub def json_record(outcome: Outcome) -> Result[str, str]:
         fields["reason"] = JsonValue.string(outcome.reason)
     if len(outcome.parameters) > 0:
         fields["parameters"] = JsonValue.array([JsonValue.string(value) for value in outcome.parameters])
-    return JsonValue.object(fields).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(fields))
 
 
 pub def json_summary(outcomes: list[Outcome], duration_ms: int, seed: Option[int]) -> Result[str, str]:
@@ -82,7 +83,7 @@ pub def json_summary(outcomes: list[Outcome], duration_ms: int, seed: Option[int
         )},
     )
     record = JsonValue.object({"schema_version": JsonValue.string(SCHEMA), "summary": summary})
-    return record.to_json().map_err((error) => error.message())
+    return json_text(record)
 
 
 pub def counted(outcomes: list[Outcome], status: Status) -> int:

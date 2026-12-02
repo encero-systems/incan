@@ -1,6 +1,12 @@
 //! Compiler-known, registry, module, native, trait-self, reflection and enum method call targets.
 
-use super::*;
+use super::{
+    BuiltinCollectionHelperId, CallArg, CallableParam, CollectionTypeId, CompileError, EnumVariantInstantiation, Expr,
+    HashMap, IdentKind, MemberBindingSurface, MethodArgumentContext, MethodCallSite, PublicModuleConstructorContext,
+    ResolvedType, ResultMethodId, RustItemInfo, RustItemKind, RustPathMethodCall, SymbolKind, TypeChecker, TypeInfo,
+    ValueEnumGeneratedCall, bytes_methods, canonical_public_library_type_name, collection_helpers, collection_type_id,
+    errors, list_methods, magic_methods, result_methods, string_methods,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 use incan_lang::interop::{compiler_owned_function_signature, metadata_free_function_signature};
 

@@ -34,12 +34,17 @@ use crate::{
     record_frame, reply_frame, select_store_view, staged_key, valid_digest,
 };
 
-/// Pins that `select_store_view` takes the binding's path as text and reports a missing file with the system's error,
-/// and the typed generation prefix and store-view schema the binding re-exports.
+/// Pins that `select_store_view` takes the binding's path as text and reports a missing file with the descriptor path
+/// and the system's error, and the typed generation prefix and store-view schema the binding re-exports.
 #[test]
 fn a_binding_selects_a_store_view_by_its_path_text() {
     let missing = select_store_view("/nonexistent-runtime-home/bakery.view");
-    assert_eq!(missing.err().as_deref(), Some("No such file or directory (os error 2)"));
+    assert_eq!(
+        missing.err().as_deref(),
+        Some(
+            "cannot read store view descriptor /nonexistent-runtime-home/bakery.view: No such file or directory (os error 2)"
+        )
+    );
     assert_eq!(PREFIX, "cw3-");
     assert_eq!(STORE_VIEW_SCHEMA, "incan.store-view/1");
 }

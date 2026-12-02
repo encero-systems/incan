@@ -26,6 +26,7 @@ def deploy_note(owner: str) -> None:
 
 
 def main() -> None:
+    """Print the library name and exercise the pattern, type, and note syntax."""
     let name = scriptkit_name()
     print(name)
     greeting(name)

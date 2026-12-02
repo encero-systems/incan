@@ -43,7 +43,7 @@ fn refused(family: &str, selector: &str, values: &[&str]) -> String {
         Ok(_) => String::new(),
         Err(CodecFault::Unsupported(name)) => name,
         Err(CodecFault::Malformed) => "malformed".into(),
-        Err(_) => "other".into(),
+        Err(other) => format!("other: {other:?}"),
     }
 }
 
@@ -274,7 +274,9 @@ fn checker_publication_round_trip() -> Result<(), String> {
 fn a_facts_record_near_its_bound_round_trips() -> Result<(), String> {
     let guard = Sha256::digest(b"observed source and compiler").to_vec();
     let digest = Sha256::digest(b"public manifest").to_vec();
-    let payload: Vec<u8> = (0..120 * 1024 * 1024).map(|index: usize| (index % 251) as u8).collect();
+    let payload: Vec<u8> = (0..120 * 1024 * 1024)
+        .map(|index: usize| (index % 251).to_le_bytes()[0])
+        .collect();
     let facts = encode_manifest_cache("facts", &guard, &digest, &payload)?;
     let recovered = decode_manifest_cache("facts", &guard, &facts)?;
     assert!(recovered.digest == digest && recovered.payload == payload);

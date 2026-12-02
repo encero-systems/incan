@@ -5,7 +5,7 @@ from std.json import JsonValue, parse
 from rust::std::os::unix::fs import symlink
 from rust::std::thread import sleep
 from rust::std::time import Duration
-from files import make_directory, read, remove, write
+from files import io_result, make_directory, read, remove, write
 from run import invoke, trace_lines
 
 
@@ -29,7 +29,7 @@ pub def check_relocation(incan: str, project: Path) -> Result[None, str]:
     relocated = inspect(incan, second, "src/main.incn", "first_helper")?
     if original != relocated:
         return Err("relocation changed an identical Incan graph answer")
-    if len(second.rglob("*.incngraph").map_err((error) => error.message())?) != 0:
+    if len(io_result(second.rglob("*.incngraph"))?) != 0:
         return Err("relocated inspection wrote a second private graph instead of reusing its home fact")
     check_query_reuse(incan, directory, first, second)?
     # 2. Both entries are present in the same tree, so tree content alone cannot discriminate them.
@@ -47,7 +47,7 @@ pub def check_relocation(incan: str, project: Path) -> Result[None, str]:
         write(root.joinpath("src/main.incn"), "def main() -> None:\n    missing_function()\n")?
         refused = invoke(incan, ["inspect", "codegraph", "src/main.incn", "--strict"], root)?
         if refused.code == Some(0) or "unchecked" not in refused.stderr:
-            return Err("invalid source acquired a checked relocated graph")
+            return Err(f"invalid source in {root.0} acquired a checked relocated graph")
         mut other_root = first
         if root.0 == first.0:
             other_root = second
@@ -64,11 +64,11 @@ def check_query_reuse(incan: str, directory: Path, first: Path, second: Path) ->
     original = invoke(incan, arguments, first)?
     trace = directory.joinpath("query-reuse-trace")
     if trace.is_dir():
-        trace.remove_tree().map_err((error) => error.message())?
+        io_result(trace.remove_tree())?
     make_directory(trace)?
     relocated = invoke(incan, arguments, second, [f"INCAN_ENGINE_TRACE={trace.0}"])?
     work = "\n".join(trace_lines(trace))
-    trace.remove_tree().map_err((error) => error.message())?
+    io_result(trace.remove_tree())?
     if original.code != Some(0) or relocated.code != Some(0) or original.stdout != relocated.stdout:
         return Err("a relocated relative query changed its answer")
     if "graph answer lookup:" not in work or "graph answer evaluation:" in work:

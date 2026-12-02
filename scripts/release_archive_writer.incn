@@ -1,0 +1,327 @@
+"""
+Compile the Rust Loaves of Oven's in-process archive writer into the candidate's registry closure.
+
+A release ships the compiled registry closure its seed ships. Oven's archive writer imports `ar_archive_writer` and
+`object`, so a candidate whose seed's closure lacks them cannot build its launcher. That candidate builds a first
+launcher without the writer, compiles the pinned Loaves from the registry's source archives with it, and admits them
+into the candidate's registry before the shipped tools build. Once a released closure carries them, this step selects
+nothing and the launcher builds directly.
+
+The authority is offline and committed: `scripts/registry-checksums.json` pins the registry, the index commit and
+tree, and each source archive's digest. Every fetched byte is checked against those pins before Oven reads it.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from archive_registry_generation import (
+    ARCHIVE_REGISTRY_GENERATION, ArchiveProducerSelection, PreparedArchiveRegistry, prepare_archive_registry,
+)
+from native_build import NativeContext, common_environment, readmit_build_home, require_native_step, step
+from registry_checksums import REGISTRY_CHECKSUMS
+from release_helpers import command_text, manifest_string, read_json
+from release_support import TOOLCHAIN_DIRECTORY, digest, write_json
+from check_support import io_result, json_result, make_directory, read, write
+
+const INDEX_REPOSITORY: str = "https://github.com/encero-systems/loaves.pub.git"
+# Source archives are OCI blobs of `<SOURCE_REGISTRY>/<scope>/<name>`, addressed by the digest the index pins.
+const SOURCE_REGISTRY: str = "ghcr.io/encero-systems/loaves.pub"
+const PROJECT: str = "scripts/archive-writer-bootstrap.toml"
+# Oven's staged binding requires this transaction directory name and these member names inside it.
+const TRANSACTION: str = "archive-writer-bootstrap"
+
+
+pub model ArchiveUnit:
+    """One pinned Loaf version and its issued source archive."""
+
+    pub loaf: str
+    pub version: str
+    pub revision: str
+    pub checksum: str
+
+
+pub model ArchiveWriterPlan:
+    """The committed bootstrap policy: registry, index snapshot, producer profile and the Loaves it adds."""
+
+    pub policy: Path
+    pub registry: str
+    pub index_commit: str
+    pub index_tree: str
+    pub target: str
+    pub profile: str
+    pub units: list[ArchiveUnit]
+    # The installed Loaf the new units link, which the index projection must also describe.
+    pub installed: ArchiveUnit
+
+    pub def index_members(self) -> list[str]:
+        """The regular index files that describe every pinned and installed Loaf, and the registry root."""
+        mut members = ["keys/root.json"]
+        for unit in self.units + [self.installed]:
+            members.append(f"index/{unit.loaf}")
+            members.append(f"{unit.loaf}/{unit.version}")
+        return members
+
+
+pub def archive_writer_plan(source: Path, toolchain: Path, target: str) -> Result[Option[ArchiveWriterPlan], str]:
+    """
+    The bootstrap the candidate needs: none when its registry closure already holds every pinned unit.
+
+    1. Read the committed policy; a policy without the bootstrap selects nothing.
+    2. Require the policy's target, then compare its units with the candidate's selected closure.
+    """
+    policy = source.joinpath(REGISTRY_CHECKSUMS)
+    document = read_json(policy)?
+    match document.get("archive_writer_bootstrap"):
+        None => return Ok(None)
+        Some(section) =>
+            plan = decode_plan(policy, section, document)?
+            if plan.target != target:
+                return Err(f"the archive writer bootstrap is pinned for {plan.target}, not {target}")
+            if installed_units(toolchain, plan)?:
+                return Ok(None)
+            return Ok(Some(plan))
+
+
+def decode_plan(policy: Path, section: JsonValue, document: JsonValue) -> Result[ArchiveWriterPlan, str]:
+    """Join each pinned unit to its committed source archive row."""
+    registry = manifest_string(section, "registry")?
+    archives = document.require("source_archives").map_err((error) => f"{REGISTRY_CHECKSUMS}: {error.message()}")?
+    mut units: list[ArchiveUnit] = []
+    for row in rows(section, "units")?:
+        units.append(archive_unit(row, archives, registry)?)
+    installed = json_result(section.require("installed"))?
+    return Ok(ArchiveWriterPlan(
+        policy=policy,
+        registry=registry,
+        index_commit=manifest_string(section, "index_commit")?,
+        index_tree=manifest_string(section, "index_tree")?,
+        target=manifest_string(section, "target")?,
+        profile=manifest_string(section, "profile")?,
+        units=units,
+        installed=ArchiveUnit(
+            loaf=manifest_string(installed, "loaf")?, version=manifest_string(installed, "version")?, revision="",
+            checksum="",
+        ),
+    ))
+
+
+def archive_unit(row: JsonValue, archives: JsonValue, registry: str) -> Result[ArchiveUnit, str]:
+    """One unit with the issued source pin of the same registry."""
+    loaf = manifest_string(row, "loaf")?
+    version = manifest_string(row, "version")?
+    pin = archives
+        .require(loaf)
+        .and_then((versions) => versions.require(version))
+        .map_err((error) => f"{REGISTRY_CHECKSUMS} source archive for {loaf} {version}: {error.message()}")?
+    if manifest_string(pin, "registry")? != registry:
+        return Err(f"{loaf} {version}: the source archive is pinned under another registry")
+    return Ok(ArchiveUnit(
+        loaf=loaf, version=version, revision=manifest_string(pin, "revision")?,
+        checksum=manifest_string(pin, "checksum")?,
+    ))
+
+
+def installed_units(toolchain: Path, plan: ArchiveWriterPlan) -> Result[bool, str]:
+    """Whether the selected closure already has a unit of every pinned Loaf version in the plan's profile."""
+    manifest = read_json(toolchain.joinpath("toolchain.json"))?
+    closure_path = manifest_string(manifest, "registry_units")?
+    closure = read_json(selected_path(toolchain, closure_path))?
+    mut present: list[str] = []
+    for row in rows(closure, "units")?:
+        if manifest_string(row, "profile")? == plan.profile:
+            present.append(f"{manifest_string(row, "loaf")?}@{manifest_string(row, "version")?}")
+    for unit in plan.units:
+        if f"{unit.loaf}@{unit.version}" not in present:
+            return Ok(false)
+    return Ok(true)
+
+
+pub def admit_archive_writer(context: NativeContext, helper: Path, plan: ArchiveWriterPlan) -> Result[None, str]:
+    """
+    Compile and admit the pinned writer Loaves before the shipped tools build.
+
+    1. Stage the pinned index projection, the source archives and the carrier project in one transaction root.
+    2. Lock and compile the carrier with the conductor, which the seed built from the writer-less projection.
+    3. Stage the combined registry generation, select it, and readmit the candidate home.
+    """
+    # 1. Inputs, each checked against the committed pins.
+    root = context.lane.joinpath(TRANSACTION)
+    io_result(root.mkdir(true, false))?
+    _ = io_result(plan.policy.copy(root.joinpath("registry-checksums.json"), true, false))?
+    stage_index(context, plan, root)?
+    stage_sources(context, plan, root)?
+    project = root.joinpath("project")
+    io_result(project.mkdir(false, false))?
+    _ = io_result(context.repo.joinpath(PROJECT).copy(project.joinpath("loaf.toml"), true, false))?
+
+    # 2. The writer-less conductor compiles the closure the shipped launcher needs.
+    launcher = Path(context.builder)
+    producer = compile_writer_closure(context, plan, root, launcher)?
+
+    # 3. Admission, then the candidate home sees the combined registry.
+    toolchain = context.home.joinpath(TOOLCHAIN_DIRECTORY)
+    prepared = prepare_archive_registry(toolchain, root.joinpath("result/closure.json"), producer, plan.policy)?
+    select_archive_registry(toolchain, prepared)?
+    readmit_build_home(context, helper, "archive-writer-readmit")?
+    return write_json(
+        context.evidence.joinpath("archive-writer-bootstrap.json"),
+        JsonValue.object({
+            "schema": JsonValue.string("incan.release.archive-writer-bootstrap/1"),
+            "index_commit": JsonValue.string(plan.index_commit),
+            "index_tree": JsonValue.string(plan.index_tree),
+            "policy_sha256": JsonValue.string(digest(plan.policy)?),
+            "seed_launcher_sha256": JsonValue.string(digest(launcher)?),
+            "lock_sha256": JsonValue.string(producer.lock_sha256),
+            "closure_sha256": JsonValue.string(prepared.closure_sha256),
+            "selected_sha256": JsonValue.string(prepared.selected_sha256),
+            "issued_entries": JsonValue.array(prepared.issued_entries),
+        }),
+    )
+
+
+def stage_index(context: NativeContext, plan: ArchiveWriterPlan, root: Path) -> Result[None, str]:
+    """Project only the needed regular files of the pinned index commit, after checking its commit and tree."""
+    checkout = root.joinpath("index-git")
+    io_result(checkout.mkdir(false, false))?
+    git(context, checkout, "init", ["init", "--quiet"])?
+    git(context, checkout, "remote", ["remote", "add", "origin", INDEX_REPOSITORY])?
+    git(context, checkout, "fetch", ["fetch", "--quiet", "--no-tags", "--depth", "1", "--filter=blob:none", "origin", plan.index_commit])?
+    commit = command_text("git", ["-C", checkout.0, "rev-parse", "--verify", "FETCH_HEAD^{commit}"])?.strip()
+    tree = command_text("git", ["-C", checkout.0, "rev-parse", "--verify", "FETCH_HEAD^{tree}"])?.strip()
+    if commit != plan.index_commit or tree != plan.index_tree:
+        return Err("the fetched registry index differs from the pinned commit and tree")
+    members = plan.index_members()
+    listing = command_text("git", ["-C", checkout.0, "ls-tree", "-r", commit, "--"] + members)?
+    for row in listing.strip().split("\n"):
+        if not row.startswith("100644 blob "):
+            return Err(f"the pinned registry index has a non-regular entry: {row}")
+    projection = root.joinpath("index.tar")
+    git(context, checkout, "archive", ["archive", "--format=tar", f"--output={projection.0}", commit, "--"] + members)?
+    index = root.joinpath("index")
+    io_result(index.mkdir(false, false))?
+    unpack = step(
+        context, "archive-writer-index-unpack", "tar", ["-xf", projection.0, "-C", index.0], {}, index,
+        context.evidence.joinpath("archive-writer-index-unpack.log"),
+    )
+    require_native_step(context, unpack)?
+    registry = manifest_string(read_json(index.joinpath("keys/root.json"))?, "registry")?
+    if f"sha256:{registry}" != plan.registry:
+        return Err("the pinned registry index names another registry root")
+    return Ok(None)
+
+
+def git(context: NativeContext, checkout: Path, operation: str, arguments: list[str]) -> Result[None, str]:
+    """One registry index command under the release's timeout, timings and logs."""
+    name = f"archive-writer-index-{operation}"
+    child = step(
+        context, name, "git", ["-C", checkout.0] + arguments, {}, checkout, context.evidence.joinpath(f"{name}.log"),
+    )
+    return require_native_step(context, child)
+
+
+def stage_sources(context: NativeContext, plan: ArchiveWriterPlan, root: Path) -> Result[None, str]:
+    """Fetch each pinned source archive anonymously by digest, and refuse any byte that is not that digest."""
+    blobs = root.joinpath("sources/blobs/sha256")
+    make_directory(blobs)?
+    configuration = root.joinpath("anonymous-registry.json")
+    write_json(configuration, JsonValue.object({"auths": JsonValue.object({})}))?
+    for unit in plan.units:
+        if not unit.checksum.startswith("sha256:"):
+            return Err(f"{unit.loaf} {unit.version}: the source archive pin is not a sha256 digest")
+        hexadecimal = unit.checksum[7:]
+        archive = blobs.joinpath(f"{hexadecimal}.tar")
+        reference = f"{SOURCE_REGISTRY}/{unit.loaf}@{unit.checksum}"
+        name = f"archive-writer-fetch-{unit.loaf.split("/")[-1]}"
+        fetch = step(
+            context, name, "oras",
+            ["blob", "fetch", "--registry-config", configuration.0, reference, "--output", archive.0], {}, root,
+            context.evidence.joinpath(f"{name}.log"),
+        )
+        require_native_step(context, fetch)?
+        if f"sha256:{digest(archive)?}" != unit.checksum:
+            return Err(f"{unit.loaf} {unit.version}: the fetched source archive is not its pinned digest")
+    return Ok(None)
+
+
+pub def project_writerless_launcher(source: Path) -> Result[None, str]:
+    """
+    Make a source tree's Oven the launcher without the writer: its seed manifest and its bootstrap command binding.
+
+    A seed whose closure lacks the writer's Loaves builds the conductor and the support helper from this projection.
+    """
+    oven = source.joinpath("workspaces/oven")
+    manifest = read(oven.joinpath("loaf.seed.toml"))?
+    write(oven.joinpath("loaf.toml"), manifest)?
+    binding = read(oven.joinpath("src/closure_launcher_seed.incn"))?
+    write(oven.joinpath("src/closure_launcher_binding.incn"), binding)
+
+
+def compile_writer_closure(
+    context: NativeContext, plan: ArchiveWriterPlan, root: Path, launcher: Path,
+) -> Result[ArchiveProducerSelection, str]:
+    """Lock the carrier project from the pinned index, then compile that lock's issued Loaves."""
+    scratch = root.joinpath("scratch")
+    io_result(scratch.mkdir(false, false))?
+    mut environment = common_environment(context)
+    environment["TMPDIR"] = scratch.0
+    environment["INCAN_RELEASE_ARCHIVE_PLAN"] = root.joinpath("registry-checksums.json").0
+    environment["INCAN_RELEASE_ARCHIVE_INDEX"] = root.joinpath("index").0
+    project = root.joinpath("project")
+    oven = oven_surface(root, launcher)?
+    lock_step = step(
+        context, "archive-writer-lock", oven.0, ["lock", "--versions", "newest", project.0], environment, project,
+        context.evidence.joinpath("archive-writer-lock.log"),
+    )
+    require_native_step(context, lock_step)?
+    lock = project.joinpath("oven.lock")
+    lock_sha256 = digest(lock)?
+    arguments = [
+        "compile-closure", lock.0, "--profile", plan.profile, "--sources", root.joinpath("sources").0, "--index",
+        root.joinpath("index").0, "--out", root.joinpath("result").0,
+    ]
+    compile = step(
+        context, "archive-writer-closure", oven.0, arguments, environment, root,
+        context.evidence.joinpath("archive-writer-closure.log"),
+    )
+    require_native_step(context, compile)?
+    if digest(lock)? != lock_sha256:
+        return Err("the archive writer lock changed while its closure compiled")
+    toolchain = json_result(read_json(root.joinpath("result/closure.json"))?.require("toolchain"))?
+    return Ok(ArchiveProducerSelection(
+        lock_sha256=lock_sha256, compiler=manifest_string(toolchain, "compiler")?,
+        rustc=manifest_string(toolchain, "rustc")?, target=plan.target, profile=plan.profile,
+    ))
+
+
+def oven_surface(root: Path, launcher: Path) -> Result[Path, str]:
+    """Expose the conductor as `oven`: the name a launcher runs as selects its surface, and only `oven` locks."""
+    directory = root.joinpath("bin")
+    io_result(directory.mkdir(false, false))?
+    oven = directory.joinpath("oven")
+    io_result(oven.symlink_to(launcher))?
+    return Ok(oven)
+
+
+def select_archive_registry(toolchain: Path, prepared: PreparedArchiveRegistry) -> Result[None, str]:
+    """Name the checked generation's closure and selection together in the candidate manifest."""
+    manifest = toolchain.joinpath("toolchain.json")
+    if digest(manifest)? != prepared.manifest_sha256:
+        return Err("the candidate toolchain manifest changed during archive writer admission")
+    mut fields = json_result(read_json(manifest)?.expect_object())?
+    fields["registry_units"] = JsonValue.string(f"{ARCHIVE_REGISTRY_GENERATION}/closure.json")
+    fields["registry_lock"] = JsonValue.string(f"{ARCHIVE_REGISTRY_GENERATION}/selected.json")
+    staged = toolchain.joinpath("toolchain.json.archive-writer")
+    write_json(staged, JsonValue.object(fields))?
+    _ = io_result(staged.move(manifest))?
+    return Ok(None)
+
+
+def selected_path(toolchain: Path, path: str) -> Path:
+    """A manifest's registry document, absolute or relative to its toolchain directory."""
+    if path.startswith("/"):
+        return Path(path)
+    return toolchain.joinpath(path)
+
+
+def rows(document: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """One required JSON array."""
+    return document.require(key).and_then((value) => value.expect_array()).map_err((error) => f"{key}: {error.message()}")

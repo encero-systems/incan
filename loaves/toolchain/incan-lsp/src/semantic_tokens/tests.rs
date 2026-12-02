@@ -1,4 +1,7 @@
-use super::*;
+use super::{
+    Category, ClassifiedRange, LineIndex, Modifier, Program, SemanticTokenModifier, SemanticTokenType, TOKEN_MODIFIERS,
+    TOKEN_TYPES, classified_ranges, encode, lexer, line_pieces_indexed,
+};
 use crate::test_rows::{SourceRow, run_source_rows};
 use incan_syntax::parser;
 
@@ -30,21 +33,23 @@ fn classify(source: &str) -> Result<Vec<ClassifiedRange>, String> {
 
 /// Pin each category's discriminant to its position in the published legend.
 #[test]
-fn legend_indices_match_the_category_discriminants() {
+fn legend_indices_match_the_category_discriminants() -> Result<(), std::num::TryFromIntError> {
     // The client resolves `tokenType` by indexing into the published legend, so a category whose discriminant
     // drifts from its position in TOKEN_TYPES silently recolors every document rather than failing loudly.
-    assert_eq!(TOKEN_TYPES.len(), Category::Macro.index() as usize + 1);
+    let legend = usize::try_from;
+    assert_eq!(TOKEN_TYPES.len(), legend(Category::Macro.index())? + 1);
     assert_eq!(
-        TOKEN_TYPES[Category::Keyword.index() as usize],
+        TOKEN_TYPES[legend(Category::Keyword.index())?],
         SemanticTokenType::KEYWORD
     );
-    assert_eq!(TOKEN_TYPES[Category::Type.index() as usize], SemanticTokenType::TYPE);
-    assert_eq!(TOKEN_TYPES[Category::Macro.index() as usize], SemanticTokenType::MACRO);
-    assert_eq!(TOKEN_MODIFIERS.len(), Modifier::DefaultLibrary as usize + 1);
+    assert_eq!(TOKEN_TYPES[legend(Category::Type.index())?], SemanticTokenType::TYPE);
+    assert_eq!(TOKEN_TYPES[legend(Category::Macro.index())?], SemanticTokenType::MACRO);
+    assert_eq!(TOKEN_MODIFIERS.len(), legend(Modifier::DefaultLibrary.index())? + 1);
     assert_eq!(
-        TOKEN_MODIFIERS[Modifier::Declaration as usize],
+        TOKEN_MODIFIERS[legend(Modifier::Declaration.index())?],
         SemanticTokenModifier::DECLARATION
     );
+    Ok(())
 }
 
 /// A document mid-edit still receives highlighting from the token stream alone.

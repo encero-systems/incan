@@ -12,11 +12,13 @@
 
 #![deny(clippy::unwrap_used)]
 
-use std::net::SocketAddr;
+use std::fmt;
+use std::net::{AddrParseError, SocketAddr};
 
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::response::{Html as AxumHtmlInner, IntoResponse, Response as AxumRawResponse};
+use incan_std_primitives::errors::raise;
 use tokio::runtime::Runtime;
 
 // Re-export axum types so stdlib Incan modules can import them via `incan_std_web::Json`, etc. These are transitional
@@ -69,6 +71,44 @@ impl RouteEntry {
 
 inventory::collect!(RouteEntry);
 
+/// Why the web server could not start, or why it stopped serving.
+#[derive(Debug)]
+pub enum WebServerError {
+    /// `host` and `port` do not form a socket address.
+    InvalidAddress { address: String, source: AddrParseError },
+    /// The Tokio runtime that drives the server could not be created.
+    Runtime(std::io::Error),
+    /// The TCP listener could not bind the address.
+    Bind {
+        address: SocketAddr,
+        source: std::io::Error,
+    },
+    /// The server stopped with an I/O error.
+    Serve(std::io::Error),
+}
+
+impl fmt::Display for WebServerError {
+    /// Name the failed step, the address where one is known, and the underlying error.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidAddress { address, source } => write!(f, "invalid bind address `{address}`: {source}"),
+            Self::Runtime(source) => write!(f, "failed to create tokio runtime: {source}"),
+            Self::Bind { address, source } => write!(f, "failed to bind {address}: {source}"),
+            Self::Serve(source) => write!(f, "server error: {source}"),
+        }
+    }
+}
+
+impl std::error::Error for WebServerError {
+    /// Return the address-parse or I/O error behind the failure.
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::InvalidAddress { source, .. } => Some(source),
+            Self::Runtime(source) | Self::Bind { source, .. } | Self::Serve(source) => Some(source),
+        }
+    }
+}
+
 /// Minimal application handle for generated web programs.
 ///
 /// This handle is part of the transitional web runtime. It is intentionally small and should not be extended as a
@@ -84,29 +124,27 @@ impl App {
 
     /// Blocking run helper so sync `main` functions can start the server.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics if the bind address is invalid, the Tokio runtime cannot be created, the TCP listener fails to bind, or
-    /// the server returns an error.
-    pub fn run(&self, host: &str, port: i64) {
-        // TODO: return a Result and surface runtime errors without panicking.
-        let addr: SocketAddr = format!("{host}:{port}")
+    /// Returns a [`WebServerError`] if the bind address is invalid, the Tokio runtime cannot be created, the TCP
+    /// listener fails to bind, or the server returns an error.
+    pub fn run(&self, host: &str, port: i64) -> Result<(), WebServerError> {
+        let address = format!("{host}:{port}");
+        let addr: SocketAddr = address
             .parse()
-            .unwrap_or_else(|e| panic!("invalid bind address: {e}"));
+            .map_err(|source| WebServerError::InvalidAddress { address, source })?;
 
         let mut router = Router::new();
         for entry in inventory::iter::<RouteEntry> {
             router = (entry.register)(router);
         }
 
-        let rt = Runtime::new().unwrap_or_else(|e| panic!("failed to create tokio runtime: {e}"));
+        let rt = Runtime::new().map_err(WebServerError::Runtime)?;
         rt.block_on(async move {
             let listener = tokio::net::TcpListener::bind(addr)
                 .await
-                .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
-            axum::serve(listener, router)
-                .await
-                .unwrap_or_else(|e| panic!("server error: {e}"));
+                .map_err(|source| WebServerError::Bind { address: addr, source })?;
+            axum::serve(listener, router).await.map_err(WebServerError::Serve)
         })
     }
 }
@@ -116,12 +154,13 @@ impl App {
 /// This is the directly imported host function called by the `App::run` wrapper in `app.incn`. It creates a temporary
 /// `App` instance and delegates to the instance method without requiring an instance in Incan source.
 ///
-/// # Panics
-///
-/// Panics if the bind address is invalid, the Tokio runtime cannot be created, the TCP listener fails to bind, or the
-/// server returns an error.
+/// `std.web` declares `run` as returning `None`, so a server that cannot start or stops with an error is an Incan
+/// runtime error: the failure is raised through the runtime's error helper with the [`WebServerError`] text, and the
+/// program stops.
 pub fn run(host: String, port: i64) {
-    App::new().run(&host, port);
+    if let Err(error) = App::new().run(&host, port) {
+        raise(error);
+    }
 }
 
 #[must_use]
@@ -152,5 +191,41 @@ pub fn response_redirect(location: String) -> AxumRawResponse {
     {
         Ok(response) => response,
         Err(_err) => (StatusCode::INTERNAL_SERVER_ERROR, "failed to build redirect response").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{App, WebServerError};
+
+    /// A host and port that do not form a socket address are reported with the address, not raised.
+    #[test]
+    fn run_reports_an_invalid_bind_address() -> Result<(), Box<dyn std::error::Error>> {
+        match App::new().run("not a host", 8080) {
+            Err(error @ WebServerError::InvalidAddress { .. }) => {
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("invalid bind address `not a host:8080`: ")
+                );
+                Ok(())
+            }
+            other => Err(format!("expected an invalid bind address, got {other:?}").into()),
+        }
+    }
+
+    /// A port another listener holds is reported as a bind failure on that address, not raised.
+    #[test]
+    fn run_reports_a_port_it_cannot_bind() -> Result<(), Box<dyn std::error::Error>> {
+        let taken = std::net::TcpListener::bind("127.0.0.1:0")?;
+        let held = taken.local_addr()?;
+        match App::new().run("127.0.0.1", i64::from(held.port())) {
+            Err(error @ WebServerError::Bind { address, .. }) => {
+                assert_eq!(address, held);
+                assert!(error.to_string().starts_with(&format!("failed to bind {held}: ")));
+                Ok(())
+            }
+            other => Err(format!("expected a bind failure, got {other:?}").into()),
+        }
     }
 }

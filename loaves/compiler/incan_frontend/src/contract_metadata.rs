@@ -426,7 +426,10 @@ fn validate_no_source_collisions(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        BTreeMap, CONTRACT_METADATA_SCHEMA_VERSION, CONTRACT_MODEL_BUNDLE_SCHEMA_VERSION, CanonicalModelBundle,
+        CanonicalModelField, ContractMetadataPackage, lexer, materialize_contract_models, parser,
+    };
     use crate::ast::{Declaration, Visibility};
 
     fn order_bundle() -> CanonicalModelBundle {

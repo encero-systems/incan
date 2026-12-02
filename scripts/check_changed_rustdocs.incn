@@ -3,8 +3,7 @@
 from rust::std::env import args, var
 from rust::std::process import exit
 from std.fs import Path
-from std.regex import Regex
-from check_support import git, read, repository_root, source_lines, write_stderr
+from check_support import compile_pattern, git, read, repository_root, source_lines, write_stderr
 
 const USAGE: str = "usage: incan run scripts/check_changed_rustdocs.incn -- [-h] [--base BASE]"
 const HELP: str = """
@@ -110,7 +109,7 @@ def changed_files(root: Path, base: str) -> Result[list[ChangedFile], str]:
 
 def diff_files(root: Path, arguments: list[str]) -> Result[list[ChangedFile], str]:
     """Read current-file hunk lines, retaining only existing production Rust sources."""
-    hunk = Regex("^@@ -\\d+(?:,\\d+)? \\+(?P<start>\\d+)(?:,(?P<count>\\d+))? @@").map_err((error) => error.message())?
+    hunk = compile_pattern("^@@ -\\d+(?:,\\d+)? \\+(?P<start>\\d+)(?:,(?P<count>\\d+))? @@")?
     mut files: list[ChangedFile] = []
     mut current = -1
     for text in source_lines(git(root, arguments)?)?:
@@ -145,9 +144,9 @@ def production_source(path: str) -> bool:
 
 pub def missing_docs(lines: list[str], changed: list[int]) -> Result[list[str], str]:
     """Return line and function-name findings for changed undocumented production functions."""
-    functions = Regex(
+    functions = compile_pattern(
         "^\\s*(?:(?:pub(?:\\([^)]*\\))?\\s+)?(?:async\\s+)?(?:const\\s+)?" + "(?:unsafe\\s+)?(?:extern\\s+\"[^\"]+\"\\s+)?)fn\\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)\\b",
-    ).map_err((error) => error.message())?
+    )?
     excluded = excluded_lines(lines)
     mut findings: list[str] = []
     for index in range(len(lines)):

@@ -368,6 +368,7 @@ pub fn carrier_nominal(declaration: &EnumDeclaration) -> ProductNominal {
             identity: format!("carrier#{text}"),
             digest,
         },
+        // A list of strings always serializes; were it to fail, the carrier stays unnamed and no product names it.
         Err(_) => unnamed,
     }
 }

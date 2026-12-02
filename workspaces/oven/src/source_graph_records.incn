@@ -5,14 +5,29 @@ from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_field, decode_graph_row, encode_graph_row, items, text, tuple_items
-from json_fields import required_items, required_text
+from json_fields import array_value, required_items, required_text, string_value
+from error_text import json_result
 
 const SOURCES: bytes = b"srcgrp\x00"
 const IMPORTS: bytes = b"srcimp\x00"
 const REQUESTS: str = "list<tuple<string,option<string>,list<string>,string>>"
+# Where each part of a Rust import request sits in its encoded tuple.
+const REQUEST_CRATE_PART: int = 0
+const REQUEST_VERSION_PART: int = 1
+const REQUEST_FEATURES_PART: int = 2
+const REQUEST_SOURCE_PART: int = 3
+# Where each field of a decoded source graph sits: Crumb orders a record's fields by identity.
+const GRAPH_IMPORTS_FIELD: int = 0
+const GRAPH_REACH_FIELD: int = 1
+const GRAPH_SURFACES_FIELD: int = 2
+# Where each part of a scope's reach sits in its encoded tuple.
+const REACH_SCOPE_PART: int = 0
+const REACH_READS_PART: int = 1
+const REACH_ABSENT_PART: int = 2
 
 
 def graph_description() -> Description:
+    """Describe the parallel per-scope fields for import requests, path witnesses, and surface digests."""
     return model_description(SOURCES, "incan.oven.source-graph/4", [
         ModelField(identity=b"import", name="imports_by_scope", storage=f"list<option<{REQUESTS}>>"),
         ModelField(identity=b"reach_", name="reach_by_scope", storage="list<tuple<string,list<tuple<string,string>>,list<string>>>"),
@@ -21,6 +36,7 @@ def graph_description() -> Description:
 
 
 def imports_description() -> Description:
+    """Describe a Rust import request list keyed by the source identity that produced it."""
     return model_description(IMPORTS, "incan.oven.rust-imports/2", [
         ModelField(identity=b"ident_", name="identity", storage="string"),
         ModelField(identity=b"import", name="imports", storage=REQUESTS),
@@ -28,13 +44,15 @@ def imports_description() -> Description:
 
 
 def text_list(values: list[JsonValue]) -> Result[Value, str]:
+    """Encode a JSON list of strings as a Crumb list, preserving its order and rejecting non-string entries."""
     mut result: list[Value] = []
     for value in values:
-        result.append(Value.Text(value.expect_str().map_err((error) => error.message())?))
+        result.append(Value.Text(string_value(value)?))
     return Ok(Value.List(result))
 
 
 def read_text_list(value: Value) -> Result[JsonValue, str]:
+    """Read a typed Crumb string list back into a JSON array in its stored order."""
     mut result: list[JsonValue] = []
     for item in items(value)?:
         result.append(JsonValue.string(text(item)?))
@@ -42,43 +60,51 @@ def read_text_list(value: Value) -> Result[JsonValue, str]:
 
 
 def requests(values: list[JsonValue]) -> Result[Value, str]:
+    """Encode each Rust import as a crate, optional version, feature list, and source tuple."""
     mut rows: list[Value] = []
     for item in values:
         if len(item.keys()) != 4:
             return Err("unknown Rust import request fields")
-        supplied = item.require("version").map_err((error) => error.message())?
+        supplied = json_result(item.require("version"))?
         mut version = Value.NoneValue
         if not supplied.is_null():
-            version = Value.Some([Value.Text(supplied.expect_str().map_err((error) => error.message())?)])
+            version = Value.Some([Value.Text(string_value(supplied)?)])
         rows.append(Value.Tuple([Value.Text(required_text(item, "crate")?), version,
             text_list(required_items(item, "features")?)?, Value.Text(required_text(item, "source")?)]))
     return Ok(Value.List(rows))
 
 
 def read_requests(value: Value) -> Result[list[JsonValue], str]:
+    """Decode Rust import tuples into JSON objects, representing an absent version as null."""
     mut result: list[JsonValue] = []
     for item in items(value)?:
         row = tuple_items(item, 4)?
+        crate_name = text(row[REQUEST_CRATE_PART])?
         mut version = JsonValue.null()
-        match row[1]:
+        match row[REQUEST_VERSION_PART]:
             Value.NoneValue => pass
             Value.Some(values) =>
                 if len(values) != 1:
-                    return Err("invalid Rust import version")
+                    return Err(f"invalid Rust import version for {crate_name}")
                 version = JsonValue.string(text(values[0])?)
-            _ => return Err("invalid Rust import version")
-        result.append(JsonValue.object({"crate": JsonValue.string(text(row[0])?), "version": version,
-            "features": read_text_list(row[2])?, "source": JsonValue.string(text(row[3])?)}))
+            _ => return Err(f"invalid Rust import version for {crate_name}")
+        result.append(JsonValue.object({
+            "crate": JsonValue.string(crate_name), "version": version,
+            "features": read_text_list(row[REQUEST_FEATURES_PART])?,
+            "source": JsonValue.string(text(row[REQUEST_SOURCE_PART])?),
+        }))
     return Ok(result)
 
 
 pub def encode_imports(identity: str, records: list[JsonValue]) -> Result[bytes, str]:
+    """Persist Rust import requests with the source identity required to reuse them."""
     return encode_graph_row(IMPORTS, imports_description(), [
         required_value(b"ident_", Value.Text(identity)), required_value(b"import", requests(records)?),
     ])
 
 
 pub def decode_imports(encoded: bytes, identity: str) -> Result[Option[list[JsonValue]], str]:
+    """Read the cached Rust import requests or return None when the stored source identity differs."""
     fields = decode_graph_row(encoded, IMPORTS, imports_description(), 2)?
     if text(fields[0].value)? != identity:
         return Ok(None)
@@ -86,6 +112,7 @@ pub def decode_imports(encoded: bytes, identity: str) -> Result[Option[list[Json
 
 
 pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
+    """Write import requests, path witnesses, and surfaces in matching scope order for independent reads."""
     mut reach: list[Value] = []
     mut imports: list[Value] = []
     mut surfaces: list[Value] = []
@@ -95,7 +122,7 @@ pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
             reads.append(Value.Tuple([Value.Text(required_text(item, "path")?), Value.Text(required_text(item, "digest")?)]))
         reach.append(Value.Tuple([Value.Text(required_text(graph, "scope")?), Value.List(reads), text_list(required_items(graph, "absent")?)?]))
         match graph.get("imports"):
-            Some(rows) => imports.append(Value.Some([requests(rows.expect_array().map_err((error) => error.message())?)?]))
+            Some(rows) => imports.append(Value.Some([requests(array_value(rows)?)?]))
             None => imports.append(Value.NoneValue)
         mut surfaced: list[Value] = []
         if graph.get("surfaces") is not None:
@@ -109,14 +136,15 @@ pub def encode_scopes(graphs: list[JsonValue]) -> Result[bytes, str]:
 
 
 pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[JsonValue], str]:
+    """Read path witnesses alone or reconstruct scopes with Rust import requests and surface digests."""
     mut reach: list[Value] = []
     mut imports: list[Value] = []
     mut surfaces: list[Value] = []
     if include_imports:
         fields = decode_graph_row(encoded, SOURCES, graph_description(), 3)?
-        imports = items(fields[0].value)?
-        reach = items(fields[1].value)?
-        surfaces = items(fields[2].value)?
+        imports = items(fields[GRAPH_IMPORTS_FIELD].value)?
+        reach = items(fields[GRAPH_REACH_FIELD].value)?
+        surfaces = items(fields[GRAPH_SURFACES_FIELD].value)?
         if len(imports) != len(reach) or len(surfaces) != len(reach):
             return Err("source graph scope count differs from its import or surface inventory")
     else:
@@ -125,18 +153,21 @@ pub def decode_scopes(encoded: bytes, include_imports: bool) -> Result[list[Json
     for index in range(len(reach)):
         row = tuple_items(reach[index], 3)?
         mut reads: list[JsonValue] = []
-        for item in items(row[1])?:
+        for item in items(row[REACH_READS_PART])?:
             pair = tuple_items(item, 2)?
             reads.append(JsonValue.object({"path": JsonValue.string(text(pair[0])?), "digest": JsonValue.string(text(pair[1])?)}))
-        mut graph = {"scope": JsonValue.string(text(row[0])?), "read": JsonValue.array(reads), "absent": read_text_list(row[2])?}
+        mut graph = {
+            "scope": JsonValue.string(text(row[REACH_SCOPE_PART])?), "read": JsonValue.array(reads),
+            "absent": read_text_list(row[REACH_ABSENT_PART])?,
+        }
         if include_imports:
             match imports[index]:
                 Value.NoneValue => pass
                 Value.Some(values) =>
                     if len(values) != 1:
-                        return Err("invalid source graph imports")
+                        return Err(f"invalid source graph imports for scope {index}")
                     graph["imports"] = JsonValue.array(read_requests(values[0])?)
-                _ => return Err("invalid source graph imports")
+                _ => return Err(f"invalid source graph imports for scope {index}")
             mut surfaced: list[JsonValue] = []
             for item in items(surfaces[index])?:
                 pair = tuple_items(item, 2)?

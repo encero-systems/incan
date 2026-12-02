@@ -13,21 +13,26 @@ within a page is selected by the request's ranking preferences, so `incan mcp` s
 """
 
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from bakery import bakery
 from core_process import executable
-from files import json_text, make_directory, read
+from files import json_text, make_directory, parse_json, read
 from home import home
-from json_fields import required_items, required_text, string_value
+from json_fields import array_value, required_items, required_text, string_value
 from observation import WatchedInputs, file_metadata, trace
 from rust_freshness import environment_observation
 from publication import publish
 from toolchain import Toolchain
 from unit_freshness import fingerprint
+from error_text import json_result
 
 const PAGE_SCHEMA: str = "incan.graph.page/3"
 # How many preference selections one page keeps answers for; the oldest is dropped first.
 const ANSWERS: int = 8
+# Where each part of a page input sits: its path, its metadata stamp, and whether it only anchors the page.
+const INPUT_PATH_PART: int = 0
+const INPUT_STAMP_PART: int = 1
+const INPUT_ANCHOR_PART: int = 2
 
 
 pub model GraphPage:
@@ -77,12 +82,14 @@ pub def warm_page(key: str) -> Result[Option[GraphPage], str]:
         Some(document) =>
             mut anchor_changed = false
             for item in required_items(document, "inputs")?:
-                fields = item.expect_array().map_err((error) => error.message())?
-                path = string_value(fields[0])?
-                anchor_only = len(fields) == 3 and fields[2].expect_bool().map_err((error) => error.message())?
+                fields = array_value(item)?
+                path = string_value(fields[INPUT_PATH_PART])?
+                anchor_only = (
+                    len(fields) == 3 and json_result(fields[INPUT_ANCHOR_PART].expect_bool())?
+                )
                 match current_stamp(Path(path)):
                     Ok(stamp) =>
-                        if stamp != string_value(fields[1])?:
+                        if stamp != string_value(fields[INPUT_STAMP_PART])?:
                             if not anchor_only:
                                 trace(f"graph page {key[:12]}: {path} changed")
                                 return Ok(None)
@@ -92,7 +99,7 @@ pub def warm_page(key: str) -> Result[Option[GraphPage], str]:
                             return Err(problem)
                         anchor_changed = true
             for item in required_items(document, "variables")?:
-                fields = item.expect_array().map_err((error) => error.message())?
+                fields = array_value(item)?
                 name = string_value(fields[0])?
                 if environment_observation(name)? != string_value(fields[1])?:
                     trace(f"graph page {key[:12]}: environment variable {name} changed")
@@ -181,7 +188,7 @@ def record(key: str) -> Result[Option[JsonValue], str]:
     path = page_file(key)?
     if not path.is_file():
         return Ok(None)
-    document = parse(read(path)?).map_err((error) => error.message())?
+    document = parse_json(read(path)?)?
     if required_text(document, "schema")? != PAGE_SCHEMA:
         return Ok(None)
     return Ok(Some(document))

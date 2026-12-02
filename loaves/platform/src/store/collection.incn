@@ -25,6 +25,11 @@ from crate.store.index import PageWriter, install_pack, installed_reference, pac
 from crate.store.index import page_file, read_page, repacked
 from crate.store.path import StorePath as Path
 
+# Where each part sits in a lease token `GENERATION-MANIFEST-VIEW`, as `lease_token` names a live snapshot.
+const LEASE_GENERATION_PART: int = 0
+const LEASE_MANIFEST_PART: int = 1
+const LEASE_VIEW_PART: int = 2
+
 
 pub model Reclaimed:
     """Removed immutable files and logical lengths, with payload counts and bytes reported separately."""
@@ -176,28 +181,28 @@ def live_snapshots(root: Path, mut marked: Marked) -> Result[list[Snapshot], Sto
         if free is not None:
             continue
         fields = token.split("-")
-        if len(fields) != 3 or len(fields[2]) != 64:
+        if len(fields) != 3 or len(fields[LEASE_VIEW_PART]) != 64:
             return Err(failure("integrity", path.value, "malformed live lease descriptor"))
-        match natural(fields[0]):
+        match natural(fields[LEASE_GENERATION_PART]):
             None => return Err(failure("integrity", path.value, "malformed lease generation"))
             Some(generation) =>
                 if generation == 0:
-                    if fields[1] != "":
+                    if fields[LEASE_MANIFEST_PART] != "":
                         return Err(failure("integrity", path.value, "empty snapshot lease names a manifest"))
                     continue
-                if len(fields[1]) != 64:
+                if len(fields[LEASE_MANIFEST_PART]) != 64:
                     return Err(failure("integrity", path.value, "malformed lease manifest digest"))
-                manifest = read_manifest(root, generation, fields[1], HOME_VIEW)?
+                manifest = read_manifest(root, generation, fields[LEASE_MANIFEST_PART], HOME_VIEW)?
                 mut found = false
                 for entry in manifest.views.as_ref():
-                    selected = read_manifest(root, generation, fields[1], entry.view)?
+                    selected = read_manifest(root, generation, fields[LEASE_MANIFEST_PART], entry.view)?
                     if lease_token(selected) == token:
                         pending.append(selected)
                         found = true
                 if not found:
                     # An empty view is valid, but has no lazy pages or frames to protect.
                     marked.roots.add(token)
-                    marked.files.add(manifest_path(root, generation, fields[1]).value)
+                    marked.files.add(manifest_path(root, generation, fields[LEASE_MANIFEST_PART]).value)
     return Ok(pending)
 
 

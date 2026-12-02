@@ -1,13 +1,15 @@
 """Every home binds its own view of the bakery its configuration selects on its first build (BE-01)."""
 
 from std.fs import Path
-from std.json import JsonValue
 from home_paths import BAKERY_OVERRIDE, BakeryLocation
 from engine_client import admitted_installation, project_view_name, record_installation
 from home_views import bind_home_view
 from pub::incan_platform.store import HOME_VIEW, begin, commit, get, put
 from store_path_conversion import snapshot
 from scratch import scratch_directory
+from files import parse_json
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_each_home_binds_its_own_view_of_its_configured_bakery() -> Result[None, str]:
@@ -21,7 +23,7 @@ pub def test_each_home_binds_its_own_view_of_its_configured_bakery() -> Result[N
     second = scratch.path().joinpath("second")
     third = scratch.path().joinpath("third")
     for directory in [first, second, third]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     configured = BakeryLocation(path=shared, source="config")
     first_view = bound(bind_home_view(first, configured)?)?
     second_view = bound(bind_home_view(second, configured)?)?
@@ -47,9 +49,9 @@ def bound(view: Option[str]) -> Result[str, str]:
 
 def field(home: Path, key: str) -> Result[str, str]:
     """One string field of a home's `bakery.view`."""
-    text = home.joinpath("bakery.view").read_text("utf-8", "strict").map_err((error) => error.message())?
-    document = JsonValue.parse(text).map_err((error) => error.message())?
-    return document.require(key).and_then((value) => value.expect_str()).map_err((error) => error.message())
+    text = io_result(home.joinpath("bakery.view").read_text("utf-8", "strict"))?
+    document = parse_json(text)?
+    return required_text(document, key)
 
 
 pub def test_project_views_are_named_from_the_home_view() -> Result[None, str]:
@@ -74,20 +76,20 @@ pub def test_installation_admission_lives_in_the_home_view() -> Result[None, str
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("bakery")
-    store.mkdir(true, true).map_err((error) => error.message())?
+    io_result(store.mkdir(true, true))?
     key = "incan.engine.installation\tfixture"
     record_installation(store, "home-first", key, "page-1", "compiler-1")?
     match admitted_installation(store, "home-first", key, "page-1")?:
         Some(compiler) =>
             assert compiler == "compiler-1", compiler
         None => return Err("the home's own admission is not visible in its view")
-    selected = snapshot(store, "home-first").map_err((error) => error.message())?
-    match get(selected, key).map_err((error) => error.message())?:
+    selected = store_result(snapshot(store, "home-first"))?
+    match store_result(get(selected, key))?:
         Some(row) => assert row[:4] == b"CRMB"
         None => return Err("installation did not save its record")
     assert admitted_installation(store, "home-first", key, "another-page")? is None
     older = b'{"admission":"page-1","compiler":"older-compiler"}'
-    _ = commit(put(begin(selected), key, older)).map_err((error) => error.message())?
+    _ = store_result(commit(put(begin(selected), key, older)))?
     assert admitted_installation(store, "home-first", key, "page-1")? == Some("older-compiler")
     for other in ["home-second", HOME_VIEW]:
         match admitted_installation(store, other, key, "page-1")?:

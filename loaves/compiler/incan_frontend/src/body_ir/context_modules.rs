@@ -63,7 +63,7 @@ impl<'a, const N: usize> From<&'a [bir::BodyIrModule; N]> for ContextModules<'a>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{ContextModules, bir};
 
     fn module(name: &str) -> bir::BodyIrModule {
         bir::BodyIrModule::declarations_only(name.to_string())

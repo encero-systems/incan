@@ -1,6 +1,10 @@
 //! Symbols, symbol kinds, and variable, static, function and callable parameter infos.
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, CapabilityInfo, ClassInfo, EnumInfo, FieldInfo, HashMap, ModelInfo, ModuleInfo,
+    NewtypeInfo, ParamKind, PropertyInfo, Receiver, ResolvedType, RustItemMetadata, Span, TraitInfo, TypeBoundInfo,
+    VariantInfo,
+};
 
 /// Kind of scope
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

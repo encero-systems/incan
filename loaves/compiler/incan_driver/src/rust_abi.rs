@@ -120,11 +120,12 @@ pub fn cached_rust_facts(unit: &UnitDescription) -> CliResult<RustFactsSetup> {
 /// all of its paths in one extraction: the unit's indexed bakery extraction.
 ///
 /// The facts come back as one ABI cache whose items decode when a checker reads them: a reused extraction is its
-/// stored bytes, never its items decoded and encoded into a second cache, and a fresh one is encoded once.
-pub fn cached_path_facts(
+/// stored bytes, never its items decoded and encoded into a second cache, and a fresh one is encoded once. A failed
+/// extraction is reported with the text of the extractor's own error.
+pub fn cached_path_facts<E: Into<String>>(
     unit: &UnitDescription,
     paths: &BTreeSet<String>,
-    extract: impl Fn(&BTreeSet<String>) -> Result<RustFacts, String>,
+    extract: impl Fn(&BTreeSet<String>) -> Result<RustFacts, E>,
 ) -> CliResult<RustAbiCache> {
     let Ok((directory, toolchain)) = installed_toolchain(unit) else {
         return unit_path_facts(unit, paths, &extract);
@@ -143,6 +144,8 @@ pub fn cached_path_facts(
             &identity,
             || extract(paths),
         ),
+        // An identity that cannot be formed, such as in a read-only home, only bypasses the shared store: a cache is
+        // never a prerequisite for checking.
         Err(_) => encoded_cache(&extract(paths).map_err(CliError::failure)?),
     }
 }
@@ -205,11 +208,11 @@ fn installed_identity(
 /// Reuse the complete extraction stored under `identity`, or extract it once under the identity's lock and publish it
 /// through the content store. A stored file that no longer decodes is extracted again; storage that cannot be used
 /// keeps the ordinary extraction, since a cache is never a prerequisite for checking.
-fn shared_extraction(
+fn shared_extraction<E: Into<String>>(
     directory: &Path,
     store: &Path,
     identity: &str,
-    extract: impl FnOnce() -> Result<RustFacts, String>,
+    extract: impl FnOnce() -> Result<RustFacts, E>,
 ) -> CliResult<RustAbiCache> {
     let started = std::time::Instant::now();
     let cache = directory.join(format!("{identity}.rustabi"));
@@ -271,10 +274,10 @@ fn store_extraction(directory: &Path, store: &Path, cache: &Path, bytes: &[u8]) 
 /// Oven bakes the staged files and registers their roots before the description's next run. These extractions never
 /// enter a unit's shipped cache list and grant no crate-wide coverage. A unit Oven does not prepare, or a cache that
 /// cannot be read or written, keeps ordinary extraction: cache storage is never a prerequisite for checking.
-fn unit_path_facts(
+fn unit_path_facts<E: Into<String>>(
     unit: &UnitDescription,
     paths: &BTreeSet<String>,
-    extract: &impl Fn(&BTreeSet<String>) -> Result<RustFacts, String>,
+    extract: &impl Fn(&BTreeSet<String>) -> Result<RustFacts, E>,
 ) -> CliResult<RustAbiCache> {
     let started = std::time::Instant::now();
 

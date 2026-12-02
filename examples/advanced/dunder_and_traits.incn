@@ -10,53 +10,70 @@ This example demonstrates:
 
 @derive(Debug, Clone)
 model User:
+    """Keep user details while using the ID as the equality key."""
+
     id: int
     name: str
     email: str
     cache_key: str
 
     def __eq__(self, other: User) -> bool:
+        """Treat records with the same user ID as equal."""
         return self.id == other.id
 
     def __str__(self) -> str:
+        """Show the name and ID without exposing the email or cache key."""
         return f"User({self.name}, id={self.id})"
 
 
 trait Describable:
+    """Give adopters a default string description they can override."""
+
     def describe(self) -> str:
+        """Return the generic description for an adopter without an override."""
         return "A describable object"
 
 
 class Product with Describable:
+    """Store a product name and price and inherit the default description."""
+
     name: str
     price: float
 
     @staticmethod
     pub def new(name: str, price: float) -> Product:
+        """Create a product with the supplied name and price."""
         return Product(name=name, price=price)
 
 
 class Book with Describable:
+    """Store book metadata and use it in a custom description."""
+
     title: str
     author: str
     pages: int
 
     @staticmethod
     pub def new(title: str, author: str, pages: int) -> Book:
+        """Create a book from its title, author, and page count."""
         return Book(title=title, author=author, pages=pages)
 
     def describe(self) -> str:
+        """Format the title, author, and page count for display."""
         return f"'{self.title}' by {self.author} ({self.pages} pages)"
 
 
 @derive(Debug, Clone)
 model Config:
+    """Provide a small server configuration for the reflection example."""
+
     host: str
     port: int
     debug: bool
 
 
 def main() -> None:
+    """Show ID equality, default and overridden descriptions, and field names."""
     user1 = User(id=1, name="Alice", email="alice@example.com", cache_key="abc123")
     user2 = User(id=1, name="Alice Updated", email="new@example.com", cache_key="xyz789")
     if user1 == user2:

@@ -1,5 +1,7 @@
 """Verify release argument, baseline, receipt, and byte-comparison contracts without native production."""
 
+from rust::std::fs import Permissions, set_permissions
+from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
 from rust::std::string import String as RustString
@@ -79,7 +81,17 @@ from verify_installation import (
 from relink_driver import absolute_manifest
 from release import validate_seed_bridge
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, write_checksummed_registry
-from check_support import repository_root
+from check_support import (
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    repository_root,
+    required_flag,
+    required_items,
+    required_text,
+    write,
+)
 
 const SHA: str = "0123456789abcdef0123456789abcdef01234567"
 const COMPLETE_LOG: str = """PASS behavior/a/a
@@ -278,7 +290,7 @@ def test_a_group_is_signaled_only_through_its_confirmed_leader() -> Result[None,
 
 def test_cancelled_release_step_reaps_its_spawned_descendant() -> Result[None, str]:
     """An early release refusal leaves neither its retained command nor the command's child alive."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     step = Step(
         name="nested-cancellation",
         executable="/bin/sh",
@@ -302,12 +314,12 @@ def test_cancelled_release_step_reaps_its_spawned_descendant() -> Result[None, s
 
 def test_completed_installed_verification_releases_its_engines_and_unit_lease() -> Result[None, str]:
     """An installed records invocation can finish before a nested Bakery's engine releases the inherited unit."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    root = temporary.path().resolve().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = io_result(temporary.path().resolve())?
     oven = root.joinpath("private  verification/verification-home/bin/incan")
-    oven.parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(oven.parent())?
     installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
-    _ = installed.copy(oven, true, true).map_err((error) => error.message())?
+    _ = io_result(installed.copy(oven, true, true))?
     outer = verifier_program(root.joinpath("outer/main.incn"), NESTED_VERIFICATION)?
     inner = verifier_program(root.joinpath("inner/main.incn"), "def main() -> None:\n    println(\"nested\")\n")?
     warm = start_warm_engine_control(installed, root, inner)?
@@ -332,10 +344,10 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
         ),
     )
     status = finish_installed_verifier(oven.0, result)?
-    stdout = log.read_text("utf-8", "strict").map_err((error) => error.message())?
+    stdout = read(log)?
     assert status == 0 and stdout.ends_with("nested\nverifier\n"), stdout
     remaining = verifier_process_count(oven.0)?
-    leases = bakery.joinpath("unit-leases").iterdir().map_err((error) => error.message())?
+    leases = io_result(bakery.joinpath("unit-leases").iterdir())?
     assert len(leases) == 1, "the outer invocation must own one execution lease"
     blocked = held(leases[0].0)?
     warm_after = verifier_process_count(warm.0)?
@@ -347,7 +359,7 @@ def test_completed_installed_verification_releases_its_engines_and_unit_lease() 
         holders = Command.new("/usr/sbin/lsof").args(["-Fpcn", "--", leases[0].0]).output()
         match holders:
             Ok(report) => println(RustString.from_utf8_lossy(report.stdout).into_owned())
-            Err(_) => pass
+            Err(error) => println(f"cannot list the unit lease holders: {error}")
     assert remaining == 0 and not blocked, f"installed verification left {remaining} processes; unit lease held={blocked}"
     return Ok(None)
 
@@ -370,15 +382,15 @@ def main() -> Result[None, str]:
 
 def verifier_program(path: Path, content: str) -> Result[Path, str]:
     """Write an isolated standalone program for a real verifier invocation."""
-    path.parent().mkdir(true, true).map_err((error) => error.message())?
-    path.write_text(content, "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(path.parent())?
+    write(path, content)?
     return Ok(path)
 
 
 def start_warm_engine_control(installed: Path, root: Path, program: Path) -> Result[Path, str]:
     """Use the same Oven bytes under a sibling executable path and retain its ordinary idle worker as a control."""
     executable = root.joinpath("private  verification/verification-home/bin/incan-editor")
-    _ = installed.copy(executable, true, true).map_err((error) => error.message())?
+    _ = io_result(installed.copy(executable, true, true))?
     status = run_step(Step(
         name="warm-engine-control",
         executable=executable.0,
@@ -591,54 +603,49 @@ def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, 
         JsonValue.object({"passed": JsonValue.int(141)}),
         JsonValue.bool(true),
     )
-    schema = receipt.require("schema").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    schema = required_text(receipt, "schema")?
     assert schema == "incan.release-rehearsal/1"
-    assert receipt.require("phase").and_then((value) => value.expect_str()).map_err((error) => error.message())? == "complete"
-    compiler_build = receipt
-        .require("compiler_build")
-        .and_then((value) => value.expect_str())
-        .map_err((error) => error.message())?
+    assert required_text(receipt, "phase")? == "complete"
+    compiler_build = required_text(receipt, "compiler_build")?
     assert compiler_build == "native-fixed-point"
-    measured = receipt.require("tree_bytes").map_err((error) => error.message())?
-    total = measured.require("total").map_err((error) => error.message())?
-    total_bytes = total.expect_int().map_err((error) => error.message())?
+    measured = json_result(receipt.require("tree_bytes"))?
+    total = json_result(measured.require("total"))?
+    total_bytes = json_result(total.expect_int())?
     assert total_bytes == 99
-    assert receipt.require("baseline_parity").and_then((value) => value.expect_bool()).map_err(
-        (error) => error.message(),
-    )?
+    assert required_flag(receipt, "baseline_parity")?
     return Ok(None)
 
 
 def test_byte_comparison_reads_complete_content() -> Result[None, str]:
     """Fixed-point equality accepts identical bytes and refuses a same-sized differing file."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     left = temporary.path().joinpath("left")
     right = temporary.path().joinpath("right")
-    left.write_bytes(b"alpha").map_err((error) => error.message())?
-    right.write_bytes(b"alpha").map_err((error) => error.message())?
+    io_result(left.write_bytes(b"alpha"))?
+    io_result(right.write_bytes(b"alpha"))?
     assert same_bytes(left, right)?
-    right.write_bytes(b"alpHa").map_err((error) => error.message())?
+    io_result(right.write_bytes(b"alpHa"))?
     assert not same_bytes(left, right)?
     return Ok(None)
 
 
 def test_the_relocated_rust_cache_lives_in_the_seed_home() -> Result[None, str]:
     """The verified relocated sysroot copy is kept inside the caller-owned seed home."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     assert release_rust_cache_root(temporary.path()).0 == temporary.path().joinpath("cache/release-rust").0
     return Ok(None)
 
 
 def test_a_missing_file_is_refused_by_its_path() -> Result[None, str]:
     """A digest of a file that does not exist names that file, as does every identity built from such digests."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     missing = temporary.path().joinpath("toolchain.json")
     match digest(missing):
         Ok(found) => return Err(f"a missing file digested to {found}")
         Err(reason) =>
             assert reason.startswith(f"cannot digest {missing.0}: "), reason
     present = temporary.path().joinpath("incan")
-    present.write_bytes(b"oven-a").map_err((error) => error.message())?
+    io_result(present.write_bytes(b"oven-a"))?
     match census_inputs(present, present, missing, temporary.path(), 600):
         Ok(found) => return Err(f"census inputs over a missing seed manifest digested to {found.identity()}")
         Err(reason) =>
@@ -653,49 +660,46 @@ def test_driver_evidence_retains_qualified_unit_identities_and_dependency_scans(
 
 def test_reference_timings_join_the_release_timings() -> Result[None, str]:
     """The reference worker's private timings are appended to the release's, after its own rows."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     timings = temporary.path().joinpath("timings.tsv")
     worker_timings = temporary.path().joinpath("reference-timings.tsv")
-    timings.write_text("source-closure\t1.0\n", "utf-8", "strict", None).map_err((error) => error.message())?
-    worker_timings.write_text("reference-contracts\t2.0\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    write(timings, "source-closure\t1.0\n")?
+    write(worker_timings, "reference-contracts\t2.0\n")?
     append_timing_file(timings, worker_timings)?
-    assert timings.read_text("utf-8", "strict").map_err((error) => error.message())? == ("source-closure\t1.0\nreference-contracts\t2.0\n")
+    assert read(timings)? == ("source-closure\t1.0\nreference-contracts\t2.0\n")
     return Ok(None)
 
 
 def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result[None, str]:
     """Measure and verify the relocated Rust tree, then hand that exact retained member to the installer."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     rustup = temporary.path().joinpath("rustup")
     tree = rustup.joinpath("toolchains/tree")
-    tree.joinpath("nested").mkdir(true, true).map_err((error) => error.message())?
-    rustup.joinpath("update-hashes").mkdir(true, true).map_err((error) => error.message())?
-    rustup
-        .joinpath("update-hashes/tree")
-        .write_text("pinned\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    tree.joinpath("one").write_bytes(b"one").map_err((error) => error.message())?
-    tree.joinpath("nested/two").write_bytes(b"two!!").map_err((error) => error.message())?
-    tree.joinpath("alias").symlink_to(tree.joinpath("nested/two")).map_err((error) => error.message())?
+    make_directory(tree.joinpath("nested"))?
+    make_directory(rustup.joinpath("update-hashes"))?
+    write(rustup.joinpath("update-hashes/tree"), "pinned\n")?
+    io_result(tree.joinpath("one").write_bytes(b"one"))?
+    io_result(tree.joinpath("nested/two").write_bytes(b"two!!"))?
+    io_result(tree.joinpath("alias").symlink_to(tree.joinpath("nested/two")))?
     assert tree_bytes(tree)? == 8
 
     timings = temporary.path().joinpath("timings.tsv")
     append_bytes(timings, "build-home", 8)?
-    assert timings.read_text("utf-8", "strict").map_err((error) => error.message())? == "bytes/build-home\t8\n"
+    assert read(timings)? == "bytes/build-home\t8\n"
 
     identity = tree_digest(tree)?
     assert identity == "e0a7a9eec66e0c5875b6fb7fd5c7ef29c5108b2c55068000586634ccf1211fdc"
     escape = tree.joinpath("outside")
-    escape.symlink_to(timings).map_err((error) => error.message())?
+    io_result(escape.symlink_to(timings))?
     match tree_digest(tree):
         Ok(_) => return Err("a symlink outside the source was accepted in the tree identity")
         Err(message) => assert message.contains("outside the root"), message
-    escape.unlink().map_err((error) => error.message())?
+    io_result(escape.unlink())?
     cache = release_rust_cache_root(temporary.path())
     interrupted = cache.joinpath(f".{identity}.incomplete")
-    interrupted.mkdir(true, true).map_err((error) => error.message())?
-    interrupted.joinpath("incomplete").write_bytes(b"partial").map_err((error) => error.message())?
-    interrupted.chmod(true).map_err((error) => error.message())?
+    make_directory(interrupted)?
+    io_result(interrupted.joinpath("incomplete").write_bytes(b"partial"))?
+    io_result(interrupted.chmod(true))?
     retained = shared_relocated_sysroot(tree, cache)?
     assert retained.member == "toolchains/tree"
     assert retained.tree_digest == identity
@@ -703,48 +707,50 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
     cached = home.joinpath(retained.member).joinpath("nested/two")
     assert not interrupted.exists()
     assert home.name() == identity
-    settings = home.joinpath("settings.toml").read_text("utf-8", "strict").map_err((error) => error.message())?
+    settings = read(home.joinpath("settings.toml"))?
     assert settings == "version = \"12\"\n\n[overrides]\n"
     assert_retained_runtime_handoff(temporary.path(), retained)?
-    assert home.joinpath("update-hashes/tree").read_text("utf-8", "strict").map_err((error) => error.message())? == "pinned\n"
-    assert cached.read_bytes().map_err((error) => error.message())? == b"two!!"
+    assert read(home.joinpath("update-hashes/tree"))? == "pinned\n"
+    assert io_result(cached.read_bytes())? == b"two!!"
     match cached.write_bytes(b"changed"):
         Ok(_) => return Err("the shared relocated tree remained writable")
         Err(_) => pass
     assert shared_relocated_sysroot(tree, cache)?.home.0 == home.0
     # Reuse only reads the shared home: a permission write would change what a concurrent release admitted.
-    cached.chmod(false).map_err((error) => error.message())?
+    io_result(cached.chmod(false))?
     match shared_relocated_sysroot(tree, cache):
         Ok(_) => return Err("a writable shared relocated tree was reused")
         Err(message) =>
             assert message.contains("writable entry"), message
-    cached.chmod(true).map_err((error) => error.message())?
+    io_result(cached.chmod(true))?
     assert shared_relocated_sysroot(tree, cache)?.home.0 == home.0
-    rustup
-        .joinpath("update-hashes/tree")
-        .write_text("changed\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(rustup.joinpath("update-hashes/tree"), "changed\n")?
     match shared_relocated_sysroot(tree, cache):
         Ok(_) => return Err("a stale Rust update hash was reused")
         Err(message) =>
             assert message.contains("update hash disagrees"), message
-    rustup
-        .joinpath("update-hashes/tree")
-        .write_text("pinned\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    tree.joinpath("one").write_bytes(b"next").map_err((error) => error.message())?
+    write(rustup.joinpath("update-hashes/tree"), "pinned\n")?
+    io_result(tree.joinpath("one").write_bytes(b"next"))?
     successor = shared_relocated_sysroot(tree, cache)?
     assert successor.tree_digest != retained.tree_digest
     assert successor.home.0 != home.0
-    assert successor.home.joinpath(successor.member).joinpath("one").read_bytes().map_err((error) => error.message())? == b"next"
-    assert home.joinpath("toolchains/tree/one").read_bytes().map_err((error) => error.message())? == b"one"
-    tree.joinpath("one").write_bytes(b"one").map_err((error) => error.message())?
+    assert io_result(successor.home.joinpath(successor.member).joinpath("one").read_bytes())? == b"next"
+    assert io_result(home.joinpath("toolchains/tree/one").read_bytes())? == b"one"
+    io_result(tree.joinpath("one").write_bytes(b"one"))?
     make_tree_writable(cache)?
-    cached.write_bytes(b"changed").map_err((error) => error.message())?
+    io_result(cached.write_bytes(b"changed"))?
     match shared_relocated_sysroot(tree, cache):
         Ok(_) => return Err("a damaged shared relocated tree was reused")
         Err(message) =>
             assert message.contains("cached relocated tree digest disagrees"), message
+    # A home whose settings cannot be read is refused with the reason, not as a home with unexpected entries.
+    settings_file = home.joinpath("settings.toml")
+    set_permissions(settings_file.0, Permissions.from_mode(0)).map_err((error) => str(error))?
+    match shared_relocated_sysroot(tree, cache):
+        Ok(_) => return Err("a shared relocated home with unreadable settings was reused")
+        Err(message) =>
+            assert message.contains("cannot read the cached relocated Rust settings"), message
+    set_permissions(settings_file.0, Permissions.from_mode(420)).map_err((error) => str(error))?
     make_tree_writable(cache)?
     return Ok(None)
 
@@ -752,8 +758,8 @@ def test_tree_measurement_walks_regular_files_once_and_records_bytes() -> Result
 def assert_retained_runtime_handoff(root: Path, retained: RelocatedRust) -> Result[None, str]:
     """Verify the selected generation and reject another install scope or Rust root on the same handoff."""
     home = root.joinpath("verification-home")
-    home.mkdir(true, true).map_err((error) => error.message())?
-    physical_home = home.resolve().map_err((error) => error.message())?
+    make_directory(home)?
+    physical_home = io_result(home.resolve())?
     install_scope = physical_home.joinpath(TOOLCHAIN_DIRECTORY).0
     selected = retained.home.joinpath(retained.member).0
     write_retained_runtime_receipt(physical_home.0, retained.home.0, retained.member, retained.tree_digest, install_scope)?
@@ -768,7 +774,7 @@ def assert_retained_runtime_handoff(root: Path, retained: RelocatedRust) -> Resu
         Ok(_) => return Err("the release runtime handoff accepted another Rust root")
         Err(reason) => assert reason.contains("selected Rust sysroot"), reason
     oversized: bytes = list.repeat(90u8, 65537)
-    physical_home.joinpath("retained-runtime.json").write_bytes(oversized).map_err((error) => error.message())?
+    io_result(physical_home.joinpath("retained-runtime.json").write_bytes(oversized))?
     match read_retained_runtime_receipt(physical_home.0, selected, install_scope):
         Ok(_) => return Err("the release runtime handoff exceeded its size limit")
         Err(reason) => assert reason.contains("too large"), reason
@@ -780,7 +786,7 @@ def assert_retained_runtime_handoff(root: Path, retained: RelocatedRust) -> Resu
 
 def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Result[None, str]:
     """Invocation JSONL preserves both same-process phase parents and a child process's inherited parent."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path().joinpath("trace")
     mut trace = ReleaseTrace.open(directory)?
     trace.phase("checkout")?
@@ -791,13 +797,13 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
     child.complete()?
     trace.finish(installed)?
     trace.complete()?
-    paths = directory.glob("*.jsonl").map_err((error) => error.message())?
+    paths = io_result(directory.glob("*.jsonl"))?
     assert len(paths) == 2
     mut records: list[JsonValue] = []
     for path in paths:
-        for line in path.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in read(path)?.split("\n"):
             if line != "":
-                records.append(JsonValue.parse(line).map_err((error) => error.message())?)
+                records.append(json_result(JsonValue.parse(line))?)
     process_records = [record for record in records if json_optional_text(record, "schema") == "incan.invocations/1"]
     assert len(process_records) == 2
     checkout_records = [record for record in records if json_optional_text(record, "function") == "checkout"]
@@ -818,21 +824,21 @@ def test_release_trace_uses_invocation_records_and_phase_parent_links() -> Resul
 
 def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Result[None, str]:
     """Reclaim scratch and record only its own bytes, leaving linked targets and retained artifacts in place."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path().joinpath("release")
     scratch = root.joinpath("scratch")
     retained = root.joinpath("bundle")
-    scratch.mkdir(true, true).map_err((error) => error.message())?
-    retained.mkdir(true, true).map_err((error) => error.message())?
-    scratch.joinpath("large").write_bytes(b"12345").map_err((error) => error.message())?
-    retained.joinpath("artifact").write_bytes(b"abc").map_err((error) => error.message())?
+    make_directory(scratch)?
+    make_directory(retained)?
+    io_result(scratch.joinpath("large").write_bytes(b"12345"))?
+    io_result(retained.joinpath("artifact").write_bytes(b"abc"))?
     empty = root.joinpath("empty")
-    empty.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(empty)?
     absent = root.joinpath("absent")
     linked = scratch.joinpath("linked-bundle")
-    linked.symlink_to(retained).map_err((error) => error.message())?
-    scratch.joinpath("linked-artifact").symlink_to(retained.joinpath("artifact")).map_err((error) => error.message())?
-    scratch.joinpath("dangling").symlink_to(absent).map_err((error) => error.message())?
+    io_result(linked.symlink_to(retained))?
+    io_result(scratch.joinpath("linked-artifact").symlink_to(retained.joinpath("artifact")))?
+    io_result(scratch.joinpath("dangling").symlink_to(absent))?
     owned = tree_bytes(scratch)?
     assert owned == 5, f"scratch has 5 owned bytes, counted {owned}"
     assert tree_bytes(linked)? == 0
@@ -846,10 +852,10 @@ def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Res
     assert reclaim_paths([scratch])? == 5
     after = record_tree_sample(root, evidence, "after")?
     assert not scratch.exists()
-    assert retained.joinpath("artifact").read_bytes().map_err((error) => error.message())? == b"abc"
-    peak = int(root.joinpath("tree-peak.txt").read_text("utf-8", "strict").map_err((error) => error.message())?.strip())
+    assert io_result(retained.joinpath("artifact").read_bytes())? == b"abc"
+    peak = int(read(root.joinpath("tree-peak.txt"))?.strip())
     assert peak >= after
-    assert evidence.read_text("utf-8", "strict").map_err((error) => error.message())?.contains("before\t")
+    assert read(evidence)?.contains("before\t")
     assert_installed_verification_retention(temporary.path().joinpath("default-cleanup"), SHA, [])?
     assert_installed_verification_retention(temporary.path().joinpath("keep-trees"), SHA, ["--keep-trees"])?
     assert_installed_verification_retention(temporary.path().joinpath("verified-home"), SHA, ["--retain-verified-home"])?
@@ -858,19 +864,16 @@ def test_release_scratch_reclamation_is_exact_and_retains_peak_evidence() -> Res
 
 def test_installed_verification_uses_only_the_clean_checkout() -> Result[None, str]:
     """Verification selects the clean checkout and separates shipped portability from local observation caches."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     launching = temporary.path().joinpath("launching")
     verification = temporary.path().joinpath("verification-source")
     for source in [launching, verification]:
-        source.joinpath("scripts").mkdir(true, true).map_err((error) => error.message())?
-        source
-            .joinpath("scripts/verify_installation.incn")
-            .write_text("# verifier\n", "utf-8", "strict", None)
-            .map_err((error) => error.message())?
-        source.joinpath("workspaces/contracts/fixtures").mkdir(true, true).map_err((error) => error.message())?
+        make_directory(source.joinpath("scripts"))?
+        write(source.joinpath("scripts/verify_installation.incn"), "# verifier\n")?
+        make_directory(source.joinpath("workspaces/contracts/fixtures"))?
     ignored = launching.joinpath("workspaces/contracts/fixtures/project/example/target/ignored")
-    ignored.parent().mkdir(true, true).map_err((error) => error.message())?
-    ignored.write_text("stale\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(ignored.parent())?
+    write(ignored, "stale\n")?
 
     program = verification_program(verification)?
     selected_source = program.parent().parent()
@@ -880,51 +883,44 @@ def test_installed_verification_uses_only_the_clean_checkout() -> Result[None, s
 
     home = temporary.path().joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("toolchain.json").write_text("{}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(toolchain)?
+    write(toolchain.joinpath("toolchain.json"), "{}\n")?
     native = toolchain.joinpath("native/example")
-    native.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(native)?
     portable = native.joinpath("portable.json")
     observations = native.joinpath("observations.json")
-    portable
-        .write_text("{\"path\": \"/builder/source.rs\"}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    observations
-        .write_text("{\"path\": \"/builder/source.rs\"}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(portable, "{\"path\": \"/builder/source.rs\"}\n")?
+    write(observations, "{\"path\": \"/builder/source.rs\"}\n")?
     match require_pristine_relocation_inputs(home):
         Ok(_) => return Err("a shipped observation cache passed relocation intake")
         Err(message) =>
             assert message.contains("path-keyed observations"), message
-    observations.unlink().map_err((error) => error.message())?
+    io_result(observations.unlink())?
     typed = native.joinpath("portable-observations.crumb")
-    typed.write_bytes(b"CRMB").map_err((error) => error.message())?
+    io_result(typed.write_bytes(b"CRMB"))?
     match require_pristine_relocation_inputs(home):
         Ok(_) => return Err("a shipped Crumb observation cache passed relocation intake")
         Err(message) => assert message.contains("path-keyed observations"), message
-    typed.unlink().map_err((error) => error.message())?
+    io_result(typed.unlink())?
     match audit_relocation(home, ["/builder"]):
         Ok(_) => return Err("a portable release document retained a builder path")
         Err(message) =>
             assert message.contains("nonportable toolchain JSON"), message
-    portable
-        .write_text("{\"path\": \"builder/source.rs\"}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    observations
-        .write_text("{\"path\": \"/local/source.rs\"}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(portable, "{\"path\": \"builder/source.rs\"}\n")?
+    write(observations, "{\"path\": \"/local/source.rs\"}\n")?
     audit_relocation(home, ["/builder"])?
-    manifest = JsonValue
-        .parse(
-            "{\"driver\":\"bin/driver\",\"sysroot\":\"sysroot\",\"rust_abi\":[],\"search\":[],\"externs\":[],\"compiler_records\":{\"root\":\"compiler-records\",\"digest\":\"pin\"}}",
-        )
-        .map_err((error) => error.message())?
-    relocated = JsonValue.parse(absolute_manifest(manifest, verification.0)?).map_err((error) => error.message())?
-    records = relocated.require("compiler_records").map_err((error) => error.message())?
-    assert records.require("root").and_then((value) => value.expect_str()).map_err((error) => error.message())? == verification.joinpath(
+    manifest = json_result(
+        JsonValue
+            .parse(
+                "{\"driver\":\"bin/driver\",\"sysroot\":\"sysroot\",\"rust_abi\":[],\"search\":[],\"externs\":[],\"compiler_records\":{\"root\":\"compiler-records\",\"digest\":\"pin\"}}",
+            ),
+    )?
+    relocated = json_result(JsonValue.parse(absolute_manifest(manifest, verification.0)?))?
+    records = json_result(relocated.require("compiler_records"))?
+    assert required_text(records, "root")? == verification.joinpath(
         "compiler-records",
     ).0
-    assert records.require("digest").and_then((value) => value.expect_str()).map_err((error) => error.message())? == "pin"
+    assert required_text(records, "digest")? == "pin"
     return Ok(None)
 
 
@@ -951,7 +947,7 @@ def candidate_refusal(reference: Borrowed[BaselineReport], candidate: Borrowed[B
 
 def json_text(value: JsonValue, key: str) -> Result[str, str]:
     """Read one required string field from a trace test record."""
-    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => error.message())
+    return required_text(value, key)
 
 
 def json_optional_text(value: JsonValue, key: str) -> str:
@@ -963,38 +959,38 @@ def json_optional_text(value: JsonValue, key: str) -> str:
 
 def make_tree_writable(root: Path) -> Result[None, str]:
     """Restore temporary cache permissions so the test can mutate and remove its fixture."""
-    for entry in root.rglob("*").map_err((error) => error.message())?:
-        entry.chmod(false).map_err((error) => error.message())?
-    root.chmod(false).map_err((error) => error.message())?
+    for entry in io_result(root.rglob("*"))?:
+        io_result(entry.chmod(false))?
+    io_result(root.chmod(false))?
     return Ok(None)
 
 
 def test_installed_verification_refuses_a_toolchain_without_standard_sources() -> Result[None, str]:
     """An installation without shipped standard sources is refused; checkout sources are never substituted."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     home = temporary.path().joinpath("home")
     primitives = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("stdlib/primitives")
-    primitives.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(primitives)?
     match require_shipped_standard_sources(home):
         Ok(_accepted) => return Err("an installation without standard sources was accepted")
         Err(message) =>
             assert "ships no standard sources" in message
-    primitives.joinpath("loaf.toml").write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+    write(primitives.joinpath("loaf.toml"), "")?
     require_shipped_standard_sources(home)?
     return Ok(None)
 
 
 def test_relocation_audit_reads_anchored_native_references() -> Result[None, str]:
     """An `absolute:` native-closure reference outside the installation is refused; the home anchors are portable."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     home = temporary.path().joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     native = toolchain.joinpath("native/example")
-    native.mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("toolchain.json").write_text("{}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(native)?
+    write(toolchain.joinpath("toolchain.json"), "{}\n")?
     closure = native.joinpath("example.native.json")
     foreign = "{\"externs\": [[\"example\", \"absolute:/elsewhere/libexample.rlib\"]]}\n"
-    closure.write_text(foreign, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(closure, foreign)?
     match audit_relocation(home, []):
         Ok(_) => return Err("an absolute native reference outside the installation passed the relocation audit")
         Err(message) =>
@@ -1003,7 +999,7 @@ def test_relocation_audit_reads_anchored_native_references() -> Result[None, str
     externs = "[[\"example\", \"sibling:libexample.rlib\"], [\"lang\", \"toolchain:native/lang/liblang.rlib\"]]"
     macros = "[[\"derive\", \"bakery:carriers/derive/libderive.dylib\"]]"
     anchored = "{\"externs\": " + externs + ", \"macro_externs\": " + macros + ", \"search\": [\"sibling:.\"]}\n"
-    closure.write_text(anchored, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(closure, anchored)?
     audit_relocation(home, [])?
     return Ok(None)
 
@@ -1015,28 +1011,22 @@ def test_a_seed_of_an_earlier_version_is_read_by_its_own_toolchain_directory() -
     1. A seed home with one installed version selects that version's directory, not the candidate's.
     2. A home with no installed toolchain, or two, is refused by name.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     seed = temporary.path().joinpath("seed")
     # 1. The seed installed the line's previous version.
-    seed.joinpath("toolchains/0.6.0-dev.8").mkdir(true, true).map_err((error) => error.message())?
-    seed
-        .joinpath("toolchains/0.6.0-dev.8/toolchain.json")
-        .write_text("{}", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    make_directory(seed.joinpath("toolchains/0.6.0-dev.8"))?
+    write(seed.joinpath("toolchains/0.6.0-dev.8/toolchain.json"), "{}")?
     assert seed_toolchain_directory(seed)? == "toolchains/0.6.0-dev.8"
     assert seed_toolchain_directory(seed)? != TOOLCHAIN_DIRECTORY
     # 2. Nothing installed, or more than one generation, names no seed.
     empty = temporary.path().joinpath("empty")
-    empty.joinpath("toolchains").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(empty.joinpath("toolchains"))?
     match seed_toolchain_directory(empty):
         Ok(found) => return Err(f"an empty seed home selected {found}")
         Err(reason) =>
             assert "no installed toolchain" in reason, reason
-    seed.joinpath("toolchains/0.6.0-dev.7").mkdir(true, true).map_err((error) => error.message())?
-    seed
-        .joinpath("toolchains/0.6.0-dev.7/toolchain.json")
-        .write_text("{}", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    make_directory(seed.joinpath("toolchains/0.6.0-dev.7"))?
+    write(seed.joinpath("toolchains/0.6.0-dev.7/toolchain.json"), "{}")?
     match seed_toolchain_directory(seed):
         Ok(found) => return Err(f"a seed home with two toolchains selected {found}")
         Err(reason) =>
@@ -1053,99 +1043,75 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
     2. An unpinned Loaf version is refused by name, and so is a recorded checksum that differs from its pin.
     3. The release's own pin file pins only `sha256:` digests.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     seed = temporary.path().joinpath("seed/registry")
-    seed.joinpath("entries/sha256-aa/artifacts").mkdir(true, true).map_err((error) => error.message())?
-    seed
-        .joinpath("selected.json")
-        .write_text("{\"units\": []}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    make_directory(seed.joinpath("entries/sha256-aa/artifacts"))?
+    write(seed.joinpath("selected.json"), "{\"units\": []}\n")?
     closure_text = """{"externs": {}, "schema": "incan.oven.closure/1", "units": [
 {"domain": "target", "entry": "sha256:aa", "loaf": "crates-io/serde", "version": "1.0.229"},
 {"domain": "host", "entry": "sha256:bb", "loaf": "crates-io/serde", "version": "1.0.229"},
 {"domain": "target", "entry": "sha256:cc", "loaf": "crates-io/libc", "version": "0.2.190"}]}
 """
-    seed.joinpath("closure.json").write_text(closure_text, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(seed.joinpath("closure.json"), closure_text)?
     serde = "sha256:4148590afebada386688f18773da617792bf2ef03ffc1e4cbd2b1d45b023e0ba"
     libc = "sha256:ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
     pins_text = ("{\"checksums\": {\"crates-io/serde\": {\"1.0.229\": \"" + serde + "\"}, \"crates-io/libc\": {\"0.2.190\": \"" + libc + "\"}}}\n")
     pins = temporary.path().joinpath("registry-checksums.json")
-    pins.write_text(pins_text, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(pins, pins_text)?
     candidate = temporary.path().joinpath("candidate")
-    candidate.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(candidate)?
     seed_closure = seed.joinpath("closure.json").0
     manifest = "{\"name\": \"" + TOOLCHAIN_VERSION + "\", \"registry_units\": \"" + seed_closure + "\"}\n"
-    candidate
-        .joinpath("toolchain.json")
-        .write_text(manifest, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(candidate.joinpath("toolchain.json"), manifest)?
     # 1. The candidate's closure carries each unit's pin; the seed's stays as it was.
     write_checksummed_registry(candidate, pins)?
-    written = JsonValue
-        .parse(
-            candidate.joinpath("registry/closure.json").read_text("utf-8", "strict").map_err((error) => error.message())?,
-        )
-        .map_err((error) => error.message())?
-    units: list[JsonValue] = written.require("units").map_err((error) => error.message())?.expect_array().map_err(
-        (error) => error.message(),
-    )?
+    written = json_result(JsonValue.parse(read(candidate.joinpath("registry/closure.json"))?))?
+    units: list[JsonValue] = required_items(written, "units")?
     mut recorded: list[str] = []
     for unit in units:
         match unit.get("checksum"):
-            Some(checksum) => recorded.append(checksum.expect_str().map_err((error) => error.message())?)
+            Some(checksum) => recorded.append(json_result(checksum.expect_str())?)
             None => recorded.append("")
     assert recorded == [serde, serde, libc], f"the candidate closure records {recorded}"
-    named = JsonValue
-        .parse(candidate.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?)
-        .map_err((error) => error.message())?
-    registry_units = named
-        .require("registry_units")
-        .and_then((value) => value.expect_str())
-        .map_err((error) => error.message())?
+    named = json_result(JsonValue.parse(read(candidate.joinpath("toolchain.json"))?))?
+    registry_units = required_text(named, "registry_units")?
     assert registry_units == "registry/closure.json", f"the candidate manifest names {registry_units}"
     assert candidate.joinpath("registry/entries").is_symlink(), "the seed's entries were not linked"
     assert candidate.joinpath("registry/selected.json").is_symlink(), "the seed's selection was not linked"
-    kept = seed.joinpath("closure.json").read_text("utf-8", "strict").map_err((error) => error.message())?
+    kept = read(seed.joinpath("closure.json"))?
     assert kept == closure_text, "the seed's closure was written"
     # 2. An unpinned version, and a recorded checksum that is not the pin, are refused.
-    unpinned = JsonValue
-        .parse(
-            "{\"units\": [{\"loaf\": \"crates-io/rand\", \"version\": \"0.9.2\"}, {\"loaf\": \"crates-io/libc\", " + "\"version\": \"0.2.190\"}]}",
-        )
-        .map_err((error) => error.message())?
-    pinned = JsonValue.parse(pins_text).map_err((error) => error.message())?
+    unpinned = json_result(
+        JsonValue
+            .parse(
+                "{\"units\": [{\"loaf\": \"crates-io/rand\", \"version\": \"0.9.2\"}, {\"loaf\": \"crates-io/libc\", " + "\"version\": \"0.2.190\"}]}",
+            ),
+    )?
+    pinned = json_result(JsonValue.parse(pins_text))?
     match checksummed_closure(unpinned, pinned):
         Ok(_) => return Err("a closure with an unpinned Loaf version was accepted")
         Err(reason) =>
             assert "pins no checksum for: crates-io/rand 0.9.2" in reason, reason
             assert REGISTRY_CHECKSUMS in reason, reason
     other = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
-    disagreeing = JsonValue
-        .parse(
-            "{\"units\": [{\"loaf\": \"crates-io/libc\", \"version\": \"0.2.190\", \"checksum\": \"" + other + "\"}]}",
-        )
-        .map_err((error) => error.message())?
+    disagreeing = json_result(
+        JsonValue
+            .parse(
+                "{\"units\": [{\"loaf\": \"crates-io/libc\", \"version\": \"0.2.190\", \"checksum\": \"" + other + "\"}]}",
+            ),
+    )?
     match checksummed_closure(disagreeing, pinned):
         Ok(_) => return Err("a recorded checksum that differs from its pin was accepted")
         Err(reason) =>
             assert other in reason and libc in reason, reason
     # 3. The checked-in pins are `sha256:` digests.
-    released = JsonValue
-        .parse(
-            repository_root()?.joinpath(REGISTRY_CHECKSUMS).read_text("utf-8", "strict").map_err(
-                (error) => error.message(),
-            )?,
-        )
-        .map_err((error) => error.message())?
-    loaves = released.require("checksums").map_err((error) => error.message())?
+    released = json_result(JsonValue.parse(read(repository_root()?.joinpath(REGISTRY_CHECKSUMS))?))?
+    loaves = json_result(released.require("checksums"))?
     mut count = 0
     for loaf in loaves.keys():
-        versions = loaves.require(loaf).map_err((error) => error.message())?
+        versions = json_result(loaves.require(loaf))?
         for version in versions.keys():
-            value = versions
-                .require(version)
-                .and_then((entry) => entry.expect_str())
-                .map_err((error) => error.message())?
+            value = required_text(versions, version)?
             assert is_sha256(value), f"{REGISTRY_CHECKSUMS} pins {loaf} {version} to `{value}`"
             count += 1
     assert count > 0, f"{REGISTRY_CHECKSUMS} pins nothing"
@@ -1166,27 +1132,24 @@ def require_repacked_registry_archive(root: Path) -> Result[None, str]:
     )
     seed_closure = root.joinpath("repacked-seed/registry/closure.json")
     candidate = root.joinpath("repacked-candidate")
-    seed_closure.parent().mkdir(true, true).map_err((error) => error.message())?
-    candidate.mkdir(true, true).map_err((error) => error.message())?
-    seed_closure.write_text(closure_text, "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(seed_closure.parent())?
+    make_directory(candidate)?
+    write(seed_closure, closure_text)?
     pins = root.joinpath("repacked-pins.json")
-    pins.write_text(pins_text, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(pins, pins_text)?
     manifest_text = "{\"registry_units\":\"" + seed_closure.0 + "\"}"
-    candidate
-        .joinpath("toolchain.json")
-        .write_text(manifest_text, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(candidate.joinpath("toolchain.json"), manifest_text)?
 
     write_checksummed_registry(candidate, pins)?
-    written = candidate.joinpath("registry/closure.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    document = JsonValue.parse(written).map_err((error) => error.message())?
-    units = document.require("units").and_then((value) => value.expect_array()).map_err((error) => error.message())?
+    written = read(candidate.joinpath("registry/closure.json"))?
+    document = json_result(JsonValue.parse(written))?
+    units = required_items(document, "units")?
     assert len(units) == 1
     for field, expected in [("checksum", archive), ("registry", "loaves.pub"), ("revision", "1"), ("entry", entry)]:
-        actual = units[0].require(field).and_then((value) => value.expect_str()).map_err((error) => error.message())?
+        actual = required_text(units[0], field)?
         assert actual == expected, f"the release changed the issued registry {field}: {actual}"
-    assert seed_closure.read_text("utf-8", "strict").map_err((error) => error.message())? == closure_text
-    assert pins.read_text("utf-8", "strict").map_err((error) => error.message())? == pins_text
+    assert read(seed_closure)? == closure_text
+    assert read(pins)? == pins_text
     wrong_archive = closure_text.replace(archive, upstream)
     require_repacked_writer_refusal(root.joinpath("archive-mismatch"), pins, wrong_archive, "checksum")?
     refusal = "{\"loaf\":\"crates-io/hex\",\"version\":\"0.4.3\",\"reason\":\"producer refused the locked unit\"}"
@@ -1199,16 +1162,16 @@ def require_repacked_writer_refusal(root: Path, pins: Path, closure: str, reason
     """Validate source identity and producer outcome before touching a fresh candidate."""
     seed = root.joinpath("seed/closure.json")
     candidate = root.joinpath("candidate")
-    seed.parent().mkdir(true, true).map_err((error) => error.message())?
-    candidate.mkdir(true, true).map_err((error) => error.message())?
-    seed.write_text(closure, "utf-8", "strict", None).map_err((error) => error.message())?
+    make_directory(seed.parent())?
+    make_directory(candidate)?
+    write(seed, closure)?
     manifest = candidate.joinpath("toolchain.json")
     before = "{\"registry_units\":\"" + seed.0 + "\"}"
-    manifest.write_text(before, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(manifest, before)?
     match write_checksummed_registry(candidate, pins):
         Ok(_) => return Err(f"the release writer accepted the invalid {reason_text} candidate")
         Err(reason) => assert reason_text in reason, reason
-    assert manifest.read_text("utf-8", "strict").map_err((error) => error.message())? == before
+    assert read(manifest)? == before
     registry = candidate.joinpath("registry")
     assert not registry.exists() and not registry.is_symlink(), "a refused candidate created its registry directory"
     return Ok(None)
@@ -1218,18 +1181,18 @@ def require_repacked_registry_refusals(
     closure: str, pins: str, archive: str, upstream: str,
 ) -> Result[None, str]:
     """Refuse wrong digest domains, wrong issuer and a numeric instead of decimal-string revision."""
-    policy = JsonValue.parse(pins).map_err((error) => error.message())?
-    issued = JsonValue.parse(closure).map_err((error) => error.message())?
+    policy = json_result(JsonValue.parse(pins))?
+    issued = json_result(JsonValue.parse(closure))?
     for invalid, detail in [
         (closure.replace(archive, upstream), "checksum"),
         (closure.replace("loaves.pub", "different-registry"), "registry"),
         (closure.replace("\"revision\":\"1\"", "\"revision\":1"), "revision"),
     ]:
-        value = JsonValue.parse(invalid).map_err((error) => error.message())?
+        value = json_result(JsonValue.parse(invalid))?
         match checksummed_closure(value, policy):
             Ok(_) => return Err(f"an issued registry unit with an invalid {detail} was accepted")
             Err(reason) => assert detail in reason, reason
-    checksums_only = JsonValue.object({"checksums": policy.require("checksums").map_err((error) => error.message())?})
+    checksums_only = JsonValue.object({"checksums": json_result(policy.require("checksums"))?})
     match checksummed_closure(issued, checksums_only):
         Ok(_) => return Err("an issued registry unit without a source-archive pin was accepted")
         Err(reason) => assert "source archive" in reason, reason

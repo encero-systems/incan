@@ -4,9 +4,10 @@ from rust::std::process import Command
 from std.environ import get_or
 from std.fs import Path
 from engine_protocol_fixtures import stop_engine
-from files import make_directory, write
+from files import make_directory, read_bytes, write
 from home import dependency_artifact_dir
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_a_library_edit_replaces_the_selected_project_program() -> Result[None, str]:
@@ -43,18 +44,18 @@ def exercise_provider_edit(binary: str, project: Path, bakery: Path, fresh: Path
     if first != b"7\n" or warm != first:
         return Err("the linked program did not keep its original output")
     witness = dependency_artifact_dir(project.0, "route_edit_project_library", "debug").joinpath("fact.crumb")
-    before = witness.read_bytes().map_err((error) => error.message())?
+    before = read_bytes(witness)?
     # 2. Write only a module the shared library owns.
     write_provider(project, 9)?
     edited = run_program(binary, project, bakery)?
-    after = witness.read_bytes().map_err((error) => error.message())?
+    after = read_bytes(witness)?
     if edited != b"9\n" or before == after:
         return Err("editing the compiled provider did not refresh the linked program")
     # 3. A new module changes the provider's membership even when the entry has no lookup for it.
     extra = "pub def extra() -> int:\n    return 11\n"
     write(project.joinpath("src/extra.incn"), extra)?
     with_extra = run_program(binary, project, bakery)?
-    expanded = witness.read_bytes().map_err((error) => error.message())?
+    expanded = read_bytes(witness)?
     if with_extra != edited or expanded == after:
         return Err("adding a provider module did not refresh the linked program's library")
     # 4. A fresh source tree and store independently select the edited behavior. Check still visits the source.
@@ -75,7 +76,7 @@ def exercise_provider_edit(binary: str, project: Path, bakery: Path, fresh: Path
     if invalid_check[0]:
         return Err("checking the linked program missed a provider source error")
     manifest = project.joinpath("loaf.toml")
-    scripts = manifest.read_text("utf-8", "strict").map_err((error) => error.message())?
+    scripts = io_result(manifest.read_text("utf-8", "strict"))?
     write(manifest, scripts.replace("second = \"src/second.incn\"\n", ""))?
     write_provider(project, 15)?
     if run_program(binary, project, bakery)? != b"15\n":
@@ -91,23 +92,23 @@ def check_nested_membership(binary: str, project: Path, bakery: Path, witness: P
     # 1. The source has been part of the enclosing provider since the first request.
     nested = project.joinpath("src/tool")
     manifest = nested.joinpath("loaf.toml")
-    enclosing = witness.read_bytes().map_err((error) => error.message())?
+    enclosing = read_bytes(witness)?
     # 2. The parent listing stays the same while its child's project boundary changes.
     write(manifest, "[project]\nname = \"tool\"\nversion = \"0.1.0\"\n")?
     if run_program(binary, project, bakery)? != expected:
         return Err("adding a nested project changed the program output")
-    separated = witness.read_bytes().map_err((error) => error.message())?
+    separated = read_bytes(witness)?
     if separated == enclosing:
         return Err("the enclosing library kept a member that now belongs to a nested project")
     write(nested.joinpath("lib.incn"), "pub def nested_marker() -> int:\n    return 13\n")?
     untouched = run_program(binary, project, bakery)?
-    nested_only = witness.read_bytes().map_err((error) => error.message())?
+    nested_only = read_bytes(witness)?
     if untouched != expected or nested_only != separated:
         return Err("editing the nested project changed the enclosing provider")
-    manifest.unlink().map_err((error) => error.message())?
+    io_result(manifest.unlink())?
     if run_program(binary, project, bakery)? != expected:
         return Err("reopening a source directory changed the program output")
-    restored = witness.read_bytes().map_err((error) => error.message())?
+    restored = read_bytes(witness)?
     if restored == enclosing or restored == separated:
         return Err("reopening the source directory did not admit its edited module into the provider")
     return Ok(None)

@@ -4,6 +4,7 @@
 //! as `Result[Option[bytes], str]`: the two `Option` spellings are distinct carriers with the same payload layout, so
 //! the inner `Option` converts at the boundary where the source reads it.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::sync::Arc;
 
 use incan_mir_plan_native::{
@@ -16,6 +17,7 @@ use crate::carrier_operands::boundary_plan_operand;
 use crate::frame::{Builder, read_place, value_type};
 use crate::native_type_identity::ConstructorIndex;
 use crate::options::propagate_result;
+use crate::plan_indices::table_position;
 use crate::program_context::synthetic_program_context;
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 
@@ -46,7 +48,7 @@ fn carrier(position: i64, kind: Carrier, variants: [(&str, Vec<PlanType>); 2]) -
         format!("__IncanCarrier{position}"),
         false,
         variants,
-        vec!["Clone".into()],
+        vec![derives::as_str(DeriveId::Clone).into()],
         source_span("nested_carriers.incn", 1, 1),
     );
     declaration.carrier = kind;
@@ -121,15 +123,15 @@ fn projected_type(builder: &Builder, place: &Place) -> Result<PlanType, String> 
         Projection::Fields(path) => path.clone(),
         other => return Err(format!("unexpected projection {other:?}")),
     };
-    let mut ty = builder.locals[place.local as usize].ty.clone();
+    let mut ty = builder.locals[table_position(place.local)].ty.clone();
     for step in steps {
         let PlanType::Enum(owner, _) = &ty else {
             return Err(format!("a payload step of local {} reads through {ty:?}", place.local));
         };
-        let declared = builder.intrinsics[carrier_position(*owner) as usize]
+        let declared = builder.intrinsics[table_position(carrier_position(*owner))]
             .variants
-            .get(step.variant as usize)
-            .and_then(|variant| variant.fields.get(step.slot as usize))
+            .get(table_position(step.variant))
+            .and_then(|variant| variant.fields.get(table_position(step.slot)))
             .ok_or_else(|| format!("local {} has no payload {}.{}", place.local, step.variant, step.slot))?;
         if *declared != step.ty {
             return Err(format!(

@@ -8,6 +8,7 @@ use incan_mir_plan_native::{
 use crate::calls::instantiated_external_call;
 use crate::frame::{Builder, appended_field, place_type, read_place, temporary};
 use crate::options::variant_condition;
+use crate::plan_indices::{plan_index, table_position};
 
 /// Compare checked Option text carriers by tag and then by their borrowed text contents.
 ///
@@ -84,10 +85,10 @@ fn optional_text_payload(builder: &Builder, ty: &PlanType) -> Option<PlanType> {
     let PlanType::Enum(owner, _) = ty else {
         return None;
     };
-    if *owner < builder.enums().len() as i64 {
+    if *owner < plan_index(builder.enums().len()) {
         return None;
     }
-    let declaration = &builder.intrinsics[carrier_position(*owner) as usize];
+    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     if declaration.carrier != Carrier::Option || declaration.variants[1].fields.len() != 1 {
         return None;
     }

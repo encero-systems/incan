@@ -1,7 +1,8 @@
 //! Project the argument ownership settled by the frontend onto actual authored call targets.
 use super::{bir, shared_reads};
 use incan_semantics_core::{
-    CanonicalSymbolId, encode_incan_symbol_identity, semantic_digest::semantic_digest,
+    CanonicalSymbolId, encode_incan_symbol_identity,
+    semantic_digest::{DigestError, semantic_digest},
     stable_identity::StableDeclarationId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -12,6 +13,39 @@ pub struct SettledCallRead {
     pub reader: String,
     pub target: String,
     pub digest: String,
+}
+
+/// Why the settled call contracts of an activation cannot be indexed, read or reopened.
+#[derive(Debug, thiserror::Error)]
+pub enum SettledCallError {
+    /// A body's parameter contract does not digest.
+    #[error("{0}")]
+    Digest(#[from] DigestError),
+    /// A reader panicked while holding the table of restored namespaces' call witnesses.
+    #[error("settled call witness lock poisoned")]
+    WitnessLockPoisoned,
+    /// A reader panicked while holding the table of rebuilt modules' per-owner call reads.
+    #[error("settled call reader lock poisoned")]
+    ReaderLockPoisoned,
+    /// A namespace this attempt restored carries no settled call witness.
+    #[error("restored namespace has no settled call witness: {namespace}")]
+    MissingWitness {
+        /// The namespace's project-relative source path.
+        namespace: String,
+    },
+    /// Reopening the changed callers reopened no reader that was not already open.
+    #[error("settled call ABI frontier made no progress")]
+    NoProgress,
+    /// The graph owner refused to reopen the checked peers of a namespace, with its own error.
+    #[error(transparent)]
+    Reopen(Box<dyn std::error::Error + Send + Sync>),
+}
+
+impl From<SettledCallError> for String {
+    /// Render a settled call failure as the message a String-reporting compiler stage carries.
+    fn from(error: SettledCallError) -> Self {
+        error.to_string()
+    }
 }
 
 /// Exact checked targets, indexed once for an activation. A stable locator collision keeps the physical
@@ -26,7 +60,7 @@ impl SettledCallInputs {
     /// Index each canonical body of `modules` under its stable locator, with a digest of its parameters' access,
     /// ownership and mutability. Bodies whose locators collide are keyed by their physical identity instead, and a key
     /// left with two different digests is ambiguous.
-    pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, String> {
+    pub fn from_modules(modules: &[bir::BodyIrModule]) -> Result<Self, SettledCallError> {
         let mut entries = BTreeMap::new();
         for body in modules.iter().flat_map(|m| &m.bodies) {
             let Some(id) = &body.canonical else { continue };
@@ -38,7 +72,7 @@ impl SettledCallInputs {
                 .iter()
                 .map(|p| (p.input_access, p.native_owned, p.mutable))
                 .collect::<Vec<_>>();
-            let digest = semantic_digest(&parameters).map_err(|e| e.to_string())?;
+            let digest = semantic_digest(&parameters)?;
             entries
                 .entry(proposed)
                 .or_insert_with(BTreeSet::new)

@@ -11,7 +11,7 @@ pub def test_a_constructor_caller_records_and_restores_its_field_binding() -> Re
     record = match from_native_final_fields(rows):
         Ok(value) => value
         Err(CodecFault.Unsupported(name)) => return Err("unsupported constructor row: " + name)
-        Err(_) => return Err("malformed constructor row")
+        Err(fault) => return Err(f"refused constructor row: {fault:?}")
     assert len([field for field in record.fields if field.family == "constructor"]) == 1
     assert len([field for field in record.fields if field.family == "requirement"]) == 1
     verify_fixture(source, "main", native_fields(record).map_err((_) => "constructor fields")?).map_err(
@@ -53,4 +53,4 @@ def refused(family: str, selector: str, values: list[str]) -> str:
         Ok(_) => return ""
         Err(CodecFault.Unsupported(name)) => return name
         Err(CodecFault.Malformed) => return "malformed"
-        Err(_) => return "other"
+        Err(fault) => return f"other: {fault:?}"

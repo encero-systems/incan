@@ -13,8 +13,8 @@ use incan_mir_plan_native::{EnumDeclaration, PlanType, semantic_type_matches, so
 use incan_semantics_core::{
     CanonicalSymbolId as NativeCanonicalSymbolId, HirSourceSpan as NativeHirSourceSpan, IncanCallableParam,
     IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType, NumericTypeId, RuntimeBuiltinType,
-    SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin as NativeSymbolOrigin, function_type, generic,
-    native_array_type,
+    ScopeDiscriminant, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin as NativeSymbolOrigin, function_type,
+    generic, native_array_type,
 };
 
 use crate::compiler_record_adapters::{
@@ -209,27 +209,34 @@ fn all_native_checked_types_convert() -> Result<(), String> {
     Ok(())
 }
 
-/// Reconstruct an exact 32-byte expansion identity instead of dropping or stringifying its native fixed array.
+/// Reconstruct an exact 32-byte expansion identity and scope discriminant instead of dropping, reordering or
+/// stringifying the native fixed array.
 #[test]
 fn expanded_canonical_identity_round_trips() -> Result<(), String> {
-    let native = NativeCanonicalSymbolId::module_declaration(
+    let mut expansion = [0u8; 32];
+    for (byte, value) in expansion.iter_mut().zip(200u8..) {
+        *byte = value;
+    }
+    let mut native = NativeCanonicalSymbolId::module_declaration(
         vec!["generated".into()],
         "expanded",
         SemanticSourceTargetKind::Function,
-        NativeHirSourceSpan::new(20, 40).with_expansion(Some([7u8; 32])),
+        NativeHirSourceSpan::new(20, 40).with_expansion(Some(expansion)),
     );
+    native.scope_discriminant = Some(ScopeDiscriminant(3));
     let authored = canonical_symbol_id(&native, "src/generated.incn", "1.4.0");
     let restored = native_canonical_symbol_id(&authored)?;
+    assert!(restored == native);
     assert!(canonical_symbol_id(&restored, "src/generated.incn", "1.4.0") == authored);
     Ok(())
 }
 
 /// Keep trait identity and enum carrier meaning typed even when diagnostic source text deliberately disagrees.
 #[test]
-fn plan_facts_use_authored_records() {
+fn plan_facts_use_authored_records() -> Result<(), String> {
     let authored = canonical_symbol_id(&readable(), "src/main.incn", "1.4.0");
     let PlanType::Trait(retained) = PlanType::Trait(authored.clone()) else {
-        panic!("a trait plan type keeps its identity");
+        return Err("a trait plan type keeps its identity".to_string());
     };
     assert!(authored == retained);
     let semantic = CheckedType::Generic(
@@ -249,4 +256,5 @@ fn plan_facts_use_authored_records() {
     declaration.semantic_key = Some(semantic.clone());
     declaration.source_type = "diagnostic text is not identity".into();
     assert!(semantic_type_matches(&declaration, &semantic));
+    Ok(())
 }

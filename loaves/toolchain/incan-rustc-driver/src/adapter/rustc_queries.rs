@@ -1,6 +1,11 @@
 //! Planned native types, the active plan, refusals, and the native alias, signature and MIR queries.
 
-use super::*;
+use super::{
+    Arc, Body, COMPILATION, Carrier, DriverError, FAILURE, LocalDefId, PlanError, PlanReader, PlanType, Steal, Ty,
+    TyCtxt,
+    active_plan::{self},
+    bodies, callees, declarations, types,
+};
 use std::cell::RefCell;
 
 thread_local! {

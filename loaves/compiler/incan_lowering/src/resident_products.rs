@@ -17,6 +17,7 @@ use incan_mir_plan_native::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::plan_indices::recorded_length;
 use crate::plan_modules::AdmittedPage;
 use crate::record_positions::placed_record;
 use crate::scalar_store::AdmittedPayload;
@@ -92,7 +93,7 @@ impl RestoreInputs {
     pub(crate) fn digest(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         for text in [&self.frame, &self.file, &self.reads, &self.generation] {
-            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(recorded_length(text.len()).to_le_bytes());
             hasher.update(text.as_bytes());
         }
         hasher.update(self.line.to_le_bytes());
@@ -101,7 +102,7 @@ impl RestoreInputs {
             None => hasher.update([0]),
             Some(positions) => {
                 hasher.update([1]);
-                hasher.update((positions.len() as u64).to_le_bytes());
+                hasher.update(recorded_length(positions.len()).to_le_bytes());
                 for (node, column) in positions {
                     hasher.update(node.to_le_bytes());
                     hasher.update(column.to_le_bytes());
@@ -221,7 +222,7 @@ pub fn resident_page(
     read: impl FnOnce() -> Option<(AdmittedPage, u64)>,
 ) -> Option<Arc<ResidentPage>> {
     let mut hasher = Sha256::new();
-    hasher.update((module.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(module.len()).to_le_bytes());
     hasher.update(module.as_bytes());
     hasher.update([u8::from(inspect)]);
     hasher.update(content);
@@ -255,11 +256,12 @@ pub fn resident_page(
 
 /// The page with its events this worker read and checked for `content`, the SHA-256 digest of its bytes, or the one
 /// `read` makes now with the number of bytes it read. A worker restoring every unchanged module of an edit then reads,
-/// hashes and decodes only the pages whose content changed. A page `read` refuses is not kept.
-pub fn resident_full_page(
+/// hashes and decodes only the pages whose content changed. A page `read` refuses is not kept, and its refusal is
+/// returned as `read` gave it.
+pub fn resident_full_page<E>(
     content: &[u8; 32],
-    read: impl FnOnce() -> Result<(PlanModuleValue, u64), String>,
-) -> Result<Arc<PlanModuleValue>, String> {
+    read: impl FnOnce() -> Result<(PlanModuleValue, u64), E>,
+) -> Result<Arc<PlanModuleValue>, E> {
     if let Ok(guard) = FULL_PAGES.lock()
         && let Some(kept) = guard.as_ref().and_then(|(pages, _)| pages.get(content))
     {
@@ -280,8 +282,9 @@ pub fn resident_full_page(
 }
 
 /// Place a product's bytes at `positions` in `file` from `line`, or read the placement this worker already made of
-/// the same bytes at the same nodes; the flag says whether the worker kept it.
-pub fn resident_placed(
+/// the same bytes at the same nodes; the flag says whether the worker kept it. Only Lowering's own product reads place
+/// products, so this stays inside the crate.
+pub(crate) fn resident_placed(
     encoded: &[u8],
     positions: &[(i64, i64)],
     file: &str,
@@ -299,7 +302,7 @@ pub fn resident_placed(
         if placements.len() >= MAX_PLACEMENTS {
             placements.clear();
         }
-        placements.insert(key, (placed.clone(), encoded.len() as u64));
+        placements.insert(key, (placed.clone(), recorded_length(encoded.len())));
     }
     Ok((placed, false))
 }
@@ -339,14 +342,14 @@ pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {
 /// The digest of everything a placement is a function of: the product bytes, each node position, the file and line.
 fn placement_key(encoded: &[u8], positions: &[(i64, i64)], file: &str, line: i64) -> [u8; 32] {
     let mut hasher = Sha256::new();
-    hasher.update((encoded.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(encoded.len()).to_le_bytes());
     hasher.update(encoded);
-    hasher.update((positions.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(positions.len()).to_le_bytes());
     for (node, column) in positions {
         hasher.update(node.to_le_bytes());
         hasher.update(column.to_le_bytes());
     }
-    hasher.update((file.len() as u64).to_le_bytes());
+    hasher.update(recorded_length(file.len()).to_le_bytes());
     hasher.update(file.as_bytes());
     hasher.update(line.to_le_bytes());
     hasher.finalize().into()

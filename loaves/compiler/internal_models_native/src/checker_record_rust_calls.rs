@@ -2,6 +2,7 @@
 
 use crate::checker_record_models::{CanonicalField, CodecFault};
 use crate::checker_record_types::{canonical_decimal, checked_type_end, parameters_end};
+use crate::record_lengths::record_length;
 use CodecFault::Malformed;
 
 /// Return the complete admitted Rust artifact length or refuse an unknown selector.
@@ -258,7 +259,7 @@ impl<'a> RustCallFields<'a> {
     /// Read one collection count bounded by the remaining field inventory.
     fn count(&mut self) -> Result<i64, CodecFault> {
         let value = self.number()?;
-        if value > (self.values.len() - self.offset) as i64 {
+        if value > record_length(self.values.len() - self.offset) {
             return Err(Malformed);
         }
         Ok(value)

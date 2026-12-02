@@ -31,6 +31,99 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// speculative alias checks do not restore and retain the complete item.
 pub const RUST_ABI_CACHE_VERSION: u32 = 11;
 
+/// Why a Rust ABI cache cannot be written, opened or read.
+#[derive(Debug, thiserror::Error)]
+pub enum RustAbiCacheError {
+    /// The bytes are truncated, out of range or otherwise not a cache of this layout.
+    #[error("malformed Rust ABI cache")]
+    Malformed,
+    /// The cache was written in another layout version than the one this compiler reads.
+    #[error("Rust ABI cache version {0}; this compiler reads version {RUST_ABI_CACHE_VERSION}")]
+    Version(u32),
+    /// A shipped cache's layout predates the version 10 index a candidate compiler can re-extract.
+    #[error("Rust ABI cache version {0} predates the re-extractable version 10 index")]
+    Unextractable(u32),
+    /// One item's facts do not encode against the shared string table.
+    #[error("cannot encode {path}: {detail}")]
+    EncodeItem {
+        /// The item's path.
+        path: String,
+        /// What the string-table encoder refused.
+        detail: String,
+    },
+    /// The index, string table or block directory does not encode.
+    #[error("cannot encode {section}: {source}")]
+    EncodeSection {
+        /// The section, as the message names it.
+        section: &'static str,
+        /// The encoder's failure.
+        source: postcard::Error,
+    },
+    /// An item's type-alias projection is longer than the layout's 32-bit record prefix.
+    #[error("a Rust ABI cache alias projection exceeds its 32-bit range")]
+    AliasRange,
+    /// A block position or length exceeds the layout's 32-bit range.
+    #[error("a Rust ABI cache section exceeds its 32-bit range")]
+    SectionRange,
+    /// A position or length exceeds the layout's 64-bit range.
+    #[error("a Rust ABI cache section exceeds its 64-bit range")]
+    WideRange,
+    /// A section or block does not compress.
+    #[error("cannot compress a Rust ABI cache block: {0}")]
+    Compress(snap::Error),
+    /// The index section does not decode.
+    #[error("Rust ABI cache index does not decode: {0}")]
+    Index(postcard::Error),
+    /// The string table section does not decode.
+    #[error("Rust ABI cache string table does not decode: {0}")]
+    StringTable(postcard::Error),
+    /// The block directory section does not decode.
+    #[error("Rust ABI cache block directory does not decode: {0}")]
+    Directory(postcard::Error),
+    /// A record does not decode against the string table.
+    #[error("{0}")]
+    Record(String),
+    /// The record of one item cannot be read or decoded.
+    #[error("Rust ABI cache record for `{path}` does not decode: {source}")]
+    Item {
+        /// The item's path.
+        path: String,
+        /// Why its record cannot be read.
+        source: Box<RustAbiCacheError>,
+    },
+    /// A reader panicked while holding the retained decompressed blocks.
+    #[error("Rust ABI cache block store is poisoned")]
+    BlockStorePoisoned,
+    /// A reader panicked while holding the cache file's handle.
+    #[error("Rust ABI cache handle is poisoned")]
+    HandlePoisoned,
+    /// The cache file cannot be opened.
+    #[error("cannot read the ABI cache {}: {source}", path.display())]
+    Open { path: PathBuf, source: std::io::Error },
+    /// The cache file's metadata cannot be read.
+    #[error("cannot inspect ABI cache {}: {source}", path.display())]
+    Inspect { path: PathBuf, source: std::io::Error },
+    /// The cache file cannot be positioned at a block.
+    #[error("cannot seek ABI cache {}: {source}", path.display())]
+    Seek { path: PathBuf, source: std::io::Error },
+    /// A block cannot be read from the cache file.
+    #[error("cannot read ABI cache {}: {source}", path.display())]
+    Read { path: PathBuf, source: std::io::Error },
+    /// The cache file changed while its sections were read.
+    #[error("cannot read ABI cache {}: file changed while reading its index", path.display())]
+    ChangedIndex { path: PathBuf },
+    /// The cache file changed since its sections were read, before or while one record was read.
+    #[error("cannot read ABI cache {}: file changed while reading a record", path.display())]
+    ChangedRecord { path: PathBuf },
+}
+
+impl From<RustAbiCacheError> for String {
+    /// Render a cache failure as the message a String-reporting reader carries.
+    fn from(error: RustAbiCacheError) -> Self {
+        error.to_string()
+    }
+}
+
 /// A manifest-authenticated shipped cache, either current facts or the validated path inventory of version 10.
 pub(crate) enum ShippedRustAbiCache {
     /// Current records can answer metadata queries directly.
@@ -107,23 +200,28 @@ impl RustTypeAliasLookup {
 }
 
 /// Encode `items` as one ABI cache.
-pub fn encode_rust_abi_cache(items: &BTreeMap<String, RustItemMetadata>) -> Result<Vec<u8>, String> {
+pub fn encode_rust_abi_cache(items: &BTreeMap<String, RustItemMetadata>) -> Result<Vec<u8>, RustAbiCacheError> {
     encode_rust_abi_entries(items.iter().map(|(path, item)| (path.as_str(), item)))
 }
 
 /// Encode checked items borrowed from a producer, in canonical path order.
 pub fn encode_rust_abi_entries<'a>(
     items: impl ExactSizeIterator<Item = (&'a str, &'a RustItemMetadata)>,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, RustAbiCacheError> {
     let table = RefCell::new(strings::StringTable::default());
     let mut index = Vec::with_capacity(items.len());
     let mut raw_blocks: Vec<Vec<u8>> = Vec::new();
     for (path, item) in items {
         let alias = RustTypeAliasLookup::from_item(item).into_alias();
-        let alias = strings::encode(&alias, &table).map_err(|error| format!("cannot encode {path}: {error}"))?;
-        let item = strings::encode(item, &table).map_err(|error| format!("cannot encode {path}: {error}"))?;
-        let alias_length = u32::try_from(alias.len())
-            .map_err(|_| "a Rust ABI cache alias projection exceeds its 32-bit range".to_owned())?;
+        let alias = strings::encode(&alias, &table).map_err(|detail| RustAbiCacheError::EncodeItem {
+            path: path.to_owned(),
+            detail,
+        })?;
+        let item = strings::encode(item, &table).map_err(|detail| RustAbiCacheError::EncodeItem {
+            path: path.to_owned(),
+            detail,
+        })?;
+        let alias_length = u32::try_from(alias.len()).map_err(|_| RustAbiCacheError::AliasRange)?;
         let mut record = Vec::with_capacity(4 + alias.len() + item.len());
         record.extend_from_slice(&alias_length.to_le_bytes());
         record.extend_from_slice(&alias);
@@ -151,23 +249,33 @@ pub fn encode_rust_abi_entries<'a>(
     for raw in &raw_blocks {
         let packed = pack(raw)?;
         directory.push(Block {
-            offset: payload.len() as u64,
-            length: packed.len() as u64,
-            raw_length: raw.len() as u64,
+            offset: widen(payload.len())?,
+            length: widen(packed.len())?,
+            raw_length: widen(raw.len())?,
         });
         payload.extend_from_slice(&packed);
     }
     let sections = [
-        postcard::to_allocvec(&index).map_err(|error| format!("cannot encode the index: {error}"))?,
-        postcard::to_allocvec(&table.into_inner().into_strings())
-            .map_err(|error| format!("cannot encode the string table: {error}"))?,
-        postcard::to_allocvec(&directory).map_err(|error| format!("cannot encode the block directory: {error}"))?,
+        postcard::to_allocvec(&index).map_err(|source| RustAbiCacheError::EncodeSection {
+            section: "the index",
+            source,
+        })?,
+        postcard::to_allocvec(&table.into_inner().into_strings()).map_err(|source| {
+            RustAbiCacheError::EncodeSection {
+                section: "the string table",
+                source,
+            }
+        })?,
+        postcard::to_allocvec(&directory).map_err(|source| RustAbiCacheError::EncodeSection {
+            section: "the block directory",
+            source,
+        })?,
     ];
     let packed: Vec<Vec<u8>> = sections.iter().map(|section| pack(section)).collect::<Result<_, _>>()?;
     let mut bytes = RUST_ABI_CACHE_VERSION.to_le_bytes().to_vec();
     for (section, stored) in sections.iter().zip(&packed) {
-        bytes.extend_from_slice(&(stored.len() as u64).to_le_bytes());
-        bytes.extend_from_slice(&(section.len() as u64).to_le_bytes());
+        bytes.extend_from_slice(&widen(stored.len())?.to_le_bytes());
+        bytes.extend_from_slice(&widen(section.len())?.to_le_bytes());
     }
     for stored in &packed {
         bytes.extend_from_slice(stored);
@@ -177,12 +285,23 @@ pub fn encode_rust_abi_entries<'a>(
 }
 
 /// A position or length that the layout stores in 32 bits.
-fn narrow(value: usize) -> Result<u32, String> {
-    u32::try_from(value).map_err(|_| "a Rust ABI cache section exceeds its 32-bit range".to_owned())
+fn narrow(value: usize) -> Result<u32, RustAbiCacheError> {
+    u32::try_from(value).map_err(|_| RustAbiCacheError::SectionRange)
+}
+
+/// A position or length that the layout stores in 64 bits, which every target's `usize` fits.
+fn widen(value: usize) -> Result<u64, RustAbiCacheError> {
+    u64::try_from(value).map_err(|_| RustAbiCacheError::WideRange)
+}
+
+/// The in-memory position or length that a stored 32-bit or 64-bit value names; a value past this target's `usize`
+/// is a malformed cache, never a truncated position.
+fn position(value: impl TryInto<usize>) -> Result<usize, RustAbiCacheError> {
+    value.try_into().map_err(|_| malformed_cache())
 }
 
 /// Split one version-11 record into its alias prefix and full item payload.
-fn split_record(record: &[u8]) -> Result<(&[u8], &[u8]), String> {
+fn split_record(record: &[u8]) -> Result<(&[u8], &[u8]), RustAbiCacheError> {
     let alias_length = usize::try_from(u32::from_le_bytes(
         record
             .get(..4)
@@ -229,12 +348,13 @@ struct Sections {
     index: BTreeMap<String, Location>,
     strings: Vec<String>,
     directory: Vec<Block>,
-    payload_start: usize,
+    /// The cache offset of the first block, in the 64-bit form the block directory records offsets in.
+    payload_start: u64,
 }
 
 impl RustAbiCache {
     /// Read borrowed cache bytes, retaining an owned copy for on-demand item decoding.
-    pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+    pub fn decode(bytes: &[u8]) -> Result<Self, RustAbiCacheError> {
         Self::decode_owned(bytes.to_vec())
     }
 
@@ -244,16 +364,12 @@ impl RustAbiCache {
     /// from that older cache lets the candidate extract the artifact's Rust facts through its own driver and publish
     /// the current layout. A cache from a newer compiler remains an error because this reader cannot establish that
     /// its semantics are safely reproducible.
-    pub(crate) fn decode_shipped(bytes: Vec<u8>) -> Result<ShippedRustAbiCache, String> {
+    pub(crate) fn decode_shipped(bytes: Vec<u8>) -> Result<ShippedRustAbiCache, RustAbiCacheError> {
         match cache_version(&bytes)? {
             RUST_ABI_CACHE_VERSION => Self::decode_owned(bytes).map(ShippedRustAbiCache::Current),
             10 => shipped_index_paths(&bytes).map(ShippedRustAbiCache::Previous),
-            version if version < RUST_ABI_CACHE_VERSION => Err(format!(
-                "Rust ABI cache version {version} predates the re-extractable version 10 index"
-            )),
-            version => Err(format!(
-                "Rust ABI cache version {version}; this compiler reads version {RUST_ABI_CACHE_VERSION}"
-            )),
+            version if version < RUST_ABI_CACHE_VERSION => Err(RustAbiCacheError::Unextractable(version)),
+            version => Err(RustAbiCacheError::Version(version)),
         }
     }
 
@@ -261,7 +377,7 @@ impl RustAbiCache {
     ///
     /// File readers transfer their buffer here so a large cache never needs a second payload allocation. Block ranges
     /// are validated before the original encoded bytes are retained.
-    pub fn decode_owned(bytes: Vec<u8>) -> Result<Self, String> {
+    pub fn decode_owned(bytes: Vec<u8>) -> Result<Self, RustAbiCacheError> {
         let lengths = section_lengths(&bytes)?;
         let mut sections = Vec::with_capacity(lengths.len());
         let mut at = HEADER_LENGTH;
@@ -279,16 +395,20 @@ impl RustAbiCache {
     /// The sections validate every block range against the file's length. Reads check the backing file's generation
     /// before and after collecting a block; changed, inaccessible or malformed blocks provide no facts. No mapping or
     /// unchecked access can fault if the backing file is truncated.
-    pub fn open(path: &Path) -> Result<Self, String> {
-        let file =
-            File::open(path).map_err(|error| format!("cannot read the ABI cache {}: {error}", path.display()))?;
+    pub fn open(path: &Path) -> Result<Self, RustAbiCacheError> {
+        let file = File::open(path).map_err(|source| RustAbiCacheError::Open {
+            path: path.to_path_buf(),
+            source,
+        })?;
         Self::from_file(path.to_path_buf(), file)
     }
 
     /// Admit one file generation after validating its header, sections and every declared block range.
-    fn from_file(path: PathBuf, mut file: File) -> Result<Self, String> {
-        let stamp = FileStamp::observe(&file)
-            .map_err(|error| format!("cannot inspect ABI cache {}: {error}", path.display()))?;
+    fn from_file(path: PathBuf, mut file: File) -> Result<Self, RustAbiCacheError> {
+        let stamp = FileStamp::observe(&file).map_err(|source| RustAbiCacheError::Inspect {
+            path: path.clone(),
+            source,
+        })?;
         let total = usize::try_from(stamp.length).map_err(|_| malformed_cache())?;
         let mut header = [0; HEADER_LENGTH];
         file.read_exact(&mut header).map_err(|_| malformed_cache())?;
@@ -304,13 +424,12 @@ impl RustAbiCache {
             sections.push(unpack(&encoded, raw)?);
         }
         let sections = Sections::decode(&sections, at, total)?;
-        if FileStamp::observe(&file).map_err(|error| format!("cannot inspect ABI cache {}: {error}", path.display()))?
-            != stamp
+        if FileStamp::observe(&file).map_err(|source| RustAbiCacheError::Inspect {
+            path: path.clone(),
+            source,
+        })? != stamp
         {
-            return Err(format!(
-                "cannot read ABI cache {}: file changed while reading its index",
-                path.display()
-            ));
+            return Err(RustAbiCacheError::ChangedIndex { path });
         }
         Ok(Self::new(
             sections,
@@ -331,7 +450,7 @@ impl RustAbiCache {
                 .directory
                 .into_iter()
                 .map(|block| Block {
-                    offset: block.offset + sections.payload_start as u64,
+                    offset: block.offset + sections.payload_start,
                     ..block
                 })
                 .collect(),
@@ -346,26 +465,32 @@ impl RustAbiCache {
     ///
     /// A record that cannot be read or decoded (an I/O error, a poisoned handle, a file changed since its sections were
     /// read, a malformed block or record) is an `Err`, never a missing item.
-    pub fn get(&self, path: &str) -> Result<Option<RustItemMetadata>, String> {
+    pub fn get(&self, path: &str) -> Result<Option<RustItemMetadata>, RustAbiCacheError> {
         let Some(&location) = self.index.get(path) else {
             return Ok(None);
         };
         self.record(location)
             .map(Some)
-            .map_err(|error| format!("Rust ABI cache record for `{path}` does not decode: {error}"))
+            .map_err(|source| RustAbiCacheError::Item {
+                path: path.to_owned(),
+                source: Box::new(source),
+            })
     }
 
     /// Read whether one path is a type alias without restoring the item's complete owned metadata record.
     ///
     /// The record prefix contains only the alias target and its type parameters. It shares the record's string table,
     /// while the full metadata payload remains untouched for readers that need it.
-    pub(crate) fn get_type_alias(&self, path: &str) -> Result<Option<RustTypeAliasLookup>, String> {
+    pub(crate) fn get_type_alias(&self, path: &str) -> Result<Option<RustTypeAliasLookup>, RustAbiCacheError> {
         let Some(&location) = self.index.get(path) else {
             return Ok(None);
         };
         self.alias_record(location)
             .map(Some)
-            .map_err(|error| format!("Rust ABI cache record for `{path}` does not decode: {error}"))
+            .map_err(|source| RustAbiCacheError::Item {
+                path: path.to_owned(),
+                source: Box::new(source),
+            })
     }
 
     /// Count complete item restorations in focused cache tests.
@@ -376,7 +501,7 @@ impl RustAbiCache {
 
     /// Decode every retained item of a bounded fallback result. Shipped complete-crate caches should keep using
     /// on-demand lookup; this consuming operation is for restoring a previously requested extraction exactly.
-    pub fn into_items(self) -> Result<BTreeMap<String, RustItemMetadata>, String> {
+    pub fn into_items(self) -> Result<BTreeMap<String, RustItemMetadata>, RustAbiCacheError> {
         let mut items = BTreeMap::new();
         for (path, &location) in &self.index {
             items.insert(path.clone(), self.record(location)?);
@@ -385,19 +510,20 @@ impl RustAbiCache {
     }
 
     /// Decode one record from its block.
-    fn record<T: DeserializeOwned>(&self, location: Location) -> Result<T, String> {
+    fn record<T: DeserializeOwned>(&self, location: Location) -> Result<T, RustAbiCacheError> {
         #[cfg(test)]
         self.full_item_restorations.fetch_add(1, Ordering::Relaxed);
         let (block, range) = self.record_bytes(location)?;
         let (_, item) = split_record(block.get(range).ok_or_else(malformed_cache)?)?;
-        strings::decode(item, &self.strings)
+        strings::decode(item, &self.strings).map_err(RustAbiCacheError::Record)
     }
 
     /// Decode one record's alias prefix without restoring its full metadata payload.
-    fn alias_record(&self, location: Location) -> Result<RustTypeAliasLookup, String> {
+    fn alias_record(&self, location: Location) -> Result<RustTypeAliasLookup, RustAbiCacheError> {
         let (block, range) = self.record_bytes(location)?;
         let (alias, _) = split_record(block.get(range).ok_or_else(malformed_cache)?)?;
-        let alias = strings::decode::<Option<RustTypeAlias>>(alias, &self.strings)?;
+        let alias =
+            strings::decode::<Option<RustTypeAlias>>(alias, &self.strings).map_err(RustAbiCacheError::Record)?;
         Ok(match alias {
             Some(alias) => RustTypeAliasLookup::Alias(alias),
             None => RustTypeAliasLookup::NotAlias,
@@ -405,31 +531,28 @@ impl RustAbiCache {
     }
 
     /// Retain a record's block while returning the validated range of that record within it.
-    fn record_bytes(&self, location: Location) -> Result<(Arc<Vec<u8>>, std::ops::Range<usize>), String> {
+    fn record_bytes(&self, location: Location) -> Result<(Arc<Vec<u8>>, std::ops::Range<usize>), RustAbiCacheError> {
         let block = self.block(location.block)?;
-        let start = location.offset as usize;
+        let start = position(location.offset)?;
         let end = start
-            .checked_add(location.length as usize)
+            .checked_add(position(location.length)?)
             .filter(|&end| end <= block.len())
             .ok_or_else(malformed_cache)?;
         Ok((block, start..end))
     }
 
     /// One decompressed block, from the retained ones when a recent lookup used it.
-    fn block(&self, id: u32) -> Result<Arc<Vec<u8>>, String> {
-        let mut retained = self
-            .blocks
-            .lock()
-            .map_err(|_| "Rust ABI cache block store is poisoned".to_owned())?;
+    fn block(&self, id: u32) -> Result<Arc<Vec<u8>>, RustAbiCacheError> {
+        let mut retained = self.blocks.lock().map_err(|_| RustAbiCacheError::BlockStorePoisoned)?;
         if let Some(position) = retained.iter().position(|(block, _)| *block == id) {
             let entry = retained.remove(position);
             let bytes = Arc::clone(&entry.1);
             retained.insert(0, entry);
             return Ok(bytes);
         }
-        let block = self.directory.get(id as usize).ok_or_else(malformed_cache)?;
-        let stored = self.payload.range(block.offset as usize, block.length as usize)?;
-        let bytes = Arc::new(unpack(&stored, block.raw_length as usize)?);
+        let block = self.directory.get(position(id)?).ok_or_else(malformed_cache)?;
+        let stored = self.payload.range(position(block.offset)?, position(block.length)?)?;
+        let bytes = Arc::new(unpack(&stored, position(block.raw_length)?)?);
         retained.truncate(RETAINED_BLOCKS - 1);
         retained.insert(0, (id, Arc::clone(&bytes)));
         Ok(bytes)
@@ -466,26 +589,27 @@ impl RustAbiCache {
 impl Sections {
     /// Decode the decompressed index, string table and block directory, validating every block range against the
     /// `total` length of a cache whose first block starts at `payload_start`.
-    fn decode(sections: &[Vec<u8>], payload_start: usize, total: usize) -> Result<Self, String> {
+    fn decode(sections: &[Vec<u8>], payload_start: usize, total: usize) -> Result<Self, RustAbiCacheError> {
         let [index, strings, directory] = sections else {
             return Err(malformed_cache());
         };
-        let index: Vec<(String, Location)> = postcard::from_bytes(index).map_err(|error| error.to_string())?;
-        let strings: Vec<String> = postcard::from_bytes(strings)
-            .map_err(|error| format!("Rust ABI cache string table does not decode: {error}"))?;
-        let directory: Vec<Block> = postcard::from_bytes(directory).map_err(|error| error.to_string())?;
+        let index: Vec<(String, Location)> = postcard::from_bytes(index).map_err(RustAbiCacheError::Index)?;
+        let strings: Vec<String> = postcard::from_bytes(strings).map_err(RustAbiCacheError::StringTable)?;
+        let directory: Vec<Block> = postcard::from_bytes(directory).map_err(RustAbiCacheError::Directory)?;
+        let payload_start = widen(payload_start)?;
+        let total = widen(total)?;
         for block in &directory {
-            let end = (payload_start as u64)
+            let end = payload_start
                 .checked_add(block.offset)
                 .and_then(|start| start.checked_add(block.length))
                 .ok_or_else(malformed_cache)?;
             // Record offsets within a block are 32-bit, so no valid block decompresses to more.
-            if end > total as u64 || block.raw_length > u64::from(u32::MAX) {
+            if end > total || block.raw_length > u64::from(u32::MAX) {
                 return Err(malformed_cache());
             }
         }
         for (_, location) in &index {
-            let block = directory.get(location.block as usize).ok_or_else(malformed_cache)?;
+            let block = directory.get(position(location.block)?).ok_or_else(malformed_cache)?;
             if u64::from(location.offset) + u64::from(location.length) > block.raw_length {
                 return Err(malformed_cache());
             }
@@ -500,18 +624,16 @@ impl Sections {
 }
 
 /// Validate the shared header and read the stored and raw length of each section without interpreting any record.
-fn section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], String> {
+fn section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbiCacheError> {
     let version = cache_version(header)?;
     if version != RUST_ABI_CACHE_VERSION {
-        return Err(format!(
-            "Rust ABI cache version {version}; this compiler reads version {RUST_ABI_CACHE_VERSION}"
-        ));
+        return Err(RustAbiCacheError::Version(version));
     }
     encoded_section_lengths(header)
 }
 
 /// Read the three section lengths shared by cache versions 10 and 11 after the caller validates the version.
-fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], String> {
+fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], RustAbiCacheError> {
     let mut lengths = [(0, 0); 3];
     for (section, slot) in lengths.iter_mut().enumerate() {
         *slot = (
@@ -523,7 +645,7 @@ fn encoded_section_lengths(header: &[u8]) -> Result<[(usize, usize); 3], String>
 }
 
 /// Validate a version-10 cache's unchanged index sections and retain only the paths that need candidate extraction.
-fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
+fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, RustAbiCacheError> {
     let lengths = encoded_section_lengths(bytes)?;
     let mut decoded = Vec::with_capacity(lengths.len());
     let mut at = HEADER_LENGTH;
@@ -537,7 +659,7 @@ fn shipped_index_paths(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
 }
 
 /// Read the cache layout version without admitting any section or record from that layout.
-fn cache_version(header: &[u8]) -> Result<u32, String> {
+fn cache_version(header: &[u8]) -> Result<u32, RustAbiCacheError> {
     Ok(u32::from_le_bytes(
         header
             .get(0..4)
@@ -548,7 +670,7 @@ fn cache_version(header: &[u8]) -> Result<u32, String> {
 }
 
 /// One little-endian length of the header, starting at `at`.
-fn header_length(header: &[u8], at: usize) -> Result<usize, String> {
+fn header_length(header: &[u8], at: usize) -> Result<usize, RustAbiCacheError> {
     let length = u64::from_le_bytes(
         header
             .get(at..at + 8)
@@ -560,15 +682,15 @@ fn header_length(header: &[u8], at: usize) -> Result<usize, String> {
 }
 
 /// Compress one section or block.
-fn pack(raw: &[u8]) -> Result<Vec<u8>, String> {
+fn pack(raw: &[u8]) -> Result<Vec<u8>, RustAbiCacheError> {
     snap::raw::Encoder::new()
         .compress_vec(raw)
-        .map_err(|error| format!("cannot compress a Rust ABI cache block: {error}"))
+        .map_err(RustAbiCacheError::Compress)
 }
 
 /// Decompress one stored section or block, refusing any whose decompressed length differs from the declared one
 /// before allocating for it.
-fn unpack(stored: &[u8], raw_length: usize) -> Result<Vec<u8>, String> {
+fn unpack(stored: &[u8], raw_length: usize) -> Result<Vec<u8>, RustAbiCacheError> {
     if snap::raw::decompress_len(stored).map_err(|_| malformed_cache())? != raw_length {
         return Err(malformed_cache());
     }
@@ -578,8 +700,8 @@ fn unpack(stored: &[u8], raw_length: usize) -> Result<Vec<u8>, String> {
 }
 
 /// Preserve the cache decoder's named malformed-input refusal across both storage forms.
-fn malformed_cache() -> String {
-    "malformed Rust ABI cache".to_owned()
+fn malformed_cache() -> RustAbiCacheError {
+    RustAbiCacheError::Malformed
 }
 
 /// Owned encoded bytes or a generation-checked file, with one authority for range reads.
@@ -597,7 +719,7 @@ enum Payload {
 
 impl Payload {
     /// Read one admitted range; a changed file, a short read or an unavailable lock is an error, not a missing item.
-    fn range(&self, offset: usize, length: usize) -> Result<Vec<u8>, String> {
+    fn range(&self, offset: usize, length: usize) -> Result<Vec<u8>, RustAbiCacheError> {
         match self {
             Self::Bytes(bytes) => offset
                 .checked_add(length)
@@ -605,16 +727,19 @@ impl Payload {
                 .map(<[u8]>::to_vec)
                 .ok_or_else(malformed_cache),
             Self::File { path, file, stamp } => {
-                let mut file = file
-                    .lock()
-                    .map_err(|_| "Rust ABI cache handle is poisoned".to_owned())?;
+                let mut file = file.lock().map_err(|_| RustAbiCacheError::HandlePoisoned)?;
                 Self::require_stamp(&file, stamp, path)?;
                 let start = u64::try_from(offset).map_err(|_| malformed_cache())?;
                 file.seek(SeekFrom::Start(start))
-                    .map_err(|error| format!("cannot seek ABI cache {}: {error}", path.display()))?;
+                    .map_err(|source| RustAbiCacheError::Seek {
+                        path: path.clone(),
+                        source,
+                    })?;
                 let mut bytes = vec![0; length];
-                file.read_exact(&mut bytes)
-                    .map_err(|error| format!("cannot read ABI cache {}: {error}", path.display()))?;
+                file.read_exact(&mut bytes).map_err(|source| RustAbiCacheError::Read {
+                    path: path.clone(),
+                    source,
+                })?;
                 Self::require_stamp(&file, stamp, path)?;
                 Ok(bytes)
             }
@@ -622,14 +747,15 @@ impl Payload {
     }
 
     /// Refuse a read from a cache file that changed since its sections were read.
-    fn require_stamp(file: &File, stamp: &FileStamp, path: &Path) -> Result<(), String> {
-        if FileStamp::observe(file).map_err(|error| format!("cannot inspect ABI cache {}: {error}", path.display()))?
-            != *stamp
+    fn require_stamp(file: &File, stamp: &FileStamp, path: &Path) -> Result<(), RustAbiCacheError> {
+        if FileStamp::observe(file).map_err(|source| RustAbiCacheError::Inspect {
+            path: path.to_path_buf(),
+            source,
+        })? != *stamp
         {
-            return Err(format!(
-                "cannot read ABI cache {}: file changed while reading a record",
-                path.display()
-            ));
+            return Err(RustAbiCacheError::ChangedRecord {
+                path: path.to_path_buf(),
+            });
         }
         Ok(())
     }
@@ -667,7 +793,7 @@ mod tests {
         RustModuleChildKind, RustModuleInfo, RustTypeInfo, RustVisibility,
     };
 
-    use super::{RUST_ABI_CACHE_VERSION, RustAbiCache, ShippedRustAbiCache, encode_rust_abi_cache};
+    use super::{RUST_ABI_CACHE_VERSION, RustAbiCache, RustAbiCacheError, ShippedRustAbiCache, encode_rust_abi_cache};
 
     /// A module item whose children repeat the same names, as crate facts do.
     fn module(path: &str, children: usize) -> RustItemMetadata {
@@ -789,9 +915,15 @@ mod tests {
             name: "a_file_backed_cache_reads_records_on_demand",
             check: |items| {
                 let directory = std::env::temp_dir().join(format!("incan-abi-cache-test-{}", std::process::id()));
-                std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+                std::fs::create_dir_all(&directory).map_err(|error| {
+                    format!(
+                        "cannot create test ABI cache directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
                 let path = directory.join("demo.rustabi");
-                std::fs::write(&path, encode_rust_abi_cache(&items)?).map_err(|error| error.to_string())?;
+                std::fs::write(&path, encode_rust_abi_cache(&items)?)
+                    .map_err(|error| format!("cannot write test ABI cache {}: {error}", path.display()))?;
                 let cache = RustAbiCache::open(&path)?;
                 for probe in ["demo::module_0000", "demo::module_2999", "demo::module_0001"] {
                     assert_eq!(cache.get(probe)?, items.get(probe).cloned());
@@ -802,11 +934,17 @@ mod tests {
                 let changed = changed_cache
                     .get("demo::module_0000")
                     .err()
-                    .ok_or_else(|| "a changed file-backed cache was accepted".to_owned())?;
+                    .ok_or_else(|| "a changed file-backed cache was accepted".to_owned())?
+                    .to_string();
                 if !changed.contains("read") || !changed.contains(&path.display().to_string()) {
                     return Err(format!("changed ABI cache error lacks operation or path: {changed}"));
                 }
-                std::fs::remove_dir_all(&directory).map_err(|error| error.to_string())?;
+                std::fs::remove_dir_all(&directory).map_err(|error| {
+                    format!(
+                        "cannot remove test ABI cache directory {}: {error}",
+                        directory.display()
+                    )
+                })?;
                 Ok(())
             },
         },
@@ -830,7 +968,10 @@ mod tests {
                     Ok(_) => return Err("a newer layout was accepted".to_owned()),
                     Err(error) => error,
                 };
-                assert!(error.contains("version"), "{error}");
+                assert!(
+                    matches!(error, RustAbiCacheError::Version(version) if version == RUST_ABI_CACHE_VERSION + 1),
+                    "{error}"
+                );
                 Ok(())
             },
         },

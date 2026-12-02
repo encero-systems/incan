@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::error::CliError;
 use crate::session::CompilationSession;
 use incan_frontend::ast::{
     BinaryOp, CallArg, Declaration, DecoratorArg, DecoratorArgValue, Expr, ListEntry, Literal, Program, Spanned,
@@ -21,10 +22,12 @@ fn is_named_test_file(path: &Path) -> bool {
 
 /// Parse one source file for collection-time discovery using the same dependency-provided vocabulary surfaces that
 /// ordinary source compilation receives.
-fn parse_collection_program(path: &Path, source: &str, session: &CompilationSession) -> Result<Program, String> {
-    session
-        .parse_source(path, source, false)
-        .map_err(|e| format!("Parser error: {:?}", e))
+fn parse_collection_program(
+    path: &Path,
+    source: &str,
+    session: &CompilationSession,
+) -> Result<Program, DiscoveryError> {
+    session.parse_source(path, source, false).map_err(DiscoveryError::Parse)
 }
 
 /// Return whether declarations use any decorator supplied by `std.testing`.
@@ -43,6 +46,35 @@ fn declarations_use_testing_markers(
 }
 
 const BUILTIN_FIXTURES: &[&str] = &["tmp_path", "tmp_workdir", "env"];
+
+/// Why a source file's tests and fixtures cannot be discovered.
+#[derive(Debug, thiserror::Error)]
+pub enum DiscoveryError {
+    /// The file cannot be read.
+    #[error("Failed to read file: {0}")]
+    Read(std::io::Error),
+    /// The file does not parse with the unit's vocabulary.
+    #[error("Parser error: {0:?}")]
+    Parse(Vec<incan_frontend::diagnostics::CompileError>),
+    /// A test file declares `module tests:`, which RFC 018 reserves for inline tests in production sources.
+    #[error(
+        "RFC 018 test files must not contain `module tests:`; put inline tests in production source files or use top-level test functions in test files"
+    )]
+    TestModuleInTestFile,
+    /// The file uses `std.testing` markers, but the unit cannot load their semantics.
+    #[error("Failed to load std.testing marker semantics: {}", .0.message)]
+    MarkerSemantics(CliError),
+    /// A fixture, a test or one of its markers breaks a collection rule; the text names the declaration and the rule.
+    #[error("{0}")]
+    Invalid(String),
+}
+
+impl From<DiscoveryError> for String {
+    /// Render a discovery failure as the message a String-reporting test stage carries.
+    fn from(error: DiscoveryError) -> Self {
+        error.to_string()
+    }
+}
 
 /// Collection-time inputs available to conditional test markers.
 #[derive(Debug, Clone)]
@@ -76,8 +108,8 @@ pub fn discover_tests_and_fixtures_with_context(
     inherited_known_markers: &[String],
     eval_context: &CollectionEvalContext,
     compilation_session: &CompilationSession,
-) -> Result<DiscoveryResult, String> {
-    let source = fs::read_to_string(file_path).map_err(|e| format!("Failed to read file: {}", e))?;
+) -> Result<DiscoveryResult, DiscoveryError> {
+    let source = fs::read_to_string(file_path).map_err(DiscoveryError::Read)?;
     let ast = parse_collection_program(file_path, &source, compilation_session)?;
 
     let is_named_test_file = is_named_test_file(file_path);
@@ -87,7 +119,7 @@ pub fn discover_tests_and_fixtures_with_context(
         _ => None,
     });
     if is_named_test_file && test_module.is_some() {
-        return Err("RFC 018 test files must not contain `module tests:`; put inline tests in production source files or use top-level test functions in test files".to_string());
+        return Err(DiscoveryError::TestModuleInTestFile);
     }
 
     let declarations = if is_named_test_file || is_conftest_file {
@@ -105,7 +137,7 @@ pub fn discover_tests_and_fixtures_with_context(
     let semantics = if declarations_use_testing_markers(declarations, &import_aliases) {
         compilation_session
             .require_testing_marker_semantics()
-            .map_err(|error| format!("Failed to load std.testing marker semantics: {}", error.message))?
+            .map_err(DiscoveryError::MarkerSemantics)?
     } else {
         TestingMarkerSemantics::default()
     };
@@ -122,8 +154,10 @@ pub fn discover_tests_and_fixtures_with_context(
             if has_fixture_decorator(&func.decorators, &import_aliases, &semantics) {
                 let (scope, autouse) = extract_fixture_args(&func.decorators, &import_aliases, &semantics);
                 let dependencies = extract_fixture_dependencies(&func.params, &fixture_names);
-                validate_fixture_parameters(&func.name, &func.params, &dependencies)?;
-                let has_teardown = validate_yield_fixture(&func.name, &func.body, scope)?;
+                validate_fixture_parameters(&func.name, &func.params, &dependencies)
+                    .map_err(DiscoveryError::Invalid)?;
+                let has_teardown =
+                    validate_yield_fixture(&func.name, &func.body, scope).map_err(DiscoveryError::Invalid)?;
 
                 fixtures.push(FixtureInfo {
                     name: func.name.clone(),
@@ -138,12 +172,10 @@ pub fn discover_tests_and_fixtures_with_context(
                 || has_test_decorator(&func.decorators, &import_aliases, &semantics)
             {
                 let mut markers: Vec<TestMarker> = default_marks.iter().cloned().map(TestMarker::Mark).collect();
-                markers.extend(extract_test_markers(
-                    &func.decorators,
-                    &import_aliases,
-                    &semantics,
-                    eval_context,
-                )?);
+                markers.extend(
+                    extract_test_markers(&func.decorators, &import_aliases, &semantics, eval_context)
+                        .map_err(DiscoveryError::Invalid)?,
+                );
                 let timeout = markers.iter().rev().find_map(|marker| {
                     if let TestMarker::Timeout(duration) = marker {
                         Some(*duration)
@@ -152,7 +184,8 @@ pub fn discover_tests_and_fixtures_with_context(
                     }
                 });
                 let required_fixtures = extract_fixture_dependencies(&func.params, &fixture_names);
-                validate_test_parameters(&func.name, &func.params, &required_fixtures, &markers)?;
+                validate_test_parameters(&func.name, &func.params, &required_fixtures, &markers)
+                    .map_err(DiscoveryError::Invalid)?;
 
                 tests.push(TestInfo {
                     file_path: file_path.to_path_buf(),

@@ -77,6 +77,19 @@ impl<T> TypeToken<T> {
     }
 }
 
+/// Implement [`HasTypeClassName`] for a primitive type under its Incan source spelling.
+///
+/// `impl_primitive_type_class_name!(i64 => "int")` expands to:
+///
+/// ```ignore
+/// impl HasTypeClassName for i64 {
+///     fn __class_name__() -> &'static str {
+///         "int"
+///     }
+/// }
+/// ```
+///
+/// A blanket impl cannot replace it, because each primitive maps to its own spelling.
 macro_rules! impl_primitive_type_class_name {
     ($ty:ty => $name:literal) => {
         impl HasTypeClassName for $ty {

@@ -42,6 +42,7 @@ impl Origin {
         if self.identity.is_empty() {
             self.identity = match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(epoch) => format!("{}-{}", std::process::id(), epoch.as_nanos()),
+                // A wall clock before the epoch still leaves the uptime, which tells this process's runs apart.
                 Err(_) => format!("{}-{started}", std::process::id()),
             };
         }
@@ -221,15 +222,15 @@ mod tests {
     }
 
     #[test]
-    fn an_attempt_and_its_result_share_one_span_on_the_producer_channel() {
+    fn an_attempt_and_its_result_share_one_span_on_the_producer_channel() -> Result<(), Box<dyn std::error::Error>> {
         let directory = std::env::temp_dir().join(format!("incan-producer-trace-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&directory);
-        std::fs::create_dir_all(&directory).expect("trace directory");
+        std::fs::create_dir_all(&directory)?;
         let attempt = ProducerAttempt::entered(&directory, "compiler", "plan-function", "pub::app::main", "body:main");
-        let span = attempt.as_ref().map(|started| started.span).expect("a clock");
+        let span = attempt.as_ref().map(|started| started.span).ok_or("a clock")?;
         finish_producer(attempt, "produced");
         let channel = directory.join(format!("engine-producers-{}.jsonl", std::process::id()));
-        let text = std::fs::read_to_string(&channel).expect("producer channel");
+        let text = std::fs::read_to_string(&channel)?;
         let lines: Vec<&str> = text.lines().collect();
         assert_eq!(lines.len(), 2);
         let process = std::process::id();
@@ -261,6 +262,7 @@ mod tests {
             );
         }
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     #[test]

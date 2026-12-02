@@ -1,6 +1,6 @@
 //! Checked executable Body IR uses the same explicit typed projection as declaration rows.
 
-use super::{Cell, NamespaceCell, Project, read_fields};
+use super::{Cell, CheckedNamespaceError, NamespaceCell, Project, read_fields};
 use incan_lang::errors::ErrorKind;
 use incan_lang::lang::builtins::{BuiltinFnId, BuiltinMethodId};
 use incan_lang::lang::surface::methods::bytes_methods::BytesMethodId;
@@ -43,6 +43,24 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::record_identity::RecordPackageIdentity;
 use incan_semantics_core::{AbiV0RuntimeRequirement, CompilerNodeKind};
 
+/// Implement [`Project`] for a model that persists only some of its fields: the listed fields travel under their
+/// member identities, and the `default [...]` fields are not written and restored as `Default::default()`.
+///
+/// `model_with_omissions!(Frame { name: 0x1 } default [cache])` expands to:
+///
+/// ```ignore
+/// impl Project for Frame {
+///     fn project(&self) -> Cell {
+///         let Self { name, cache: _ } = self;
+///         Cell::Record(vec![(0x1, name.project())])
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected checked executable Frame".into()) };
+///         let [name] = read_fields(fields, [0x1])?;
+///         Ok(Self { name: Project::restore(name)?, cache: Default::default() })
+///     }
+/// }
+/// ```
 macro_rules! model_with_omissions {
     ($ty:ty { $($field:ident : $id:literal),* $(,)? } default [$($omitted:ident),+]) => {
         impl Project for $ty {
@@ -64,6 +82,23 @@ macro_rules! model_with_omissions {
     };
 }
 
+/// Implement [`Project`] for a one-field tuple wrapper as a record of that field under one member identity, keeping
+/// the wrapper distinct from its field's own storage type.
+///
+/// `tuple_record!(Handle, 0x1)` expands to:
+///
+/// ```ignore
+/// impl Project for Handle {
+///     fn project(&self) -> Cell { Cell::Record(vec![(0x1, self.0.project())]) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected checked executable Handle".into()) };
+///         let [inner] = read_fields(fields, [0x1])?;
+///         Ok(Self(Project::restore(inner)?))
+///     }
+/// }
+/// ```
+///
+/// Same shape as `tuple_model!` in the declarations codec; only the refusal text differs.
 macro_rules! tuple_record {
     ($ty:ident, $id:literal) => {
         impl Project for $ty {
@@ -111,8 +146,8 @@ pub fn executable_body_value(body: &Body) -> NamespaceCell {
 }
 
 /// Restore one admitted executable body before binding its selected physical provenance.
-pub fn restore_executable_body_value(value: NamespaceCell) -> Result<Body, String> {
-    Body::restore(value)
+pub fn restore_executable_body_value(value: NamespaceCell) -> Result<Body, CheckedNamespaceError> {
+    Body::restore(value).map_err(CheckedNamespaceError::Restore)
 }
 
 /// Project the completed module's executable fields under the graph Body IR contract.
@@ -121,12 +156,11 @@ pub fn executable_module_value(module: &BodyIrModule) -> NamespaceCell {
 }
 
 /// Restore an admitted checked module with fresh defaults for invocation-only state.
-pub fn restore_executable_module_value(value: NamespaceCell) -> Result<BodyIrModule, String> {
-    let module = BodyIrModule::restore(value)?;
+pub fn restore_executable_module_value(value: NamespaceCell) -> Result<BodyIrModule, CheckedNamespaceError> {
+    let module = BodyIrModule::restore(value).map_err(CheckedNamespaceError::Restore)?;
     for nominal in &module.nominal_declarations {
         for adoption in &nominal.trait_adoptions {
-            incan_semantics_core::executable_representation::validate_required_trait_fields(nominal, &adoption.fields)
-                .map_err(|error| error.to_string())?;
+            incan_semantics_core::executable_representation::validate_required_trait_fields(nominal, &adoption.fields)?;
         }
     }
     Ok(module)
@@ -185,7 +219,9 @@ pub(crate) fn verify_executable_codec(mut expected: BodyIrModule) -> Result<(), 
     let rejected = internal_models::encode_executable_module(&to_atom(executable_module_value(&invalid)))?;
     let decoded = to_cell(internal_models::decode_executable_module(&rejected)?)?;
     assert_eq!(
-        restore_executable_module_value(decoded).map(|_| ()),
+        restore_executable_module_value(decoded)
+            .map(|_| ())
+            .map_err(String::from),
         Err(
             "executable representation could not be decoded: required-field witness differs from the checked layout"
                 .into()

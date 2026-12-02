@@ -135,7 +135,7 @@ fn json_string_literal(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{PATTERN_LOOKBACK_BYTES, fs, replace_named_pattern_match, sync_vscode_grammar, workspace_root};
 
     #[test]
     /// Keep the checked-in keyword buckets in exact agreement with their registry source.

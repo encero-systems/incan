@@ -61,7 +61,7 @@ fn completions_keep_the_standard_number_outcomes() {
 /// Pins that record messages, compile requests, readiness documents and snapshot descriptors each refuse an integer
 /// above int with the standard `ValueError` text.
 #[test]
-fn records_requests_readiness_and_descriptors_refuse_integers_beyond_int() {
+fn records_requests_readiness_and_descriptors_refuse_integers_beyond_int() -> Result<(), String> {
     let need =
         format!("{{\"earlier_rank\":9223372036854775808,\"keys_root\":\"k\",\"kind\":\"need_prerequisite\",{RECORD}}}");
     assert_eq!(
@@ -80,7 +80,7 @@ fn records_requests_readiness_and_descriptors_refuse_integers_beyond_int() {
                    \"n\":9223372036854775808,\"schema\":\"incan.compiler-worker/1\",\"stderr\":\"/e\",\"stdout\":\"/o\"}";
     match admit(request.as_bytes(), GEN) {
         Admission::Refused(reason) => assert_eq!(reason, too_large("9223372036854775808")),
-        _ => panic!("a request with an integer beyond int was not refused"),
+        _ => return Err("a request with an integer beyond int was not refused".to_string()),
     }
     let ready = "{\"generation\":\"0123abcd\",\"pid\":9223372036854775808,\"schema\":\"incan.compiler-worker/1\",\
                  \"status\":\"ready\"}";
@@ -95,4 +95,5 @@ fn records_requests_readiness_and_descriptors_refuse_integers_beyond_int() {
         read_snapshot_record(descriptor.as_bytes(), &digest(descriptor.as_bytes())).err(),
         Some(too_large("9223372036854775808"))
     );
+    Ok(())
 }

@@ -25,9 +25,8 @@ pub def map[T, E, U](result: Result[T, E], f: Callable[T, U]) -> Result[U, E]:
     Returns:
         `Ok(f(value))` when `result` is `Ok(value)`, otherwise the original `Err(E)`.
     """
-    match result:
-        Ok(value) => return Ok(f(value))
-        Err(error) => return Err(error)
+    value = result?
+    return Ok(f(value))
 
 
 pub def map_err[T, E, F](result: Result[T, E], f: Callable[E, F]) -> Result[T, F]:
@@ -57,9 +56,8 @@ pub def and_then[T, E, U](result: Result[T, E], f: Callable[T, Result[U, E]]) ->
     Returns:
         The `Result[U, E]` returned by `f` when `result` is `Ok(value)`, otherwise the original `Err(E)`.
     """
-    match result:
-        Ok(value) => return f(value)
-        Err(error) => return Err(error)
+    value = result?
+    return f(value)
 
 
 pub def or_else[T, E, F](result: Result[T, E], f: Callable[E, Result[T, F]]) -> Result[T, F]:
@@ -89,11 +87,9 @@ pub def inspect[T, E](result: Result[T, E], f: Callable[T, None]) -> Result[T, E
     Returns:
         The original `Result[T, E]` after calling `f` for the `Ok(T)` branch.
     """
-    match result:
-        Ok(value) =>
-            f(value)
-            return Ok(value)
-        Err(error) => return Err(error)
+    value = result?
+    f(value)
+    return Ok(value)
 
 
 pub def inspect_err[T, E](result: Result[T, E], f: Callable[E, None]) -> Result[T, E]:

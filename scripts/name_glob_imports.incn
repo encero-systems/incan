@@ -1,0 +1,187 @@
+"""
+Replace every wildcard `use …::*;` in the repository's Rust with the names the compiler resolves through it (RS4).
+
+Run it from the repository root of a clean checkout, with the environment of an installed toolchain whose `incan` is
+first on `PATH` (or named by `INCAN`):
+
+    incan run --profile release scripts/name_glob_imports.incn -- [LOAF ...]
+
+Each LOAF is a Loaf directory such as `loaves/compiler/incan_frontend`. With none, every Loaf with an RS4 hit is
+rewritten, each after the Loaves it depends on. The names come from the compiler, never from reading the sources:
+clippy's glob lints for what a library compiles, `unreachable_pub` for what a `pub use x::*` exported, and rustc's
+errors for what tests, binaries and integration tests need (see `glob_import_rewrite.incn`). The rewrite is
+deterministic: the same tree and toolchain give the same result, so the tool can run again on an integrated tree, and
+a tree without hits is left alone. A run that stops leaves the Loaf it was rewriting half done; restore that Loaf with
+`git checkout` before running again. Afterwards run rustfmt on the files it lists, which splits each rewritten line:
+
+    rustfmt +nightly --edition 2024 --config skip_children=true FILE ...
+"""
+
+from rust::std::env import args, var
+from rust::std::process import exit
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from std.toml import TomlValue
+from check_support import compile_pattern, filesystem_error, git, read, repository_root, write_stderr
+from glob_import_holds import Holds
+from glob_import_modules import joined, parent_directory
+from glob_import_rewrite import manifest_error, optional_value, rewrite_loaf
+
+const USAGE: str = "usage: incan run scripts/name_glob_imports.incn -- [LOAF ...]"
+# The RS4 search of `.agents/anti-patterns.md`, without its fixture exclusion.
+const HIT: str = "^\\s*(pub(\\([^)]*\\))? )?use [^;]*::\\*;"
+const FIXTURES: str = "/fixtures/"
+# Clippy reads this configuration from `CLIPPY_CONF_DIR`; it lints test-module and prelude globs too.
+const CLIPPY_CONFIGURATION: str = "warn-on-all-wildcard-imports = true\n"
+const DEPENDENCY_TABLES: FrozenList[str] = ["dependencies", "envs.test.dependencies"]
+
+
+def main() -> None:
+    """Rewrite the selected Loaves and exit 0, or report why the rewrite stopped and exit 2."""
+    match run():
+        Ok(_) => exit(0)
+        Err(message) =>
+            write_stderr(f"name_glob_imports: {message}\n")
+            exit(2)
+
+
+def run() -> Result[None, str]:
+    """
+    Rewrite the glob imports of the selected Loaves, dependencies first.
+
+    1. Find every RS4 hit outside fixtures and the Loaf that owns each file.
+    2. Select the named Loaves, or all Loaves with hits, ordered by their path dependencies.
+    3. Rewrite each Loaf in turn and list the files written.
+    """
+    arguments: list[str] = [argument for argument in args()][1:]
+    for argument in arguments:
+        if argument.startswith("-"):
+            return Err(USAGE)
+    # 1. The hits, by Loaf.
+    root = repository_root()?
+    owned = hit_files(root)?
+    # 2. The Loaves to rewrite.
+    mut selected: list[str] = [loaf for loaf in owned.keys()]
+    if len(arguments) > 0:
+        selected = [without_slash(argument) for argument in arguments]
+        for loaf in selected:
+            if loaf not in owned:
+                return Err(f"{loaf} is not a Loaf with an RS4 hit")
+    ordered = dependency_order(root, selected)?
+    # 3. One Loaf at a time, with clippy's configuration shared.
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    configuration = temporary.path()
+    clippy = configuration.joinpath("clippy.toml")
+    clippy.write_text(CLIPPY_CONFIGURATION, "utf-8", "strict", None).map_err(filesystem_error)?
+    incan: str = var("INCAN").unwrap_or("incan")
+    mut written: list[str] = []
+    mut holds = Holds()
+    for loaf in ordered:
+        holds = rewrite_loaf(root, loaf, owned[loaf], incan, configuration.0, holds)?
+        written.extend([joined(loaf, file) for file in owned[loaf]])
+    println(f"name_glob_imports: rewrote {len(written)} files in {len(ordered)} Loaves")
+    for file in written:
+        println(file)
+    return Ok(None)
+
+
+def hit_files(root: Path) -> Result[Dict[str, list[str]], str]:
+    """Every tracked Rust file outside fixtures with an RS4 hit, as Loaf-relative paths keyed by the owning Loaf."""
+    hit = compile_pattern(HIT)?
+    mut owned: Dict[str, list[str]] = {}
+    for file in git(root, ["ls-files", "--", "*.rs"])?.split("\n"):
+        if file == "" or FIXTURES in f"/{file}":
+            continue
+        text = read(root.joinpath(file))?
+        if len([line for line in text.split("\n") if hit.is_match(line)]) == 0:
+            continue
+        loaf = owning_loaf(root, file)?
+        mut files = owned.get(loaf, [])
+        files.append(file[len(loaf) + 1 :])
+        owned[loaf] = files
+    return Ok(owned)
+
+
+def owning_loaf(root: Path, file: str) -> Result[str, str]:
+    """The nearest directory above a file that holds a `loaf.toml`."""
+    mut directory = parent_directory(file)
+    while directory != "":
+        if root.joinpath(directory).joinpath("loaf.toml").is_file():
+            return Ok(directory)
+        directory = parent_directory(directory)
+    return Err(f"{file} has an RS4 hit outside any Loaf")
+
+
+class DependencyOrder:
+    """A depth-first walk of path dependencies that lists the selected Loaves after the Loaves they reach."""
+
+    root: Path
+    selected: list[str]
+    visited: list[str] = []
+    ordered: list[str] = []
+
+    @staticmethod
+    pub def over(root: Path, selected: list[str]) -> DependencyOrder:
+        """A walk that has visited nothing yet."""
+        return DependencyOrder(root=root, selected=selected)
+
+    def visit(mut self, loaf: str) -> Result[None, str]:
+        """Append a Loaf after its path dependencies, depth first, when it is one of the selected Loaves."""
+        if loaf in self.visited:
+            return Ok(None)
+        self.visited.append(loaf)
+        for dependency in path_dependencies(self.root, loaf)?:
+            self.visit(dependency)?
+        if loaf in self.selected:
+            self.ordered.append(loaf)
+        return Ok(None)
+
+    pub def walked(mut self) -> Result[list[str], str]:
+        """Every selected Loaf, walked in sorted order, each after the selected Loaves it depends on."""
+        for loaf in sorted(self.selected):
+            self.visit(loaf)?
+        return Ok(self.ordered)
+
+
+def dependency_order(root: Path, selected: list[str]) -> Result[list[str], str]:
+    """The selected Loaves, each after every selected Loaf it reaches through path dependencies, otherwise sorted."""
+    mut order = DependencyOrder.over(root, selected)
+    return order.walked()
+
+
+def path_dependencies(root: Path, loaf: str) -> Result[list[str], str]:
+    """The repository-relative Loaves a Loaf's manifest names by `path`, in its ordinary and test dependencies."""
+    manifest_path = root.joinpath(loaf).joinpath("loaf.toml")
+    if not manifest_path.is_file():
+        return Ok([])
+    manifest = TomlValue.parse(read(manifest_path)?).map_err((error) => f"{manifest_path.0}: {error.message()}")?
+    mut found: list[str] = []
+    for table in DEPENDENCY_TABLES:
+        match optional_value(manifest, table)?:
+            Some(value) =>
+                entries = value.as_table().map_err((error) => f"{manifest_path.0}: {error.message()}")?
+                for name in sorted([key for key in entries.keys()]):
+                    match entries[name].get_optional[str]("path").map_err(manifest_error)?:
+                        Some(path) => found.append(normalized(joined(loaf, path)))
+                        None => pass
+            None => pass
+    return Ok(found)
+
+
+def normalized(path: str) -> str:
+    """A relative path with its `.` and `..` segments folded away."""
+    mut parts: list[str] = []
+    for part in path.split("/"):
+        if part == "..":
+            if len(parts) > 0:
+                _ = parts.pop()
+        elif part != "." and part != "":
+            parts.append(part)
+    return "/".join(parts)
+
+
+def without_slash(path: str) -> str:
+    """A Loaf path as given on the command line, without a trailing `/`."""
+    if path.endswith("/"):
+        return path[: len(path) - 1]
+    return path

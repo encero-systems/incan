@@ -14,9 +14,11 @@ from compiler_prepared_records import PreparedBodyRecordSource, prepared_product
 from compiler_projection_cache import project_dependency_module
 from compiler_source_projection import SourceProjection, SourceProjectionRecord, owner_source_key, project_source
 from unit import UnitDescription
+from pub::incan_platform.error_text import io_result, store_result
 
 
 def bind_members(mut prepared: Transaction, mut source: PreparedBodyRecordSource, key: RecordKey, page: bytes) -> Result[None, str]:
+    """Stage a membership page once and reject different bytes for the same key."""
     encoded = encode_record_key(key)?
     if source.holds(encoded):
         if not source.matches(encoded, page):
@@ -28,6 +30,7 @@ def bind_members(mut prepared: Transaction, mut source: PreparedBodyRecordSource
 
 
 def receiver_source(projection: Borrowed[SourceProjection], receiver: str) -> Result[SourceProjectionRecord, str]:
+    """Find the receiver's owning declaration among the selected module's type facets."""
     for owner in projection.owners:
         if owner.key.facet in ["model:" + receiver, "class:" + receiver, "enum:" + receiver, "newtype:" + receiver, "trait:" + receiver]:
             return Ok(owner)
@@ -39,6 +42,11 @@ pub def method_inputs(
     methods: Borrowed[MethodReads], local: RecordKey, value: bytes, mut projections: Dict[str, SourceProjection],
     unit: UnitDescription,
 ) -> Result[list[RecordRequest], str]:
+    """
+    Stage receiver and overload records and return the requests that select both.
+
+    For restored lookups, reuse the selected membership only if the caller and receiver still match.
+    """
     mut reads: list[RecordRequest] = []
     if local.identity in methods.groups:
         for lookup in methods.groups[local.identity]:
@@ -70,11 +78,11 @@ pub def method_inputs(
                 if key.origin != local.origin or request != method_member_request(key):
                     return Err("restored method lookup scope differs")
                 if key.identity not in projections:
-                    root = Path(unit.project_root).resolve().map_err((error) => error.message())?
-                    path = root.joinpath(key.identity).resolve().map_err((error) => error.message())?
+                    root = io_result(Path(unit.project_root).resolve())?
+                    path = io_result(root.joinpath(key.identity).resolve())?
                     if path.0 != root.0 + "/" + key.identity or not path.is_file():
                         return Err("restored method receiver is outside the current project")
-                    text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+                    text = io_result(path.read_text("utf-8", "strict"))?
                     projections[key.identity] = project_source(local.origin, key.identity, text, unit.declared_features, Some(unit.active_features))?
                 guard = owner_source_key(key.origin, key.identity, key.context)
                 guarded = prepared_product_request(guard)
@@ -92,7 +100,7 @@ pub def method_inputs(
                                         verified = true
                 if not verified:
                     return Err("restored method receiver source changed")
-                page = match get(prior, encode_record_key(key)?).map_err((error) => error.message())?:
+                page = match store_result(get(prior, encode_record_key(key)?))?:
                     Some(bytes_value) => bytes_value
                     None => return Err("restored method membership is unavailable")
                 bind_members(prepared, source, key, page)?

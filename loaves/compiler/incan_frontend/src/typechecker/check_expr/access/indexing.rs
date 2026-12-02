@@ -1,6 +1,11 @@
 //! Tuple, type, JSON and collection indexing and slicing.
 
-use super::*;
+use super::{
+    CallArg, CollectionTypeId, ConstructorId, Expr, IdentKind, IntLiteral, Literal, ResolvedOperatorKind, ResolvedType,
+    SLICE_HOOK, SliceExpr, Span, Spanned, Type, TypeChecker, TypeInfo, UnaryOp, collection_name, collection_type_id,
+    constructors, errors, is_frozen_bytes, is_frozen_str, is_intlike_for_index, is_str_like, numerics, option_ty,
+    resolve_type, stdlib,
+};
 
 impl TypeChecker {
     /// Return the constant a tuple index spells: an integer literal, a negated one, which counts from the end, or
@@ -22,16 +27,18 @@ impl TypeChecker {
 
     /// Normalize a tuple index (supports negative indices) and emit bounds errors.
     pub(super) fn resolve_tuple_index(&mut self, raw_idx: i64, len: usize, span: Span) -> Option<usize> {
-        let len_i = len as i64;
-        let mut idx = raw_idx;
-        if idx < 0 {
-            idx += len_i;
-        }
-        if idx < 0 || idx >= len_i {
+        let position = if raw_idx < 0 {
+            // A negative index counts back from the end, so `-1` names the last element.
+            usize::try_from(raw_idx.unsigned_abs())
+                .ok()
+                .and_then(|back| len.checked_sub(back))
+        } else {
+            usize::try_from(raw_idx).ok().filter(|&position| position < len)
+        };
+        if position.is_none() {
             self.errors.push(errors::tuple_index_out_of_bounds(raw_idx, len, span));
-            return None;
         }
-        Some(idx as usize)
+        position
     }
 
     /// Recognize `TypeName[T]` receiver expressions used for type-owned calls.

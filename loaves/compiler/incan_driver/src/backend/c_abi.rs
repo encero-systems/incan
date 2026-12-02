@@ -74,7 +74,8 @@ impl CAbiTarget {
     }
 
     /// The Clang ABI target of one declared `[[interop.c.targets]]` entry, as 0.5's `--interop-target` verified it.
-    pub fn declared(target: &UnitCAbiTarget) -> Result<Self, String> {
+    /// An unsupported target is a verifier failure that belongs to no binding.
+    pub fn declared(target: &UnitCAbiTarget) -> Result<Self, CAbiVerificationError> {
         match (
             target.target.as_str(),
             target.api_level,
@@ -91,10 +92,10 @@ impl CAbiTarget {
                 deployment_target: deployment_target.to_string(),
                 simulator: true,
             }),
-            _ => Err(format!(
+            _ => Err(CAbiVerificationError::toolchain(format!(
                 "interop target `{}` is not supported by checked C ABI verification; declare one of `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `aarch64-linux-android` with Android platform facts, or `aarch64-apple-ios`/`aarch64-apple-ios-sim` with iOS platform facts",
                 target.target
-            )),
+            ))),
         }
     }
 
@@ -147,7 +148,7 @@ impl CAbiVerificationPlan {
 
     /// Verification against one declared interop target: its ABI, its definitions and its toolchain and SDK
     /// capability requirements, which the selected compiler and SDK must meet.
-    pub fn declared(target: &UnitCAbiTarget) -> Result<Self, String> {
+    pub fn declared(target: &UnitCAbiTarget) -> Result<Self, CAbiVerificationError> {
         Ok(Self {
             target: CAbiTarget::declared(target)?,
             definitions: target.definitions.clone(),

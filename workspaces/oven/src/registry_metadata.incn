@@ -13,6 +13,10 @@ from toolchain import load_toolchain, rust_compiler
 from jec import begin, record
 from frozen_inputs import REGISTRY_COMPLETION
 
+# Where the crate and its hash sit in a dependency line of `-Zls=root`: `NUMBER CRATE hash HASH host_hash ...`.
+const DEPENDENCY_CRATE_WORD: int = 1
+const DEPENDENCY_HASH_WORD: int = 3
+
 # The selection under which a closure's completion is retained, followed by the pinned compiler that read it.
 
 
@@ -142,6 +146,11 @@ def metadata(artifact: str, rustc: str) -> Result[str, str]:
     return Ok(printed)
 
 
+pub def published_crate_identity(artifact: str, rustc: str) -> Result[Tuple[str, str], str]:
+    """Read one finished source publisher crate with the same pinned metadata query as registry admission."""
+    return crate_identity(metadata(artifact, rustc)?)
+
+
 def crate_identity(printed: str) -> Result[Tuple[str, str], str]:
     """Read pinned rustc's root name and crate hash, refusing an unfamiliar metadata format."""
     mut name = ""
@@ -171,13 +180,13 @@ def dependencies(
         parts = line.split(" ")
         if len(parts) < 5:
             return Err(f"malformed registry dependency metadata for {owner}")
-        name = parts[1].split("-")[0]
-        digest = parts[3]
+        name = parts[DEPENDENCY_CRATE_WORD].split("-")[0]
+        digest = parts[DEPENDENCY_HASH_WORD]
         if digest in hashes:
             entry = hashes[digest]
             if entry not in result:
                 result.append(entry)
-        elif digest not in owned and not sysroot_dependency(printed, parts[1], sysroot)?:
+        elif digest not in owned and not sysroot_dependency(printed, parts[DEPENDENCY_CRATE_WORD], sysroot)?:
             return Err(f"registry producer {owner} names absent native dependency {name} hash {digest}")
     return Ok(result)
 

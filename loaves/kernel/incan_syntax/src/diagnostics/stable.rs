@@ -13,7 +13,8 @@ use super::{CompileError, ErrorKind};
 
 mod catalog;
 
-pub use catalog::*;
+use catalog::{IMPORT, PARSER_SYNTAX, TOOLING, TYPECHECK};
+pub use catalog::{TYPECHECK_CODE, catalog_entries, explain};
 
 /// Schema version for machine-readable diagnostic reports.
 pub const DIAGNOSTIC_SCHEMA_VERSION: u32 = 2;

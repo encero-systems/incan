@@ -625,9 +625,9 @@ def render_interop(entry: LockInterop) -> str:
             if value != "":
                 text += f"{name} = {quoted(value)}\n"
         if artifact.source != "":
-            quoted_origin = [quoted(artifact.source), quoted(artifact.revision), quoted(artifact.license)]
-            text += "origin = { source = " + quoted_origin[0] + ", revision = " + quoted_origin[1]
-            text += ", license = " + quoted_origin[2] + " }\n"
+            source, revision, license = quoted(artifact.source), quoted(artifact.revision), quoted(artifact.license)
+            text += "origin = { source = " + source + ", revision = " + revision
+            text += ", license = " + license + " }\n"
     return text
 
 

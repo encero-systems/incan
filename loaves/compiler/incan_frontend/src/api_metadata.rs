@@ -46,15 +46,34 @@ mod member_metadata;
 mod partial_defaults;
 mod public_namespaces;
 
-pub use checked_collection::*;
-use declaration_builders::*;
-use decorator_metadata::*;
-pub use docstrings::*;
-pub use documentation::ApiDocumentation;
-pub use export_conversion::*;
-use member_metadata::*;
+pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
+use declaration_builders::{
+    api_class, api_const, api_enum, api_function, api_model, api_newtype, api_partial, api_trait, api_type_alias,
+    checked_api_aliases_for_declaration, checked_api_ownership,
+};
+use decorator_metadata::{decorators_metadata, function_docstring, safe_value_from_const};
+pub use docstrings::validate_checked_api_docstrings;
+use docstrings::{
+    anchor, joined_non_empty, parse_docstring, parse_return_section, push_entry_line, push_prose_line, source_span,
+};
+pub use documentation::{ApiDocumentation, ApiDocumentationError};
+pub use export_conversion::{
+    class_export_from_api, enum_export_from_api, function_export_from_api, function_export_from_api_projected,
+    method_export_from_api, model_export_from_api, newtype_export_from_api, partial_export_from_api,
+    trait_export_from_api,
+};
+use member_metadata::{
+    canonical_identity_export, field, fields_in_source_order, methods, properties, type_bound, type_params,
+};
 pub use partial_defaults::{manifest_partial_with_target_defaults, partial_export_with_target_defaults};
-pub use public_namespaces::*;
+pub use public_namespaces::{
+    api_declaration_public_name, checked_api_declaration_is_public_namespace_member,
+    checked_api_modules_for_public_namespace, checked_api_public_module_paths, checked_api_public_namespace,
+    materialize_api_alias_projections, materialize_checked_api_public_namespaces,
+    validate_checked_api_public_namespaces,
+};
+use public_namespaces::{callable_from_function, checked_kind, public};
+pub(crate) use public_namespaces::{is_package_root_module, resolve_api_alias_target};
 
 /// Schema version of checked API metadata packages and modules.
 ///

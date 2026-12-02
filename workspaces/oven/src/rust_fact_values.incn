@@ -1,0 +1,26 @@
+"""Portable values shared by Rust-fact intake and native publisher preparation."""
+
+
+pub model RecordedOutFile:
+    """The selected fact's logical restored name and manifest-relative committed storage path."""
+
+    pub name: str
+    pub path: str
+    pub digest: str
+
+
+pub model OutFile:
+    """One member path and digest relative to the selected generated directory or tree."""
+
+    pub path: str
+    pub digest: str
+
+
+pub def fact_digest(value: str) -> bool:
+    """Recognize the registry's exact lowercase SHA-256 identity."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return false
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return false
+    return true

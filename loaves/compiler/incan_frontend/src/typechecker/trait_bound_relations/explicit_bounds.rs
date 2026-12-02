@@ -1,6 +1,12 @@
 //! Explicit generic bounds: display, targets, callable markers, future bounds and builtin derive bounds.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, CallableMarkerRefusal, CollectionTypeId, DeriveId, DeriveSupport, GenericBoundTarget, HashMap,
+    OwnershipMode, Receiver, ResolvedType, SymbolKind, TraitId, Type, TypeBoundInfo, TypeChecker, TypeParam,
+    builtin_traits, callables, canonical_module_identity, collection_type_id, derives, errors,
+    is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib,
+    substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Render a type-parameter bound with call-site substitutions applied.

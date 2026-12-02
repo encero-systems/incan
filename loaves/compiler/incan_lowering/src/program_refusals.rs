@@ -16,6 +16,7 @@ use crate::native_type_identity::{
     ConstructorIndex, constructor_index_with_packages as index_constructors, with_generic_constructor_arities,
 };
 use crate::nominal_instances::NominalInstance;
+use crate::plan_indices::table_position;
 use crate::program_context::ProgramContext;
 use crate::program_entries::{no_emitted_frames, ordinary_body};
 use crate::runtime_requirements::{RefusalPlanning, RuntimeRetention};
@@ -43,7 +44,7 @@ pub struct CensusInputs<'a> {
 /// lowering starts, so a long-running census identifies its current boundary without process sampling. A nonempty
 /// `selection` checks only ordinary bodies with that exact name; it does not compile their dependencies.
 pub fn program_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> RefusalPlanning {
-    if modules.is_empty() || inputs.entry < 0 || inputs.entry as usize >= modules.len() {
+    if table_position(inputs.entry) >= modules.len() {
         return RefusalPlanning::Complete(vec!["invalid Body IR project entry".into()]);
     }
     if inputs.sources.len() != modules.len() || inputs.files.len() != modules.len() {
@@ -61,7 +62,7 @@ pub fn program_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> 
 /// The bodies lowered and the comparison bridge instances scheduled are the ones compilation selects: both read
 /// `ordinary_body` and `comparison_bridge_instances`.
 fn body_refusals(modules: &[BodyIrModule], inputs: &CensusInputs<'_>) -> Result<RefusalPlanning, String> {
-    let entry = inputs.entry as usize;
+    let entry = table_position(inputs.entry);
     let source_files = source_file_index(modules, inputs.files)?;
     let empty_templates = index_constructors(&[], &source_files, inputs.package_versions);
     let PlanContexts {

@@ -27,6 +27,7 @@ from compiler_projection_cache import (
 )
 from unit import UnitDescription, dependency_source_roots
 from pub::internal_models import record_root
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub enum OwnerRecordFault(str):
@@ -194,7 +195,7 @@ def dependency_owner_record(
         candidates.append(base.joinpath("prelude.incn"))
     for candidate in candidates:
         if candidate.is_file():
-            source = candidate.read_text("utf-8", "strict").map_err((error) => error.message())?
+            source = io_result(candidate.read_text("utf-8", "strict"))?
             return dependency_owner(project_source(package, module, source)?, module, name, identity)
     return Err(f"compiled body output dependency module is absent: {package}:{module}")
 
@@ -310,7 +311,7 @@ pub def namespace_dependency_reads(
                     key = found.request.key
                     if key.family == "owner-span":
                         slot = encode_record_key(key)?
-                        match get(prior, slot).map_err((error) => error.message())?:
+                        match store_result(get(prior, slot))?:
                             Some(stored) => prior_values[slot] = stored
                             None => return Err("a retained owner's dependency span is absent")
                         add_namespace_read(modules, module, key)

@@ -4,7 +4,7 @@ from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from compiler_plan_modules import restored_modules
 from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
@@ -12,12 +12,14 @@ from compiler_graph_records import OutputSlots, family_outputs, reusable_family_
 from compiler_plan_values import LOWERING_PROFILE
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, encode_record_key
-from files import write
+from files import json_text, parse_json, read_bytes, write
 from json_fields import required_items, required_text
 from engine_protocol_fixtures import json_text_is
 from generic_member_record_fixture import verify_generic_receiver_dependencies
 from generic_position_controls import generic_source, verify_generic_length_fanout, verify_generic_main_position_controls
 from lowering_record_fixtures import (
+    FINGERPRINT_NAME_COLUMN,
+    FINGERPRINT_VALUE_COLUMN,
     attempt_trace,
     command_proof,
     lowering_attempts,
@@ -46,6 +48,8 @@ from store_path_conversion import snapshot as store_snapshot
 from pub::incan_mir_plan import AdmittedFunction, AdmittedModule, encode_module_note
 from pub::incan_mir_plan import ADMITTED_MODULE_NOTE, PARTIAL_MODULE_NOTE, PLAN_MODULE_FAMILY, decode_plan_module
 from pub::incan_platform.store import index_levels as store_index_levels, keys_with_prefix
+from error_text import json_result
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_partial_module_admission_count() -> Result[None, str]:
@@ -55,12 +59,12 @@ pub def test_partial_module_admission_count() -> Result[None, str]:
     function = AdmittedFunction(function="main", identity="function:main", references=[])
     whole = encode_module_note(AdmittedModule(module="a", complete=true, functions=[function]))?
     partial_note = encode_module_note(AdmittedModule(module="b", complete=false, functions=[function]))?
-    report.joinpath("61" + ADMITTED_MODULE_NOTE).write_bytes(whole).map_err((error) => error.message())?
-    report.joinpath("62" + PARTIAL_MODULE_NOTE).write_bytes(partial_note).map_err((error) => error.message())?
+    io_result(report.joinpath("61" + ADMITTED_MODULE_NOTE).write_bytes(whole))?
+    io_result(report.joinpath("62" + PARTIAL_MODULE_NOTE).write_bytes(partial_note))?
     assert restored_modules(report)? == ["a", "b"]
     assert restored_modules(report, whole_only=true)? == ["a"]
     verify_compact_module_admission_scope(report)?
-    report.joinpath("62" + ADMITTED_MODULE_NOTE).write_bytes(partial_note).map_err((error) => error.message())?
+    io_result(report.joinpath("62" + ADMITTED_MODULE_NOTE).write_bytes(partial_note))?
     match restored_modules(report, whole_only=true):
         Ok(_) => return Err("a partially restored module was counted as complete")
         Err(reason) => assert "disagrees with its filename" in reason
@@ -69,7 +73,7 @@ pub def test_partial_module_admission_count() -> Result[None, str]:
 
 def selected_choice_supplier(store: Path) -> Result[str, str]:
     """Read the stable ranked local's actual positive declaration-slot witness."""
-    graph = store_snapshot(store).map_err((error) => error.message())?
+    graph = store_result(store_snapshot(store))?
     scope = OutputSlots(origin="ranked_feature", identity_profile=IDENTITY_PROFILE)
     mut targets: list[str] = []
     for local in reusable_family_records(graph, "local", CHECKER_PROFILE, Some(scope))?:
@@ -89,7 +93,7 @@ pub def test_feature_switch_rebinds_guarded_import_in_existing_store() -> Result
     scratch = scratch_directory()?
     project = scratch.path().joinpath("project")
     src = project.joinpath("src")
-    src.mkdir(true, true).map_err((error) => error.message())?
+    io_result(src.mkdir(true, true))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     manifest = project.joinpath("loaf.toml")
     config = "[project]\nname = \"ranked_feature\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n\n[project.features]\ndefault = [\"alpha\"]\nalpha = []\nbeta = []\n"
@@ -104,7 +108,7 @@ pub def test_feature_switch_rebinds_guarded_import_in_existing_store() -> Result
     _ = lowering_example_run(binary, project, store, "2")?
     assert selected_choice_supplier(store)? == "beta_value"
     stop_example_engine(binary, store)?
-    project.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(project.joinpath("target").remove_tree())?
     cold = scratch.path().joinpath("fresh")
     _ = lowering_example_run(binary, project, cold, "2")?
     assert selected_choice_supplier(cold)? == "beta_value"
@@ -133,7 +137,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
     assert partition_for(edited_fingerprints, "greeting")? == partition_for(initial_fingerprints, "greeting")?
     assert partition_for(edited_fingerprints, "main")? == partition_for(initial_fingerprints, "main")?
     edited_page = selected_main_module(store, ["greeting", "main"])?
-    diagnostic = edited.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(edited)?
     assert proof_count(edited, "body_evaluations")? == 1, diagnostic
     assert proof_count(edited, "body_ir_evaluations")? == 1, diagnostic
     assert proof_count(edited, "plan_function_evaluations")? == 1, diagnostic
@@ -147,7 +151,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
         "def greeting() -> str:\n    return \"hullo\"\n\n\n# inserted above main\ndef main() -> None:\n    println(greeting())\n",
     )?
     commented = lowering_example_run(binary, source, store, "hullo")?
-    comment_diagnostic = commented.to_json().map_err((error) => error.message())?
+    comment_diagnostic = json_text(commented)?
     assert proof_count(commented, "body_evaluations")? == 0, comment_diagnostic
     assert proof_count(commented, "body_ir_evaluations")? == 0, comment_diagnostic
     assert proof_count(commented, "plan_function_evaluations")? == 0, comment_diagnostic
@@ -167,7 +171,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
         "def greeting() -> str:\n    \"\"\"Greet.\"\"\"\n    return \"hullo\"\n\n\n# inserted above main\ndef main() -> None:\n    println(greeting())\n",
     )?
     documented = lowering_example_run(binary, source, store, "hullo")?
-    documented_diagnostic = documented.to_json().map_err((error) => error.message())?
+    documented_diagnostic = json_text(documented)?
     assert proof_count(documented, "body_evaluations")? == 0, documented_diagnostic
     assert proof_count(documented, "body_ir_evaluations")? == 0, documented_diagnostic
     assert proof_count(documented, "lowering_demand_evaluations")? == 0, documented_diagnostic
@@ -178,7 +182,7 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
         "def greeting() -> str:\n    \"\"\"Greet the reader.\"\"\"\n    return \"hullo\"\n\n\n# inserted above main\ndef main() -> None:\n    println(greeting())\n",
     )?
     reworded = lowering_example_run(binary, source, store, "hullo")?
-    reworded_diagnostic = reworded.to_json().map_err((error) => error.message())?
+    reworded_diagnostic = json_text(reworded)?
     assert proof_count(reworded, "body_evaluations")? == 0, reworded_diagnostic
     assert proof_count(reworded, "plan_function_evaluations")? == 0, reworded_diagnostic
     # A comment edit that moves no code changes no input of the native unit: nothing is evaluated or baked.
@@ -191,16 +195,16 @@ pub def test_lowering_record_worked_example() -> Result[None, str]:
     ]:
         write(source, still_source)?
         still = lowering_example_run(binary, source, store, "hullo")?
-        still_diagnostic = still.to_json().map_err((error) => error.message())?
+        still_diagnostic = json_text(still)?
         assert proof_count(still, "unit_evaluations")? == 0, still_diagnostic
         assert proof_count(still, "body_evaluations")? == 0, still_diagnostic
         assert proof_count(still, "plan_function_evaluations")? == 0, still_diagnostic
         assert proof_count(still, "native_bakes")? == 0, still_diagnostic
     stop_example_engine(binary, store)?
     signature = root.joinpath("signature-source")
-    signature.mkdir(true, true).map_err((error) => error.message())?
+    io_result(signature.mkdir(true, true))?
     linked = root.joinpath("signature")
-    linked.symlink_to(signature).map_err((error) => error.message())?
+    io_result(linked.symlink_to(signature))?
     verify_signature_edit(binary, linked)?
     verify_unit_reads_only_its_graph(binary, root.joinpath("graph"))?
     return verify_rust_closure_debug_reproducibility(binary, root.joinpath("rust-closure"))
@@ -231,21 +235,21 @@ def verify_unit_reads_only_its_graph(binary: str, root: Path) -> Result[None, st
     found by name and rebuilds it, and a file nothing imports is never listed or read, so creating or editing one
     leaves the unit as it was, with no unit evaluation and no bake.
     """
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     write(source, "from helpers import shout\n\n\ndef main() -> None:\n    println(shout(\"graph\"))\n")?
     _ = refused_run(binary, source, store)?
     write(root.joinpath("helpers.incn"), "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
     created = lowering_example_run(binary, source, store, "graph!")?
-    created_diagnostic = created.to_json().map_err((error) => error.message())?
+    created_diagnostic = json_text(created)?
     assert proof_count(created, "unit_evaluations")? == 1, created_diagnostic
     assert proof_count(created, "native_bakes")? == 1, created_diagnostic
     assert proof_count(created, "source_listings")? == 0, created_diagnostic
     for text in ["pub def unrelated() -> int:\n    return 1\n", "pub def unrelated() -> int:\n    return 2\n"]:
         write(root.joinpath("other.incn"), text)?
         sibling = lowering_example_run(binary, source, store, "graph!")?
-        sibling_diagnostic = sibling.to_json().map_err((error) => error.message())?
+        sibling_diagnostic = json_text(sibling)?
         assert proof_count(sibling, "unit_evaluations")? == 0, sibling_diagnostic
         assert proof_count(sibling, "native_bakes")? == 0, sibling_diagnostic
         assert proof_count(sibling, "source_reads")? == 0, sibling_diagnostic
@@ -269,7 +273,7 @@ pub def test_one_module_edit_lowers_only_that_module() -> Result[None, str]:
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     observations = root.joinpath("trace")
-    observations.mkdir(true, true).map_err((error) => error.message())?
+    io_result(observations.mkdir(true, true))?
     for name in ["lone_alpha", "lone_beta"]:
         write(root.joinpath(name + ".incn"), lone_module(name, "1"))?
     write_gamma_fixture(root)?
@@ -333,18 +337,18 @@ pub def test_renaming_a_changed_default_keeps_the_current_omitted_argument() -> 
     _ = lowering_example_run(binary, source, store, "1")?
     write(source, "def value(count: int = 7) -> int:\n    return count\n" + caller)?
     _ = lowering_example_run(binary, source, store, "7")?
-    plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
+    plan = read_bytes(root.joinpath("native.plan"))?
     stop_example_engine(binary, store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     fresh = root.joinpath("fresh")
     _ = lowering_example_run(binary, source, fresh, "7")?
-    assert plan == root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
+    assert plan == read_bytes(root.joinpath("native.plan"))?
     return stop_example_engine(binary, fresh)
 
 
 def selected_main_module(store: Path, functions: list[str]) -> Result[bytes, str]:
     """The published main page and every ordinary function it names agree with the selected scalar slots."""
-    graph = store_snapshot(store).map_err((error) => error.message())?
+    graph = store_result(store_snapshot(store))?
     scope = OutputSlots(origin="main", identity_profile=IDENTITY_PROFILE, included=Some(["main.incn"]))
     records = reusable_family_records(graph, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(scope))?
     assert len(records) == 1
@@ -385,14 +389,14 @@ pub def test_caller_rebuilds_when_its_callee_starts_consuming_a_model() -> Resul
     write(helper, initial.replace("return Request(value=request.value)", "return request"))?
     _ = lowering_example_run(binary, source, store, "4")?
     executable = root.joinpath("target/incan/release/bin/main")
-    warm = executable.read_bytes().map_err((error) => error.message())?
+    warm = read_bytes(executable)?
     warm_module = selected_main_module(store, ["invoke", "main"])?
     assert warm_module != base_module
     stop_example_engine(binary, store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     _ = lowering_example_run(binary, source, cold_store, "4")?
-    cold = executable.read_bytes().map_err((error) => error.message())?
+    cold = read_bytes(executable)?
     assert warm == cold
     assert selected_main_module(cold_store, ["invoke", "main"])? == warm_module
     stop_example_engine(binary, cold_store)?
@@ -410,7 +414,7 @@ pub def test_admitted_module_keeps_its_external_result_payload_layout() -> Resul
     source = root.joinpath("main.incn")
     sample = root.joinpath("example.txt")
     write(sample, "four")?
-    path_literal = JsonValue.string(sample.0).to_json().map_err((error) => error.message())?
+    path_literal = json_text(JsonValue.string(sample.0))?
     write(root.joinpath("fs_reader.incn"), "from std.fs import Path\n\npub def byte_count(path: str) -> Result[int, str]:\n    return Path(path).stat().map_err((error) => error.message())?.size().map_err((error) => error.message())\n")?
     leaf = root.joinpath("flag.incn")
     initial = "pub def enabled(code: int) -> bool:\n    return code == 0 or code == 1\n"
@@ -422,13 +426,13 @@ pub def test_admitted_module_keeps_its_external_result_payload_layout() -> Resul
     edited = lowering_example_run(binary, source, warm_store, "4")?
     assert proof_count(edited, "body_evaluations")? == 1
     executable = root.joinpath("target/incan/release/bin/main")
-    warm = executable.read_bytes().map_err((error) => error.message())?
+    warm = read_bytes(executable)?
     stop_example_engine(binary, warm_store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     cold = lowering_example_run(binary, source, cold_store, "4")?
     assert proof_count(cold, "body_evaluations")? == 3
-    assert executable.read_bytes().map_err((error) => error.message())? == warm
+    assert read_bytes(executable)? == warm
     return stop_example_engine(binary, cold_store)
 
 
@@ -440,7 +444,7 @@ pub def test_unchanged_import_cycle_is_admitted_as_one_component() -> Result[Non
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     left = "from right import twice\n\npub def base() -> int:\n    return 2\n\n\npub def left() -> int:\n    return twice(base())\n"
     right = "from left import base\n\npub def twice(value: int) -> int:\n    return value + base()\n"
     write(root.joinpath("left.incn"), left)?
@@ -494,20 +498,20 @@ def traced_example_run(binary: str, source: Path, store: Path, trace: Path, expe
 def observed_module_work(trace: Path) -> Result[Dict[str, int], str]:
     """Count actual checker and Body IR module entries and lowering work on this fixture's cumulative trace."""
     mut counts: Dict[str, int] = {}
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not entry.is_file():
             continue
-        for line in entry.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
             if "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::typecheck_module\"" in line:
-                document = parse(line).map_err((error) => error.message())?
-                fields = document.require("fields").map_err((error) => error.message())?
-                path = fields.require("module").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())?
+                document = parse_json(line)?
+                fields = json_result(document.require("fields"))?
+                path = required_text(fields, "module")?
                 key = "check:" + Path(path).name()
                 counts[key] = counts.get(key, 0) + 1
             elif "\"kind\":\"begin\"" in line and "\"function\":\"incan_driver::build_body_ir_module\"" in line:
-                document = parse(line).map_err((error) => error.message())?
-                fields = document.require("fields").map_err((error) => error.message())?
-                path = fields.require("file").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())?
+                document = parse_json(line)?
+                fields = json_result(document.require("fields"))?
+                path = required_text(fields, "file")?
                 key = "body-ir:" + Path(path).name()
                 counts[key] = counts.get(key, 0) + 1
                 counts["body-ir"] = counts.get("body-ir", 0) + 1
@@ -522,13 +526,13 @@ def observed_module_work(trace: Path) -> Result[Dict[str, int], str]:
 def observed_source_projections(trace: Path) -> Result[Dict[str, int], str]:
     """Count each module's physical source projection in this fixture's Oven trace."""
     mut counts: Dict[str, int] = {}
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not entry.name().startswith("engine-oven-"):
             continue
-        for line in entry.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
             if "source-projection" not in line:
                 continue
-            event = parse(line).map_err((error) => error.message())?
+            event = parse_json(line)?
             key = required_text(event, "key")?
             if key.startswith("source-projection\t"):
                 module = key.split("\t")[-1]
@@ -547,7 +551,7 @@ pub def test_body_edits_keep_one_indexed_output_per_slot() -> Result[None, str]:
     source = root.joinpath("main.incn")
     store = root.joinpath("store")
     trace = root.joinpath("trace")
-    trace.mkdir(true, false).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, false))?
     mut previous_demands = 0
     for edit in range(5):
         write(source, f"def greeting() -> str:\n    return \"edit {edit}\"\n\n\ndef main() -> None:\n    println(greeting())\n")?
@@ -558,9 +562,9 @@ pub def test_body_edits_keep_one_indexed_output_per_slot() -> Result[None, str]:
             expected = 2
         assert entered - previous_demands == expected, f"edit {edit} executed {entered - previous_demands} demand producers"
         previous_demands = entered
-    latest = store_snapshot(store).map_err((error) => error.message())?
+    latest = store_result(store_snapshot(store))?
     mut slots: Dict[str, int] = {}
-    for key in keys_with_prefix(latest, "incan.engine.output/2\t").map_err((error) => error.message())?:
+    for key in store_result(keys_with_prefix(latest, "incan.engine.output/2\t"))?:
         slot = "\t".join(key.split("\t")[:7])
         slots[slot] = slots.get(slot, 0) + 1
     assert len(slots) > 0, "five edits indexed no outputs"
@@ -606,15 +610,15 @@ def index_levels(store: Path) -> Result[int, str]:
     """How many levels the store's index has, root to leaves; none before the first commit."""
     if not store.joinpath("CURRENT").is_file():
         return Ok(0)
-    latest = store_snapshot(store).map_err((error) => error.message())?
-    return store_index_levels(latest).map_err((error) => error.message())
+    latest = store_result(store_snapshot(store))?
+    return store_result(store_index_levels(latest))
 
 
 def most_outputs_in_one_slot(store: Path) -> Result[int, str]:
     """The most outputs the store's output index holds for one slot: profile, family, identity and facet."""
-    latest = store_snapshot(store).map_err((error) => error.message())?
+    latest = store_result(store_snapshot(store))?
     mut slots: Dict[str, int] = {}
-    for key in keys_with_prefix(latest, "incan.engine.output/2\t").map_err((error) => error.message())?:
+    for key in store_result(keys_with_prefix(latest, "incan.engine.output/2\t"))?:
         slot = "\t".join(key.split("\t")[:7])
         slots[slot] = slots.get(slot, 0) + 1
     mut most = 0
@@ -645,7 +649,7 @@ pub def test_engine_report_counts_checker_reuse_and_artifact_refusals() -> Resul
     root = scratch.path()
     project = root.joinpath("report-project")
     source = project.joinpath("src")
-    source.mkdir(true, true).map_err((error) => error.message())?
+    io_result(source.mkdir(true, true))?
     write(
         project.joinpath("loaf.toml"),
         "[project]\nname = \"checker_report\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
@@ -661,7 +665,7 @@ pub def test_engine_report_counts_checker_reuse_and_artifact_refusals() -> Resul
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = root.joinpath("store")
     report = report_fixture_build(binary, project, store)?
-    diagnostic = report.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(report)?
     # `selected` tests a `Flag` for truth through `Flag.__bool__`, a resolved operator call its record keeps. `main`
     # constructs the imported `Flag`, and its record keeps the field binding and the imported field it initializes.
     assert proof_count(report, "reusable_declarations")? == 4, diagnostic
@@ -678,7 +682,7 @@ pub def test_body_edit_rebuilds_beside_an_unchecked_fallback_owner() -> Result[N
     root = scratch.path()
     project = root.joinpath("fallback-project")
     source = project.joinpath("src")
-    source.mkdir(true, true).map_err((error) => error.message())?
+    io_result(source.mkdir(true, true))?
     write(
         project.joinpath("loaf.toml"),
         "[project]\nname = \"fallback_owner\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
@@ -692,13 +696,13 @@ pub def test_body_edit_rebuilds_beside_an_unchecked_fallback_owner() -> Result[N
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = root.joinpath("store")
     cold = report_fixture_build(binary, project, store)?
-    cold_diagnostic = cold.to_json().map_err((error) => error.message())?
+    cold_diagnostic = json_text(cold)?
     # `main` reads a computed property, which no record keeps yet, so it stays on full-source checking.
     assert proof_refusal_count(cold, "ExpressionArtifacts.computed_property_accesses")? == 1, cold_diagnostic
     # The edit leaves `main.incn` alone: the compiler restores that module whole and reports none of its owners.
     write(source.joinpath("values.incn"), values + "41\n")?
     warm = report_fixture_build(binary, project, store)?
-    warm_diagnostic = warm.to_json().map_err((error) => error.message())?
+    warm_diagnostic = json_text(warm)?
     assert proof_count(warm, "body_evaluations")? == 1, warm_diagnostic
     require_probe_output(project.joinpath("target/incan/release/bin/fallback_owner"), "43")?
     return stop_example_engine(binary, store)
@@ -713,7 +717,7 @@ pub def test_declaration_edit_keeps_an_imported_enum_read() -> Result[None, str]
     root = scratch.path()
     project = root.joinpath("imported-enum-project")
     source = project.joinpath("src")
-    source.mkdir(true, true).map_err((error) => error.message())?
+    io_result(source.mkdir(true, true))?
     write(
         project.joinpath("loaf.toml"),
         "[project]\nname = \"imported_enum\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
@@ -741,14 +745,14 @@ pub def test_generic_body_edit_matches_cold_build() -> Result[None, str]:
     _ = lowering_example_run(binary, source, warm_store, "1\na\n42")?
     write(source, generic_source("1"))?
     _ = lowering_example_run(binary, source, warm_store, "2\nb\n42")?
-    plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
-    executable = root.joinpath("target/incan/release/bin/generic").read_bytes().map_err((error) => error.message())?
+    plan = read_bytes(root.joinpath("native.plan"))?
+    executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, warm_store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     _ = lowering_example_run(binary, source, cold_store, "2\nb\n42")?
-    cold_plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
-    cold_executable = root.joinpath("target/incan/release/bin/generic").read_bytes().map_err((error) => error.message())?
+    cold_plan = read_bytes(root.joinpath("native.plan"))?
+    cold_executable = read_bytes(root.joinpath("target/incan/release/bin/generic"))?
     stop_example_engine(binary, cold_store)?
     assert plan == cold_plan, "warm and cold generic plans differ"
     assert executable == cold_executable, "warm and cold generic executables differ"
@@ -760,17 +764,17 @@ pub def test_generic_body_edit_matches_cold_build() -> Result[None, str]:
 
 def verify_deleted_module_matches_cold(binary: str, root: Path) -> Result[None, str]:
     """Deleting an imported module refuses a warm build with exactly the refusal a cold build of the same source gives."""
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     helpers = root.joinpath("helpers.incn")
     write(source, "from helpers import shout\n\n\ndef main() -> None:\n    println(shout(\"import\"))\n")?
     write(helpers, "pub def shout(text: str) -> str:\n    return text + \"!\"\n")?
     warm_store = root.joinpath("warm-store")
     _ = lowering_example_run(binary, source, warm_store, "import!")?
-    helpers.unlink().map_err((error) => error.message())?
+    io_result(helpers.unlink())?
     warm = refused_run(binary, source, warm_store)?
     stop_example_engine(binary, warm_store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     cold = refused_run(binary, source, cold_store)?
     stop_example_engine(binary, cold_store)?
@@ -781,7 +785,7 @@ def verify_deleted_module_matches_cold(binary: str, root: Path) -> Result[None, 
 
 def verify_comment_text_builds_identically(binary: str, root: Path) -> Result[None, str]:
     """Two cold release builds of sources that differ only in a comment's text produce byte-identical executables."""
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
     mut executables: list[bytes] = []
     for comment in ["# first comment", "# a second, longer comment"]:
@@ -789,10 +793,10 @@ def verify_comment_text_builds_identically(binary: str, root: Path) -> Result[No
         store = root.joinpath(f"store-{len(executables)}")
         _ = lowering_example_run(binary, source, store, "comment")?
         executables.append(
-            root.joinpath("target/incan/release/bin/main").read_bytes().map_err((error) => error.message())?,
+            read_bytes(root.joinpath("target/incan/release/bin/main"))?,
         )
         stop_example_engine(binary, store)?
-        root.joinpath("target").remove_tree().map_err((error) => error.message())?
+        io_result(root.joinpath("target").remove_tree())?
     assert executables[0] == executables[1], "release executables differ in comment text alone"
     return Ok(None)
 
@@ -817,7 +821,7 @@ def refused_run(binary: str, source: Path, store: Path) -> Result[str, str]:
 pub def test_unrelated_edit_rechecks_no_generic_body() -> Result[None, str]:
     """Prove a neighboring edit re-plans only its own body, then compare pure and semantic main edits."""
     edited, cold = unrelated_edit_reports("generic", generic_source("0"), "1\na\n42", "1\na\n43")?
-    diagnostic = edited.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(edited)?
     assert proof_count(edited, "body_evaluations")? == 1, diagnostic
     assert proof_count(edited, "body_ir_evaluations")? == 1, diagnostic
     assert proof_count(edited, "plan_function_evaluations")? == 1, diagnostic
@@ -831,8 +835,8 @@ pub def test_unrelated_edit_rechecks_no_generic_body() -> Result[None, str]:
 pub def test_unrelated_edit_reuses_runtime_list_instances() -> Result[None, str]:
     """A list program keeps its runtime roots and products, and an unrelated edit lowers in one attempt."""
     edited, cold = unrelated_edit_reports("lists", list_source(), "4\nb\n4\n42", "4\nb\n4\n43", count_attempts=true)?
-    diagnostic = edited.to_json().map_err((error) => error.message())?
-    assert proof_count(cold, "native_interface_evaluations")? == 1, cold.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(edited)?
+    assert proof_count(cold, "native_interface_evaluations")? == 1, json_text(cold)?
     assert proof_count(edited, "body_evaluations")? == 1, diagnostic
     assert proof_count(edited, "plan_function_evaluations")? == 1, diagnostic
     planned = proof_count(cold, "plan_function_evaluations")?
@@ -866,14 +870,14 @@ def unrelated_edit_reports(
     edited = lowering_example_run(binary, source, warm_store, after, trace=warm_trace)?
     warm_attempts = lowering_attempts(warm_trace)? - previous
     binary_path = f"target/incan/release/bin/{name}"
-    plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
-    executable = root.joinpath(binary_path).read_bytes().map_err((error) => error.message())?
+    plan = read_bytes(root.joinpath("native.plan"))?
+    executable = read_bytes(root.joinpath(binary_path))?
     stop_example_engine(binary, warm_store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     cold = lowering_example_run(binary, source, cold_store, after, trace=cold_trace)?
-    cold_plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
-    cold_executable = root.joinpath(binary_path).read_bytes().map_err((error) => error.message())?
+    cold_plan = read_bytes(root.joinpath("native.plan"))?
+    cold_executable = read_bytes(root.joinpath(binary_path))?
     stop_example_engine(binary, cold_store)?
     assert plan == cold_plan, f"warm and cold plans differ after the unrelated edit of {name}"
     assert executable == cold_executable, f"warm and cold executables differ after the unrelated edit of {name}"
@@ -899,15 +903,15 @@ def compare_runtime_demand_edit(
     native = root.joinpath("target/incan/release/bin/lists")
     write(source, text)?
     _ = lowering_example_run(binary, source, store, output, trace=trace)?
-    warm_plan = plan.read_bytes().map_err((error) => error.message())?
-    warm_native = native.read_bytes().map_err((error) => error.message())?
+    warm_plan = read_bytes(plan)?
+    warm_native = read_bytes(native)?
     stop_example_engine(binary, store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     fresh = root.joinpath(label + "-store")
     _ = lowering_example_run(binary, source, fresh, output)?
     stop_example_engine(binary, fresh)?
-    assert warm_plan == plan.read_bytes().map_err((error) => error.message())?, label
-    assert warm_native == native.read_bytes().map_err((error) => error.message())?, label
+    assert warm_plan == read_bytes(plan)?, label
+    assert warm_native == read_bytes(native)?, label
     return lowering_attempts(trace)
 
 
@@ -935,7 +939,7 @@ pub def test_concurrent_identical_requests_bake_once() -> Result[None, str]:
     source = concurrent_fixture(root, "shared", "21")?
     store = root.joinpath("store")
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     shared = shared_unit_runs(binary, source, store, trace)
     distinct = distinct_unit_runs(binary, root, store, trace)
     stop_example_engine(binary, store)?
@@ -992,7 +996,7 @@ def distinct_unit_runs(binary: str, root: Path, store: Path, trace: Path) -> Res
 def concurrent_fixture(root: Path, name: str, argument: str) -> Result[Path, str]:
     """Write a standalone unit whose capture cannot pick up any of the other test units."""
     directory = root.joinpath(name)
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    io_result(directory.mkdir(true, true))?
     source = directory.joinpath(f"{name}.incn")
     write(
         source,
@@ -1011,13 +1015,13 @@ model SettlementSpan:
 def unit_spans(trace: Path) -> Result[list[SettlementSpan], str]:
     """Read Oven settlement intervals in raw host-clock order, across all trace writers."""
     mut spans: dict[int, int] = {}
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not entry.name().startswith("engine-oven-"):
             continue
-        for line in entry.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(entry.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if json_text_is(row, "operation", "engine_unit"):
                 spans[proof_count(row, "start_ns")?] = proof_count(row, "end_ns")?
     return Ok([SettlementSpan(start=start, end=spans[start]) for start in sorted([start for start in spans.keys()])])
@@ -1044,25 +1048,27 @@ def finished_run(succeeded: bool, stdout: bytes, stderr: bytes) -> Result[JsonVa
 
 def verify_signature_edit(binary: str, root: Path) -> Result[None, str]:
     """A parameter rename and return-type edit through a symlink must recheck main and reproduce the cold plan and executable."""
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("hello.incn")
     store = root.joinpath("store")
     write(source, "def value(number: int) -> int:\n    return number\n\n\ndef main() -> None:\n    println(value(1))\n")?
     _ = lowering_example_run(binary, source, store, "1")?
     write(source, "def value(count: int) -> str:\n    return \"one\"\n\n\ndef main() -> None:\n    println(value(1))\n")?
     warm = lowering_example_run(binary, source, store, "one")?
-    diagnostic = warm.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(warm)?
     assert proof_count(warm, "body_evaluations")? == 2, diagnostic
     assert proof_count(warm, "plan_function_evaluations")? == 3, diagnostic
     assert proof_count(warm, "plan_function_reuses")? == 0, diagnostic
-    plan = root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?
-    executable = root.joinpath("target/incan/release/bin/hello").read_bytes().map_err((error) => error.message())?
+    plan = read_bytes(root.joinpath("native.plan"))?
+    executable = read_bytes(root.joinpath("target/incan/release/bin/hello"))?
     stop_example_engine(binary, store)?
-    root.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(root.joinpath("target").remove_tree())?
     cold_store = root.joinpath("cold-store")
     _ = lowering_example_run(binary, source, cold_store, "one")?
-    assert plan == root.joinpath("native.plan").read_bytes().map_err((error) => error.message())?, "warm and cold native plans differ"
-    assert executable == root.joinpath("target/incan/release/bin/hello").read_bytes().map_err((error) => error.message())?, "warm and cold executables differ"
+    assert plan == read_bytes(root.joinpath("native.plan"))?, "warm and cold native plans differ"
+    assert executable == read_bytes(
+        root.joinpath("target/incan/release/bin/hello"),
+    )?, "warm and cold executables differ"
     return stop_example_engine(binary, cold_store)
 
 
@@ -1071,9 +1077,9 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     """A debug edit and fresh build reproduce the Rust archive and executable with incremental compilation enabled."""
     provider = root.joinpath("provider")
     app = root.joinpath("app")
-    provider.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    provider.joinpath("rust/src").mkdir(true, true).map_err((error) => error.message())?
-    app.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(provider.joinpath("src").mkdir(true, true))?
+    io_result(provider.joinpath("rust/src").mkdir(true, true))?
+    io_result(app.joinpath("src").mkdir(true, true))?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"debug_repro_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"debug_repro_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",
@@ -1093,19 +1099,19 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     _ = debug_probe_build(binary, app, warm_store)?
     write(source, "from pub::debug_repro_provider import value\n\n\ndef main() -> None:\n    println(value() + 1)\n")?
     warm_report = debug_probe_build(binary, app, warm_store)?
-    diagnostic = warm_report.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(warm_report)?
     assert proof_count(warm_report, "native_bakes")? == 1, diagnostic
     executable = app.joinpath("target/incan/debug/bin/debug_repro_app")
-    warm = executable.read_bytes().map_err((error) => error.message())?
+    warm = read_bytes(executable)?
     warm_archive = debug_probe_archive(app)?
     stop_example_engine(binary, warm_store)?
-    app.joinpath("target").remove_tree().map_err((error) => error.message())?
-    provider.joinpath("target").remove_tree().map_err((error) => error.message())?
+    io_result(app.joinpath("target").remove_tree())?
+    io_result(provider.joinpath("target").remove_tree())?
     # The cold build starts from an empty bakery at the same path. A development executable names its carriers'
     # bakery (debug map and run-time search paths), so a bakery at another path is a relocation, not a cold build.
-    warm_store.remove_tree().map_err((error) => error.message())?
+    io_result(warm_store.remove_tree())?
     _ = debug_probe_build(binary, app, warm_store)?
-    cold = executable.read_bytes().map_err((error) => error.message())?
+    cold = read_bytes(executable)?
     cold_archive = debug_probe_archive(app)?
     stop_example_engine(binary, warm_store)?
     assert warm_archive == cold_archive, "warm and cold incremental Rust archives differ"
@@ -1117,15 +1123,15 @@ def debug_probe_archive(app: Path) -> Result[bytes, str]:
     """Read the unique native Rust artifact reached by the debug reproducibility fixture."""
     output = app.joinpath("target/incan/rust/debug")
     mut archives: list[Path] = []
-    for facet in output.iterdir().map_err((error) => error.message())?:
+    for facet in io_result(output.iterdir())?:
         if not facet.is_dir() or not facet.name().starts_with("debug_repro_native-"):
             continue
-        for file in facet.iterdir().map_err((error) => error.message())?:
+        for file in io_result(facet.iterdir())?:
             if file.name().starts_with("libdebug_repro_native-") and file.name().ends_with(".rlib"):
                 archives.append(file)
     if len(archives) != 1:
         return Err("debug reproducibility probe requires one native Rust archive")
-    return archives[0].read_bytes().map_err((error) => error.message())
+    return read_bytes(archives[0])
 
 
 def debug_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, str]:
@@ -1149,15 +1155,15 @@ def debug_probe_build(binary: str, app: Path, store: Path) -> Result[JsonValue, 
 def physical_demands(trace: Path) -> Result[int, str]:
     """Count physical demand entries in the fixture's engine trace directory."""
     mut entries = 0
-    for path in trace.iterdir().map_err((error) => error.message())?:
+    for path in io_result(trace.iterdir())?:
         if not path.name().startswith("engine-producers-"):
             continue
-        text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(path.read_text("utf-8", "strict"))?
         for line in text.split("\n"):
             if "\"operation\":\"producer_attempt\"" not in line:
                 continue
-            event = parse(line).map_err((error) => error.message())?
-            key = event.require("key").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            event = parse_json(line)?
+            key = required_text(event, "key")?
             if key.starts_with("lowering-demand\t"):
                 entries += 1
     return Ok(entries)
@@ -1189,25 +1195,24 @@ def lowering_example_run_with_fingerprints(
 
 def proof_refusal_count(report: JsonValue, name: str) -> Result[int, str]:
     """Read one grouped artifact refusal count, requiring the report's structured refusal object."""
-    refusals = report
-        .require("artifact_refusals")
-        .map_err((error) => error.message())?
-        .expect_object()
-        .map_err((error) => error.message())?
+    refusals = json_result(json_result(report.require("artifact_refusals"))?.expect_object())?
     match refusals.get(name):
-        Some(value) => return value.expect_int().map_err((error) => error.message())
+        Some(value) => return json_result(value.expect_int())
         None => return Ok(0)
 
 
 def native_fingerprints(root: Path) -> Result[list[str], str]:
     """Read the adapter's one-line-per-definition tracked-input report."""
-    text = root.joinpath("native.fingerprints").read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(root.joinpath("native.fingerprints").read_text("utf-8", "strict"))?
     return Ok([line for line in text.split("\n") if line != ""])
 
 
 def fingerprint_for(rows: list[str], function: str) -> Result[str, str]:
     """Select one function's complete tracked fingerprint without accepting duplicates."""
-    matches = [row.split("\t")[2] for row in rows if len(row.split("\t")) == 4 and row.split("\t")[1] == function]
+    matches = [
+        row.split("\t")[FINGERPRINT_VALUE_COLUMN] for row in rows
+        if len(row.split("\t")) == 4 and row.split("\t")[FINGERPRINT_NAME_COLUMN] == function
+    ]
     if len(matches) != 1:
         return Err(f"native fingerprint report has {len(matches)} rows for {function}: {rows}")
     return Ok(matches[0])

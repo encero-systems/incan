@@ -1,6 +1,10 @@
 //! Match arms, patterns, pattern bindings, format parts and unary operators.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, CompilerNodeId, Constant, Deserialize, FieldlessEnumVariantTarget, IncanType, LocalId, Operand,
+    OwnershipFact, ResultVariantKind, Serialize, Statement, render_flattened_stmts,
+};
+use std::fmt::Write as _;
 
 /// One arm of a [`Rvalue::Match`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

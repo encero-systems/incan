@@ -1,11 +1,13 @@
 """Factorial calculation in Incan"""
 
 def factorial(n: int) -> int:
+    """Stop at one or below and multiply by the preceding factorial otherwise."""
     if n <= 1:
         return 1
     return n * factorial(n - 1)
 
 
 def main() -> None:
+    """Print the recursive calculation for five factorial."""
     result = factorial(5)
     println(f"5! = {result}")

@@ -132,9 +132,9 @@ pub def decoded_manifest(raw: bytes, manifest: str) -> Result[ManifestSnapshot, 
     return Ok(ManifestSnapshot(evidence=evidence, parsed=document))
 
 
-pub def intent_from_snapshot(snapshot: ManifestSnapshot) -> Result[ProjectIntent, IntakeError]:
+pub def intent_from_snapshot(snapshot: ManifestSnapshot, issued: bool = false) -> Result[ProjectIntent, IntakeError]:
     """Validate an already parsed source generation, attaching errors to the exact bytes that produced it."""
-    return intent_from_document(snapshot.parsed, snapshot.evidence.path).map_err(
+    return intent_from_document(snapshot.parsed, snapshot.evidence.path, issued).map_err(
         (error) => error.with_source(snapshot.evidence.source),
     )
 
@@ -145,7 +145,9 @@ def parse_raw_intent(source: str, manifest: str) -> Result[ProjectIntent, Intake
     return intent_from_document(parsed, manifest)
 
 
-def intent_from_document(parsed: TomlValue, manifest: str) -> Result[ProjectIntent, IntakeError]:
+def intent_from_document(
+    parsed: TomlValue, manifest: str, issued: bool = false,
+) -> Result[ProjectIntent, IntakeError]:
     """Project effective intent from an existing parse without rereading or reinterpreting source bytes."""
     root = table(parsed, manifest, [])?
     if "sdk" in root:
@@ -188,7 +190,7 @@ def intent_from_document(parsed: TomlValue, manifest: str) -> Result[ProjectInte
             scripts[key] = required(values, key, manifest, ["project", "scripts", key])?
     dependencies, rust_inputs = parse_dependencies(root, manifest)?
     features = parse_features(project, dependencies, manifest, rust_inputs)?
-    validate_facets(root, manifest, name)?
+    validate_facets(root, manifest, name, issued)?
     environment_local_dependencies, environment_rust_inputs = parse_environment_dependencies(
         root, dependencies, rust_inputs, manifest,
     )?

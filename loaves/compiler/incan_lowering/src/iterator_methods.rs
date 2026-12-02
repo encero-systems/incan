@@ -10,6 +10,7 @@ use crate::classes::{frame_type, function_name, parameter_local_index};
 use crate::decls::library_item;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 use crate::trait_links::contains;
 use crate::unions::collect_unions;
 
@@ -143,7 +144,7 @@ fn poll_abi(
     if !body.type_parameters.is_empty() || body.params.len() != 1 || body.first_representation_gap().is_some() {
         return Ok(false);
     }
-    let reference = PlanType::ModelMutRef(owner as i64, module.nominal_declarations[owner].name.clone());
+    let reference = PlanType::ModelMutRef(plan_index(owner), module.nominal_declarations[owner].name.clone());
     let local = &body.locals[parameter_local_index(body, 0)];
     if frame_type(
         constructors,

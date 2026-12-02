@@ -38,6 +38,8 @@ from installation_capability import (
 from installation_documents import capture as capture_documents
 from installation_runtime import installed_runtime, rebind_install_runtime, runtime_document
 from frozen_inputs import clear as clear_documents, select as select_documents
+from error_text import intake_result
+from pub::incan_platform.error_text import store_result
 
 # How many times admission reads an installation that first use may still be settling, and the pause between reads.
 const ADMISSION_ATTEMPTS: int = 5
@@ -60,7 +62,7 @@ model ReadScope:
         """Share one lease across readers of the same immutable view; a different view replaces its guard."""
         revision = f"{view.root.value}\n{view.generation}\n{view.digest}\n{view.view}"
         if self.revision != revision:
-            self.held = Some(Arc.new(lease(view).map_err((error) => error.message())?))
+            self.held = Some(Arc.new(store_result(lease(view))?))
             self.revision = revision
         match self.held:
             None => return Err("installation read scope has no lease")
@@ -107,13 +109,13 @@ pub def end_command() -> None:
 
 pub def admitted_identity(directory: Path) -> Result[Option[str], str]:
     """Name the immutable page admitted for an installation without opening that page or any installed input."""
-    view = snapshot(installation_catalog()?).map_err((error) => error.message())?
+    view = store_result(snapshot(installation_catalog()?))?
     return admitted_identity_at(directory, view)
 
 
 pub def admitted_identity_at(directory: Path, view: Snapshot) -> Result[Option[str], str]:
     """Read an installation binding from the caller's already authenticated catalog view."""
-    match get(view, binding(question(directory))).map_err((error) => error.message())?:
+    match store_result(get(view, binding(question(directory))))?:
         None => return Ok(None)
         Some(value) =>
             digest = read_binding(binding(question(directory)), value)?
@@ -132,10 +134,10 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
         return Ok(Some(pages["current"]))
     # 1. Only an absent selection is an unadmitted installation.
     clock = begin_work()
-    view = snapshot(installation_catalog()?).map_err((error) => error.message())?
+    view = store_result(snapshot(installation_catalog()?))?
     held = SCOPE.pin(view)?
     key = question(directory)
-    match get(view, binding(key)).map_err((error) => error.message())?:
+    match store_result(get(view, binding(key)))?:
         None =>
             SCOPE.forget()
             clear_documents()
@@ -144,7 +146,7 @@ pub def recall(directory: Path) -> Result[Option[Installation], str]:
             digest = read_binding(binding(key), value)?
             # 2. A selected corrupt page must never become a miss and silently reproduce itself.
             spec = specification(key, digest)
-            payload = selected_value(view, spec, spec.records[0], digest).map_err((error) => error.message())?
+            payload = store_result(selected_value(view, spec, spec.records[0], digest))?
             generation = observe(payload)?.stamp
             cache_key = f"{view.root.value}\n{digest}"
             page = recalled_page(cache_key, generation, view, spec, digest, directory, clock)?
@@ -187,9 +189,9 @@ def recalled_page(
                 payloads=page.payloads,
             ),
         )
-    mapped = mapped_value(view, spec, spec.records[0], digest).map_err((error) => error.message())?
+    mapped = store_result(mapped_value(view, spec, spec.records[0], digest))?
     page = decode(mapped).map_err((detail) => f"installation page {digest}: {detail}")?
-    if observe(selected_value(view, spec, spec.records[0], digest).map_err((error) => error.message())?)?.stamp != generation:
+    if observe(store_result(selected_value(view, spec, spec.records[0], digest))?)?.stamp != generation:
         return Err("installation page changed while decoding")
     pages["current"] = page
     generations["key"] = key
@@ -230,13 +232,13 @@ pub def restore_selection(directory: Path, previous: Option[str]) -> Result[None
     clear_documents()
     store = installation_catalog()?
     key = question(directory)
-    held = claim(store, key).map_err((error) => error.message())?
-    view = snapshot(store).map_err((error) => error.message())?
+    held = store_result(claim(store, key))?
+    view = store_result(snapshot(store))?
     selection = binding(key)
     transaction = match previous:
         None => delete(begin(view), selection)
         Some(digest) => put(begin(view), selection, encode_binding(selection, digest)?)
-    commit(transaction).map_err((error) => error.message())?
+    store_result(commit(transaction))?
     return Ok(None)
 
 
@@ -252,7 +254,7 @@ def retain_generation(
     # Concurrent first admissions recheck under the same installation claim.
     store = installation_catalog()?
     key = question(directory)
-    held = claim(store, key).map_err((error) => error.message())?
+    held = store_result(claim(store, key))?
     if not replace:
         if let Some(page) = recall(directory)?:
             return Ok(page)
@@ -297,17 +299,17 @@ def admit_generation(
     # 2. Local production uses the same portable admission as a supplied sealed set.
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
     source = temporary.path().joinpath("source")
-    view = snapshot(source).map_err((error) => error.message())?
-    staged = commit(put(begin(view), key, data)).map_err((error) => error.message())?
+    view = store_result(snapshot(source))?
+    staged = store_result(commit(put(begin(view), key, data)))?
     spec = specification(key, digest)
     transport = temporary.path().joinpath("set")
-    root = export_set(staged, spec, transport).map_err((error) => error.message())?
-    admitted = admit(store, transport, root, spec.profile).map_err((error) => error.message())?
+    root = store_result(export_set(staged, spec, transport))?
+    admitted = store_result(admit(store, transport, root, spec.profile))?
     # 3. An installation changed during admission cannot select facts from either partial generation.
     if not current(page):
         return Err(f"{directory.0}: installation changed during admission")
     selection = binding(key)
-    commit(put(begin(admitted), selection, encode_binding(selection, digest)?)).map_err((error) => error.message())?
+    store_result(commit(put(begin(admitted), selection, encode_binding(selection, digest)?)))?
     select_documents(
         page.documents,
         page.payloads,
@@ -322,7 +324,10 @@ def admit_generation(
 
 
 pub def current(page: Installation) -> bool:
-    """Reconcile recorded metadata without reading or hashing any original installed input."""
+    """
+    Reconcile recorded metadata without reading or hashing any original installed input. An input that cannot be
+    observed, most often one removed meanwhile, no longer holds its recorded generation, so the page is not current.
+    """
     for index in range(len(page.paths)):
         path = Path(page.paths[index])
         match observe(path):
@@ -483,7 +488,7 @@ def standard_packages(standard: Path) -> Result[StandardPackages, str]:
                 continue
             paths.append(manifest.0)
             stamps.append(observe(manifest)?.stamp)
-            project = load_project(entry, reader).map_err((error) => error.message())?
+            project = intake_result(load_project(entry, reader))?
             manifests.append(
                 StandardManifest(
                     root=project.root,

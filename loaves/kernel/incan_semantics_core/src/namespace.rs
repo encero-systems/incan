@@ -71,7 +71,7 @@ pub fn is_namespace_root(module_path: &[String]) -> bool {
 mod tests {
     #![deny(clippy::expect_used, clippy::unwrap_used)]
 
-    use super::*;
+    use super::{enclosing_namespace, is_internal_module_segment, is_namespace_root};
 
     fn path(segments: &[&str]) -> Vec<String> {
         segments.iter().map(|segment| (*segment).to_string()).collect()

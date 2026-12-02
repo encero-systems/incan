@@ -1,6 +1,12 @@
 //! Registry description and provider operation decorators and registry structural values.
 
-use super::*;
+use super::{
+    CallArg, CanonicalSymbolId, CompileError, ConstructorId, Decorator, DecoratorArg, DecoratorId, DictEntry, Expr,
+    FunctionDecl, HashSet, ImportPath, ListEntry, Literal, ProviderOperationDeclarationInfo, RegistryDefinitionInfo,
+    RegistryDescriptionInfo, RegistryDescriptionRegistry, ResolvedType, SemanticRegistrySubjectKind,
+    SemanticRegistryValue, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeChecker, TypeInfo, constructors,
+    dotted_path_segments, errors,
+};
 
 impl TypeChecker {
     /// Validate compiler-recognized typed declaration descriptions before the callable body opens its local scope.

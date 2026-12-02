@@ -8,12 +8,14 @@ from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.unit_document import encode_unit_document, decode_unit_document
 from pub::incan_platform.trace import Operation
-from files import read_json
+from files import read_bytes, read_json
 from jec import begin, record
 from observation import SourceReading
 from publication import publish, publish_binary
 from toolchain import Toolchain
 from unit import UnitDescription
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def descriptor_path(directory: Path, stem: str, typed: bool) -> Path:
@@ -35,7 +37,7 @@ pub model CompilerSourceCapture:
         if not toolchain.captured_source_inputs:
             return Ok(CompilerSourceCapture())
         if let Some(found) = readings:
-            directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+            directory = io_result(TemporaryDirectory.try_new())?
             captured = found.as_ref()
             for path in captured.keys():
                 filename = hexlify(sha256.digest(str(path).encode("utf-8"))) + ".source"
@@ -59,11 +61,11 @@ pub def publish_unit_document(path: Path, unit: UnitDescription, typed: bool) ->
     document = unit.to_json()
     if typed:
         return publish_binary(path, encode_unit_document(document)?)
-    return publish(path, document.to_pretty_json().map_err((error) => error.message())?)
+    return publish(path, json_result(document.to_pretty_json())?)
 
 
 pub def read_unit_document(path: Path) -> Result[JsonValue, str]:
     """Read the descriptor selected by the measured compiler generation."""
     if path.name().endswith(".unit.crumb"):
-        return decode_unit_document(path.read_bytes().map_err((error) => error.message())?)
+        return decode_unit_document(read_bytes(path)?)
     return read_json(path)

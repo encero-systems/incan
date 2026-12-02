@@ -12,6 +12,7 @@ from project_lock import LockCommand, ensure_project_lock, lock_project
 from registry_units import RegistryUnits
 from rust_registry import project_registry
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 def app(root: Path, version: str) -> Result[None, str]:
@@ -26,7 +27,7 @@ def app(root: Path, version: str) -> Result[None, str]:
 
 def physical(root: Path) -> Result[Path, str]:
     """The root as commands resolve it, so its lock path is the one they key a closure by."""
-    return root.resolve().map_err((error) => error.message())
+    return io_result(root.resolve())
 
 
 def root_version(lock: OvenLock) -> str:
@@ -153,7 +154,7 @@ pub def test_build_and_test_leave_a_committed_lock_byte_identical() -> Result[No
     tested, test_errors = command(incan, ["test", root.0], root)?
     assert tested, f"incan test failed: {test_errors}"
     assert read(lock_path(root))? == before, "incan test rewrote the committed lock"
-    lock_path(root).unlink().map_err((error) => error.message())?
+    io_result(lock_path(root).unlink())?
     rebuilt, rebuild_errors = command(oven, ["build", root.0], root)?
     assert rebuilt, f"oven build without a lock failed: {rebuild_errors}"
     assert not lock_path(root).exists(), "oven build created oven.lock"

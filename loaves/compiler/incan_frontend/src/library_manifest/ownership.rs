@@ -525,7 +525,7 @@ impl super::LibraryManifest {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CheckedOwnershipContract, OwnershipExport, OwnershipMode, TypeRef, exported_contracts, project};
     use crate::library_exports::{CheckedExportKind, collect_checked_public_exports};
     use crate::library_manifest::{CheckedExportReplay, LibraryManifest};
     use crate::{lexer, parser, typechecker::TypeChecker};

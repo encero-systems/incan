@@ -8,6 +8,7 @@ publisher revision. The candidate writes its own closure while sharing the seed'
 from std.fs import Path
 from std.json import JsonValue
 from release_support import write_json
+from check_support import io_result, json_result, make_directory, required_items
 
 pub const REGISTRY_CHECKSUMS: str = "scripts/registry-checksums.json"
 
@@ -38,16 +39,16 @@ pub def write_checksummed_registry(toolchain: Path, pins: Path) -> Result[None, 
         return Err(f"the candidate manifest names its seed registry closure by a relative path: {seed_closure}")
     source = Path(seed_closure)
     closure = checksummed_closure(read_json(source)?, read_json(pins)?)?
-    mut fields = document.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(document.expect_object())?
     fields["registry_units"] = JsonValue.string("registry/closure.json")
-    siblings = source.parent().iterdir().map_err((error) => error.message())?
+    siblings = io_result(source.parent().iterdir())?
 
     # 2. Keep the seed's compiled artifacts and selection under their original identities.
     registry = toolchain.joinpath("registry")
-    registry.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(registry)?
     for child in siblings:
         if child.name() != source.name():
-            registry.joinpath(child.name()).symlink_to(child).map_err((error) => error.message())?
+            io_result(registry.joinpath(child.name()).symlink_to(child))?
 
     # 3. Publish the checked closure before naming it from the candidate manifest.
     write_json(registry.joinpath("closure.json"), closure)?
@@ -69,9 +70,7 @@ pub def checksummed_closure(closure: JsonValue, pins: JsonValue) -> Result[JsonV
     checksums = pins.require("checksums").map_err((error) => f"{REGISTRY_CHECKSUMS}: {error.message()}")?
     mut units: list[JsonValue] = []
     mut unpinned: list[str] = []
-    listed: list[JsonValue] = closure.require("units").map_err((error) => error.message())?.expect_array().map_err(
-        (error) => error.message(),
-    )?
+    listed: list[JsonValue] = required_items(closure, "units")?
     for item in listed:
         loaf = optional_text(item, "loaf")?
         version = optional_text(item, "version")?
@@ -81,12 +80,12 @@ pub def checksummed_closure(closure: JsonValue, pins: JsonValue) -> Result[JsonV
                 unpinned.append(f"{loaf} {version}")
             continue
         checksum = unit_source_checksum(item, pins, loaf, version, upstream)?
-        mut unit = item.expect_object().map_err((error) => error.message())?
+        mut unit = json_result(item.expect_object())?
         unit["checksum"] = JsonValue.string(checksum)
         units.append(JsonValue.object(unit))
     if len(unpinned) > 0:
         return Err(f"{REGISTRY_CHECKSUMS} pins no checksum for: {", ".join(sorted(unpinned))}")
-    mut fields = closure.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(closure.expect_object())?
     fields["units"] = JsonValue.array(units)
     return Ok(JsonValue.object(fields))
 

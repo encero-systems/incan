@@ -3,7 +3,7 @@
 //! These helpers validate collection literal expressions and compute container element types using the current
 //! checker's compatibility rules.
 
-use crate::ast::*;
+use crate::ast::{DictEntry, Expr, ListEntry, Span, Spanned};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
 use crate::symbols::{ResolvedType, TypeInfo};
 use crate::typechecker::helpers::{collection_type_id, dict_ty, list_ty, set_ty};

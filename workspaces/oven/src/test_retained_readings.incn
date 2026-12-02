@@ -3,11 +3,13 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from home_paths import home
 from retained_reading_records import DESUGARER, ReadingKind
 from retained_readings import recall, retain_content
 from scratch import scratch_directory
+from files import json_text, parse_json, read_bytes
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Result[None, str]:
@@ -20,7 +22,7 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
     round_trip(ReadingKind.ProjectLock, lock)?
     for source in ["{}", "{\"artifact_kind\":\"NativeWorker\"}",
         "{\"unit_identity\":\"unit\",\"artifact_kind\":\"NativeWorker\",\"abi_version\":2,\"relative_path\":\"worker\",\"sha256\":\"bytes\"}"]:
-        artifact = parse(source).map_err((error) => error.message())?
+        artifact = parse_json(source)?
         round_trip(ReadingKind.Vocabulary, JsonValue.object({
             "digest": JsonValue.string("file-sha"), "fields": JsonValue.object({DESUGARER: artifact}),
         }))?
@@ -33,12 +35,13 @@ pub def test_each_retained_family_keeps_its_exact_value_and_generation() -> Resu
 
 
 def round_trip(kind: ReadingKind, value: JsonValue) -> Result[None, str]:
+    """Verify that the typed Crumb value round-trips only for the same source, selector, and stamp."""
     encoded = kind.encode("file", "selector", "stamp", value)?
     assert encoded[:4] == b"CRMB"
     match kind.decode(encoded, "file", "selector", "stamp")?:
         None => return Err("missing exact typed reading")
         Some(decoded) =>
-            assert decoded.to_json().map_err((error) => error.message())? == value.to_json().map_err((error) => error.message())?
+            assert json_text(decoded)? == json_text(value)?
     assert kind.decode(encoded, "different", "selector", "stamp")? is None
     assert kind.decode(encoded, "file", "changed", "stamp")? is None
     assert kind.decode(encoded, "file", "selector", "new")? is None
@@ -53,25 +56,25 @@ pub def test_home_cache_reads_legacy_lock_and_publishes_typed_replacement() -> R
     stamp = "locked-inputs"
     name = hexlify(sha256.digest(f"{source.0}\n{selected}".encode("utf-8")))[:32]
     directory = home()?.joinpath("cache").joinpath("retained-readings")
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    io_result(directory.mkdir(true, true))?
     legacy = directory.joinpath(name + ".json")
     value = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:old")})
     record = JsonValue.object({
         "schema": JsonValue.string("incan.oven.retained-reading/2"), "source": JsonValue.string(source.0),
         "selection": JsonValue.string(selected), "stamp": JsonValue.string(stamp), "value": value,
     })
-    legacy.write_bytes(record.to_json().map_err((error) => error.message())?.encode("utf-8")).map_err((error) => error.message())?
+    io_result(legacy.write_bytes(json_text(record)?.encode("utf-8")))?
     assert recall(source, selected, stamp, ReadingKind.ProjectLock) is not None
     assert recall(source, selected, "changed", ReadingKind.ProjectLock) is None
     newer = JsonValue.object({"manifest": JsonValue.string("loaf.toml"), "digest": JsonValue.string("sha256:new")})
     retain_content(source, selected, stamp, newer)
     typed = directory.joinpath(name + ".crumb")
-    assert typed.read_bytes().map_err((error) => error.message())?[:4] == b"CRMB"
+    assert read_bytes(typed)?[:4] == b"CRMB"
     match recall(source, selected, stamp, ReadingKind.ProjectLock):
         None => return Err("new lock generation is missing")
-        Some(found) => assert found.to_json().map_err((error) => error.message())? == newer.to_json().map_err((error) => error.message())?
-    typed.write_bytes(b"incomplete").map_err((error) => error.message())?
+        Some(found) => assert json_text(found)? == json_text(newer)?
+    io_result(typed.write_bytes(b"incomplete"))?
     assert recall(source, selected, stamp, ReadingKind.ProjectLock) is None
-    typed.unlink().map_err((error) => error.message())?
-    legacy.unlink().map_err((error) => error.message())?
+    io_result(typed.unlink())?
+    io_result(legacy.unlink())?
     return Ok(None)

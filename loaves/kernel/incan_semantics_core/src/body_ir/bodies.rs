@@ -1,6 +1,12 @@
 //! Bodies, native attributes, checked input profiles, and body representation and generator queries.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, Block, CallableParam, CallableParamDefault, CallableRepresentation, CanonicalSymbolId,
+    CollectionTypeId, CompilerNodeId, Deserialize, HirSourceSpan, IncanType, LocalDecl, LocalId, LocalOrigin,
+    PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind, TraitTypeArgument,
+    render_block, shared_identities,
+};
+use std::fmt::Write as _;
 
 /// Body IR v0 for a single function or method.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

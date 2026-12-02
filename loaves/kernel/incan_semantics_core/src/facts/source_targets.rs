@@ -1,6 +1,6 @@
 //! Semantic source targets and source target kinds.
 
-use super::*;
+use super::{Deserialize, Serialize, fmt};
 
 /// Compiler-proven source declaration target.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]

@@ -13,8 +13,9 @@ from pub::internal_models.records import ReadReceipt, ReadWitness, RecordRequest
 from compiler_graph_rows import read_evaluation
 from compiler_graph_records import evaluation_record_key
 from decimal_text import digits_only
-from json_fields import required_items, required_text
+from json_fields import required_int, required_items, required_text
 from store_path_conversion import store_path
+from pub::incan_platform.error_text import store_result
 
 const RECEIPT_KEY_PREFIX: str = "incan.engine.receipt\t"
 
@@ -40,7 +41,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
     for demand in required_items(report, "graph_demands")?:
         role = required_text(demand, "role")?
         directory = required_text(demand, "store")?
-        generation = demand.require("generation").map_err((error) => error.message())?.expect_int().map_err((error) => error.message())?
+        generation = required_int(demand, "generation")?
         manifest = required_text(demand, "manifest")?
         view = required_text(demand, "view")?
         key = required_text(demand, "key")?
@@ -65,7 +66,7 @@ pub def required_graph_frames(report: JsonValue, store: Path) -> Result[GraphFra
             return Err("incomplete graph snapshot identity")
         witness = manifest + "/" + view
         if witness not in snapshots:
-            snapshots[witness] = read_manifest(store_path(store), generation, manifest, view).map_err((error) => error.message())?
+            snapshots[witness] = store_result(read_manifest(store_path(store), generation, manifest, view))?
         selected = snapshots[witness]
         if selected.generation != generation:
             return Err("graph selector generation differs from its selected snapshot")
@@ -107,10 +108,10 @@ def select_witness_frames(
     """Recover the exact typed request and independently resolve its selected frame or page."""
     fields = selection.split("\t")
     if len(fields) < 3 or len(fields[0]) != 64:
-        return Err("invalid graph witness identity")
+        return Err(f"invalid graph witness identity {selection}")
     ordinal_text = fields[1]
     if ordinal_text == "" or len(ordinal_text) > 9 or not digits_only(ordinal_text):
-        return Err("invalid graph witness ordinal")
+        return Err(f"invalid graph witness ordinal {ordinal_text}")
     ordinal = int(ordinal_text)
     # Only the first two delimiters belong to the event. The canonical key can end in an empty field.
     key = selection[len(fields[0]) + len(ordinal_text) + 2:]
@@ -124,10 +125,10 @@ def select_witness_frames(
     if let RecordSelection.Members(page) = request.selection:
         if request.key.family != OVERLOAD_MEMBERS:
             if page.order != "canonical" or request.byte_limit <= 0:
-                return Err("invalid membership request in graph witness")
-            members = lookup_members(
-                selected, key, page.lower, page.upper, page.continuation, request.byte_limit,
-            ).map_err((error) => error.message())?
+                return Err(f"invalid membership request in graph witness {ordinal} of receipt {fields[0]}")
+            members = store_result(
+                lookup_members(selected, key, page.lower, page.upper, page.continuation, request.byte_limit),
+            )?
             names = [member.key[len(key) + 1:] for member in members.members]
             if len("\n".join(names).encode("utf-8")) > request.byte_limit:
                 return Err("membership result exceeds the graph witness's byte limit")
@@ -162,7 +163,7 @@ class ReceiptViews:
     pub def read(mut self, selected: Snapshot, key: str) -> Result[Rc[ReadReceipt], str]:
         """Authenticate the selected content root once, sharing the immutable receipt across its witnesses."""
         if not key.startswith(RECEIPT_KEY_PREFIX) or len(key) != len(RECEIPT_KEY_PREFIX) + 64:
-            return Err("invalid graph receipt key")
+            return Err(f"invalid graph receipt key {key}")
         # The view length keeps arbitrary view text separate from the canonical receipt key.
         identity = f"{selected.generation}:{selected.digest}:{len(selected.view)}:{selected.view}{key}"
         if let Some(prior) = self.by_view.get(identity):
@@ -182,10 +183,11 @@ def frame_location(selected: Snapshot, key: str) -> Result[Option[Location], str
 
 def required_value(selected: Snapshot, key: str) -> Result[bytes, str]:
     """Read the bytes of a live graph record selected by the current pinned view."""
-    match get(selected, key).map_err((error) => error.message())?:
+    match store_result(get(selected, key))?:
         Some(value) => return Ok(value)
         None => return Err("missing certified graph value: " + key)
 
 
 def add_frame(mut result: GraphFrames, key: str, location: Location) -> None:
+    """Record the selected frame's byte length once per value digest and record key."""
     result.lengths[hexlify(location.digest) + "\t" + key] = location.length

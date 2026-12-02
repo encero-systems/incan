@@ -5,7 +5,13 @@
 //! together.
 
 use super::schema_function_records::CALL_EXCLUSIVE_CLOSURE;
-use crate::records::prelude::*;
+use crate::records::prelude::{
+    ProductNominal, StoredOperand, StoredPlace, StoredSpan, StoredStatement, StoredType, Wire, WireField,
+    WirePositions, alternative, boolean_value, list, number, read_list, read_product_nominal, read_stored_operand,
+    read_stored_place, read_stored_span, read_stored_statement, read_stored_type, required, text, unit, wire_fields,
+    wire_product_nominal, wire_stored_operand, wire_stored_place, wire_stored_span, wire_stored_statement,
+    wire_stored_type, wire_variant,
+};
 
 /// The stored form of `StoredBlock` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]

@@ -1,0 +1,81 @@
+"""Frame one selected recorded Rust fact for the ordinary compiler without reselecting the manifest."""
+
+from std.fs import Path
+from closure_sources import StagedSource
+from files import make_directory
+from rust_fact_out import OutSource, PreparedOut, resolve_link_out, restore_out
+from rust_fact_selection import FactVariableValue, RecordedRustFact, fact_cfg
+from unit_freshness import fingerprint
+from pub::incan_platform.error_text import io_result
+
+
+pub model PreparedRustInputs:
+    """The selected fact's ordinary Rust flags, explicit process environment and restored output authority."""
+
+    pub cfg: list[str]
+    pub environment: Dict[str, str]
+    pub out: Option[PreparedOut]
+
+
+pub def prepare_rust_inputs(
+    source: StagedSource, fact: RecordedRustFact, environment: Dict[str, str],
+) -> Result[PreparedRustInputs, str]:
+    """Restore checked outputs before use and resolve only the environment values this fact actually declares."""
+    mut restore = len(fact.out) > 0
+    for variable in fact.environment:
+        if let FactVariableValue.Out(_) = variable.value:
+            restore = true
+    mut out: Option[PreparedOut] = None
+    mut effective = environment
+    if restore:
+        prepared = restore_out(source, fact.out, output_destination(source, fact)?)?
+        effective["OUT_DIR"] = prepared.root.0
+        out = Some(prepared)
+    for variable in fact.environment:
+        value = effective_value(variable.name, variable.value, out)?
+        if variable.name == "OUT_DIR" and effective.get("OUT_DIR", "") != value:
+            return Err("the recorded Rust fact cannot replace its restored OUT_DIR")
+        effective[variable.name] = value
+    return Ok(PreparedRustInputs(cfg=fact_cfg(fact), environment=effective, out=out))
+
+
+def output_destination(source: StagedSource, fact: RecordedRustFact) -> Result[Path, str]:
+    """Assign one fresh source-relative directory to the exact selected fact across this invocation's locks."""
+    binding = fact.binding
+    name = fingerprint(
+        ["incan.oven.issued-out/1", source.manifest_digest, binding.toolchain, binding.target, binding.profile]
+        + binding.features,
+    )?
+    base = source.root.joinpath(".oven-issued-out")
+    make_directory(base)?
+    physical = io_result(base.resolve())?
+    if physical.0 != base.0:
+        return Err(f"{base.0}: issued OUT_DIR staging crosses a symbolic link")
+    return Ok(base.joinpath(name))
+
+
+def effective_value(name: str, value: FactVariableValue, prepared: Option[PreparedOut]) -> Result[str, str]:
+    """Keep literal values literal and bind an out value to the restored physical file or directory."""
+    match value:
+        FactVariableValue.Literal(text) => return Ok(text)
+        FactVariableValue.Out(relative) =>
+            match prepared:
+                Some(out) => return out_location(name, relative, out)
+                None => return Err(f"{name}: a recorded out value has no restored output directory")
+
+
+def out_location(name: str, relative: str, out: PreparedOut) -> Result[str, str]:
+    """Require an exact committed file or a physical directory formed by committed outputs."""
+    if relative == ".":
+        return Ok(out.root.0)
+    if relative in out.files:
+        path = resolve_link_out(out, OutSource(name=name, path=relative, digest=out.files[relative]))?
+        return Ok(path.0)
+    for member in out.files.keys():
+        if member.startswith(relative + "/"):
+            directory = out.root.joinpath(relative)
+            physical = directory.resolve().map_err((error) => f"{name}: {error.message()}")?
+            if physical.0 != directory.0 or not directory.is_dir():
+                return Err(f"{name}: the recorded out directory differs from its restored path")
+            return Ok(directory.0)
+    return Err(f"{name}: the recorded out location names no committed input")

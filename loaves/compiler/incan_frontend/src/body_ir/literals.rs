@@ -3,10 +3,13 @@
 //! storage. List spreads capture their source contents before subsequent entries can mutate them; ordinary collection
 //! handles retain their borrowing rules.
 
-use super::args::*;
-use super::primitives::*;
-use super::refusals::*;
-use super::*;
+use super::args::fixed_elements;
+use super::primitives::{RANGE_UNIT_STEP, result_error_type, result_type_parts};
+use super::refusals::surface_expr_label;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, IncanPrimitiveType, IncanType, KeywordId,
+    SurfaceFeatureKey, ast, bir, hir_span,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower a list literal, including spread entries, into a [`bir::AggregateKind::List`] aggregate.

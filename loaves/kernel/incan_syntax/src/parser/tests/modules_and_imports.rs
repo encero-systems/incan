@@ -2,7 +2,10 @@
 //! import` forms (`pub` re-exports, `rust::` versions and features, parenthesized item lists (#116), keyword path
 //! segments and item names) and RFC 171's targeted refusal of the retired `rust.module()` directive.
 
-use super::*;
+use super::{
+    CompileError, Declaration, ImportKind, ParseCase, Program, RefusalCase, Spanned, TestModuleDecl, Visibility, lexer,
+    parse_str, parse_with_module_path, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 fn parse_str_with_module_path(source: &str, module_path: Option<&str>) -> Result<Program, Vec<CompileError>> {
     let tokens = lexer::lex(source).map_err(|_| vec![])?;
@@ -39,10 +42,10 @@ fn test_parse_relative_import_levels() -> Result<(), Vec<CompileError>> {
     ] {
         let program = parse_str(source)?;
         let Some(Declaration::Import(import)) = program.declarations.first().map(|decl| &decl.node) else {
-            panic!("{source}: expected an import declaration");
+            return Err(test_failure(format!("{source}: expected an import declaration")));
         };
         let ImportKind::From { module, .. } = &import.kind else {
-            panic!("{source}: expected a from-import");
+            return Err(test_failure(format!("{source}: expected a from-import")));
         };
         assert_eq!(module.parent_levels, levels, "{source}");
         assert_eq!(module.segments, segments, "{source}");
@@ -58,11 +61,11 @@ fn test_parse_pub_from_in_src_lib_is_public_reexport() -> Result<(), Vec<Compile
     assert_eq!(program.declarations.len(), 1);
 
     let Declaration::Import(import) = &program.declarations[0].node else {
-        panic!("Expected import declaration");
+        return Err(test_failure("Expected import declaration"));
     };
     assert!(matches!(import.visibility, Visibility::Public));
     let ImportKind::From { module, items } = &import.kind else {
-        panic!("Expected from-import");
+        return Err(test_failure("Expected from-import"));
     };
     assert_eq!(module.segments, vec!["widgets".to_string()]);
     assert_eq!(items.len(), 2);
@@ -80,11 +83,11 @@ fn test_parse_pub_from_in_src_main_is_public_reexport() -> Result<(), Vec<Compil
     assert_eq!(program.declarations.len(), 1);
 
     let Declaration::Import(import) = &program.declarations[0].node else {
-        panic!("Expected import declaration");
+        return Err(test_failure("Expected import declaration"));
     };
     assert!(matches!(import.visibility, Visibility::Public));
     let ImportKind::From { module, items } = &import.kind else {
-        panic!("Expected from-import");
+        return Err(test_failure("Expected from-import"));
     };
     assert_eq!(module.segments, vec!["widgets".to_string()]);
     assert_eq!(items.len(), 1);
@@ -100,7 +103,7 @@ fn test_parse_pub_from_rust_in_src_module_is_public_reexport() -> Result<(), Vec
     assert_eq!(program.declarations.len(), 1);
 
     let Declaration::Import(import) = &program.declarations[0].node else {
-        panic!("Expected import declaration");
+        return Err(test_failure("Expected import declaration"));
     };
     assert!(matches!(import.visibility, Visibility::Public));
     let ImportKind::RustFrom {
@@ -110,7 +113,7 @@ fn test_parse_pub_from_rust_in_src_module_is_public_reexport() -> Result<(), Vec
         ..
     } = &import.kind
     else {
-        panic!("Expected rust from-import");
+        return Err(test_failure("Expected rust from-import"));
     };
     assert_eq!(crate_name, "time");
     assert!(path.is_empty());
@@ -223,11 +226,11 @@ module tests:
                             assert_eq!(path.parent_levels, 0);
                             assert!(!path.is_absolute);
                         }
-                        _ => panic!("Expected module import"),
+                        _ => return Err(test_failure("Expected module import")),
                     }
                     assert_eq!(i.alias, Some("pl".to_string()));
                 }
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -250,9 +253,9 @@ module tests:
                         assert_eq!(features, &vec!["full".to_string(), "macros".to_string()]);
                         assert_eq!(i.alias, Some("rt".to_string()));
                     }
-                    _ => panic!("Expected rust crate import"),
+                    _ => return Err(test_failure("Expected rust crate import")),
                 },
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -277,9 +280,9 @@ module tests:
                         assert_eq!(items.len(), 1);
                         assert_eq!(items[0].name, "Instant");
                     }
-                    _ => panic!("Expected rust from import"),
+                    _ => return Err(test_failure("Expected rust from import")),
                 },
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -300,9 +303,9 @@ module tests:
                         assert_eq!(version, &None);
                         assert_eq!(features, &vec!["full".to_string()]);
                     }
-                    _ => panic!("Expected rust module import"),
+                    _ => return Err(test_failure("Expected rust module import")),
                 },
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -318,9 +321,9 @@ module tests:
                         assert!(path.is_empty());
                         assert_eq!(i.alias.as_deref(), Some("lib"));
                     }
-                    _ => panic!("Expected pub library import"),
+                    _ => return Err(test_failure("Expected pub library import")),
                 },
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -340,9 +343,9 @@ module tests:
                         assert_eq!(items[1].name, "make_widget");
                         assert_eq!(items[1].alias.as_deref(), Some("build_widget"));
                     }
-                    _ => panic!("Expected pub from import"),
+                    _ => return Err(test_failure("Expected pub from import")),
                 },
-                _ => panic!("Expected import"),
+                _ => return Err(test_failure("Expected import")),
             }
             Ok(())
         },
@@ -488,9 +491,9 @@ module tests:
                         assert_eq!(items[0].name, "CategoryId");
                         assert_eq!(items[0].alias, None);
                     }
-                    _ => panic!("Expected From import"),
+                    _ => return Err(test_failure("Expected From import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -507,9 +510,9 @@ module tests:
                         assert_eq!(items[0].name, "CategoryId");
                         assert_eq!(items[1].name, "TagId");
                     }
-                    _ => panic!("Expected From import"),
+                    _ => return Err(test_failure("Expected From import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -528,9 +531,9 @@ module tests:
                         assert_eq!(items[1].name, "TagId");
                         assert_eq!(items[2].name, "OtherId");
                     }
-                    _ => panic!("Expected From import"),
+                    _ => return Err(test_failure("Expected From import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -547,9 +550,9 @@ module tests:
                         assert_eq!(items[0].name, "CategoryId");
                         assert_eq!(items[1].name, "TagId");
                     }
-                    _ => panic!("Expected From import"),
+                    _ => return Err(test_failure("Expected From import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -568,9 +571,9 @@ module tests:
                         assert_eq!(items[1].name, "TagId");
                         assert_eq!(items[1].alias, None);
                     }
-                    _ => panic!("Expected From import"),
+                    _ => return Err(test_failure("Expected From import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -588,9 +591,9 @@ module tests:
                         assert_eq!(items[0].name, "Value");
                         assert_eq!(items[1].name, "Map");
                     }
-                    _ => panic!("Expected RustFrom import"),
+                    _ => return Err(test_failure("Expected RustFrom import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -614,9 +617,9 @@ module tests:
                         assert_eq!(items[3].name, "Expr");
                         assert_eq!(items[3].alias, None);
                     }
-                    _ => panic!("Expected RustFrom import"),
+                    _ => return Err(test_failure("Expected RustFrom import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -642,9 +645,9 @@ module tests:
                         assert_eq!(items[0].name, "Value");
                         assert_eq!(items[1].name, "Map");
                     }
-                    _ => panic!("Expected RustFrom import"),
+                    _ => return Err(test_failure("Expected RustFrom import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -668,9 +671,9 @@ module tests:
                         assert_eq!(items[0].name, "Binary");
                         assert_eq!(items[1].name, "Boolean");
                     }
-                    _ => panic!("Expected RustFrom import"),
+                    _ => return Err(test_failure("Expected RustFrom import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -692,9 +695,9 @@ module tests:
                         assert!(version.is_none());
                         assert!(features.is_empty());
                     }
-                    _ => panic!("Expected RustCrate import"),
+                    _ => return Err(test_failure("Expected RustCrate import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },
@@ -718,9 +721,9 @@ module tests:
                         assert_eq!(items[0].name, "type");
                         assert_eq!(items[0].alias.as_deref(), Some("proto_type"));
                     }
-                    _ => panic!("Expected RustFrom import"),
+                    _ => return Err(test_failure("Expected RustFrom import")),
                 },
-                _ => panic!("Expected import declaration"),
+                _ => return Err(test_failure("Expected import declaration")),
             }
             Ok(())
         },

@@ -9,7 +9,9 @@ from rust::std::fs import OpenOptions, Permissions, metadata, remove_file, renam
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt, symlink
 from compare import compare
 from files import (
+    io_result,
     items,
+    json_result,
     json_text,
     optional_text as string_field,
     parse_json,
@@ -43,7 +45,7 @@ pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list
     3. Check exported documents from successful inspections and the editor's report of an expected vocabulary refusal.
     """
     # Resolve once so graph file records, git history and editor URIs share the same project identity.
-    project = selected.resolve().map_err((error) => error.message())?
+    project = io_result(selected.resolve())?
     mut stdout = ""
     mut stderr = ""
     mut code: Option[int] = Some(0)
@@ -267,7 +269,7 @@ def prefix_comment(source: Path) -> str:
 def library_artifacts(project: Path) -> Result[list[str], str]:
     """Record ordinary library observations; executable vocabulary providers are an inspection prerequisite."""
     mut result: list[str] = []
-    for artifact in project.rglob("*.incnbody").map_err((error) => error.message())?:
+    for artifact in io_result(project.rglob("*.incnbody"))?:
         if executed_vocabulary(artifact)?:
             continue
         name = f"{artifact.0}"
@@ -312,7 +314,7 @@ def snapshot_status_command(header: JsonValue, snapshot: str) -> list[str]:
 
 def snapshot_stale(document: str) -> Result[bool, str]:
     """Read the public snapshot-status flag without accepting absent or malformed responses."""
-    return required(parse_json(document)?, "stale")?.expect_bool().map_err((error) => error.message())
+    return json_result(required(parse_json(document)?, "stale")?.expect_bool())
 
 
 def replace_with_time_preserved(path: Path, content: str) -> Result[None, str]:
@@ -566,10 +568,10 @@ def check_definition_selection(incan: str, project: Path, identifier: str) -> Re
         if result.code != Some(0):
             return Err(f"a structured definition query failed: {result.stderr}")
         records = items(parse_json(result.stdout)?)?
-        digests = required(records[0], "declaration_digests")?.expect_object().map_err((error) => error.message())?
+        digests = json_result(required(records[0], "declaration_digests")?.expect_object())?
         if len(records) != limit + 1 or len(digests) > limit:
             return Err("a structured definition answer contains unselected records or digest metadata")
-        remaining = required(records[0], "remaining_hits")?.expect_int().map_err((error) => error.message())?
+        remaining = json_result(required(records[0], "remaining_hits")?.expect_int())?
         if remaining != 1 - limit:
             return Err("a structured definition answer lost its exact truncation count")
     return Ok(None)
@@ -664,7 +666,7 @@ def check_published_graph(incan: str, project: Path) -> Result[None, str]:
         remove(graph)?
     legacy = invoke(incan, arguments, project, environment)?
     if library_artifacts(project)? != bodies:
-        return Err("missing graph-view repair changed an unaffected compiled body")
+        return Err(f"missing graph-view repair changed an unaffected compiled body in {project.0}")
     repeated = invoke(incan, arguments, project, environment)?
     stable = legacy.stdout == repeated.stdout and legacy.code == repeated.code
     if legacy.code != Some(0) or legacy.stdout != original.stdout or not stable:
@@ -685,9 +687,7 @@ def check_linked_view(
 ) -> Result[None, str]:
     """A linked library directory is rebuilt as a real view without repairing files in its referent."""
     directory = graph.parent()
-    temporary = TemporaryDirectory
-        .try_new_with("graph-view-", "", Some(directory.parent()))
-        .map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new_with("graph-view-", "", Some(directory.parent())))?
     referent = temporary.path().joinpath("original")
     rename(directory.0, referent.0).map_err((error) => str(error))?
     symlink(referent.0, directory.0).map_err((error) => str(error))?

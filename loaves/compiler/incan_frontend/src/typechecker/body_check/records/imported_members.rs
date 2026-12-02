@@ -1,6 +1,9 @@
 //! Members of imported nominals that a body record may name.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, TypeChecker,
+    stable_member_identity,
+};
 use crate::symbols::{SymbolKind, TraitInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
 

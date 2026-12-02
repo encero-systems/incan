@@ -43,18 +43,29 @@ pub fn read_source_for_diagnostics(file_path: &str) -> Result<String, CliDiagnos
     })
 }
 
+/// Why an activation's `--captured-sources` option names no usable request directory.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CapturedSourcesError {
+    /// The named directory is relative or is not an existing directory.
+    #[error("invalid captured source directory: {}", .0.display())]
+    InvalidDirectory(PathBuf),
+    /// The option ends the arguments without naming a directory.
+    #[error("--captured-sources requires a request directory")]
+    MissingDirectory,
+}
+
 /// Take the optional captured-source directory from an activation's private arguments. Durable caller descriptions
 /// never point into another request's temporary directory.
-pub fn captured_source_options(arguments: &[String]) -> Result<(Option<&Path>, &[String]), String> {
+pub fn captured_source_options(arguments: &[String]) -> Result<(Option<&Path>, &[String]), CapturedSourcesError> {
     match arguments {
         [flag, directory, rest @ ..] if flag == "--captured-sources" => {
             let directory = Path::new(directory);
             if !directory.is_absolute() || !directory.is_dir() {
-                return Err(format!("invalid captured source directory: {}", directory.display()));
+                return Err(CapturedSourcesError::InvalidDirectory(directory.to_path_buf()));
             }
             Ok((Some(directory), rest))
         }
-        [flag] if flag == "--captured-sources" => Err("--captured-sources requires a request directory".into()),
+        [flag] if flag == "--captured-sources" => Err(CapturedSourcesError::MissingDirectory),
         _ => Ok((None, arguments)),
     }
 }
@@ -80,7 +91,7 @@ pub fn read_captured_source(directory: &Path, logical: &str) -> CliResult<Option
         .take(MAX_SOURCE_SIZE + 1)
         .read_to_string(&mut source)
         .map_err(|error| CliError::failure(format!("cannot read captured source {logical}: {error}")))?;
-    if bytes as u64 > MAX_SOURCE_SIZE {
+    if !u64::try_from(bytes).is_ok_and(|bytes| bytes <= MAX_SOURCE_SIZE) {
         return Err(CliError::failure(format!(
             "captured source {logical} exceeds {MAX_SOURCE_SIZE} bytes"
         )));

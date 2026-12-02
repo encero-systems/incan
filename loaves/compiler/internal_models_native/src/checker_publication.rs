@@ -2,6 +2,7 @@
 
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row, integer, items, number, text, tuple_items};
+use crate::record_lengths::record_length;
 use internal_models_bindings::{Description, Value};
 use std::collections::{HashMap, HashSet};
 
@@ -74,7 +75,7 @@ fn valid(counts: &CheckerRecordCounts) -> bool {
     }
     for owners in [&counts.restored, &counts.restored_body_ir] {
         let distinct: HashSet<&String> = owners.iter().collect();
-        if owners.len() as i64 > counts.reusable_declarations
+        if record_length(owners.len()) > counts.reusable_declarations
             || owners.iter().any(String::is_empty)
             || distinct.len() != owners.len()
         {

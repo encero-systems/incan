@@ -26,6 +26,7 @@ const DATA: bytes = b"\x00\x01"
 const FULL_GREETING: str = GREETING + " world"
 
 def main() -> None:
+    """Print constant scalars and the sizes of frozen values."""
     print(MAX_RETRIES)
     print(LIMIT)
     print(GREETING)

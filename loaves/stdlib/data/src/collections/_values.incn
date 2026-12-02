@@ -4,6 +4,7 @@ from rust::incan_std_primitives::collections import list_get
 
 
 pub def _value_index[T with (Clone, Eq)](items: list[T], value: T) -> int:
+    """Return the position of the first item equal to `value`, or -1 when none is."""
     for index in range(len(items)):
         if items[index] == value:
             return index
@@ -20,6 +21,7 @@ pub def _contains_value[T with (Clone, Eq)](items: Borrowed[list[T]], value: T) 
 
 
 pub def _value_range[T with (Clone, Ord)](items: list[T], start: T, end: T) -> list[T]:
+    """Return copies of the items with `start <= item < end`, in list order."""
     mut out: list[T] = []
     for item in items:
         value: T = item.clone()

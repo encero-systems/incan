@@ -2,6 +2,7 @@ from pub::routekit import routekit_name
 
 
 def main() -> None:
+    """Demonstrate a health route with two HTTP methods and a middleware clause."""
     let name = routekit_name()
 
     route "/health":

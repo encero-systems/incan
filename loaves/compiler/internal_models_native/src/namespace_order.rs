@@ -3,6 +3,7 @@
 use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{KEY_TYPE, decode_graph_row, encode_graph_row, items, key_value, read_key, text};
 use crate::hex_text::{hexlify, unhexlify};
+use crate::record_lengths::record_length;
 use crate::record_scope::RecordKey;
 use crate::store_record_source::encode_record_key;
 use internal_models_bindings::{Description, Value};
@@ -153,7 +154,7 @@ impl NamespaceOrder {
     /// Whether this authenticated namespace includes every source consumed by a unit-level producer.
     pub fn covers(&self, sources: &HashSet<String>) -> Result<bool, String> {
         if sources.is_empty()
-            || sources.len() as i64 > self.rank + self.members.len() as i64
+            || record_length(sources.len()) > self.rank + record_length(self.members.len())
             || self.certificate.is_empty()
         {
             return Ok(false);
@@ -209,7 +210,7 @@ pub fn decode_namespace_order(certificate: &[u8], expected_origin: &str) -> Resu
         return Err("noncanonical namespace order certificate".into());
     }
     Ok(NamespaceOrder {
-        rank: closure.len() as i64 - members.len() as i64,
+        rank: record_length(closure.len()) - record_length(members.len()),
         evidence: format!("sha256:{}", hexlify(&Sha256::digest(certificate))),
         members,
         certificate: certificate.to_vec(),
@@ -272,7 +273,7 @@ pub fn certified_namespace_order(
             result.insert(
                 module.clone(),
                 NamespaceOrder {
-                    rank: closure.len() as i64 - group.len() as i64,
+                    rank: record_length(closure.len()) - record_length(group.len()),
                     evidence: format!("sha256:{}", hexlify(&Sha256::digest(&certificate))),
                     members: group,
                     certificate,

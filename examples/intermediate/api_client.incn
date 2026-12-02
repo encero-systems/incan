@@ -79,6 +79,7 @@ pub post = partial request(method="POST")
 
 
 def main() -> None:
+    """Exercise the client presets and print the count of calls they share."""
     println(get("/orders"))
     println(post("/orders"))
     println(get("/orders/17", timeout=30.0))

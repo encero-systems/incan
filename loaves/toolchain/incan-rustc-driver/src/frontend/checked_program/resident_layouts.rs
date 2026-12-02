@@ -218,7 +218,10 @@ impl ReturnedRustLayouts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AuthoredRustLayouts, BodyIrModule, EnumDeclaration, RetainedNamespaceBody, ReturnedRustLayouts,
+        take_rust_layouts,
+    };
     use incan_semantics_core::body_ir::native_enum_declaration;
     use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTargetKind};
 

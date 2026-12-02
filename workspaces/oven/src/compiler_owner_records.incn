@@ -9,9 +9,15 @@ from pub::internal_models.records import RecordKey
 
 const BODY_FRAME: bytes = b"bodfrm\x00"
 const ELIGIBILITY: bytes = b"eligib\x00"
+# Where each field of a decoded body frame sits: Crumb orders a record's fields by identity.
+const FRAME_DIGEST_FIELD: int = 0
+const FRAME_BYTES_FIELD: int = 1
+const FRAME_KEY_FIELD: int = 2
+const FRAME_PROFILE_FIELD: int = 3
 
 
 def body_description() -> Description:
+    """Describe the kernel frame, digest, producer profile, and graph key used to verify its owner."""
     return model_description(BODY_FRAME, "incan.graph.executable-owner/2", [
         ModelField(identity=b"digest", name="frame_sha256", storage="binary"),
         ModelField(identity=b"frame_", name="kernel_frame", storage="binary"),
@@ -23,7 +29,7 @@ def body_description() -> Description:
 pub def encode_body_frame(key: RecordKey, profile: str, frame: bytes) -> Result[bytes, str]:
     """Keep every byte of the kernel representation and bind it to the issuing profile and owner."""
     if key.family != "body-ir" or profile == "" or len(frame) == 0:
-        return Err("invalid executable owner frame")
+        return Err(f"invalid executable owner frame for {key.origin} {key.identity}")
     return encode_graph_row(BODY_FRAME, body_description(), [
         required_value(b"digest", Value.Binary(sha256.digest(frame))), required_value(b"frame_", Value.Binary(frame)),
         required_value(b"key___", key_value(key)), required_value(b"profil", Value.Text(profile)),
@@ -33,9 +39,12 @@ pub def encode_body_frame(key: RecordKey, profile: str, frame: bytes) -> Result[
 pub def read_body_frame(key: RecordKey, profile: str, encoded: bytes) -> Result[bytes, str]:
     """Verify the selected owner, profile and kernel bytes before forwarding them to native checking or lowering."""
     fields = decode_graph_row(encoded, BODY_FRAME, body_description(), 4)?
-    if read_key(fields[2].value.clone())? != key or text(fields[3].value)? != profile or key.family != "body-ir":
+    if (
+        read_key(fields[FRAME_KEY_FIELD].value.clone())? != key or text(fields[FRAME_PROFILE_FIELD].value)? != profile
+        or key.family != "body-ir"
+    ):
         return Err("executable owner frame belongs to another key or compiler profile")
-    match (fields[0].value, fields[1].value):
+    match (fields[FRAME_DIGEST_FIELD].value, fields[FRAME_BYTES_FIELD].value):
         (Value.Binary(digest), Value.Binary(frame)) =>
             if len(frame) > 0 and digest == sha256.digest(frame):
                 return Ok(frame)
@@ -44,6 +53,7 @@ pub def read_body_frame(key: RecordKey, profile: str, encoded: bytes) -> Result[
 
 
 def eligibility_description() -> Description:
+    """Describe the selection key and optional reason to require full-source checking."""
     return model_description(ELIGIBILITY, "incan.graph.checking-eligibility/1", [
         ModelField(identity=b"key___", name="record_key", storage=KEY_TYPE),
         ModelField(identity=b"reason", name="full_source_reason", storage="option<string>"),
@@ -61,6 +71,7 @@ pub def encode_eligibility(key: RecordKey, reason: Option[str]) -> Result[bytes,
 
 
 pub def read_eligibility(key: RecordKey, encoded: bytes) -> Result[Option[str], str]:
+    """Read the full-source reason, if any, after confirming the decision belongs to the selected owner."""
     fields = decode_graph_row(encoded, ELIGIBILITY, eligibility_description(), 2)?
     if read_key(fields[0].value.clone())? != key:
         return Err("eligibility belongs to another owner")
@@ -70,4 +81,4 @@ pub def read_eligibility(key: RecordKey, encoded: bytes) -> Result[Option[str], 
             if len(values) == 1:
                 return Ok(Some(text(values[0])?))
         _ => pass
-    return Err("invalid checking eligibility")
+    return Err(f"invalid checking eligibility for {key.origin} {key.identity}")

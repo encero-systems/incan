@@ -97,11 +97,14 @@ pub def utc() -> FixedOffset:
 
 
 pub model _ParsedOffset:
+    """A parsed fixed offset and the input index just past its text."""
+
     pub offset: FixedOffset
     pub next: int
 
 
 pub def _parse_offset(value: str, start: int) -> Result[_ParsedOffset, DateTimeError]:
+    """Parse `Z` or a signed `HHMM` or `HH:MM` offset at `start`; refuses a missing part or out-of-range field."""
     if value[start:start + 1] == "Z":
         return Ok(_ParsedOffset(offset=FixedOffset.utc(), next=start + 1))
     sign = value[start:start + 1]
@@ -121,6 +124,7 @@ pub def _parse_offset(value: str, start: int) -> Result[_ParsedOffset, DateTimeE
 
 
 pub def _format_offset(offset: FixedOffset, colon: bool, use_z: bool) -> str:
+    """Render `offset` as `+HHMM` or `-HHMM`, with a colon when `colon`; a zero offset renders as `Z` when `use_z`."""
     if offset.seconds == 0 and use_z:
         return "Z"
     mut value = offset.seconds

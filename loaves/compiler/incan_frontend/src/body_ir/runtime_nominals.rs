@@ -362,7 +362,7 @@ fn named_leaves(ty: &IncanType, names: &mut BTreeSet<String>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{IncanPrimitiveType, IncanType, TypeCheckInfo, members, project_type};
 
     /// Runtime compatibility paths must retain the primitive declaration as their sole nominal owner.
     #[test]

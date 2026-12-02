@@ -7,7 +7,7 @@ from std.fs import Path
 from std.regex import Regex
 from std.tempfile import TemporaryDirectory
 from check_reference_contract import page_findings, changed_pages
-from check_support import git, read, repository_root
+from check_support import filesystem_error, git, read, repository_root
 from check_test_support import Outcome, write
 
 const FULL_REFERENCE_SCAN: str = "incan run scripts/check_reference_contract.incn -- --all"
@@ -32,8 +32,8 @@ def test_flags_each_rule_in_prose() -> Result[None, str]:
 
 def require_specific_exception_phrases() -> Result[None, str]:
     """Exercise the normal checker with absent, valid and malformed exceptions."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    root = temporary.path().resolve().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
+    root = temporary.path().resolve().map_err(filesystem_error)?
     repository = repository_root()?
     write(root, "AGENTS.md", "")?
     for file in ["check_reference_contract.incn", "check_support.incn"]:
@@ -111,12 +111,12 @@ def test_internal_vocabulary_applies_to_language_pages_only() -> Result[None, st
 
 def test_changed_pages_include_untracked_reference_pages() -> Result[None, str]:
     """Working-tree discovery includes a real untracked reference page in an isolated repository."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     _ = git(root, ["init", "-q"])?
     path = root.joinpath("workspaces/docs-site/docs/tooling/reference/new_contract.md")
-    path.parent().mkdir(True, True).map_err((error) => error.message())?
-    path.write_text("Contract.\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    path.parent().mkdir(true, true).map_err(filesystem_error)?
+    path.write_text("Contract.\n", "utf-8", "strict", None).map_err(filesystem_error)?
     assert changed_pages(root, "")? == ["tooling/reference/new_contract.md"]
     return Ok(None)
 

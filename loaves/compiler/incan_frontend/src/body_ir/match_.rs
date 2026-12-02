@@ -1,10 +1,13 @@
 //! Lowering for `match` expressions and their patterns.
 
 use super::control_flow::intersect_local_states;
-use super::primitives::*;
-use super::reads::*;
-use super::refusals::*;
-use super::*;
+use super::primitives::{is_optional_union, lower_checked_literal, result_type_parts, result_variant_kind};
+use super::reads::{count_reads_in_match_arm, count_reads_in_stmts};
+use super::refusals::{match_pattern_is_supported, tuple_element_types};
+use super::{
+    BodyBuilder, CanonicalSymbolId, CollectionTypeId, ConstructorId, DeriveId, HashMap, HashSet, HirSourceSpan,
+    IncanType, SemanticSourceTargetKind, ast, bir, constructors, derives, hir_span, nominal_carriers, parameter_types,
+};
 
 mod match_lowering;
 mod pattern_lowering;

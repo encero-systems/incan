@@ -1,6 +1,11 @@
 //! Trait abstract-member obligations, default overrides, and cross-trait method collisions.
 
-use super::*;
+use super::{
+    BindingRegistration, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
+    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TypeChecker, builtin_traits,
+    errors, method_infos_identical, property_infos_identical, register_binding, substitute_method_info,
+    substitute_property_info, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Group abstract (`...`) methods required by `trait_name` and its transitive supertraits by method name.

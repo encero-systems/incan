@@ -1,6 +1,8 @@
 //! Validation of retained storage, module declarations, refused features and generic adoptions.
 
-use super::*;
+use super::{
+    BodyIrModule, CompilationAnalysis, DecoratorArg, DecoratorArgValue, DeriveId, Expr, Literal, ParsedModule, derives,
+};
 
 /// Refuse source storage whose checked layout was deliberately omitted from Body IR.
 ///

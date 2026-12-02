@@ -28,6 +28,23 @@ from unit_transport import read_unit_document
 from unit_freshness import artifact_files, record, unit_key
 from codegen import compiled_arguments
 from native_driver_facts import retain_release_driver_facts
+from error_text import json_result
+
+# Where each operand sits on the command line `toolchain_native REPOSITORY [PACKAGE PROFILE]`.
+const REPOSITORY_ARGUMENT: int = 1
+const PACKAGE_ARGUMENT: int = 2
+const PROFILE_ARGUMENT: int = 3
+# Where each operand sits on the command line `toolchain_native REPOSITORY MODE UNIT [DIRECTORY]`.
+const MODE_ARGUMENT: int = 2
+const UNIT_ARGUMENT: int = 3
+const DIRECTORY_ARGUMENT: int = 4
+# Where each operand sits on the command line
+# `toolchain_native --readmit --retain-driver-facts COMPILER_HOME DRIVER LINKER DESTINATION`.
+const RETAIN_OPTION_ARGUMENT: int = 2
+const COMPILER_HOME_ARGUMENT: int = 3
+const DRIVER_ARGUMENT: int = 4
+const LINKER_ARGUMENT: int = 5
+const DESTINATION_ARGUMENT: int = 6
 
 
 def main() -> Result[None, str]:
@@ -41,24 +58,28 @@ def main() -> Result[None, str]:
     # 1. Only support production and a package/profile description are accepted.
     arguments = [argument for argument in args()]
     if len(arguments) >= 2 and arguments[1] == "--readmit":
-        retain_pair = len(arguments) == 7 and arguments[2] == "--retain-driver-facts"
+        retain_pair = len(arguments) == 7 and arguments[RETAIN_OPTION_ARGUMENT] == "--retain-driver-facts"
         if len(arguments) != 2 and not retain_pair:
-            return Err("invalid toolchain readmission operands")
+            return Err(f"invalid toolchain readmission operands: {len(arguments) - 2} after --readmit")
         _ = readmit_selected_installation()?
         if retain_pair:
             return retain_release_driver_facts(
-                Path(arguments[3]), Path(arguments[4]), Path(arguments[5]), Path(arguments[6]),
+                Path(arguments[COMPILER_HOME_ARGUMENT]),
+                Path(arguments[DRIVER_ARGUMENT]),
+                Path(arguments[LINKER_ARGUMENT]),
+                Path(arguments[DESTINATION_ARGUMENT]),
             )
         return Ok(None)
-    if len(arguments) >= 4 and arguments[2] in ["identify", "publish", "codegraph"]:
+    if len(arguments) >= 4 and arguments[MODE_ARGUMENT] in ["identify", "publish", "codegraph"]:
         return publish_prepared(arguments)
     if len(arguments) != 2 and len(arguments) != 4:
         return Err("usage: toolchain_native REPOSITORY [PACKAGE PROFILE]")
     # 2. Both modes use the same selected source tree and native generation.
-    repository = Path(arguments[1]).resolve().map_err((error) => f"cannot {error.message()}")?
+    repository = Path(arguments[REPOSITORY_ARGUMENT]).resolve().map_err((error) => f"cannot {error.message()}")?
     # 3. Describing source never rebuilds the installed native support it binds.
     if len(arguments) == 4:
-        return describe_standard(repository, arguments[2], arguments[3], load_toolchain()?)
+        package, profile = arguments[PACKAGE_ARGUMENT], arguments[PROFILE_ARGUMENT]
+        return describe_standard(repository, package, profile, load_toolchain()?)
     return publish_support(repository)
 
 
@@ -73,13 +94,13 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
     """
     # 1. The script supplies the same prepared inputs the compiler consumes, including checked source interfaces.
     if (
-        (arguments[2] == "identify" and len(arguments) != 4)
-        or (arguments[2] in ["publish", "codegraph"] and len(arguments) != 5)
+        (arguments[MODE_ARGUMENT] == "identify" and len(arguments) != 4)
+        or (arguments[MODE_ARGUMENT] in ["publish", "codegraph"] and len(arguments) != 5)
     ):
         return Err(
             "usage: toolchain_native REPOSITORY identify UNIT | publish UNIT DIRECTORY | codegraph UNIT DIRECTORY",
         )
-    path = Path(arguments[3])
+    path = Path(arguments[UNIT_ARGUMENT])
     mut unit = read_unit(read_unit_document(path)?)?
     if get_or("SELFBUILD_METADATA_ONLY", "") == "1":
         unit.kind = "metadata-only"
@@ -87,7 +108,7 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
     toolchain = load_toolchain()?
     key = unit_key(unit, toolchain)?
     identity = Path(f"{path.0}.identity")
-    if arguments[2] == "identify":
+    if arguments[MODE_ARGUMENT] == "identify":
         publish(identity, key.digest)?
         return publish(
             Path(f"{path.0}.arguments"),
@@ -105,8 +126,8 @@ def publish_prepared(arguments: list[str]) -> Result[None, str]:
     if read(identity)? != key.digest:
         return Err("prepared unit inputs changed while compiling")
     # 3. Graph publication reuses the checked export producer and binds its independent proof to this native view.
-    directory = Path(arguments[4])
-    if arguments[2] == "codegraph":
+    directory = Path(arguments[DIRECTORY_ARGUMENT])
+    if arguments[MODE_ARGUMENT] == "codegraph":
         graph = inspect_prepared(unit, toolchain)?
         if not publish_prepared_graph(unit, toolchain, directory, graph)?:
             return Err("native publication changed while exporting its graph")
@@ -140,11 +161,9 @@ def publish_support(repository: Path) -> Result[None, str]:
     # 3. No artifact or directory from the builder's runtime or standard packages enters this closure.
     manifest = toolchain_file()?
     mut document = read_json(manifest)?
-    document
-        .set("externs", JsonValue.array([native.to_json() for native in externs]))
-        .map_err((error) => error.message())?
+    json_result(document.set("externs", JsonValue.array([native.to_json() for native in externs])))?
     searched = JsonValue.array([JsonValue.string(path) for path in unique(directories + registry.search)])
-    document.set("search", searched).map_err((error) => error.message())?
+    json_result(document.set("search", searched))?
     return publish(manifest, json_text(document)?)
 
 

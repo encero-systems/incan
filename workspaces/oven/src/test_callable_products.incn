@@ -87,6 +87,7 @@ pub def test_an_edit_decodes_no_dependency_manifest_the_build_before_decoded() -
 
 
 pub def test_checked_context_keeps_features_while_lowering_keys_the_checked_body() -> Result[None, str]:
+    """Check that features change checked identity alone and that program checks change lowering identity."""
     scratch = scratch_directory()?
     setup = fixture(scratch.path())?
     mut unit = setup.unit

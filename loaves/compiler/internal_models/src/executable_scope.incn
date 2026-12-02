@@ -32,7 +32,7 @@ pub def complete_scope_digest(digest: Borrowed[str]) -> bool:
 pub def executable_scope_key(origin: Borrowed[str], module: Borrowed[str], digest: Borrowed[str]) -> Result[RecordKey, str]:
     """Name a scope by owning origin, source module and complete typed value digest."""
     if origin == "" or module == "" or not complete_scope_digest(digest):
-        return Err("invalid executable scope authority")
+        return Err(f"invalid executable scope authority: origin {origin}, module {module}, digest {digest}")
     return Ok(RecordKey(family=EXECUTABLE_SCOPE_FAMILY, identity_profile="incan.executable-scope/1",
         origin=origin.clone(), identity=module.clone(), facet=digest.clone(), context=""))
 

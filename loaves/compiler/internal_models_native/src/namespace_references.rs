@@ -5,6 +5,7 @@ use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{
     KEY_TYPE, decode_graph_row, encode_graph_row, integer, items, key_value, number, read_key, text, tuple_items,
 };
+use crate::record_lengths::record_length;
 use crate::record_scope::{MAX_CHECKER_ROW_BYTES, RecordKey};
 use crate::store_record_source::encode_record_key;
 use internal_models_bindings::{Description, Value};
@@ -117,7 +118,7 @@ fn validate(reference: &NamespaceReference) -> Result<(), String> {
     {
         return Err("invalid namespace frame authority".into());
     }
-    let maximum = MAX_CHECKER_ROW_BYTES + key.len() as i64 + 8;
+    let maximum = MAX_CHECKER_ROW_BYTES + record_length(key.len()) + 8;
     if reference.offset < 0
         || reference.length <= maximum - MAX_CHECKER_ROW_BYTES
         || reference.length > maximum

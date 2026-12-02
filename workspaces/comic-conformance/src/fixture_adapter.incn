@@ -22,11 +22,12 @@ from case_data import (
     absence,
     selector_text,
 )
+from error_text import json_result
 
 
 pub def integer(value: JsonValue, key: str) -> Result[int, str]:
     """Small notation parameters use checked JSON integers; stored arbitrary integers stay strings."""
-    return field(value, key)?.expect_int().map_err((error) => error.message())
+    return json_result(field(value, key)?.expect_int())
 
 
 def logical_integer(value: JsonValue, key: str) -> Result[IntegerValue, str]:
@@ -34,7 +35,7 @@ def logical_integer(value: JsonValue, key: str) -> Result[IntegerValue, str]:
     spelling = text(value, key)?
     mut unsigned = false
     if let Some(kind) = value.get("type"):
-        unsigned = kind.expect_str().map_err((error) => error.message())?.startswith("u")
+        unsigned = json_result(kind.expect_str())?.startswith("u")
     if unsigned:
         match RustU128.from_str(spelling):
             Ok(number) => return Ok(IntegerValue.Unsigned(number))
@@ -62,7 +63,7 @@ pub def logical(value: JsonValue) -> Result[Value, str]:
         FixtureValueKind.NoneValue => return Ok(Value.NoneValue)
         FixtureValueKind.Some => return Ok(Value.Some([logical(field(value, "value")?)?]))
         FixtureValueKind.Boolean =>
-            return Ok(Value.Boolean(field(value, "value")?.expect_bool().map_err((error) => error.message())?))
+            return Ok(Value.Boolean(json_result(field(value, "value")?.expect_bool())?))
         FixtureValueKind.Integer => return Ok(Value.Integer(logical_integer(value, "value")?))
         FixtureValueKind.Float => return Ok(Value.Float(integer(value, "width")?, hex_bytes(text(value, "bits")?)?))
         FixtureValueKind.Decimal =>
@@ -76,7 +77,7 @@ pub def logical(value: JsonValue) -> Result[Value, str]:
         FixtureValueKind.Map =>
             mut entries: list[MapEntry] = []
             for item in array(value, "entries")?:
-                pair = item.expect_array().map_err((error) => error.message())?
+                pair = json_result(item.expect_array())?
                 if len(pair) != 2:
                     return Err("map entry must have two items")
                 entries.append(MapEntry(key=logical(pair[0])?, value=logical(pair[1])?))
@@ -85,7 +86,7 @@ pub def logical(value: JsonValue) -> Result[Value, str]:
             mut result: list[ValueField] = []
             for item in array(value, "fields")?:
                 identity = hex_bytes(text(item, "id")?)?
-                canonical = field(item, "canonical")?.expect_bool().map_err((error) => error.message())?
+                canonical = json_result(field(item, "canonical")?.expect_bool())?
                 result.append(
                     ValueField(
                         identity=identity,
@@ -118,7 +119,7 @@ pub def logical_items(items: list[JsonValue]) -> Result[list[Value], str]:
 def opaque(value: JsonValue, key: str) -> Result[bytes, str]:
     """Use exact identity bytes when present; textual labels in older vectors are opaque UTF-8."""
     if let Some(encoded) = value.get(key + "_hex"):
-        return hex_bytes(encoded.expect_str().map_err((error) => error.message())?)
+        return hex_bytes(json_result(encoded.expect_str())?)
     return Ok(encode_utf8(text(value, key)?))
 
 
@@ -130,7 +131,7 @@ def member(value: JsonValue) -> Result[TypeNode, str]:
 
     mut arguments: list[TypeNode] = []
     if let Some(items) = value.get("arguments"):
-        arguments = nodes(items.expect_array().map_err((error) => error.message())?)?
+        arguments = nodes(json_result(items.expect_array())?)?
     return Ok(TypeNode.Nominal(kind, "", Some(hex_bytes(text(value, "nominal_hex")?)?), arguments))
 
 
@@ -141,7 +142,7 @@ pub def metadata(value: JsonValue) -> Result[Metadata, str]:
     match kind:
         FixtureMetadataKind.Null => return Ok(Metadata.Null)
         FixtureMetadataKind.Boolean =>
-            return Ok(Metadata.Boolean(field(value, "value")?.expect_bool().map_err((error) => error.message())?))
+            return Ok(Metadata.Boolean(json_result(field(value, "value")?.expect_bool())?))
         FixtureMetadataKind.Integer => return Ok(Metadata.Integer(signed_integer(value, "value")?))
         FixtureMetadataKind.String => return Ok(Metadata.Text(text(value, "value")?))
         FixtureMetadataKind.Binary => return Ok(Metadata.Binary(hex_bytes(text(value, "hex")?)?))
@@ -154,7 +155,7 @@ pub def metadata(value: JsonValue) -> Result[Metadata, str]:
         FixtureMetadataKind.Map =>
             mut entries: list[MetadataEntry] = []
             for item in array(value, "entries")?:
-                pair = item.expect_array().map_err((error) => error.message())?
+                pair = json_result(item.expect_array())?
                 if len(pair) != 2 or metadata_kind(pair[0])? != FixtureMetadataKind.String:
                     return Err("metadata map requires string keys and pairs")
                 entries.append(MetadataEntry(key=text(pair[0], "value")?, value=metadata(pair[1])?))
@@ -229,9 +230,9 @@ pub def record(shape: JsonValue, items: list[JsonValue]) -> Result[Value, str]:
 def property_value(description: JsonValue, name: str) -> Result[JsonValue, str]:
     """Read independent tagged metadata notation without invoking production description admission."""
     for item in array(description, "entries")?:
-        pair = item.expect_array().map_err((error) => error.message())?
+        pair = json_result(item.expect_array())?
         if len(pair) != 2:
-            return Err("invalid writer metadata pair")
+            return Err(f"invalid writer metadata pair with {len(pair)} members for {name}")
         if text(pair[0], "value")? == name:
             return Ok(pair[1])
     return Err("missing writer metadata property: " + name)
@@ -242,18 +243,18 @@ def find_description(key: str, descriptions: list[JsonValue]) -> Result[JsonValu
     for description in descriptions:
         if text(property_value(description, "nominal")?, "hex")? == key:
             return Ok(description)
-    return Err("missing writer input description")
+    return Err(f"missing writer input description for selector {key}")
 
 
 pub def record_value(record: JsonValue, descriptions: list[JsonValue]) -> Result[Value, str]:
     """Attach explicitly authored field facts to stored values without normalizing a model."""
     description = find_description(text(record, "selector_hex")?, descriptions)?
     if let Some(tag) = record.get("variant_id"):
-        identity = tag.expect_str().map_err((error) => error.message())?
+        identity = json_result(tag.expect_str())?
         for variant in array(property_value(description, "variants")?, "items")?:
             if text(property_value(variant, "id")?, "hex")? == identity:
                 return Ok(Value.Enum(hex_bytes(identity)?, record_fields(record, variant, descriptions)?))
-        return Err("missing writer input variant")
+        return Err(f"missing writer input variant {identity}")
     return Ok(Value.Record(record_fields(record, description, descriptions)?))
 
 
@@ -270,9 +271,7 @@ def record_fields(
         mut found = false
         for member in declared:
             if text(property_value(member, "id")?, "hex")? == identity:
-                canonical = field(property_value(member, "canonical")?, "value")?.expect_bool().map_err(
-                    (error) => error.message(),
-                )?
+                canonical = json_result(field(property_value(member, "canonical")?, "value")?.expect_bool())?
                 absent = absence(text(property_value(member, "absent")?, "value")?)?
                 output.append(
                     ValueField(
@@ -284,7 +283,7 @@ def record_fields(
                 )
                 found = true
         if not found:
-            return Err("missing writer input field")
+            return Err(f"missing writer input field {identity}")
     return Ok(output)
 
 
@@ -300,7 +299,7 @@ pub def fixture_value(value: JsonValue, descriptions: list[JsonValue]) -> Result
         FixtureValueKind.Map =>
             mut entries: list[MapEntry] = []
             for item in array(value, "entries")?:
-                pair = item.expect_array().map_err((error) => error.message())?
+                pair = json_result(item.expect_array())?
                 if len(pair) != 2:
                     return Err("writer map pair")
                 entries.append(
@@ -335,7 +334,7 @@ pub def text_property_value(value: JsonValue) -> Result[Metadata, str]:
         FixturePropertyKind.Symbol => return Ok(Metadata.Symbol(text(value, "name")?))
         FixturePropertyKind.String => return Ok(Metadata.Text(text(value, "value")?))
         FixturePropertyKind.Boolean =>
-            flag = field(value, "value")?.expect_bool().map_err((error) => error.message())?
+            flag = json_result(field(value, "value")?.expect_bool())?
             return Ok(Metadata.Boolean(flag))
         FixturePropertyKind.Integer => return Ok(Metadata.Integer(signed_integer(value, "value")?))
         FixturePropertyKind.Null => return Ok(Metadata.Null)
@@ -364,12 +363,12 @@ pub def text_value(value: JsonValue, descriptions: list[TextDescription]) -> Res
         FixtureValueKind.NoneValue => return Ok(Value.NoneValue)
         FixtureValueKind.Some => return Ok(Value.Some([text_value(field(value, "value")?, descriptions)?]))
         FixtureValueKind.Boolean =>
-            flag = field(value, "value")?.expect_bool().map_err((error) => error.message())?
+            flag = json_result(field(value, "value")?.expect_bool())?
             return Ok(Value.Boolean(flag))
         FixtureValueKind.Integer => return Ok(Value.Integer(logical_integer(value, "value")?))
         FixtureValueKind.Float => return text_float(value)
         FixtureValueKind.Decimal =>
-            scale = field(value, "scale")?.expect_int().map_err((error) => error.message())?
+            scale = json_result(field(value, "scale")?.expect_int())?
             return Ok(Value.Decimal(signed_integer(value, "coefficient")?, scale))
         FixtureValueKind.String => return Ok(Value.Text(text(value, "value")?))
         FixtureValueKind.Binary => return Ok(Value.Binary(hex_bytes(text(value, "hex")?)?))
@@ -410,7 +409,7 @@ pub def text_values(values: list[JsonValue], descriptions: list[TextDescription]
 
 def text_float(value: JsonValue) -> Result[Value, str]:
     """Retain exact IEEE bytes without deriving expected spelling in the adapter."""
-    width = field(value, "width")?.expect_int().map_err((error) => error.message())?
+    width = json_result(field(value, "width")?.expect_int())?
     return Ok(Value.Float(width, hex_bytes(text(value, "bits")?)?))
 
 
@@ -418,7 +417,7 @@ def text_map(value: JsonValue, descriptions: list[TextDescription]) -> Result[Va
     """Translate explicit text map pairs without JSON object key semantics."""
     mut entries: list[MapEntry] = []
     for item in array(value, "entries")?:
-        pair = item.expect_array().map_err((error) => error.message())?
+        pair = json_result(item.expect_array())?
         if len(pair) != 2:
             return Err("corpus map entry arity")
         entries.append(MapEntry(key=text_value(pair[0], descriptions)?, value=text_value(pair[1], descriptions)?))

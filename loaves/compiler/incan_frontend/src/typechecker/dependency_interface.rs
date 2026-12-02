@@ -3,7 +3,14 @@
 //! Each source module is collected once into a sealed interface. Downstream checkers install those immutable
 //! interfaces directly; the deterministic snapshot remains the comparison oracle for the retained legacy fallback.
 
-use super::*;
+use super::{
+    Arc, CanonicalSymbolId, Declaration, DeclarationCallableTypes, DependencyMemberReexport,
+    DependencyRegistryDefinitions, ExportedSymbol, FieldInfo, FunctionOverloadInfo, HashMap, ImportPath, MethodInfo,
+    PartialProjectionInfo, Program, PropertyInfo, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
+    SymbolKind, SymbolOrigin, TraitInfo, TransitiveLayout, TypeAliasTarget, TypeChecker, TypeInfo, ownership_contracts,
+};
+#[cfg(test)]
+use super::{CompileError, ResolvedType};
 
 mod checked_namespace;
 mod stable_encoding;
@@ -11,8 +18,8 @@ mod stable_encoding;
 pub use checked_namespace::executable_frames;
 pub(crate) use checked_namespace::{CheckedCellProjection, callable_projection};
 pub use checked_namespace::{
-    CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value,
-    executable_scope_value, restore_executable_body_value, restore_executable_module_value,
+    CheckedNamespaceError, CheckedNamespaceInterface, NamespaceCell, NamespaceCrumb, executable_body_value,
+    executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,
 };
 use serde::Serialize;

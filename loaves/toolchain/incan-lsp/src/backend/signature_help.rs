@@ -1,6 +1,11 @@
 //! Source signature formatting and local call signature help.
 
-use super::*;
+use super::{
+    CallArg, Condition, Declaration, DictEntry, Expr, LocalCallSignature, MatchBody, MethodDecl, Param, ParamKind,
+    ParameterInformation, ParameterLabel, Program, RaceForBody, SignatureHelp, SignatureInformation, Span, Spanned,
+    Statement, SurfaceExprPayload, SymbolInfo, Type,
+};
+use crate::diagnostics::protocol_count;
 use incan_lang::lang::types::ownership::OwnershipMode;
 
 /// Format a function signature for display using source-backed default expressions.
@@ -537,7 +542,7 @@ pub(super) fn active_parameter_index(
             _ => {}
         }
     }
-    Some(commas.min(parameter_count.saturating_sub(1)) as u32)
+    Some(protocol_count(commas.min(parameter_count.saturating_sub(1))))
 }
 
 /// Format a computed property declaration for hover and completion details.

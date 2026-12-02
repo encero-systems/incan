@@ -8,7 +8,10 @@
 //! - `%` supports floats with Python remainder semantics
 //! - `**` yields `Int` only for non-negative int literal exponents; otherwise `Float`
 
-use crate::ast::*;
+use crate::ast::{
+    BinaryOp, CallArg, ConstDecl, DictEntry, Expr, IntLiteral, ListEntry, Literal, SliceExpr, Span, Spanned, Type,
+    UnaryOp,
+};
 use crate::diagnostics::{CompileError, errors};
 use crate::numeric_adapters::{numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast};
 use crate::partial_projection::{PartialPresetRef, merge_named_partial_args};
@@ -90,7 +93,9 @@ fn const_float(value: &ConstValue) -> Option<f64> {
 /// Return whether a non-negative integer literal can initialize a sized numeric type.
 fn unsigned_int_literal_fits_numeric_target(lit: &IntLiteral, id: NumericTypeId) -> bool {
     match integer_bounds(id) {
-        Some(IntegerBounds::Signed { maximum, .. }) => lit.magnitude <= maximum as u128,
+        Some(IntegerBounds::Signed { maximum, .. }) => {
+            u128::try_from(maximum).is_ok_and(|maximum| lit.magnitude <= maximum)
+        }
         Some(IntegerBounds::Unsigned { maximum }) => lit.magnitude <= maximum,
         None => false,
     }

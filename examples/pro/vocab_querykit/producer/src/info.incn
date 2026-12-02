@@ -1,2 +1,3 @@
 pub def querykit_name() -> str:
+    """Return the library name used by the QueryKit example."""
     return "querykit"

@@ -63,6 +63,7 @@ pub struct SemanticCase {
 pub fn evaluate_semantic_case(operation: String, document: String) -> SemanticCase {
     let parsed = match serde_json::from_str::<Value>(&document) {
         Ok(value) => value,
+        // The corpus twin writes this document itself, and an incomplete case already fails the corpus comparison.
         Err(_) => return SemanticCase::unsupported(),
     };
     let encode_started = Instant::now();
@@ -132,7 +133,7 @@ fn verify_preimage(encoded: &[u8]) -> Option<Vec<u8>> {
 fn read_unsigned(data: &[u8]) -> Option<(u64, usize)> {
     let mut value = 0u64;
     for (index, byte) in data.iter().enumerate().take(10) {
-        value |= u64::from(byte & 0x7f).checked_shl(7 * index as u32)?;
+        value |= u64::from(byte & 0x7f).checked_shl(u32::try_from(7 * index).ok()?)?;
         if byte & 0x80 == 0 {
             if index > 0 && *byte == 0 {
                 return None;
@@ -174,7 +175,7 @@ fn nominal_identity(document: &Value) -> Option<Vec<u8>> {
 fn append_frame(output: &mut Vec<u8>, data: &[u8]) {
     let mut length = data.len();
     loop {
-        let mut group = (length & 0x7f) as u8;
+        let mut group = length.to_le_bytes()[0] & 0x7f;
         length >>= 7;
         if length != 0 {
             group |= 0x80;
@@ -329,7 +330,7 @@ fn hex_value(value: u8) -> Option<u8> {
 /// Append one shortest base-128 native count.
 fn append_base128(output: &mut Vec<u8>, mut value: usize) {
     loop {
-        let mut group = (value & 0x7f) as u8;
+        let mut group = value.to_le_bytes()[0] & 0x7f;
         value >>= 7;
         if value != 0 {
             group |= 0x80;
@@ -452,7 +453,7 @@ fn float_number(value: &Value) -> Option<f64> {
     let width = value.get("width")?.as_u64()?;
     let bits = value.get("bits")?.as_str()?;
     match width {
-        32 => Some(f32::from_bits(u32::from_str_radix(bits, 16).ok()?) as f64),
+        32 => Some(f64::from(f32::from_bits(u32::from_str_radix(bits, 16).ok()?))),
         64 => Some(f64::from_bits(u64::from_str_radix(bits, 16).ok()?)),
         _ => None,
     }
@@ -746,7 +747,7 @@ mod tests {
     }
 
     #[test]
-    fn hash_preimages_order_sets_and_spell_enum_payload_records() {
+    fn hash_preimages_order_sets_and_spell_enum_payload_records() -> Result<(), String> {
         let cases = [
             (
                 r#"{"projection":"object","input":{"kind":"set","items":[{"kind":"int","type":"i64","value":"128"},{"kind":"int","type":"i64","value":"-1"},{"kind":"int","type":"i64","value":"0"}]}}"#,
@@ -765,13 +766,14 @@ mod tests {
                 .map(|index| u8::from_str_radix(&preimage[index..index + 2], 16).ok())
                 .collect();
             let Some(preimage) = decoded else {
-                panic!("invalid test hexadecimal");
+                return Err("invalid test hexadecimal".to_string());
             };
-            assert_eq!(result.encoded[0] as usize, preimage.len());
+            assert_eq!(usize::from(result.encoded[0]), preimage.len());
             assert_eq!(&result.encoded[1..=preimage.len()], preimage.as_slice());
             assert_eq!(result.encoded.len(), 1 + preimage.len() + 32);
             assert_eq!(result.encoded, result.decoded);
         }
+        Ok(())
     }
 
     #[test]

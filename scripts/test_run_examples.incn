@@ -4,6 +4,7 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from check_test_support import write
 from run_examples import ExamplePlan, Settings, invoke, plans, run_gate, selected
+from check_support import io_result, make_directory, read
 
 const CHECK_ONLY: str = """# frontend only
 examples/pro/vocab_markform/consumer/src/main.incn
@@ -48,7 +49,7 @@ def test_unexpected_compiler_failure_fails_the_gate_and_stays_in_the_receipt() -
     output = root.joinpath("evidence")
     settings = configured("/usr/bin/false", ["examples/simple/hello.incn"], output)
     assert not run_gate(root, settings)?
-    receipt = output.joinpath("examples.tsv").read_text("utf-8", "strict").map_err((error) => error.message())?
+    receipt = read(output.joinpath("examples.tsv"))?
     assert "examples/simple/hello.incn\trun\tFAIL\t1\t" in receipt
     return Ok(None)
 
@@ -58,7 +59,7 @@ def test_check_only_success_is_not_converted_to_a_run() -> Result[None, str]:
     temporary = fixture()?
     root = temporary.path()
     output = root.joinpath("evidence")
-    output.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(output)?
     settings = configured("/usr/bin/true", [], output)
     plan = plans(root)?[0]
     outcome = invoke(root, settings, plan)?
@@ -86,7 +87,7 @@ def configured(compiler: str, choices: list[str], output: Path) -> Settings:
 
 def fixture() -> Result[TemporaryDirectory, str]:
     """Create runnable, project check-only, long-lived check-only and non-entry example sources."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     write(root, "AGENTS.md", "fixture\n")?
     write(root, "scripts/check_support.incn", "fixture\n")?

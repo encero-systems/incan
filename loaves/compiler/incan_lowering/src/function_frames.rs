@@ -32,6 +32,7 @@ use crate::list_iteration::frozen_list_snapshot_type;
 use crate::lists::{list_iterator_locals, list_parameter_type, taking_iterator_locals};
 use crate::native_type_identity::ConstructorIndex;
 use crate::pair_generators::{pair_generator_locals, pair_generator_type};
+use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::redo_counts::record_lowering;
 use crate::result_requirements::validate_result_requirements;
@@ -207,7 +208,9 @@ fn validate_entry_signature(
 /// Retain the checked parameter slot for an owned or aggregate result whose native storage carries its loan.
 fn retained_result_source(body: &Body) -> i64 {
     match &body.returned_view {
-        Some(source) if source.access == IncanInputAccess::Owned || !source.component.is_empty() => source.slot as i64,
+        Some(source) if source.access == IncanInputAccess::Owned || !source.component.is_empty() => {
+            plan_index(source.slot)
+        }
         _ => -1,
     }
 }
@@ -227,7 +230,7 @@ fn frame_decorator_role(
         validate_binding_policy(binding)?;
         if binding.initializer.is_some() {
             if role == DecoratorFrame::Normal {
-                cached_decorator = slot as i64;
+                cached_decorator = plan_index(slot);
             } else if role == DecoratorFrame::Initializer {
                 initializing_decorator = body.canonical.clone();
             }
@@ -272,7 +275,7 @@ fn body_builder(
     Ok(Builder {
         program: program.clone(),
         locals,
-        parameter_count: start.parameters.len() as i64,
+        parameter_count: plan_index(start.parameters.len()),
         blocks: Vec::new(),
         current: 0,
         source: source.to_string(),
@@ -360,7 +363,7 @@ fn initialize_body_frame(
             || is_future(ty)
             || owned_collection(ty)
         {
-            builder.owned.push(index as i64 + 1);
+            builder.owned.push(plan_index(index) + 1);
         }
     }
     // Computed statics initialize on module entry (RFC 052), before a program entry installs the panic hook.
@@ -382,7 +385,7 @@ fn initialize_body_frame(
         );
     }
     for index in 0..parameters.len() {
-        validate_exact_float(builder, &plan_place(index as i64 + 1, span), span);
+        validate_exact_float(builder, &plan_place(plan_index(index) + 1, span), span);
     }
     if entry {
         if !module.entrypoint_effects.is_empty() && (body.is_async || body.is_generator()) {
@@ -456,7 +459,7 @@ fn reference_value_storage(body: &Body, names: &[String], arguments: &[IncanType
         let closed = substitute(&local.ty, names, arguments)
             .map_err(|reason| format!("{reason} in reference storage of {}", body.name))?;
         if let IncanType::Ref(_) | IncanType::RefMut(_) = closed {
-            slots.push(local.id.index() as i64 + 1);
+            slots.push(i64::from(local.id.0) + 1);
         }
     }
     Ok(slots)
@@ -468,12 +471,17 @@ fn frame_scopes(body: &Body) -> (Vec<(i64, i64)>, Vec<(i64, i64)>) {
     let scoped_locals = body
         .locals
         .iter()
-        .map(|local| (local.id.index() as i64 + 1, local.scope.0 as i64))
+        .map(|local| (i64::from(local.id.0) + 1, i64::from(local.scope.0)))
         .collect();
     let scope_parents = body
         .scopes
         .iter()
-        .map(|scope| (scope.id.0 as i64, scope.parent.map_or(-1, |parent| parent.0 as i64)))
+        .map(|scope| {
+            (
+                i64::from(scope.id.0),
+                scope.parent.map_or(-1, |parent| i64::from(parent.0)),
+            )
+        })
         .collect();
     (scoped_locals, scope_parents)
 }
@@ -503,7 +511,7 @@ fn frame_locals(
         if local.id.index() + 1 != locals.len() {
             return Err("Body IR local order disagrees with LocalId".into());
         }
-        let index = local.id.index() as i64 + 1;
+        let index = i64::from(local.id.0) + 1;
         let checked = match future_type(constructors, module, &local.ty, intrinsics)? {
             Some(carrier) => carrier,
             None => body_frame_type(

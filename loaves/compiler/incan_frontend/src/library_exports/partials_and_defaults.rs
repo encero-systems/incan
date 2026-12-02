@@ -1,6 +1,11 @@
 //! Checked partial exports, preset values, and parameter defaults.
 
-use super::*;
+use super::{
+    CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature, CheckedPartialExport,
+    CheckedPartialPreset, CheckedPartialTargetKind, CheckedPresetValue, CheckedTypeParam, DefaultPathContext,
+    DictEntry, Expr, ListEntry, Literal, PartialDecl, PartialProjectionTargetKind, ResolvedType, Spanned, SymbolKind,
+    TypeChecker, TypeInfo, UnaryOp, VariableInfo, map_type_bound_infos,
+};
 
 /// Build checked export metadata for a public partial callable preset.
 pub(super) fn checked_partial_export(partial: &PartialDecl, checker: &TypeChecker) -> Option<CheckedPartialExport> {

@@ -3,6 +3,7 @@
 from std.fs import Path
 from pub::incan_platform.directory_retention import retain_directory
 from release_support import same_bytes, tree_digest
+from check_support import io_result, make_directory, write
 
 
 model RustupLayout:
@@ -43,20 +44,19 @@ def stage_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[
     home = Path(directory)
     name = layout.source.name()
     toolchains = home.joinpath("toolchains")
-    toolchains.mkdir(true, true).map_err((error) => error.message())?
-    _ = layout.source.copy(toolchains.joinpath(name), true, true).map_err((error) => error.message())?
+    make_directory(toolchains)?
+    _ = io_result(layout.source.copy(toolchains.joinpath(name), true, true))?
     cached_update = home.joinpath("update-hashes").joinpath(name)
-    cached_update.parent().mkdir(true, true).map_err((error) => error.message())?
-    _ = layout.source_update.copy(cached_update, true, true).map_err((error) => error.message())?
-    return home.joinpath("settings.toml").write_text("version = \"12\"\n\n[overrides]\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    make_directory(cached_update.parent())?
+    _ = io_result(layout.source_update.copy(cached_update, true, true))?
+    return write(home.joinpath("settings.toml"), "version = \"12\"\n\n[overrides]\n")
 
 
 def verify_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result[None, str]:
     """Verify the exact Rustup layout, compiler tree and update hash before publication or reuse."""
     home = Path(directory)
     name = layout.source.name()
-    if not valid_relocated_home(home, name):
+    if not valid_relocated_home(home, name)?:
         return Err(f"cached relocated Rust home has unexpected entries: {home.0}")
     destination = home.joinpath("toolchains").joinpath(name)
     if tree_digest(destination)? != layout.identity:
@@ -67,23 +67,25 @@ def verify_rustup_home(directory: str, layout: Borrowed[RustupLayout]) -> Result
     return Ok(None)
 
 
-def valid_relocated_home(home: Path, sysroot_name: str) -> bool:
-    """Recognize the minimal Rustup home that selects exactly one copied sysroot without requiring a write."""
+def valid_relocated_home(home: Path, sysroot_name: str) -> Result[bool, str]:
+    """
+    Recognize the minimal Rustup home that selects exactly one copied sysroot without requiring a write. A home whose
+    settings or directories cannot be read is refused with the reason, not reported as an unexpected layout.
+    """
     settings = home.joinpath("settings.toml")
     expected_settings = "version = \"12\"\n\n[overrides]\n"
-    match settings.read_text("utf-8", "strict"):
-        Err(_) => return false
-        Ok(found) =>
-            return (
-                found == expected_settings
-                and only_children(home, ["settings.toml", "toolchains", "update-hashes"])
-                and only_children(home.joinpath("toolchains"), [sysroot_name])
-                and only_children(home.joinpath("update-hashes"), [sysroot_name])
-            )
+    found = settings.read_text("utf-8", "strict").map_err(
+        (error) => f"cannot read the cached relocated Rust settings: {error.message()}",
+    )?
+    return Ok(
+        found == expected_settings
+        and only_children(home, ["settings.toml", "toolchains", "update-hashes"])?
+        and only_children(home.joinpath("toolchains"), [sysroot_name])?
+        and only_children(home.joinpath("update-hashes"), [sysroot_name])?
+    )
 
 
-def only_children(parent: Path, names: list[str]) -> bool:
-    """Whether `parent` contains exactly the expected direct children."""
-    match parent.iterdir():
-        Ok(children) => return sorted([child.name() for child in children]) == sorted(names)
-        Err(_) => return false
+def only_children(parent: Path, names: list[str]) -> Result[bool, str]:
+    """Whether `parent` contains exactly the expected direct children, or why it cannot be listed."""
+    children = parent.iterdir().map_err((error) => f"cannot list the cached relocated Rust home: {error.message()}")?
+    return Ok(sorted([child.name() for child in children]) == sorted(names))

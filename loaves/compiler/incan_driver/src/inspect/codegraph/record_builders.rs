@@ -1,6 +1,13 @@
 //! Import, containment, export and diagnostic records, declaration summaries, and display helpers.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, CodegraphCanonicalSymbolId, CodegraphContainmentRecord, CodegraphDiagnosticRecord,
+    CodegraphDiagnosticRelatedDeclaration, CodegraphDiagnosticRelatedSpan, CodegraphExportRecord,
+    CodegraphImportBinding, CodegraphImportRecord, CodegraphLanguage, CodegraphProvenance, CodegraphSourceSpan,
+    CodegraphStableDeclarationId, Declaration, DeclarationSummary, Expr, FunctionDecl, ImportDecl, ImportItem,
+    ImportKind, ImportPath, ParsedModule, Path, Span, Spanned, StableDiagnostic, SurfaceExprPayload, TypeParam,
+    Visibility, codegraph_canonical_identity,
+};
 
 /// Return a compact source-facing callee label for a call expression.
 pub(super) fn expr_label(expr: &Expr) -> String {

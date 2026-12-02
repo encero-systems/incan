@@ -1,5 +1,5 @@
 //! Exact roster and global parser/checker contribution facts of an installed standard package scope (#2946).
-use super::LibraryManifest;
+use super::{LibraryManifest, LibraryManifestError};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,32 +29,66 @@ pub fn install_codec(encode: Encoder, decode: Decoder) {
     let _ = CODEC.set((encode, decode));
 }
 
+/// Why installed packages' contribution facts cannot be cataloged or encoded.
+#[derive(Debug, thiserror::Error)]
+pub enum CapabilityCatalogError {
+    /// A package's compiler metadata record does not decode.
+    #[error("cannot decode the capability metadata of {package}: {source}")]
+    Record {
+        /// The package the record was read for.
+        package: String,
+        /// Why the record does not decode.
+        source: LibraryManifestError,
+    },
+    /// A package's compiler metadata record names another package.
+    #[error("global compiler facts name {published} instead of {expected}")]
+    WrongPackage {
+        /// The package the record names.
+        published: String,
+        /// The package it was read for.
+        expected: String,
+    },
+    /// The package is already in the catalog.
+    #[error("duplicated installed package {0}")]
+    DuplicatePackage(String),
+    /// No driver installed the contributor record codec.
+    #[error("compiler contributors Crumb codec not installed")]
+    CodecNotInstalled,
+    /// The installed codec refused the contributor record.
+    #[error("{0}")]
+    Codec(String),
+}
+
 #[derive(Default)]
 pub struct CapabilityCatalog(BTreeMap<String, Contributions>);
 
 impl CapabilityCatalog {
     /// Records one installed package's published contribution facts, decoded from its compiler record. Refuses a record
     /// that names another package, or a package already in the catalog.
-    pub fn insert(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+    pub fn insert(&mut self, name: &str, bytes: &[u8]) -> Result<(), CapabilityCatalogError> {
         #[derive(Deserialize)]
         struct Metadata {
             name: String,
             vocabulary: bool,
             provider_operations: bool,
         }
-        let published: Metadata = LibraryManifest::decode_compiler_record_value(bytes).map_err(|e| e.to_string())?;
+        let published: Metadata =
+            LibraryManifest::decode_compiler_record_value(bytes).map_err(|source| CapabilityCatalogError::Record {
+                package: name.to_owned(),
+                source,
+            })?;
         if published.name != name {
-            return Err(format!(
-                "global compiler facts name {} instead of {name}",
-                published.name
-            ));
+            return Err(CapabilityCatalogError::WrongPackage {
+                published: published.name,
+                expected: name.to_owned(),
+            });
         }
         let facts = Contributions {
             vocabulary: published.vocabulary,
             provider_operations: published.provider_operations,
         };
         if self.0.insert(name.to_owned(), facts).is_some() {
-            return Err(format!("duplicated installed package {name}"));
+            return Err(CapabilityCatalogError::DuplicatePackage(name.to_owned()));
         }
         Ok(())
     }
@@ -81,10 +115,10 @@ impl CapabilityCatalog {
 
     /// Encodes the catalog's contributor record for `profile` with the installed codec, returning it with its storage
     /// key. Fails when no codec is installed.
-    pub fn encode(self, profile: &str) -> Result<(String, Vec<u8>), String> {
+    pub fn encode(self, profile: &str) -> Result<(String, Vec<u8>), CapabilityCatalogError> {
         let (key, facts) = self.contributors(profile);
-        let (encode, _) = CODEC.get().ok_or("compiler contributors Crumb codec not installed")?;
-        Ok((key, encode(facts)?))
+        let (encode, _) = CODEC.get().ok_or(CapabilityCatalogError::CodecNotInstalled)?;
+        Ok((key, encode(facts).map_err(CapabilityCatalogError::Codec)?))
     }
 }
 

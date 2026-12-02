@@ -1,7 +1,10 @@
 //! Graph body record tests: published method records, per-owner call reads, restored scopes and the physical inputs and
 //! frames a selected graph body requires.
 
-use super::*;
+use super::{
+    Arc, BTreeMap, CheckedOwnerRecordOutput, GraphBodyRecord, TypeChecker, checked_owner_record_outputs, program,
+    selected_graph_record,
+};
 
 fn lower_graph_test_module(
     parsed: &crate::ast::Program,

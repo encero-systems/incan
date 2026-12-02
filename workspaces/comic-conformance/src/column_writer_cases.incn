@@ -19,18 +19,21 @@ from column_case_data import choices, encoding, key_values
 from corpus import Corpus
 from execute import RunReport
 from fixture_adapter import integer, logical_items, metadata, record_value
+from error_text import crumb_result, json_result
 
 
-pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> RunReport:
-    """Only accepted cases are writer inputs; all negative decoder cases remain unexecuted here."""
+pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> Result[RunReport, str]:
+    """Compare accepted column vectors and report malformed expected outcomes by case ID."""
     mut results: list[JsonValue] = []
     mut passed = 0
     mut failed = 0
     for example in corpus.cases:
         if not example.id.startswith("columns-"):
             continue
-        expected = example.document.get("expected")
-        if not is_accepted(expected):
+        status = field(example.document, "expected")
+            .and_then((value) => expected_status(value))
+            .map_err((error) => f"{example.id}: {error}")?
+        if status != ExpectedStatus.Accepted:
             continue
         mut result: dict[str, JsonValue] = {}
         result["id"] = JsonValue.string(example.id)
@@ -58,59 +61,47 @@ pub def run_column_writers(corpus: Corpus, plans: JsonValue) -> RunReport:
     mut code: i32 = 0
     if failed != 0 or passed != 52:
         code = 1
-    return RunReport(document=JsonValue.object(report), exit_code=code)
-
-
-def is_accepted(expected: Option[JsonValue]) -> bool:
-    """Select an explicit accepted case; malformed expected data cannot masquerade as a success."""
-    match expected:
-        Some(value) =>
-            match expected_status(value):
-                Ok(status) => return status == ExpectedStatus.Accepted
-                Err(_) => return false
-        None => return false
+    return Ok(RunReport(document=JsonValue.object(report), exit_code=code))
 
 
 def check_writer(example: JsonValue, plans: JsonValue) -> Result[bool, str]:
     """Compare a real encoder output with the original literal, using only logical values and choices as input."""
-    mut budget = Budget.create(bytes=67108864, elements=4194304, depth=128).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=67108864, elements=4194304, depth=128))?
+    registry = crumb_result(KindRegistry.create([], budget))?
     operation = match CaseOperation.from_value(text(example, "operation")?):
         Some(selected) => selected
         None => return Err("unknown column writer operation")
 
     if operation == CaseOperation.BinaryDecode:
         return envelope(example, plans, registry, budget)
-    dictionary = admit_dictionary([], registry, budget).map_err((e) => e.message())?
+    dictionary = crumb_result(admit_dictionary([], registry, budget))?
     name = text(example, "type")?
-    node = parse_type(name, budget).map_err((e) => e.message())?
+    node = crumb_result(parse_type(name, budget))?
     expected = field(example, "expected")?
     mut absent = AbsentPolicy.Required
     if let Some(value) = example.get("absent"):
-        absent = absence(value.expect_str().map_err((e) => e.message())?)?
-    stored_type = cell_type(node, absent, budget).map_err((e) => e.message())?
+        absent = absence(json_result(value.expect_str())?)?
+    stored_type = crumb_result(cell_type(node, absent, budget))?
     mut encoded: bytes = b""
     match operation:
         CaseOperation.ColumnDictionary =>
             values = key_values(expected, name, "keys_hex", "values")?
-            keys = build_keys(node, values, dictionary, budget).map_err((e) => e.message())?
-            encoded = encode_keys(node, keys, dictionary, budget).map_err((e) => e.message())?
+            keys = crumb_result(build_keys(node, values, dictionary, budget))?
+            encoded = crumb_result(encode_keys(node, keys, dictionary, budget))?
         CaseOperation.ColumnBlock =>
             values = logical_items(array(expected, "values")?)?
             mut keys: Option[ColumnDictionary] = None
             input_keys = key_values(example, name, "dictionary_keys_hex", "dictionary_values")?
             if len(input_keys) != 0:
-                keys = Some(build_keys(stored_type, input_keys, dictionary, budget).map_err((e) => e.message())?)
+                keys = Some(crumb_result(build_keys(stored_type, input_keys, dictionary, budget))?)
             selected = encoding(integer(expected, "encoding")?)?
-            encoded = write_block(node, absent, values, selected, keys, dictionary, budget).map_err((e) => e.message())?
+            encoded = crumb_result(write_block(node, absent, values, selected, keys, dictionary, budget))?
         CaseOperation.ColumnData =>
             values = logical_items(array(expected, "values")?)?
             selected = choices(plans, text(example, "id")?)?
             if len(selected) != 1 or len(selected[0].columns) != 1:
                 return Err("column fixture plan shape")
-            encoded = write_column(node, absent, values, selected[0].columns[0], dictionary, budget).map_err(
-                (e) => e.message(),
-            )?
+            encoded = crumb_result(write_column(node, absent, values, selected[0].columns[0], dictionary, budget))?
         _ => return Err("unknown column writer operation")
     return Ok(hexlify(encoded) == text(example, "input_hex")?)
 
@@ -128,6 +119,6 @@ def envelope(example: JsonValue, plans: JsonValue, registry: KindRegistry, mut b
     for record in array(expected, "records")?:
         records.append(RowRecord(key=hex_bytes(text(record, "selector_hex")?)?, value=record_value(record, source)?))
     selected = choices(plans, text(example, "id")?)?
-    sealed = field(expected, "sealed")?.expect_bool().map_err((e) => e.message())?
-    encoded = write_columns(descriptions, records, registry, sealed, selected, budget).map_err((e) => e.message())?
+    sealed = json_result(field(expected, "sealed")?.expect_bool())?
+    encoded = crumb_result(write_columns(descriptions, records, registry, sealed, selected, budget))?
     return Ok(hexlify(encoded) == text(example, "input_hex")?)

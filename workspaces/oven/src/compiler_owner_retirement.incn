@@ -9,6 +9,7 @@ from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
 from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, readers_of, retire_output, reusable_evaluation
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection, owner_placement_key, owner_source_key, signature_key
+from pub::incan_platform.error_text import store_result
 
 
 pub def retire_missing_functions(
@@ -31,7 +32,7 @@ pub def retire_missing_functions(
         changes_here = changed[module]
         projection = projections[module]
         census = projection.census.key
-        previous = match get(selected, encode_record_key(census)?).map_err((error) => error.message())?:
+        previous = match store_result(get(selected, encode_record_key(census)?))?:
             Some(value) => source_value(census, value)?.decode().map_err((_) => "invalid previous owner census")?
             None => continue
         prior_names = set(previous.split("\n"))
@@ -95,6 +96,7 @@ pub def retire_missing_functions(
 
 
 def name_counts(names: list[str]) -> Dict[str, int]:
+    """Map each spelling to its number of occurrences in `names`, so overloads that share a name all count."""
     mut counts: Dict[str, int] = {}
     for name in names:
         counts[name] = counts.get(name, 0) + 1

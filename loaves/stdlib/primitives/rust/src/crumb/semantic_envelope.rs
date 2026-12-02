@@ -13,6 +13,7 @@ use super::columns::{self, Budget, Cursor, Refused};
 use super::hash::{self, Projection, Value};
 use super::row_write;
 use super::rows::{self, Stored};
+use crate::crumb::{recorded_length, wide_count};
 
 /// The marker for a well-formed envelope whose types or numbers lie outside the native column codec.
 const UNSUPPORTED: Refused = "__unsupported__";
@@ -50,7 +51,7 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
                 let records = records(&envelope);
                 output.push(0);
                 output.push(u8::from(envelope.sealed));
-                hash::unsigned(&mut output, records.len() as u128);
+                hash::unsigned(&mut output, wide_count(records.len()));
                 for (key, value) in &records {
                     hash::frame(&mut output, key);
                     hash::frame(&mut output, &hash::value_preimage(value, Projection::Object)?);
@@ -66,7 +67,8 @@ pub(super) fn decode(document: &Json) -> Option<Vec<u8>> {
     Some(output)
 }
 
-/// Encode a column envelope case: decode the complete input, then write it back with its original choices.
+/// Encode a column envelope case: decode the complete input, then write it back with its original choices. A refusal
+/// writes nothing, as the Incan twin does, and the decode stage compares its category.
 pub(super) fn encode(document: &Json) -> Option<Vec<u8>> {
     let (data, supplied) = inputs(document)?;
     let mut budget = columns::case_budget(document)?;
@@ -145,7 +147,7 @@ fn read_table(cursor: &mut Cursor, count: usize, budget: &mut Budget) -> Result<
         .checked_add(1)
         .and_then(|entries| entries.checked_mul(width))
         .ok_or("limit_exceeded")?;
-    budget.elements(count as u64)?;
+    budget.elements(count)?;
     let table = cursor.take(size, budget)?;
     let mut offsets = Vec::with_capacity(count + 1);
     for index in 0..=count {
@@ -166,7 +168,7 @@ fn read_table(cursor: &mut Cursor, count: usize, budget: &mut Budget) -> Result<
 fn read_groups(cursor: &mut Cursor, dictionary: &[Stored], budget: &mut Budget) -> Result<Vec<Group>, Refused> {
     let rows = cursor.length(budget)?;
     let count = cursor.length(budget)?;
-    budget.elements(rows as u64)?;
+    budget.elements(rows)?;
     if (rows == 0) != (count == 0) || count > rows {
         return Err("invalid_offsets");
     }
@@ -270,7 +272,7 @@ fn verify_seal(cursor: &mut Cursor, envelope: &Envelope, budget: &mut Budget) ->
 fn seal(envelope: &Envelope) -> Option<Vec<u8>> {
     let records = records(envelope);
     let mut preimage = b"crumb1\x00\x04".to_vec();
-    hash::unsigned(&mut preimage, records.len() as u128);
+    hash::unsigned(&mut preimage, wide_count(records.len()));
     for (_, value) in &records {
         let mut contribution = Vec::new();
         hash::emit_object(value, &mut contribution)?;
@@ -282,26 +284,26 @@ fn seal(envelope: &Envelope) -> Option<Vec<u8>> {
 /// Write the dictionary, prefix table, group directory and columns, and any seal, with the original choices.
 fn write_columns(envelope: &Envelope) -> Option<Vec<u8>> {
     let mut body = Vec::new();
-    hash::unsigned(&mut body, envelope.dictionary.len() as u128);
+    hash::unsigned(&mut body, wide_count(envelope.dictionary.len()));
     for entry in &envelope.dictionary {
         body.extend(row_write::encode_entry(entry)?);
     }
     let total: usize = envelope.groups.iter().map(|group| group.rows).sum();
-    hash::unsigned(&mut body, total as u128);
-    hash::unsigned(&mut body, envelope.groups.len() as u128);
+    hash::unsigned(&mut body, wide_count(total));
+    hash::unsigned(&mut body, wide_count(envelope.groups.len()));
     let width = columns::offset_width(total);
-    body.push(width as u8);
+    body.push(u8::try_from(width).ok()?);
     let mut end = 0usize;
     body.extend_from_slice(&0u64.to_le_bytes()[..width]);
     let mut groups = Vec::with_capacity(envelope.groups.len());
     for group in &envelope.groups {
         end += group.rows;
-        body.extend_from_slice(&(end as u64).to_le_bytes()[..width]);
+        body.extend_from_slice(&recorded_length(end).to_le_bytes()[..width]);
         groups.push(write_group(group, envelope)?);
     }
     body.extend(columns::indexed(&groups));
     if envelope.sealed {
-        hash::unsigned(&mut body, total as u128);
+        hash::unsigned(&mut body, wide_count(total));
         body.extend(seal(envelope)?);
     }
     let mut output = b"CRMB\x02\x01".to_vec();
@@ -326,7 +328,7 @@ fn write_group(group: &Group, envelope: &Envelope) -> Option<Vec<u8>> {
         )?);
     }
     let mut output = Vec::new();
-    hash::unsigned(&mut output, group.slot as u128);
+    hash::unsigned(&mut output, wide_count(group.slot));
     output.extend(columns::indexed(&cells));
     Some(output)
 }

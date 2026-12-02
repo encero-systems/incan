@@ -1,11 +1,13 @@
 [project]
 name = "oven"
-version = "0.6.0-dev.10"
+version = "0.6.0-dev.11"
 
 [project.scripts]
 main = "src/main.incn"
 
 [dependencies]
+ar_archive_writer = { loaf = "crates-io/ar_archive_writer", version = "=0.5.3", default-features = false }
+object = { loaf = "crates-io/object", version = "=0.39.1", features = ["read", "std"], default-features = false }
 incan_loaf_names = { loaf = "incan_loaf_names", path = "../../loaves/kernel/incan_loaf_names" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../loaves/kernel/incan_semantics_core" }
 toml = { loaf = "crates-io/toml", version = "0.9", default-features = true }

@@ -1,0 +1,189 @@
+"""Render the native checked-namespace projection from the typed Crumb descriptions."""
+
+from pub::internal_models.namespace_schema import namespace_descriptions
+from std.encoding.hex import hexlify
+from std.environ import EnvironError, args
+from std.fs import IoError, Path
+from std.hash import sha256
+from std.primitives.crumb.budget import Budget
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.errors import CrumbError
+from std.primitives.crumb.metadata_values import binary, boolean, get, items, text
+from std.primitives.crumb.values import Metadata
+
+const HEADER: str = "// Generated from internal_models/namespace_schema.incn by scripts/generate_namespace_projection.incn."
+const NAMESPACE: str = "checked_namespace."
+const PREFIX: str = "incan.compiler.checked-namespace/7/"
+# The native type parameters of the checked-namespace types that carry references, by type name.
+const SCOPED_TYPES: FrozenDict[str, str] = {
+    "AccessMode": "AccessMode<TypeRef>",
+    "OwnershipContract": "OwnershipContract<TypeRef, CanonicalIdentityExport>",
+    "ResultDependency": "ResultDependency<CanonicalIdentityExport>",
+}
+
+
+enum ProjectedKind(str):
+    """The two shapes a checked-namespace description can declare, as its `kind` metadata spells them."""
+
+    Record = "Record"
+    Enum = "Enum"
+
+
+def main() -> Result[None, str]:
+    """Regenerate the selected native projection or check that its complete bytes match."""
+    options = environ_result(args())?[1:]
+    if len(options) == 0:
+        return Err("usage: namespace_projection TARGET [--check]")
+    target = Path(options[0])
+    generated = ProjectionRenderer.generate(namespace_descriptions())?
+    if target.is_file() and io_result(target.read_text("utf-8", "strict"))? == generated:
+        return Ok(None)
+    if "--check" in options:
+        return Err("native checked-namespace declaration projection is stale")
+    return io_result(target.write_text(generated, "utf-8", "strict", None))
+
+
+class ProjectionRenderer:
+    """Share one bounded metadata allowance and the set of type selectors across the projection."""
+
+    _budget: Budget
+    _selected: set[str] = set()
+
+    @staticmethod
+    pub def generate(descriptions: list[Description]) -> Result[str, str]:
+        """Validate and render a complete schema in its declaration order."""
+        if len(descriptions) == 0:
+            return Err("incomplete namespace schema")
+        budget = crumb_result(Budget.create(4_194_304, 262_144, 64))?
+        mut renderer = ProjectionRenderer(_budget=budget)
+        mut result = [str(HEADER), ""]
+        for description in descriptions:
+            result.extend(renderer.render(description.metadata)?)
+            result.append("")
+        return Ok("\n".join(result))
+
+    def render(mut self, metadata: Metadata) -> Result[list[str], str]:
+        """Verify the namespace and type selector before expanding its declared shape."""
+        path = self.text_property(metadata, "path")?
+        if not path.startswith(NAMESPACE):
+            return Err("unexpected checked-namespace path: " + path)
+        name = path[len(NAMESPACE):]
+        key = self.selector(metadata, "nominal", label_id(str(PREFIX) + name) + "00")?
+        if key in self._selected:
+            return Err("repeated checked-namespace selector: " + key)
+        self._selected.add(key)
+        kind = self.text_property(metadata, "kind")?
+        match ProjectedKind.from_value(kind):
+            Some(ProjectedKind.Record) => return self.record(name, metadata)
+            Some(ProjectedKind.Enum) => return self.variants(name, metadata)
+            None => return Err("unexpected checked-namespace kind: " + kind)
+
+    def record(mut self, name: str, metadata: Metadata) -> Result[list[str], str]:
+        """Render named fields or the single unnamed scope discriminant value."""
+        declarations = self.fields(metadata)?
+        if name == "ScopeDiscriminant":
+            if len(declarations) != 1 or not declarations[0].startswith("value: "):
+                return Err("checked-namespace scope requires exactly its positional value")
+            return Ok(["tuple_model!(ScopeDiscriminant, " + declarations[0][7:] + ");"])
+        mut result = ["model! { " + scoped_type(name) + " {"]
+        for declaration in declarations:
+            result.append("    " + declaration + ",")
+        result.append("} }")
+        return Ok(result)
+
+    def variants(mut self, name: str, metadata: Metadata) -> Result[list[str], str]:
+        """Render a sum type with its unique named alternatives and their payloads."""
+        mut result = ["sum! { " + scoped_type(name) + " {"]
+        mut seen: set[str] = set()
+        for alternative in self.members(metadata, "variants")?:
+            label = self.text_property(alternative, "name")?
+            tag = self.selector(alternative, "id", label_id(label))?
+            if tag in seen:
+                return Err("repeated checked-namespace alternative: " + label)
+            seen.add(tag)
+            suffix = payload_suffix(self.fields(alternative)?)?
+            result.append("    " + label + " = 0x" + tag + suffix + ",")
+        result.append("} }")
+        return Ok(result)
+
+    def fields(mut self, metadata: Metadata) -> Result[list[str], str]:
+        """Render unique field selectors in declaration order, including presentation fields."""
+        mut result: list[str] = []
+        mut seen: set[str] = set()
+        for field in self.members(metadata, "fields")?:
+            name = self.text_property(field, "name")?
+            canonical = crumb_result(boolean(self.property(field, "canonical")?))?
+            mut label = name.clone()
+            if not canonical:
+                label = "checked_namespace.presentation." + name
+            identity = self.selector(field, "id", label_id(label))?
+            if identity in seen:
+                return Err("repeated checked-namespace field: " + name)
+            seen.add(identity)
+            result.append(name + ": 0x" + identity)
+        return Ok(result)
+
+    def selector(mut self, metadata: Metadata, key: str, expected: str) -> Result[str, str]:
+        """Require the typed selector's exact width and label-derived identity."""
+        encoded = binary(self.property(metadata, key)?).map_err((error) => f"{key}: {error.message()}")?
+        actual = hexlify(encoded)
+        if actual != expected:
+            return Err(f"invalid checked-namespace selector {actual}, expected {expected}")
+        return Ok(actual)
+
+    def members(mut self, metadata: Metadata, name: str) -> Result[list[Metadata], str]:
+        """Keep the schema's declaration order for fields or alternatives."""
+        return items(self.property(metadata, name)?).map_err((error) => f"{name}: {error.message()}")
+
+    def text_property(mut self, metadata: Metadata, name: str) -> Result[str, str]:
+        """Require a text value for the named Crumb schema property."""
+        return text(self.property(metadata, name)?).map_err((error) => f"{name}: {error.message()}")
+
+    def property(mut self, metadata: Metadata, name: str) -> Result[Metadata, str]:
+        """Read a required Crumb property and name it in any refusal."""
+        return get(metadata, name, self._budget).map_err((error) => f"{name}: {error.message()}")
+
+
+def label_id(name: str) -> str:
+    """Derive the stable six-byte member identity from its schema label."""
+    return hexlify(sha256.digest(name.encode()))[:12]
+
+
+def scoped_type(name: str) -> str:
+    """Supply native type parameters for checked-namespace types that carry references."""
+    if SCOPED_TYPES.contains_key(name):
+        return SCOPED_TYPES[name]
+    return name
+
+
+def payload_suffix(payload: list[str]) -> Result[str, str]:
+    """Distinguish positional enum members from named members in the native macro."""
+    if len(payload) == 0:
+        return Ok("")
+    if not payload[0].startswith("arg0: "):
+        return Ok(" { " + ", ".join(payload) + " }")
+    for index in range(len(payload)):
+        if not payload[index].startswith("arg" + str(index) + ": "):
+            return Err("checked-namespace tuple payload skips a slot")
+    return Ok(" (" + ", ".join(payload) + ")")
+
+
+def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def crumb_result[T](result: Result[T, CrumbError]) -> Result[T, str]:
+    """`result` with a COMIC failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())

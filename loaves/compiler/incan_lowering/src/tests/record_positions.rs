@@ -11,6 +11,7 @@ use incan_mir_plan_native::{
     encode_product, product_identities, source_span, unit_nominals,
 };
 
+use crate::file_access;
 use crate::record_positions::{
     index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
 };
@@ -41,16 +42,15 @@ fn positioned(name: &str, owner: &SourceSpan, statement_line: i64, exit_line: i6
 fn products(test: &str) -> Result<PathBuf, String> {
     let directory = std::env::temp_dir().join(format!("incan-lowering-positions-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&directory);
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+    file_access::create_dir(&directory)?;
     Ok(directory)
 }
 
 /// The single retained product record as its binary Crumb envelope.
 fn only_product(products: &Path) -> Result<Vec<u8>, String> {
-    for entry in std::fs::read_dir(products).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(products)? {
         if path.to_string_lossy().ends_with(".incnfunction") {
-            return std::fs::read(path).map_err(|error| error.to_string());
+            return Ok(file_access::read_file(path)?);
         }
     }
     Err("no plan product was retained".into())
@@ -223,8 +223,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let inputs = record_scalar_inputs("meaning", &function.name, &owner, false, "reads", nodes.len());
     retain_scalar(&text, &inputs, &function, &[], &[], &nodes, &[frame.clone()], &[])?;
     let mut path = None;
-    for entry in std::fs::read_dir(&directory).map_err(|error| error.to_string())? {
-        let candidate = entry.map_err(|error| error.to_string())?.path();
+    for candidate in file_access::read_dir(&directory)? {
         if candidate.to_string_lossy().ends_with(".incnfunction") {
             path = Some(candidate);
         }
@@ -232,7 +231,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     let Some(path) = path else {
         return Err("missing captured test product".into());
     };
-    let captured = std::fs::read(&path).map_err(|error| error.to_string())?;
+    let captured = file_access::read_file(&path)?;
     let key = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
@@ -251,7 +250,7 @@ fn finalization_matches_every_carried_frame_before_reusing_capture() -> Result<(
     assert!(finalize(true, &[changed.clone()]).is_err());
     let replaced = finalize(false, &[changed])?.0;
     assert!(replaced != captured);
-    assert!(std::fs::read(&path).map_err(|error| error.to_string())? == replaced);
+    assert!(file_access::read_file(&path)? == replaced);
     let _ = std::fs::remove_dir_all(&directory);
     Ok(())
 }

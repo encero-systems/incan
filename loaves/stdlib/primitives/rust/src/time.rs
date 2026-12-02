@@ -57,13 +57,8 @@ pub fn clamp_seconds(seconds: f64) -> Duration {
 
 /// Clamp an integer millisecond value to a valid `Duration`, treating negative values as zero.
 pub fn clamp_millis(milliseconds: i64) -> Duration {
-    let millis = if milliseconds.is_negative() {
-        0
-    } else {
-        milliseconds as u64
-    };
-
-    Duration::from_millis(millis)
+    // Every non-negative `i64` fits a `u64`; only a negative value fails the conversion.
+    Duration::from_millis(u64::try_from(milliseconds).unwrap_or(0))
 }
 
 /// Wait for a spawned task up to a floating-point second deadline without cancelling the task on timeout.

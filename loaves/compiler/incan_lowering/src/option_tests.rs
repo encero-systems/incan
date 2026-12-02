@@ -9,6 +9,7 @@ use incan_mir_plan_native::{
 };
 
 use crate::frame::{Builder, appended_field, literal, read_place, temporary};
+use crate::plan_indices::table_position;
 use crate::unions::{test_union_tag, union_test_slots};
 
 /// Whether a retained enum owner is the intrinsic Option carrier rather than a source enum or a union.
@@ -29,7 +30,7 @@ fn intrinsic_carrier(builder: &Builder, owner: i64) -> Option<Carrier> {
     }
     builder
         .intrinsics
-        .get(index as usize)
+        .get(table_position(index))
         .map(|declaration| declaration.carrier.clone())
 }
 
@@ -41,7 +42,7 @@ pub fn option_isinstance(
     member: &PlanType,
     span: &SourceSpan,
 ) -> Result<RvalueKind, String> {
-    let payload = builder.intrinsics[carrier_position(owner) as usize].variants[1].fields[0].clone();
+    let payload = builder.intrinsics[table_position(carrier_position(owner))].variants[1].fields[0].clone();
     if let PlanType::Enum(inner, _) = &payload
         && is_union_carrier(builder, *inner)
     {

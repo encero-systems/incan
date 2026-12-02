@@ -4,7 +4,10 @@
 //! `loop` values, union annotations, f-string escapes and debug markers, numeric literal spellings, and long
 //! constructor calls.
 
-use super::*;
+use super::{
+    Check, FormatCase, FormatConfig, FormatError, diagnostics, format_parsed_source_with_config, format_source, lexer,
+    parser, run_format_cases,
+};
 
 fn format_source_with_query_vocab(source: &str) -> Result<String, FormatError> {
     let tokens = lexer::lex(source).map_err(|errs| {

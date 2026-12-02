@@ -1,6 +1,10 @@
 //! Decorator metadata, safe metadata values, and function docstrings.
 
-use super::*;
+use super::{
+    ApiCallableMetadata, CallArg, ConstValue, Decorator, DecoratorArg, DecoratorArgMetadata, DecoratorArgValue,
+    DecoratorCallArgMetadata, DecoratorDictEntry, DecoratorMetadata, DecoratorValue, DictEntry, Expr, ListEntry,
+    SafeMetadataValue, Spanned, Statement, TypeChecker, decorator_resolution, source_span, type_ref_from_resolved,
+};
 
 /// Convert source decorators into checked API metadata entries.
 pub(super) fn decorators_metadata(

@@ -6,6 +6,13 @@ from rust::std::time import Instant
 from bench_components import components
 from bench_codecs import binary, encoding, expected_sum, json, report, text
 
+# Where each operand sits on the command line `benchmark CODEC WORKLOAD COUNT SEALING ENCODING`.
+const CODEC_ARGUMENT: int = 0
+const WORKLOAD_ARGUMENT: int = 1
+const COUNT_ARGUMENT: int = 2
+const SEALING_ARGUMENT: int = 3
+const ENCODING_ARGUMENT: int = 4
+
 
 def main() -> None:
     """A refusal is a nonzero measurement, never a zero-time successful benchmark."""
@@ -21,14 +28,15 @@ def run(arguments: list[str]) -> Result[None, str]:
     """Require an explicit codec, dataset, count, seal setting and physical encoding."""
     if len(arguments) != 5:
         return Err("usage: benchmark row|column|text|json flat|wide|nested|strings COUNT sealed|unsealed ENCODING")
-    codec, workload, raw_count, sealing, choice = arguments[0], arguments[1], arguments[2], arguments[3], arguments[4]
+    codec, workload = arguments[CODEC_ARGUMENT], arguments[WORKLOAD_ARGUMENT]
+    raw_count, sealing, choice = arguments[COUNT_ARGUMENT], arguments[SEALING_ARGUMENT], arguments[ENCODING_ARGUMENT]
     if codec not in ["row", "column", "text", "json", "components"] or workload not in ["flat", "wide", "nested", "strings"]:
         return Err("unknown codec or workload")
     if raw_count == "" or len(raw_count) > 6:
-        return Err("invalid row count")
+        return Err(f"invalid row count {raw_count}")
     for character in raw_count:
         if character not in "0123456789":
-            return Err("invalid row count")
+            return Err(f"invalid row count {raw_count}")
     count = int(raw_count)
     if count < 1 or count > 100000:
         return Err("row count must be between1 and100000")

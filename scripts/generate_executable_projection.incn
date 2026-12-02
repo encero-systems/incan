@@ -1,23 +1,72 @@
 """Reproduce the exhaustive native projections from the graph's authored executable schemas."""
 
+from std.encoding.hex import hexlify
 from std.environ import args
 from std.fs import Path
-from check_support import read, repository_root
-from generate_namespace_projection import fields, hex_literal, label_id
+from std.hash import sha256
+from check_support import environ_result, read, repository_root, write
 
 const PREFIX: str = "incan.graph.executable/1/"
 const HEADER: str = "// Generated from the Incan executable shapes by scripts/generate_executable_projection.incn."
+# The invocation-only fields each native projection initializes explicitly, by model name.
+const OMITTED_FIELDS: FrozenDict[str, str] = {
+    "Body": "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes",
+    "BodyIrModule": "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables",
+    "EnumDeclaration": "linked_layout_witness",
+    "LoafCallable": "declaration_frame",
+    "NominalDeclaration": "linked_layout_witness, owned_callable_fields",
+}
+# The pieces of `ModelField(identity=b"ID", name="NAME", storage="TYPE", ...)` after its opening, split at each quote.
+const FIELD_IDENTITY_PIECE: int = 0
+const FIELD_NAME_LABEL_PIECE: int = 1
+const FIELD_NAME_PIECE: int = 2
+const FIELD_STORAGE_LABEL_PIECE: int = 3
+const FIELD_OPTIONS_PIECE: int = 5
+# Where the selector and the name sit in a declaration `CALL(b"SELECTOR", "NAME", ...)` split at each quote.
+const SELECTOR_PIECE: int = 1
+const NAME_PIECE: int = 3
 
 
-def omitted_fields(name: str) -> str:
-    """Name the invocation-only fields explicitly initialized by each native projection."""
-    match name:
-        "Body" => return "nominal_instantiation, trait_default_instantiation, retired_rust_facade_wire, native_attributes"
-        "BodyIrModule" => return "runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables"
-        "EnumDeclaration" => return "linked_layout_witness"
-        "LoafCallable" => return "declaration_frame"
-        "NominalDeclaration" => return "linked_layout_witness, owned_callable_fields"
-        _ => return ""
+def label_id(name: str) -> str:
+    """Derive the stable six-byte member identity from its schema label."""
+    return hexlify(sha256.digest(name.encode()))[:12]
+
+
+def hex_literal(source: str, width: int) -> Result[str, str]:
+    """Read one fixed-width selector in the generator's literal byte spelling."""
+    if len(source) != width * 4:
+        return Err("unexpected namespace selector width: " + source)
+    mut result = ""
+    for i in range(width):
+        offset = i * 4
+        pair = source[offset + 2:offset + 4]
+        if source[offset:offset + 2] != "\\x" or pair[0] not in "0123456789abcdef" or pair[1] not in "0123456789abcdef":
+            return Err("invalid namespace selector: " + source)
+        result += pair
+    return Ok(result)
+
+
+def fields(line: str) -> Result[list[str], str]:
+    """Validate each authored field selector and format its native projection member."""
+    mut output: list[str] = []
+    mut selected: set[str] = set()
+    for part in line.split("ModelField(identity=b\"")[1:]:
+        pieces = part.split("\"")
+        if (
+            len(pieces) < 6 or pieces[FIELD_NAME_LABEL_PIECE] != ", name="
+            or pieces[FIELD_STORAGE_LABEL_PIECE] != ", storage="
+        ):
+            return Err("unrecognized namespace field: " + part)
+        name = pieces[FIELD_NAME_PIECE].clone()
+        mut label = name.clone()
+        if pieces[FIELD_OPTIONS_PIECE].startswith(", canonical=false)"):
+            label = "checked_namespace.presentation." + name
+        identity = hex_literal(pieces[FIELD_IDENTITY_PIECE], 6)?
+        if identity != label_id(label) or identity in selected:
+            return Err("invalid or repeated namespace field: " + name)
+        selected.add(identity)
+        output.append(name + ": 0x" + identity)
+    return Ok(output)
 
 
 def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
@@ -26,12 +75,11 @@ def finish_model(name: str, members: list[str]) -> Result[list[str], str]:
         if len(members) != 1 or not members[0].startswith("arg0: "):
             return Err("executable tuple wrapper requires one field: " + name)
         return Ok([f"tuple_record!({name}, {members[0][6:]});", ""])
-    defaults = omitted_fields(name)
     mut prefix = "model! { "
     mut suffix = "} }"
-    if defaults != "":
+    if OMITTED_FIELDS.contains_key(name):
         prefix = "model_with_omissions! { "
-        suffix = "} default [" + defaults + "] }"
+        suffix = "} default [" + OMITTED_FIELDS[name] + "] }"
     mut result = [prefix + name + " {"]
     for member in members:
         result.append("    " + member + ",")
@@ -44,8 +92,8 @@ def variant(line: str) -> Result[str, str]:
     parts = line.split("\"")
     if not line.startswith("variant_schema(b\"") or len(parts) < 5:
         return Err("invalid executable alternative: " + line)
-    name = parts[3]
-    key = hex_literal(parts[1], 6)?
+    name = parts[NAME_PIECE]
+    key = hex_literal(parts[SELECTOR_PIECE], 6)?
     if key != label_id(name):
         return Err("invalid executable alternative selector: " + name)
     payload = fields(line)?
@@ -72,11 +120,11 @@ def projections(source: str) -> Result[Dict[str, list[str]], str]:
         line = raw.strip()
         if line.startswith("return model_description(") or line.startswith("return enum_schema("):
             parts = line.split("\"")
-            if owner != "" or len(parts) != 5 or not parts[3].startswith(PREFIX):
+            if owner != "" or len(parts) != 5 or not parts[NAME_PIECE].startswith(PREFIX):
                 return Err("invalid executable shape: " + line)
-            owner = parts[3][len(PREFIX):]
-            key = hex_literal(parts[1], 7)?
-            if key != label_id(parts[3]) + "00" or owner in result:
+            owner = parts[NAME_PIECE][len(PREFIX):]
+            key = hex_literal(parts[SELECTOR_PIECE], 7)?
+            if key != label_id(parts[NAME_PIECE]) + "00" or owner in result:
                 return Err("invalid or duplicate executable root: " + owner)
             is_model = line.startswith("return model_description(")
             members = []
@@ -121,10 +169,10 @@ def run(root: Path, check: bool) -> Result[None, str]:
         return Ok(None)
     if check:
         return Err("native checked executable projection is stale")
-    return target.write_text(expected, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(target, expected)
 
 
 def main() -> Result[None, str]:
     """Run the graph executable projection generator for this checkout."""
-    options = args().map_err((error) => error.message())?
+    options = environ_result(args())?
     return run(repository_root()?, "--check" in options)

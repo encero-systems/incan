@@ -4,7 +4,7 @@ from rust::std::process import Command, Stdio
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from pub::incan_platform.store import get
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from bakery import find
@@ -15,12 +15,14 @@ from engine_endpoint import endpoint
 from engine_program_records import NativeUnit, SELECTION_KEY, decode_selection
 from engine_programs import selected_program
 from engine_protocol_fixtures import json_text_is
-from files import read, write
+from files import json_text, parse_json, read, write
 from json_fields import required_text
 from lowering_record_fixtures import attempt_trace, command_proof, proof_count, stop_example_engine
 from store_path_conversion import snapshot
 from unit_reading import read_unit
 from unit_transport import read_unit_document
+from error_text import json_result
+from pub::incan_platform.error_text import io_result, store_result
 
 
 const PROVIDER_MANIFEST: str = "[project]\nname = \"provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"provider_native\"\n\n[rust.source]\nroot = \"rust\"\n"
@@ -35,8 +37,8 @@ const FANOUT_APP_CONTROL: str = "pub def unchanged_marker() -> int:\n    \"\"\"R
 
 pub def verify_rust_argument_borrow_return(binary: str, root: Path) -> Result[None, str]:
     """Keep one ordinary Records store for the historical executable and both shape transitions."""
-    root.mkdir(true, true).map_err((error) => error.message())?
-    physical = root.resolve().map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
+    physical = io_result(root.resolve())?
     store = physical.joinpath("store")
     mut result = verify_borrow_transitions(binary, physical, store)
     if store.is_dir():
@@ -51,7 +53,7 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     app = root.joinpath("app")
     provider = root.joinpath("provider")
     for directory in [app.joinpath("src"), provider.joinpath("src"), provider.joinpath("rust/src")]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     write(provider.joinpath("loaf.toml"), PROVIDER_MANIFEST)?
     write(provider.joinpath("src/lib.incn"), PROVIDER_SOURCE)?
     write(provider.joinpath("src/second.incn"), FANOUT_PROVIDER_SECOND)?
@@ -141,13 +143,13 @@ def stop_fanout_engine(binary: str, store: Path) -> Result[None, str]:
     identity.service_generation = service_generation(binary)?
     selected = endpoint(store, identity).map_err((refusal) => refusal.detail)?
     stop_example_engine(binary, store)?
-    _lifetime = Path(selected.lock).lock_exclusive().map_err((error) => error.message())?
+    _lifetime = io_result(Path(selected.lock).lock_exclusive())?
     return Ok(None)
 
 
 def control_namespace(store: Path) -> Result[str, str]:
     """Read the existing reusable namespace record for the independent unchanged owner."""
-    graph = snapshot(store).map_err((error) => error.message())?
+    graph = store_result(snapshot(store))?
     selected = reusable_evaluation(graph, namespace_key("rustapp", "src/control.incn"), CHECKER_PROFILE)?
     if let Some(record) = selected:
         if record.value_digest != "":
@@ -179,7 +181,7 @@ def client_request(trace: Path, pid: int, app: Path, command: str) -> Result[Jso
         or not json_text_is(start, "key", command)
     ):
         return Err("client trace origin does not match the waited command")
-    source = Path(required_text(request, "key")?).resolve().map_err((error) => error.message())?
+    source = io_result(Path(required_text(request, "key")?).resolve())?
     if source.0 != app.joinpath("src/main.incn").0 or not precedes(start, request)?:
         return Err("client request does not name the selected application")
     return Ok(request)
@@ -188,7 +190,7 @@ def client_request(trace: Path, pid: int, app: Path, command: str) -> Result[Jso
 def settlement_window(trace: Path, request: JsonValue) -> Result[list[JsonValue], str]:
     """Use the unique process that returned the selected execution lease for this request."""
     mut selected: list[JsonValue] = []
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not trace_filename(entry, "engine-oven-"):
             continue
         rows = trace_rows(entry)?
@@ -218,7 +220,7 @@ def compiler_activations(trace: Path, request: JsonValue) -> Result[list[Activat
     """Read each compiler trace once and keep the complete contained activations."""
     mut completed: list[Activation] = []
     mut seen: set[str] = set()
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not trace_filename(entry, "engine-compiler-"):
             continue
         mut origin: Option[JsonValue] = None
@@ -295,7 +297,7 @@ def validate_descriptor(path: Path) -> Result[None, str]:
     """Require the issued typed unit to be an existing physical descriptor."""
     if not path.0.endswith(".unit.crumb") or not path.is_file():
         return Err(f"issued unit descriptor is missing: {path.0}")
-    physical = path.resolve().map_err((error) => error.message())?
+    physical = io_result(path.resolve())?
     if physical.0 != path.0:
         return Err(f"issued unit descriptor is not the selected physical path: {path.0}")
     return Ok(None)
@@ -375,7 +377,7 @@ def contains_span(parent: JsonValue, child: JsonValue) -> Result[bool, str]:
 
 def fields(row: JsonValue) -> Result[JsonValue, str]:
     """Read required structured invocation fields without text matching."""
-    return row.require("fields").map_err((error) => error.message())
+    return json_result(row.require("fields"))
 
 
 def trace_rows(path: Path) -> Result[list[JsonValue], str]:
@@ -386,7 +388,7 @@ def trace_rows(path: Path) -> Result[list[JsonValue], str]:
     mut rows: list[JsonValue] = []
     for line in text.split("\n"):
         if line != "":
-            rows.append(parse(line).map_err((error) => error.message())?)
+            rows.append(parse_json(line)?)
     return Ok(rows)
 
 
@@ -434,8 +436,8 @@ def selected_fanout_program(store: Path, window: list[JsonValue]) -> Result[tupl
     if len(leases) != 1:
         return Err("10.3: no unique execution lease for the selected app")
     view = required_text(leases[0], "key")?
-    selected = snapshot(store, view).map_err((error) => error.message())?
-    pointer = match get(selected, SELECTION_KEY).map_err((error) => error.message())?:
+    selected = store_result(snapshot(store, view))?
+    pointer = match store_result(get(selected, SELECTION_KEY))?:
         Some(value) => value
         None => return Err("10.3: the app view has no selected program handle")
     handle = decode_selection(view, pointer)?
@@ -566,9 +568,9 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     """Build a three-layer local dependency and require exact work after editing only its Rust source."""
     provider = root.joinpath("provider")
     app = root.joinpath("app")
-    provider.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    provider.joinpath("rust/src").mkdir(true, true).map_err((error) => error.message())?
-    app.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(provider.joinpath("src").mkdir(true, true))?
+    io_result(provider.joinpath("rust/src").mkdir(true, true))?
+    io_result(app.joinpath("src").mkdir(true, true))?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"rust_edit_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"rust_edit_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",
@@ -589,13 +591,13 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     )?
     store = root.joinpath("store")
     trace = attempt_trace(root, "rust-source-edit")?
-    physical = app.resolve().map_err((error) => error.message())?
+    physical = io_result(app.resolve())?
     _seed, _seed_pid = rust_source_probe_build(binary, physical, store, trace)?
     executable = app.joinpath("target/incan/debug/bin/rust_edit_app")
     require_probe_output(executable, "42")?
     write(native, "pub fn native_value() -> i64 {\n    43\n}\n")?
     edited, pid = rust_source_probe_build(binary, physical, store, trace)?
-    edited_diagnostic = edited.to_json().map_err((error) => error.message())?
+    edited_diagnostic = json_text(edited)?
     require_probe_output(executable, "43")?
     assert proof_count(edited, "source_reads")? == 1, edited_diagnostic
     assert proof_count(edited, "source_listings")? == 0, edited_diagnostic
@@ -603,7 +605,7 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     assert proof_count(edited, "unit_evaluations")? == 1, edited_diagnostic
     assert proof_count(edited, "native_bakes")? == 1, edited_diagnostic
     unchanged, _unchanged_pid = rust_source_probe_build(binary, physical, store, trace)?
-    unchanged_diagnostic = unchanged.to_json().map_err((error) => error.message())?
+    unchanged_diagnostic = json_text(unchanged)?
     assert proof_count(unchanged, "source_reads")? == 0, unchanged_diagnostic
     assert proof_count(unchanged, "source_listings")? == 0, unchanged_diagnostic
     assert proof_count(unchanged, "body_evaluations")? == 0, unchanged_diagnostic
@@ -650,7 +652,7 @@ pub def require_retained_dependency_reader(
     request = client_request(trace, pid, app, command)?
     window = settlement_window(trace, request)?
     workers = compiler_activations(trace, request)?
-    provider_root = provider.resolve().map_err((error) => error.message())?
+    provider_root = io_result(provider.resolve())?
     provider_source = provider_root.joinpath("src/lib.incn")
     provider_activation = match dependency_compile(window, workers, provider_root, provider_source, "library")?:
         Some(unit) => unit
@@ -666,7 +668,7 @@ pub def require_retained_dependency_reader(
         app_owners = app_statement_owners(selected.activation.invocations, app_source, {"main": "main"})?
         assert len(app_owners) == 0, f"dependency edit checked application owners again: {app_owners}"
         assert reused_application_namespace(selected.activation.invocations)?, "dependency edit did not reuse its application namespace"
-        diagnostic = report.to_json().map_err((error) => error.message())?
+        diagnostic = json_text(report)?
         assert proof_count(report, "body_evaluations")? == len(checked_provider) + len(app_owners), diagnostic
         return Ok(None)
     return Err("dependency edit did not issue its application unit")

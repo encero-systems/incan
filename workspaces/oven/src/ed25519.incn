@@ -7,6 +7,7 @@ values use 24-bit limbs and Montgomery multiplication. Points use extended twist
 
 from std.encoding.hex import unhexlify
 from std.hash import sha512
+from error_text import encoding_result
 
 const LIMB_BITS: int = 24
 const LIMB_MASK: int = 16777215
@@ -44,7 +45,11 @@ model Point:
 
 
 pub def verify(public_key: bytes, message: bytes, signature: bytes) -> bool:
-    """Return whether an RFC 8032 Ed25519 signature verifies under its encoded public key."""
+    """
+    Return whether an RFC 8032 Ed25519 signature verifies under its encoded public key. A key or signature point that
+    does not decode fails verification, as RFC 8032 requires; the curve's published constants always build, and
+    `test_ed25519` pins them, so failing closed on them only guards that invariant.
+    """
     if len(public_key) != POINT_OCTETS or len(signature) != SIGNATURE_OCTETS:
         return false
     match built_domain():
@@ -105,7 +110,7 @@ def built_domain() -> Result[Domain, str]:
 
 def parameter(text: str) -> Result[list[int], str]:
     """Decode a big-endian hexadecimal domain parameter."""
-    octets = unhexlify(text).map_err((error) => error.message())?
+    octets = encoding_result(unhexlify(text))?
     return Ok(number_big(octets, LIMBS))
 
 

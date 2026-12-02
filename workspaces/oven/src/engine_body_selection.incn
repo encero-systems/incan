@@ -17,6 +17,7 @@ from selected_provider_call_shapes import (
 )
 from unit import UnitDescription
 from unit_freshness import fingerprint
+from pub::incan_platform.error_text import store_result
 
 
 pub model BodyReading:
@@ -56,7 +57,7 @@ pub def body_reading(
         if let Some(library) = ready.project_library:
             graph_view = f"linked-{fingerprint([view, library])?}"
     reading = begin_work()
-    graph = admission.open(graph_view).map_err((error) => error.message())?
+    graph = store_result(admission.open(graph_view))?
     record_work(Operation.EngineSelect, "graph-snapshot", reading)
     projecting = begin_work()
     projected = prepare_captured_source_inputs(graph, begin(graph), ready, inputs, record_writer, retain_projections)?

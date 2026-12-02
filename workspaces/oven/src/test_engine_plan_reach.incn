@@ -4,16 +4,21 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
+from compiler_graph_records import (
+    KEY_FAMILY_FIELD, KEY_IDENTITY_FIELD, OUTPUT_FAMILY_FIELD, OUTPUT_IDENTITY_FIELD, OUTPUT_SCHEMA_FIELD,
+)
 from engine_protocol_fixtures import stop_engine
-from files import make_directory, write
+from files import make_directory, parse_json, write
 from scratch import scratch_directory
+from json_fields import required_int, required_items, required_text
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_only_current_import_reach_selects_namespace_and_plan_modules() -> Result[None, str]:
     """Publish both branches, remove one branch, then make its owners required again in the same store."""
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     project = root.joinpath("project")
     store = root.joinpath("bakery")
     make_directory(project)?
@@ -56,26 +61,22 @@ def run_report(binary: str, project: Path, store: Path, expected: str) -> Result
         return Err(str(from_utf8(result.stderr).map_err((error) => str(error))?))
     lines = str(from_utf8(result.stdout).map_err((error) => str(error))?).split("\n")
     assert len(lines) >= 2 and lines[1] == expected
-    return parse(lines[0]).map_err((error) => error.message())
+    return parse_json(lines[0])
 
 
 def module_reads(report: JsonValue, names: list[str]) -> Result[int, str]:
     """Count openings of actual module and namespace slots named by the authored fixture."""
-    records = report.require("store_reads").map_err((error) => error.message())?.expect_array().map_err(
-        (error) => error.message(),
-    )?
+    records = required_items(report, "store_reads")?
     mut calls = 0
     for record in records:
-        key = record.require("key").map_err((error) => error.message())?.expect_str().map_err(
-            (error) => error.message(),
-        )?
+        key = required_text(record, "key")?
         fields = key.split("\t")
-        slot = len(fields) == 7 and fields[0] == "incan.engine.output/2" and fields[2] in [
-            "namespace", "namespace-header", "plan-module",
-        ] and fields[5] in names
-        payload = len(fields) == 6 and fields[0] == "plan-module" and fields[3] in names
+        slot = (
+            len(fields) == 7 and fields[OUTPUT_SCHEMA_FIELD] == "incan.engine.output/2"
+            and fields[OUTPUT_FAMILY_FIELD] in ["namespace", "namespace-header", "plan-module"]
+            and fields[OUTPUT_IDENTITY_FIELD] in names
+        )
+        payload = len(fields) == 6 and fields[KEY_FAMILY_FIELD] == "plan-module" and fields[KEY_IDENTITY_FIELD] in names
         if slot or payload:
-            calls += record.require("reads").map_err((error) => error.message())?.expect_int().map_err(
-                (error) => error.message(),
-            )?
+            calls += required_int(record, "reads")?
     return Ok(calls)

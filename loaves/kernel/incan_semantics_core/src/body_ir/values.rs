@@ -1,6 +1,11 @@
 //! Constants, numeric newtype constants, ownership facts, rvalues and variant targets.
 
-use super::*;
+use super::{
+    AggregateKind, ArgumentBinding, ArgumentElement, BinOp, CallableParam, CanonicalSymbolId, ClosureBody,
+    CompilerNodeId, ConstructorTarget, Deserialize, DictEntry, FormatPart, GeneratorBody, HirSourceSpan, IncanType,
+    MatchArm, NominalDeclaration, NumericTypeId, Operand, ResultVariant, Serialize, UnOp,
+};
+use std::fmt::Write as _;
 
 /// A literal constant operand value.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

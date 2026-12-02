@@ -1,6 +1,18 @@
 //! Module seed construction: source storage, body contracts, published declarations, and source body lowering.
 
-use super::*;
+use super::{
+    BodyIrContext, BodyIrLoweringFacts, CanonicalSymbolId, CompilerNodeId, ContextModules, HashMap, HashSet, IncanType,
+    LocalFieldlessEnumDeclarations, LocalNominalDeclarations, LocalValueEnumDeclarations, RetainedTypeLeaf,
+    TypeCheckInfo, ast, bir, body_ir_module_identity, body_is_selected, collect, collect_function_default_sources,
+    collect_local_enum_declarations, collect_local_fieldless_enum_declarations, collect_local_function_declarations,
+    collect_local_nominal_declarations, collect_local_nongeneric_function_identities, collect_local_receiver_methods,
+    collect_local_value_enum_declarations, decorated_bindings, defaults, entrypoint_effects, hir_span,
+    is_direct_native_rusttype_alias, lower_function_body, lower_owner_member_bodies, lower_owner_method_bodies,
+    model_constants, newtype_string_conversion, nominal_carriers, opaque_returns, owner_self_type, parameter_types,
+    partials, primitive_adapters, published_callables, published_methods, refusals, registry_effects,
+    representation_facts, runtime_nominals, rust_calls, rust_values, selected_body_identities, source_comparison,
+    trait_partials, trait_returns, trait_values, union_layouts, work,
+};
 
 /// Construct the compatibility module before representation refinement. This remains the whole-module route;
 /// separating its seed lets the cold baseline compare individual representation operations from identical inputs.

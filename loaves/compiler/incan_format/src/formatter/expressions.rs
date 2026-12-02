@@ -2,7 +2,12 @@
 
 use incan_lang::lang::keywords;
 use incan_semantics_core::SurfaceFeatureKey;
-use incan_syntax::ast::*;
+use incan_syntax::ast::{
+    BinaryOp, CallArg, ComprehensionClause, DictComp, DictEntry, Expr, FStringFormat, FStringPart, GeneratorExpr,
+    IfExpr, ListComp, ListEntry, Literal, LoopExpr, MatchArm, MatchBody, Param, PartialArg, PartialExpr, Pattern,
+    PatternArg, RaceForBody, RaceForExpr, SliceExpr, Span, Spanned, Statement, SurfaceExpr, SurfaceExprPayload, Type,
+    UnaryOp,
+};
 
 use super::Formatter;
 

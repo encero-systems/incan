@@ -18,8 +18,27 @@ from pub::incan_mir_plan import (
 )
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
+from pub::incan_platform.error_text import store_result
 
 pub const LOWERING_PROFILE: str = "incan.lowering-records/12"
+# Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
+const KEPT_INDEXED_PART: int = 0
+const KEPT_SLOT_PART: int = 1
+const KEPT_OUTPUT_PART: int = 2
+const KEPT_EVALUATION_PART: int = 3
+const KEPT_MODULE_PART: int = 4
+const KEPT_VALUE_DIGEST_PART: int = 5
+const KEPT_NAMESPACE_PART: int = 6
+const KEPT_CERTIFICATE_PART: int = 7
+const KEPT_BOUND_PART: int = 8
+const KEPT_FUNCTIONS_PART: int = 9
+const KEPT_WITNESSED_PART: int = 10
+const KEPT_PROOFS_PART: int = 11
+# Where each part of a kept function sits in its tuple of a recorded plan-module selection.
+const KEPT_FUNCTION_IDENTITY_PART: int = 0
+const KEPT_FUNCTION_SYMBOL_PART: int = 1
+const KEPT_FUNCTION_NAME_PART: int = 2
+const KEPT_FUNCTION_KEY_PART: int = 3
 
 
 pub def plan_reads_changed(changed: Borrowed[list[InputReaders]]) -> Dict[str, list[RecordKey]]:
@@ -109,7 +128,7 @@ pub def carried_lowering_demand(
         evidence = (prior.value_digest, lowering_demand_digest(prior.receipt, demand)?)
     if hexlify(sha256.digest(product)) != evidence[0]:
         return Err("a reused lowering record differs from its selected graph authority")
-    value = match get(graph, encode_record_key(demand)?).map_err((error) => error.message())?:
+    value = match store_result(get(graph, encode_record_key(demand)?))?:
         Some(bytes) => bytes
         None => return Err("a reused lowering record has no selected demand")
     return Ok((value, evidence[1]))
@@ -157,7 +176,7 @@ pub def admitted_plan(graph: Snapshot, module: Borrowed[AdmittedPlanModule]) -> 
     """An admitted module's plan with its functions' events, read from the graph when its selection kept none."""
     if module.events:
         return Ok(module.plan.clone())
-    encoded = match get(graph, encode_record_key(module.key)?).map_err((error) => error.message())?:
+    encoded = match store_result(get(graph, encode_record_key(module.key)?))?:
         Some(value) => value
         None => return Err("an admitted plan module lost its selected value")
     plan = decode_plan_module(encoded).map_err((error) => f"selected plan-module record refused: {error:?}")?
@@ -241,7 +260,7 @@ pub def encode_plan_selection(origin: str, kept: list[SelectedPlanModule]) -> Re
 pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[str, SelectedPlanModule], str]:
     """The kept slots of the origin's recorded plan-module selection, by output-index entry; none when unrecorded."""
     mut kept: Dict[str, SelectedPlanModule] = {}
-    encoded = match get(selected, plan_selection_key(origin)).map_err((error) => error.message())?:
+    encoded = match store_result(get(selected, plan_selection_key(origin)))?:
         Some(value) => value
         None => return Ok(kept)
     fields = decode_graph_row(encoded, PLAN_SELECTION_ROW, plan_selection_description(), 2)?
@@ -249,21 +268,27 @@ pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[
         return Err("a recorded plan-module selection names another origin")
     for row in items(fields[0].value)?:
         parts = tuple_items(row, 12)?
-        bound = match parts[8]:
+        bound = match parts[KEPT_BOUND_PART]:
             Value.Boolean(flag) => flag
-            _ => return Err("invalid recorded plan-module selection")
+            _ => return Err(f"invalid recorded plan-module selection for origin {origin}")
         mut functions: list[SelectedPlanFunction] = []
-        for item in items(parts[9])?:
+        for item in items(parts[KEPT_FUNCTIONS_PART])?:
             named = tuple_items(item, 4)?
-            functions.append(SelectedPlanFunction(identity=text(named[0])?, symbol=text(named[1])?, function=text(named[2])?, key=text(named[3])?))
+            functions.append(SelectedPlanFunction(
+                identity=text(named[KEPT_FUNCTION_IDENTITY_PART])?, symbol=text(named[KEPT_FUNCTION_SYMBOL_PART])?,
+                function=text(named[KEPT_FUNCTION_NAME_PART])?, key=text(named[KEPT_FUNCTION_KEY_PART])?,
+            ))
         mut proofs: Dict[str, str] = {}
-        for item in items(parts[11])?:
+        for item in items(parts[KEPT_PROOFS_PART])?:
             pair = tuple_items(item, 2)?
             proofs[text(pair[0])?] = text(pair[1])?
         entry = SelectedPlanModule(
-            indexed=text(parts[0])?, slot=text(parts[1])?, output=text(parts[2])?, evaluation=text(parts[3])?,
-            module=text(parts[4])?, value_digest=text(parts[5])?, namespace=number(parts[6])?, certificate=text(parts[7])?,
-            bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[10])?], proofs=proofs,
+            indexed=text(parts[KEPT_INDEXED_PART])?, slot=text(parts[KEPT_SLOT_PART])?,
+            output=text(parts[KEPT_OUTPUT_PART])?, evaluation=text(parts[KEPT_EVALUATION_PART])?,
+            module=text(parts[KEPT_MODULE_PART])?, value_digest=text(parts[KEPT_VALUE_DIGEST_PART])?,
+            namespace=number(parts[KEPT_NAMESPACE_PART])?, certificate=text(parts[KEPT_CERTIFICATE_PART])?,
+            bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[KEPT_WITNESSED_PART])?],
+            proofs=proofs,
         )
         if entry.indexed in kept:
             return Err("a recorded plan-module selection names one slot twice")
@@ -344,7 +369,7 @@ pub def value_frame(selected: Snapshot, key: RecordKey) -> Result[Option[ValueFr
     if selected.root.placement.startswith("memory:"):
         return Ok(None)
     value_key = encode_record_key(key)?
-    match locate_value(selected, value_key).map_err((error) => error.message())?:
+    match store_result(locate_value(selected, value_key))?:
         None => return Ok(None)
         Some(location) =>
             if location.tombstone:
@@ -471,7 +496,7 @@ pub def select_plan_modules(
                 page.offset = frame.offset
                 page.length = frame.length
             None =>
-                page.value = match get(selected, entry.output).map_err((error) => error.message())?:
+                page.value = match store_result(get(selected, entry.output))?:
                     Some(value) => value
                     None => return Err("a selected plan module lost its value")
         selection.pages.append(page)

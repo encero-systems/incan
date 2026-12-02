@@ -1,6 +1,11 @@
 //! Call checking entry points and direct calls to compiler-known, field-constructor, module, class and builtin callees.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CanonicalSymbolId, DirectCallSite, Expr, FieldInfo, IdentKind, KeywordId,
+    PublicModuleConstructorContext, ResolvedType, RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned,
+    SurfaceTypeId, SymbolKind, Type, TypeChecker, TypeInfo, canonical_public_library_type_name, errors, keywords,
+    surface_types,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

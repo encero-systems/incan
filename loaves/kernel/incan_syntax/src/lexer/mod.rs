@@ -538,53 +538,52 @@ pub fn lex_tolerant(source: &str) -> (Vec<Token>, Vec<CompileError>) {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CompileError, FStringPart, PunctuationId, Token, TokenKind, lex};
     use crate::test_rows::{SourceRow, run_source_rows};
     use incan_lang::lang::keywords::KeywordId;
     use incan_lang::lang::operators::OperatorId;
 
-    fn lex_ok(source: &str) -> Vec<Token> {
+    fn lex_ok(source: &str) -> Result<Vec<Token>, String> {
         match lex(source) {
-            Ok(tokens) => tokens,
-            Err(errs) => panic!("lex failed for {:?}: {:?}", source, errs),
+            Ok(tokens) => Ok(tokens),
+            Err(errs) => Err(format!("lex failed for {:?}: {:?}", source, errs)),
         }
     }
 
-    fn lex_err(source: &str) -> Vec<CompileError> {
+    fn lex_err(source: &str) -> Result<Vec<CompileError>, String> {
         match lex(source) {
-            Ok(tokens) => panic!("expected lex error for {:?}, got tokens: {:?}", source, tokens),
-            Err(errs) => errs,
+            Ok(tokens) => Err(format!("expected lex error for {:?}, got tokens: {:?}", source, tokens)),
+            Err(errs) => Ok(errs),
         }
     }
 
     #[test]
-    fn test_punctuation_registry_parity() {
+    fn test_punctuation_registry_parity() -> Result<(), String> {
         use incan_lang::lang::punctuation::{self, PunctuationId};
 
         for p in punctuation::PUNCTUATION {
             match p.id {
                 // Closing delimiters error when unmatched; use a matching pair.
                 PunctuationId::LParen | PunctuationId::RParen => {
-                    let tokens = lex_ok("()");
+                    let tokens = lex_ok("()")?;
                     assert!(tokens[0].kind.is_punctuation(PunctuationId::LParen));
                     assert!(tokens[1].kind.is_punctuation(PunctuationId::RParen));
                 }
                 PunctuationId::LBracket | PunctuationId::RBracket => {
-                    let tokens = lex_ok("[]");
+                    let tokens = lex_ok("[]")?;
                     assert!(tokens[0].kind.is_punctuation(PunctuationId::LBracket));
                     assert!(tokens[1].kind.is_punctuation(PunctuationId::RBracket));
                 }
                 PunctuationId::LBrace | PunctuationId::RBrace => {
-                    let tokens = lex_ok("{}");
+                    let tokens = lex_ok("{}")?;
                     assert!(tokens[0].kind.is_punctuation(PunctuationId::LBrace));
                     assert!(tokens[1].kind.is_punctuation(PunctuationId::RBrace));
                 }
 
                 // Everything else should tokenize cleanly as a single token.
                 _ => {
-                    let tokens = lex(p.canonical).unwrap_or_else(|errs| {
-                        panic!("lex({:?}) failed: {:?}", p.canonical, errs);
-                    });
+                    let tokens =
+                        lex(p.canonical).map_err(|errs| format!("lex({:?}) failed: {:?}", p.canonical, errs))?;
                     assert!(!tokens.is_empty(), "lex({:?}) produced no tokens", p.canonical);
 
                     match p.id {
@@ -613,14 +612,15 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_keyword_registry_parity() {
+    fn test_keyword_registry_parity() -> Result<(), String> {
         use incan_lang::lang::keywords;
 
         for k in keywords::KEYWORDS {
-            let tokens = lex(k.canonical).unwrap_or_else(|errs| panic!("lex({:?}) failed: {:?}", k.canonical, errs));
+            let tokens = lex(k.canonical).map_err(|errs| format!("lex({:?}) failed: {:?}", k.canonical, errs))?;
             assert!(
                 tokens.len() >= 2,
                 "expected token + EOF for keyword {:?}, got {:?}",
@@ -648,15 +648,16 @@ mod tests {
                 assert!(tokens[0].kind.is_keyword(k.id));
             }
         }
+        Ok(())
     }
 
     #[test]
-    fn test_operator_registry_parity() {
+    fn test_operator_registry_parity() -> Result<(), String> {
         use incan_lang::lang::operators;
 
         for o in operators::OPERATORS {
             for &sp in o.spellings {
-                let tokens = lex(sp).unwrap_or_else(|errs| panic!("lex({:?}) failed: {:?}", sp, errs));
+                let tokens = lex(sp).map_err(|errs| format!("lex({:?}) failed: {:?}", sp, errs))?;
                 assert!(
                     tokens.len() >= 2,
                     "expected token + EOF for operator spelling {:?}, got {:?}",
@@ -682,7 +683,7 @@ mod tests {
                         operators::OperatorId::Not => KeywordId::Not,
                         operators::OperatorId::In => KeywordId::In,
                         operators::OperatorId::Is => KeywordId::Is,
-                        _ => panic!("unexpected keyword-spelling operator {:?}", o.id),
+                        _ => return Err(format!("unexpected keyword-spelling operator {:?}", o.id)),
                     };
                     assert!(tokens[0].kind.is_keyword(expected_kw));
                 } else if o.id == operators::OperatorId::MatMul {
@@ -697,12 +698,13 @@ mod tests {
                 }
             }
         }
+        Ok(())
     }
 
     #[test]
     #[allow(clippy::approx_constant)]
-    fn test_numbers() {
-        let tokens = lex_ok("42 3.14 1_000_000 1e1_0 19.99d 1_000.5_0d 340282366920938463463374607431768211455");
+    fn test_numbers() -> Result<(), String> {
+        let tokens = lex_ok("42 3.14 1_000_000 1e1_0 19.99d 1_000.5_0d 340282366920938463463374607431768211455")?;
         assert!(matches!(&tokens[0].kind, TokenKind::Int(il) if il.value == 42));
         assert!(matches!(&tokens[1].kind, TokenKind::Float(fl) if (fl.value - 3.14).abs() < 0.001));
         assert!(matches!(&tokens[2].kind, TokenKind::Int(il) if il.value == 1_000_000 && il.repr == "1_000_000"));
@@ -712,10 +714,11 @@ mod tests {
         assert!(
             matches!(&tokens[6].kind, TokenKind::Int(il) if il.magnitude == u128::MAX && il.repr == "340282366920938463463374607431768211455")
         );
+        Ok(())
     }
 
     #[test]
-    fn numeric_literals_reject_invalid_separator_placement() {
+    fn numeric_literals_reject_invalid_separator_placement() -> Result<(), String> {
         for (source, expected_kind) in [
             ("1__000", "integer"),
             ("1_", "integer"),
@@ -724,7 +727,7 @@ mod tests {
             ("1e2_", "float"),
             ("1__000d", "decimal"),
         ] {
-            let errors = lex_err(source);
+            let errors = lex_err(source)?;
             assert_eq!(errors.len(), 1, "source `{source}`: {errors:?}");
             assert!(
                 errors[0].message.to_ascii_lowercase().contains(expected_kind),
@@ -732,11 +735,12 @@ mod tests {
                 errors[0]
             );
         }
+        Ok(())
     }
 
     /// Bidirectional controls are refused in every lexical context and retain their exact character span.
     #[test]
-    fn bidirectional_controls_are_refused_in_code_comments_and_strings() {
+    fn bidirectional_controls_are_refused_in_code_comments_and_strings() -> Result<(), String> {
         for source in [
             "value = \u{202e}1",
             "# hidden \u{2066}text",
@@ -744,18 +748,19 @@ mod tests {
             "data = b\"\u{202d}\"",
             "label = f\"{name \u{2068}}\"",
         ] {
-            let errors = lex_err(source);
+            let errors = lex_err(source)?;
             assert_eq!(errors.len(), 1, "source should have one control diagnostic: {source:?}");
             assert_eq!(errors[0].stable_code(), Some("INCAN-P0101"));
             assert_eq!(errors[0].span.end - errors[0].span.start, 3);
         }
+        Ok(())
     }
 
     /// Malformed, surrogate and out-of-range Unicode scalar escapes share the dedicated refusal.
     #[test]
-    fn malformed_unicode_scalar_escapes_are_refused() {
+    fn malformed_unicode_scalar_escapes_are_refused() -> Result<(), String> {
         for source in [r#""\u{}""#, r#""\u{xyz}""#, r#""\u{d800}""#, r#""\u{110000}""#] {
-            let errors = lex_err(source);
+            let errors = lex_err(source)?;
             assert_eq!(
                 errors.len(),
                 1,
@@ -763,29 +768,45 @@ mod tests {
             );
             assert_eq!(errors[0].stable_code(), Some("INCAN-P0102"));
         }
+        Ok(())
     }
 
     #[test]
-    fn test_unicode_identifier_rejected() {
+    fn test_unicode_identifier_rejected() -> Result<(), String> {
         // Unicode characters should not be valid identifiers (ASCII-only)
-        let errors = lex_err("π = 1");
+        let errors = lex_err("π = 1")?;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("Unexpected character"));
+        Ok(())
+    }
+
+    /// An unknown escape keeps its backslash and ASCII character, and a non-ASCII character after a backslash in a
+    /// byte string is refused like any other non-ASCII character instead of being truncated to its low byte.
+    #[test]
+    fn test_byte_string_unknown_escapes() -> Result<(), String> {
+        let tokens = lex_ok("b\"\\q\"")?;
+        assert!(matches!(&tokens[0].kind, TokenKind::Bytes(bytes) if bytes == b"\\q"));
+
+        let errors = lex_err("b\"\\\u{e9}\"")?;
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains("Non-ASCII character in byte string"));
+        Ok(())
     }
 
     #[test]
-    fn test_unmatched_closing_bracket() {
+    fn test_unmatched_closing_bracket() -> Result<(), String> {
         // Closing bracket without matching open should produce an error
-        let errors = lex_err(")");
+        let errors = lex_err(")")?;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].message.contains("Unmatched closing bracket"));
 
         // Same for ] and }
-        let errors = lex_err("]");
+        let errors = lex_err("]")?;
         assert!(errors[0].message.contains("Unmatched closing bracket"));
 
-        let errors = lex_err("}");
+        let errors = lex_err("}")?;
         assert!(errors[0].message.contains("Unmatched closing bracket"));
+        Ok(())
     }
 
     /// Runs each `LEXER_CASES` row through `lex` and checks its tokens: keywords, operators, numeric suffixes, strings
@@ -933,7 +954,7 @@ mod tests {
                         ));
                         assert!(matches!(&parts[2], FStringPart::Literal(s) if s == "!"));
                     }
-                    _ => panic!("Expected FString token"),
+                    _ => return Err("Expected FString token".to_string()),
                 }
                 Ok(())
             },
@@ -954,7 +975,7 @@ mod tests {
                             FStringPart::Expr { text, offset } if text == "user.name" && *offset == 10
                         ));
                     }
-                    _ => panic!("Expected FString token"),
+                    _ => return Err("Expected FString token".to_string()),
                 }
                 Ok(())
             },

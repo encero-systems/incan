@@ -1,6 +1,9 @@
 //! Assignment lowering, assignment targets, and field and index assignments.
 
-use super::*;
+use super::{
+    BodyBuilder, HirSourceSpan, IncanPrimitiveType, IncanType, ReadCountdown, ResolvedOperatorKind,
+    SemanticSourceTargetKind, ast, bir, count_reads_in_expr, hir_span,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower an assignment statement while preserving its checked lexical binding decision.

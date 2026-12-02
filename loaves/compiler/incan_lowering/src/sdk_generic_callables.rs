@@ -92,7 +92,7 @@ fn cloneable_storage(
     let Some(local) = read.place.local_id() else {
         return Err("the standard library cloneable callable origin is unsupported".into());
     };
-    let held = local.index() as i64 + builder.local_offset + 1;
+    let held = builder.plan_local(local);
     if !builder.scalar_closures.contains(&held) || builder.unproven_closures.contains(&held) {
         return Err("the standard library cloneable callable capture shape is unsupported".into());
     }
@@ -104,7 +104,7 @@ fn require_plain_sdk_callable(builder: &Builder, argument: &ArgumentElement) -> 
     if let Some(SourceOperand::Place(read)) = argument.as_one()
         && let Some(local) = read.place.local_id()
     {
-        let index = local.index() as i64 + builder.local_offset + 1;
+        let index = builder.plan_local(local);
         if builder
             .partial_callables
             .iter()

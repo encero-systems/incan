@@ -4,7 +4,55 @@
 //! `ref2-main.incn` and `errs-cases.txt` with their captured output) and from the reference Incan runtime's own
 //! source. Each test calls the runtime exactly as a plan does: through the public path and the call-site types.
 
-use crate::*;
+use crate::{
+    FrozenBytesCarrier, FrozenCarrier, absolute_int, add_newtype_sum, all_int_generator, any_int_generator,
+    any_text_callable_generator, append_list, assert_failure, assert_raises_deferred, batch_generator,
+    begin_unit_module_initialization, bool_callable_step_generator, bool_step_generator, boolean_and, boolean_or,
+    borrow_list_mut, borrow_mut_dict, callable_name, chain_generators, checked_add_u8, checked_json_result,
+    checked_mul_u8, checked_newtype_result, checked_pow_u8, checked_sub_u8, checked_sum_result, clone_carrier_payload,
+    clone_dict, clone_list, clone_set, clone_zip, concat_list, concat_text, contains_dict, contains_list, contains_set,
+    contains_text, copy_frozen_bytes, count_generator, count_list, debug_bool, debug_float, debug_int, debug_model,
+    debug_text, debug_unit, debug_value, decimal_from_parts, decode_replacement_policy, default_dict,
+    deserialize_model, display_type_parameter, display_value, empty_dict, empty_generator, empty_list, empty_set,
+    end_unit_module_initialization, ends_text, enumerate_bytes, enumerate_generator, enumerate_list, enumerate_text,
+    equal_decimal, equal_dict, equal_list, equal_model, equal_set, equal_text, extend_dict, extend_list,
+    extend_list_set, extend_set, filter_bool_generator, filter_float_generator, filter_int_generator,
+    find_int_generator, flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator,
+    flat_map_text_callable_generator, float_callable_step_generator, float_f32, float_i8, float_step_generator,
+    float_u64, float_usize, fold_int_generator, for_each_int_generator, format_bool, format_carrier, format_decimal,
+    format_f32, format_f64, format_float, format_frozen, format_i8, format_int, format_isize, format_u128,
+    format_usize, format_validation_error, freeze_list, frozen_dict_contains, frozen_dict_get, frozen_dict_keys,
+    frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
+    frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
+    frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items, get_dict, get_list,
+    greater_decimal, greater_equal_decimal, greater_equal_model, greater_equal_text, greater_model, greater_text,
+    index_list, initialize_binding, insert_dict, insert_set, int_callable_step_generator, int_f32, int_f64, int_i16,
+    int_i128, int_isize, int_step_generator, int_u8, int_u64, int_u128, int_usize, invalid_decoder_options,
+    invalid_utf8_error, is_finite_f32, is_finite_f64, is_nan_f32, is_nan_f64, item_callable_step_generator, join_text,
+    keys_dict, length_dict, length_frozen_bytes, length_list, length_set, length_text, less_decimal,
+    less_equal_decimal, less_equal_model, less_equal_text, less_model, less_text, list_generator, lower_text,
+    make_coded_validation_error, make_validation_error, map_bool_generator, map_float_generator, map_int_generator,
+    map_text_callable_generator, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
+    minimum_int, minimum_text, missing_err, missing_ok, missing_some, missing_some_with, negate_i8, negate_i128,
+    negate_isize, not_contains_text, nth_dict, nth_set, once_generator, optional_dict, own_static_bytes, parse_float,
+    parse_int, parse_newtype_int, poll_generator, poll_zip, pop_list, power_f32, power_f64, power_i8, power_i32,
+    power_i64, power_u8, power_u128, py_floor_div_f32, py_floor_div_i8, py_floor_div_i128, py_floor_div_u8, py_mod_f64,
+    py_mod_i8, py_mod_i32, py_mod_i128, race_pair, raise_value_error, range_generator, read_file_text,
+    read_static_bool_in_unit, read_static_float_in_unit, read_static_int_in_unit, read_static_int_set_in_unit,
+    read_static_text_in_unit, read_static_text_int_dict_in_unit, reborrow_list_mut, reduce_int_generator,
+    register_callable_name, remove_list, repeat_list, replace_text, run_async_entry, run_future_entry,
+    run_result_future_entry, saturating_add_u8, saturating_mul_u8, saturating_pow_u8, saturating_sub_u8,
+    serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string, set_generator, set_list,
+    skip_generator, skip_while_int_generator, slice_list, slice_text, slice_text_bounds, sorted_float, sorted_list,
+    split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator, strip_text,
+    sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
+    text_codec_encoding_valid, text_codec_errors_valid, text_items, truth_bool, truth_float, truth_int, truth_list,
+    truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some,
+    unwrap_err, unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range,
+    values_dict, wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8, write_file_text,
+    write_static_bool_in_unit, write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit,
+    write_static_text_in_unit, write_static_text_int_dict_in_unit, zip_generators, zip_lists, zip_lists_generator,
+};
 use std::collections::{HashMap, HashSet};
 
 /// Unit used by runtime tests whose slots do not overlap.
@@ -25,7 +73,13 @@ fn text(value: &str) -> String {
 }
 
 mod scalars {
-    use super::*;
+    use super::{
+        absolute_int, assert_failure, boolean_and, boolean_or, debug_bool, debug_float, debug_int, debug_text,
+        debug_unit, format_bool, format_float, format_int, maximum_bool, maximum_float, maximum_int, maximum_text,
+        minimum_bool, minimum_float, minimum_int, minimum_text, panic_message, power_f32, power_f64, power_i8,
+        power_i32, power_i64, power_u8, power_u128, read_file_text, sum_bool, sum_int, text, truth_bool, truth_float,
+        truth_int, truth_list, truth_text, validate_range, write_file_text,
+    };
 
     /// Ints, floats and bools format with the language spelling: integral floats keep `.0`, floats from `1e16` up
     /// switch to exponent form, and `-0.0` keeps its sign.
@@ -170,7 +224,16 @@ mod scalars {
 }
 
 mod numbers {
-    use super::*;
+    use super::{
+        checked_add_u8, checked_mul_u8, checked_pow_u8, checked_sub_u8, decimal_from_parts, equal_decimal, float_f32,
+        float_i8, float_u64, float_usize, format_decimal, format_f32, format_f64, format_i8, format_isize, format_u128,
+        format_usize, greater_decimal, greater_equal_decimal, int_f32, int_f64, int_i16, int_i128, int_isize, int_u8,
+        int_u64, int_u128, int_usize, is_finite_f32, is_finite_f64, is_nan_f32, is_nan_f64, less_decimal,
+        less_equal_decimal, negate_i8, negate_i128, negate_isize, panic_message, parse_float, parse_int,
+        py_floor_div_f32, py_floor_div_i8, py_floor_div_i128, py_floor_div_u8, py_mod_f64, py_mod_i8, py_mod_i32,
+        py_mod_i128, saturating_add_u8, saturating_mul_u8, saturating_pow_u8, saturating_sub_u8, text, unequal_decimal,
+        wrapping_add_u8, wrapping_mul_u8, wrapping_pow_u8, wrapping_sub_u8,
+    };
 
     /// Exact-width casts follow the language: wider integers keep their low 64 bits, floats truncate toward zero and
     /// saturate, and NaN becomes zero.
@@ -178,6 +241,12 @@ mod numbers {
     fn exact_widths_cast_like_the_language() {
         assert_eq!(int_u64(u64::MAX), -1);
         assert_eq!(int_i128(i128::MAX), -1);
+        assert_eq!(int_i128(i128::MIN), 0);
+        assert_eq!(int_i128(-5), -5);
+        assert_eq!(int_u128(u128::MAX), -1);
+        assert_eq!(int_u128((1 << 64) | 5), 5);
+        assert_eq!(int_i16(-300), -300);
+        assert_eq!(int_usize(7), 7);
         assert_eq!(int_f64(1e30), i64::MAX);
         assert_eq!(int_f64(f64::NAN), 0);
         assert_eq!(int_f32(-2.75), -2);
@@ -289,7 +358,15 @@ mod numbers {
 }
 
 mod texts {
-    use super::*;
+    use super::{
+        FrozenBytesCarrier, FrozenCarrier, concat_text, contains_text, copy_frozen_bytes, decode_replacement_policy,
+        ends_text, enumerate_bytes, enumerate_list, enumerate_text, equal_text, format_frozen, greater_equal_text,
+        greater_text, invalid_decoder_options, invalid_utf8_error, join_text, length_frozen_bytes, length_text,
+        less_equal_text, less_text, lower_text, not_contains_text, panic_message, replace_text, slice_text,
+        slice_text_bounds, split_default_text, split_text, split_whitespace_text, starts_text, strip_text, text,
+        text_codec_encoding_valid, text_codec_errors_valid, text_items, unequal_text, upper_text,
+        validate_encoder_label,
+    };
 
     /// Strip, case changes, length, slicing (bounds, negative starts and steps), replace and concatenation work on
     /// Unicode scalars and keep the legacy helpers' results.
@@ -401,7 +478,15 @@ mod texts {
 }
 
 mod lists_and_collections {
-    use super::*;
+    use super::{
+        HashSet, append_list, borrow_list_mut, borrow_mut_dict, clone_dict, clone_list, clone_set, clone_zip,
+        concat_list, contains_dict, contains_list, contains_set, count_list, default_dict, empty_dict, empty_list,
+        empty_set, equal_dict, equal_list, equal_set, extend_dict, extend_list, extend_list_set, extend_set, get_dict,
+        get_list, index_list, insert_dict, insert_set, keys_dict, length_dict, length_list, length_set, nth_dict,
+        nth_set, optional_dict, panic_message, poll_zip, pop_list, reborrow_list_mut, remove_list, repeat_list,
+        set_list, slice_list, sorted_float, sorted_list, swap_list, text, unequal_dict, unequal_list, unequal_set,
+        values_dict, zip_lists, zip_lists_generator,
+    };
 
     /// List reads and writes accept negative indices as Python does, and sorting, slicing, search, concatenation and
     /// mutation give the legacy results.
@@ -537,7 +622,14 @@ mod lists_and_collections {
 }
 
 mod statics_and_names {
-    use super::*;
+    use super::{
+        HashMap, HashSet, TEST_UNIT, begin_unit_module_initialization, callable_name, end_unit_module_initialization,
+        initialize_binding, panic_message, read_static_bool_in_unit, read_static_float_in_unit,
+        read_static_int_in_unit, read_static_int_set_in_unit, read_static_text_in_unit,
+        read_static_text_int_dict_in_unit, register_callable_name, text, write_static_bool_in_unit,
+        write_static_float_in_unit, write_static_int_in_unit, write_static_int_set_in_unit, write_static_text_in_unit,
+        write_static_text_int_dict_in_unit,
+    };
 
     /// Each supported carrier keeps its current value between calls on the same unit slot.
     #[test]
@@ -619,7 +711,7 @@ mod statics_and_names {
         fn publish() {
             write_static_int_in_unit(TEST_UNIT, 9100, read_static_int_in_unit(TEST_UNIT, 9100, 0) + 1);
         }
-        let address = publish as fn() as usize;
+        let address = (publish as fn() as *const ()).addr();
         initialize_binding(text("m"), text("inst"), publish, address, 1, text("decorated"));
         initialize_binding(text("m"), text("inst"), publish, address, 1, text("decorated"));
         assert_eq!(read_static_int_in_unit(TEST_UNIT, 9100, 0), 1);
@@ -636,7 +728,7 @@ mod statics_and_names {
                 text("m2"),
                 text("loop"),
                 reenter,
-                reenter as fn() as usize,
+                (reenter as fn() as *const ()).addr(),
                 2,
                 text("loop"),
             );
@@ -647,7 +739,7 @@ mod statics_and_names {
                     text("m2"),
                     text("loop"),
                     reenter,
-                    reenter as fn() as usize,
+                    (reenter as fn() as *const ()).addr(),
                     2,
                     text("loop"),
                 )
@@ -659,7 +751,13 @@ mod statics_and_names {
 }
 
 mod failures {
-    use super::*;
+    use super::{
+        add_newtype_sum, assert_raises_deferred, checked_json_result, checked_newtype_result, checked_sum_result,
+        clone_carrier_payload, format_carrier, format_validation_error, make_coded_validation_error,
+        make_validation_error, missing_err, missing_ok, missing_some, missing_some_with, panic_message,
+        parse_newtype_int, raise_value_error, text, unexpected_some, unwrap_err, unwrap_none,
+        validate_newtype_constraint,
+    };
 
     /// Unwrapping None or an Err panics with the standard library's texts, the error formatted through Debug.
     #[test]
@@ -759,7 +857,11 @@ mod failures {
 }
 
 mod models {
-    use super::*;
+    use super::{
+        debug_model, debug_value, deserialize_model, display_type_parameter, display_value, equal_model,
+        greater_equal_model, greater_model, less_equal_model, less_model, serialize_bool, serialize_float,
+        serialize_int, serialize_model, serialize_string, text, unequal_model,
+    };
 
     #[derive(Debug, Clone, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize)]
     struct Point {
@@ -791,7 +893,13 @@ mod models {
 }
 
 mod frozen {
-    use super::*;
+    use super::{
+        freeze_list, frozen_dict_contains, frozen_dict_get, frozen_dict_keys, frozen_dict_length,
+        frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
+        frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
+        frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
+        panic_message, text,
+    };
 
     /// Frozen lists and sets report their length and yield items, display texts and owned bytes in baked order.
     #[test]
@@ -843,7 +951,18 @@ mod frozen {
 }
 
 mod generator_chains {
-    use super::*;
+    use super::{
+        HashSet, TEST_UNIT, all_int_generator, any_int_generator, any_text_callable_generator, batch_generator,
+        bool_callable_step_generator, bool_step_generator, chain_generators, count_generator, empty_generator,
+        enumerate_generator, filter_bool_generator, filter_float_generator, filter_int_generator, find_int_generator,
+        flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator, flat_map_text_callable_generator,
+        float_callable_step_generator, float_step_generator, fold_int_generator, for_each_int_generator,
+        int_callable_step_generator, int_step_generator, item_callable_step_generator, list_generator,
+        map_bool_generator, map_float_generator, map_int_generator, map_text_callable_generator, once_generator,
+        poll_generator, range_generator, read_static_int_in_unit, reduce_int_generator, set_generator, skip_generator,
+        skip_while_int_generator, str_callable_step_generator, sum_int_generator, take_generator,
+        take_while_int_generator, text, write_static_int_in_unit, zip_generators,
+    };
     use incan_std_primitives::iter::Generator;
 
     /// Wrap an integer list in a lazy list generator.
@@ -1011,7 +1130,10 @@ mod generator_chains {
 }
 
 mod async_entries {
-    use super::*;
+    use super::{
+        TEST_UNIT, race_pair, read_static_int_in_unit, run_async_entry, run_future_entry, run_result_future_entry,
+        text, write_static_int_in_unit,
+    };
 
     /// Run successful and failing futures on the canonical executor and observe a unit entry's effect.
     #[test]

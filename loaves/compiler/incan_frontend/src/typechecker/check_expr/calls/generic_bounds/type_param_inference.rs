@@ -1,6 +1,9 @@
 //! Type parameter inference from source callables and bounds, written type arguments, and bound errors.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
+    TypeChecker, builtin_traits, callables, errors, is_hash_key_bound, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.

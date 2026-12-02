@@ -12,11 +12,16 @@ mod scalar_records;
 mod semantic;
 
 pub use encoders::{Encoded, encode_integer_unsigned, encode_native_signed, encode_native_unsigned, frame};
+pub(crate) use encoders::{recorded_length, wide_count};
 pub use layout::{EnvelopeLayout, column_envelope, row_envelope};
 pub use scalar_records::{ScalarRecordBatch, encode_scalar_records};
 pub use semantic::{
     RowAdmission, RowRead, RowRequest, RowWrite, RowWriteRequest, SemanticCase, evaluate_semantic_case,
 };
+
+use crate::iter::nonnegative_count;
+use crate::positions::{index_position, int_length};
+
 /// How many envelopes the retained Incan twin's row reader has admitted in this process.
 static TWIN_ROW_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -146,7 +151,7 @@ impl Buffer {
 
     /// Return how many bytes have been assembled so far.
     pub fn len(&self) -> i64 {
-        self.data.len() as i64
+        int_length(self.data.len())
     }
 
     /// Append a whole byte run in one call, instead of one boundary crossing per octet.
@@ -176,8 +181,8 @@ pub fn quote_text(value: String) -> String {
             '\n' => output.push_str("\\n"),
             '\t' => output.push_str("\\t"),
             '\r' => output.push_str("\\r"),
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => push_unicode_escape(&mut output, character as u32),
-            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => push_unicode_escape(&mut output, character as u32),
+            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' => push_unicode_escape(&mut output, u32::from(character)),
+            '\0'..='\u{1f}' | '\u{7f}'..='\u{9f}' => push_unicode_escape(&mut output, u32::from(character)),
             _ => output.push(character),
         }
     }
@@ -210,7 +215,7 @@ pub fn spaces(count: i64) -> String {
     if count <= 0 {
         String::new()
     } else {
-        " ".repeat(count as usize)
+        " ".repeat(nonnegative_count(count))
     }
 }
 
@@ -228,7 +233,7 @@ fn push_unicode_escape(output: &mut String, value: u32) {
         0
     };
     loop {
-        output.push(hex_digit(((value >> shift) & 0x0f) as u8));
+        output.push(hex_digit((value >> shift).to_le_bytes()[0] & 0x0f));
         if shift == 0 {
             break;
         }
@@ -243,7 +248,7 @@ fn hex_digit(value: u8) -> char {
 }
 
 /// Decode exactly one UTF-8 scalar without validating unrelated following input.
-pub fn decode_scalar(data: &Vec<u8>, index: i64) -> DecodedScalar {
+pub fn decode_scalar(data: &[u8], index: i64) -> DecodedScalar {
     let invalid = || DecodedScalar {
         kind: 1,
         text: String::new(),
@@ -274,7 +279,7 @@ pub fn decode_scalar(data: &Vec<u8>, index: i64) -> DecodedScalar {
     DecodedScalar {
         kind: 0,
         text: text.to_string(),
-        width: width as i64,
+        width: int_length(width),
     }
 }
 
@@ -285,7 +290,7 @@ pub fn scalar_text(value: i64) -> Option<String> {
 }
 
 /// Decode source once so Incan token scanning does not cross the native boundary per scalar.
-pub fn decode_text(data: &Vec<u8>) -> DecodedText {
+pub fn decode_text(data: &[u8]) -> DecodedText {
     let text = match std::str::from_utf8(data) {
         Ok(value) => value,
         Err(error) => {
@@ -361,12 +366,12 @@ impl Reader {
 
     /// Return the offset of the next unread byte.
     pub fn position(&self) -> i64 {
-        self.offset as i64
+        int_length(self.offset)
     }
 
     /// Return how many bytes follow the cursor.
     pub fn remaining(&self) -> i64 {
-        (self.data.len() - self.offset) as i64
+        int_length(self.data.len() - self.offset)
     }
 
     /// Scan one U value at the cursor without moving it; the caller takes its bytes with `take_to(scan.end)`.
@@ -381,7 +386,7 @@ impl Reader {
 
     /// Return an owned copy of the bytes from the cursor to `end` and move the cursor there.
     pub fn take_to(&mut self, end: i64) -> Vec<u8> {
-        let end = end as usize;
+        let end = index_position(end);
         let result = self.data[self.offset..end].to_vec();
         self.offset = end;
         result
@@ -389,13 +394,13 @@ impl Reader {
 
     /// Move the cursor to `end`, the end of a scan whose bytes the caller does not keep.
     pub fn commit(&mut self, end: i64) {
-        self.offset = end as usize;
+        self.offset = index_position(end);
     }
 
     /// Copy out `size` bytes from `start` and move the cursor past them; the caller has already checked they fit.
     pub fn take_frame(&mut self, start: i64, size: i64) -> Vec<u8> {
-        let start = start as usize;
-        let end = start + size as usize;
+        let start = index_position(start);
+        let end = start.saturating_add(index_position(size));
         let result = self.data[start..end].to_vec();
         self.offset = end;
         result
@@ -406,7 +411,7 @@ impl Reader {
     fn scan(&self, byte_limit: i64, element_limit: i64, length: bool) -> Scan {
         let mut scan = Scan::at(self.offset);
         loop {
-            if scan.end as usize == self.data.len() {
+            if index_position(scan.end) == self.data.len() {
                 let detail = scan.end;
                 return scan.failed(1, detail);
             }
@@ -418,11 +423,11 @@ impl Reader {
                 return scan.failed(5, 0);
             }
             scan.element_charge += 1;
-            let byte = self.data[scan.end as usize];
+            let byte = self.data[index_position(scan.end)];
             scan.end += 1;
             if byte < 128 {
-                if scan.end - self.offset as i64 > 1 && byte == 0 {
-                    return scan.failed(2, self.offset as i64);
+                if scan.end - int_length(self.offset) > 1 && byte == 0 {
+                    return scan.failed(2, int_length(self.offset));
                 }
                 if length {
                     return self.read_length(scan);
@@ -434,12 +439,13 @@ impl Reader {
 
     /// Decode the scanned little-endian groups into `scan.value`, failing with kind 3 when they exceed 64 bits.
     fn read_length(&self, mut scan: Scan) -> Scan {
-        let count = scan.end as usize - self.offset;
-        if count > 10 || (count == 10 && self.data[scan.end as usize - 1] > 1) {
-            return scan.failed(3, self.offset as i64);
+        let end = index_position(scan.end);
+        let count = end - self.offset;
+        if count > 10 || (count == 10 && self.data[end - 1] > 1) {
+            return scan.failed(3, int_length(self.offset));
         }
         let mut value = 0u64;
-        for byte in self.data[self.offset..scan.end as usize].iter().rev() {
+        for byte in self.data[self.offset..end].iter().rev() {
             value = value * 128 + u64::from(byte & 0x7f);
         }
         scan.value = value;
@@ -452,7 +458,7 @@ impl Scan {
     fn at(offset: usize) -> Self {
         Self {
             kind: 0,
-            end: offset as i64,
+            end: int_length(offset),
             value: 0,
             byte_charge: 0,
             element_charge: 0,
@@ -486,8 +492,8 @@ pub fn indexed(cells: Vec<Vec<u8>>, width: u8) -> IndexedLayout {
     }
     IndexedLayout {
         data,
-        byte_charge: (output_length * 2) as i64,
-        element_charge: (table_length / usize::from(width) - 1) as i64,
+        byte_charge: int_length(output_length * 2),
+        element_charge: int_length(table_length / usize::from(width) - 1),
     }
 }
 
@@ -699,7 +705,7 @@ fn decimal_digits(value: &str, signed: bool) -> bool {
 /// Append one already-validated little-endian fixed-width offset.
 fn push_offset(output: &mut Vec<u8>, mut value: usize, width: u8) {
     for _ in 0..width {
-        output.push((value & 0xff) as u8);
+        output.push(value.to_le_bytes()[0]);
         value >>= 8;
     }
 }
@@ -737,7 +743,7 @@ mod tests {
         reader.commit(length.end);
         let frame = reader.scan_length(8, 8);
         assert_eq!((frame.kind, frame.value, frame.end), (0, 3, 3));
-        assert_eq!(reader.take_frame(frame.end, frame.value as i64), b"abc");
+        assert_eq!(reader.take_frame(frame.end, frame.value.cast_signed()), b"abc");
 
         let limited = Reader::new(b"\x80\x01".to_vec()).scan_unsigned(2, 1);
         assert_eq!((limited.kind, limited.byte_charge, limited.element_charge), (5, 2, 1));

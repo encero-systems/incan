@@ -1,6 +1,7 @@
 """A shipped standard Loaf is current only for the compiler that produced it."""
 
 from std.fs import Path
+from pub::incan_platform.error_text import io_result
 
 
 pub def recorded_producer(directory: Path) -> Result[str, str]:
@@ -8,7 +9,7 @@ pub def recorded_producer(directory: Path) -> Result[str, str]:
     inputs = directory.joinpath(".oven-inputs.sha256")
     if not inputs.is_file():
         return Ok("")
-    text = inputs.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(inputs.read_text("utf-8", "strict"))?
     for line in text.split("\n"):
         if line.startswith("compiler "):
             return Ok(line[9:].strip())

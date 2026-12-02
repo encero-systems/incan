@@ -41,6 +41,7 @@ def dataset_names(names: list[str]) -> TelemetryValue:
 
 
 def main() -> None:
+    """Emit typed retention, pruning, and budget fields as JSON logs."""
     # The entrypoint owns logging policy; everything below simply emits. JSON on stdout because the next thing in
     # the pipeline is a log collector, not a person: it keeps each field's type instead of flattening to text.
     basic_config(level=Level.INFO, format=LogFormat.JSON, target="stdout")

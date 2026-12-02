@@ -3,6 +3,7 @@
 from std.testing import fail
 from manifest_errors import IntakeErrorKind
 from manifest_intent import parse_intent
+from error_text import intake_result
 
 
 def manifest(lints: str) -> str:
@@ -30,12 +31,12 @@ pub def test_rust_lints_become_flags_lowest_priority_first() -> Result[None, str
     # 1. Both tools, both entry forms and the `warnings` group.
     rustc_table = "[rust.lints.rust]\nwarnings='deny'\nunsafe_code={level='forbid'}\n"
     clippy_table = "[rust.lints.clippy]\npedantic={level='warn', priority=-1}\nneedless_return='allow'\n"
-    intent = parse_intent(manifest(rustc_table + clippy_table), "loaf.toml").map_err((error) => error.message())?
+    intent = intake_result(parse_intent(manifest(rustc_table + clippy_table), "loaf.toml"))?
     # 2. The group at priority -1 comes first; the rest by the name the compiler sees.
     expected = ["-W", "clippy::pedantic", "-A", "clippy::needless_return", "-F", "unsafe_code", "-D", "warnings"]
     assert intent.rust_lints.flags() == expected, ", ".join(intent.rust_lints.flags())
     # 3. No table, no flags.
-    plain = parse_intent(manifest(""), "loaf.toml").map_err((error) => error.message())?
+    plain = intake_result(parse_intent(manifest(""), "loaf.toml"))?
     assert len(plain.rust_lints.flags()) == 0
     return Ok(None)
 

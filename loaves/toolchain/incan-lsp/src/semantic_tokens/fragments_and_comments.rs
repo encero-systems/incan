@@ -1,6 +1,6 @@
 //! Embedded fragment painting, character-aligned runs, and comment ranges.
 
-use super::*;
+use super::{Category, ClassifiedRange, EmbeddedNode, Expr, Paint, Program, Spanned, any_expr_in_program, paint};
 
 // ============================================================================
 // LAYER 3 — EMBEDDED FRAGMENTS

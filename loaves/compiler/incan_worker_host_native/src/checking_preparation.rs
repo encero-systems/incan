@@ -11,6 +11,7 @@ use internal_models_native::namespace_order::{
     checking_basis_key, checking_completion_receipt, decode_namespace_order, read_checking_basis,
 };
 use internal_models_native::read_receipts::decode_read_receipt;
+use internal_models_native::record_lengths::record_length;
 use internal_models_native::record_scope::{
     ReadReceipt, ReadScope, ReadWitness, RecordKey, RecordRead, RecordRequest, RecordSelection, checked_row_request,
 };
@@ -218,7 +219,7 @@ fn supplier_reads(
         let family = supplier.key.family.as_str();
         if family == "local" || family == "declaration" {
             // The selected predecessor may have grown since preparation of the old receipt.
-            reads.push(checked_row_request(&supplier.key, current.value.len() as i64)?);
+            reads.push(checked_row_request(&supplier.key, record_length(current.value.len()))?);
             continue;
         }
         // Only typed checker values can vary after selection. A source, census or declaration-slot change requires
@@ -327,7 +328,7 @@ fn current_predecessor(
             return Err("closed owner predecessor belongs to an earlier input revision".to_owned());
         }
     }
-    checked_row_request(key, value.len() as i64)
+    checked_row_request(key, record_length(value.len()))
 }
 
 /// Certify the finite signature, local and settlement stages of an independently closed project function.

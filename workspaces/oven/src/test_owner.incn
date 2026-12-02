@@ -17,6 +17,7 @@ from engine_endpoint import connect_with, endpoint
 from engine_state import Identity
 from scratch import scratch_directory
 from home import home
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_owner_stop_ends_every_engine_of_the_home_before_it_returns() -> Result[None, str]:
@@ -28,8 +29,8 @@ pub def test_owner_stop_ends_every_engine_of_the_home_before_it_returns() -> Res
     binary = get_or("OVEN_ENGINE_BINARY", f"{home()?.0}/bin/incan")
     store = scratch.path().joinpath("store")
     other = scratch.path().joinpath("other-store")
-    store.mkdir(true, true).map_err((error) => error.message())?
-    other.mkdir(true, true).map_err((error) => error.message())?
+    io_result(store.mkdir(true, true))?
+    io_result(other.mkdir(true, true))?
     first = generation(store, binary, "compiler-generation-a")?
     second = generation(store, binary, "compiler-generation-b")?
     control = generation(other, binary, "compiler-generation-a")?
@@ -56,7 +57,7 @@ def generation(store: Path, binary: str, compiler: str) -> Result[Identity, str]
 def serving(store: Path, identity: Identity) -> Result[bool, str]:
     """Whether an engine of `identity` still holds its lifetime lock over `store`."""
     lock = endpoint(store, identity).map_err((refusal) => refusal.detail)?.lock
-    return Ok(Path(lock).try_lock_exclusive().map_err((error) => error.message())? is None)
+    return Ok(io_result(Path(lock).try_lock_exclusive())? is None)
 
 
 def owner_stop(binary: str, scratch: Path, store: Path) -> Result[str, str]:
@@ -75,11 +76,10 @@ def owner_stop(binary: str, scratch: Path, store: Path) -> Result[str, str]:
     return Ok(str(RustString.from_utf8(stopped.stdout).map_err((error) => str(error))?))
 
 
-def absent(found: Result[Option[Connection], str]) -> bool:
-    """Whether an attempt to connect found no resident."""
-    match found:
-        Err(_) => return false
-        Ok(connected) => return connected is None
+def absent(found: Result[Option[Connection], str]) -> Result[bool, str]:
+    """Whether an attempt to connect found no resident; an attempt that failed fails the test with its cause."""
+    connected = found?
+    return Ok(connected is None)
 
 
 pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
@@ -98,7 +98,7 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
     assert not socket.startswith(deep.0)
     assert socket_prefix(deep.0)? == prefix
     alias = scratch.path().joinpath("linked-deep")
-    alias.symlink_to(deep).map_err((error) => error.message())?
+    io_result(alias.symlink_to(deep))?
     assert socket_prefix(alias.0)? == prefix
     assert socket_prefix(scratch.path().0)? != prefix
     worker = slot_endpoint(deep, "0123456789abcdef", 0)?
@@ -113,7 +113,7 @@ pub def test_a_deep_home_still_has_a_bindable_endpoint() -> Result[None, str]:
         mailbox=deep.joinpath("o.trace").0,
     )
     mut listener = listen(resident.socket, true)?
-    assert not absent(resident.attach())
+    assert not absent(resident.attach())?
     remove(Path(resident.socket))?
     hello_through_parent(scratch.path())?
     return Ok(None)
@@ -136,7 +136,7 @@ def hello_through_parent(scratch: Path) -> Result[None, str]:
     assert stopped.status.success()
     assert not missing.exists()
     app = scratch.joinpath("hello")
-    app.mkdir(true, true).map_err((error) => error.message())?
+    io_result(app.mkdir(true, true))?
     write(
         app.joinpath("loaf.toml"),
         "[project]\nname = \"hello\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"main.incn\"\n",

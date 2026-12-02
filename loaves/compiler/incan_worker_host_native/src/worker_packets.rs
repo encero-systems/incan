@@ -8,6 +8,7 @@ use internal_models_native::crumb_rows::{
     ModelField, admit_rows, encode_rows, model_description, operation_budget, required_value,
 };
 use internal_models_native::graph_crumb_fields::text;
+use internal_models_native::record_lengths::record_length;
 
 /// The worker generation prefix of the typed packet scheme.
 pub const PREFIX: &str = "cw3-";
@@ -141,7 +142,7 @@ pub fn write_packet(key: &[u8], generation: &str, fields: Vec<ValueField>) -> Re
 
 /// Admit one frame as exactly one referenced row of a known family and split off its generation.
 pub fn read_packet(encoded: &[u8]) -> Result<Packet, String> {
-    if encoded.len() as i64 > MAX_FRAME {
+    if record_length(encoded.len()) > MAX_FRAME {
         return Err("compiler worker frame exceeds transport limit".to_owned());
     }
     let mut budget = operation_budget(MAX_FRAME * 4)?;

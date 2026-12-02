@@ -2,6 +2,10 @@
 
 const MAX_COMPARATORS: int = 32
 const MAX_VERSION_COMPONENT: str = "18446744073709551615"
+# Where each component sits in a version core `MAJOR.MINOR.PATCH` and in a comparator's components.
+const MAJOR_COMPONENT: int = 0
+const MINOR_COMPONENT: int = 1
+const PATCH_COMPONENT: int = 2
 
 
 pub model Version:
@@ -16,6 +20,8 @@ pub model Version:
 
 @derive(Eq)
 pub enum Operator:
+    """Determine how a comparator uses its version components, including partial versions."""
+
     Exact
     Greater
     GreaterEqual
@@ -112,7 +118,10 @@ def split_version(value: str) -> Result[Version, str]:
         return Err("version suffix requires major.minor.patch")
     while len(checked) < 3:
         checked.append("")
-    return Ok(Version(major=checked[0], minor=checked[1], patch=checked[2], prerelease=pre, build=build))
+    return Ok(Version(
+        major=checked[MAJOR_COMPONENT], minor=checked[MINOR_COMPONENT], patch=checked[PATCH_COMPONENT],
+        prerelease=pre, build=build,
+    ))
 
 
 pub def parse_version(value: str) -> Result[Version, str]:
@@ -165,7 +174,7 @@ def parse_comparator(value: str) -> Result[Comparator, str]:
     """Parse one operator and up to three components; wildcard positions must form a trailing suffix."""
     for character in value:
         if character not in "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ .-+*^~<>=":
-            return Err("invalid character or non-space whitespace in comparator")
+            return Err(f"invalid character or non-space whitespace in comparator {value}")
     mut source = value.strip()
     mut operator = Operator.Caret
     mut explicit = false
@@ -202,7 +211,7 @@ def parse_comparator(value: str) -> Result[Comparator, str]:
             parts.append(part)
     if wildcard:
         if len(raw) > 3 or "+" in source or "-" in source:
-            return Err("invalid wildcard comparator")
+            return Err(f"invalid wildcard comparator {value}")
         if len(parts) == 0 and (explicit or len(raw) != 1):
             return Err("operator on major wildcard")
         for part in parts:
@@ -254,22 +263,22 @@ def comparator_matches(comparator: Comparator, version: Version) -> bool:
         Operator.Less => return compared < 0
         Operator.LessEqual => return exact or compared < 0
         Operator.Tilde =>
-            if version.major != parts[0] or compared < 0:
+            if version.major != parts[MAJOR_COMPONENT] or compared < 0:
                 return false
-            return (len(parts) == 1 or version.minor == parts[1]) and (len(parts) == 3 or pre_compare(
+            return (len(parts) == 1 or version.minor == parts[MINOR_COMPONENT]) and (len(parts) == 3 or pre_compare(
                 version.prerelease,
                 comparator.prerelease,
             ) >= 0)
         Operator.Caret =>
-            if version.major != parts[0] or compared < 0:
+            if version.major != parts[MAJOR_COMPONENT] or compared < 0:
                 return false
-            if parts[0] != "0" or len(parts) == 1:
+            if parts[MAJOR_COMPONENT] != "0" or len(parts) == 1:
                 return true
-            if version.minor != parts[1]:
+            if version.minor != parts[MINOR_COMPONENT]:
                 return false
-            if parts[1] != "0" or len(parts) == 2:
+            if parts[MINOR_COMPONENT] != "0" or len(parts) == 2:
                 return true
-            return version.patch == parts[2]
+            return version.patch == parts[PATCH_COMPONENT]
 
 
 pub def requirement_matches(requirement: VersionReq, version: Version) -> bool:
@@ -288,7 +297,10 @@ pub def named_version(comparator: Comparator) -> Version:
     mut parts = comparator.parts
     while len(parts) < 3:
         parts.append("0")
-    return Version(major=parts[0], minor=parts[1], patch=parts[2], prerelease=comparator.prerelease, build=[])
+    return Version(
+        major=parts[MAJOR_COMPONENT], minor=parts[MINOR_COMPONENT], patch=parts[PATCH_COMPONENT],
+        prerelease=comparator.prerelease, build=[],
+    )
 
 
 pub def lower_bound(requirement: VersionReq) -> Option[Version]:

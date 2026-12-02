@@ -10,15 +10,16 @@ use incan_semantics_core::CompilerNodeId;
 use incan_semantics_core::body_ir::{Body, BodyIrModule};
 use incan_semantics_core::semantic_digest::semantic_digest;
 
-use crate::SourceInputs;
 use crate::checked_values::location;
 use crate::classes::body_module_identity;
 use crate::lowering::{PlanContexts, plan_contexts, source_file_index};
 use crate::native_type_identity::constructor_index_with_packages as index_constructors;
+use crate::plan_indices::{recorded_length, table_position};
 use crate::plan_product_inputs::{ordinary_product_inputs, producer_generation};
 use crate::program_entries::{no_emitted_frames, ordinary_body};
 use crate::record_positions::{indexed_product, positioned_product};
 use crate::scalar_store::scalar_path;
+use crate::{LoweringError, SourceInputs};
 
 /// Reads the lowering's frame records this process appended to the tracing channel since the last read.
 pub struct FrameTrace {
@@ -59,7 +60,7 @@ impl FrameTrace {
         if file.seek(SeekFrom::Start(self.offset)).is_err() || file.read_to_string(&mut text).is_err() {
             return outcomes;
         }
-        self.offset += text.len() as u64;
+        self.offset += recorded_length(text.len());
         for line in text.lines() {
             let Ok(record) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
@@ -185,11 +186,12 @@ pub fn check_records_keys(
     entry: i64,
     kind: &str,
     products: &str,
-) -> Result<RecordsKeys, String> {
-    if entry < 0 || entry as usize >= modules.len() {
-        return Err("invalid Body IR project entry".into());
-    }
-    let source_files = source_file_index(modules, &inputs.files)?;
+) -> Result<RecordsKeys, LoweringError> {
+    let refused = LoweringError::Refused;
+    let Some(retained) = modules.get(table_position(entry)) else {
+        return Err(refused("invalid Body IR project entry".into()));
+    };
+    let source_files = source_file_index(modules, &inputs.files).map_err(refused)?;
     let empty_templates = index_constructors(&[], &source_files, &inputs.package_versions);
     let PlanContexts { owners, context, .. } = plan_contexts(
         modules,
@@ -199,15 +201,16 @@ pub fn check_records_keys(
         false,
         &source_files,
         &inputs.package_versions,
-        &modules[entry as usize],
+        retained,
         &empty_templates,
-    )?;
+    )
+    .map_err(refused)?;
     let admitted: BTreeMap<CompilerNodeId, String> = inputs.scalar_bodies.iter().cloned().collect();
     let generation = producer_generation(Some(products));
     let mut module_bodies: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (position, body) in context.bodies.iter().enumerate() {
         module_bodies
-            .entry(body_module_identity(body)?)
+            .entry(body_module_identity(body).map_err(refused)?)
             .or_default()
             .push(position);
     }
@@ -232,7 +235,8 @@ pub fn check_records_keys(
                 true,
                 generation.as_deref(),
                 None,
-            )?;
+            )
+            .map_err(refused)?;
             if let Some((key, positions)) = keyed {
                 report.keyed += 1;
                 let label = format!("{}::{}", body_module_identity(body).unwrap_or_default(), body.name);

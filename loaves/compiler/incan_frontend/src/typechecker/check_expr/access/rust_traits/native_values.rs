@@ -1,6 +1,9 @@
 //! Rust value item paths, native value types, impl self bindings, and storage owners.
 
-use super::*;
+use super::{
+    CollectionTypeId, Expr, HashMap, ResolvedType, RustImplementedTrait, RustItemKind, RustTypeInfo, Spanned,
+    TypeChecker, collections, map_resolved_type_leaves, render_resolved_type_as_rust_arg, substitute_resolved_type,
+};
 
 impl TypeChecker {
     /// Keep a metadata-selected result item's identity before source scalar and collection projection, normalizing

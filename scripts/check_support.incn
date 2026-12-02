@@ -1,12 +1,15 @@
-"""Share source-location, text, and subprocess operations across repository checks."""
+"""Share source-location, text, filesystem, JSON and subprocess operations across repository scripts."""
 
 from rust::std::env import current_exe
 from rust::std::io import Write, stderr
 from rust::std::path import Path as RustPath
 from rust::std::process import Command
 from rust::std::string import String as RustString
-from std.fs import Path
-from std.regex import Regex
+from std.encoding import EncodingError
+from std.environ import EnvironError
+from std.fs import IoError, Path
+from std.json import JsonError, JsonValue
+from std.regex import Regex, RegexError
 
 
 pub def repository_root() -> Result[Path, str]:
@@ -29,9 +32,85 @@ pub def repository_above(start: Path) -> Result[Path, str]:
         directory = parent
 
 
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def regex_result[T](result: Result[T, RegexError]) -> Result[T, str]:
+    """`result` with a pattern failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """`result` with a text-encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+
 pub def read(path: Path) -> Result[str, str]:
     """Read a repository file as strict UTF-8."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return path.read_text("utf-8", "strict").map_err(filesystem_error)
+
+
+pub def write(path: Path, text: str) -> Result[None, str]:
+    """Create or replace a file as strict UTF-8; a failure names the operation and the path."""
+    return io_result(path.write_text(text, "utf-8", "strict", None))
+
+
+pub def make_directory(path: Path) -> Result[None, str]:
+    """Create a directory and its missing parents, keeping one that exists; a failure names the path."""
+    return io_result(path.mkdir(true, true))
+
+
+pub def filesystem_error(error: IoError) -> str:
+    """Keep the operation, path, and detail when reporting a filesystem failure."""
+    return error.message()
+
+
+pub def compile_pattern(pattern: str) -> Result[Regex, str]:
+    """Compile a checker pattern while retaining the standard regex diagnostic."""
+    return regex_result(Regex(pattern))
+
+
+pub def required_text(value: JsonValue, key: str) -> Result[str, str]:
+    """The string at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
+
+
+pub def required_items(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """The array at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_array()))
+
+
+pub def required_int(value: JsonValue, key: str) -> Result[int, str]:
+    """The integer at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_int()))
+
+
+pub def required_flag(value: JsonValue, key: str) -> Result[bool, str]:
+    """The boolean at `key` of a JSON object; a missing member or another kind is the JSON library's message."""
+    return json_result(value.require(key).and_then((item) => item.expect_bool()))
 
 
 pub def git(root: Path, arguments: list[str]) -> Result[str, str]:
@@ -58,8 +137,7 @@ pub def source_lines(source: str) -> Result[list[str], str]:
     """Split Python-compatible Unicode line boundaries without an artificial final empty line."""
     if source == "":
         return Ok([])
-    separator = Regex("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")
-        .map_err((error) => error.message())?
+    separator = compile_pattern("\\r\\n|[\\n\\r\\x0b\\x0c\\x1c-\\x1e\\u0085\\u2028\\u2029]")?
     mut lines: list[str] = [line for line in separator.split(source)]
     if len(lines) > 0 and lines[len(lines) - 1] == "":
         lines = lines[:-1]

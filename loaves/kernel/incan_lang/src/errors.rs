@@ -271,7 +271,7 @@ impl From<StringAccessError> for IncanError<'static> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{IncanError, ZeroDivisionOperation, key_not_found_in_dict};
 
     #[test]
     fn incan_error_display_is_canonical() {

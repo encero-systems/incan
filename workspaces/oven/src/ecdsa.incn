@@ -7,6 +7,7 @@ scalar arithmetic is Montgomery multiplication; points are Jacobian with Montgom
 """
 
 from std.encoding.hex import unhexlify
+from error_text import encoding_result
 
 const LIMB_BITS: int = 24
 const LIMB_MASK: int = 16777215
@@ -59,6 +60,7 @@ pub def verify(curve: Curve, public_key: bytes, digest: bytes, r: bytes, s: byte
     """
     match domain(curve):
         Ok(found) => return verify_in(found, found.octets, public_key, digest, r, s)
+        # Each curve's published constants always build, and `test_ecdsa` pins them; failing closed guards that.
         Err(_) => return false
 
 
@@ -142,7 +144,7 @@ def built(octets: int, prime: str, order: str, b: str, x: str, y: str) -> Result
 
 def parameter(text: str) -> Result[bytes, str]:
     """Decode one hexadecimal curve parameter."""
-    return unhexlify(text).map_err((error) => error.message())
+    return encoding_result(unhexlify(text))
 
 
 def modulus(value: list[int]) -> Modulus:

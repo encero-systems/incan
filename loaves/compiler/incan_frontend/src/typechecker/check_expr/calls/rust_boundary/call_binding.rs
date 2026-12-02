@@ -1,6 +1,11 @@
 //! Rust call argument binding and Rust method and function call validation.
 
-use super::*;
+#[cfg(test)]
+use super::RustArgBoundaryMatch;
+use super::{
+    CallArg, CallableParam, Expr, HashMap, ParamKind, ResolvedType, RustCallArgBinding, RustFunctionSig, RustParam,
+    Span, Spanned, Type, TypeChecker, errors,
+};
 
 impl TypeChecker {
     /// Contextualize Rust arguments from inspected signatures, including noncapturing boxed callbacks. Executable

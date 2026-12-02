@@ -6,10 +6,11 @@ use crate::builtins::list_call;
 use crate::collections::{collection_call, collection_owned, collection_reference, is_collection};
 use crate::frame::{Builder, read_place, temporary};
 use crate::lists::{list_element, list_shape};
+use crate::slice_inputs::viewed_list_shape;
 
-/// Normalize shared collection parameters to the same owned layout as literal operands.
+/// Normalize shared collection parameters, lent slices among them, to the same owned layout as literal operands.
 pub fn equality_shape(ty: &PlanType) -> Option<PlanType> {
-    if let Some((leaf, depth)) = list_shape(ty) {
+    if let Some((leaf, depth)) = viewed_list_shape(ty) {
         return Some(PlanType::List(leaf, depth));
     }
     if is_collection(ty) {

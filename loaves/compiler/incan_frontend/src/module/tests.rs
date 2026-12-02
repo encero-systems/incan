@@ -1,6 +1,11 @@
 //! Tests for source module import resolution and exported module symbols.
 
-use super::*;
+use super::{
+    ExportedSymbol, ExportedTypeLikeDoc, ExportedTypeLikeKind, Path, PathBuf, SourceModuleImportResolution,
+    exported_symbols, exported_type_like_docs, logical_module_segments_from_file, logical_source_import_candidates,
+    resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
+    resolve_source_module_import_from_source_file,
+};
 
 use crate::ast::{
     ClassDecl, ConstDecl, Declaration, EnumDecl, Expr, FunctionDecl, ImportDecl, ImportItem, ImportKind, ImportPath,

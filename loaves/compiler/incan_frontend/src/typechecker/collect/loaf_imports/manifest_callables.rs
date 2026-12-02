@@ -1,6 +1,12 @@
 //! Function and partial infos, partial projections, and preset values from manifests.
 
-use super::*;
+use super::{
+    AliasExport, ApiDeclaration, CallArg, DictEntry, Expr, FloatLiteral, FunctionExport, FunctionInfo, HashMap,
+    HashSet, IntLiteral, LibraryManifest, ListEntry, Literal, ManifestExportRef, PartialExport,
+    PartialProjectionAliasContext, PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind,
+    PartialTargetKindExport, PresetValueExport, Span, Spanned, TypeChecker, manifest_partial_with_target_defaults,
+    partial_export_from_api, resolved_type_from_manifest_type_ref,
+};
 
 impl TypeChecker {
     /// Convert one manifest function export into semantic function metadata.

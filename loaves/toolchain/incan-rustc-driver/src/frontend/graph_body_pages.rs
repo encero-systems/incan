@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use sha2::{Digest, Sha256};
 
 use super::{decoded_pages, namespace_pages};
+use crate::byte_lengths::recorded_length;
 
 /// Filesystem-backed source of independently bounded graph body pages.
 #[derive(Debug)]
@@ -14,7 +15,27 @@ struct GraphBodyRecordPages {
     root: PathBuf,
     bakery: Option<PathBuf>,
     namespaces: Arc<namespace_pages::NamespacePages>,
-    reopened: std::sync::OnceLock<Result<tempfile::TempDir, String>>,
+    reopened: std::sync::OnceLock<Result<tempfile::TempDir, Arc<std::io::Error>>>,
+}
+
+/// Why the selected graph reader cannot reopen the checked peers of a namespace.
+#[derive(Debug, thiserror::Error)]
+enum PeerReopenError {
+    /// The request's reopen snapshot cannot be inspected.
+    #[error("cannot inspect {}: {source}", path.display())]
+    Inspect { path: PathBuf, source: std::io::Error },
+    /// The directory the reopened peers are written to cannot be created; the failure is kept for the request.
+    #[error("cannot create the reopened peers directory: {0}")]
+    Directory(Arc<std::io::Error>),
+    /// The selected graph reader cannot be started.
+    #[error("cannot start the selected graph reader: {0}")]
+    Start(std::io::Error),
+    /// The selected graph reader refused the reopened namespace.
+    #[error("graph reader refused reopened namespace {namespace} ({status})")]
+    Refused {
+        namespace: String,
+        status: std::process::ExitStatus,
+    },
 }
 
 impl GraphBodyRecordPages {
@@ -119,7 +140,9 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             let (frame, scope_digest) = if typed {
                 let opened =
                     incan_frontend::typechecker::executable_frames::open_graph_executable_owner(&record.body_ir)
-                        .map_err(incan_frontend::checker_records::RecordAdapterFault::InvalidField)?;
+                        .map_err(|error| {
+                            incan_frontend::checker_records::RecordAdapterFault::InvalidField(error.to_string())
+                        })?;
                 (opened.frame, opened.scope_digest)
             } else {
                 let frame = incan_semantics_core::executable_representation::decode_owner(&record.body_ir).map_err(
@@ -149,14 +172,17 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
         self.bind_executable_scope(page).map(Some)
     }
 
-    fn reopen_namespace_peers(&self, source: &str, changed: &std::collections::BTreeSet<String>) -> Result<(), String> {
+    fn reopen_namespace_peers(
+        &self,
+        source: &str,
+        changed: &std::collections::BTreeSet<String>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         let Some(bakery) = &self.bakery else { return Ok(()) };
-        if !self
-            .root
-            .join("reopen-snapshot.crumb")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
+        let snapshot = self.root.join("reopen-snapshot.crumb");
+        if !snapshot.try_exists().map_err(|error| PeerReopenError::Inspect {
+            path: snapshot.clone(),
+            source: error,
+        })? {
             return Ok(());
         }
         let Some(oven) = std::env::var_os("INCAN_GRAPH_PEER_READER") else {
@@ -168,10 +194,10 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
                 tempfile::Builder::new()
                     .prefix("incan-reopened-peers-")
                     .tempdir()
-                    .map_err(|e| e.to_string())
+                    .map_err(Arc::new)
             })
             .as_ref()
-            .map_err(Clone::clone)?;
+            .map_err(|error| PeerReopenError::Directory(Arc::clone(error)))?;
         let _trace = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::reopen_namespace_peers", module = source).entered();
         let status = std::process::Command::new(oven)
             .arg("--internal-reopened-peers")
@@ -181,9 +207,13 @@ impl incan_frontend::checker_records::GraphBodyRecordSource for GraphBodyRecordP
             .arg(source)
             .args(changed)
             .status()
-            .map_err(|error| format!("cannot start the selected graph reader: {error}"))?;
+            .map_err(PeerReopenError::Start)?;
         if !status.success() {
-            return Err(format!("graph reader refused reopened namespace {source} ({status})"));
+            return Err(PeerReopenError::Refused {
+                namespace: source.to_owned(),
+                status,
+            }
+            .into());
         }
         Ok(())
     }
@@ -251,12 +281,13 @@ fn read_checker_page(
     if !metadata.is_file() || metadata.len() > limit || FileGeneration::observe(&metadata) != generation {
         return Err(changed());
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    // The size only reserves capacity; a size past this host's range reserves none and the bounded read still runs.
+    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len()).unwrap_or_default());
     file.by_ref()
         .take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(read_failed)?;
-    if bytes.len() as u64 != metadata.len()
+    if recorded_length(bytes.len()) != metadata.len()
         || FileGeneration::observe(&file.metadata().map_err(read_failed)?) != generation
     {
         return Err(changed());
@@ -296,11 +327,12 @@ pub(super) fn read_graph_body_records(
             bakery,
             reopened: std::sync::OnceLock::new(),
         }));
-    if path
-        .join("ranked-source-edit.crumb")
-        .try_exists()
-        .map_err(|e| e.to_string())?
-    {
+    if path.join("ranked-source-edit.crumb").try_exists().map_err(|error| {
+        format!(
+            "cannot inspect {}: {error}",
+            path.join("ranked-source-edit.crumb").display()
+        )
+    })? {
         return bind_contextual_rank(path, records).map(|records| (records, namespaces));
     }
     Ok((records, namespaces))
@@ -316,17 +348,16 @@ fn bind_contextual_rank(
         const LIMIT: u64 = 65_536;
         let mut bytes = Vec::new();
         std::fs::File::open(directory.join(name))
-            .map_err(|error| error.to_string())?
+            .map_err(|error| format!("cannot open contextual ranked page {name}: {error}"))?
             .take(LIMIT + 1)
             .read_to_end(&mut bytes)
-            .map_err(|error| error.to_string())?;
-        if bytes.len() as u64 > LIMIT {
+            .map_err(|error| format!("cannot read contextual ranked page {name}: {error}"))?;
+        if recorded_length(bytes.len()) > LIMIT {
             return Err(format!("contextual ranked page {name} exceeds its bound"));
         }
         Ok(bytes)
     };
-    let demand = internal_models::decode_demand_page(&bounded("ranked-source-edit.crumb")?)
-        .map_err(|error| error.to_string())?;
+    let demand = internal_models::decode_demand_page(&bounded("ranked-source-edit.crumb")?)?;
     let [owner, source]: [_; 2] = demand
         .keys
         .try_into()
@@ -351,8 +382,7 @@ fn bind_contextual_rank(
     {
         return Err("contextual ranked edit does not bind a project source owner".into());
     }
-    let order = internal_models::decode_namespace_order(&bounded("ranked-source-order.crumb")?, &owner.origin)
-        .map_err(|error| error.to_string())?;
+    let order = internal_models::decode_namespace_order(&bounded("ranked-source-order.crumb")?, &owner.origin)?;
     if order.evidence != owner.context || order.members.as_slice() != [owner.facet.as_str()] {
         return Err("contextual ranked edit does not match its namespace certificate".into());
     }

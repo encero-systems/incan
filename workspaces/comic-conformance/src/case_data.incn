@@ -11,6 +11,7 @@ from std.primitives.crumb.types import (
     TypeNode,
     VariantShape,
 )
+from error_text import encoding_result, json_result
 
 
 pub enum CaseOperation(str):
@@ -161,7 +162,7 @@ pub enum FixtureScalarAlias(str):
 
 pub def text(value: JsonValue, key: str) -> Result[str, str]:
     """Require one string; numeric expectations remain exact strings rather than JSON numbers."""
-    return value.require(key).and_then((item) => item.expect_str()).map_err((error) => error.message())
+    return json_result(value.require(key).and_then((item) => item.expect_str()))
 
 
 pub def expected_status(value: JsonValue) -> Result[ExpectedStatus, str]:
@@ -173,17 +174,17 @@ pub def expected_status(value: JsonValue) -> Result[ExpectedStatus, str]:
 
 pub def field(value: JsonValue, key: str) -> Result[JsonValue, str]:
     """Require a named case input without inventing a default for missing test data."""
-    return value.require(key).map_err((error) => error.message())
+    return json_result(value.require(key))
 
 
 pub def array(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
     """Require the corpus's declared sequence order."""
-    return field(value, key)?.expect_array().map_err((error) => error.message())
+    return json_result(field(value, key)?.expect_array())
 
 
 pub def hex_bytes(value: str) -> Result[bytes, str]:
     """Decode literal test octets through the existing strict standard hex decoder."""
-    return unhexlify(value).map_err((error) => error.message())
+    return encoding_result(unhexlify(value))
 
 
 pub def fields(value: JsonValue) -> Result[list[FieldShape], str]:
@@ -192,7 +193,7 @@ pub def fields(value: JsonValue) -> Result[list[FieldShape], str]:
     for item in array(value, "fields")?:
         identity = hex_bytes(text(item, "id")?)?
         storage_type = node(field(item, "type")?)?
-        canonical = field(item, "canonical")?.expect_bool().map_err((error) => error.message())?
+        canonical = json_result(field(item, "canonical")?.expect_bool())?
         absent = absence(text(item, "absent")?)?
         result.append(
             FieldShape(
@@ -217,7 +218,7 @@ pub def absence(name: str) -> Result[AbsentPolicy, str]:
 pub def node(value: JsonValue) -> Result[TypeNode, str]:
     """Decode the corpus's scalar/container nodes; unsupported notation is an explicit test error."""
     if value.is_str():
-        return selector_text(value.expect_str().map_err((error) => error.message())?)
+        return selector_text(json_result(value.expect_str())?)
     kind = text(value, "kind")?
     match ContainerKind.from_value(kind):
         Some(container) =>
@@ -283,7 +284,7 @@ pub def selector_text(spelling: str) -> Result[TypeNode, str]:
     mut arguments: list[TypeNode] = []
     if tail != "":
         if not tail.startswith("<") or not tail.endswith(">"):
-            return Err("malformed corpus selector arguments")
+            return Err(f"malformed corpus selector arguments {tail}")
         for part in split_arguments(tail[1:len(tail) - 1])?:
             arguments.append(selector_text(part)?)
     return Ok(TypeNode.Nominal(kind, "", Some(identity), arguments))

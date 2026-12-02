@@ -27,45 +27,60 @@ class Dog(Animal):
 
 
 class Animal:
+    """Supply the name, age, and common description inherited by pets."""
+
     pub name: str
     pub age: int
 
     def speak(self) -> str:
+        """Return the quiet default sound for a generic animal."""
         return "..."
 
     pub def describe(self) -> str:
+        """Format the animal's name and age in years."""
         return f"{self.name} is {self.age} years old"
 
 
 class Dog extends Animal:
+    """Extend the shared animal fields with a breed and dog behavior."""
+
     breed: str
 
     @staticmethod
     pub def new(name: str, age: int, breed: str) -> Dog:
+        """Create a dog with its inherited identity and a breed."""
         return Dog(name=name, age=age, breed=breed)
 
     pub def speak(self) -> str:
+        """Override the default sound with a named bark."""
         return f"{self.name} says: Woof!"
 
     pub def fetch(self) -> str:
+        """Describe this dog fetching a ball."""
         return f"{self.name} fetches the ball!"
 
 
 class Cat extends Animal:
+    """Extend the shared animal fields with indoor status and cat behavior."""
+
     indoor: bool
 
     @staticmethod
     pub def new(name: str, age: int, indoor: bool) -> Cat:
+        """Create a cat with its inherited identity and indoor status."""
         return Cat(name=name, age=age, indoor=indoor)
 
     pub def speak(self) -> str:
+        """Override the default sound with a named meow."""
         return f"{self.name} says: Meow!"
 
     pub def nap(self) -> str:
+        """Describe this cat taking a nap."""
         return f"{self.name} is napping..."
 
 
 def main() -> None:
+    """Print each pet's inherited description, sound, and own action."""
     dog = Dog.new(name="Buddy", age=3, breed="Golden Retriever")
     println(dog.describe())
     println(dog.speak())

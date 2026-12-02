@@ -3,7 +3,7 @@
 from rust::std::env import current_exe, var
 from rust::std::io import Write, stderr
 from rust::std::string import String as RustString
-from std.fs import Path
+from std.fs import IoError, Path
 from std.regex import Regex
 
 
@@ -36,7 +36,7 @@ def main() -> Result[None, str]:
     refs = render_reference_links(rows)
     # 3. Write physical snippets for MkDocs and pymdownx.snippets.
     docs = site.joinpath("docs")
-    docs.joinpath("_snippets/tables").mkdir(True, True).map_err((error) => error.message())?
+    io_result(docs.joinpath("_snippets/tables").mkdir(True, True))?
     refs_file = docs.joinpath("_snippets/rfcs_refs.md")
     write(docs.joinpath("_snippets/tables/rfcs_index.md"), content)?
     write(refs_file, refs)?
@@ -64,7 +64,7 @@ def collect_rows(directory: Path) -> Result[list[Row], str]:
     if not directory.exists():
         return Ok([])
     mut rows: list[Row] = []
-    for path in directory.rglob("*.md").map_err((error) => error.message())?:
+    for path in io_result(directory.rglob("*.md"))?:
         if not path.is_file() or path.name().lower() == "index.md" or path.name() == "TEMPLATE.md":
             continue
         relative = path.0[len(directory.0) + 1:]
@@ -99,7 +99,7 @@ def metadata(path: Path, need_status: bool) -> Result[tuple[str, str], str]:
     heading = regex("^#\\s+(.+?)\\s*$")?
     bold = regex("^\\s*(?:-\\s*)?\\*\\*Status(?::)?\\*\\*:?\\s*(.+?)\\s*$")?
     bullet = regex("^\\s*-\\s*Status:\\s*(.+?)\\s*$")?
-    source = path.read_text("utf-8", "replace").map_err((error) => error.message())?
+    source = io_result(path.read_text("utf-8", "replace"))?
     mut title = ""
     mut status = "Unknown"
     for line in source.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
@@ -206,12 +206,21 @@ def repeated(text: str, count: int) -> str:
 
 def regex(pattern: str) -> Result[Regex, str]:
     """Compile a metadata pattern and retain its diagnostic."""
-    return Regex(pattern).map_err((error) => error.message())
+    match Regex(pattern):
+        Ok(compiled) => return Ok(compiled)
+        Err(error) => return Err(error.message())
 
 
 def write(path: Path, text: str) -> Result[None, str]:
     """Write a complete UTF-8 snippet without adding an unrequested newline."""
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(text, "utf-8", "strict", None))
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
 
 
 def info(message: str) -> None:

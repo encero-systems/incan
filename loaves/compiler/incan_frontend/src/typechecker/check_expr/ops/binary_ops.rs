@@ -1,6 +1,13 @@
 //! Binary operator checking: integer and numeric results, concatenation, overloads, comparison and membership.
 
-use super::*;
+use super::{
+    BinaryOp, CallArg, CollectionTypeId, ConstructorId, Expr, NumericTy, NumericTypeId, ResolvedOperatorKind,
+    ResolvedType, Span, Spanned, TypeChecker, binary_operator_dunder, collection_type_id, comparison_dunders,
+    decimal_shape, errors, integer_literal_fits, is_empty_list_literal, is_exact_integer_type, is_runtime_list,
+    is_str_like, is_unsuffixed_integer_literal, numeric_only_operator_dunder, numeric_op_from_ast,
+    numeric_ty_from_resolved, numeric_type_id_for_compat, numerics, pow_exponent_kind_from_ast, result_numeric_type,
+    runtime_list_elem_type,
+};
 
 impl TypeChecker {
     /// Give an unsuffixed integer literal operand the exact-width integer type of the other operand.

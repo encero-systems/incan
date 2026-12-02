@@ -13,9 +13,10 @@ from compiler_graph_records import OutputSlots, reusable_evaluation, reusable_fa
 from compiler_namespace_products import member_key
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_prepared_records import prepared_product_request
-from files import write
+from files import read_bytes, write
 from lowering_record_fixtures import lowering_example_run, stop_example_engine
 from store_path_conversion import snapshot as store_snapshot
+from pub::incan_platform.error_text import io_result, store_result
 
 const ORIGIN: str = "main"
 const TEMPLATE: str = "member/method:shelf::pick#in(model:shelf::Shelf)[0]"
@@ -29,7 +30,7 @@ pub def verify_generic_receiver_dependencies(binary: str, root: Path) -> Result[
     2. Edit only the method body and require both products to read the new checked witness.
     3. Edit the caller alone, then verify the replayed products against a fresh build.
     """
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     main = root.joinpath("main.incn")
     template = root.joinpath("shelf.incn")
     store = root.joinpath("store")
@@ -60,13 +61,13 @@ def verify_retained_receiver_replay(
     output = "11\n12\nshelf\n3"
     warm = run_receiver_products(binary, main, root.joinpath("store"), report, output)?
     assert warm == expected, "the caller edit changed its closed receiver dependencies"
-    warm_plan = report.read_bytes().map_err((error) => error.message())?
-    warm_binary = executable.read_bytes().map_err((error) => error.message())?
-    target.remove_tree().map_err((error) => error.message())?
+    warm_plan = read_bytes(report)?
+    warm_binary = read_bytes(executable)?
+    io_result(target.remove_tree())?
     fresh = run_receiver_products(binary, main, root.joinpath("fresh-store"), report, output)?
     assert fresh == warm, "retained and fresh closed receiver dependencies differ"
-    assert warm_plan == report.read_bytes().map_err((error) => error.message())?, "closed receiver plans differ"
-    fresh_binary = executable.read_bytes().map_err((error) => error.message())?
+    assert warm_plan == read_bytes(report)?, "closed receiver plans differ"
+    fresh_binary = read_bytes(executable)?
     assert warm_binary == fresh_binary, "closed receiver binaries differ"
     return Ok(None)
 
@@ -111,7 +112,7 @@ def shelf_source(index: str) -> str:
 def instance_dependencies(store: Path, report: Path) -> Result[tuple[list[str], list[str], str, bytes], str]:
     """Join both native method names to exact selected scalar Plan and lowering-demand body dependencies."""
     names = called_members(report)?
-    graph = store_snapshot(store).map_err((error) => error.message())?
+    graph = store_result(store_snapshot(store))?
     template, current_digest, body = checked_template(graph)?
     scope = OutputSlots(origin=ORIGIN, identity_profile=IDENTITY_PROFILE)
     records = reusable_family_records(graph, "plan-function", LOWERING_PROFILE, Some(scope))?
@@ -145,7 +146,7 @@ def instance_dependencies(store: Path, report: Path) -> Result[tuple[list[str], 
 
 def called_members(report: Path) -> Result[list[str], str]:
     """Read the exact native declarations emitted for the sole method in the fixture's imported file."""
-    text = report.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(report.read_text("utf-8", "strict"))?
     if not text.startswith("incan-native-plan-report\t2\n"):
         return Err("the receiver build has no complete ordinary Plan report")
     mut names: list[str] = []
@@ -154,7 +155,7 @@ def called_members(report: Path) -> Result[list[str], str]:
             continue
         fields = line.split("\t")
         if len(fields) < 3:
-            return Err("invalid ordinary Plan function census row")
+            return Err(f"invalid ordinary Plan function census row in {report.0}")
         source = fields[len(fields) - 2]
         if source == "shelf.incn" or source.endswith("/shelf.incn"):
             names.append(fields[len(fields) - 1])

@@ -3,6 +3,7 @@
 from pub::incan_platform.store import Snapshot, get
 from pub::internal_models.namespace_order import NamespaceOrder, decode_namespace_order
 from compiler_graph_records import ReusableEvaluation
+from pub::incan_platform.error_text import store_result
 
 
 pub model LoweringOrder:
@@ -21,9 +22,11 @@ pub class LoweringOrders:
 
     @staticmethod
     pub def new(origin: str, current: Dict[str, NamespaceOrder]) -> LoweringOrders:
+        """Start with the current import closures for one checked source origin."""
         return LoweringOrders(origin=origin, current=current)
 
     pub def fresh(self, module: str) -> LoweringOrder:
+        """Use the current module rank and certificate, or the default compiled-check order."""
         if module in self.current:
             order = self.current[module]
             return LoweringOrder(rank=order.rank, evidence=order.evidence)
@@ -52,7 +55,7 @@ pub class LoweringOrders:
         if evidence == conservative.evidence:
             return Ok(conservative)
         if evidence not in self.certificates:
-            match get(graph, "incan.compiler.namespace-order\t" + evidence).map_err((error) => error.message())?:
+            match store_result(get(graph, "incan.compiler.namespace-order\t" + evidence))?:
                 None => return Ok(conservative)
                 Some(value) =>
                     order = decode_namespace_order(value, self.origin)?

@@ -5,6 +5,7 @@ from std.fs import Path
 from std.hash import sha256
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
+from pub::incan_platform.path_components import has_unnamed_component
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily, decode_owned_record
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, items, text, tuple_items
@@ -12,11 +13,20 @@ from bakery import fact_file
 from bakery_records import Fact, FactFile
 from compiler_body_rows import compiled_library_owner_sources, read_compiled_body_outputs
 from publication import publish_binary
+from files import read_bytes
 
 pub const PROVIDER_CALL_SHAPES: str = "provider-call-shapes.crumb"
 pub const LIBRARY_CALL_SHAPES_PROFILE: str = "incan.library.checked-rust-call-shapes/2"
 const SHAPES_ROW: bytes = b"libcal\x00"
 const COVERED_MODULES: bytes = b"covers"
+# Where each part of one owner's call shapes sits in its encoded tuple.
+const OWNER_MODULE_PART: int = 0
+const OWNER_IDENTITY_PART: int = 1
+const OWNER_FIELDS_PART: int = 2
+# Where each part of one call-shape field sits in its encoded tuple.
+const FIELD_NODE_PART: int = 0
+const FIELD_SELECTOR_PART: int = 1
+const FIELD_VALUES_PART: int = 2
 
 
 pub def stage_provider_call_shapes(checked_output: Path, library: Path) -> Result[None, str]:
@@ -92,7 +102,7 @@ pub def read_provider_call_shapes(path: Path, member: FactFile) -> Result[Provid
     """Decode one selected library member after its exact bytes match the admitted size and digest."""
     if member.path != PROVIDER_CALL_SHAPES:
         return Err("the selected library member is not a checked call-shape record")
-    encoded = path.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(path)?
     if len(encoded) != member.size or hexlify(sha256.digest(encoded)) != member.digest:
         return Err(f"{path.0}: checked call shapes differ from the selected library Fact")
     return decode_provider_call_shapes(encoded)
@@ -105,27 +115,27 @@ def decode_provider_call_shapes(encoded: bytes) -> Result[ProviderCallShapeMembe
     mut previous_owner = ""
     for value in items(row[1].value)?:
         columns = tuple_items(value, 3)?
-        module = text(columns[0])?
-        identity = text(columns[1])?
+        module = text(columns[OWNER_MODULE_PART])?
+        identity = text(columns[OWNER_IDENTITY_PART])?
         owner = module + "\n" + identity
         if module == "" or identity == "" or owner <= previous_owner:
             return Err("library call shape owners are missing or out of canonical order")
         previous_owner = owner
         mut fields: list[CallShapeField] = []
-        for value in items(columns[2])?:
+        for value in items(columns[OWNER_FIELDS_PART])?:
             parts = tuple_items(value, 3)?
-            node = text(parts[0])?
-            selector = text(parts[1])?
+            node = text(parts[FIELD_NODE_PART])?
+            selector = text(parts[FIELD_SELECTOR_PART])?
             if node == "" or selector not in ["checked_calls", "arg_coercions"]:
-                return Err("invalid library call shape field")
-            fields.append(CallShapeField(node=node, selector=selector, values=[text(item)? for item in items(parts[2])?]))
+                return Err(f"invalid library call shape field {node} for {owner}")
+            values = [text(item)? for item in items(parts[FIELD_VALUES_PART])?]
+            fields.append(CallShapeField(node=node, selector=selector, values=values))
         owners.append(OwnerCallShapes(module=module, identity=identity, fields=fields))
     mut covered: list[str] = []
     mut previous_module = ""
     for value in items(row[0].value)?:
         module = text(value)?
-        parts = module.split("/")
-        if module <= previous_module or "" in parts or "." in parts or ".." in parts:
+        if module <= previous_module or has_unnamed_component(module):
             return Err("library call shape coverage is missing or out of canonical order")
         previous_module = module
         covered.append(module)

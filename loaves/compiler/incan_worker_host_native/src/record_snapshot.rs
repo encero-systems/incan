@@ -300,7 +300,8 @@ fn decode_store_binding(encoded: &[u8]) -> Result<StoreView, String> {
 /// the portable descriptor, whose whitespace and member order do not change the selected view.
 pub fn select_store_view(path: &str) -> Result<SelectedStoreView, String> {
     let path = Path::new(path);
-    let portable = std::fs::read(path).map_err(|error| error.to_string())?;
+    let portable = std::fs::read(path)
+        .map_err(|error| format!("cannot read store view descriptor {}: {error}", path.display()))?;
     let mut projection = path.as_os_str().to_owned();
     projection.push(".crumb");
     let projection = Path::new(&projection);

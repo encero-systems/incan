@@ -1,6 +1,11 @@
 //! Collection of traits and capabilities, and the supertrait graph.
 
-use super::*;
+use super::{
+    CapabilityDecl, CapabilityInfo, CapabilityRequirement, HashMap, HashSet, ResolvedType, Span, Spanned, Symbol,
+    SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeChecker, Visibility, capability_description_text,
+    collect_method_aliases, collect_method_overloads, collect_methods_from_overloads, collect_properties,
+    dotted_path_segments, errors, substitute_resolved_type, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Register a trait declaration with its method signatures, supertraits, and requirements.

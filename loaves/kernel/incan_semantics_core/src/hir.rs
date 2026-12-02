@@ -214,7 +214,10 @@ impl HirDeclarationKind {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DeclarationVisibility, HirDeclaration, HirDeclarationKind, HirModule, HirSourceSpan, SemanticFactStore,
+        SemanticModuleSnapshot,
+    };
     use crate::{CompilerNodeId, CompilerNodeKind};
 
     #[test]

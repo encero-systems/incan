@@ -12,6 +12,12 @@ from dependency_plans import listed_dependencies
 from features import FeatureRequest
 from rust_activation import ActivationPurpose
 from unit import describe
+from environments import Layer, Resolved
+from project_scaffold import ScaffoldCommand, parse_scaffold, scaffold
+from workspace import find_workspace
+from rust::std::process import Command
+from error_text import intake_result, toml_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_formatting_changes_evidence_not_effective_requests() -> Result[None, str]:
@@ -40,33 +46,33 @@ def snapshot_controls() -> Result[None, str]:
     manifest = root.joinpath("loaf.toml")
     source = "[project]\nname='snapshot'\nversion='1.0.0'\n"
     repeated = root.joinpath("repeated")
-    repeated.mkdir(false, false).map_err((error) => error.message())?
+    io_result(repeated.mkdir(false, false))?
     write(repeated.joinpath("loaf.toml"), source)?
-    read_project(repeated, reader).map_err((error) => error.message())?
-    read_project(repeated, reader).map_err((error) => error.message())?
+    intake_result(read_project(repeated, reader))?
+    intake_result(read_project(repeated, reader))?
     read_manifest(repeated, reader)?
     read_manifest(repeated, reader)?
     write(manifest, source)?
-    first = read_project(root, reader).map_err((error) => error.message())?
-    second = read_project(root, reader).map_err((error) => error.message())?
+    first = intake_result(read_project(root, reader))?
+    second = intake_result(read_project(root, reader))?
     assert first.evidence.raw_bytes == second.evidence.raw_bytes
     assert first.evidence.sha256_digest == second.evidence.sha256_digest
     left = read_manifest(root, reader)?
     right = read_manifest(root, reader)?
-    assert left.get[str]("project.name").map_err((error) => error.message())? == "snapshot"
-    assert right.get[str]("project.name").map_err((error) => error.message())? == "snapshot"
+    assert toml_result(left.get[str]("project.name"))? == "snapshot"
+    assert toml_result(right.get[str]("project.name"))? == "snapshot"
     write(manifest, "# revised\n" + source)?
-    revised = read_project(root, reader).map_err((error) => error.message())?
+    revised = intake_result(read_project(root, reader))?
     assert revised.intent == first.intent
     assert revised.evidence.sha256_digest != first.evidence.sha256_digest
     assert first.evidence.source == source
     write(manifest, "[project\n")?
     assert refused(read_project(root, reader))
     assert refused(read_manifest(root, reader))
-    manifest.unlink().map_err((error) => error.message())?
+    io_result(manifest.unlink())?
     assert refused(read_project(root, reader))
     write(manifest, source)?
-    restored = read_project(root, reader).map_err((error) => error.message())?
+    restored = intake_result(read_project(root, reader))?
     assert restored.evidence.sha256_digest == first.evidence.sha256_digest
     return Ok(None)
 
@@ -254,6 +260,77 @@ pub def test_a_missing_entry_is_refused_by_its_path() -> Result[None, str]:
     return Ok(None)
 
 
+pub def test_a_malformed_workspace_is_refused_by_its_manifest() -> Result[None, str]:
+    """
+    A workspace root that cannot be read as a workspace is refused with its cause, never read as an empty one:
+
+    1. A member inheriting from a root whose `loaf.toml` does not parse is refused by that manifest.
+    2. A member inheriting from a root whose `members` is not a list of strings is refused by that field.
+    3. Workspace selection refuses the same root by its `members`.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    member = root.joinpath("app")
+    make_directory(member)?
+    inheriting = "[project]\nname='app'\nversion='0.1.0'\n[dependencies]\nshared={workspace=true}\n"
+    write(member.joinpath("loaf.toml"), inheriting)?
+    root_manifest = root.joinpath("loaf.toml")
+    # 1. A root manifest that does not parse.
+    write(root_manifest, "[workspace\n")?
+    match read_project(member):
+        Ok(_) => return Err("a member of a workspace root that does not parse was admitted")
+        Err(error) =>
+            assert not error.manifest.endswith("/app/loaf.toml"), error.message()
+            assert error.kind == IntakeErrorKind.Invalid, error.message()
+    # 2. A `members` that is not a list of strings.
+    write(root_manifest, "[workspace]\nmembers='app'\n[workspace.dependencies]\nshared={path='shared'}\n")?
+    match read_project(member):
+        Ok(_) => return Err("a workspace whose members is not a list was read as listing none")
+        Err(error) =>
+            assert error.field == ["workspace", "members"], error.message()
+    # 3. Selection reads the same table.
+    match find_workspace(member):
+        Ok(_) => return Err("workspace selection read a malformed members list")
+        Err(reason) =>
+            assert "invalid workspace" in reason and "members" in reason, reason
+    return Ok(None)
+
+
+pub def test_an_environment_document_names_an_invalid_requirement() -> Result[None, str]:
+    """The JSON form of an environment whose requirement does not parse says why, as its text form does."""
+    layer = Layer(source="envs.dev.requires-incan", requirement="not a version")
+    resolved = Resolved(name="dev", chain=["dev"], requirements=[layer])
+    document = resolved.document(Path("/project"))
+    shown = document.to_json().map_err((error) => f"environment document: {error.message()}")?
+    assert "\"satisfied\":false" in shown, shown
+    assert "\"error\":\"envs.dev.requires-incan `not a version`" in shown, shown
+    return Ok(None)
+
+
+pub def test_an_unlistable_project_directory_is_refused_with_its_cause() -> Result[None, str]:
+    """`oven new` refuses a directory it cannot list with the listing failure, not as a directory that holds files."""
+    scratch = scratch_directory()?
+    directory = scratch.path().joinpath("closed")
+    make_directory(directory)?
+    request = parse_scaffold(ScaffoldCommand.New, ["closed", "--dir", directory.0])?
+    permissions(directory, "000")?
+    outcome = scaffold(request)
+    permissions(directory, "755")?
+    match outcome:
+        Ok(_) => return Err("a project was created in a directory that cannot be listed")
+        Err(reason) =>
+            assert "cannot list directory" in reason and "not empty" not in reason, reason
+    return Ok(None)
+
+
+def permissions(path: Path, bits: str) -> Result[None, str]:
+    """Set a path's permission bits with `chmod`."""
+    status = Command.new("/bin/chmod").arg(bits).arg(path.0).status().map_err((error) => f"chmod {bits}: {error}")?
+    if not status.success():
+        return Err(f"chmod {bits} {path.0} failed")
+    return Ok(None)
+
+
 pub def test_literal_alias_diagnostic_retains_segments_and_location() -> None:
     """Keep a dotted alias literal and locate its unsupported inline value in the original TOML."""
     source = "[project]\nname='app'\nversion='0.1.0'\n[dependencies]\n'foo.bar'={path='../catalog', unsupported=true}\n"
@@ -397,13 +474,13 @@ def project_manifest(extra: str) -> str:
 def record_identity_controls() -> Result[None, str]:
     """A package may declare its own registry identity without asking a registry or changing a dependency alias."""
     source = "[project]\nname='example/catalog'\nversion='1.0.0'\nregistry-id='sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0'\n"
-    project = parse_intent(source, "loaf.toml").map_err((error) => error.message())?
+    project = intake_result(parse_intent(source, "loaf.toml"))?
     assert project.name == "example/catalog"
     registry = "sha256:3d7781b11f6b80f950bab17238cffa7c1f77b5e1f0e0dbbaa656149d9ffbffb0"
     assert project.registry_id == Some(registry)
-    default = parse_intent("[project]\nname='example/catalog'\nversion='1.0.0'\n", "loaf.toml").map_err((error) => error.message())?
+    default = intake_result(parse_intent("[project]\nname='example/catalog'\nversion='1.0.0'\n", "loaf.toml"))?
     assert default.registry_id == None
-    bare = parse_intent(source.replace("example/catalog", "catalog"), "loaf.toml").map_err((error) => error.message())?
+    bare = intake_result(parse_intent(source.replace("example/catalog", "catalog"), "loaf.toml"))?
     assert bare.registry_id == Some(registry)
     for invalid in ["", "sha256:00", registry.upper(), registry + "0", registry.replace("sha256:", "sha512:")]:
         match parse_intent(source.replace(registry, invalid), "loaf.toml"):

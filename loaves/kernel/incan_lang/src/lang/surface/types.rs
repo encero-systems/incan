@@ -779,7 +779,11 @@ const fn interop(category: SurfaceTypeCategory, rationale: &'static str) -> Surf
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        DeriveId, SURFACE_TYPES, SurfaceDeriveSupport, SurfaceTypeId, SurfaceTypeOwner, as_str,
+        canonical_runtime_rust_path, derive_support, from_runtime_rust_path, is_exported_from_module,
+        is_exported_from_package, owner, stdlib_module_path,
+    };
 
     #[test]
     fn task_handle_and_race_arm_lack_every_recorded_derive() {

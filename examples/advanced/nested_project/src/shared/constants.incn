@@ -3,10 +3,13 @@ Shared constants - as functions until module-level const is supported
 """
 
 pub def api_version() -> str:
+    """Return the API version shown by the import example."""
     return "v1"
 
 pub def max_page_size() -> int:
+    """Return the example API's upper limit for one page."""
     return 100
 
 pub def default_timeout() -> int:
+    """Return the default timeout used by the example."""
     return 30

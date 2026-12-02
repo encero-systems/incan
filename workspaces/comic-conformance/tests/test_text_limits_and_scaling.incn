@@ -2,6 +2,10 @@
 
 from std.primitives.crumb import Budget, TextContext, TextFailure, read_comic
 from std.primitives.text import encode_utf8
+from error_text import comic_text_result, crumb_result
+
+# The largest byte or element allowance scanned; the declaration the scan reads needs far fewer.
+const SCANNED_ALLOWANCES: int = 4096
 
 
 def test_depth_failures_keep_the_current_token_position() -> Result[None, str]:
@@ -20,18 +24,31 @@ def test_element_exhaustion_reports_the_last_span() -> Result[None, str]:
     """The final streaming-token charge refuses at its position while an exact allowance succeeds."""
     source = "Point = Record { x: i64 }\nPoint << [(1), (2)]\n"
     used = charged_elements(source, 2)?
-    mut short = Budget.create(bytes=65536, elements=used - 1, depth=64).map_err((error) => error.message())?
-    context = TextContext.core(short).map_err((error) => error.message())?
+    mut short = crumb_result(Budget.create(bytes=65536, elements=used - 1, depth=64))?
+    context = crumb_result(TextContext.core(short))?
     match read_comic(encode_utf8(source), context, short):
         Ok(_) => return Err("last span exceeded the element allowance")
         Err(error) =>
             assert error.kind == TextFailure.Limit
             assert error.position.line == 3
             assert error.position.column == 1
-    mut exact = Budget.create(bytes=65536, elements=used, depth=64).map_err((error) => error.message())?
-    exact_context = TextContext.core(exact).map_err((error) => error.message())?
-    document = read_comic(encode_utf8(source), exact_context, exact).map_err((error) => error.message())?
+    mut exact = crumb_result(Budget.create(bytes=65536, elements=used, depth=64))?
+    exact_context = crumb_result(TextContext.core(exact))?
+    document = comic_text_result(read_comic(encode_utf8(source), exact_context, exact))?
     assert len(document.values) == 2
+    return Ok(None)
+
+
+def test_a_kind_lookup_the_budget_cannot_charge_is_a_limit_refusal() -> Result[None, str]:
+    """
+    Every byte and element allowance short of what a declaration needs is refused as a limit, including the charge
+    for looking up its kind: a core kind the budget cannot look up is never reported as an unknown kind.
+    """
+    source = encode_utf8("Point = Record { x: i64 }\n")
+    mut setup = crumb_result(Budget.create(bytes=65536, elements=65536, depth=64))?
+    context = crumb_result(TextContext.core(setup))?
+    assert smallest_allowance(source, context, true)? > 0
+    assert smallest_allowance(source, context, false)? > 0
     return Ok(None)
 
 
@@ -56,9 +73,9 @@ def rows(count: int) -> str:
 def charged_elements(source: str, count: int) -> Result[int, str]:
     """Observe the remaining public allowance after a successful complete parse."""
     allowance = 50000
-    mut budget = Budget.create(bytes=1048576, elements=allowance, depth=64).map_err((error) => error.message())?
-    context = TextContext.core(budget).map_err((error) => error.message())?
-    document = read_comic(encode_utf8(source), context, budget).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=allowance, depth=64))?
+    context = crumb_result(TextContext.core(budget))?
+    document = comic_text_result(read_comic(encode_utf8(source), context, budget))?
     assert len(document.values) == count
     mut remaining = 0
     loop:
@@ -68,10 +85,30 @@ def charged_elements(source: str, count: int) -> Result[int, str]:
     return Ok(allowance - remaining)
 
 
+def smallest_allowance(source: bytes, context: TextContext, by_bytes: bool) -> Result[int, str]:
+    """
+    The smallest byte allowance, or element allowance when `by_bytes` is false, that reads `source`; every smaller one
+    must be refused as a limit.
+    """
+    for allowance in range(SCANNED_ALLOWANCES):
+        mut byte_allowance = 65536
+        mut element_allowance = 65536
+        if by_bytes:
+            byte_allowance = allowance
+        else:
+            element_allowance = allowance
+        mut budget = crumb_result(Budget.create(bytes=byte_allowance, elements=element_allowance, depth=64))?
+        match read_comic(source, context, budget):
+            Ok(_) => return Ok(allowance)
+            Err(error) =>
+                assert error.kind == TextFailure.Limit, f"allowance {allowance} refused as {error.kind.value()}"
+    return Err(f"no allowance below {SCANNED_ALLOWANCES} reads the declaration")
+
+
 def assert_depth_refusal(source: str, depth: int, line: int, column: int) -> Result[None, str]:
     """Check exact token coordinates without parsing a rendered diagnostic string."""
-    mut budget = Budget.create(bytes=65536, elements=65536, depth=depth).map_err((error) => error.message())?
-    context = TextContext.core(budget).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=65536, elements=65536, depth=depth))?
+    context = crumb_result(TextContext.core(budget))?
     match read_comic(encode_utf8(source), context, budget):
         Ok(_) => return Err("depth allowance was ignored")
         Err(error) =>

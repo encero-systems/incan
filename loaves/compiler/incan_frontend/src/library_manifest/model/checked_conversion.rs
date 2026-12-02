@@ -1,6 +1,23 @@
 //! Conversion of checked exports into manifest exports.
 
-use super::*;
+use super::{
+    AliasExport, CallableParam, CanonicalIdentityExport, CheckedAliasExport, CheckedClassExport, CheckedConstExport,
+    CheckedEnumExport, CheckedExportIdentity, CheckedExportKind, CheckedExportProjection, CheckedFunctionExport,
+    CheckedModelExport, CheckedNamedExport, CheckedNewtypeExport, CheckedParamDefault,
+    CheckedParamDefaultCallSignature, CheckedPartialExport, CheckedPartialTargetKind, CheckedPresetValue,
+    CheckedProperty, CheckedStaticExport, CheckedTraitExport, CheckedTypeAliasExport, CheckedTypeBound,
+    CheckedTypeParam, ClassExport, ConstExport, EnumExport, EnumValueExport, EnumValueTypeExport,
+    EnumVariantAliasExport, EnumVariantExport, ExportIdentity, ExportIdentityKind, ExportIdentityProjection,
+    FieldExport, FieldRequirementExport, FunctionExport, ImplementationAssociatedTypeExport,
+    ImplementationTraitBoundExport, ImplementationTraitBoundInfo, ImplementationTraitBoundOriginExport,
+    ImplementationTraitBoundOriginInfo, ImplementationTypeParamExport, ImplementationTypeParamInfo,
+    MemberVisibilityExport, MethodExport, ModelExport, NewtypeConstraintExport, NewtypeExport,
+    ParamDefaultCallArgExport, ParamDefaultCallSignatureExport, ParamDefaultDictEntryExport, ParamDefaultExport,
+    ParamExport, ParamKindExport, PartialExport, PartialPresetExport, PartialTargetKindExport, PresetDictEntryExport,
+    PresetModelFieldExport, PresetValueExport, PropertyExport, ReceiverExport, StaticExport, TraitExport,
+    TypeAliasExport, TypeBoundExport, TypeParamExport, TypeRef, ValueEnumBacking, ValueEnumValue,
+    type_ref_from_resolved,
+};
 use crate::library_exports::CheckedParamDefaultArg;
 
 /// Rewrite source-owned type references to the selected public export names.

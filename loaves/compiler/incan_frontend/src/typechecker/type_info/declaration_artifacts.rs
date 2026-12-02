@@ -1,6 +1,10 @@
 //! Declaration artifacts, Body IR decorator and adoption facts, and checked declaration infos.
 
-use super::*;
+use super::{
+    BTreeMap, BodyIrPropertyBindingInfo, CanonicalSymbolId, ClassLayoutInfo, DecoratedFunctionBindingInfo,
+    DecoratedMethodBindingInfo, FunctionBindingInfo, FunctionOverloadInfo, HashMap, HashSet, NewtypeConstructionInfo,
+    PartialProjectionInfo, QualifiedTypeReferenceInfo, ResolvedType, Span, Visibility,
+};
 
 /// Declaration-level binding rewrites and visibility facts consumed by lowering.
 #[derive(Debug, Default, Clone)]

@@ -62,7 +62,7 @@ fn read_record_index<'a>(
     cursor: &mut Span<'a>,
     budget: &mut Budget,
 ) -> Positioned<(Bitmap<'a>, CellIndex<'a>)> {
-    budget.elements(fields.len() as u64).place(cursor.absolute())?;
+    budget.elements(fields.len()).place(cursor.absolute())?;
     let eligible = fields.iter().filter(|field| field.absent != 'r').count();
     let origin = cursor.absolute();
     let size = eligible.div_ceil(8);
@@ -192,7 +192,7 @@ fn cell_inner(
                 )
             })?;
             budget.elements(1).place(origin)?;
-            budget.bytes(2 * key.len() as u64).place(origin)?;
+            budget.bytes(key.len().saturating_mul(2)).place(origin)?;
             let entry = dictionary
                 .iter()
                 .find(|entry| entry.key == key)
@@ -216,7 +216,7 @@ fn scalar(
         if view.len() != width {
             return Err(at("invalid_cell", origin));
         }
-        budget.bytes(width as u64).place(origin)?;
+        budget.bytes(width).place(origin)?;
         return Ok(fixed_integer(view, signed));
     }
     match kind {
@@ -241,7 +241,7 @@ fn scalar(
         "string" => Value::Text(read_text(&mut cursor, budget)?),
         "binary" => {
             let raw = cursor.frame(budget)?;
-            budget.bytes(raw.len() as u64).place(origin)?;
+            budget.bytes(raw.len()).place(origin)?;
             let bytes = match mapped {
                 Some(backing) => {
                     let start = cursor.absolute() - raw.len();
@@ -262,10 +262,10 @@ fn scalar(
         }
         "reference" => {
             let target_view = cursor.frame(budget)?;
-            budget.bytes(target_view.len() as u64).place(origin)?;
+            budget.bytes(target_view.len()).place(origin)?;
             let target = target_view.to_vec();
             let identity = cursor.frame(budget)?;
-            budget.bytes(identity.len() as u64).place(origin)?;
+            budget.bytes(identity.len()).place(origin)?;
             Value::Reference(target, identity.to_vec())
         }
         _ => return Err(at("invalid_cell", origin)),
@@ -324,16 +324,17 @@ fn container(
         return union(arguments, &mut cursor, dictionary, mapped, budget);
     }
     let count = cursor.length(budget)?;
-    budget.elements(count as u64).place(origin)?;
+    budget.elements(count).place(origin)?;
     if kind == "tuple" && count != arguments.len() {
         return Err(at("arity_mismatch", origin));
     }
     let mut slots = count;
     if kind == "map" {
-        if count > (i64::MAX as usize - 1) / 2 {
-            return Err(at("limit_exceeded", origin));
-        }
-        slots = count * 2;
+        // Two slots per entry, refused unless the end of the slot table is still an `i64` offset.
+        slots = count
+            .checked_mul(2)
+            .filter(|slots| slots.checked_add(1).is_some_and(|end| i64::try_from(end).is_ok()))
+            .ok_or_else(|| at("limit_exceeded", origin))?;
     }
     let index = read_index(&mut cursor, slots, budget)?;
     if kind == "map" {
@@ -518,15 +519,16 @@ fn rank(bitmap: &Bitmap, before: usize, budget: &mut Budget) -> Positioned<usize
     if before / 8 > bitmap.bytes.len() || (before / 8 == bitmap.bytes.len() && before % 8 != 0) {
         return Err(at("invalid_offsets", bitmap.origin));
     }
-    let mut count = 0;
+    let mut count = 0u64;
     for index in 0..before / 8 {
         budget.elements(1).place(bitmap.origin + index)?;
-        count += bitmap.bytes[index].count_ones() as usize;
+        count += u64::from(bitmap.bytes[index].count_ones());
     }
     if before % 8 != 0 {
-        count += (bitmap.bytes[before / 8] & ((1u8 << (before % 8)) - 1)).count_ones() as usize;
+        count += u64::from((bitmap.bytes[before / 8] & ((1u8 << (before % 8)) - 1)).count_ones());
     }
-    Ok(count)
+    // The count is at most `before`, a `usize` itself.
+    usize::try_from(count).map_err(|_| at("invalid_offsets", bitmap.origin))
 }
 
 /// Materialize a selected field's value, as `row_projection.project_value` does: a present cell is read under

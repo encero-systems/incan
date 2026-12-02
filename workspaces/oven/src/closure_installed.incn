@@ -1,0 +1,163 @@
+"""Admit the staged launcher's existing compiled dependency without opening an issued source for it."""
+
+from std.fs import Path
+from std.json import JsonValue
+from closure_legacy_selection import installed_selection
+from frozen_inputs import observation as admitted_observation, read as admitted_document
+from json_fields import required_items, required_text
+from loaf_local_graph import LocalFacet
+from observation import file_digest, observe
+from registry_units import RegistryUnit, RegistryUnits, sole_library
+from rust_registry import read_registry_units, registry_selection, resolve_registry
+from toolchain import located
+from toolchain_types import Toolchain
+from unit_publication import publication
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
+
+
+pub model BootstrapInstalledPin:
+    """The release plan's exact old selected entry and its separately recorded native Unit and payload."""
+
+    pub loaf: str
+    pub version: str
+    pub domain: str
+    pub target: str
+    pub profile: str
+    pub features: list[str]
+    pub registry: str
+    pub source_checksum: str
+    pub entry: str
+    pub native_unit: str
+    pub crate_name: str
+    pub crate_hash: str
+    pub payload_sha256: str
+
+
+pub model BootstrapInstalled:
+    """One exact compiled registry selection from the currently admitted seed installation."""
+
+    pub pin: BootstrapInstalledPin
+    pub unit: RegistryUnit
+    pub registry: RegistryUnits
+    pub artifact: Path
+    pub observation: str
+    pub physical: str
+    pub closure: Path
+    pub closure_observation: str
+    pub selection: Path
+    pub selection_observation: str
+
+
+@derive(Clone, Eq)
+pub model InstalledClosureEdge:
+    """A published registry entry already selected in the staged release seed."""
+
+    pub alias: str
+    pub entry: str
+
+
+pub def admit_bootstrap_installed(
+    pin: BootstrapInstalledPin, toolchain: Toolchain, target: str, profile: str,
+) -> Result[BootstrapInstalled, str]:
+    """Join the exact typed registry selection, recorded transport row and admitted physical payload."""
+    if target != pin.target or profile != pin.profile or toolchain.registry_units_identity == "" or toolchain.registry_lock == "":
+        return Err("the bootstrap installed dependency names another target, profile or unadmitted registry")
+    closure = Path(toolchain.registry_units)
+    selection = Path(toolchain.registry_lock)
+    closure_observation = current_document_stamp(closure)?
+    selection_observation = current_document_stamp(selection)?
+    if closure_observation != toolchain.registry_units_identity:
+        return Err("the bootstrap closure differs from the current selected installation")
+    document = match admitted_document(closure)?:
+        Some(value) => value
+        None => return Err("the bootstrap closure is absent from the selected installation page")
+    registry = read_registry_units(closure, use_project_lock=false)?
+    selected = installed_selection(registry, pin.domain, pin.entry)?
+    if len([binding for binding in registry.installation_bindings if binding == (pin.domain, pin.entry)]) != 1:
+        return Err("the bootstrap installed entry has no unique selected domain binding")
+    if (
+        selected.loaf != pin.loaf or selected.version != pin.version or selected.profile != pin.profile
+        or sorted(selected.features) != sorted(pin.features) or selected.registry != pin.registry
+        or selected.source_digest != pin.source_checksum or selected.name != pin.crate_name
+        or selected.crate_hash != pin.crate_hash or len(selected.dependencies) != 0
+    ):
+        return Err("the bootstrap installed dependency disagrees with the admitted registry entry")
+    path = Path(sole_library(selected)?)
+    verify_transport(document, closure, path, pin)?
+    physical = io_result(path.resolve())?
+    admitted = BootstrapInstalled(
+        pin=pin, unit=selected, registry=registry, artifact=path, observation=observe(path)?.stamp, physical=physical.0,
+        closure=closure, closure_observation=closure_observation, selection=selection,
+        selection_observation=selection_observation,
+    )
+    verify_bootstrap_payload(admitted)?
+    return Ok(admitted)
+
+
+def current_document_stamp(path: Path) -> Result[str, str]:
+    """Bind the current physical installation document to the exact already admitted generation."""
+    stamp = match admitted_observation(path):
+        Some(value) => value
+        None => return Err(f"{path.0}: no selected installation observation")
+    if observe(path)?.stamp != stamp:
+        return Err(f"{path.0}: file changed after the selected installation admitted it")
+    return Ok(stamp)
+
+
+def verify_transport(document: JsonValue, closure: Path, artifact: Path, pin: BootstrapInstalledPin) -> Result[None, str]:
+    """Keep the old installed entry distinct from the native Unit recorded in its transport row."""
+    rows = required_items(document, "units")?
+    mut matching = 0
+    for row in rows:
+        if required_text(row, "entry")? == pin.entry:
+            if required_text(row, "unit")? != pin.native_unit:
+                return Err("the admitted bootstrap entry names another recorded native Unit")
+            matching += 1
+    externs = json_result(document.require("externs"))?
+    external = json_result(externs.require(pin.entry))?
+    path = located(closure.parent(), required_text(external, "path")?)
+    if matching != 1 or path != artifact.0 or required_text(external, "payload_digest")? != pin.payload_sha256:
+        return Err("the admitted bootstrap entry names another extern or payload digest")
+    return Ok(None)
+
+
+pub def verify_bootstrap_payload(boundary: BootstrapInstalled) -> Result[None, str]:
+    """Require the same admitted bytes on either side of ordinary Rust consumption."""
+    path = boundary.artifact
+    if (
+        current_document_stamp(boundary.closure)? != boundary.closure_observation
+        or current_document_stamp(boundary.selection)? != boundary.selection_observation
+    ):
+        return Err("the selected bootstrap registry documents changed")
+    physical = io_result(path.resolve())?
+    if physical.0 != boundary.physical or not path.is_file() or path.is_symlink() or observe(path)?.stamp != boundary.observation:
+        return Err(f"{path.0}: bootstrap installed payload changed")
+    identity, payload = publication(path)?
+    if identity != boundary.pin.entry or payload != boundary.pin.payload_sha256 or file_digest(path)? != payload:
+        return Err(f"{path.0}: bootstrap installed payload disagrees with the selected entry")
+    if observe(path)?.stamp != boundary.observation:
+        return Err(f"{path.0}: bootstrap installed payload changed while reading it")
+    return Ok(None)
+
+
+pub def resolve_bootstrap_installed(boundary: BootstrapInstalled, facets: list[LocalFacet]) -> Result[RegistryUnits, str]:
+    """Resolve the actual manifest demand through ordinary registry selection and compare the exact admitted entry."""
+    demands = [facet for facet in facets if len(facet.registry) > 0 or len(facet.registry_aliases) > 0]
+    if len(demands) != 1:
+        return Err("the bootstrap must activate exactly one installed registry dependency")
+    facet = demands[0]
+    if (
+        facet.package != "crates-io/object" or facet.version != "0.39.1" or facet.domain.value() != boundary.pin.domain
+        or facet.registry_aliases != ["memchr"] or len(facet.registry) != 1
+    ):
+        return Err("the bootstrap installed registry dependency has another parent, domain or alias")
+    authored = registry_selection(facet.registry[0])?
+    if authored.loaf != boundary.pin.loaf or authored.features != ["std"]:
+        return Err("the bootstrap installed dependency has another authored Loaf or feature demand")
+    selected = resolve_registry(boundary.registry, facets, boundary.pin.profile)?
+    if len(selected.units) != 1 or selected.units[0] != boundary.unit:
+        return Err("ordinary bootstrap registry resolution did not select the admitted dependency")
+    if selected.artifact_for(authored, boundary.pin.domain)? != boundary.artifact.0:
+        return Err("ordinary bootstrap registry resolution selected a different dependency artifact")
+    return Ok(selected)

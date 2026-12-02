@@ -2,7 +2,7 @@
 //!
 //! These are the user-facing methods that the typechecker treats as available on `float`.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a float method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -157,11 +157,43 @@ pub fn as_str(id: FloatMethodId) -> &'static str {
 
 /// Return the full metadata entry for a float method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: FloatMethodId) -> &'static FloatMethodInfo {
-    super::info_for_impl(FLOAT_METHODS, id, "float method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`FLOAT_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: FloatMethodId) -> &'static FloatMethodInfo {
+    match id {
+        FloatMethodId::Sqrt => const { &FLOAT_METHODS[0] },
+        FloatMethodId::Abs => const { &FLOAT_METHODS[1] },
+        FloatMethodId::Floor => const { &FLOAT_METHODS[2] },
+        FloatMethodId::Ceil => const { &FLOAT_METHODS[3] },
+        FloatMethodId::Round => const { &FLOAT_METHODS[4] },
+        FloatMethodId::Sin => const { &FLOAT_METHODS[5] },
+        FloatMethodId::Cos => const { &FLOAT_METHODS[6] },
+        FloatMethodId::Tan => const { &FLOAT_METHODS[7] },
+        FloatMethodId::Exp => const { &FLOAT_METHODS[8] },
+        FloatMethodId::Ln => const { &FLOAT_METHODS[9] },
+        FloatMethodId::Log2 => const { &FLOAT_METHODS[10] },
+        FloatMethodId::Log10 => const { &FLOAT_METHODS[11] },
+        FloatMethodId::IsNan => const { &FLOAT_METHODS[12] },
+        FloatMethodId::IsInfinite => const { &FLOAT_METHODS[13] },
+        FloatMethodId::IsFinite => const { &FLOAT_METHODS[14] },
+        FloatMethodId::Powi => const { &FLOAT_METHODS[15] },
+        FloatMethodId::Powf => const { &FLOAT_METHODS[16] },
+    }
 }
+
+/// Every entry of [`FLOAT_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's entry.
+const _: () = {
+    let mut index = 0;
+    while index < FLOAT_METHODS.len() {
+        let entry = &FLOAT_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a float method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Build one stable float method registry entry, with no examples.
 const fn info(

@@ -12,6 +12,7 @@ from std.primitives.crumb.types import AbsentPolicy
 from std.primitives.crumb.values import IntegerValue, Metadata, MetadataEntry, Value, ValueField
 from std.primitives.reflection import FieldInfo, Reconstruct, ShapeInfo, Source, VariantInfo, Walk, Walker
 from std.primitives.text import copy_frozen_bytes
+from error_text import crumb_result
 
 
 const NO_RENAMES: FrozenList[FrozenStr] = []
@@ -133,29 +134,27 @@ def value_record(value: i128) -> RowRecord:
 
 def test_typed_rows_are_byte_identical_and_reconstruct_without_value_nodes() -> Result[None, str]:
     """The handwritten typed path must reproduce ordinary bytes and restore the same model."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    expected = write_rows([description()], [value_record(7i128)], registry, false, budget).map_err((e) => e.message())?
-    mut typed = TypedRowWriter.create([description()], registry, false, budget).map_err((e) => e.message())?
-    mut root = typed.root(TypedAmount.__shape__()).map_err((e) => e.message())?
-    TypedAmount(amount=TypedI8(value=7i128)).__walk__(root).map_err((e) => e.message())?
-    typed.append(root).map_err((e) => e.message())?
-    actual = typed.finish().map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    expected = crumb_result(write_rows([description()], [value_record(7i128)], registry, false, budget))?
+    mut typed = crumb_result(TypedRowWriter.create([description()], registry, false, budget))?
+    mut root = crumb_result(typed.root(TypedAmount.__shape__()))?
+    crumb_result(TypedAmount(amount=TypedI8(value=7i128)).__walk__(root))?
+    crumb_result(typed.append(root))?
+    actual = crumb_result(typed.finish())?
     assert actual == expected
     return Ok(None)
 
 
 def test_typed_columns_are_byte_identical_and_reconstruct_without_value_nodes() -> Result[None, str]:
     """The handwritten typed path must reproduce indexed columns and restore the same model."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=64).map_err((e) => e.message())?
-    registry = KindRegistry.create([], budget).map_err((e) => e.message())?
-    expected = write_columns([description()], [value_record(7i128)], registry, false, [], budget).map_err(
-        (e) => e.message(),
-    )?
-    mut typed = TypedColumnWriter.create([description()], registry, false, budget).map_err((e) => e.message())?
-    mut root = typed.root(TypedAmount.__shape__()).map_err((e) => e.message())?
-    TypedAmount(amount=TypedI8(value=7i128)).__walk__(root).map_err((e) => e.message())?
-    typed.append(root).map_err((e) => e.message())?
-    actual = typed.finish().map_err((e) => e.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=64))?
+    registry = crumb_result(KindRegistry.create([], budget))?
+    expected = crumb_result(write_columns([description()], [value_record(7i128)], registry, false, [], budget))?
+    mut typed = crumb_result(TypedColumnWriter.create([description()], registry, false, budget))?
+    mut root = crumb_result(typed.root(TypedAmount.__shape__()))?
+    crumb_result(TypedAmount(amount=TypedI8(value=7i128)).__walk__(root))?
+    crumb_result(typed.append(root))?
+    actual = crumb_result(typed.finish())?
     assert actual == expected
     return Ok(None)

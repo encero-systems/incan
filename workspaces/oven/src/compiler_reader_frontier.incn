@@ -17,6 +17,8 @@ from toolchain import Toolchain
 from unit import UnitDescription
 from unit_compiler import crate_name, described_by, run_compiler, write_selected_records, write_unit
 from unit_freshness import Key
+from files import read_bytes
+from pub::incan_platform.error_text import store_result
 
 
 pub model Reader:
@@ -71,7 +73,7 @@ pub model ReaderFrontier:
             match admission:
                 Some(selected) =>
                     certificate = selected.receipt.preparation.rank_certificate
-                    page = get(graph, "incan.compiler.namespace-order\t" + certificate).map_err((error) => error.message())?
+                    page = store_result(get(graph, "incan.compiler.namespace-order\t" + certificate))?
                     match page:
                         Some(value) =>
                             order = decode_namespace_order(value, key.origin)?
@@ -179,13 +181,13 @@ pub def evaluate_reader(
         return Err(f"ranked reader {demand.identity} refused with compiler status {code}")
     status = directory.joinpath("unavailable")
     if status.is_file():
-        if status.read_bytes().map_err((error) => error.message())? != b"missing-settled-peer":
-            return Err("invalid ranked reader admission disposition")
+        if read_bytes(status)? != b"missing-settled-peer":
+            return Err(f"invalid ranked reader admission disposition for {demand.identity} in {status.0}")
         finish_producer(attempt, "unavailable")
         return Ok(None)
-    declaration = directory.joinpath("declaration.crumb").read_bytes().map_err((error) => error.message())?
-    local = directory.joinpath("local.crumb").read_bytes().map_err((error) => error.message())?
-    final = directory.joinpath("final.crumb").read_bytes().map_err((error) => error.message())?
+    declaration = read_bytes(directory.joinpath("declaration.crumb"))?
+    local = read_bytes(directory.joinpath("local.crumb"))?
+    final = read_bytes(directory.joinpath("final.crumb"))?
     checked_declaration = decode_owned_record(declaration, CHECKER_PROFILE, demand.identity).map_err((_) => "invalid ranked reader declaration")?
     checked_local = decode_owned_record(local, CHECKER_PROFILE, demand.identity).map_err((_) => "invalid ranked reader local record")?
     checked_final = decode_owned_record(final, CHECKER_PROFILE, demand.identity).map_err((_) => "invalid ranked reader final record")?

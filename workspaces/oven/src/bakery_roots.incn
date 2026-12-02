@@ -199,6 +199,7 @@ def expire_unregistered(store: Path) -> Result[Expired, str]:
                         Ok(identity) =>
                             if identity in expired:
                                 transaction = delete(transaction, key)
+                        # A binding that does not decode names no expired unit, so collection keeps it.
                         Err(_) => pass
         _ = commit(transaction).map_err(store_failure)?
     for project in registrations.orphaned:

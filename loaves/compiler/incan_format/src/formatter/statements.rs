@@ -2,7 +2,10 @@
 
 use incan_lang::lang::keywords;
 use incan_semantics_core::SurfaceFeatureKey;
-use incan_syntax::ast::*;
+use incan_syntax::ast::{
+    AssertKind, AssertStmt, BindingKind, CompoundOp, Condition, Expr, ForStmt, IfStmt, LoopStmt, Pattern, Spanned,
+    Statement, SurfaceStmtPayload, TupleAssignStmt, TupleUnpackStmt, UnsafeStmt, WhileStmt,
+};
 
 use super::Formatter;
 use crate::writer::WriterCheckpoint;
@@ -10,7 +13,7 @@ use crate::writer::WriterCheckpoint;
 impl Formatter {
     /// Format one statement and preserve its leading blank-line intent.
     pub(super) fn format_statement(&mut self, stmt: &Spanned<Statement>) {
-        self.writer.blank_lines(stmt.leading_blank_lines as usize);
+        self.writer.blank_lines(usize::from(stmt.leading_blank_lines));
         match &stmt.node {
             Statement::Expr(expr) => {
                 self.format_statement_value(expr);

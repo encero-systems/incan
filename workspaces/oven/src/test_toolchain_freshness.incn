@@ -7,8 +7,8 @@ from rust::std::time import Duration
 from std.fs import Path
 from std.json import JsonValue
 from pub::incan_platform.trace import flush as flush_trace
-from files import json_text, make_directory, read, read_json, remove, write as write_file
-from json_fields import required_items, required_text
+from files import json_text, make_directory, read, read_bytes, read_json, remove, write as write_file
+from json_fields import required_items, required_text, string_value
 from registry_metadata import completion_selection
 from registry_pages import question, recall_catalog, current as catalog_current
 from registry_codec import Catalog, decode as decode_catalog, encode as encode_catalog
@@ -24,6 +24,8 @@ from toolchain_archive import portable_registry_unit, source_archive_name, stage
 from unit_publication import record_path, record_payload
 from unit_freshness import fingerprint, sdk_settings_identity, unit_compiler_identity
 from freshness_fixtures import compiler_fingerprint, fixture, reconcile, unit_key, write
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 def rewrite_in_place(path: Path, text: str) -> Result[None, str]:
@@ -57,7 +59,7 @@ pub def test_a_packed_toolchain_ships_its_driver_s_development_linker() -> Resul
     write(alone, "driver")?
     alone_stage = scratch.path().joinpath("alone-stage")
     assert stage_driver(alone, alone_stage)? == "bin/incan-rustc-driver-ba9876543210"
-    assert [entry.name() for entry in alone_stage.joinpath("bin").iterdir().map_err((error) => error.message())?] == [
+    assert [entry.name() for entry in io_result(alone_stage.joinpath("bin").iterdir())?] == [
         "incan-rustc-driver-ba9876543210",
     ]
     return Ok(None)
@@ -271,7 +273,7 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     mut legacy: Dict[str, JsonValue] = {}
     for key in supplied.keys():
         if key not in ["name", "crate_hash", "artifact", "kind", "refusal"]:
-            legacy[key] = supplied.require(key).map_err((error) => error.message())?
+            legacy[key] = json_result(supplied.require(key))?
     item = JsonValue.object(legacy)
     entry = required_text(item, "entry")?.replace(":", "-")
     source = installed.parent().joinpath("entries").joinpath(entry)
@@ -291,7 +293,7 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     # A baked closure carries native identity, so a fresh home need not ask rustc for it again.
     mut published: Dict[str, JsonValue] = {}
     for key in item.keys():
-        published[key] = item.require(key).map_err((error) => error.message())?
+        published[key] = json_result(item.require(key))?
     published["name"] = JsonValue.string("baked_native_name")
     published["crate_hash"] = JsonValue.string(first.crate_hash)
     published["artifact"] = artifact
@@ -327,7 +329,7 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     assert baked.source_archive == source_archive.0 and baked.source_digest == "sha256:source-fixture"
     assert read_registry_units(baked_closure)?.units[1].refusal == "producer recorded an unavailable alternative"
     # Relative artifacts belong to the closure's directory, including a closure outside its artifact store.
-    relative = artifact.expect_str().map_err((error) => error.message())?
+    relative = string_value(artifact)?
     relocated_path = JsonValue.string("../../registry/" + relative)
     mut outside = published
     outside["artifact"] = relocated_path
@@ -394,9 +396,9 @@ def check_retained_registry_page(scratch: Path, closure: Path, first: RegistryUn
                     assert false, "directory repair did not retain a replacement typed page"
                 Some(refreshed) =>
                     artifact_file = Path(first.artifact)
-                    contents = artifact_file.read_bytes().map_err((error) => error.message())?
-                    artifact_file.chmod(false).map_err((error) => error.message())?
-                    artifact_file.write_bytes(contents).map_err((error) => error.message())?
+                    contents = read_bytes(artifact_file)?
+                    io_result(artifact_file.chmod(false))?
+                    io_result(artifact_file.write_bytes(contents))?
                     assert not catalog_current(refreshed)
                     assert read_registry_units(closure)?.units[0] == first
     assert read_registry_units(closure)?.units[0] == first
@@ -407,8 +409,8 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
     """Typed pages round-trip exact fields and refuse truncated, oversized and unknown-version encodings."""
     page = scratch.joinpath("registry-codec.page")
     bytes = encode_catalog(catalog)?
-    page.write_bytes(bytes).map_err((error) => error.message())?
-    mapped = page.map_read().map_err((error) => error.message())?
+    io_result(page.write_bytes(bytes))?
+    mapped = io_result(page.map_read())?
     match mapped.view(0, mapped.len()):
         None =>
             assert false, "the typed page is not mapped"
@@ -426,8 +428,8 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
     sourced.source_digest = "sha256:source"
     sourced_catalog = Catalog(units=[sourced], listings=[catalog.listings[0]], artifacts=[catalog.artifacts[0]])
     sourced_page = scratch.joinpath("registry-codec-source.page")
-    sourced_page.write_bytes(encode_catalog(sourced_catalog)?).map_err((error) => error.message())?
-    sourced_mapping = sourced_page.map_read().map_err((error) => error.message())?
+    io_result(sourced_page.write_bytes(encode_catalog(sourced_catalog)?))?
+    sourced_mapping = io_result(sourced_page.map_read())?
     if let Some(view) = sourced_mapping.view(0, sourced_mapping.len()):
         decoded = decode_catalog(view)?.units[0]
         assert decoded.registry == sourced.registry
@@ -448,8 +450,8 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
     for damaged in [b"\xff\xff\xff\xff\xff\xff\xff\xff", b"\x00\x00\x00\x00\x00\x00\x00\x00"]:
         file = scratch.joinpath(f"registry-invalid-{invalid_index}.page")
         invalid_index += 1
-        file.write_bytes(damaged).map_err((error) => error.message())?
-        mapping = file.map_read().map_err((error) => error.message())?
+        io_result(file.write_bytes(damaged))?
+        mapping = io_result(file.map_read())?
         if let Some(view) = mapping.view(0, mapping.len()):
             match decode_catalog(view):
                 Ok(_) =>
@@ -460,7 +462,7 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
 
 def sole_artifact(entry: Path) -> Result[str, str]:
     """The file name of the one library an installed producer entry holds."""
-    for candidate in entry.joinpath("artifacts").iterdir().map_err((error) => error.message())?:
+    for candidate in io_result(entry.joinpath("artifacts").iterdir())?:
         if candidate.name().startswith("lib"):
             return Ok(candidate.name())
     return Err(f"{entry.0} holds no library")

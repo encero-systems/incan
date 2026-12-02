@@ -1,6 +1,6 @@
 //! Native record constructions that leave out fields whose defaults the record publishes.
 
-use super::*;
+use super::{BodyBuilder, HirSourceSpan, ast, bir};
 
 impl BodyBuilder<'_, '_> {
     /// The public item path of the native record a checked construction at `span` builds, when its layout is retained.

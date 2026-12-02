@@ -9,10 +9,12 @@ from std.primitives.fs import Path, open_read, read_chunk
 from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from crate.durability import sync_ordered
+from crate.path_components import names_no_entry
 from crate.store import claim, sync_durable
 from crate.store.bytes import append_bytes
 from crate.store.disk import root as disk_root
 from crate.store.files import decode_text, file_digest, place_synced
+from crate.error_text import store_io_result, store_result
 
 const RUNTIME_RECEIPT: str = "retained-runtime.json"
 const RUNTIME_SCHEMA: str = "incan.retained-rust-runtime/1"
@@ -40,7 +42,7 @@ pub def write_retained_runtime_receipt(
     receipt_path = Path(value=home).join(RUNTIME_RECEIPT)
     receipt = retained_runtime(generation, member, digest, install_scope)?
     check_release_runtime(receipt)?
-    guard = claim(disk_root(Path(value=generation).parent().value), digest).map_err((error) => error.message())?
+    guard = store_result(claim(disk_root(Path(value=generation).parent().value), digest))?
     stamp = root_stamp(receipt.root())?
     if stamp != receipt.root_stamp:
         return Err("retained Rust root changed before the release handoff")
@@ -54,8 +56,8 @@ pub def write_retained_runtime_receipt(
     }
     encoded: Result[str, JsonError] = to_string(document)
     data = encoded.map_err((error) => str(error))?.encode("utf-8")
-    place_synced(disk_root(receipt_path.value), data).map_err((error) => error.message())?
-    sync_durable(disk_root(home)).map_err((error) => error.message())?
+    store_result(place_synced(disk_root(receipt_path.value), data))?
+    store_result(sync_durable(disk_root(home)))?
     drop(guard)
     return Ok(None)
 
@@ -105,7 +107,7 @@ pub def remove_retained_runtime_receipt(home: str) -> Result[None, str]:
     path = Path(value=home).join(RUNTIME_RECEIPT)
     if path.exists() or path.is_symlink():
         path.remove()?
-        sync_durable(disk_root(home)).map_err((error) => error.message())?
+        store_result(sync_durable(disk_root(home)))?
     return Ok(None)
 
 
@@ -118,7 +120,7 @@ pub def retained_runtime(
     if path.name() != digest or physical(generation)?.value != generation:
         return Err("retained Rust generation is not in its canonical content-named directory")
     for part in member.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err("retained Rust member must be a normalized relative path")
     root = path.join(member).value
     if physical(root)?.value != root:
@@ -140,7 +142,7 @@ pub def verify_retained_runtime(receipt: RetainedRuntimeReceipt) -> Result[Retai
     observed = retained_runtime(receipt.generation, receipt.member, receipt.digest, receipt.install_scope)?
     if observed.root_stamp != receipt.root_stamp:
         return Err("retained Rust root changed before verification")
-    guard = claim(disk_root(cache.value), receipt.digest).map_err((error) => error.message())?
+    guard = store_result(claim(disk_root(cache.value), receipt.digest))?
     verify_existing[RetainedRuntimeReceipt](generation, receipt, verify_runtime_member)?
     if root_stamp(receipt.root())? != receipt.root_stamp:
         return Err("retained Rust root changed during verification")
@@ -204,7 +206,7 @@ pub def portable_tree_digest(source: str) -> Result[str, str]:
         hasher.update(f"{kind}{len(encoded)}:".encode("utf-8"))
         hasher.update(encoded)
         if not member.directory:
-            hasher.update(file_digest(disk_root(member.path), "sha256").map_err((error) => error.message())?)
+            hasher.update(store_io_result(file_digest(disk_root(member.path), "sha256"))?)
     return Ok(hexlify(hasher.finalize_bytes()))
 
 
@@ -225,7 +227,7 @@ pub def retain_directory[Layout](
     check_identity(identity)?
     Path(value=cache).create_directory(true, true)?
     root = physical(cache)?
-    guard = claim(disk_root(root.value), identity).map_err((error) => error.message())?
+    guard = store_result(claim(disk_root(root.value), identity))?
     result = retain_claimed[Layout](root, identity, layout, prepare, verify)
     drop(guard)
     return result
@@ -255,7 +257,7 @@ def retain_claimed[Layout](
     if destination.exists() or destination.is_symlink():
         verify_existing[Layout](destination, layout, verify)?
         # The previous process may have exited immediately after publishing the name.
-        sync_durable(disk_root(cache.value)).map_err((error) => error.message())?
+        store_result(sync_durable(disk_root(cache.value)))?
         return Ok(destination.value)
     stage.create_directory(false, false)?
     match publish_stage[Layout](cache, stage, destination, layout, prepare, verify):
@@ -300,7 +302,7 @@ def publish_stage[Layout](
             path.set_readonly(true)?
         sync_ordered(path.value)?
     stage.replace(destination)?
-    sync_durable(disk_root(cache.value)).map_err((error) => error.message())?
+    store_result(sync_durable(disk_root(cache.value)))?
     return Ok(None)
 
 

@@ -10,6 +10,8 @@ use incan_std_primitives::collections::{
 use incan_std_primitives::errors::raise_index_error;
 use incan_std_primitives::iter::nonnegative_count;
 
+use crate::integer_helpers::int_length;
+
 /// Compare hashed membership without copying either set.
 pub fn equal_set<T: Eq + Hash>(left: &HashSet<T>, right: &HashSet<T>) -> bool {
     left == right
@@ -42,7 +44,7 @@ pub fn insert_set<T: Eq + Hash>(values: &mut HashSet<T>, value: T) {
 
 /// The set's size.
 pub fn length_set<T>(values: &HashSet<T>) -> i64 {
-    values.len() as i64
+    int_length(values.len())
 }
 
 /// Set membership through the legacy helper.
@@ -67,7 +69,7 @@ pub fn insert_dict<K: Eq + Hash, V>(values: &mut HashMap<K, V>, key: K, value: V
 
 /// The dictionary's size.
 pub fn length_dict<K, V>(values: &HashMap<K, V>) -> i64 {
-    values.len() as i64
+    int_length(values.len())
 }
 
 /// Key membership through the legacy helper.

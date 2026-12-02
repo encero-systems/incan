@@ -167,7 +167,10 @@ def term_value(term: str, terms: Terms) -> Truth:
 
 
 pub def shuffle_seed(requested: Option[int]) -> int:
-    """The requested seed, or one taken from the clock so each unseeded shuffle differs."""
+    """
+    The requested seed, or one taken from the clock so each unseeded shuffle differs; a clock set before the epoch
+    gives seed zero, which the run reports like any other seed.
+    """
     match requested:
         Some(seed) => return seed
         None => pass

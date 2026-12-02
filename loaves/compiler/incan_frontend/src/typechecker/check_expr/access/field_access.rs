@@ -1,6 +1,11 @@
 //! Field access on nominal, imported-module and Rust receivers, including properties.
 
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, CompileError, EnumInfo, Expr, GenericPartialTarget, IdentKind, ResolvedType,
+    RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker,
+    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors, rust_receiver_display,
+    substitute_resolved_type, surface_types, type_param_subst_map,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

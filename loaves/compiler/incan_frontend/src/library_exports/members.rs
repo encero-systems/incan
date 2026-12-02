@@ -1,6 +1,11 @@
 //! Checked fields, properties, methods and method defaults, and manifest-qualified defaults.
 
-use super::*;
+use super::{
+    CheckedField, CheckedMethod, CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature,
+    CheckedProperty, CheckedTypeBound, CheckedTypeParam, DefaultPathContext, Expr, FieldInfo, HashMap, MethodInfo,
+    PropertyInfo, SemanticSourceTargetKind, Spanned, SymbolOrigin, TypeChecker, Visibility, checked_param_default,
+    resolve_type,
+};
 
 /// Map checked field metadata into manifest order, preserving source declaration order when it is available.
 ///
@@ -126,8 +131,9 @@ pub(super) fn map_public_properties(
     entries
 }
 
-/// Rebase one inherited compiled default through the current provider's compiler-owned dependency bridge.
-pub fn qualify_checked_default_for_manifest(
+/// Rebase one inherited compiled default through the current provider's compiler-owned dependency bridge. Only the
+/// frontend's own manifest projection rebases defaults, so this stays inside the crate.
+pub(crate) fn qualify_checked_default_for_manifest(
     default: &CheckedParamDefault,
     provider: &str,
     type_params: &[String],

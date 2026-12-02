@@ -10,12 +10,13 @@ use incan_semantics_core::{IncanInputAccess, IncanType};
 
 use crate::async_::{boxed_future_constructor, evaluator_name};
 use crate::body_index::BodyIndex;
-use crate::call_arguments::call_parameter_type;
+use crate::call_arguments::{call_parameter_type, lends_list_slice};
 use crate::classes::{parameter_local_index, receiver_mode};
 use crate::closures::{packed_input, return_representation};
 use crate::frame::Builder;
 use crate::generators::{generator_type, is_generator_type};
 use crate::layout_types::native_source_type;
+use crate::slice_inputs::read_only_list_slot;
 use crate::type_parameters::{instantiate, instantiate_parameter, request_instance, substitute};
 
 /// A function item: its plan symbol, its `FunctionItem` carrier and its checked declaration name.
@@ -321,13 +322,17 @@ fn item_signature(
         }
         validate_item_receiver(body, index, parameter)?;
         let component = item_input(builder, &parameter.ty)?;
-        let input = packed_input(
+        let mut input = packed_input(
             component.clone(),
             parameter.kind,
             parameter.mutable,
             parameter.native_owned,
             parameter.input_access,
         )?;
+        // The item names the frame itself, which lends a read-only list as a slice.
+        if lends_list_slice(body, declared) {
+            input = read_only_list_slot(input);
+        }
         if body.is_generator() && parameter.input_access != IncanInputAccess::Inferred {
             return Err("unsupported Body IR explicit input access in a deferred producer".into());
         }

@@ -1,6 +1,6 @@
 //! The stable diagnostic catalog entries and their lookup.
 
-use super::*;
+use super::DiagnosticCatalogEntry;
 
 pub(super) const PARSER_SYNTAX: DiagnosticCatalogEntry = DiagnosticCatalogEntry {
     code: "INCAN-P0001",

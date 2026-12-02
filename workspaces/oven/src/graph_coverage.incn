@@ -3,10 +3,15 @@
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from std.primitives import decode_utf8
+from pub::incan_platform.path_components import has_unnamed_component
 from graph_queries import nested, text
 from unit_freshness import fingerprint
+from error_text import json_result
+from files import parse_json
+from json_fields import array_value
+from pub::incan_platform.error_text import io_result
 
 const REPORT_LIMIT: int = 1_048_576
 const REPORT_SCHEMA: str = "incan.coverage-report/1"
@@ -45,17 +50,17 @@ pub def coverage_facts(
 
 def read_report(path: Path, snapshot: str) -> Result[tuple[Dict[str, CoverageCounts], str], str]:
     """Read one regular file and validate the exact bytes used for its evidence digest."""
-    file = path.open("rb").map_err((error) => error.message())?
-    data = file.read_bytes(REPORT_LIMIT + 1).map_err((error) => error.message())?
+    file = io_result(path.open("rb"))?
+    data = io_result(file.read_bytes(REPORT_LIMIT + 1))?
     if len(data) > REPORT_LIMIT:
         return Err("coverage report exceeds the byte limit")
     valid, content = decode_utf8(data, false)
     if not valid:
         return Err("coverage report must be UTF-8")
-    document = parse(content).map_err((error) => error.message())?
+    document = parse_json(content)?
     if text(document, "schema") != REPORT_SCHEMA or text(document, "snapshot_id") != snapshot:
         return Err("coverage report schema or snapshot does not match")
-    rows = nested(document, "files").expect_array().map_err((error) => error.message())?
+    rows = array_value(nested(document, "files"))?
     measured = coverage_rows(rows)?
     return Ok((measured, f"sha256:{hexlify(sha256.digest(data))}"))
 
@@ -65,8 +70,7 @@ def coverage_rows(rows: list[JsonValue]) -> Result[Dict[str, CoverageCounts], st
     mut measured: Dict[str, CoverageCounts] = {}
     for row in rows:
         path = text(row, "path")
-        components = path.split("/")
-        invalid_component = "" in components or "." in components or ".." in components
+        invalid_component = has_unnamed_component(path)
         drive_qualified = (
             len(path) >= 2 and path[1:2] == ":" and path[0:1].lower() in "abcdefghijklmnopqrstuvwxyz"
         )
@@ -74,8 +78,8 @@ def coverage_rows(rows: list[JsonValue]) -> Result[Dict[str, CoverageCounts], st
             return Err("coverage path must be canonical and relative to the graph anchor")
         if path in measured:
             return Err("coverage report contains a duplicate file path")
-        covered = nested(row, "covered_lines").expect_int().map_err((error) => error.message())?
-        instrumented = nested(row, "instrumented_lines").expect_int().map_err((error) => error.message())?
+        covered = json_result(nested(row, "covered_lines").expect_int())?
+        instrumented = json_result(nested(row, "instrumented_lines").expect_int())?
         if covered < 0 or instrumented <= 0 or covered > instrumented:
             return Err("coverage line counts are outside their valid range")
         measured[path] = CoverageCounts(covered=covered, instrumented=instrumented)

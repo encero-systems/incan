@@ -51,8 +51,9 @@ pub(super) fn text_read(document: &Json) -> Option<Vec<u8>> {
         Err((kind, line, column)) => {
             output.push(1);
             super::hash::frame(&mut output, kind.as_bytes());
-            super::hash::unsigned(&mut output, line as u128);
-            super::hash::unsigned(&mut output, column as u128);
+            // Source lines and columns count from 1, so each is its own magnitude.
+            super::hash::unsigned(&mut output, u128::from(line.unsigned_abs()));
+            super::hash::unsigned(&mut output, u128::from(column.unsigned_abs()));
         }
     }
     Some(output)
@@ -130,7 +131,7 @@ impl Tokens {
 
     /// The token `distance` places from the cursor, clamped between the first token and the terminal end token.
     fn peek_at(&self, distance: isize) -> &Token {
-        let selected = (self.index as isize + distance).max(0) as usize;
+        let selected = self.index.saturating_add_signed(distance);
         &self.items[selected.min(self.items.len() - 1)]
     }
 
@@ -763,7 +764,11 @@ fn parse_value(storage: &Type, descriptions: &[Description], tokens: &mut Tokens
         Type::Scalar(kind) => parse_scalar(kind, tokens),
         Type::Decimal(precision, scale) => {
             let token = tokens.take();
-            let parsed = parse_decimal(token.text.clone(), *precision as u8, *scale as u8);
+            // An admitted decimal type has a precision of at most 38 and a scale of at most its precision.
+            let (Ok(digits), Ok(places)) = (u8::try_from(*precision), u8::try_from(*scale)) else {
+                return Err(fail("invalid_type", &token));
+            };
+            let parsed = parse_decimal(token.text.clone(), digits, places);
             match parsed.kind {
                 0 => Ok(Item::Decimal(parsed.coefficient.to_string(), *scale)),
                 1 => Err(fail("type_mismatch", &token)),
@@ -946,7 +951,11 @@ fn compare(left: &Item, right: &Item) -> i8 {
         },
         _ => order_key(left).cmp(&order_key(right)),
     };
-    ordering as i8
+    match ordering {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
 }
 
 /// Order nonnegative decimal spellings beyond `i128` by length, then digits.

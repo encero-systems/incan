@@ -2,7 +2,10 @@
 //! operator registry documents (`incan_lang::lang::operators`). The parser's ladder does not read the registry, so
 //! these tests are what keep the generated reference table from drifting away from what the parser does (#1786).
 
-use super::*;
+use super::{
+    BinaryOp, CompileError, Expr, OperatorId, Span, Spanned, Statement, SurfaceExprPayload, UnaryOp, parse_str,
+    require_function_decl,
+};
 use incan_lang::lang::operators::{self, Associativity};
 
 /// Which operand of a grouped expression holds the operator being checked.

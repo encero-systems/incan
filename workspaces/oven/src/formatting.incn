@@ -16,6 +16,8 @@ from toolchain import Toolchain, load_toolchain
 from unit import UnitDescription, describe
 from unit_rust import prepare_native
 from cli_help import render
+from error_text import intake_result
+from pub::incan_platform.error_text import io_result
 
 pub const USAGE: str = "incan fmt [--check] [--diff] [PATH...]"
 
@@ -168,7 +170,7 @@ def needs_vocabulary(unit: UnitDescription) -> Result[bool, str]:
     """Whether an active local dependency declares an entry whose registration supplies parser syntax."""
     if not Path(unit.project_root).joinpath("loaf.toml").is_file():
         return Ok(false)
-    graph = intake(Path(unit.project_root)).map_err((error) => error.message())?
+    graph = intake_result(intake(Path(unit.project_root)))?
     reached = [loaf.name for loaf in unit.loaves if not loaf.standard]
     for project in graph.projects:
         if project.intent.name in reached and project.intent.vocab_entry != None:
@@ -238,7 +240,10 @@ def show_changes(files: list[str], toolchain: Toolchain) -> Result[i32, str]:
 
 
 def displayed(file: str) -> str:
-    """A file as `--diff` names it: relative to the working directory when it is below it."""
+    """
+    A file as `--diff` names it: relative to the working directory when it is below it, and as given when the working
+    directory cannot be read.
+    """
     match Path.cwd():
         Ok(here) =>
             prefix = here.0 + "/"
@@ -263,7 +268,7 @@ def formatted_text(file: str, original: str, toolchain: Toolchain) -> Result[str
     directory = Path(str(temp_dir().display())).joinpath(f"incan-fmt-diff-{process_id()}")
     directory.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     copy = directory.joinpath(Path(file).name())
-    copy.write_bytes(RustString.from(original).into_bytes()).map_err((error) => error.message())?
+    io_result(copy.write_bytes(RustString.from(original).into_bytes()))?
     arguments = ["--fmt", write_unit(unit, crate_name(unit), typed=toolchain.unit_descriptor_crumb)?.0, copy.0]
     mut code: i32 = 0
     mut complaint = ""
@@ -279,7 +284,7 @@ def formatted_text(file: str, original: str, toolchain: Toolchain) -> Result[str
             if not output.status.success():
                 code = 1
             complaint = decode(output.stderr)?
-    formatted = copy.read_text("utf-8", "strict").map_err((error) => error.message())
+    formatted = io_result(copy.read_text("utf-8", "strict"))
     _ = directory.remove_tree()
     if code != 0:
         return Err(complaint.strip())

@@ -1,6 +1,10 @@
 //! Body checking of functions, declaration owners, callables and properties, settlement, and checked body reuse.
 
-use super::*;
+use super::{
+    AnchorFault, AnchoredDiagnostic, Arc, BodyCheckInput, BodyCheckScope, BodyDiagnosticOrder, BodyIrBaselineInputs,
+    CallableSource, CheckedBodyView, CompileError, DiagnosticPositions, DiagnosticValueFault, FunctionDecl,
+    LocalOwnerKind, Program, Span, Spanned, Statement, TypeChecker, YieldContext, records,
+};
 
 impl TypeChecker {
     /// Coordinate a completed function declaration and its independent statement producer. Defaults see generic
@@ -230,8 +234,10 @@ impl TypeChecker {
 impl TypeChecker {
     /// Close effects from local projections once, finalize each lexical owner, and join its final facts. Recorded
     /// traversal ordinals restore legacy mutation and dictionary diagnostic order independently of completion order.
-    /// `program` is the checked syntax; it binds stored diagnostics to this revision and is never checked again.
-    pub(in crate::typechecker) fn settle_body_checks(&mut self, program: &Program) {
+    /// `program` is the checked syntax; it binds stored diagnostics to this revision and is never checked again. A
+    /// diagnostic that cannot be stored or published stops the settlement with the compiler's own
+    /// [`DiagnosticValueFault`], which the caller reports as an internal compiler error.
+    pub(in crate::typechecker) fn settle_body_checks(&mut self, program: &Program) -> Result<(), DiagnosticValueFault> {
         let mut positions = DiagnosticPositions::new(program, self.symbols.declaration_origin());
         // ---- Final callee effects ----
         let locals = std::mem::take(&mut self.body_checks);
@@ -285,21 +291,21 @@ impl TypeChecker {
         // ---- Completed body publication ----
         for local in locals {
             let order = local.order();
-            let checked = local.finalize(self, &effects, &mut positions);
+            let checked = local.finalize(self, &effects, &mut positions)?;
             append_ordered_decisions(
                 &mut mutation,
                 &checked.mutation,
                 (checked.local.order.mutation, order.mutation),
                 &mut positions,
-            );
+            )?;
             append_ordered_decisions(
                 &mut dictionary,
                 &checked.dictionary,
                 (checked.local.order.dictionary, order.dictionary),
                 &mut positions,
-            );
+            )?;
             for value in &checked.open {
-                self.body_open_diagnostics.push(positions.publish(value));
+                self.body_open_diagnostics.push(positions.publish(value)?);
             }
             // Local diagnostics already occupy their original traversal positions.
             let mut published = checked.local.as_ref().clone();
@@ -346,6 +352,7 @@ impl TypeChecker {
         self.check_work.stored_diagnostics += counts.stored;
         self.check_work.node_relative_anchors += counts.within;
         self.check_work.detached_anchors += counts.detached;
+        Ok(())
     }
 }
 
@@ -424,18 +431,20 @@ impl TypeChecker {
 
 /// Rebind a body's stored decision ordinals from their recorded start to this invocation's start, and bind each
 /// stored value to the current revision. Construction guarantees that each stored ordinal is at least its recorded
-/// start; source coordinates and producer completion order are irrelevant.
+/// start; source coordinates and producer completion order are irrelevant. A value that does not bind returns its
+/// [`DiagnosticValueFault`] and leaves `target` unchanged.
 pub(super) fn append_ordered_decisions(
     target: &mut Vec<(usize, CompileError)>,
     source: &[(usize, AnchoredDiagnostic)],
     (old, current): (usize, usize),
     positions: &mut DiagnosticPositions<'_>,
-) {
-    target.extend(
-        source
-            .iter()
-            .map(|(order, value)| (current + (order - old), positions.publish(value))),
-    );
+) -> Result<(), DiagnosticValueFault> {
+    let published = source
+        .iter()
+        .map(|(order, value)| Ok((current + (order - old), positions.publish(value)?)))
+        .collect::<Result<Vec<_>, DiagnosticValueFault>>()?;
+    target.extend(published);
+    Ok(())
 }
 
 impl TypeChecker {

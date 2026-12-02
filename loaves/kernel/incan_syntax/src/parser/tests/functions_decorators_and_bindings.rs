@@ -1,7 +1,11 @@
 //! Function declarations and parameter lists, decorator paths, arguments and namespaces, `const` / `static` /
 //! `__derives__` bindings, alias and partial declarations, and RFC 104 capability declarations.
 
-use super::*;
+use super::{
+    CompileError, Declaration, DecoratorArg, Expr, Literal, ParseCase, RefusalCase, Span, Statement, Type, Visibility,
+    parse_str, parse_str_err, require_class_decl, require_function_decl, require_model_decl, require_newtype_decl,
+    require_trait_decl, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 /// The full RFC 104 shape: docstring, description, a typed scope block, and checked `requires` references.
 #[test]
@@ -45,7 +49,7 @@ fn parses_a_capability_declaration_without_scope_or_requires() -> Result<(), Box
 #[test]
 fn an_unknown_capability_clause_is_a_syntax_error() -> Result<(), Box<dyn std::error::Error>> {
     let source = "capability ping:\n    describe = \"typo\"\n";
-    let errors = parse_str_err(source, "an unknown clause must not parse");
+    let errors = parse_str_err(source, "an unknown clause must not parse").map_err(|errors| format!("{errors:?}"))?;
     assert!(
         errors
             .iter()
@@ -240,7 +244,7 @@ def col(name: str) -> ColumnExpr:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let dec = &func.decorators[0].node;
             assert_eq!(dec.path.segments, vec!["registered"]);
@@ -262,7 +266,7 @@ def foo() -> None:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(f) => f,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             assert_eq!(func.decorators.len(), 1);
             let dec = &func.decorators[0].node;
@@ -284,7 +288,7 @@ def add(a: int, b: int) -> int:
                     assert_eq!(f.name, "add");
                     assert_eq!(f.params.len(), 2);
                 }
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             }
             Ok(())
         },
@@ -305,7 +309,7 @@ def identity(
                     assert_eq!(f.params.len(), 1);
                     assert_eq!(f.params[0].node.name, "value");
                 }
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             }
             Ok(())
         },
@@ -321,7 +325,7 @@ const ANSWER: int = 42
                 Declaration::Const(c) => {
                     assert_eq!(c.name, "ANSWER");
                 }
-                _ => panic!("Expected const"),
+                _ => return Err(test_failure("Expected const")),
             }
             Ok(())
         },
@@ -334,12 +338,12 @@ __derives__ = [Serialize, Deserialize]
         check: |_source, program| {
             assert_eq!(program.declarations.len(), 1);
             let Declaration::Const(c) = &program.declarations[0].node else {
-                panic!("Expected __derives__ metadata as const declaration");
+                return Err(test_failure("Expected __derives__ metadata as const declaration"));
             };
             assert_eq!(c.name, "__derives__");
             assert!(c.ty.is_none());
             let Expr::List(entries) = &c.value.node else {
-                panic!("Expected __derives__ value to parse as list literal");
+                return Err(test_failure("Expected __derives__ value to parse as list literal"));
             };
             assert_eq!(entries.len(), 2);
             Ok(())
@@ -357,7 +361,7 @@ pub static counter: int = 0
                     assert_eq!(static_decl.name, "counter");
                     assert_eq!(static_decl.visibility, Visibility::Public);
                 }
-                _ => panic!("Expected static"),
+                _ => return Err(test_failure("Expected static")),
             }
             Ok(())
         },
@@ -373,14 +377,20 @@ pub average = alias avg
 "#,
         check: |_source, program| {
             let Declaration::Alias(mean) = &program.declarations[1].node else {
-                panic!("expected bare alias, got {:?}", program.declarations[1].node);
+                return Err(test_failure(format!(
+                    "expected bare alias, got {:?}",
+                    program.declarations[1].node
+                )));
             };
             assert_eq!(mean.name, "mean");
             assert_eq!(mean.target.segments, vec!["avg"]);
             assert!(!mean.explicit_marker);
 
             let Declaration::Alias(average) = &program.declarations[2].node else {
-                panic!("expected explicit public alias, got {:?}", program.declarations[2].node);
+                return Err(test_failure(format!(
+                    "expected explicit public alias, got {:?}",
+                    program.declarations[2].node
+                )));
             };
             assert_eq!(average.name, "average");
             assert_eq!(average.target.segments, vec!["avg"]);
@@ -426,7 +436,10 @@ pub JsonRoute = partial web::route(method="GET", content_type="json")
 "#,
         check: |_source, program| {
             let Declaration::Partial(bronze) = &program.declarations[0].node else {
-                panic!("expected partial declaration, got {:?}", program.declarations[0].node);
+                return Err(test_failure(format!(
+                    "expected partial declaration, got {:?}",
+                    program.declarations[0].node
+                )));
             };
             assert_eq!(bronze.name, "BronzeReader");
             assert_eq!(bronze.target.segments, vec!["readers", "TableReader"]);
@@ -437,10 +450,10 @@ pub JsonRoute = partial web::route(method="GET", content_type="json")
             );
 
             let Declaration::Partial(route) = &program.declarations[1].node else {
-                panic!(
+                return Err(test_failure(format!(
                     "expected public partial declaration, got {:?}",
                     program.declarations[1].node
-                );
+                )));
             };
             assert_eq!(route.visibility, Visibility::Public);
             assert_eq!(route.name, "JsonRoute");
@@ -504,10 +517,13 @@ def reader_for(layer: str) -> Reader:
         check: |_source, program| {
             let func = require_function_decl(&program.declarations[0])?;
             let Statement::Return(Some(expr)) = &func.body[0].node else {
-                panic!("expected return partial expression");
+                return Err(test_failure("expected return partial expression"));
             };
             let Expr::Partial(partial) = &expr.node else {
-                panic!("expected partial expression, got {:?}", expr.node);
+                return Err(test_failure(format!(
+                    "expected partial expression, got {:?}",
+                    expr.node
+                )));
             };
             assert_eq!(partial.args.len(), 2);
             assert_eq!(partial.args[0].name, "layer");

@@ -1,6 +1,12 @@
 //! The rustc driver callbacks that declare planned items and verify the compilation.
 
-use super::*;
+use super::{
+    Arc, Callbacks, FAILURE, FileName, Input, Plan, PlanError, SYNTHETIC_SOURCE_NAME, Sources, TyCtxt,
+    add_source_backed_declarations, ast, callees, completed_codegen, declarations, has_opaque_return_abi,
+    install_active_plan, instantiate_generic_externals, interface, mir_built, native_alias_type, native_bridge_items,
+    native_function_signature, native_roots, native_static_items, native_type_or_refuse, refuse, replace_active_plan,
+    verify_library_argument_profiles, verify_library_enum, verify_library_layouts, verify_planned_clone_bounds,
+};
 
 impl Callbacks {
     /// Replace the session's plan with one refined against native metadata; MIR building reads the replacement.

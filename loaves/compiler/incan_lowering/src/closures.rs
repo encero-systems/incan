@@ -16,6 +16,7 @@ use crate::layout_types::{
 use crate::lists::{is_exclusive_borrow, is_list, parameter_storage_type};
 use crate::native_type_identity::constructor_index;
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::plan_index;
 use crate::types::primitive_type;
 
 /// The native signature: checked input order and loans, then the owned return contract.
@@ -175,7 +176,7 @@ pub fn function_pointer_storage(body: &Body) -> Vec<i64> {
                 locals.push(0);
             }
             for local in &representation.function_pointer_locals {
-                locals.push(local.index() as i64 + 1);
+                locals.push(i64::from(local.0) + 1);
             }
         }
         None => locals.push(0),
@@ -185,10 +186,10 @@ pub fn function_pointer_storage(body: &Body) -> Vec<i64> {
             match &body.callable_representation {
                 Some(representation) => {
                     if !representation.closure_holding_locals.contains(&parameter.local) {
-                        locals.push(parameter.local.index() as i64 + 1);
+                        locals.push(i64::from(parameter.local.0) + 1);
                     }
                 }
-                None => locals.push(parameter.local.index() as i64 + 1),
+                None => locals.push(i64::from(parameter.local.0) + 1),
             }
         }
     }
@@ -352,13 +353,14 @@ pub fn closure_capture_type(ty: &PlanType, consumes_environment: bool) -> bool {
     }
 }
 
-/// Select a shared reference to borrowed text, a collection, a model, an enum, a tuple or a scalar.
+/// Select a shared reference to borrowed text, a collection, a lent slice, a model, an enum, a tuple or a scalar.
 pub fn reference_capture(ty: &PlanType) -> bool {
     matches!(
         ty,
         PlanType::StringRef
             | PlanType::StrRef
             | PlanType::ListRef(..)
+            | PlanType::SliceRef(_)
             | PlanType::SetRef(_)
             | PlanType::DictRef(..)
             | PlanType::ModelRef(..)
@@ -421,7 +423,7 @@ pub fn closure_constructor(
     lending: bool,
 ) -> Function {
     let signature = signature.to_vec();
-    let count = captures.len() as i64;
+    let count = plan_index(captures.len());
     let mut object_type = PlanType::Closure(signature.clone());
     let mut body_call = CalleeKind::ClosureBody(lifted.to_owned(), count);
     if native_send || native_sync {
@@ -453,7 +455,7 @@ pub fn closure_constructor(
             span: span.clone(),
         });
         // Owned captures move into the environment; Copy scalars are copied.
-        let place = plan_place(index as i64 + 1, span);
+        let place = plan_place(plan_index(index) + 1, span);
         let kind = if consumes_environment || owned_capture(capture) || exclusive_capture(capture) {
             OperandKind::Move(place)
         } else {
@@ -582,7 +584,7 @@ pub fn pointer_forwarder(name: &str, signature: &[PlanType], span: &SourceSpan) 
             ty: ty.clone(),
             span: span.clone(),
         });
-        operands.push(forwarded_input(ty, index as i64 + 2, span));
+        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
     }
     let pointer_value = Operand {
         kind: OperandKind::Copy(plan_place(1, span)),
@@ -656,10 +658,10 @@ pub fn borrowed_callable_forwarder(
             ty: ty.clone(),
             span: span.clone(),
         });
-        operands.push(forwarded_input(ty, index as i64 + 2, span));
+        operands.push(forwarded_input(ty, plan_index(index) + 2, span));
     }
     let inputs = closure_arguments(signature)?;
-    let packed = locals.len() as i64;
+    let packed = plan_index(locals.len());
     locals.push(Local {
         ty: PlanType::CallableArguments(inputs),
         span: span.clone(),

@@ -1,14 +1,18 @@
 //! Internal canonical-checker test sink. The Incan contract owns schemas, validation, framing and semantic digests;
 //! these bootstrap adapters expose existing checked values and current native position bindings as field primitives.
 
-use crate::body_ir::SettledCallRead;
+use crate::body_ir::{SettledCallError, SettledCallRead};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
+mod owner_records;
+
 pub use crate::typechecker::canonical_nodes::NodeBindingError as RecordAdapterFault;
+pub use owner_records::CheckedRecordError;
+use owner_records::checked_callable_record_outputs;
 
 /// Exact canonical checker profile carried by graph body values and any cache capable of supplying their owners.
 pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/21";
@@ -46,7 +50,7 @@ impl GraphNamespaceInterface for crate::typechecker::CheckedNamespaceInterface {
     }
 
     fn installable(&self) -> Result<Arc<crate::typechecker::ModuleDependencyInterface>, String> {
-        self.installable()
+        self.installable().map_err(String::from)
     }
 
     fn lowering_member_owners(&self) -> Result<BTreeMap<incan_semantics_core::CanonicalSymbolId, String>, String> {
@@ -106,8 +110,13 @@ pub trait GraphBodyRecordSource: std::fmt::Debug + Send + Sync {
     /// Read and authenticate the page for one exact stable owner identity, returning absence without scanning peers.
     fn read(&self, identity: &str) -> Result<Option<GraphBodyRecord>, RecordAdapterFault>;
 
-    /// Ask the graph owner for the checked peers of an admitted namespace reopened by a settled call change.
-    fn reopen_namespace_peers(&self, _source: &str, _changed: &BTreeSet<String>) -> Result<(), String> {
+    /// Ask the graph owner for the checked peers of an admitted namespace reopened by a settled call change. The
+    /// failure is the graph owner's own error.
+    fn reopen_namespace_peers(
+        &self,
+        _source: &str,
+        _changed: &BTreeSet<String>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         Ok(())
     }
 
@@ -501,13 +510,15 @@ impl GraphBodyRecords {
     }
 
     /// Return only the call contracts of a namespace actually restored by this attempt.
-    pub fn settled_call_reads(&self, source: &str) -> Result<Vec<SettledCallRead>, String> {
+    pub fn settled_call_reads(&self, source: &str) -> Result<Vec<SettledCallRead>, SettledCallError> {
         self.call_reads
             .lock()
-            .map_err(|_| "settled call witness lock poisoned".to_owned())?
+            .map_err(|_| SettledCallError::WitnessLockPoisoned)?
             .get(source)
             .map(|reads| reads.to_vec())
-            .ok_or_else(|| format!("restored namespace has no settled call witness: {source}"))
+            .ok_or_else(|| SettledCallError::MissingWitness {
+                namespace: source.to_owned(),
+            })
     }
 
     /// Register complete output so the next activation can authenticate the selected value and its scope suppliers.
@@ -546,11 +557,11 @@ impl GraphBodyRecords {
 
     /// Per-owner admissions inside a module that was rebuilt. The complete checked namespace did not supply these
     /// bodies.
-    pub fn selected_call_reads(&self, source: &str) -> Result<Vec<SettledCallRead>, String> {
+    pub fn selected_call_reads(&self, source: &str) -> Result<Vec<SettledCallRead>, SettledCallError> {
         let selected = self
             .selected_calls
             .lock()
-            .map_err(|_| "settled call reader lock poisoned".to_owned())?;
+            .map_err(|_| SettledCallError::ReaderLockPoisoned)?;
         let Some(owners) = selected.get(source) else {
             return Ok(Vec::new());
         };
@@ -580,7 +591,7 @@ impl GraphBodyRecords {
     }
 
     /// Reopen exactly these readers' executable bodies. Their checked local and final products remain admissible.
-    pub fn reopen_callers(&mut self, changes: BTreeMap<String, BTreeSet<String>>) -> Result<(), String> {
+    pub fn reopen_callers(&mut self, changes: BTreeMap<String, BTreeSet<String>>) -> Result<(), SettledCallError> {
         let mut added = false;
         for (source, owners) in changes {
             let current = self.changed_callers.entry(source.clone()).or_default();
@@ -591,21 +602,23 @@ impl GraphBodyRecords {
                 let admitted = self
                     .call_reads
                     .lock()
-                    .map_err(|_| "settled call witness lock poisoned".to_owned())?
+                    .map_err(|_| SettledCallError::WitnessLockPoisoned)?
                     .contains_key(&source);
                 if let Some(records) = &self.source
                     && admitted
                 {
-                    records.reopen_namespace_peers(&source, current)?;
+                    records
+                        .reopen_namespace_peers(&source, current)
+                        .map_err(SettledCallError::Reopen)?;
                 }
             }
         }
         if !added {
-            return Err("settled call ABI frontier made no progress".into());
+            return Err(SettledCallError::NoProgress);
         }
         self.selected_calls
             .lock()
-            .map_err(|_| "settled call reader lock poisoned".to_owned())?
+            .map_err(|_| SettledCallError::ReaderLockPoisoned)?
             .clear();
         Ok(())
     }
@@ -816,7 +829,7 @@ pub fn checked_owner_record_outputs(
     program: &crate::ast::Program,
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     checked_record_outputs(program, checker, module_path, None)
 }
 
@@ -826,7 +839,7 @@ pub fn checked_record_outputs(
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
     name: Option<&str>,
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     let owners = program.declarations.iter().filter_map(|declaration| {
         let crate::ast::Declaration::Function(function) = &declaration.node else {
             return None;
@@ -846,7 +859,7 @@ pub fn checked_graph_record_outputs(
     program: &crate::ast::Program,
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     checked_graph_callable_outputs(program, checker, module_path, false)
 }
 
@@ -855,7 +868,7 @@ pub fn checked_library_graph_record_outputs(
     program: &crate::ast::Program,
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     checked_graph_callable_outputs(program, checker, module_path, true)
 }
 
@@ -865,7 +878,7 @@ fn checked_graph_callable_outputs(
     checker: &crate::typechecker::TypeChecker,
     module_path: &[String],
     require_complete_census: bool,
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
+) -> Result<Vec<CheckedOwnerRecordOutput>, CheckedRecordError> {
     let mut owners = Vec::new();
     for declaration in &program.declarations {
         if let crate::ast::Declaration::Function(function) = &declaration.node {
@@ -880,200 +893,6 @@ fn checked_graph_callable_outputs(
         }
     }
     checked_callable_record_outputs(program, checker, module_path, owners)
-}
-
-/// Project each selected owner into checked graph records or a reason its records are unavailable.
-fn checked_callable_record_outputs<'a>(
-    program: &crate::ast::Program,
-    checker: &crate::typechecker::TypeChecker,
-    module_path: &[String],
-    owners: impl IntoIterator<Item = (&'a str, crate::ast::Span, bool)>,
-) -> Result<Vec<CheckedOwnerRecordOutput>, String> {
-    let facts = checker.type_info().semantic_fact_store(module_path);
-    let dependencies = incan_semantics_core::dependencies::CheckedDependencyGraph::from_fact_stores([&facts]);
-    let stable_contexts = stable_dependency_contexts(&facts);
-    let mut identities_by_name = BTreeMap::<_, BTreeSet<_>>::new();
-    for fact in facts.facts_by_kind(incan_semantics_core::SemanticFactKind::DeclarationIdentity) {
-        if let incan_semantics_core::SemanticFactValue::CanonicalIdentity(identity) = &fact.value {
-            identities_by_name
-                .entry(identity.declaration_name.as_str())
-                .or_default()
-                .insert(identity);
-        }
-    }
-    owners
-        .into_iter()
-        .map(|(name, span, method)| {
-            let Some(binding) = checker.declaration_view().callable(span) else {
-                checker.record_body_check_outcome(span, "fallback");
-                return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                    name: name.to_owned(),
-                    identity: None,
-                    reason: "checked owner has no function binding".into(),
-                    artifact_refusals: Vec::new(),
-                }));
-            };
-            let canonical = match binding.identity.as_ref() {
-                Some(identity) => identity,
-                None => {
-                    checker.record_body_check_outcome(span, "fallback");
-                    return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                        name: name.to_owned(),
-                        identity: None,
-                        reason: "checked owner has no canonical declaration identity".into(),
-                        artifact_refusals: Vec::new(),
-                    }));
-                }
-            };
-            let stable = if method {
-                crate::typechecker::canonical_nodes::SemanticNodeBindings::declaration(checker, program, span)
-                    .ok()
-                    .map(|nodes| nodes.owner().clone())
-            } else {
-                checker
-                    .type_info()
-                    .declarations
-                    .source_identities
-                    .get(canonical)
-                    .cloned()
-            };
-            let identity = match stable {
-                Some(identity) => identity.render_compact(),
-                None => {
-                    checker.record_body_check_outcome(span, "fallback");
-                    return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                        name: name.to_owned(),
-                        identity: None,
-                        reason: "checked owner has no stable declaration identity".into(),
-                        artifact_refusals: Vec::new(),
-                    }));
-                }
-            };
-            let semantic_owner = identities_by_name
-                .get(canonical.declaration_name.as_str())
-                .and_then(|candidates| {
-                    if method {
-                        candidates.get(&canonical).copied()
-                    } else if candidates.len() == 1 {
-                        candidates.iter().next().copied()
-                    } else {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|candidate| candidate.declaration_span == canonical.declaration_span)
-                    }
-                });
-            if method && semantic_owner.is_none() {
-                checker.record_body_check_outcome(span, "fallback");
-                return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                    name: name.to_owned(),
-                    identity: Some(identity),
-                    reason: "method has no exact checked dependency owner".into(),
-                    artifact_refusals: Vec::new(),
-                }));
-            }
-            let mut dependency_reads = Vec::new();
-            for dependency in semantic_owner
-                .into_iter()
-                .flat_map(|owner| dependencies.direct_dependencies_from([owner.clone()]))
-            {
-                if &dependency.target == canonical || !projectable_source_dependency(&dependency.target) {
-                    continue;
-                }
-                let (package, module_path) = match &dependency.target.origin {
-                    incan_semantics_core::SymbolOrigin::Package { library, module_path } => {
-                        (Some(library.clone()), module_path)
-                    }
-                    incan_semantics_core::SymbolOrigin::Module(module_path) => (None, module_path),
-                    _ => continue,
-                };
-                let Some(stable) = checker.stable_dependency_identity_with_context(
-                    &dependency.target,
-                    stable_contexts.get(&dependency.target),
-                ) else {
-                    if method
-                        || (dependency.target.kind == incan_semantics_core::SemanticSourceTargetKind::Function
-                            && package.is_some())
-                    {
-                        let owner_kind = if method { "method" } else { "checked" };
-                        checker.record_body_check_outcome(span, "fallback");
-                        return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                            name: name.to_owned(),
-                            identity: Some(identity),
-                            reason: format!(
-                                "{owner_kind} dependency has no stable declaration identity: {}",
-                                dependency.target.render_compact()
-                            ),
-                            artifact_refusals: Vec::new(),
-                        }));
-                    }
-                    continue;
-                };
-                dependency_reads.push(CheckedOwnerDependencyRead {
-                    package,
-                    module_path: module_path.clone(),
-                    declaration_name: dependency.target.declaration_name.clone(),
-                    declaration_identity: stable.render_compact(),
-                    reference_subject: dependency.subject.to_string(),
-                });
-            }
-            dependency_reads.sort();
-            dependency_reads.dedup();
-            let refusal = missing_record_reason(checker, span);
-            if let Some(reason) = refusal {
-                checker.record_body_check_outcome(span, "fallback");
-                return Ok(CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
-                    name: name.to_owned(),
-                    identity: Some(identity),
-                    reason,
-                    artifact_refusals: checker
-                        .body_artifact_refusals(span)
-                        .into_iter()
-                        .map(str::to_owned)
-                        .collect(),
-                }));
-            }
-            let Some(declaration_record) = checker.available_declaration_record(span).cloned() else {
-                return Err("declaration record disappeared after eligibility selection".into());
-            };
-            let Some(local_record) = checker.available_local_record(span).cloned() else {
-                return Err("local record disappeared after eligibility selection".into());
-            };
-            let Some(final_record) = checker.available_final_record(span).cloned() else {
-                return Err("final record disappeared after eligibility selection".into());
-            };
-            if checker.restored_body_record(span) {
-                checker.record_body_check_outcome(span, "restored");
-            } else {
-                checker.record_body_check_outcome(span, "fresh");
-            }
-            Ok(CheckedOwnerRecordOutput::Value(CheckedOwnerRecordFields {
-                name: name.to_owned(),
-                span,
-                identity,
-                declaration: declaration_record,
-                local: local_record,
-                final_value: final_record,
-                dependency_reads,
-                method_lookups: checker.checked_method_lookups(span),
-            }))
-        })
-        .collect()
-}
-
-/// Only declarations with independent source projections cross a checked owner's publication boundary.
-fn projectable_source_dependency(dependency: &incan_semantics_core::CanonicalSymbolId) -> bool {
-    !matches!(
-        dependency.kind,
-        incan_semantics_core::SemanticSourceTargetKind::Local
-            | incan_semantics_core::SemanticSourceTargetKind::Parameter
-            | incan_semantics_core::SemanticSourceTargetKind::Receiver
-            | incan_semantics_core::SemanticSourceTargetKind::GenericBinder
-            | incan_semantics_core::SemanticSourceTargetKind::Module
-            | incan_semantics_core::SemanticSourceTargetKind::RustItem
-            | incan_semantics_core::SemanticSourceTargetKind::Builtin
-            | incan_semantics_core::SemanticSourceTargetKind::Other(_)
-    )
 }
 
 impl crate::typechecker::TypeChecker {

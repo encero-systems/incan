@@ -1,7 +1,7 @@
 //! Helpers that more than one formatter test module uses: parsing a source string to a `Program` and the
 //! format-then-lex-and-parse round trip. A helper only one module needs stays private in that module.
 
-use super::*;
+use super::{FormatConfig, FormatError, Program, format_source, format_source_with_config, lexer, parser};
 
 pub(super) fn program_from_source(source: &str) -> Result<Program, FormatError> {
     let tokens = lexer::lex(source).map_err(|errs| {

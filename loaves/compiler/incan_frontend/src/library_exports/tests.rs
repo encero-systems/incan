@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    CallableParam, CanonicalSymbolId, CheckedAliasExport, CheckedConstExport, CheckedExportIdentity, CheckedExportKind,
+    CheckedFunctionExport, CheckedNamedExport, CheckedPresetValue, DefaultPathContext, Expr, FunctionInfo, HashMap,
+    LibraryExportBindingRegistry, ResolvedType, SemanticSourceTargetKind, SymbolKind, TraitBound, TypeChecker,
+    checked_preset_value, checked_projected_function_export, checked_trait_bound, is_exported_method_name,
+};
 use crate::ast::{Span, Spanned};
 
 /// Exported free-function bounds retain their resolved Rust identity after the provider's alias leaves scope.

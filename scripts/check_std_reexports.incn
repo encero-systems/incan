@@ -16,6 +16,9 @@ from rust::std::process import exit
 from std.fs import Path
 from check_support import read, repository_root, source_lines, write_stderr
 
+# Where the root sits in the command line `--root ROOT`, after the program.
+const ROOT_ARGUMENT: int = 2
+
 
 pub model Reexport:
     """One `pub from std.MODULE import` or `pub from crate.MODULE import` statement and each name it binds."""
@@ -47,7 +50,7 @@ def options() -> Result[Path, str]:
     """`--root ROOT`, or the repository this script belongs to."""
     arguments = [argument for argument in args()]
     if len(arguments) == 3 and arguments[1] == "--root":
-        return Ok(Path(arguments[2]))
+        return Ok(Path(arguments[ROOT_ARGUMENT]))
     if len(arguments) != 1:
         return Err("usage: check_std_reexports.incn [--root ROOT]")
     return repository_root()

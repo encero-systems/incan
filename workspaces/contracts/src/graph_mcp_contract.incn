@@ -6,9 +6,22 @@ from rust::std::string import String as RustString
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from files import items, make_directory, parse_json, read, remove, required_text, string_of, write, optional_text as text
+from files import (
+    items,
+    make_directory,
+    parse_json,
+    read,
+    remove,
+    required_text,
+    string_of,
+    write,
+    optional_text as text,
+    io_result,
+    json_result,
+    json_text,
+)
 
 const MCP_VERSION: str = "2026-07-28"
 
@@ -54,11 +67,11 @@ pub def check_mcp(
     ]
     # A valid resource read must still be served after the malformed line.
     final_request = request(10, "resources/read", JsonValue.object({"uri": JsonValue.string("incan://graph/summary")}))
-    lines = [item.to_json().map_err((error) => error.message())? for item in messages]
-    tail = ["{", final_request.to_json().map_err((error) => error.message())?]
+    lines = [json_text(item)? for item in messages]
+    tail = ["{", json_text(final_request)?]
     protocol = project.joinpath(".mcp-requests")
     data = "\n".join(lines + tail) + "\n"
-    protocol.write_text(data, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(protocol, data)?
     observations = project.joinpath(".mcp-preparation")
     make_directory(observations)?
     stdout = mcp_output(incan, project, protocol, bakery, observations.0)?
@@ -69,16 +82,16 @@ pub def check_mcp(
     for line in stdout.split("\n"):
         if line == "":
             continue
-        reply = parse(line).map_err((error) => error.message())?
-        identifier = reply.require("id").map_err((error) => error.message())?
+        reply = parse_json(line)?
+        identifier = json_result(reply.require("id"))?
         if identifier.is_null():
-            failure = reply.require("error").map_err((error) => error.message())?
-            code = failure.require("code").map_err((error) => error.message())?
-            if code.expect_int().map_err((error) => error.message())? != -32700:
+            failure = json_result(reply.require("error"))?
+            code = json_result(failure.require("code"))?
+            if json_result(code.expect_int())? != -32700:
                 return Err("MCP did not return the parse error for malformed JSON")
             parse_errors += 1
             continue
-        replies[identifier.expect_int().map_err((error) => error.message())?] = reply
+        replies[json_result(identifier.expect_int())?] = reply
     # 3. Graph facts, resources and refusals match their public contracts.
     if len(replies) != 12 or parse_errors != 1:
         return Err("MCP dropped requests, replied to a notification, or contaminated stdout")
@@ -95,17 +108,17 @@ pub def check_mcp(
     ):
         return Err("MCP graph tools differ from the public graph facts")
     for identifier, code in [(6, -32601), (7, -32602)]:
-        error = replies[identifier].require("error").map_err((error) => error.message())?
-        value = error.require("code").map_err((error) => error.message())?
-        if value.expect_int().map_err((error) => error.message())? != code:
+        error = json_result(replies[identifier].require("error"))?
+        value = json_result(error.require("code"))?
+        if json_result(value.expect_int())? != code:
             return Err("MCP used the wrong protocol error code")
-    refused = result(replies[8])?.require("isError").map_err((error) => error.message())?
-    if not refused.expect_bool().map_err((error) => error.message())?:
+    refused = json_result(result(replies[8])?.require("isError"))?
+    if not json_result(refused.expect_bool())?:
         return Err("MCP accepted an invalid context budget")
     if content(replies[8])? != "budget must be an integer":
         return Err("MCP changed the invalid context budget explanation")
-    resources = result(replies[9])?.to_json().map_err((error) => error.message())?
-    summary = result(replies[10])?.to_json().map_err((error) => error.message())?
+    resources = json_text(result(replies[9])?)?
+    summary = json_text(result(replies[10])?)?
     if "incan://graph/snapshot" not in resources or "snapshot_id" not in summary:
         return Err("MCP orientation resources are missing current snapshot facts")
     check_preparations(observations)?
@@ -121,7 +134,7 @@ pub def check_mcp(
 def check_discovery(reply: JsonValue) -> Result[None, str]:
     """Require the ordinary server to advertise its only stateless revision before any other request."""
     if let Some(protocol_error) = reply.get("error"):
-        detail = protocol_error.to_json().map_err((error) => error.message())?
+        detail = json_text(protocol_error)?
         return Err(f"MCP pre-initialization server/discover failed: {detail}")
     if supported_versions(result(reply)?)? != [MCP_VERSION]:
         return Err(f"MCP server/discover must advertise only protocol revision {MCP_VERSION}")
@@ -132,11 +145,11 @@ def check_initialize_refusal(reply: JsonValue) -> Result[None, str]:
     """Require the exact protocol error and its supported versions even when initialize names the current revision."""
     if reply.get("result") is not None:
         return Err("MCP unexpectedly initialized a session")
-    error = reply.require("error").map_err((error) => error.message())?
-    code = error.require("code").map_err((error) => error.message())?
-    if code.expect_int().map_err((error) => error.message())? != -32022:
+    error = json_result(reply.require("error"))?
+    code = json_result(error.require("code"))?
+    if json_result(code.expect_int())? != -32022:
         return Err("MCP initialize did not use the unsupported protocol version error")
-    data = error.require("data").map_err((error) => error.message())?
+    data = json_result(error.require("data"))?
     if supported_versions(data)? != [MCP_VERSION]:
         return Err(f"MCP initialize refusal must name only protocol revision {MCP_VERSION}")
     return Ok(None)
@@ -144,43 +157,39 @@ def check_initialize_refusal(reply: JsonValue) -> Result[None, str]:
 
 def supported_versions(payload: JsonValue) -> Result[list[str], str]:
     """Decode the same supported-revision list from discovery and the initialize refusal."""
-    versions = items(payload.require("supportedVersions").map_err((error) => error.message())?)?
+    versions = items(json_result(payload.require("supportedVersions"))?)?
     return Ok([string_of(version)? for version in versions])
 
 
 def check_graph_task_schema(reply: JsonValue) -> Result[None, str]:
     """Verify the first catalog tool's closed, typed context arguments and annotations."""
-    tools = items(result(reply)?.require("tools").map_err((error) => error.message())?)?
+    tools = items(json_result(result(reply)?.require("tools"))?)?
     if len(tools) == 0 or text(tools[0], "name") != "context_for_task":
         return Err("MCP did not publish its context tool schema")
     first = tools[0]
-    schema = first.require("inputSchema").map_err((error) => error.message())?
-    additional = schema.require("additionalProperties").map_err((error) => error.message())?
-    if text(schema, "type") != "object" or additional.expect_bool().map_err((error) => error.message())?:
+    schema = json_result(first.require("inputSchema"))?
+    additional = json_result(schema.require("additionalProperties"))?
+    if text(schema, "type") != "object" or json_result(additional.expect_bool())?:
         return Err("MCP context tool arguments must form a closed object")
-    required = items(schema.require("required").map_err((error) => error.message())?)?
+    required = items(json_result(schema.require("required"))?)?
     if sorted([string_of(name)? for name in required]) != ["budget", "task"]:
         return Err("MCP context tool must require exactly task and budget")
-    properties = schema.require("properties").map_err((error) => error.message())?.expect_object().map_err(
-        (error) => error.message(),
-    )?
+    properties = json_result(json_result(schema.require("properties"))?.expect_object())?
     if len(properties) != 2 or "task" not in properties or "budget" not in properties:
         return Err("MCP context tool has a different argument schema")
     budget = properties["budget"]
     if text(properties["task"], "type") != "string" or text(budget, "type") != "integer":
         return Err("MCP context tool changed the task or budget type")
-    minimum = budget.require("minimum").map_err((error) => error.message())?
-    maximum = budget.require("maximum").map_err((error) => error.message())?
-    if minimum.expect_int().map_err((error) => error.message())? != 128 or maximum.expect_int().map_err(
-        (error) => error.message(),
+    minimum = json_result(budget.require("minimum"))?
+    maximum = json_result(budget.require("maximum"))?
+    if json_result(minimum.expect_int())? != 128 or json_result(
+        maximum.expect_int(),
     )? != 1000000:
         return Err("MCP context tool changed the budget limits")
-    annotations = first.require("annotations").map_err((error) => error.message())?
-    read_only = annotations.require("readOnlyHint").map_err((error) => error.message())?
-    open_world = annotations.require("openWorldHint").map_err((error) => error.message())?
-    if not read_only.expect_bool().map_err((error) => error.message())? or open_world.expect_bool().map_err(
-        (error) => error.message(),
-    )?:
+    annotations = json_result(first.require("annotations"))?
+    read_only = json_result(annotations.require("readOnlyHint"))?
+    open_world = json_result(annotations.require("openWorldHint"))?
+    if not json_result(read_only.expect_bool())? or json_result(open_world.expect_bool())?:
         return Err("MCP context tool lost its read-only and closed-world annotations")
     return Ok(None)
 
@@ -191,19 +200,17 @@ def check_workspace_definition(reply: JsonValue, project: Path) -> Result[None, 
     if expected not in content(reply)?.split("\n"):
         return Err("MCP workspace definitions changed the ordinary display")
     response = result(reply)?
-    structured = response.require("structuredContent").map_err((error) => error.message())?
-    records = items(structured.require("records").map_err((error) => error.message())?)?
+    structured = json_result(response.require("structuredContent"))?
+    records = items(json_result(structured.require("records"))?)?
     mut matches = 0
     for record in records:
         if text(record, "name") != "helper":
             continue
-        span = record.require("span").map_err((error) => error.message())?
+        span = json_result(record.require("span"))?
         if text(span, "file") not in ["src/provider.incn", project.joinpath("src/provider.incn").0]:
             continue
-        line = span.require("start_line").map_err((error) => error.message())?.expect_int().map_err(
-            (error) => error.message(),
-        )?
-        author = record.require("author").map_err((error) => error.message())?
+        line = json_result(json_result(span.require("start_line"))?.expect_int())?
+        author = json_result(record.require("author"))?
         if line != 1 or text(author, "kind") != "workspace" or text(author, "identity") != "":
             return Err("MCP workspace definition lost its exact source author")
         matches += 1
@@ -227,8 +234,8 @@ def workspace_module(records: list[JsonValue], source: Path) -> Result[str, str]
 
 def check_authored_relationships(incan: str, project: Path, module_id: str) -> Result[None, str]:
     """Keep the exact emitter and workspace author across ordinary cold and warm MCP relationships."""
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
     bakery = root.joinpath("bakery")
     traces = root.joinpath("traces")
     make_directory(traces)?
@@ -244,7 +251,7 @@ def check_authored_relationships(incan: str, project: Path, module_id: str) -> R
         kind, term, _ = queries[index]
         arguments = JsonValue.object({"kind": JsonValue.string(kind), "term": JsonValue.string(term)})
         calls.append(call(index + 2, "graph_query", arguments))
-    write(protocol, "\n".join([item.to_json().map_err((error) => error.message())? for item in calls]) + "\n")?
+    write(protocol, "\n".join([json_text(item)? for item in calls]) + "\n")?
     cold = mcp_output(incan, project, protocol, bakery.0, "")?
     replies = [parse_json(line)? for line in cold.split("\n") if line != ""]
     if len(replies) != len(calls):
@@ -262,13 +269,11 @@ def check_authored_relationships(incan: str, project: Path, module_id: str) -> R
 
 def check_authored_relationship(reply: JsonValue, identifier: int, kind: str, expected: str) -> Result[None, str]:
     """Require one successful relationship response with all spans attributed."""
-    received = reply.require("id").map_err((error) => error.message())?.expect_int().map_err((error) => error.message())?
+    received = json_result(json_result(reply.require("id"))?.expect_int())?
     if received != identifier:
         return Err(f"MCP {kind} answered a different request")
     payload = result(reply)?
-    failed = payload.require("isError").map_err((error) => error.message())?.expect_bool().map_err(
-        (error) => error.message(),
-    )?
+    failed = json_result(json_result(payload.require("isError"))?.expect_bool())?
     lines = content(reply)?.split("\n")
     if failed or lines[0] != "authored_text=quoted_evidence" or expected not in lines:
         return Err(f"MCP {kind} omitted the expected authored relationship: {expected}")
@@ -302,7 +307,7 @@ pub def check_mcp_definition_boundary(incan: str, project: Path, boundary: Path,
             JsonValue.object({"kind": JsonValue.string("callees"), "term": JsonValue.string("checked_helper")}),
         ),
     ]
-    write(protocol, "\n".join([item.to_json().map_err((error) => error.message())? for item in calls]) + "\n")?
+    write(protocol, "\n".join([json_text(item)? for item in calls]) + "\n")?
     # The first request may create dependency graph files. Wait for those files to settle before seeding the page.
     seed = boundary_replies(incan, project, protocol, bakery.0)?
     check_boundary_author(seed[0], provider, f"{provider.0}:6", "dependency", "graph_checked@0.1.0")?
@@ -362,9 +367,7 @@ def boundary_replies(
     mut checked: list[JsonValue] = []
     for requested in [2, 3, 4]:
         reply = parse_json(replies[requested - 1])?
-        received = reply.require("id").map_err((error) => error.message())?.expect_int().map_err(
-            (error) => error.message(),
-        )?
+        received = json_result(json_result(reply.require("id"))?.expect_int())?
         if received != requested or reply.get("result") is None:
             return Err(f"MCP repository boundary request {requested} was refused: {replies[requested - 1]}")
         checked.append(reply)
@@ -373,12 +376,12 @@ def boundary_replies(
 
 def encoded_replies(replies: list[JsonValue]) -> Result[str, str]:
     """Compare the complete ordinary replies, including displayed anchors and typed definitions."""
-    return JsonValue.array(replies).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.array(replies))
 
 
 def check_boundary_reference(reply: JsonValue, shown: str, author: str) -> Result[None, str]:
     """Require the dependency's reference to NUMBER at the physical emitting source and its selected author."""
-    anchor = JsonValue.string(shown).to_json().map_err((error) => error.message())?
+    anchor = json_text(JsonValue.string(shown))?
     lines = content(reply)?.split("\n")
     suffix = f" [author={author}] {anchor}"
     matching = [line for line in lines[1:] if line.startswith("reference ") and (
@@ -392,7 +395,7 @@ def check_boundary_reference(reply: JsonValue, shown: str, author: str) -> Resul
 
 def check_boundary_call(reply: JsonValue, shown: str) -> Result[None, str]:
     """Attribute the consumer's call to the consumer even when the chosen callee belongs to a dependency."""
-    anchor = JsonValue.string(shown).to_json().map_err((error) => error.message())?
+    anchor = json_text(JsonValue.string(shown))?
     expected = f"call \"graph_checked::main::checked_helper\" [author=workspace] {anchor}"
     return check_authored_relationship(reply, 4, "callees", expected)
 
@@ -400,7 +403,7 @@ def check_boundary_call(reply: JsonValue, shown: str) -> Result[None, str]:
 def warm_graph_pages(traces: Path) -> Result[int, str]:
     """Count the distinct page observations, so fresh rendering cannot satisfy a warm control."""
     mut pages: set[str] = set()
-    for path in traces.iterdir().map_err((error) => error.message())?:
+    for path in io_result(traces.iterdir())?:
         for line in read(path)?.split("\n"):
             if line == "":
                 continue
@@ -423,20 +426,18 @@ def check_boundary_author(
     if f"declaration {label} {shown_span}" not in content(reply)?.split("\n"):
         return Err("MCP definitions displayed the provider under a different repository root")
     response = result(reply)?
-    structured = response.require("structuredContent").map_err((error) => error.message())?
-    records = items(structured.require("records").map_err((error) => error.message())?)?
+    structured = json_result(response.require("structuredContent"))?
+    records = items(json_result(structured.require("records"))?)?
     mut matches = 0
     for record in records:
         if text(record, "name") != "checked_helper":
             continue
-        span = record.require("span").map_err((error) => error.message())?
+        span = json_result(record.require("span"))?
         if text(span, "file") != provider.0:
             continue
         matches += 1
-        line = span.require("start_line").map_err((error) => error.message())?.expect_int().map_err(
-            (error) => error.message(),
-        )?
-        author = record.require("author").map_err((error) => error.message())?
+        line = json_result(json_result(span.require("start_line"))?.expect_int())?
+        author = json_result(record.require("author"))?
         if line != 6 or text(author, "kind") != author_kind or text(author, "identity") != identity:
             return Err("MCP definitions did not attribute the provider span under the expected repository root")
     if matches != 1:
@@ -469,7 +470,7 @@ def check_external_definition(
     structured = response
         .require("structuredContent")
         .map_err((_) => "MCP definition lookup omitted structured authorship for the external declaration")?
-    records = items(structured.require("records").map_err((error) => error.message())?)?
+    records = items(json_result(structured.require("records"))?)?
     if len(records) != 4 or text(records[0], "record") != "header":
         return Err("MCP structured definition selection differs from the displayed external hit")
     degraded_anchor = "degraded/src/lib.incn:4"
@@ -478,10 +479,8 @@ def check_external_definition(
     for index, selected in enumerate(records[1:]):
         if text(selected, "record") != "declaration" or text(selected, "name") != "checked_helper":
             return Err("MCP returned a different declaration than the matched display hit")
-        span = selected.require("span").map_err((error) => error.message())?
-        line = span.require("start_line").map_err((error) => error.message())?.expect_int().map_err(
-            (error) => error.message(),
-        )?
+        span = json_result(selected.require("span"))?
+        line = json_result(json_result(span.require("start_line"))?.expect_int())?
         mut source = text(span, "file")
         if source.startswith(f"{project.0}/"):
             source = source[len(project.0) + 1:]
@@ -490,7 +489,7 @@ def check_external_definition(
             return Err("MCP definitions returned a duplicate or unrelated source span")
         observed.append(anchor)
 
-        authority = selected.require("author").map_err((error) => error.message())?
+        authority = json_result(selected.require("author"))?
         kind = text(authority, "kind")
         identity = text(authority, "identity")
         if anchor == external_anchor:
@@ -509,10 +508,10 @@ def check_external_definition(
             or (anchor == external_anchor and not text(selected, "stable_key").startswith("symbol:"))
         ):
             return Err("MCP structured definition disagrees with its displayed span, author or checked status")
-    blocks = items(response.require("content").map_err((error) => error.message())?)?
+    blocks = items(json_result(response.require("content"))?)?
     if len(blocks) != 2:
         return Err("MCP typed definitions must keep the display and one serialized result")
-    documented = structured.to_json().map_err((error) => error.message())?
+    documented = json_text(structured)?
     if text(blocks[1], "type") != "text" or text(blocks[1], "text") != documented:
         return Err("MCP serialized text differs from the typed definitions result")
     return Ok(None)
@@ -524,12 +523,12 @@ def check_preparations(directory: Path) -> Result[None, str]:
     snapshot probe shares its request's preparation.
     """
     mut preparations = 0
-    for path in directory.iterdir().map_err((error) => error.message())?:
+    for path in io_result(directory.iterdir())?:
         for line in read(path)?.split("\n"):
             if line != "" and required_text(parse_json(line)?, "operation")? == "registry_index":
                 preparations += 1
         remove(path)?
-    directory.rmdir().map_err((error) => error.message())?
+    io_result(directory.rmdir())?
     if preparations > 4:
         return Err(f"four MCP graph requests prepared {preparations} times; expected at most four")
     return Ok(None)
@@ -558,12 +557,12 @@ def call(identifier: int, name: str, arguments: JsonValue) -> JsonValue:
 
 def result(reply: JsonValue) -> Result[JsonValue, str]:
     """Require a successful protocol result; execution failures remain inside that result."""
-    return reply.require("result").map_err((error) => error.message())
+    return json_result(reply.require("result"))
 
 
 def content(reply: JsonValue) -> Result[str, str]:
     """Read one text tool result, preserving the graph/context format as returned by the server."""
-    value = result(reply)?.require("content").map_err((error) => error.message())?
-    items = value.expect_array().map_err((error) => error.message())?
-    payload = items[0].require("text").map_err((error) => error.message())?
-    return payload.expect_str().map_err((error) => error.message())
+    value = json_result(result(reply)?.require("content"))?
+    items = items(value)?
+    payload = json_result(items[0].require("text"))?
+    return string_of(payload)

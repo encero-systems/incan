@@ -12,6 +12,10 @@ from loaf_local_graph import LocalFacet
 pub const LOWERING_RESERVATION_BYTES: int = 6442450944
 # Other project and standard units retain at most the ordinary compiler-worker footprint.
 pub const UNIT_RESERVATION_BYTES: int = 2147483648
+# Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
+const MEMINFO_LABEL_WORD: int = 0
+const MEMINFO_VALUE_WORD: int = 1
+const MEMINFO_UNIT_WORD: int = 2
 
 
 pub class RustUnitSchedule:
@@ -142,8 +146,11 @@ def scheduler_memory() -> int:
             Ok(contents) =>
                 for line in contents.split("\n"):
                     fields = [field for field in line.split(" ") if field != ""]
-                    if len(fields) == 3 and fields[0] == "MemTotal:" and fields[2] == "kB" and digits_only(fields[1]):
-                        return int(fields[1]) * 1024
+                    if (
+                        len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:"
+                        and fields[MEMINFO_UNIT_WORD] == "kB" and digits_only(fields[MEMINFO_VALUE_WORD])
+                    ):
+                        return int(fields[MEMINFO_VALUE_WORD]) * 1024
     return UNIT_RESERVATION_BYTES
 
 

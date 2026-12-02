@@ -46,6 +46,7 @@ from pub::internal_models.records import (
     StoreRecordSource,
     encode_record_key,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edits_left() -> Result[None, str]:
@@ -69,10 +70,10 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
     for scale in [1, 100]:
         root = scratch.path().joinpath(f"store-{scale}")
         pointer = encode_pointer(encode_record_key(target)?)?
-        seeded = put(begin(snapshot(root).map_err((error) => error.message())?), output, pointer)
-        _ = commit(seeded).map_err((error) => error.message())?
+        seeded = put(begin(store_result(snapshot(root))?), output, pointer)
+        _ = store_result(commit(seeded))?
         for batch in range(scale):
-            mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+            mut transaction = begin(store_result(snapshot(root))?)
             for item in range(10):
                 transaction = put(transaction, f"incan.engine.receipt\t{batch}-{item}", b"earlier edit")
                 transaction = put(
@@ -80,8 +81,8 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
                     f"incan.engine.output/2\tp\tlocal\tprofile\torigin\tfunction:{batch}-{item}\tfacet\tchecked",
                     b"other family",
                 )
-            commit(transaction).map_err((error) => error.message())?
-        latest = snapshot(root).map_err((error) => error.message())?
+            store_result(commit(transaction))?
+        latest = store_result(snapshot(root))?
         before = read_counts()
         assert len(reusable_family_records(latest, "body-ir", "p")?) == 0
         assert len(readers_of(latest, [target], "p")?) == 0
@@ -90,7 +91,7 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
         mut neighbors = begin(latest)
         neighbors = put(neighbors, "incan.engine.output/2\tp\tbody-ir\tprofile\torigin\tother\tfacet", b"unrelated pointer")
         neighbors = put(neighbors, "incan.engine.output/2\tp\tbody-ir\tprofile\tanother\tfunction:main\tfacet", b"foreign pointer")
-        with_neighbors = commit(neighbors).map_err((error) => error.message())?
+        with_neighbors = store_result(commit(neighbors))?
         wanted = encode_record_key(target)?
         slots = OutputSlots(origin=target.origin, identity_profile=target.identity_profile, included=Some([target.identity]))
         prior = read_counts()
@@ -115,13 +116,13 @@ pub def test_a_family_selection_reads_its_range_however_many_records_earlier_edi
         edited = RecordKey(family=target.family, identity=target.identity, identity_profile=target.identity_profile,
             origin=target.origin, facet=target.facet, context="revised")
         replacement = encode_record_key(edited)?
-        replaced = commit(put(begin(with_neighbors), output, encode_pointer(replacement)?)).map_err((error) => error.message())?
+        replaced = store_result(commit(put(begin(with_neighbors), output, encode_pointer(replacement)?)))?
         prior_replaced = read_counts()
         assert family_outputs(replaced, target.family, "p", Some(carried))? == [replacement]
         assert read_counts().records - prior_replaced.records == 1
-        every = keys(latest).map_err((error) => error.message())?
+        every = store_result(keys(latest))?
         for prefix in ["incan.engine.output/2\tp\tbody-ir\t", "incan.engine.output/2\tp\t", "incan.engine.receipt\t5", edge]:
-            assert keys_with_prefix(latest, prefix).map_err((error) => error.message())? == [
+            assert store_result(keys_with_prefix(latest, prefix))? == [
                 key for key in every if key.startswith(prefix)
             ], prefix
     assert pages[1] <= pages[0] + 10, f"family selection read {pages[0]} pages at scale 1 and {pages[1]} at scale 100"
@@ -148,9 +149,9 @@ pub def test_an_edited_declaration_s_edges_replace_their_keys_however_many_edits
     read = RecordRequest(key=dependency, selection=RecordSelection.Field("value"))
     mut reader = dependency
     for edit in range(12):
-        before = snapshot(root).map_err((error) => error.message())?
+        before = store_result(snapshot(root))?
         changed = put(begin(before), encode_record_key(dependency)?, f"helper {edit}".encode("utf-8"))
-        selected = commit(changed).map_err((error) => error.message())?
+        selected = store_result(commit(changed))?
         reader = RecordKey(
             family="body-ir",
             identity="function:main",
@@ -164,8 +165,8 @@ pub def test_an_edited_declaration_s_edges_replace_their_keys_however_many_edits
         receipt = edge_receipt(selected, reader, [read])?
         _ = prepare_evaluation(transaction, "claim", rank, f"main {edit}".encode("utf-8"), receipt)?
         supersede_outputs(selected, transaction)?
-        _ = commit(transaction).map_err((error) => error.message())?
-    latest = snapshot(root).map_err((error) => error.message())?
+        _ = store_result(commit(transaction))?
+    latest = store_result(snapshot(root))?
     mut edges: list[str] = []
     for entry in index_entries(store_path(root), latest.index).map_err((error) => error.detail)?:
         if entry.key.startswith("incan.engine.edge-"):
@@ -191,12 +192,12 @@ pub def test_an_edge_to_a_record_each_edit_replaces_is_written_in_place() -> Res
     for edit in range(12):
         earlier = dependency
         dependency = graph_key("final", "function:helper", f"checked {edit}")
-        before = snapshot(root).map_err((error) => error.message())?
+        before = store_result(snapshot(root))?
         changed = put(begin(before), encode_record_key(dependency)?, f"helper {edit}".encode("utf-8"))
-        selected = commit(changed).map_err((error) => error.message())?
+        selected = store_result(commit(changed))?
         reader = graph_key("body-ir", "function:main", f"edit {edit}")
         publish_reader(selected, reader, [RecordRequest(key=dependency, selection=RecordSelection.Field("value"))])?
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     edges = indexed_keys(root, latest, "incan.engine.edge-")?
     assert len(edges) == 1, f"after 12 edits of a replaced dependency the edge indexes hold {len(edges)} entries"
     assert edges[0].startswith("incan.engine.edge-in/3\t"), f"the one edge entry is {edges[0]}"
@@ -214,21 +215,21 @@ pub def test_a_reader_of_two_contexts_of_one_record_is_found_from_each() -> Resu
     root = scratch.path().joinpath("store")
     first = graph_key("final", "function:helper", "checked 1")
     second = graph_key("final", "function:helper", "checked 2")
-    mut transaction = begin(snapshot(root).map_err((error) => error.message())?)
+    mut transaction = begin(store_result(snapshot(root))?)
     transaction = put(put(transaction, encode_record_key(first)?, b"one"), encode_record_key(second)?, b"two")
-    selected = commit(transaction).map_err((error) => error.message())?
+    selected = store_result(commit(transaction))?
     reader = graph_key("body-ir", "function:main", "edit 0")
     both = [
         RecordRequest(key=first, selection=RecordSelection.Field("value")),
         RecordRequest(key=second, selection=RecordSelection.Field("value")),
     ]
     publish_reader(selected, reader, both)?
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     assert readers_of(latest, [first], "profile")? == [reader], "the first context lost its reader"
     assert readers_of(latest, [second], "profile")? == [reader], "the second context lost its reader"
     edited = graph_key("body-ir", "function:main", "edit 1")
     publish_reader(latest, edited, [both[1]])?
-    current = snapshot(root).map_err((error) => error.message())?
+    current = store_result(snapshot(root))?
     assert readers_of(current, [first], "profile")? == [], "the context no longer read kept a reader"
     assert readers_of(current, [second], "profile")? == [edited], "the context still read lost its reader"
     # The one current reverse entry and the retired one's tombstone; no read keeps a forward copy.
@@ -249,12 +250,12 @@ pub def test_an_edited_declaration_s_output_index_entry_is_written_in_place() ->
     root = scratch.path().joinpath("store")
     dependency = graph_key("final", "function:helper", "checked")
     read = RecordRequest(key=dependency, selection=RecordSelection.Field("value"))
-    _ = write_one(root, encode_record_key(dependency)?, "helper").map_err((error) => error.message())?
+    _ = store_result(write_one(root, encode_record_key(dependency)?, "helper"))?
     mut output = body_key("body-ir", dependency.origin, "function:main", "facet", "edit 0")
     for edit in range(12):
         output = body_key("body-ir", dependency.origin, "function:main", "facet", f"edit {edit}")
-        publish_reader(snapshot(root).map_err((error) => error.message())?, output, [read])?
-    latest = snapshot(root).map_err((error) => error.message())?
+        publish_reader(store_result(snapshot(root))?, output, [read])?
+    latest = store_result(snapshot(root))?
     indexed = indexed_keys(root, latest, "incan.engine.output/2\t")?
     assert len(indexed) == 1, f"after 12 edits of one declaration the output index holds {len(indexed)} entries"
     records = reusable_family_records(latest, "body-ir", "profile")?
@@ -274,28 +275,28 @@ pub def test_a_family_s_listing_changes_with_each_evaluation_of_a_slot_and_with_
     root = scratch.path().joinpath("store")
     dependency = graph_key("final", "function:helper", "checked")
     read = RecordRequest(key=dependency, selection=RecordSelection.Field("value"))
-    _ = write_one(root, encode_record_key(dependency)?, "helper").map_err((error) => error.message())?
+    _ = store_result(write_one(root, encode_record_key(dependency)?, "helper"))?
     mut listings: set[str] = set()
     for edit in range(12):
         output = graph_key("body-ir", "function:main", f"edit {edit}")
-        publish_reader(snapshot(root).map_err((error) => error.message())?, output, [read])?
+        publish_reader(store_result(snapshot(root))?, output, [read])?
         listings.add(body_listing(root)?)
     assert len(listings) == 12, f"12 evaluations of one slot, each in a new context, gave {len(listings)} listings"
     before = body_listing(root)?
     again = graph_key("body-ir", "function:main", "edit 11")
-    publish_reader(snapshot(root).map_err((error) => error.message())?, again, [read])?
+    publish_reader(store_result(snapshot(root))?, again, [read])?
     elsewhere = graph_key("local", "function:main", "edit 0")
-    publish_reader(snapshot(root).map_err((error) => error.message())?, elsewhere, [read])?
+    publish_reader(store_result(snapshot(root))?, elsewhere, [read])?
     assert body_listing(root)? == before, "the listing changed without another evaluation in the family"
     joined = graph_key("body-ir", "function:other", "edit 0")
-    publish_reader(snapshot(root).map_err((error) => error.message())?, joined, [read])?
+    publish_reader(store_result(snapshot(root))?, joined, [read])?
     assert body_listing(root)? != before, "a slot joined the family and the listing stayed the same"
     return Ok(None)
 
 
 def body_listing(root: Path) -> Result[str, str]:
     """The `body-ir` family's listing in the store's latest generation, as one text."""
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     return Ok("\n".join(family_listing(latest, "body-ir", "profile")?))
 
 
@@ -310,19 +311,19 @@ pub def test_an_edit_leaves_the_incoming_entry_of_an_unchanged_read_as_it_is() -
     root = scratch.path().joinpath("store")
     dependency = graph_key("final", "function:helper", "checked")
     read = RecordRequest(key=dependency, selection=RecordSelection.Field("value"))
-    _ = write_one(root, encode_record_key(dependency)?, "helper").map_err((error) => error.message())?
+    _ = store_result(write_one(root, encode_record_key(dependency)?, "helper"))?
     mut reader = graph_key("body-ir", "function:main", "edit 0")
-    publish_reader(snapshot(root).map_err((error) => error.message())?, reader, [read])?
+    publish_reader(store_result(snapshot(root))?, reader, [read])?
     first = incoming_segments(root)?
     assert len(first) == 1, f"one read left {len(first)} incoming entries"
     mut written = 0
     for edit in range(11):
         reader = graph_key("body-ir", "function:main", f"edit {edit + 1}")
-        publish_reader(snapshot(root).map_err((error) => error.message())?, reader, [read])?
+        publish_reader(store_result(snapshot(root))?, reader, [read])?
         if incoming_segments(root)? != first:
             written += 1
     assert written == 0, f"{written} of 11 edits wrote the incoming entry of a read they did not change"
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     assert readers_of(latest, [dependency], "profile")? == [reader]
     return Ok(None)
 
@@ -332,18 +333,18 @@ pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, 
     Retiring a slot opens its earlier evaluation's output pointer, evaluation and receipt once each, whichever of its
     reads changed, and no edge frame. A same-width changed read still retires its old reader.
     """
-    before = placed_snapshot(memory_root()).map_err((error) => error.message())?
+    before = store_result(placed_snapshot(memory_root()))?
     reader = graph_key("body-ir", "function:main", "checked")
     requests = [RecordRequest(key=graph_key("final", name, "checked"), selection=RecordSelection.Field("value"))
         for name in ["alpha", "bravo", "delta"]]
     mut seed = begin(before)
     for request in requests:
         seed = put(seed, encode_record_key(request.key)?, b"same")
-    source = commit(seed).map_err((error) => error.message())?
+    source = store_result(commit(seed))?
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
     mut first = begin(source)
     _ = prepare_evaluation(first, "claim", rank, b"initial", edge_receipt(source, reader, requests[:2])?)?
-    selected = commit(first).map_err((error) => error.message())?
+    selected = store_result(commit(first))?
     mut next = begin(selected)
     _ = prepare_evaluation(next, "claim", rank, b"changed", edge_receipt(source, reader, [requests[0], requests[2]])?)?
     measure_frame_reads(true)
@@ -353,7 +354,7 @@ pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, 
     expected = ["incan.engine.evaluation", "incan.engine.output/2", "incan.engine.receipt"]
     assert families == expected, f"retirement opened {families}"
     assert len([read for read in opened if read.reads != 1]) == 0, "retirement read a frame twice"
-    latest = commit(next).map_err((error) => error.message())?
+    latest = store_result(commit(next))?
     assert readers_of(latest, [requests[0].key], "profile")? == [reader]
     assert len(readers_of(latest, [requests[1].key], "profile")?) == 0
     assert readers_of(latest, [requests[2].key], "profile")? == [reader]
@@ -362,7 +363,7 @@ pub def test_retirement_reads_only_the_evaluation_it_replaces() -> Result[None, 
 
 def incoming_segments(root: Path) -> Result[list[str], str]:
     """The segment that holds each incoming edge entry's frame in the store's latest generation, in key order."""
-    latest = snapshot(root).map_err((error) => error.message())?
+    latest = store_result(snapshot(root))?
     mut found: list[str] = []
     for entry in index_entries(store_path(root), latest.index).map_err((error) => error.detail)?:
         if entry.key.startswith("incan.engine.edge-in/3\t"):
@@ -390,7 +391,7 @@ def publish_reader(selected: Snapshot, reader: RecordKey, reads: list[RecordRequ
     receipt = edge_receipt(selected, reader, reads)?
     _ = prepare_evaluation(transaction, "claim", rank, f"{reader.context}".encode("utf-8"), receipt)?
     supersede_outputs(selected, transaction)?
-    _ = commit(transaction).map_err((error) => error.message())?
+    _ = store_result(commit(transaction))?
     return Ok(None)
 
 

@@ -1,0 +1,88 @@
+"""The shared script helpers report a failure as exactly the library's own message."""
+
+from std.encoding.hex import unhexlify
+from std.environ import get
+from std.fs import Path
+from std.json import JsonValue
+from std.regex import Regex
+from std.tempfile import TemporaryDirectory
+from std.testing import fail
+from check_support import (
+    compile_pattern,
+    encoding_result,
+    environ_result,
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    regex_result,
+    required_flag,
+    required_int,
+    required_items,
+    required_text,
+    write,
+)
+
+
+def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
+    """Each converter's refusal is exactly its failure's own message, as the inline closure it replaces rendered."""
+    missing = Path("/nonexistent/incan-check-support/missing.txt")
+    match missing.read_bytes():
+        Ok(_) => fail("a missing file was read")
+        Err(error) => assert refusal(io_result(missing.read_bytes())) == error.message()
+    match JsonValue.int(1).expect_str():
+        Ok(_) => fail("an integer read as a string")
+        Err(error) => assert refusal(json_result(JsonValue.int(1).expect_str())) == error.message()
+    match Regex("("):
+        Ok(_) => fail("an unclosed group compiled")
+        Err(error) =>
+            assert refusal(regex_result(Regex("("))) == error.message()
+            assert refusal(compile_pattern("(")) == error.message()
+    match get("INCAN_CHECK_SUPPORT_UNSET_VARIABLE"):
+        Ok(_) => fail("an unset variable was read")
+        Err(error) => assert refusal(environ_result(get("INCAN_CHECK_SUPPORT_UNSET_VARIABLE"))) == error.message()
+    match unhexlify("zz"):
+        Ok(_) => fail("non-hex text decoded")
+        Err(error) => assert refusal(encoding_result(unhexlify("zz"))) == error.message()
+    return Ok(None)
+
+
+def test_write_and_make_directory_round_trip_and_name_their_path() -> Result[None, str]:
+    """`write` and `make_directory` create what `read` reads back; a refused write is the filesystem's message."""
+    temporary = io_result(TemporaryDirectory.try_new())?
+    directory = temporary.path().joinpath("a/b")
+    make_directory(directory)?
+    make_directory(directory)?
+    target = directory.joinpath("note.txt")
+    write(target, "kept\n")?
+    assert read(target)? == "kept\n"
+    blocked = target.joinpath("child.txt")
+    match blocked.write_text("x", "utf-8", "strict", None):
+        Ok(_) => fail("a file was written below a file")
+        Err(error) => assert refusal(write(blocked, "x")) == error.message()
+    return Ok(None)
+
+
+def test_required_members_check_their_kind() -> Result[None, str]:
+    """A present member of the right kind is returned; another kind or a missing member is the JSON message."""
+    document = json_result(JsonValue.parse("{\"name\": \"oven\", \"count\": 2, \"flag\": true, \"items\": [1]}"))?
+    assert required_text(document, "name")? == "oven"
+    assert required_int(document, "count")? == 2
+    assert required_flag(document, "flag")?
+    assert len(required_items(document, "items")?) == 1
+    match document.require("name").and_then((item) => item.expect_int()):
+        Ok(_) => fail("a string read as an integer")
+        Err(error) => assert refusal(required_int(document, "name")) == error.message()
+    match document.require("absent"):
+        Ok(_) => fail("a missing member was read")
+        Err(error) => assert refusal(required_text(document, "absent")) == error.message()
+    return Ok(None)
+
+
+def refusal[T](result: Result[T, str]) -> str:
+    """The text of a refused result; a success fails the test."""
+    match result:
+        Ok(_) =>
+            fail("the operation unexpectedly succeeded")
+            return ""
+        Err(reason) => return reason

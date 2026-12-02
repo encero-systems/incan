@@ -12,10 +12,19 @@ mod signature_rules;
 mod source_bounds;
 mod type_shapes;
 
-pub use ancestral_paths::*;
-pub use signature_rules::*;
-pub use source_bounds::*;
-pub use type_shapes::*;
+pub use ancestral_paths::{ancestral_rust_display, ancestral_rust_path, is_box_carrier_path};
+pub use signature_rules::{
+    COMPILER_OWNED_FUNCTION_SIGNATURE_RULES, METADATA_FREE_FUNCTION_SIGNATURE_RULES, RustFunctionParamRule,
+    RustFunctionSignatureRule, compiler_owned_function_signature, metadata_free_function_signature,
+};
+pub use source_bounds::{
+    rust_display_is_callable_bound, rust_source_borrowed_type_param_bound_display,
+    rust_source_callable_bound_for_type_param, rust_source_type_param_has_as_fd_bound,
+};
+pub use type_shapes::{
+    RUST_NEVER_TYPE_DISPLAY, RustTypeShape, RustTypeShapePathFallback, parse_rust_type_shape_text,
+    render_rust_type_shape, render_rust_type_shape_path, split_top_level_rust_args, strip_rust_borrow_lifetimes,
+};
 
 /// Return whether a Rust display names the canonical owned `String` type.
 ///

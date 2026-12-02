@@ -16,6 +16,7 @@ from pub::incan_platform.store import begin, commit, put, read_store_identity, s
 from pub::incan_platform.store import store_identity
 from pub::incan_worker_host.record_snapshot import StoreView, encode_store_binding, portable_store_view, select_store_view
 from store_path_conversion import claim, store_path
+from pub::incan_platform.error_text import store_result
 
 # A home's view key: this prefix and 128 bits of OS entropy, drawn once when the home first binds a bakery.
 const HOME_VIEW_PREFIX: str = "home-"
@@ -40,7 +41,8 @@ pub def bind_home_view(home: Path, location: BakeryLocation) -> Result[Option[st
     mut identity = ""
     match read_store_identity(root):
         Ok(found) => identity = found
-        Err(_) => identity = store_identity(root).map_err((error) => error.message())?
+        # A store without an identity yet is provisioned; `store_identity` reports one that exists and cannot be read.
+        Err(_) => identity = store_result(store_identity(root))?
     return Ok(Some(home_view(home, store, identity)?))
 
 
@@ -58,12 +60,12 @@ pub def home_view(home: Path, store: Path, identity: str) -> Result[str, str]:
     if let Some(view) = bound_view(descriptor, store, identity)?:
         return Ok(view)
     # 2. One process creates the view; a racing one finds the descriptor the winner published.
-    _held = claim(store, f"{HOME_VIEW_RECORD}\t{home.0}").map_err((error) => error.message())?
+    _held = store_result(claim(store, f"{HOME_VIEW_RECORD}\t{home.0}"))?
     if let Some(view) = bound_view(descriptor, store, identity)?:
         return Ok(view)
     view = HOME_VIEW_PREFIX + hexlify(session_id()?)
-    created = placed_snapshot(store_path(store), view).map_err((error) => error.message())?
-    _ = commit(put(begin(created), HOME_VIEW_RECORD, encode_binding(HOME_VIEW_RECORD, view)?)).map_err((error) => error.message())?
+    created = store_result(placed_snapshot(store_path(store), view))?
+    _ = store_result(commit(put(begin(created), HOME_VIEW_RECORD, encode_binding(HOME_VIEW_RECORD, view)?)))?
     publish_binding(descriptor, StoreView(store_id=identity, locator=store.0, home_view=view))?
     return Ok(view)
 

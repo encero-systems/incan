@@ -17,6 +17,7 @@ from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value
 from pub::incan_platform.store import begin, commit, get, put
 from store_path_conversion import ClientStoreAdmission, snapshot
 from frozen_inputs import admit_observations
+from pub::incan_platform.error_text import store_result
 
 const PROFILE: str = "incan.registry-page/2"
 
@@ -49,16 +50,16 @@ pub def recall_catalog_with_admission(key: str, mut admission: BorrowedMut[Clien
     # 1. A missing binding is a miss; damage to any selected object is an error.
     clock = begin_work()
     root = bakery()?
-    view = admission.open_home(root).map_err((error) => error.message())?
+    view = store_result(admission.open_home(root))?
     # Hold the already registered placement lease through mapped page decoding.
     _held = view.pin.clone()
-    match get(view, binding(key)).map_err((error) => error.message())?:
+    match store_result(get(view, binding(key)))?:
         None => return Ok(None)
         Some(value) =>
             digest = read_binding(binding(key), value)?
             # 2. The selected digest is both the exact page revision and its value identity.
             spec = specification(key, digest)
-            mapped = mapped_value(view, spec, spec.records[0], digest).map_err((error) => error.message())?
+            mapped = store_result(mapped_value(view, spec, spec.records[0], digest))?
             catalog = decode(mapped).map_err((detail) => f"registry page {digest}: {detail}")?
             mut paths: list[str] = []
             for unit in catalog.units:
@@ -105,15 +106,15 @@ pub def retain_catalog(
     # 2. Temporary transport state is private; only admitted immutable bytes enter the physical bakery.
     temporary = TemporaryDirectory.try_new().map_err((error) => f"cannot {error.message()}")?
     source = temporary.path().joinpath("source")
-    view = snapshot(source).map_err((error) => error.message())?
-    staged = commit(put(begin(view), key, data)).map_err((error) => error.message())?
+    view = store_result(snapshot(source))?
+    staged = store_result(commit(put(begin(view), key, data)))?
     spec = specification(key, digest)
     transport = temporary.path().joinpath("set")
-    root = export_set(staged, spec, transport).map_err((error) => error.message())?
-    admitted = admit(store, transport, root, spec.profile).map_err((error) => error.message())?
+    root = store_result(export_set(staged, spec, transport))?
+    admitted = store_result(admit(store, transport, root, spec.profile))?
     # 3. A changed generation never overwrites the immutable page that earlier readers selected.
     selection = binding(key)
-    commit(put(begin(admitted), selection, encode_binding(selection, digest)?)).map_err((error) => error.message())?
+    store_result(commit(put(begin(admitted), selection, encode_binding(selection, digest)?)))?
     return Ok(None)
 
 

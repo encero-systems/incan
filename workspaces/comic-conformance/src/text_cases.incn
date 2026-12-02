@@ -5,7 +5,7 @@ from std.primitives.crumb import Budget
 from std.primitives.crumb.registrations import KindRegistration, PropertyGroupOrder
 from std.primitives.crumb.text_printer import print_comic
 from std.primitives.crumb.text_reader import read_comic
-from std.primitives.crumb.text_syntax import parse_type, type_spelling
+from std.primitives.crumb.text_syntax import type_spelling
 from std.primitives.crumb.text_tokens import TextTokenKind, tokenize
 from std.primitives.crumb.text_types import TextContext, TextDescription, TextDocument, TextRootValue
 from std.primitives.crumb.identity import member_identity
@@ -26,6 +26,7 @@ from case_data import (
     field,
     text,
 )
+from error_text import comic_text_result, crumb_result, json_result
 
 
 pub def check_text_read(value: JsonValue, texts: dict[str, bytes], mut budget: Budget) -> Result[bool, str]:
@@ -37,14 +38,14 @@ pub def check_text_read(value: JsonValue, texts: dict[str, bytes], mut budget: B
         Ok(document) =>
             if expected_status(expected)? != ExpectedStatus.Accepted:
                 return Ok(false)
-            actual_text = document_json(document).to_json().map_err((error) => error.message())?
-            expected_text = field(expected, "document")?.to_json().map_err((error) => error.message())?
+            actual_text = json_result(document_json(document).to_json())?
+            expected_text = json_result(field(expected, "document")?.to_json())?
             return Ok(actual_text == expected_text)
         Err(error) =>
             if expected_status(expected)? != ExpectedStatus.Refused:
                 return Err(error.message())
-            line = field(expected, "line")?.expect_int().map_err((failure) => failure.message())?
-            column = field(expected, "column")?.expect_int().map_err((failure) => failure.message())?
+            line = json_result(field(expected, "line")?.expect_int())?
+            column = json_result(field(expected, "column")?.expect_int())?
             same_kind = error.kind.value() == text(expected, "kind")?
             return Ok(same_kind and error.position.line == line and error.position.column == column)
 
@@ -54,26 +55,26 @@ pub def check_text_print(value: JsonValue, texts: dict[str, bytes], mut budget: 
     context = case_context(value, budget)?
     document_value = field(value, "document")?
     document = corpus_document(document_value, context, budget)?
-    actual = print_comic(document, context, budget).map_err((error) => error.message())?
+    actual = comic_text_result(print_comic(document, context, budget))?
     expected = copied_bytes(texts[text(value, "expected_file")?])
     if actual != expected:
         return Ok(false)
-    parsed = read_comic(expected, context, budget).map_err((error) => error.message())?
-    reprinted = print_comic(parsed, context, budget).map_err((error) => error.message())?
+    parsed = comic_text_result(read_comic(expected, context, budget))?
+    reprinted = comic_text_result(print_comic(parsed, context, budget))?
     return Ok(actual == reprinted)
 
 
 pub def case_context(value: JsonValue, mut budget: Budget) -> Result[TextContext, str]:
     """Translate only the case's explicit local registrations and admitted external type names."""
     match value.get("context"):
-        None => return TextContext.core(budget).map_err((error) => error.message())
+        None => return crumb_result(TextContext.core(budget))
         Some(context) =>
             mut registrations: list[KindRegistration] = []
             for item in array(context, "kind_registrations")?:
                 mut property_order: Option[list[str]] = None
                 if let Some(order) = item.get("property_order"):
                     if not order.is_null():
-                        property_order = Some(strings(order.expect_array().map_err((error) => error.message())?)?)
+                        property_order = Some(strings(json_result(order.expect_array())?)?)
                 mut groups: list[PropertyGroupOrder] = []
                 if let Some(group_values) = item.get("property_groups"):
                     for pair in group_values.items():
@@ -81,7 +82,7 @@ pub def case_context(value: JsonValue, mut budget: Budget) -> Result[TextContext
                         groups.append(
                             PropertyGroupOrder(
                                 name=name,
-                                order=strings(order.expect_array().map_err((error) => error.message())?)?,
+                                order=strings(json_result(order.expect_array())?)?,
                             ),
                         )
                 shape = match FixtureNominalShape.from_value(text(item, "shape")?):
@@ -98,16 +99,16 @@ pub def case_context(value: JsonValue, mut budget: Budget) -> Result[TextContext
                 )
             mut names: list[str] = []
             if let Some(items) = context.get("admitted_type_names"):
-                for name in strings(items.expect_array().map_err((error) => error.message())?)?:
+                for name in strings(json_result(items.expect_array())?)?:
                     names.append(name)
-            return TextContext.create(registrations, names, budget).map_err((error) => error.message())
+            return crumb_result(TextContext.create(registrations, names, budget))
 
 
 def strings(values: list[JsonValue]) -> Result[list[str], str]:
     """Require an ordered array of strings without coercion."""
     mut result: list[str] = []
     for value in values:
-        result.append(value.expect_str().map_err((error) => error.message())?)
+        result.append(json_result(value.expect_str())?)
     return Ok(result)
 
 
@@ -136,7 +137,7 @@ def corpus_description(value: JsonValue, context: TextContext, mut budget: Budge
     shape = corpus_shape(kind, context, budget)?
     mut properties: list[MetadataEntry] = []
     if let Some(items) = value.get("properties"):
-        for item in items.expect_array().map_err((error) => error.message())?:
+        for item in json_result(items.expect_array())?:
             properties.append(corpus_property(item)?)
     mut fields: list[FieldShape] = []
     mut variants: list[VariantShape] = []
@@ -172,15 +173,15 @@ def corpus_variant(value: JsonValue, mut budget: Budget) -> Result[VariantShape,
     for item in array(value, "fields")?:
         fields.append(corpus_field(item, budget)?)
     name = text(value, "name")?
-    identity = member_identity(name, budget).map_err((error) => error.message())?
+    identity = crumb_result(member_identity(name, budget))?
     return Ok(VariantShape(identity=identity, fields=fields, name=name, renamed_from=[]))
 
 
 def corpus_field(value: JsonValue, mut budget: Budget) -> Result[FieldShape, str]:
     """Translate exact field type, absence and canonical metadata facts."""
-    canonical = field(value, "canonical")?.expect_bool().map_err((error) => error.message())?
+    canonical = json_result(field(value, "canonical")?.expect_bool())?
     name = text(value, "name")?
-    identity = member_identity(name, budget).map_err((error) => error.message())?
+    identity = crumb_result(member_identity(name, budget))?
     return Ok(
         FieldShape(
             identity=identity,
@@ -195,9 +196,9 @@ def corpus_field(value: JsonValue, mut budget: Budget) -> Result[FieldShape, str
 
 def corpus_type(spelling: str, mut budget: Budget) -> Result[TypeNode, str]:
     """Use the production type grammar for independent corpus type spellings."""
-    mut tokens = tokenize(spelling, budget).map_err((error) => error.message())?
-    value = parse_type(tokens, budget).map_err((error) => error.message())?
-    if tokens.peek().map_err((error) => error.message())?.kind != TextTokenKind.End:
+    mut tokens = comic_text_result(tokenize(spelling, budget))?
+    value = comic_text_result(tokens.parse_type(budget))?
+    if comic_text_result(tokens.peek())?.kind != TextTokenKind.End:
         return Err("trailing corpus type tokens")
     return Ok(value)
 

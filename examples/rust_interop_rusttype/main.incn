@@ -1,14 +1,20 @@
+"""Show how a declared Rust interop edge converts Incan text at a typed assignment."""
+
 from rust::std::string import String as RustString
 
 
 type Email = rusttype RustString:
+    """Wrap a Rust String as a distinct Email type for this conversion example."""
+
     interop:
         from str via Email.from
 
     def from(raw: str) -> Email:
+        """Bind the infallible string conversion used by the Email interop edge."""
         pass
 
 
 def make_email(raw: str) -> Email:
+    """Demonstrate the implicit conversion from text at a typed assignment."""
     email: Email = raw
     return email

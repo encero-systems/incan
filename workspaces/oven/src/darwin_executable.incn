@@ -6,6 +6,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.hash import sha256
 from std.io import BytesIO, Endian
+from pub::incan_platform.error_text import io_result
 
 const MACH_HEADER_64_SIZE: int = 32
 const MACH_HEADER_64_MAGIC: int = 4277009103
@@ -14,6 +15,9 @@ const LC_UUID_SIZE: int = 24
 const LC_CODE_SIGNATURE: int = 29
 const LC_CODE_SIGNATURE_SIZE: int = 16
 const SIGNING_IDENTIFIER: str = "incan.native"
+# The bytes of an RFC-shaped UUID that hold its version, in the high nibble, and its variant, in the high bits.
+const UUID_VERSION_BYTE: int = 6
+const UUID_VARIANT_BYTE: int = 8
 
 
 pub def normalize_release_executable(path: Path, profile: str) -> Result[None, str]:
@@ -63,24 +67,22 @@ pub def normalized_macho(contents: bytes) -> Result[bytes, str]:
 def replace_uuid(contents: bytes, offset: int, signature_offset: int, signature_size: int) -> Result[bytes, str]:
     """Hash signature- and UUID-neutral bytes and write the resulting RFC-shaped identifier into the load command."""
     digest_buffer = BytesIO(contents)
-    digest_buffer.seek(offset, 0).map_err((error) => error.message())?
-    digest_buffer
-        .write_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
-        .map_err((error) => error.message())?
+    io_result(digest_buffer.seek(offset, 0))?
+    io_result(digest_buffer.write_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))?
     if signature_offset >= 0:
-        digest_buffer.seek(signature_offset, 0).map_err((error) => error.message())?
+        io_result(digest_buffer.seek(signature_offset, 0))?
         for _index in range(signature_size):
-            digest_buffer.write_bytes(b"\x00").map_err((error) => error.message())?
+            io_result(digest_buffer.write_bytes(b"\x00"))?
     digest = sha256.digest(digest_buffer.getvalue())
     mut uuid: list[u8] = [digest[index] for index in range(16)]
-    uuid[6] = ((int(uuid[6]) & 15) | 48).wrapping_resize()
-    uuid[8] = ((int(uuid[8]) & 63) | 128).wrapping_resize()
+    uuid[UUID_VERSION_BYTE] = ((int(uuid[UUID_VERSION_BYTE]) & 15) | 48).wrapping_resize()
+    uuid[UUID_VARIANT_BYTE] = ((int(uuid[UUID_VARIANT_BYTE]) & 63) | 128).wrapping_resize()
     uuid_bytes = BytesIO(b"")
     for value in uuid:
-        uuid_bytes.write(value, Endian.Big).map_err((error) => error.message())?
+        io_result(uuid_bytes.write(value, Endian.Big))?
     result = BytesIO(contents)
-    result.seek(offset, 0).map_err((error) => error.message())?
-    result.write_bytes(uuid_bytes.getvalue()).map_err((error) => error.message())?
+    io_result(result.seek(offset, 0))?
+    io_result(result.write_bytes(uuid_bytes.getvalue()))?
     return Ok(result.getvalue())
 
 

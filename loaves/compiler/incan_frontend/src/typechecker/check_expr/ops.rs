@@ -13,7 +13,7 @@
 //! - `+` supports string and list concatenation before numeric fallback
 //! - Mixed numeric comparisons are allowed (promote to float for comparison)
 
-use crate::ast::*;
+use crate::ast::{BinaryOp, CallArg, CompoundOp, Expr, Literal, Receiver, Span, Spanned, UnaryOp};
 use crate::diagnostics::errors;
 use crate::numeric_adapters::{numeric_op_from_ast, numeric_ty_from_resolved, pow_exponent_kind_from_ast};
 use crate::symbols::{ResolvedType, TypeBoundInfo, TypeInfo};

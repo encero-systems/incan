@@ -1,6 +1,12 @@
 //! Method calls: receiver bindings, special and bound forms, receivers, evaluated callables and static methods.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BuiltinFnId, BuiltinMethodId, CallLoweringSite, CollectionTypeId,
+    CompilerNodeId, DeclaredSlot, HirSourceSpan, IncanCallableParamKind, IncanPrimitiveType, IncanType, ListMethodId,
+    MethodCallBinding, OptionMethodId, ResolvedType, ResultMethodId, SemanticSourceTargetKind, TypeCheckInfo, ast, bir,
+    collect, collection_method_changes_receiver, collections, fixed_elements, hir_span, parameter_types,
+    plan_declared_args,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Complete a caller-open receiver from one retained source nominal and its physical checked method signature.
@@ -199,13 +205,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let resolved_type_args = match self.call_site_type_arguments(span, type_args) {
             Ok(resolved_type_args) => resolved_type_args,
-            Err(_) => {
-                return self.unsupported_operand(
-                    "method call with unresolved explicit type arguments".to_string(),
-                    scope,
-                    hir_span_value,
-                    out,
-                );
+            Err(description) => {
+                return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);
             }
         };
 
@@ -790,13 +791,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .unwrap_or_else(|| self.call_site_type_arguments(span, type_args))
         {
             Ok(resolved_type_args) => resolved_type_args,
-            Err(_) => {
-                return self.unsupported_operand(
-                    "method call with unresolved explicit type arguments".to_string(),
-                    scope,
-                    hir_span_value,
-                    out,
-                );
+            Err(description) => {
+                return self.unsupported_operand(format!("method {description}"), scope, hir_span_value, out);
             }
         };
         let direct_call_id = self

@@ -8,6 +8,7 @@ use crate::classes::{frame_type, function_name, parameter_local_index};
 use crate::decls::library_item;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 use crate::trait_links::contains;
 use crate::unions::collect_unions;
 
@@ -90,7 +91,7 @@ pub fn callable_methods(
             let receiver = &body.locals[parameter_local_index(body, 0)];
             let value = &body.locals[parameter_local_index(body, 1)];
             if frame_type(constructors, nominals, enums, receiver, intrinsics, "")?
-                != PlanType::ModelRef(owner as i64, declaration.name.clone())
+                != PlanType::ModelRef(plan_index(owner), declaration.name.clone())
             {
                 continue;
             }

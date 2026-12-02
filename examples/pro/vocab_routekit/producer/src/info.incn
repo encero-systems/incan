@@ -1,2 +1,3 @@
 pub def routekit_name() -> str:
+    """Return the library name used by the RouteKit example."""
     return "routekit"

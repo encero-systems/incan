@@ -18,6 +18,8 @@ use incan_mir_plan_native::{
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::semantic_digest::semantic_digest;
 
+use crate::file_access;
+use crate::plan_indices::plan_index;
 use crate::producer_trace::{enter_producer, finish_producer};
 use crate::record_positions::{
     index_positions, indexed_product, place_positions, placed_record, positioned_product, relocate_product,
@@ -198,7 +200,7 @@ pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Resul
     // produced before its final native function existed. Keep that first production verdict while recording the
     // current nominal ordinals and positions. Other products still require exact equality.
     if event.reused && path.is_file() {
-        let prior = decode_lowering_event(&std::fs::read(&path).map_err(|error| error.to_string())?)?;
+        let prior = decode_lowering_event(&file_access::read_file(&path)?)?;
         if prior.key == key
             && prior.module == event.module
             && prior.identity == event.identity
@@ -216,7 +218,7 @@ pub fn report_scalar(directory: Option<&str>, event: &ProductEvent<'_>) -> Resul
         function: event.function.to_owned(),
         product: encoded,
         reused,
-        runtime_requirements: event.runtime as i64,
+        runtime_requirements: plan_index(event.runtime),
         references: event.references.iter().map(event_reference).collect(),
         positions: event_nodes(event.positions),
         ..LoweringEvent::default()
@@ -278,9 +280,9 @@ fn write_scalar_refusal(
 /// Write one report record, creating the report directory when it is missing.
 fn write_report(path: &Path, encoded: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        file_access::create_dir(parent)?;
     }
-    std::fs::write(path, encoded).map_err(|error| error.to_string())
+    Ok(file_access::write_file(path, encoded)?)
 }
 
 /// Keep one resolved declaration position in an event or a module note.
@@ -342,17 +344,16 @@ pub fn event_nodes(positions: &[(i64, i64)]) -> Vec<EventPosition> {
         .collect()
 }
 
-/// Whether this request already reported a product under these inputs, as a retried instance pass does.
-pub fn reported(directory: Option<&str>, inputs: &[String]) -> bool {
+/// Whether this request already reported a product under these inputs, as a retried instance pass does, or why the
+/// inputs have no digest.
+pub fn reported(directory: Option<&str>, inputs: &[String]) -> Result<bool, String> {
     let Some(root) = directory else {
-        return false;
+        return Ok(false);
     };
-    match fingerprint(inputs) {
-        Ok(digest) => Path::new(root)
-            .join(format!("{}.event", digest.replace("sha256:", "")))
-            .is_file(),
-        Err(_) => false,
-    }
+    let digest = fingerprint(inputs)?;
+    Ok(Path::new(root)
+        .join(format!("{}.event", digest.replace("sha256:", "")))
+        .is_file())
 }
 
 /// Authenticate the entire native payload after the codec proves an exact structural round trip.
@@ -724,14 +725,15 @@ mod tests {
     }
 
     #[test]
-    fn retained_product_restores_what_was_retained() {
+    fn retained_product_restores_what_was_retained() -> Result<(), String> {
         let directory = product_directory("restore");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
         let function = returning_unit("main");
         let requests = vec![b"request".to_vec()];
-        retain_scalar(&directory, &inputs, &function, &[], &[], &[], &[], &requests).expect("retain");
-        let path = scalar_path(&directory, &inputs).expect("path");
+        retain_scalar(&directory, &inputs, &function, &[], &[], &[], &[], &requests)
+            .map_err(|error| format!("retain: {error}"))?;
+        let path = scalar_path(&directory, &inputs).map_err(|error| format!("path: {error}"))?;
         assert!(path.is_file(), "the product is one file named by its inputs");
         assert_eq!(
             path.extension().and_then(|extension| extension.to_str()),
@@ -740,26 +742,29 @@ mod tests {
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let (restored, runtime, references, frames, encoded) =
             retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[])
-                .expect("a retained product is reused");
+                .ok_or_else(|| "a retained product was not reused".to_string())?;
         assert_eq!(restored, function);
         assert!(runtime.is_empty() && references.is_empty() && frames.is_empty());
         assert_eq!(encoded, requests);
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     #[test]
-    fn changed_inputs_and_damaged_products_are_misses() {
+    fn changed_inputs_and_damaged_products_are_misses() -> Result<(), String> {
         let directory = product_directory("miss");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
-        retain_scalar(&directory, &inputs, &returning_unit("main"), &[], &[], &[], &[], &[]).expect("retain");
+        retain_scalar(&directory, &inputs, &returning_unit("main"), &[], &[], &[], &[], &[])
+            .map_err(|error| format!("retain: {error}"))?;
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let changed = scalar_inputs("sha256:ab", "main", &span, true, "witness");
         assert!(retained_scalar(&directory, &changed, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
-        let path = scalar_path(&directory, &inputs).expect("path");
-        std::fs::write(&path, b"not a product").expect("damage");
+        let path = scalar_path(&directory, &inputs).map_err(|error| format!("path: {error}"))?;
+        std::fs::write(&path, b"not a product").map_err(|error| format!("damage: {error}"))?;
         assert!(retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 
     /// A unit function whose one call reaches a computed static through `kind`.
@@ -796,7 +801,7 @@ mod tests {
     /// cell by its declaration instead, so a function that reads, writes or forces a static, or calls a method under
     /// its guard, is kept only with each cell described; without a description it is refused and nothing is written.
     #[test]
-    fn a_function_that_touches_an_undescribed_static_is_never_kept_as_a_product() {
+    fn a_function_that_touches_an_undescribed_static_is_never_kept_as_a_product() -> Result<(), String> {
         let directory = product_directory("static");
         let span = source_span("src/main.incn", 3, 1);
         let inputs = scalar_inputs("sha256:ab", "main", &span, false, "witness");
@@ -823,11 +828,14 @@ mod tests {
             );
         }
         assert!(
-            !scalar_path(&directory, &inputs).expect("path").is_file(),
+            !scalar_path(&directory, &inputs)
+                .map_err(|error| format!("path: {error}"))?
+                .is_file(),
             "a product holding a static slot was written"
         );
         let unit = unit_nominals(Vec::new(), Vec::new(), Vec::new(), Vec::new());
         assert!(retained_scalar(&directory, &inputs, &unit, &BTreeSet::new(), None, Some(&span), &[]).is_none());
         let _ = std::fs::remove_dir_all(&directory);
+        Ok(())
     }
 }

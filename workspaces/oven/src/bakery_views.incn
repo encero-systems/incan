@@ -8,16 +8,22 @@ from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
 from bakery_records import Fact, encode_fact, layout_fact_text
-from files import read_json
+from files import read_bytes, read_json
 from json_fields import required_text
 from observation import file_metadata
 from publication import publish_binary
 from unit_freshness import fingerprint
+from pub::incan_platform.error_text import io_result
 
 const VIEW_ROW: bytes = b"bakvie\x00"
 const FILE_VIEW_ROW: bytes = b"bakfil\x00"
 pub const VIEW_RECORD: str = "fact.crumb"
 pub const LEGACY_VIEW: str = "fact.json"
+# Where each field of a decoded view row sits: Crumb orders a record's fields by identity.
+const VIEW_IDENTITY_FIELD: int = 0
+const VIEW_LAYOUT_FIELD: int = 1
+const VIEW_LEGACY_FIELD: int = 2
+const VIEW_SNAPSHOT_FIELD: int = 3
 
 
 pub model ViewSelection:
@@ -27,6 +33,12 @@ pub model ViewSelection:
     pub layout: str = ""
     pub snapshot: bytes = b""
     pub legacy: bool = false
+
+    pub def recorded_layout(self) -> Option[str]:
+        """The frozen library layout this view selects, or `None` for a project view, which stores an empty layout."""
+        if self.layout == "":
+            return None
+        return Some(self.layout)
 
 
 def view_description() -> Description:
@@ -69,20 +81,21 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
     """Read the selected generation, including immutable layouts created by previous installations."""
     path = directory.joinpath(VIEW_RECORD)
     if path.is_file():
-        data = path.read_bytes().map_err((error) => error.message())?
+        data = read_bytes(path)?
         fields = decode_graph_row(data, VIEW_ROW, view_description(), 4)?
-        legacy = match fields[2].value:
+        legacy = match fields[VIEW_LEGACY_FIELD].value:
             Value.Boolean(flag) => flag
-            _ => return Err("invalid layout version flag")
+            _ => return Err(f"invalid layout version flag in {path.0}")
 
-        snapshot = match fields[3].value:
+        snapshot = match fields[VIEW_SNAPSHOT_FIELD].value:
             Value.Binary(value) => value
-            _ => return Err("invalid library snapshot bytes")
+            _ => return Err(f"invalid library snapshot bytes in {path.0}")
 
-        layout = text(fields[1].value)?
+        layout = text(fields[VIEW_LAYOUT_FIELD].value)?
         if (layout == "") != (len(snapshot) == 0) or (layout != "" and snapshot[:4] != b"CRMB"):
-            return Err("invalid bakery view selection")
-        return Ok(Some(ViewSelection(identity=text(fields[0].value)?, layout=layout, snapshot=snapshot, legacy=legacy)))
+            return Err(f"invalid bakery view selection in {path.0}")
+        identity = text(fields[VIEW_IDENTITY_FIELD].value)?
+        return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=legacy)))
     previous = directory.joinpath(LEGACY_VIEW)
     if not previous.is_file():
         return Ok(None)
@@ -92,7 +105,7 @@ pub def read_view(directory: Path) -> Result[Option[ViewSelection], str]:
         return Ok(Some(ViewSelection(identity=identity, legacy=true)))
     layout = required_text(document, "layout")?
     if layout == "":
-        return Err("invalid library layout")
+        return Err(f"invalid library layout in {previous.0}")
     snapshot = required_text(document, "fact")?.encode("utf-8")
     return Ok(Some(ViewSelection(identity=identity, layout=layout, snapshot=snapshot, legacy=true)))
 
@@ -122,7 +135,7 @@ pub def observed_file_digest(path: Path, stamp: str) -> Result[Option[str], str]
             if not info.is_file() or info.size > 4096:
                 return Ok(None)
         None => return Ok(None)
-    data = receipt.read_bytes().map_err((error) => error.message())?
+    data = read_bytes(receipt)?
     fields = decode_graph_row(data, FILE_VIEW_ROW, file_view_description(), 2)?
     if text(fields[1].value)? != stamp:
         return Ok(None)
@@ -144,5 +157,5 @@ pub def forget_view(directory: Path) -> Result[None, str]:
     for filename in [VIEW_RECORD, LEGACY_VIEW]:
         path = directory.joinpath(filename)
         if path.is_file():
-            path.unlink().map_err((error) => error.message())?
+            io_result(path.unlink())?
     return Ok(None)

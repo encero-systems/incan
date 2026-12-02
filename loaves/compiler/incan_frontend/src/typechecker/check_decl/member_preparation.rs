@@ -1,6 +1,11 @@
 //! Property and method declaration preparation and checking.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, CallableParam, DecoratorId, Expr, FunctionBindingInfo, MethodDecl, PreparedMethodCheck,
+    PreparedPropertyCheck, Program, PropertyDecl, Receiver, ResolvedType, ScopeKind, SemanticSourceTargetKind, Span,
+    Spanned, Symbol, SymbolKind, TypeChecker, TypeInfo, TypeParam, VariableInfo, YieldContext, any_expr_in_body,
+    body_has_return_value, errors,
+};
 
 impl TypeChecker {
     /// Select the collected owner's exact generic surface for a method's `Self`. Each owner parameter is the body's

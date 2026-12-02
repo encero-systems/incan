@@ -2,6 +2,8 @@
 
 use incan_std_primitives::frozen::{FrozenBytes, FrozenStr};
 
+use crate::integer_helpers::int_length;
+
 /// Owned text through the frozen carrier's canonical Display implementation.
 pub fn format_frozen(value: FrozenStr) -> String {
     value.to_string()
@@ -9,7 +11,7 @@ pub fn format_frozen(value: FrozenStr) -> String {
 
 /// Measure static bytes without copying them.
 pub fn length_frozen_bytes(value: FrozenBytes) -> i64 {
-    value.len() as i64
+    int_length(value.len())
 }
 
 /// Copy immutable byte storage into the owned buffer sequence reads use.

@@ -1,9 +1,63 @@
 {
   "schema": "incan.release.registry-checksums/1",
   "source": "https://index.crates.io",
+  "archive_writer_bootstrap": {
+    "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+    "index_commit": "373a53a64a0c3b0bd2c7514ba800fddc87a40a8d",
+    "index_tree": "ac404adc6cc757d25dc2e4243e8a329fac0bf840",
+    "target": "aarch64-apple-darwin",
+    "profile": "debug",
+    "units": [
+      {
+        "loaf": "crates-io/ar_archive_writer",
+        "version": "0.5.3",
+        "domain": "target",
+        "features": [
+
+        ]
+      },
+      {
+        "loaf": "crates-io/object",
+        "version": "0.39.1",
+        "domain": "target",
+        "features": [
+          "archive",
+          "coff",
+          "elf",
+          "macho",
+          "pe",
+          "read",
+          "read_core",
+          "std",
+          "xcoff"
+        ]
+      }
+    ],
+    "installed": {
+      "loaf": "crates-io/memchr",
+      "version": "2.8.3",
+      "domain": "target",
+      "registry": "",
+      "target": "aarch64-apple-darwin",
+      "profile": "debug",
+      "features": [
+        "alloc",
+        "default",
+        "std"
+      ],
+      "entry": "sha256:b6654e067528fc5d7fcb1777ef40462eb3b9176e35898b6de895445d5a624635",
+      "native_unit": "sha256:83669752d9ce2bc10fdbe0237f479c315df6f72096f1e02b656d9a4f1e40dcc1",
+      "crate_name": "memchr",
+      "crate_hash": "f6ba20d80e5c1b3c88ab07b807ede5d1",
+      "payload_sha256": "fc381a505428217c64c77a2cb5bed648ff0970b4cbf906d33b881a52e1cf3d0a"
+    }
+  },
   "checksums": {
     "crates-io/aho-corasick": {
       "1.1.5": "sha256:c982642fa9e8606056828ee9a8505737230110bb1099153c79efe865c59d12ba"
+    },
+    "crates-io/ar_archive_writer": {
+      "0.5.3": "sha256:73cd58deff2140a0a8eae87e417bd01db68a33e148aa93d1e8cd837e55e312b6"
     },
     "crates-io/arrayvec": {
       "0.7.8": "sha256:d3fb67a6e08acf24fdeccbac2cb6ac4305825bd1f117462e0e6f2f193345ad56"
@@ -272,6 +326,9 @@
     },
     "crates-io/num_threads": {
       "0.1.7": "sha256:5c7398b9c8b70908f6371f47ed36737907c87c52af34c268fed0bf0ceb92ead9"
+    },
+    "crates-io/object": {
+      "0.39.1": "sha256:2e5a6c098c7a3b6547378093f5cc30bc54fd361ce711e05293a5cc589562739b"
     },
     "crates-io/once_cell": {
       "1.21.4": "sha256:9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
@@ -560,6 +617,22 @@
     },
     "crates-io/zstd-sys": {
       "2.1.0+zstd.1.5.7": "sha256:0ef0a8027ec3ee71300ab3bcbcd0393f434aa72b91ca6d635a39941deae8eea0"
+    }
+  },
+  "source_archives": {
+    "crates-io/ar_archive_writer": {
+      "0.5.3": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:869f1e3c07054dd49aabd55bc2f1fd67e7c83c6b68bc28789a59d778c7f61f4c"
+      }
+    },
+    "crates-io/object": {
+      "0.39.1": {
+        "registry": "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+        "revision": "1",
+        "checksum": "sha256:28d41c63d814b7462a29c21d25054b700c0903fa7a74b7bb0a6a73d17d3b17f3"
+      }
     }
   }
 }

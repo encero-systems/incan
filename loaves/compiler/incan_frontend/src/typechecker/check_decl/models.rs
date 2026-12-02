@@ -1,6 +1,11 @@
 //! Model declaration checking.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, CollectionTypeId, CompileError, DeriveId, DerivedKind, DerivedMember, FieldDecl, FieldInfo,
+    HashSet, ModelDecl, Program, Receiver, ResolvedTraitAdoption, ResolvedType, ScopeKind, SemanticSourceTargetKind,
+    Span, Spanned, Symbol, SymbolKind, TraitInfo, TypeChecker, TypeInfo, UNION_TYPE_NAME, Visibility,
+    collection_type_id, derives, errors, substitute_resolved_type, type_param_subst_map,
+};
 
 impl TypeChecker {
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.

@@ -35,7 +35,9 @@ use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
 use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape, parameter_storage_type};
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
+use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
+use crate::slice_inputs::vector_input_item;
 use crate::statements::{finish_return, is_nominal_type, is_owned_callable, lower_statement, return_operand};
 use crate::text_plan::clone_text;
 use crate::tuple_iterators::clone_zip;
@@ -44,7 +46,8 @@ use crate::type_parameters::merge_instance_requests;
 
 /// Store a Copy callable with its retained item type or the source-required function-pointer coercion.
 ///
-/// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment.
+/// An owned closure binding that receives a function item or pointer boxes it in a forwarding environment. A pointer
+/// binding receives an item whose frame lends slices through that item's vector-input forwarder.
 pub fn assign_callable(
     builder: &mut Builder,
     target: Place,
@@ -55,8 +58,13 @@ pub fn assign_callable(
     if target.projection != Projection::Whole {
         return Err("unsupported Body IR projected callable assignment".into());
     }
-    let source = value_type(builder, &value)?;
     let declared = place_type(&builder.locals, &target);
+    let value = if pointer_storage {
+        vector_input_item(builder, value, &declared, span)?
+    } else {
+        value
+    };
+    let source = value_type(builder, &value)?;
     if let PlanType::Closure(signature) = &declared {
         // A closure holding borrowed captures keeps its borrowing object in the binding.
         if matches!(&source, PlanType::BorrowingClosure(held) | PlanType::ExclusiveClosure(held) if held == signature) {
@@ -67,7 +75,7 @@ pub fn assign_callable(
     }
     let context = format!("binding in {}", builder.name);
     let (ty, operation) = function_assignment(&declared, &source, value, pointer_storage, &context)?;
-    builder.locals[target.local as usize].ty = ty;
+    builder.locals[table_position(target.local)].ty = ty;
     record_partial(builder, target.local, Vec::new());
     builder.emit(plan_assign(target, operation, span));
     Ok(())
@@ -162,7 +170,7 @@ fn hold_closure(
 ) -> Result<(), String> {
     let consumes_environment = matches!(&object_type, PlanType::ClosureOnce(_));
     if local <= builder.parameter_count || builder.materialized_closures.contains(&local) {
-        match &builder.locals[local as usize].ty {
+        match &builder.locals[table_position(local)].ty {
             PlanType::Closure(held) => {
                 if consumes_environment {
                     return Err("unsupported Body IR binding changing callable consumption".into());
@@ -182,7 +190,7 @@ fn hold_closure(
             _ => {}
         }
     }
-    builder.locals[local as usize].ty = object_type;
+    builder.locals[table_position(local)].ty = object_type;
     if !builder.materialized_closures.contains(&local) {
         builder.materialized_closures.push(local);
     }
@@ -272,7 +280,7 @@ pub fn lower_closure(
             builder.emit(plan_assign(held.clone(), item, span));
             return assign_callable(builder, target, read_place(held, false, span), true, span);
         }
-        builder.locals[target.local as usize].ty = item_type;
+        builder.locals[table_position(target.local)].ty = item_type;
         record_partial(builder, target.local, Vec::new());
         builder.emit(plan_assign(target, item, span));
         return Ok(());
@@ -409,22 +417,22 @@ fn lift_closure(
     };
     let mut arguments = captures.to_vec();
     arguments.extend_from_slice(inputs);
-    let count = arguments.len() as i64;
+    let count = plan_index(arguments.len());
     let lifted_parameters = argument_parameters(&arguments, span);
     let mut lifted = lifted_frame(builder, name, &arguments, result.clone(), span);
     lifted.consuming_closure_frame = closure.consumes_environment;
     for (index, captured_local) in closure.capture_locals.iter().enumerate().take(captures.len()) {
-        let destination = captured_local.index() as i64 + 1 + count;
+        let destination = i64::from(captured_local.0) + 1 + count;
         // A borrowed capture retains the reference that the callback lends to this invocation.
         let captured = if borrowed_capture(&arguments[index]) {
             arguments[index].clone()
         } else {
-            lifted.locals[destination as usize].ty.clone()
+            lifted.locals[table_position(destination)].ty.clone()
         };
         bind_closure_input(
             &mut lifted,
             destination,
-            index as i64 + 1,
+            plan_index(index) + 1,
             &arguments[index],
             &captured,
             span,
@@ -477,9 +485,9 @@ fn bind_closure_parameters(
 ) -> Result<(), String> {
     let mut position = start;
     for parameter in parameters {
-        let destination = parameter.local.index() as i64 + 1 + count;
+        let destination = i64::from(parameter.local.0) + 1 + count;
         if let CallableParamDefault::Required = parameter.default {
-            let declared = lifted.locals[destination as usize].ty.clone();
+            let declared = lifted.locals[table_position(destination)].ty.clone();
             // A closure checked against a callable type whose input is `mut` takes that input as the borrow too.
             let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position];
             let mut storage = parameter_storage_type(&declared, mutable);
@@ -492,13 +500,13 @@ fn bind_closure_parameters(
                     parameter.input_access,
                 )?;
             }
-            let argument = position as i64 + 1;
+            let argument = plan_index(position) + 1;
             bind_closure_input(lifted, destination, argument, &arguments[position], &storage, span)?;
             position += 1;
         } else {
             // The supplied flag comes first, then the value it describes.
             let value_type = arguments[position + 1].clone();
-            let flag_slot = position as i64 + 1;
+            let flag_slot = plan_index(position) + 1;
             bind_defaulted_parameter(module, lifted, parameter, destination, flag_slot, value_type, span)?;
             position += 2;
         }
@@ -531,7 +539,7 @@ pub fn lifted_frame(
     result: PlanType,
     span: &SourceSpan,
 ) -> Builder {
-    let count = arguments.len() as i64;
+    let count = plan_index(arguments.len());
     let mut locals = Vec::with_capacity(1 + arguments.len() + builder.locals.len());
     locals.push(Local {
         ty: result,
@@ -541,7 +549,7 @@ pub fn lifted_frame(
         ty: argument.clone(),
         span: span.clone(),
     }));
-    let first = (1 + builder.local_offset) as usize;
+    let first = table_position(1 + builder.local_offset);
     locals.extend(builder.locals.iter().skip(first).cloned());
     // Only the enclosing frame's own Body IR slots move into the lifted frame; a deferred default's caller locals sit
     // below its offset and stay behind.
@@ -681,7 +689,7 @@ pub fn lower_generator_expression(
         operands.push(operand);
         capture_types.push(ty);
     }
-    let bindings: Vec<i64> = body.capture_locals.iter().map(|local| local.index() as i64).collect();
+    let bindings: Vec<i64> = body.capture_locals.iter().map(|local| i64::from(local.0)).collect();
     let item = source_item(builder, &first)?;
     let name = format!("__incan_generator_step_{}_{}", builder.name, builder.synthesized.len());
     let StatementKind::Loop { body: block } = &body.stmts[1].kind else {
@@ -836,7 +844,7 @@ pub fn later_clause_index(builder: &Builder, iterator: i64) -> i64 {
         .step_clauses
         .iter()
         .position(|clause| clause.0 == iterator)
-        .map_or(-1, |index| index as i64)
+        .map_or(-1, plan_index)
 }
 
 /// Return a later `for` clause's own chain as the step's result, as legacy's nested `flat_map` does.
@@ -891,7 +899,7 @@ pub fn lower_later_clause(
 /// Snapshot a list, set or zip source per item, or move a generator the step built.
 fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<Operand, String> {
     let place = plan_place(slot, span);
-    let ty = builder.locals[slot as usize].ty.clone();
+    let ty = builder.locals[table_position(slot)].ty.clone();
     match &ty {
         PlanType::Set(_) => {
             let snapshot = cloned_collection(builder, place, span)?;
@@ -921,7 +929,7 @@ fn clause_source(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<
 /// Copy a scalar or clone an owned snapshot or callable so the outer step retains its reusable environment.
 fn environment_operand(builder: &mut Builder, slot: i64, span: &SourceSpan) -> Result<Operand, String> {
     let place = plan_place(slot, span);
-    let ty = builder.locals[slot as usize].ty.clone();
+    let ty = builder.locals[table_position(slot)].ty.clone();
     if !step_capture_type(&ty) {
         return Err(
             "unsupported Body IR generator expression clause environment outside scalars, owned text and lists".into(),
@@ -963,10 +971,10 @@ fn bind_step_arguments(
     bindings: &[i64],
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let count = arguments.len() as i64;
+    let count = plan_index(arguments.len());
     for (index, (argument, binding)) in arguments.iter().zip(bindings).enumerate() {
         let destination = binding + 1 + count;
-        if lifted.locals[destination as usize].ty != *argument {
+        if lifted.locals[table_position(destination)].ty != *argument {
             return Err("unsupported Body IR generator expression item binding".into());
         }
         // A tuple item holding text, such as an `enumerate` pair over strings, is owned like text.
@@ -974,7 +982,7 @@ fn bind_step_arguments(
             || is_owned_list(argument)
             || tuple_has_owners(argument)
             || matches!(argument, PlanType::ZipIterator(..) | PlanType::Closure(_));
-        let value = read_place(plan_place(index as i64 + 1, span), owned, span);
+        let value = read_place(plan_place(plan_index(index) + 1, span), owned, span);
         lifted.emit(plan_assign(plan_place(destination, span), RvalueKind::Use(value), span));
         if owned {
             lifted.owned.push(destination);
@@ -996,7 +1004,7 @@ pub fn bind_closure_input(
     if storage != ty {
         return Err("invalid Body IR closure argument type".into());
     }
-    lifted.locals[destination as usize].ty = storage.clone();
+    lifted.locals[table_position(destination)].ty = storage.clone();
     // Text and an owned collection, model, enum or carrier input move into the local the body reads, which then owns
     // them; an exclusive borrow moves in too, and every other input is a copy or a shared view.
     let owned = *ty == PlanType::String

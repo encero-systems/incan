@@ -158,6 +158,7 @@ mod sealed {
     impl IncanInt for i64 {
         #[inline]
         fn to_float(self) -> f64 {
+            // Rust names no lossy integer-to-float conversion; `as` is the one that rounds to nearest, ties to even.
             self as f64
         }
         #[inline]
@@ -391,7 +392,7 @@ impl PyModImpl<f64> for i64 {
     /// Float remainder of a widened integer dividend; a zero divisor raises `float modulo`.
     #[inline]
     fn py_mod(self, rhs: f64) -> Self::Output {
-        py_mod_f64(self as f64, rhs)
+        py_mod_f64(<i64 as sealed::IncanInt>::to_float(self), rhs)
     }
 }
 
@@ -400,7 +401,7 @@ impl PyModImpl<i64> for f64 {
     /// Float remainder by a widened integer divisor; a zero divisor raises `float modulo`.
     #[inline]
     fn py_mod(self, rhs: i64) -> Self::Output {
-        py_mod_f64(self, rhs as f64)
+        py_mod_f64(self, <i64 as sealed::IncanInt>::to_float(rhs))
     }
 }
 
@@ -438,7 +439,7 @@ impl PyFloorDivImpl<f64> for i64 {
     /// Float floor division of a widened integer dividend; a zero divisor raises `float floor division by zero`.
     #[inline]
     fn py_floor_div(self, rhs: f64) -> Self::Output {
-        py_floor_div_f64(self as f64, rhs)
+        py_floor_div_f64(<i64 as sealed::IncanInt>::to_float(self), rhs)
     }
 }
 
@@ -447,7 +448,7 @@ impl PyFloorDivImpl<i64> for f64 {
     /// Float floor division by a widened integer divisor; a zero divisor raises `float floor division by zero`.
     #[inline]
     fn py_floor_div(self, rhs: i64) -> Self::Output {
-        py_floor_div_f64(self, rhs as f64)
+        py_floor_div_f64(self, <i64 as sealed::IncanInt>::to_float(rhs))
     }
 }
 
@@ -888,80 +889,155 @@ where
     value.incan_saturating_resize()
 }
 
+/// Resize `value` into `U`, or clamp it to `minimum` when it lies below `U`'s range and to `maximum` when above it.
+///
+/// The saturating resizes pass `U`'s own bounds and whether `value` is negative, so a value `U` holds keeps it and any
+/// other one becomes the nearer bound, exactly as clamping through a wider integer does.
+fn clamped_resize<T, U: TryFrom<T>>(value: T, below: bool, minimum: U, maximum: U) -> U {
+    U::try_from(value).unwrap_or(if below { minimum } else { maximum })
+}
+
+/// Implement [`IncanSaturatingResize`] from one signed source to each listed signed target, clamping to the target's
+/// range.
+///
+/// `impl_saturating_signed_to_signed_for_src!(i32 => i8, i16)` expands to one impl per target:
+///
+/// ```ignore
+/// impl IncanSaturatingResize<i8> for i32 {
+///     fn incan_saturating_resize(self) -> i8 {
+///         clamped_resize(self, self < 0, i8::MIN, i8::MAX)
+///     }
+/// }
+/// // ... and the same for i16
+/// ```
+///
+/// One generic impl would need a numeric-conversion trait bound that the standard library does not provide, so the
+/// impls are generated per pair.
 macro_rules! impl_saturating_signed_to_signed_for_src {
     ($src:ty => $($dst:ty),* $(,)?) => {
         $(
             impl IncanSaturatingResize<$dst> for $src {
                 /// Resize an integer and clamp to the signed target range.
                 fn incan_saturating_resize(self) -> $dst {
-                    (self as i128).clamp(<$dst>::MIN as i128, <$dst>::MAX as i128) as $dst
+                    clamped_resize(self, self < 0, <$dst>::MIN, <$dst>::MAX)
                 }
             }
         )*
     };
 }
 
+/// Implement signed-to-signed saturating resizes from each listed source to every signed width.
+///
+/// `impl_saturating_signed_to_signed!(i8, i64)` expands to
+/// `impl_saturating_signed_to_signed_for_src!(i8 => i8, i16, i32, i64, i128, isize);` and the same line for `i64`.
 macro_rules! impl_saturating_signed_to_signed {
     ($($src:ty),* $(,)?) => {
         $(impl_saturating_signed_to_signed_for_src!($src => i8, i16, i32, i64, i128, isize);)*
     };
 }
 
+/// Implement [`IncanSaturatingResize`] from one signed source to each listed unsigned target: negative values become
+/// zero and larger values stop at the target maximum.
+///
+/// `impl_saturating_signed_to_unsigned_for_src!(i32 => u8)` expands to:
+///
+/// ```ignore
+/// impl IncanSaturatingResize<u8> for i32 {
+///     fn incan_saturating_resize(self) -> u8 {
+///         clamped_resize(self, self < 0, 0, u8::MAX)
+///     }
+/// }
+/// ```
 macro_rules! impl_saturating_signed_to_unsigned_for_src {
     ($src:ty => $($dst:ty),* $(,)?) => {
         $(
             impl IncanSaturatingResize<$dst> for $src {
                 /// Resize a signed integer and clamp negative values to zero for unsigned targets.
                 fn incan_saturating_resize(self) -> $dst {
-                    if self <= 0 {
-                        0
-                    } else {
-                        (self as u128).min(<$dst>::MAX as u128) as $dst
-                    }
+                    clamped_resize(self, self < 0, 0, <$dst>::MAX)
                 }
             }
         )*
     };
 }
 
+/// Implement signed-to-unsigned saturating resizes from each listed source to every unsigned width.
+///
+/// `impl_saturating_signed_to_unsigned!(i32)` expands to
+/// `impl_saturating_signed_to_unsigned_for_src!(i32 => u8, u16, u32, u64, u128, usize);`.
 macro_rules! impl_saturating_signed_to_unsigned {
     ($($src:ty),* $(,)?) => {
         $(impl_saturating_signed_to_unsigned_for_src!($src => u8, u16, u32, u64, u128, usize);)*
     };
 }
 
+/// Implement [`IncanSaturatingResize`] from one unsigned source to each listed signed target, stopping at the target
+/// maximum.
+///
+/// `impl_saturating_unsigned_to_signed_for_src!(u32 => i8)` expands to:
+///
+/// ```ignore
+/// impl IncanSaturatingResize<i8> for u32 {
+///     fn incan_saturating_resize(self) -> i8 {
+///         clamped_resize(self, false, i8::MIN, i8::MAX)
+///     }
+/// }
+/// ```
 macro_rules! impl_saturating_unsigned_to_signed_for_src {
     ($src:ty => $($dst:ty),* $(,)?) => {
         $(
             impl IncanSaturatingResize<$dst> for $src {
                 /// Resize an unsigned integer and clamp to the signed target maximum.
                 fn incan_saturating_resize(self) -> $dst {
-                    (self as u128).min(<$dst>::MAX as u128) as $dst
+                    clamped_resize(self, false, <$dst>::MIN, <$dst>::MAX)
                 }
             }
         )*
     };
 }
 
+/// Implement unsigned-to-signed saturating resizes from each listed source to every signed width.
+///
+/// `impl_saturating_unsigned_to_signed!(u32)` expands to
+/// `impl_saturating_unsigned_to_signed_for_src!(u32 => i8, i16, i32, i64, i128, isize);`.
 macro_rules! impl_saturating_unsigned_to_signed {
     ($($src:ty),* $(,)?) => {
         $(impl_saturating_unsigned_to_signed_for_src!($src => i8, i16, i32, i64, i128, isize);)*
     };
 }
 
+/// Implement [`IncanSaturatingResize`] from one unsigned source to each listed unsigned target, stopping at the target
+/// maximum.
+///
+/// `impl_saturating_unsigned_to_unsigned_for_src!(u32 => u8)` expands to:
+///
+/// ```ignore
+/// impl IncanSaturatingResize<u8> for u32 {
+///     fn incan_saturating_resize(self) -> u8 {
+///         clamped_resize(self, false, u8::MIN, u8::MAX)
+///     }
+/// }
+/// ```
+///
+/// This body matches the unsigned-to-signed one; the two stay separate macros so each family names its own target
+/// list and doc.
 macro_rules! impl_saturating_unsigned_to_unsigned_for_src {
     ($src:ty => $($dst:ty),* $(,)?) => {
         $(
             impl IncanSaturatingResize<$dst> for $src {
                 /// Resize an unsigned integer and clamp to the unsigned target maximum.
                 fn incan_saturating_resize(self) -> $dst {
-                    (self as u128).min(<$dst>::MAX as u128) as $dst
+                    clamped_resize(self, false, <$dst>::MIN, <$dst>::MAX)
                 }
             }
         )*
     };
 }
 
+/// Implement unsigned-to-unsigned saturating resizes from each listed source to every unsigned width.
+///
+/// `impl_saturating_unsigned_to_unsigned!(u32)` expands to
+/// `impl_saturating_unsigned_to_unsigned_for_src!(u32 => u8, u16, u32, u64, u128, usize);`.
 macro_rules! impl_saturating_unsigned_to_unsigned {
     ($($src:ty),* $(,)?) => {
         $(impl_saturating_unsigned_to_unsigned_for_src!($src => u8, u16, u32, u64, u128, usize);)*

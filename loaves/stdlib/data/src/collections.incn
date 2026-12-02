@@ -10,17 +10,11 @@ from rust::incan_std_primitives::errors import raise_key_error, raise_value_erro
 pub from std.hash import xxh3_64
 pub from std.traits.error import Error
 from crate.collections._ordinal_bytes import (
+    _ByteWriter,
     _compact_width,
     _ordinal_key_section,
     _ordinal_lookup_section,
-    _append_section,
-    _append_bytes,
-    _append_compact_int,
-    _append_u16_le,
-    _append_u16_prefixed_bytes,
     _utf8_bytes,
-    _append_u64_le,
-    _append_byte,
     _read_compact_int,
     _read_u16_le,
     _read_u64_le,
@@ -245,25 +239,25 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
 
         mut keys: list[K] = []
         mut key_byte_values: list[bytes] = []
-        mut key_records: list[u8] = []
-        mut key_offsets: list[u8] = []
+        mut key_records = _ByteWriter()
+        mut key_offsets = _ByteWriter()
         mut ordinal_values: list[int] = []
-        mut ordinals: list[u8] = []
+        mut ordinals = _ByteWriter()
         mut hash_values: list[int] = []
         mut slots_values: list[int] = []
         mut offset = 0
         for _ in range(slot_count):
             slots_values.append(0)
-        _append_compact_int(key_offsets, offset, key_offset_width)
+        key_offsets.append_compact_int(offset, key_offset_width)
         for index in range(len(canonical_records)):
             record = canonical_records[index]
             keys.append(record.key)
             key_byte_values.append(record.key_bytes)
-            _append_bytes(key_records, record.key_bytes)
+            key_records.append_bytes(record.key_bytes)
             offset += len(record.key_bytes)
-            _append_compact_int(key_offsets, offset, key_offset_width)
+            key_offsets.append_compact_int(offset, key_offset_width)
             ordinal_values.append(record.ordinal)
-            _append_compact_int(ordinals, record.ordinal, ordinal_width)
+            ordinals.append_compact_int(record.ordinal, ordinal_width)
             hash_values.append(record.hash)
             if slot_count > 0:
                 mut slot = record.hash % slot_count
@@ -271,21 +265,21 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     slot = (slot + 1) % slot_count
                 slots_values[slot] = index + 1
 
-        mut slots: list[u8] = []
+        mut slots = _ByteWriter()
         for value in slots_values:
-            _append_compact_int(slots, value, slot_width)
+            slots.append_compact_int(value, slot_width)
 
         return OrdinalMap(
             key_values=keys,
-            key_records=key_records,
+            key_records=key_records.buffer,
             key_byte_values=key_byte_values,
-            key_offsets=key_offsets,
+            key_offsets=key_offsets.buffer,
             key_offset_width=key_offset_width,
-            ordinals=ordinals,
+            ordinals=ordinals.buffer,
             ordinal_values=ordinal_values,
             ordinal_width=ordinal_width,
             hash_values=hash_values,
-            slots=slots,
+            slots=slots.buffer,
             slot_values=slots_values,
             slot_width=slot_width,
             slot_count_value=slot_count,
@@ -444,7 +438,18 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
             ordinal = _read_compact_int(ordinal_section, index * ordinal_width, ordinal_width)
             pairs.append((records[index], ordinal))
         decoded = OrdinalMap.from_pairs(pairs)?
-        if decoded.ordinal_width != ordinal_width:
+        decoded._validate_encoded_sections(ordinal_width, key_section, lookup_section, metadata_section)?
+        return Ok(decoded)
+
+    def _validate_encoded_sections(
+        self,
+        ordinal_width: int,
+        key_section: bytes,
+        lookup_section: bytes,
+        metadata_section: bytes,
+    ) -> Result[None, OrdinalMapError]:
+        """Require the stored width and sections to match the canonical encoding of this map."""
+        if self.ordinal_width != ordinal_width:
             return Err(
                 _ordinal_map_error(
                     OrdinalMapErrorKind.NonCanonicalOrdinalWidth,
@@ -452,7 +457,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        expected_key_section = _ordinal_key_section(decoded.key_offset_width, decoded.key_offsets, decoded.key_records)
+        expected_key_section = _ordinal_key_section(self.key_offset_width, self.key_offsets, self.key_records)
         if key_section != expected_key_section:
             return Err(
                 _ordinal_map_error(
@@ -461,7 +466,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        expected_lookup_section = _ordinal_lookup_section(decoded.slot_width, decoded.slot_count_value, decoded.slots)
+        expected_lookup_section = _ordinal_lookup_section(self.slot_width, self.slot_count_value, self.slots)
         if lookup_section != expected_lookup_section:
             return Err(
                 _ordinal_map_error(
@@ -470,7 +475,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        if metadata_section != decoded.metadata:
+        if metadata_section != self.metadata:
             return Err(
                 _ordinal_map_error(
                     OrdinalMapErrorKind.UnsupportedMetadata,
@@ -478,7 +483,7 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
                     0,
                 ),
             )
-        return Ok(decoded)
+        return Ok(None)
 
     def __len__(self) -> int:
         """Return the number of keys."""
@@ -593,20 +598,20 @@ pub class OrdinalMap[K with (Clone, OrdinalKey)]:
         """Serialize this map using the deterministic `INCAN_ORDMAP` binary container."""
         key_section = _ordinal_key_section(self.key_offset_width, self.key_offsets, self.key_records)
         lookup_section = _ordinal_lookup_section(self.slot_width, self.slot_count_value, self.slots)
-        mut out: list[u8] = []
-        _append_bytes(out, _ordinal_map_magic())
-        _append_u16_le(out, _ORDINAL_MAP_VERSION)
-        _append_u16_le(out, _ORDINAL_MAP_FLAGS)
-        _append_u16_prefixed_bytes(out, _utf8_bytes(self.key_encoding_value))
-        _append_u64_le(out, len(self.key_values))
-        _append_byte(out, self.ordinal_width)
-        _append_u16_prefixed_bytes(out, _utf8_bytes(self.lookup_algorithm_value))
-        _append_byte(out, self.verification_mode_value)
-        _append_section(out, key_section)
-        _append_section(out, self.ordinals)
-        _append_section(out, lookup_section)
-        _append_section(out, self.metadata)
-        return out
+        mut out = _ByteWriter()
+        out.append_bytes(_ordinal_map_magic())
+        out.append_u16_le(_ORDINAL_MAP_VERSION)
+        out.append_u16_le(_ORDINAL_MAP_FLAGS)
+        out.append_u16_prefixed_bytes(_utf8_bytes(self.key_encoding_value))
+        out.append_u64_le(len(self.key_values))
+        out.append_byte(self.ordinal_width)
+        out.append_u16_prefixed_bytes(_utf8_bytes(self.lookup_algorithm_value))
+        out.append_byte(self.verification_mode_value)
+        out.append_section(key_section)
+        out.append_section(self.ordinals)
+        out.append_section(lookup_section)
+        out.append_section(self.metadata)
+        return out.buffer
 
     def _ordinal_at(self, record_index: int) -> int:
         """Return the stored ordinal for a compact record index."""

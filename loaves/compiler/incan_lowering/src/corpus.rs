@@ -21,6 +21,9 @@ use incan_semantics_core::body_ir::{
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId, IncanType};
 use serde::{Deserialize, Serialize};
 
+use crate::file_access::{self, FileAccessError};
+use crate::plan_indices::plan_index;
+
 /// The serde-skipped facts of one Body.
 #[derive(Serialize, Deserialize, Default)]
 pub struct BodyExtras {
@@ -168,6 +171,64 @@ pub fn inject(module: &mut BodyIrModule, extras: ModuleExtras) {
     }
 }
 
+/// Why a corpus or a recording of one cannot be read or written.
+#[derive(Debug, thiserror::Error)]
+pub enum CorpusError {
+    /// The corpus's `cases/` directory cannot be listed.
+    #[error("cannot list cases: {0}")]
+    ListCases(std::io::Error),
+    /// A case or publication file holds no postcard encoding of its record.
+    #[error("cannot decode {}: {source}", path.display())]
+    Decode { path: PathBuf, source: postcard::Error },
+    /// No blob with this digest can be read.
+    #[error("missing blob {digest}: {source}")]
+    MissingBlob { digest: String, source: std::io::Error },
+    /// A blob read as text is not UTF-8.
+    #[error("blob {digest} is not text: {source}")]
+    NotText {
+        digest: String,
+        source: std::string::FromUtf8Error,
+    },
+    /// A module reference is not `<module digest>+<sidecar digest>`.
+    #[error("invalid module reference {0}")]
+    ModuleReference(String),
+    /// A module blob does not decode as Body IR.
+    #[error("module {digest}: {source}")]
+    Module { digest: String, source: postcard::Error },
+    /// A module's sidecar blob does not decode as its skipped facts.
+    #[error("sidecar {digest}: {source}")]
+    Sidecar { digest: String, source: postcard::Error },
+    /// Produced plan bytes do not decode as a plan.
+    #[error("produced plan does not decode: {0}")]
+    ProducedPlan(postcard::Error),
+    /// A case file, or a file of a restored or recorded directory, cannot be read, listed, written, copied or removed;
+    /// the failure names the operation and the path.
+    #[error("{0}")]
+    FileAccess(#[from] FileAccessError),
+    /// A recorded case does not encode.
+    #[error("cannot encode corpus case {file_name}: {source}")]
+    EncodeCase { file_name: String, source: postcard::Error },
+    /// A recorded publication does not encode.
+    #[error("cannot encode the publication of plan {plan_digest}: {source}")]
+    EncodePublication {
+        plan_digest: String,
+        source: postcard::Error,
+    },
+    /// A recording's destination already exists.
+    #[error("recording destination {} already exists", .0.display())]
+    RecordingExists(PathBuf),
+    /// Call answers differed from their references, so the replay's outputs cannot be recorded.
+    #[error("refusing to record: {count} call answers differ from the reference; first: {first}")]
+    AnswersDiffer { count: usize, first: String },
+}
+
+impl From<CorpusError> for String {
+    /// Render a corpus failure as the text the replay reports it with.
+    fn from(error: CorpusError) -> Self {
+        error.to_string()
+    }
+}
+
 /// A corpus directory and the blobs it shares between cases.
 pub struct Corpus {
     root: PathBuf,
@@ -182,9 +243,9 @@ impl Corpus {
     }
 
     /// Every case file, in name order.
-    pub fn cases(&self) -> Result<Vec<PathBuf>, String> {
+    pub fn cases(&self) -> Result<Vec<PathBuf>, CorpusError> {
         let mut cases: Vec<PathBuf> = std::fs::read_dir(self.root.join("cases"))
-            .map_err(|error| format!("cannot list cases: {error}"))?
+            .map_err(CorpusError::ListCases)?
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|extension| extension == "case"))
@@ -194,71 +255,78 @@ impl Corpus {
     }
 
     /// Decode the captured case at `path`; refuses a file that cannot be read or is not an encoded case.
-    pub fn case(&self, path: &Path) -> Result<Case, String> {
-        let bytes = std::fs::read(path).map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-        postcard::from_bytes(&bytes).map_err(|error| format!("cannot decode {}: {error}", path.display()))
+    pub fn case(&self, path: &Path) -> Result<Case, CorpusError> {
+        let bytes = file_access::read_file(path)?;
+        postcard::from_bytes(&bytes).map_err(|source| CorpusError::Decode {
+            path: path.to_path_buf(),
+            source,
+        })
     }
 
     /// The bytes of the shared blob with this digest; refuses a missing blob.
-    pub fn blob(&self, digest: &str) -> Result<Vec<u8>, String> {
-        std::fs::read(self.root.join("blobs").join(digest)).map_err(|error| format!("missing blob {digest}: {error}"))
+    pub fn blob(&self, digest: &str) -> Result<Vec<u8>, CorpusError> {
+        std::fs::read(self.root.join("blobs").join(digest)).map_err(|source| CorpusError::MissingBlob {
+            digest: digest.to_owned(),
+            source,
+        })
     }
 
     /// The shared blob with this digest as UTF-8 text; refuses a missing blob or one that is not UTF-8.
-    pub fn text(&self, digest: &str) -> Result<String, String> {
-        String::from_utf8(self.blob(digest)?).map_err(|error| format!("blob {digest} is not text: {error}"))
+    pub fn text(&self, digest: &str) -> Result<String, CorpusError> {
+        String::from_utf8(self.blob(digest)?).map_err(|source| CorpusError::NotText {
+            digest: digest.to_owned(),
+            source,
+        })
     }
 
     /// Decode one module reference (`<module digest>+<sidecar digest>`) into the module the reference lowered.
-    pub fn module(&self, reference: &str) -> Result<BodyIrModule, String> {
+    pub fn module(&self, reference: &str) -> Result<BodyIrModule, CorpusError> {
         let (module, extras) = reference
             .split_once('+')
-            .ok_or_else(|| format!("invalid module reference {reference}"))?;
+            .ok_or_else(|| CorpusError::ModuleReference(reference.to_owned()))?;
         let mut decoded: BodyIrModule =
-            postcard::from_bytes(&self.blob(module)?).map_err(|error| format!("module {module}: {error}"))?;
+            postcard::from_bytes(&self.blob(module)?).map_err(|source| CorpusError::Module {
+                digest: module.to_owned(),
+                source,
+            })?;
         let extras: ModuleExtras =
-            postcard::from_bytes(&self.blob(extras)?).map_err(|error| format!("sidecar {extras}: {error}"))?;
+            postcard::from_bytes(&self.blob(extras)?).map_err(|source| CorpusError::Sidecar {
+                digest: extras.to_owned(),
+                source,
+            })?;
         inject(&mut decoded, extras);
         Ok(decoded)
     }
 
     /// Decode each module reference in order, refusing at the first that does not decode.
-    pub fn modules(&self, references: &[String]) -> Result<Vec<BodyIrModule>, String> {
+    pub fn modules(&self, references: &[String]) -> Result<Vec<BodyIrModule>, CorpusError> {
         references.iter().map(|reference| self.module(reference)).collect()
     }
 
     /// The shared text blobs with these digests, in order.
-    pub fn texts(&self, digests: &[String]) -> Result<Vec<String>, String> {
+    pub fn texts(&self, digests: &[String]) -> Result<Vec<String>, CorpusError> {
         digests.iter().map(|digest| self.text(digest)).collect()
     }
 
     /// Restore a captured directory snapshot into `directory`.
     /// Make a directory's files exactly the captured ones; subdirectories, which a capture does not record, stay.
-    pub fn reset(&self, files: &[(String, String)], directory: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
-            let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
-            if path.is_file() && !files.iter().any(|(file, _)| Some(file) == name.as_ref()) {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-            }
-        }
-        self.restore(files, directory)
+    pub fn reset(&self, files: &[(String, String)], directory: &Path) -> Result<(), CorpusError> {
+        self.reset_renamed(files, directory, &BTreeMap::new())
     }
 
     /// The report files the driver published for the plan with this digest, by name, when the capture holds them.
-    pub fn publication(&self, digest: &str) -> Result<Option<Vec<(String, Vec<u8>)>>, String> {
+    pub fn publication(&self, digest: &str) -> Result<Option<Vec<(String, Vec<u8>)>>, CorpusError> {
         let path = self.root.join("publications").join(format!("{digest}.publication"));
         let Ok(bytes) = std::fs::read(&path) else {
             return Ok(None);
         };
         postcard::from_bytes(&bytes)
             .map(Some)
-            .map_err(|error| format!("cannot decode {}: {error}", path.display()))
+            .map_err(|source| CorpusError::Decode { path, source })
     }
 
     /// Write each captured file into `directory` as the reference wrote it, leaving every other file in place.
-    pub fn restore(&self, files: &[(String, String)], directory: &Path) -> Result<(), String> {
+    pub fn restore(&self, files: &[(String, String)], directory: &Path) -> Result<(), CorpusError> {
         self.restore_renamed(files, directory, &BTreeMap::new())
     }
 
@@ -269,13 +337,12 @@ impl Corpus {
         files: &[(String, String)],
         directory: &Path,
         names: &BTreeMap<i64, String>,
-    ) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-        for entry in std::fs::read_dir(directory).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
+    ) -> Result<(), CorpusError> {
+        file_access::create_dir(directory)?;
+        for path in file_access::read_dir(directory)? {
             let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
             if path.is_file() && !files.iter().any(|(file, _)| Some(file) == name.as_ref()) {
-                std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+                file_access::remove_file(&path)?;
             }
         }
         self.restore_renamed(files, directory, names)
@@ -288,8 +355,8 @@ impl Corpus {
         files: &[(String, String)],
         directory: &Path,
         names: &BTreeMap<i64, String>,
-    ) -> Result<(), String> {
-        std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    ) -> Result<(), CorpusError> {
+        file_access::create_dir(directory)?;
         for (name, digest) in files {
             let mut bytes = self.blob(digest)?;
             if name.ends_with(".incnfunction")
@@ -297,7 +364,7 @@ impl Corpus {
             {
                 bytes = renamed;
             }
-            std::fs::write(directory.join(name), bytes).map_err(|error| error.to_string())?;
+            file_access::write_file(directory.join(name), bytes)?;
         }
         Ok(())
     }
@@ -412,12 +479,11 @@ fn initializer_names(plan: &Plan) -> BTreeMap<i64, String> {
     names
 }
 
-/// Each produced module initializer's name by the slot it initializes, read from a produced plan's bytes.
-pub fn produced_initializers(produced: &[u8]) -> BTreeMap<i64, String> {
-    match postcard::from_bytes::<Plan>(produced) {
-        Ok(plan) => initializer_names(&plan),
-        Err(_) => BTreeMap::new(),
-    }
+/// Each produced module initializer's name by the slot it initializes, read from a produced plan's bytes, or why the
+/// bytes are not a plan.
+pub fn produced_initializers(produced: &[u8]) -> Result<BTreeMap<i64, String>, CorpusError> {
+    let plan = postcard::from_bytes::<Plan>(produced).map_err(CorpusError::ProducedPlan)?;
+    Ok(initializer_names(&plan))
 }
 
 /// Rename every reference initializer a function's call terminators name.
@@ -485,7 +551,7 @@ fn placeholder_references(identities: &[ProductNominal]) -> Vec<NominalReference
         .enumerate()
         .map(|(index, nominal)| NominalReference {
             kind: nominal.kind.clone(),
-            index: index as i64,
+            index: plan_index(index),
             name: String::new(),
         })
         .collect()
@@ -527,4 +593,21 @@ pub fn renamed_product(encoded: &[u8], names: &BTreeMap<i64, String>) -> Option<
         rename_calls(frame, names);
     }
     reencoded(&record, &parts, &identities)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Bytes that are not a produced plan are refused with the decode error, never read as a plan without module
+    /// initializers.
+    #[test]
+    fn produced_initializers_refuse_bytes_that_are_not_a_plan() {
+        let refusal = super::produced_initializers(&[0xff, 0xff, 0xff]).err();
+        assert!(
+            refusal.as_ref().is_some_and(|refusal| {
+                matches!(refusal, super::CorpusError::ProducedPlan(_))
+                    && refusal.to_string().starts_with("produced plan does not decode: ")
+            }),
+            "{refusal:?}"
+        );
+    }
 }

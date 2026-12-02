@@ -4,8 +4,7 @@ from rust::std::env import args
 from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.fs import Path
-from std.regex import Regex
-from check_support import read, repository_root, source_lines, write_stderr
+from check_support import compile_pattern, filesystem_error, read, repository_root, source_lines, write_stderr
 
 const USAGE: str = "usage: incan run scripts/check_doc_paths.incn -- [-h] [--root ROOT] [--allow ALLOW] [--list]"
 const HELP: str = """
@@ -65,14 +64,14 @@ def run() -> Result[int, str]:
     # 1. Read options and fail closed on malformed exceptions.
     arguments: list[str] = [argument for argument in args()]
     options = command_options(arguments[1:])
-    root = options.root.resolve().map_err((error) => error.message())?
+    root = options.root.resolve().map_err(filesystem_error)?
     mut allow_path = root.joinpath("scripts/check_doc_paths.allow")
     if options.allow != "":
         allow_path = Path(options.allow)
     allowed = read_allowlist(allow_path)?
-    pattern = Regex(
+    pattern = compile_pattern(
         "(?:^|[^\\w/.-])((?:src|crates|loaves|workspaces|tests|scripts|\\.agents|\\.github)/[A-Za-z0-9_./*{},?-]*)"
-    ).map_err((error) => error.message())?
+    )?
 
     # 2. Inventory and check every expanded path.
     mut checked = 0
@@ -154,7 +153,7 @@ pub def documents(root: Path) -> Result[list[str], str]:
         mut pattern = "*.md"
         if tree == "loaves":
             pattern = "README.md"
-        for path in directory.rglob(pattern).map_err((error) => error.message())?:
+        for path in directory.rglob(pattern).map_err(filesystem_error)?:
             relative = path.0[len(root.0) + 1:]
             if path.is_file() and not relative.startswith(".agents/state/") and relative not in names:
                 names.append(relative)
@@ -170,7 +169,7 @@ def sorted_paths(paths: list[str]) -> Result[list[str], str]:
 
 pub def expand_braces(token: str) -> Result[list[str], str]:
     """Expand each small brace list recursively, preserving alternative order."""
-    pattern = Regex("\\{([^{}]+)\\}").map_err((error) => error.message())?
+    pattern = compile_pattern("\\{([^{}]+)\\}")?
     if let Some(capture) = pattern.captures(token):
         if let Some(found) = capture.full_match():
             mut result: list[str] = []
@@ -187,7 +186,7 @@ pub def resolves(root: Path, token: str) -> Result[bool, str]:
         return Ok(False)
     for candidate in glob_candidates(root, token.split("/"), 0)?:
         if candidate.exists():
-            canonical = candidate.resolve().map_err((error) => error.message())?
+            canonical = candidate.resolve().map_err(filesystem_error)?
             if canonical.0 == root.0 or canonical.0.startswith(root.0 + "/"):
                 return Ok(True)
     return Ok(False)
@@ -220,11 +219,11 @@ def glob_candidates(directory: Path, components: list[str], index: int) -> Resul
     mut result: list[Path] = []
     if component == "**":
         result.extend(glob_candidates(directory, components, index + 1)?)
-        for child in directory.iterdir().map_err((error) => error.message())?:
+        for child in directory.iterdir().map_err(filesystem_error)?:
             if child.is_dir() and not child.is_symlink():
                 result.extend(glob_candidates(child, components, index)?)
         return Ok(result)
-    for child in directory.glob(component).map_err((error) => error.message())?:
+    for child in directory.glob(component).map_err(filesystem_error)?:
         result.extend(glob_candidates(child, components, index + 1)?)
     return Ok(result)
 

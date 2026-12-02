@@ -1,9 +1,13 @@
-"""Authenticate compiler facts staged in the current unpublished graph transaction."""
+"""Stage and authenticate compiler facts in the current unpublished graph transaction."""
 
 from pub::internal_models.executable_scope import EXECUTABLE_SCOPE_FAMILY
 from pub::internal_models.overload_members import OVERLOAD_MEMBERS, read_method_members
 from std.encoding.hex import hexlify
+from std.fs import Path
 from std.primitives.hash import sha256
+from pub::internal_models import CompiledNamespaceValue, ProducerRank, ProducerStage
+from pub::incan_platform.store import Snapshot, Transaction, stage_put
+from pub::incan_mir_plan import CHECKED_MEMBER_INSTANCE, LoweringEvent, decode_plan_function_record
 from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from pub::internal_models.record_scope import MAX_CHECKER_ROW_BYTES, checked_row_family, checked_row_request
 from pub::internal_models.records import (
@@ -23,10 +27,39 @@ from pub::internal_models.records import (
     encode_record_key,
     selected_record_bytes,
 )
+from compiler_body_keys import body_key, namespace_key
+from compiler_body_fallbacks import member_event, member_namespace
+from compiler_graph_records import EditCutoff, prepare_evaluation
+from compiler_lowering_order import LoweringOrder, LoweringOrders
+from compiler_namespace_products import (
+    ExecutableCallInputs,
+    checked_member_input,
+    contract_key,
+    input_digest,
+    interface_key,
+    member_basis_digests,
+    member_key,
+    projection_value,
+)
+from unit import UnitDescription
+from pub::incan_platform.error_text import io_result
+
+# Where a closed member product's record scalar inputs, as Lowering writes them, carry its body's source file and
+# checked witness.
+const SOURCE_FILE_INPUT: int = 3
+const CHECKED_WITNESS_INPUT: int = 5
+# Where each part of a namespace member witness sits, as the compiler driver lists them: the member's symbol
+# identity, its stable identity and its checked witness.
+const MEMBER_EVENT_PART: int = 0
+const MEMBER_IDENTITY_PART: int = 1
+const MEMBER_WITNESS_PART: int = 2
 
 
 pub class PreparedBodyRecordSource with RecordSource:
-    """Authenticate reads from the exact values staged by one compiled-body publication transaction."""
+    """
+    Authenticate reads from the exact values staged by one compiled-body publication transaction, and stage the
+    checked namespace products later producers in that transaction read.
+    """
 
     scope: ReadScope
     values: Dict[str, bytes] = {}
@@ -162,6 +195,182 @@ pub class PreparedBodyRecordSource with RecordSource:
         evidence = RevisionEvidence(scope=scope.clone(), request=request.clone(), revision=revision, semantic_digest=semantic)
         return RecordRead.Found(SelectedFact(evidence=evidence, value=selected, selection_digest=semantic))
 
+    pub def prepare_namespace_products(
+        mut self,
+        mut transaction: Transaction,
+        scope: ReadScope,
+        namespace: CompiledNamespaceValue,
+        origin: str,
+        reads: list[RecordRequest],
+        rank: ProducerRank,
+        certificate: str,
+    ) -> Result[None, str]:
+        """
+        Stage each compiler-proven semantic output. The complete position-bearing restoration row is stored
+        separately.
+        """
+        if len(namespace.semantic_interface) == 0:
+            if len(namespace.member_witnesses) != 0:
+                return Err("namespace member proofs require a checked namespace interface")
+            return Ok(None)
+        if len(namespace.semantic_interface) != 32:
+            return Err(f"invalid checked namespace interface digest for {origin} {namespace.module}")
+        # Every projection uses the same source discovery. Sign it once and let each projection name that small value.
+        basis = body_key("namespace-inputs", origin, namespace.module, "checked", "semantic/1")
+        discovery = self.receipt(scope, basis, reads, certificate)?
+        basis_rank = ProducerRank(namespace=rank.namespace, stage=ProducerStage.Discover, dependency=0)
+        self.stage_product(transaction, basis, input_digest(discovery)?, discovery, basis_rank)?
+        shared = [prepared_product_request(basis)]
+        interface = interface_key(origin, namespace.module)
+        interface_receipt = self.receipt(scope, interface, shared, certificate)?
+        self.stage_product(transaction, interface, namespace.semantic_interface, interface_receipt, rank)?
+        member_rank = ProducerRank(namespace=rank.namespace, stage=ProducerStage.CheckBody, dependency=0)
+        mut seen: set[str] = set()
+        mut events: set[str] = set()
+        for pair in namespace.member_witnesses:
+            if len(pair) != 3 or "" in pair or pair[MEMBER_IDENTITY_PART] in seen or pair[MEMBER_EVENT_PART] in events:
+                return Err(f"invalid or duplicate checked namespace member identity in {origin} {namespace.module}")
+            seen.add(pair[MEMBER_IDENTITY_PART])
+            events.add(pair[MEMBER_EVENT_PART])
+            member = member_key(origin, pair[MEMBER_IDENTITY_PART])
+            receipt = self.receipt(scope, member, shared, certificate)?
+            witness = pair[MEMBER_WITNESS_PART].encode("utf-8")
+            self.stage_product(transaction, member, witness, receipt, member_rank)?
+        return Ok(None)
+
+    def stage_product(
+        mut self,
+        mut transaction: Transaction,
+        key: RecordKey,
+        semantic: bytes,
+        receipt: ReadReceipt,
+        rank: ProducerRank,
+    ) -> Result[None, str]:
+        """Bind an opaque compiler-authored semantic value to its own canonical store address and read receipt."""
+        encoded = projection_value(key, semantic)?
+        _ = prepare_evaluation(transaction, key.family + "-" + key.identity, rank, encoded, receipt)?
+        self.add(encode_record_key(key)?, encoded)
+        return Ok(None)
+
+    pub def stage_call_contracts(
+        mut self,
+        mut transaction: Transaction,
+        origin: str,
+        namespaces: Borrowed[list[CompiledNamespaceValue]],
+    ) -> Result[ExecutableCallInputs, str]:
+        """Capture the native settlement boundary before authenticating executable consumers from its results."""
+        mut result = ExecutableCallInputs()
+        mut supplied: Dict[str, str] = {}
+        for namespace in namespaces:
+            contracts = match namespace.call_contracts:
+                Some(found) => found
+                None => continue
+            mut readers: Dict[str, str] = {}
+            mut current: Dict[str, str] = {}
+            for contract in contracts:
+                current[contract.target] = contract.digest
+                if contract.owner != "":
+                    if contract.reader in readers and readers[contract.reader] != contract.owner:
+                        return Err("conflicting executable reader identities")
+                    readers[contract.reader] = contract.owner
+                if contract.target in supplied:
+                    if supplied[contract.target] != contract.digest:
+                        return Err("conflicting settled call suppliers: " + contract.target)
+                    continue
+                key = contract_key(origin, contract.target)
+                slot = encode_record_key(key)?
+                encoded = projection_value(key, contract.digest.encode("utf-8"))?
+                stage_put(transaction, slot, encoded)
+                self.add(slot, encoded)
+                supplied[contract.target] = contract.digest
+            mut targets: set[str] = set()
+            mut module_reads: list[RecordKey] = []
+            for read in namespace.call_reads:
+                if read.target not in current or current[read.target] != read.digest:
+                    return Err("executable call read differs from independently supplied contract: " + read.target)
+                key = contract_key(origin, read.target)
+                if read.target not in targets:
+                    targets.add(read.target)
+                    module_reads.append(key)
+                if read.reader in readers:
+                    owner = readers[read.reader]
+                    if owner not in result.owners:
+                        result.owners[owner] = []
+                    result.owners[owner].append(key)
+            result.modules[namespace.module] = module_reads
+        return Ok(result)
+
+    pub def retained_member_product(
+        mut self,
+        mut orders: LoweringOrders,
+        selected: Option[Snapshot],
+        cutoff: EditCutoff,
+        unit: UnitDescription,
+        origin: str,
+        event: Borrowed[LoweringEvent],
+    ) -> Result[Option[tuple[str, list[RecordRequest], LoweringOrder]], str]:
+        """
+        Bind a retained closed member event to the current checked namespace.
+
+        Ordinary retained methods do not make this claim. A closed generic product carries its checker-qualified
+        owner and the body witness that selected the native product.
+        """
+        if event.module != "" or not member_event(event.identity)?:
+            return Ok(None)
+        inputs = decode_plan_function_record(event.product)?.inputs
+        last = inputs[len(inputs) - 1]
+        if not last.startswith(CHECKED_MEMBER_INSTANCE):
+            return Ok(None)
+        if len(inputs) < 7:
+            return Err("closed member product is missing its checked scalar inputs")
+        marker: str = CHECKED_MEMBER_INSTANCE
+        owner = last[len(marker):]
+        # The existing scalar inputs carry the body source path and its checked witness.
+        root = io_result(Path(unit.project_root).resolve())?.0 + "/"
+        file = io_result(Path(inputs[SOURCE_FILE_INPUT]).resolve())?.0
+        if not file.startswith(root):
+            return Err("closed member product names a source outside the selected project")
+        module = file[len(root):]
+        if member_namespace(unit, [module], event.identity)? != Some(module):
+            return Err("closed member product names a different checked module")
+        graph = match selected:
+            Some(value) => value
+            None => return Err("retained closed member product has no selected graph")
+        return self.admit_retained_member(orders, graph, cutoff, origin, module, owner, inputs[CHECKED_WITNESS_INPUT])
+
+    def admit_retained_member(
+        mut self,
+        mut orders: LoweringOrders,
+        graph: Snapshot,
+        cutoff: EditCutoff,
+        origin: str,
+        module: str,
+        owner: str,
+        witness: str,
+    ) -> Result[Option[tuple[str, list[RecordRequest], LoweringOrder]], str]:
+        """Authenticate the exact member and interface producers against one current checked namespace basis."""
+        basis = body_key("namespace-inputs", origin, module, "checked", "semantic/1")
+        current = checked_member_input(graph, cutoff, basis)?
+        order = orders.retained(graph, module, current)?
+        certificate = current.receipt.preparation.rank_certificate
+        if order.evidence != certificate:
+            return Err("closed member product has no current checked namespace certificate")
+        member = member_key(origin, owner)
+        interface = interface_key(origin, module)
+        for key in [member, interface]:
+            supplier = checked_member_input(graph, cutoff, key)?
+            if supplier.namespace != current.namespace or supplier.receipt.preparation.rank_certificate != certificate:
+                return Err("closed member supplier has a different checked namespace certificate")
+            if member_basis_digests(supplier.receipt, prepared_product_request(basis)) != [current.value_digest]:
+                return Err("closed member supplier read a different checked namespace basis")
+            if key == member and supplier.value != projection_value(member, witness.encode("utf-8"))?:
+                return Err("closed member product read a different checked body")
+            encoded = encode_record_key(key)?
+            if self.holds(encoded) and not self.matches(encoded, supplier.value):
+                return Err("retained member supplier conflicts with a prepared checked value")
+            self.add(encoded, supplier.value)
+        return Ok(Some((module, [prepared_product_request(member), prepared_product_request(interface)], order)))
+
 
 class AdmittedPlanDigests with RecordSource:
     """Validated digests of plan products already admitted from this publication's graph snapshot."""
@@ -170,9 +379,16 @@ class AdmittedPlanDigests with RecordSource:
 
     @staticmethod
     pub def open(scope: ReadScope, digests: Dict[str, str]) -> AdmittedPlanDigests:
+        """Serve the admitted payload `digests`, keyed by encoded record key, to reads in `scope` only."""
         return AdmittedPlanDigests(scope=scope, digests=digests)
 
     def read(self, scope: Borrowed[ReadScope], request: Borrowed[RecordRequest]) -> RecordRead:
+        """
+        Witness an admitted plan product by its payload digest alone, with no value bytes.
+
+        Another scope, a non-plan family or a non-canonical request is invalid evidence; a plan product this
+        publication did not admit is outside the preparation.
+        """
         if scope != self.scope or not plan_product(request.key) or request != prepared_product_request(request.key):
             return RecordRead.Failed(ReadFault.InvalidEvidence)
         key = match encode_record_key(request.key):
@@ -214,3 +430,16 @@ pub def prepared_product_request(key: RecordKey) -> RecordRequest:
     if checked_row_family(key.family):
         return RecordRequest(key=key, selection=RecordSelection.Field("value"), byte_limit=MAX_CHECKER_ROW_BYTES)
     return RecordRequest(key=key, selection=RecordSelection.Field("value"))
+
+
+pub def member_plan_inputs(
+    origin: str, module: str, event: str, members: Borrowed[Dict[str, tuple[str, str]]],
+) -> Result[list[RecordRequest], str]:
+    """Join the current native event to a checked stable owner, or retain the complete namespace as its witness."""
+    if not members.contains_key(event):
+        return Ok([prepared_product_request(namespace_key(origin, module))])
+    recorded = members[event]
+    if recorded[0] != module:
+        return Err("member lowering event was attributed to a different checked namespace")
+    member = prepared_product_request(member_key(origin, recorded[1]))
+    return Ok([member, prepared_product_request(interface_key(origin, module))])

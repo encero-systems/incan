@@ -8,6 +8,7 @@ use incan_semantics_core::IncanType;
 
 use crate::builtins::list_call;
 use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, terminate_call};
+use crate::plan_indices::table_position;
 use crate::tuples::tuple_element;
 
 /// Recognize a zip owner or its retained poll reference.
@@ -27,7 +28,7 @@ pub fn zip_reference(
     mutable: bool,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let ty = builder.locals[source.local as usize].ty.clone();
+    let ty = builder.locals[table_position(source.local)].ty.clone();
     let Some((left, right)) = zip_shape(&ty) else {
         return Err("unsupported Body IR zip reference receiver".into());
     };
@@ -76,7 +77,7 @@ pub fn zip_call(
 
 /// Snapshot both lists and their cursors for a checked value-preserving read.
 pub fn clone_zip(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Operand, String> {
-    let Some((left, right)) = zip_shape(&builder.locals[source.local as usize].ty) else {
+    let Some((left, right)) = zip_shape(&builder.locals[table_position(source.local)].ty) else {
         return Err("unsupported Body IR zip clone receiver".into());
     };
     let reference = zip_reference(builder, source, false, span)?;
@@ -114,11 +115,11 @@ pub fn zip_next(builder: &mut Builder, receiver: Place, output: &Place, span: &S
     if builder.loops.is_empty() {
         return Err("unsupported Body IR zip polling outside loop".into());
     }
-    let Some((left, right)) = zip_shape(&builder.locals[receiver.local as usize].ty) else {
+    let Some((left, right)) = zip_shape(&builder.locals[table_position(receiver.local)].ty) else {
         return Err("unsupported Body IR zip poll receiver".into());
     };
     let element = PlanType::Tuple(vec![left.clone(), right.clone()]);
-    if builder.locals[output.local as usize].ty != element {
+    if builder.locals[table_position(output.local)].ty != element {
         return Err("unsupported Body IR zip IterNext destination".into());
     }
     let leaf = ListLeaf::Tuple(vec![left.clone(), right.clone()]);

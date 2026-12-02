@@ -6,8 +6,10 @@ from pub::internal_models import CompiledBodyDependencyRead
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_captured_sources import source_origin
+from compiler_graph_records import decode_record_key
 from provider_call_shapes import provider_call_shape_digest, read_provider_call_shapes
 from unit import UnitDescription
+from pub::incan_platform.error_text import store_result
 
 pub const PROVIDER_CALL_SHAPE_FAMILY: str = "provider-call-shape"
 
@@ -84,26 +86,31 @@ pub def stage_provider_call_shapes(
     captured = set([module for module in modules.values()])
     prefix = f"{PROVIDER_CALL_SHAPE_FAMILY}\t{IDENTITY_PROFILE}\t{origin}\t"
     mut changed: list[RecordKey] = []
-    for previous in keys_with_prefix(selected, prefix).map_err((error) => error.message())?:
+    for previous in store_result(keys_with_prefix(selected, prefix))?:
         if previous in shapes.values:
             continue
-        fields = previous.split("\t")
-        if len(fields) != 6:
-            return Err("the selected graph contains a malformed provider call-shape key")
-        key = provider_call_shape_key(origin, fields[4], fields[5], fields[3])
-        if fields[4] in packages:
-            module = (fields[4], fields[5])
+        witnessed = decode_record_key(previous).map_err(
+            (_) => "the selected graph contains a malformed provider call-shape key",
+        )?
+        # A call-shape key names the provider package as its facet and the provider module as its context.
+        package, provider_module = witnessed.facet, witnessed.context
+        key = provider_call_shape_key(origin, package, provider_module, witnessed.identity)
+        if package in packages:
+            module = (package, provider_module)
             if module not in captured:
                 # A narrower request cannot delete a shared fact or use it to restore a dependent.
                 shapes.uncaptured[previous] = key
                 continue
             if module not in shapes.covered_modules:
-                return Err(f"selected provider {fields[4]} does not certify the previously witnessed call shape {fields[5]}:{fields[3]}")
+                return Err(
+                    f"selected provider {package} does not certify the previously witnessed call shape "
+                    + f"{provider_module}:{witnessed.identity}",
+                )
         stage_delete(prepared, previous)
         changed.append(key)
     for slot in shapes.values.keys():
         shape = shapes.values[slot]
-        if get(selected, slot).map_err((error) => error.message())? != Some(shape.digest):
+        if store_result(get(selected, slot))? != Some(shape.digest):
             stage_put(prepared, slot, shape.digest)
             changed.append(shape.key)
     return Ok(changed)

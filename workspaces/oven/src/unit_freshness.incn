@@ -41,6 +41,7 @@ from rust_target import compiler_version, deployment_target, inherited_deploymen
 from apple_sdk import selected_sdk
 from std.environ import get_or
 from rust::std::env::consts import OS
+from error_text import json_result
 
 const UNIT_DOMAIN: str = "incan.oven.unit/4"
 const INVOKE: bytes = b"invoke\x00"
@@ -552,12 +553,12 @@ pub def unit_key_with(
     if native:
         replay = assembled(compiler, described, source_contents(unit, project, graph, false)?, artifacts)?.digest
     mut descriptor = fingerprint([json_text(unit.to_json())?])?
-    if unit.kind == "library" and unit.library_publication != "":
-        # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
-        publication = unit.library_publication
-        key.digest = "sha256:" + fingerprint([key.digest, publication])?
-        key.parts.append(f"library-publication {publication}")
-        descriptor = fingerprint([descriptor, publication])?
+    if let Some(profile) = unit.publication_profile():
+        if unit.kind == "library":
+            # Reuse and refusal replay must select this output contract, even with the same driver and code generation.
+            key.digest = "sha256:" + fingerprint([key.digest, profile])?
+            key.parts.append(f"library-publication {profile}")
+            descriptor = fingerprint([descriptor, profile])?
     return Ok(
         Key(
             digest=key.digest,
@@ -627,20 +628,20 @@ def source_contents(
 pub def vocabulary_facts(path: Path) -> Result[str, str]:
     """Identify prepared vocabulary semantics and producer identities, excluding worker payload checksums and locations."""
     prepared = read_json(path)?
-    worker = prepared.require("worker").map_err((error) => error.message())?
+    worker = json_result(prepared.require("worker"))?
     mut provider = JsonValue.null()
     if not worker.is_null():
         provider = JsonValue.object(
             {"kind": JsonValue.string(required_text(worker, "artifact_kind")?), "unit": JsonValue.string(
                 required_text(worker, "unit_identity")?,
-            ), "abi": worker.require("abi_version").map_err((error) => error.message())?},
+            ), "abi": json_result(worker.require("abi_version"))?},
         )
     facts = JsonValue.object(
         {"module": JsonValue.string(required_text(prepared, "crate_path")?), "package": JsonValue.string(
             required_text(prepared, "package_name")?,
-        ), "registration": JsonValue.string(required_text(prepared, "unit_identity")?), "metadata": prepared
-            .require("metadata")
-            .map_err((error) => error.message())?, "worker": provider},
+        ), "registration": JsonValue.string(required_text(prepared, "unit_identity")?), "metadata": json_result(
+            prepared.require("metadata"),
+        )?, "worker": provider},
     )
     return fingerprint([json_text(facts)?])
 

@@ -13,6 +13,7 @@ use crate::frame::{Builder, drop_all_owned, forget_owned, read_place, temporary,
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::options::{propagate_result, result_layout, retain_carrier};
+use crate::plan_indices::plan_index;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
 use crate::string_input::owned_string_frame;
 use crate::type_parameters::substitute;
@@ -133,9 +134,9 @@ fn conversion_function(
         builder.owned.push(parsed.local);
         propagate_result(&mut builder, parsed, payload.clone(), span)?;
     }
-    let owner = PlanType::Model(index as i64, declaration.name.clone());
+    let owner = PlanType::Model(plan_index(index), declaration.name.clone());
     let wrapped = temporary(&mut builder, owner, span);
-    let construction = RvalueKind::Model(index as i64, vec![read_place(payload, true, span)]);
+    let construction = RvalueKind::Model(plan_index(index), vec![read_place(payload, true, span)]);
     track_rvalue_moves(&mut builder, &construction);
     builder.emit(plan_assign(wrapped.clone(), construction, span));
     builder.owned.push(wrapped.local);

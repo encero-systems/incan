@@ -1,6 +1,10 @@
 //! Raw C binding symbol calls: signatures, span and output-slot arguments, and resource arguments.
 
-use super::*;
+use super::{
+    CAbiOutputSlot, CAbiRawCallResult, CBindingRawCall, CBindingSymbol, CBindingType, COutputMode, CResourceAccess,
+    CallArg, CallableParam, CompileError, Expr, HashSet, ParamKind, PendingCAbiOutputSlot, ResolvedType, Span, Spanned,
+    SymbolKind, Type, TypeChecker, c_abi, errors,
+};
 
 impl TypeChecker {
     /// Resolve an ordinary `Binding.symbol(...)` expression through a checked C binding descriptor.

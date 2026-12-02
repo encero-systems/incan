@@ -2,6 +2,7 @@
 
 use crate::hex_text::hexlify;
 use crate::overload_members::{OVERLOAD_MEMBERS, read_method_members};
+use crate::record_lengths::record_length;
 use crate::record_scope::{
     AbsentFact, DeletedFact, MemberFact, MemberSelection, ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest,
     RecordSelection, RecordSource, RevisionEvidence, SelectedFact,
@@ -116,7 +117,7 @@ impl StoreRecordSource {
             .map(|member| member.key.chars().skip(prefix).collect())
             .collect();
         let value = names.join("\n").into_bytes();
-        if value.len() as i64 > request.byte_limit {
+        if record_length(value.len()) > request.byte_limit {
             return RecordRead::Failed(ReadFault::InvalidEvidence);
         }
         let digest = selection_digest(
@@ -146,6 +147,7 @@ impl StoreRecordSource {
                 request: request.clone(),
                 revision: deleted.revision,
             }),
+            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
             Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
         }
     }
@@ -186,6 +188,7 @@ impl StoreRecordSource {
         };
         // Returned evidence outlives the borrowed request and scope, including tombstone and exclusion results.
         match selected {
+            // Read faults are a closed set of kinds the Incan record model shares, so the store's reason stays out.
             Err(_) => RecordRead::Failed(ReadFault::DamagedRecord),
             Ok(BindingLookup::Deleted(deleted)) => RecordRead::Deleted(DeletedFact {
                 scope: scope.clone(),

@@ -1,6 +1,6 @@
 //! Call and partial arguments, lists, logical chains and fluent method chains.
 
-use super::*;
+use super::{BinaryOp, CallArg, Expr, Formatter, ListEntry, Literal, MethodChainSegment, PartialArg, Span, Spanned};
 
 impl Formatter {
     /// Write bracketed content, inside which the lexer ignores line breaks, so any layout there may wrap.

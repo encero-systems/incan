@@ -66,10 +66,26 @@ mod record_builders;
 mod references;
 mod stable_identities;
 
-use c_binding_records::*;
-pub use collection::*;
-use record_builders::*;
-pub use stable_identities::*;
+use c_binding_records::{
+    c_binding_call_record_id, c_binding_declaration_id, c_binding_enum_record, c_binding_facade_record_id,
+    c_binding_raw_call_owner_declaration_id, c_binding_record_id, c_binding_resource_record, c_binding_struct_record,
+    c_binding_symbol_record,
+};
+pub use collection::{collect_checked_unit_codegraph, collect_codegraph_with_interface, collect_live_unit_codegraph};
+use collection::{dedup_diagnostics, stable_diagnostics};
+use record_builders::{
+    codegraph_import_item_names, codegraph_source_import_path, containment_record, declaration_id, declaration_summary,
+    diagnostic_record, export_record, expr_label, import_export_names, import_id, import_record, module_id,
+    module_name_for_file, module_segments_for_file, path_string, registry_identity_path, registry_subject_path,
+    resolve_codegraph_alias_target, rust_path_display, sanitize_record_label, source_span, visibility_spelling,
+};
+pub use stable_identities::codegraph_canonical_identity;
+use stable_identities::{
+    append_body_declaration_facts, capability_record_id, checked_declaration_facts, checked_registry_subject_kind,
+    checked_registry_value_json, codegraph_callee_identity_span, codegraph_stable_identity,
+    codegraph_stable_identity_from_semantic, provenance_for_identity, record_degraded, reference_language,
+    registry_record_id, represented_languages, source_declaration_facts, visible_source_text,
+};
 
 /// A failure while producing codegraph records.
 ///

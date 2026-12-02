@@ -53,6 +53,7 @@ from shared::constants import api_version, max_page_size
 
 
 def main() -> None:
+    """Exercise the nested project's import spellings with the same model and helper APIs."""
     println("=== Nested Project Demo: Import Styles ===")
     println("")
     

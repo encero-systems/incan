@@ -1,7 +1,7 @@
 //! Iterator protocol method surface vocabulary.
 
 use super::LangItemInfo;
-use crate::lang::registry::{RFC, Since, Stability};
+use crate::lang::registry::{RFC, Since, Stability, same_spelling};
 
 /// Stable identifier for an RFC 088 iterator protocol method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -131,11 +131,48 @@ pub fn as_str(id: IteratorMethodId) -> &'static str {
 
 /// Return the full metadata entry for an iterator method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: IteratorMethodId) -> &'static IteratorMethodInfo {
-    super::info_for_impl(ITERATOR_METHODS, id, "iterator method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`ITERATOR_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: IteratorMethodId) -> &'static IteratorMethodInfo {
+    match id {
+        IteratorMethodId::Iter => const { &ITERATOR_METHODS[0] },
+        IteratorMethodId::Map => const { &ITERATOR_METHODS[1] },
+        IteratorMethodId::Filter => const { &ITERATOR_METHODS[2] },
+        IteratorMethodId::Enumerate => const { &ITERATOR_METHODS[3] },
+        IteratorMethodId::Zip => const { &ITERATOR_METHODS[4] },
+        IteratorMethodId::Take => const { &ITERATOR_METHODS[5] },
+        IteratorMethodId::Skip => const { &ITERATOR_METHODS[6] },
+        IteratorMethodId::TakeWhile => const { &ITERATOR_METHODS[7] },
+        IteratorMethodId::SkipWhile => const { &ITERATOR_METHODS[8] },
+        IteratorMethodId::Chain => const { &ITERATOR_METHODS[9] },
+        IteratorMethodId::FlatMap => const { &ITERATOR_METHODS[10] },
+        IteratorMethodId::Batch => const { &ITERATOR_METHODS[11] },
+        IteratorMethodId::Collect => const { &ITERATOR_METHODS[12] },
+        IteratorMethodId::Count => const { &ITERATOR_METHODS[13] },
+        IteratorMethodId::Reduce => const { &ITERATOR_METHODS[14] },
+        IteratorMethodId::Fold => const { &ITERATOR_METHODS[15] },
+        IteratorMethodId::Any => const { &ITERATOR_METHODS[16] },
+        IteratorMethodId::All => const { &ITERATOR_METHODS[17] },
+        IteratorMethodId::Find => const { &ITERATOR_METHODS[18] },
+        IteratorMethodId::ForEach => const { &ITERATOR_METHODS[19] },
+        IteratorMethodId::Sum => const { &ITERATOR_METHODS[20] },
+    }
 }
+
+/// Every entry of [`ITERATOR_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's
+/// entry.
+const _: () = {
+    let mut index = 0;
+    while index < ITERATOR_METHODS.len() {
+        let entry = &ITERATOR_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "an iterator method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Return whether this method consumes an iterator and therefore ends the iterator pipeline.
 pub const fn is_terminal(id: IteratorMethodId) -> bool {

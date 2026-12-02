@@ -1,7 +1,13 @@
 //! Exact representation-operation comparisons over the same checked seed. These are migration baselines, not
 //! producers: only this harness assembles a whole module to compare the independent native operations.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyIrContext, BodyIrLoweringFacts, IncanPrimitiveType, IncanType,
+    ProviderOperationCatalog, ast, bir, body_ir_module_identity, build_body_ir_module, build_module_seed, collect,
+    free_function_baseline, legacy_opaque_returns, legacy_source_comparison, legacy_union_layouts, lower_function_body,
+    nominal_carriers, opaque_returns, representation_facts, retain_module_representations, shared_reads,
+    source_comparison, trait_returns, trait_values, union_layouts, verify_free_function_inputs,
+};
 use crate::typechecker::{CheckedBodyInputError, TypeCheckInfo, TypeChecker};
 use std::sync::atomic::{AtomicUsize, Ordering};
 

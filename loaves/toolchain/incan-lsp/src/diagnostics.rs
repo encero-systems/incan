@@ -38,6 +38,22 @@ pub type RelatedDeclarationSources = HashMap<SymbolOrigin, RelatedDeclarationSou
 // These are the single authoritative implementations for converting between
 // byte offsets and LSP positions. All LSP code should use these.
 
+/// The protocol's `u32` spelling of a line, a column or a width counted in a `usize`.
+///
+/// LSP counts lines and UTF-16 code units in `u32`. A count past that range, which no editor document reaches,
+/// saturates to `u32::MAX` instead of wrapping onto an earlier position.
+pub(crate) fn protocol_count(count: usize) -> u32 {
+    u32::try_from(count).unwrap_or(u32::MAX)
+}
+
+/// The source index of a protocol line or column.
+///
+/// Every `u32` fits a 32-bit or 64-bit `usize`; on a narrower target a position past its range maps to `usize::MAX`,
+/// an index past every line, instead of truncating onto another one.
+pub(crate) fn source_index(position: u32) -> usize {
+    usize::try_from(position).unwrap_or(usize::MAX)
+}
+
 /// Convert a byte offset to LSP Position (0-based line and character).
 ///
 /// Counts UTF-16 code units, as required by the LSP default position encoding. If the offset is beyond the end of the
@@ -55,7 +71,7 @@ pub fn offset_to_position(source: &str, offset: usize) -> Position {
             line += 1;
             col = 0;
         } else {
-            col += c.len_utf16() as u32;
+            col += protocol_count(c.len_utf16());
         }
     }
 
@@ -79,7 +95,7 @@ pub fn position_to_offset(source: &str, position: Position) -> Option<usize> {
             if c == '\n' {
                 return Some(i);
             }
-            let next_col = col + c.len_utf16() as u32;
+            let next_col = col + protocol_count(c.len_utf16());
             if position.character < next_col {
                 // A byte offset cannot point between a surrogate pair. Clamp such a malformed LSP position to the
                 // beginning of the scalar value instead of manufacturing a non-character-boundary offset.
@@ -377,7 +393,11 @@ fn present_stable_diagnostic(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CompileError, DiagnosticPhase, DiagnosticSeverity, NumberOrString, Position, RelatedDeclarationSource,
+        RelatedDeclarationSources, Url, compile_error_to_diagnostic, compile_error_to_diagnostic_with_phase,
+        compile_error_to_diagnostic_with_phase_and_sources, offset_to_position, position_to_offset,
+    };
 
     #[test]
     fn test_offset_to_position() {

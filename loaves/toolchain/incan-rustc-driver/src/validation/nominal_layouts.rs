@@ -1,6 +1,11 @@
 //! Generic and concrete model, enum and static layouts, and library argument models.
 
-use super::*;
+use super::{
+    BTreeSet, Carrier, ConstructorId, Function, GenericLayoutType, Numeric, Plan, PlanError, PlanType, Scalar,
+    checked_list_leaf_type, constructors, external_signature_type, identifier, invalid, scalar, source_signature_type,
+    span, tuple_element_type, valid_library_item, valid_nominal_derives, valid_serde_names, validate_model_type,
+};
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
 
 /// Admit generic ADT binders and field types before AST injection, rejecting collisions with concrete layouts and
@@ -135,7 +140,7 @@ pub(super) fn validate_models(plan: &Plan, borrowed_aliases: &BorrowedAliasInven
         let derives_valid = if declaration.library_item.is_empty() {
             valid_nominal_derives(&declaration.derives, tuple)
         } else {
-            declaration.derives.is_empty() || declaration.derives == ["Copy"]
+            declaration.derives.is_empty() || declaration.derives == [derives::as_str(DeriveId::Copy)]
         };
         if !identifier(&declaration.name)
             || !names.insert(declaration.name.clone())

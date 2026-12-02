@@ -5,7 +5,7 @@ from bakery import fact_member, find, lookup
 from codegen import native_arguments, rust_arguments
 from std.environ import get_or
 from std.fs import Path
-from files import read, read_json, remove
+from files import read, read_bytes, read_json, remove
 from json_fields import required_text
 from native_driver_facts import retain_binary_pair
 from intake import ManifestReader
@@ -43,6 +43,8 @@ from toolchain import NativeCrate, Toolchain, load_toolchain
 from unit_publication import admit_payload, record_path, record_payload, verified_payload
 from unit_freshness import Key, artifact_identity, record, fingerprint
 from freshness_fixtures import Pass, fixture, make_executable, write
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_rust_unit_key_follows_its_crate_manifest_how_it_is_built_and_what_it_links() -> Result[None, str]:
@@ -147,7 +149,7 @@ def verify_absolute_binary_runpath_refusal() -> None:
 
 def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, str]:
     """An ordinary build reuses an independent companion, refreshes its selected producer, and preserves it on refusal."""
-    root = scratch.resolve().map_err((error) => error.message())?
+    root = io_result(scratch.resolve())?
     project = root.joinpath("two-native-binaries")
     store = root.joinpath("two-native-binaries-bakery")
     driver = "split-driver"
@@ -180,7 +182,7 @@ def verify_binary_reuse_with_a_sysroot_sibling(scratch: Path) -> Result[None, st
         Some(admitted) =>
             alias = initial_driver.parent().parent().joinpath("sysroot")
             assert alias.is_symlink()
-            assert alias.resolve().map_err((error) => error.message())?.0 == admitted.root
+            assert io_result(alias.resolve())?.0 == admitted.root
             driver_identity = binary_fact(store, initial_driver.parent(), driver, "src/driver.rs")?
             launched = Command.new(initial_driver.0).env_remove("RUSTC_BOOTSTRAP").output().map_err(
                 (error) => error.to_string(),
@@ -264,8 +266,8 @@ def verify_retained_binary_pair(
     document = read_json(report)?
     assert required_text(document, "schema")? == "incan.release-driver-facts/1"
     for role, identity in [("driver", driver_identity), ("companion", companion_identity)]:
-        captured = document.require(role).map_err((error) => error.message())?
-        fact = captured.require("fact").map_err((error) => error.message())?
+        captured = json_result(document.require(role))?
+        fact = json_result(captured.require("fact"))?
         assert required_text(fact, "identity")? == identity
     original = read(report)?
     match retain_binary_pair(store, driver, companion, report):
@@ -289,7 +291,7 @@ def verify_failed_binary_emit_preserves_pair(
     """A source without main passes discovery, then final emit refuses and keeps the exact prior publications."""
     scan = directory.joinpath(f"{companion}.d")
     binary = directory.joinpath(companion)
-    prior_scan = scan.read_bytes().map_err((error) => error.message())?
+    prior_scan = read_bytes(scan)?
     binary_record = read(record_path(binary))?
     scan_record = read(record_path(scan))?
     library_source = fixtures.joinpath("dependencies/scoped_path_rust_loaf/leafy/src/lib.rs")
@@ -298,7 +300,7 @@ def verify_failed_binary_emit_preserves_pair(
     diagnostic = decoded(failed.stdout) + decoded(failed.stderr)
     assert not failed.status.success(), diagnostic
     assert f"rustc failed for {companion}" in diagnostic and "E0601" in diagnostic, diagnostic
-    assert scan.read_bytes().map_err((error) => error.message())? == prior_scan
+    assert read_bytes(scan)? == prior_scan
     assert read(record_path(binary))? == binary_record and read(record_path(scan))? == scan_record
     assert binary_fact(store, directory, companion)? == identity
     return Ok(None)
@@ -680,12 +682,12 @@ def verify_relocated_rust_producer(
     _ = compile_rust_library(facet, declared, output, selected, built, [])?
     # 2. A fresh installation changes paths, inodes and status-change times, while preserving complete bytes.
     directory = artifact.parent().parent().joinpath("relocated")
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    io_result(directory.mkdir(true, true))?
     # The producer directory also keeps binary records, so every file is relocated as bytes.
-    for source in artifact.parent().iterdir().map_err((error) => error.message())?:
+    for source in io_result(artifact.parent().iterdir())?:
         if source.is_file():
-            data = source.read_bytes().map_err((error) => error.message())?
-            directory.joinpath(source.name()).write_bytes(data).map_err((error) => error.message())?
+            data = read_bytes(source)?
+            io_result(directory.joinpath(source.name()).write_bytes(data))?
     dependency = directory.joinpath("libcore.rlib")
     write(dependency, read(Path(built["native-core@target"].artifact))?)?
     write(record_path(dependency), read(record_path(Path(built["native-core@target"].artifact)))?)?
@@ -758,17 +760,17 @@ def verify_installed_graph_refresh(
     # 2. A new graph generation must retain both native outputs verbatim.
     refreshed = compile_rust_library(facet, declared, output, selected, built, [])?
     assert refreshed.reused and refreshed.artifact == artifact.0
-    assert graph.read_text("utf-8", "strict").map_err((error) => error.message())? == "new checked graph"
+    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # 3. No second analysis is needed, and stale source never authorizes a graph refresh.
     retained = compile_rust_library(facet, declared, output, selected, built, [])?
     assert retained.artifact == artifact.0
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "x"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
     write(driver, script + "# another observer generation\n")?
     write(included, "source changed before graph refresh")?
     require_installed_refusal(facet, declared, output, selected, built, "sources")?
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "x"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
     write(included, "one included value")?
     _ = compile_rust_library(facet, declared, output, selected, built, [])?
     # A source mutation during observation cannot publish either the pending graph or a new native proof.
@@ -779,7 +781,7 @@ def verify_installed_graph_refresh(
             assert false, "graph refresh certified a source mutation"
         Err(error) =>
             assert "inputs changed while refreshing data" in error, error
-    assert graph.read_text("utf-8", "strict").map_err((error) => error.message())? == "new checked graph"
+    assert io_result(graph.read_text("utf-8", "strict"))? == "new checked graph"
     assert artifact_identity(artifact)? == native_before
     assert artifact_identity(dependencies)? == dependencies_before
     # The mutating observer stays with this case; later cases refresh graphs with the ordinary one.
@@ -915,13 +917,10 @@ def probe_manifest() -> str:
 def copy_runtime_source(source: Path, destination: Path) -> Result[None, str]:
     """Copy a Loaf's manifest and sources, replacing an earlier copy."""
     if destination.exists():
-        destination.remove_tree().map_err((error) => error.message())?
-    destination.mkdir(true, true).map_err((error) => error.message())?
-    _ = source
-        .joinpath("loaf.toml")
-        .copy(destination.joinpath("loaf.toml"), true, false)
-        .map_err((error) => error.message())?
-    _ = source.joinpath("src").copy(destination.joinpath("src"), true, false).map_err((error) => error.message())?
+        io_result(destination.remove_tree())?
+    io_result(destination.mkdir(true, true))?
+    _ = io_result(source.joinpath("loaf.toml").copy(destination.joinpath("loaf.toml"), true, false))?
+    _ = io_result(source.joinpath("src").copy(destination.joinpath("src"), true, false))?
     return Ok(None)
 
 

@@ -1,0 +1,130 @@
+"""Locate the member payloads written by the pinned GNU or Darwin archive writer."""
+
+
+pub model ArchiveMemberRange:
+    """One non-special member's data bounds, including any padding recorded in its header size."""
+
+    pub start: int
+    pub stop: int
+
+
+model Record:
+    """One archive member's name, mode bytes and body range, and the offset of the member after it."""
+
+    name: bytes
+    mode: bytes
+    body: ArchiveMemberRange
+    following: int
+
+
+pub def member_ranges(archive: bytes, darwin: bool) -> Result[list[ArchiveMemberRange], str]:
+    """Walk the regular writer's bounded records. The object reader still verifies names and symbols."""
+    if len(archive) < 8 or archive[:8] != b"!<arch>\n":
+        return Err("expected the pinned writer's regular archive magic")
+    mut offset = 8
+    mut saw_index = false
+    mut names_size = 0
+    mut ranges: list[ArchiveMemberRange] = []
+    while offset < len(archive):
+        record = read_record(archive, offset, darwin)?
+        offset = record.following
+        if symbol_index(record.name, darwin):
+            if saw_index or names_size != 0 or len(ranges) != 0 or record.mode != b"0       ":
+                return Err("the indexed archive has an out-of-order symbol table")
+            saw_index = true
+        elif not darwin and record.name == b"//":
+            size = record.body.stop - record.body.start
+            if names_size != 0 or len(ranges) != 0 or record.mode != b"        " or size == 0 or size % 2 != 0:
+                return Err("the indexed archive has an invalid GNU long-name table")
+            names_size = size
+        else:
+            if record.mode != b"644     " or record.body.start == record.body.stop:
+                return Err("the indexed archive contains a non-regular or empty member")
+            if not darwin:
+                check_gnu_name(record.name, names_size)?
+            ranges.append(record.body)
+    return Ok(ranges)
+
+
+def read_record(archive: bytes, offset: int, darwin: bool) -> Result[Record, str]:
+    """Prove the header, body and exterior odd-byte padding all lie inside the original bytes."""
+    total = len(archive)
+    if total - offset < 60 or archive[offset + 58:offset + 60] != b"`\n":
+        return Err("the indexed archive has a truncated or invalid member header")
+    first = offset + 60
+    size = decimal_field(archive[offset + 48:offset + 58])?
+    if size > total - first:
+        return Err("the indexed archive member exceeds its archive")
+    stop = first + size
+    mut following = stop
+    if size % 2 != 0:
+        if stop == total or archive[stop] != 10u8:
+            return Err("the indexed archive member lacks its final newline padding")
+        following += 1
+    mode = archive[offset + 40:offset + 48]
+    if darwin:
+        return bsd_record(archive, offset, first, stop, mode, following)
+    name = archive[offset:offset + 16]
+    mut end = len(name)
+    while end > 0 and name[end - 1] == 32u8:
+        end -= 1
+    return Ok(Record(name=name[:end], mode=mode, body=ArchiveMemberRange(start=first, stop=stop), following=following))
+
+
+def bsd_record(archive: bytes, offset: int, first: int, stop: int, mode: bytes, following: int) -> Result[Record, str]:
+    """Remove the Darwin writer's `#1/` name and NUL alignment prefix from the declared body."""
+    if archive[offset:offset + 3] != b"#1/":
+        return Err("the Darwin archive member lacks its extended name prefix")
+    width = decimal_field(archive[offset + 3:offset + 16])?
+    if width == 0 or width > stop - first:
+        return Err("the Darwin archive member name exceeds its body")
+    start = first + width
+    mut name_end = first
+    while name_end < start and archive[name_end] != 0u8:
+        name_end += 1
+    if name_end == first or start % 8 != 0 or start - name_end > 7:
+        return Err("the Darwin archive member name has invalid alignment")
+    for octet in archive[name_end:start]:
+        if octet != 0u8:
+            return Err("the Darwin archive member name has nonzero padding")
+    return Ok(
+        Record(
+            name=archive[first:name_end], mode=mode, body=ArchiveMemberRange(start=start, stop=stop), following=following,
+        ),
+    )
+
+
+def symbol_index(name: bytes, darwin: bool) -> bool:
+    """Whether a member name is the archive's symbol index in the target's format: BSD on Darwin, GNU elsewhere."""
+    if darwin:
+        return name == b"__.SYMDEF" or name == b"__.SYMDEF_64"
+    return name == b"/" or name == b"/SYM64/"
+
+
+def check_gnu_name(name: bytes, names_size: int) -> Result[None, str]:
+    """Recognize an inline short name or a bounded offset into the leading long-name table."""
+    if len(name) < 2:
+        return Err("the indexed archive member lacks a GNU name")
+    if name[0] == 47u8:
+        position = decimal_field(name[1:])?
+        if position >= names_size:
+            return Err("the GNU archive name offset exceeds its long-name table")
+    elif name[len(name) - 1] != 47u8:
+        return Err("the GNU archive short member name has no slash terminator")
+    return Ok(None)
+
+
+def decimal_field(raw: bytes) -> Result[int, str]:
+    """Read only unsigned writer fields with at most fifteen digits and optional right spaces."""
+    if len(raw) == 0 or len(raw) > 15 or raw[0] < 48u8 or raw[0] > 57u8:
+        return Err(f"invalid decimal field of {len(raw)} bytes in indexed archive header")
+    mut value = 0
+    mut padded = false
+    for octet in raw:
+        if octet == 32u8:
+            padded = true
+        elif padded or octet < 48u8 or octet > 57u8:
+            return Err(f"invalid decimal field of {len(raw)} bytes in indexed archive header")
+        else:
+            value = value * 10 + int(octet) - 48
+    return Ok(value)

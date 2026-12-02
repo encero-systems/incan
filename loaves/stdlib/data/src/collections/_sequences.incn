@@ -331,12 +331,14 @@ pub model PriorityQueue[T with (Clone, Ord)]:
         return self.items
 
     pub def bubble_value_left(mut self, start: int) -> None:
+        """Move the value at `start` ahead of every value it outranks; equal values keep their insertion order."""
         mut index = start
         while index > 0 and self.higher_priority(self.items[index], self.items[index - 1]):
             self.items.swap(index, index - 1)
             index -= 1
 
     pub def higher_priority(self, left: T, right: T) -> bool:
+        """Decide whether `left` pops before `right` under the queue's order; equal values never do."""
         match self.order:
             PriorityOrder.MinFirst => return left < right
             PriorityOrder.MaxFirst => return right < left

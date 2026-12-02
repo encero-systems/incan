@@ -6,14 +6,24 @@ from std.encoding.hex import hexlify
 from std.environ import args, get_or
 from std.fs import Path
 from std.hash import file_digest
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from pub::incan_platform.ipc import dial
 from engine_channel import Channel
 from engine_client import service_generation, service_identity
 from engine_endpoint import endpoint, handshake, recorded_endpoint
 from engine_messages import Message, Stop
 from engine_wire import zero_id
+from home_paths import TOOLCHAIN
 from toolchain import located
+from error_text import hash_result, json_result
+from files import parse_json
+from json_fields import required_int, required_text
+from pub::incan_platform.error_text import io_result
+
+# Where each operand sits on the command line `SOURCE_REPOSITORY SOURCE_COMMIT NEW_EVIDENCE_DIRECTORY`.
+const REPOSITORY_ARGUMENT: int = 0
+const REVISION_ARGUMENT: int = 1
+const EVIDENCE_ARGUMENT: int = 2
 
 
 model Bench:
@@ -28,15 +38,15 @@ model Bench:
     pub def measure(self) -> Result[None, str]:
         """Use a private archive checkout, preserve each subject's verdict and compare its warm phase durations."""
         for path in [self.oven, self.home, self.repository, self.evidence]:
-            if path.absolute().map_err((error) => error.message())?.0 != path.0:
+            if io_result(path.absolute())?.0 != path.0:
                 return Err(f"use an absolute path: {path.0}")
-        self.evidence.mkdir(false, false).map_err((error) => error.message())?
+        io_result(self.evidence.mkdir(false, false))?
         archive = self.evidence.joinpath("source.tar")
         run_command("git", ["-C", self.repository.0, "archive", "--format=tar", "-o", archive.0, self.revision])?
         selected = run_command("git", ["-C", self.repository.0, "rev-parse", self.revision + "^{commit}"])?
-        toolchain = self.home.joinpath("toolchains/0.6.0-dev.10")
+        toolchain = self.home.joinpath("toolchains").joinpath(TOOLCHAIN)
         manifest = toolchain.joinpath("toolchain.json")
-        installed = parse(manifest.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err((error) => error.message())?
+        installed = parse_json(io_result(manifest.read_text("utf-8", "strict"))?)?
         driver = Path(located(toolchain, text(installed, "driver")?))
         save(self.evidence.joinpath("identity.txt"), f"{selected.strip()}\n{self.oven.0}\n{digest(self.oven)?}\n{driver.0}\n{digest(driver)?}\n{digest(manifest)?}\n")?
         mut failures: list[str] = []
@@ -65,9 +75,9 @@ model Bench:
     def measure_subject(self, subject: str, archive: Path) -> Result[tuple[int, list[str]], str]:
         """Condition once, edit in place, then repeat edited bytes cold at exactly the same physical source path."""
         root = self.evidence.joinpath(subject)
-        root.mkdir(true, false).map_err((error) => error.message())?
+        io_result(root.mkdir(true, false))?
         checkout = root.joinpath("src")
-        checkout.mkdir(true, false).map_err((error) => error.message())?
+        io_result(checkout.mkdir(true, false))?
         mut target = checkout.joinpath("hello.incn")
         mut edited = target
         mut binary = checkout.joinpath("target/incan/release/bin/hello")
@@ -82,7 +92,7 @@ model Bench:
             after = "report.code in [0, 1]"
         else:
             save(edited, "def reported(code: int) -> bool:\n    return code == 0 or code == 1\n\n\ndef main() -> None:\n    println(reported(1))\n")?
-        original = edited.read_text("utf-8", "strict").map_err((error) => error.message())?
+        original = io_result(edited.read_text("utf-8", "strict"))?
         if len(original.split(before)) != 2:
             return Err(f"expected one occurrence of {before} in {edited.0}")
         replacement = original.replace(before, after)
@@ -110,8 +120,8 @@ model Bench:
         if checked != [edited.0] or built != [edited.0]:
             failures.append(f"{subject}: expected only {edited.0}, checked {checked} and built Body IR for {built}")
         # Preserve every warm target and lock. A fresh checkout at the same path removes project-local caches from the oracle.
-        _ = checkout.rename(root.joinpath("warm-src")).map_err((error) => error.message())?
-        checkout.mkdir(true, false).map_err((error) => error.message())?
+        _ = io_result(checkout.rename(root.joinpath("warm-src")))?
+        io_result(checkout.mkdir(true, false))?
         if subject == "oven":
             _ = run_command("tar", ["-xf", archive.0, "-C", checkout.0])?
         save(edited, replacement)?
@@ -129,7 +139,7 @@ model Bench:
 
     def build(self, root: Path, target: Path, trace: Path, store: Path, label: str) -> Result[None, str]:
         """Record the normal installed command and complete output for each build on its explicit bakery."""
-        trace.mkdir(true, true).map_err((error) => error.message())?
+        io_result(trace.mkdir(true, true))?
         mut command = Command.new(self.oven.0)
         if label == "cold" and target.name() == "hello.incn":
             save(root.joinpath("cold.source.sha256"), digest(target)? + "\n")?
@@ -153,17 +163,17 @@ model Bench:
 
     def sample(self, root: Path, target: Path, trace: Path, store: Path, label: str) -> Result[Work, str]:
         """Save the byte offset of each active worker before submitting the build."""
-        trace.mkdir(true, true).map_err((error) => error.message())?
+        io_result(trace.mkdir(true, true))?
         mut offsets: Dict[str, int] = {}
         mut boundaries = ["compiler_trace\tstart_byte"]
         for path in compiler_traces(trace)?:
-            size = Path(path).stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+            size = io_result(io_result(Path(path).stat())?.size())?
             offsets[path] = size
             boundaries.append(f"{path}\t{size}")
         save(root.joinpath(label + ".trace-offsets.tsv"), "\n".join(boundaries) + "\n")?
         mut handoffs = ["client_trace\tstart_byte"]
         for path in compiler_traces(trace, prefix="engine-oven-")?:
-            size = Path(path).stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+            size = io_result(io_result(Path(path).stat())?.size())?
             handoffs.append(f"{path}\t{size}")
         save(root.joinpath(label + ".handoff-trace-offsets.tsv"), "\n".join(handoffs) + "\n")?
         self.build(root, target, trace, store, label)?
@@ -187,7 +197,8 @@ def main() -> None:
         exit(2)
     bench = Bench(
         oven=Path(get_or("INCAN", "")), home=Path(get_or("INCAN_HOME", "")),
-        repository=Path(arguments[0]), revision=arguments[1], evidence=Path(arguments[2]),
+        repository=Path(arguments[REPOSITORY_ARGUMENT]), revision=arguments[REVISION_ARGUMENT],
+        evidence=Path(arguments[EVIDENCE_ARGUMENT]),
     )
     match bench.measure():
         Err(reason) =>
@@ -218,7 +229,9 @@ def stop_store(oven: Path, store: Path) -> Result[None, str]:
 
 def compiler_traces(trace: Path, prefix: str = "engine-compiler-") -> Result[list[str], str]:
     """List process traces for one producer, including ones shared by consecutive requests."""
-    return Ok(sorted([file.0 for file in trace.iterdir().map_err((error) => error.message())? if file.name().startswith(prefix) and file.name().endswith(".jsonl")]))
+    return Ok(sorted([file.0 for file in io_result(
+        trace.iterdir(),
+    )? if file.name().startswith(prefix) and file.name().endswith(".jsonl")]))
 
 
 def work(trace: Path, offsets: Dict[str, int]) -> Result[Work, str]:
@@ -231,19 +244,19 @@ def work(trace: Path, offsets: Dict[str, int]) -> Result[Work, str]:
     for path in files:
         file = Path(path)
         offset = offsets.get(path, 0)
-        end = file.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+        end = io_result(io_result(file.stat())?.size())?
         if offset > end:
             return Err(f"compiler trace shortened: {path}")
         if offset == end:
             continue
-        reader = file.open("r").map_err((error) => error.message())?
-        _ = reader.seek(offset, 0).map_err((error) => error.message())?
+        reader = io_result(file.open("r"))?
+        _ = io_result(reader.seek(offset, 0))?
         mut starts: Dict[str, int] = {}
         mut checking: set[str] = set()
         mut completed: set[str] = set()
-        for line in reader.read(-1).map_err((error) => error.message())?.split("\n"):
+        for line in io_result(reader.read(-1))?.split("\n"):
             if "\"kind\":\"begin\"" in line and ("\"incan_driver::typecheck_modules\"" in line or "\"incan_rustc_driver::build_body_ir\"" in line):
-                row = parse(line).map_err((error) => error.message())?
+                row = parse_json(line)?
                 id = text(row, "id")?
                 if id in starts:
                     return Err(f"repeated compiler span {id} in {file.0}")
@@ -251,7 +264,7 @@ def work(trace: Path, offsets: Dict[str, int]) -> Result[Work, str]:
                 if text(row, "function")? == "incan_driver::typecheck_modules":
                     checking.add(id)
             elif len(starts) > 0 and "\"kind\":\"end\"" in line:
-                row = parse(line).map_err((error) => error.message())?
+                row = parse_json(line)?
                 id = text(row, "id")?
                 if id in starts:
                     if id in completed:
@@ -265,12 +278,12 @@ def work(trace: Path, offsets: Dict[str, int]) -> Result[Work, str]:
                         result.body_ir_ns += elapsed
                     completed.add(id)
             elif "\"kind\":\"begin\"" in line and "\"incan_driver::typecheck_module\"" in line:
-                row = parse(line).map_err((error) => error.message())?
-                module = text(row.require("fields").map_err((error) => error.message())?, "module")?
+                row = parse_json(line)?
+                module = text(json_result(row.require("fields"))?, "module")?
                 result.checked[module] = result.checked.get(module, 0) + 1
             elif "\"kind\":\"begin\"" in line and "\"incan_driver::build_body_ir_module\"" in line:
-                row = parse(line).map_err((error) => error.message())?
-                module = text(row.require("fields").map_err((error) => error.message())?, "file")?
+                row = parse_json(line)?
+                module = text(json_result(row.require("fields"))?, "file")?
                 result.body_ir[module] = result.body_ir.get(module, 0) + 1
         if len(starts) != len(completed):
             return Err(f"incomplete compiler stage spans in {file.0}")
@@ -306,19 +319,19 @@ def run_command(binary: str, arguments: list[str]) -> Result[str, str]:
 
 def digest(path: Path) -> Result[str, str]:
     """Hash the selected file independently of its name and installation location."""
-    return Ok(hexlify(file_digest(path, "sha256").map_err((error) => error.message())?))
+    return Ok(hexlify(hash_result(file_digest(path, "sha256"))?))
 
 
 def save(path: Path, content: str) -> Result[None, str]:
     """Retain a UTF-8 evidence item at its final path."""
-    return path.write_text(content, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(content, "utf-8", "strict", None))
 
 
 def text(row: JsonValue, key: str) -> Result[str, str]:
     """Require a trace string field."""
-    return row.require(key).map_err((error) => error.message())?.expect_str().map_err((error) => error.message())
+    return required_text(row, key)
 
 
 def trace_nanoseconds(row: JsonValue) -> Result[int, str]:
     """Require this trace boundary’s nanosecond timestamp."""
-    return row.require("time_ns").map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(row, "time_ns")

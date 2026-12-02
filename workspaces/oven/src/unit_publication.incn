@@ -3,8 +3,8 @@
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
-from files import json_text, read_json
-from json_fields import required_text
+from files import json_text, read_bytes, read_json
+from json_fields import array_value, required_text, string_value
 from std.json import JsonValue
 from observation import Observation, file_digest, observe
 from publication import publish, publish_binary
@@ -13,6 +13,7 @@ from home_paths import home
 from payload_types import PayloadAdmission
 from frozen_inputs import payload as frozen_payload
 from frozen_inputs import admit_registry_stores, cached_registry_store, read as frozen_document, registry_selection
+from error_text import json_result
 
 pub const PUBLICATION_SCHEMA: str = "incan.oven.unit-publication/1"
 
@@ -28,10 +29,10 @@ def registry_store_admitted(entries: str) -> Result[bool, str]:
     document = match frozen_document(Path(path))?:
         None => return Err("unit identity refused: selected toolchain registry closure is absent from its installation page")
         Some(found) => found
-    externs = document.require("externs").map_err((error) => error.message())?
+    externs = json_result(document.require("externs"))?
     mut stores: list[str] = []
     for name in externs.keys():
-        native = externs.require(name).map_err((error) => error.message())?
+        native = json_result(externs.require(name))?
         artifact = located(Path(path).parent(), required_text(native, "path")?)
         store = Path(artifact).parent().parent().parent().0
         if store not in stores:
@@ -97,6 +98,7 @@ pub def record_payload(path: Path, identity: str, provenance: list[str] = [], re
     before = observe(path)?.stamp
     if record_path(path).is_file():
         match read_json(record_path(path)):
+            # A previous record that does not read is replaced by the one this publication digests below.
             Err(_) => pass
             Ok(previous) =>
                 if (
@@ -164,6 +166,7 @@ pub def published_identity(path: Path) -> Result[str, str]:
 
 
 def accepted_identity(proof: PayloadAdmission) -> Result[str, str]:
+    """Return the admitted producer identity or surface the refusal stored with it."""
     if proof.refusal != "":
         return Err(proof.refusal)
     return Ok(proof.identity)
@@ -308,7 +311,7 @@ def available_record(path: Path) -> Result[Path, str]:
     if local.is_file():
         document = read_json(local)?
         if let Some(stamp) = document.get("observation"):
-            if stamp.expect_str().map_err((error) => error.message())? == observe(path)?.stamp:
+            if string_value(stamp)? == observe(path)?.stamp:
                 return Ok(local)
     imported = imported_record(path)?
     if imported.is_file():
@@ -320,21 +323,23 @@ def available_record(path: Path) -> Result[Path, str]:
 
 
 def write_imported(path: Path, proof: PayloadAdmission) -> Result[None, str]:
+    """Publish the transported producer's admission in the current home's cache."""
     destination = imported_record(path)?
     destination.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     return publish_binary(destination, encode_unit_admission(path.0, proof)?)
 
 
 def read_evidence(location: Path, path: Path) -> Result[PayloadAdmission, str]:
+    """Read an admission from its home cache or the producer's portable publication record."""
     if location.name().endswith(".crumb"):
-        raw = location.read_bytes().map_err((error) => error.message())?
+        raw = read_bytes(location)?
         return decode_unit_admission(raw, path.0)
     document = read_json(location)?
     if required_text(document, "schema")? != PUBLICATION_SCHEMA:
         return Err(f"{location.0}: unsupported unit publication record")
     mut stamp = ""
     if let Some(value) = document.get("observation"):
-        stamp = value.expect_str().map_err((error) => error.message())?
+        stamp = string_value(value)?
     return Ok(PayloadAdmission(
         identity=required_text(document, "unit")?, payload=required_text(document, "payload")?,
         observation=stamp, provenance=source_provenance(document)?, facts=recorded_facts(document)?,
@@ -369,7 +374,7 @@ def publish_record(
         if let Some(published) = manifest_facts(path, payload)?:
             facts = published
     if facts != "":
-        mut fields = document.expect_object().map_err((error) => error.message())?
+        mut fields = json_result(document.expect_object())?
         fields["facts"] = JsonValue.string(facts)
         document = JsonValue.object(fields)
     return publish(destination, json_text(document)?)
@@ -407,16 +412,17 @@ pub def published_facts(path: Path) -> Result[Option[str], str]:
 
 
 pub def recorded_refusal(document: JsonValue) -> Result[str, str]:
+    """Read the refusal in a publication record, using empty text when the field is absent."""
     match document.get("refusal"):
         None => return Ok("")
-        Some(value) => return value.expect_str().map_err((error) => error.message())
+        Some(value) => return string_value(value)
 
 
 pub def recorded_facts(document: JsonValue) -> Result[str, str]:
     """The semantic facts a publication record carries, or empty when it carries none."""
     match document.get("facts"):
         None => return Ok("")
-        Some(value) => return value.expect_str().map_err((error) => error.message())
+        Some(value) => return string_value(value)
 
 
 pub def source_provenance(document: JsonValue) -> Result[list[str], str]:
@@ -425,8 +431,8 @@ pub def source_provenance(document: JsonValue) -> Result[list[str], str]:
     match document.get("source_provenance"):
         None => return Ok(origins)
         Some(value) =>
-            for origin in value.expect_array().map_err((error) => error.message())?:
-                origins.append(origin.expect_str().map_err((error) => error.message())?)
+            for origin in array_value(value)?:
+                origins.append(string_value(origin)?)
     return Ok(origins)
 
 

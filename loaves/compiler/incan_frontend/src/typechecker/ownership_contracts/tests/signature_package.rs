@@ -1,6 +1,6 @@
 //! Integrated Package-call evidence for the bounded compiler signature block.
 
-use super::*;
+use super::{InputCallKind, InputFlow, ResolvedType, flow};
 
 /// Require one named imported body to retain a conflict-free checked graph on both dependency routes.
 fn require_package_checked(provider: &str, consumer: &str, owner_name: &str) -> Result<(), Box<dyn std::error::Error>> {

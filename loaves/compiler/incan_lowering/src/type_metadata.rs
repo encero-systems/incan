@@ -7,6 +7,7 @@ use incan_semantics_core::body_ir::{Place as SourcePlace, TypeMetadataOperation,
 use crate::checked_values::scalar_place;
 use crate::frame::{Builder, drop_owned, literal, place_type, read_place, track_rvalue_moves};
 use crate::models::model_type;
+use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::emit_field_metadata;
 use crate::text_plan::owned_literal;
 use crate::type_parameters::substitute;
@@ -34,7 +35,7 @@ pub fn lower_type_metadata(
     let PlanType::Model(owner, _) = model_type(builder.constructors(), builder.nominals(), &closed, "")? else {
         return Err("unsupported Body IR type metadata without a retained nominal layout".into());
     };
-    let declaration = &builder.nominals()[owner as usize];
+    let declaration = &builder.nominals()[table_position(owner)];
     if !declaration.type_parameters.is_empty() {
         return Err("unsupported Body IR type metadata on an unclosed nominal layout".into());
     }
@@ -65,7 +66,7 @@ pub fn lower_type_metadata(
             let Some(fields) = &declaration.reflection_fields else {
                 return Err("unsupported Body IR field-count metadata without checked visibility".into());
             };
-            (literal(Constant::Int(fields.len() as i64), span), PlanType::Int)
+            (literal(Constant::Int(plan_index(fields.len())), span), PlanType::Int)
         }
     };
     let Some(place) = destination else {

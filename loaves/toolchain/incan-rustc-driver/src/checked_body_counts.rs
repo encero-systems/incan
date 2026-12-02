@@ -36,7 +36,7 @@ pub(crate) fn publish_provider(report: &Path, descriptor: &str, evaluations: usi
 mod tests {
     use incan_driver::check::ModuleBodies;
 
-    use super::*;
+    use super::{CheckedBodies, encode};
 
     #[test]
     fn private_counts_preserve_public_check_totals_and_physical_decodes() -> Result<(), Box<dyn std::error::Error>> {

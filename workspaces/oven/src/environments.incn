@@ -22,6 +22,7 @@ from unit import project_root_of
 from intake import read_project
 from workspace_inheritance import workspace_envs
 from workspace_shared import toml_json
+from error_text import intake_result, json_result, toml_result
 
 pub const ENV_USAGE: str = "oven env list [--format text|json] [--project PATH] | show [ENV] [--format text|json] [--project PATH] | run ENV SCRIPT [--dry-run] [--project PATH] [-- ARGS...]"
 pub const STANDARD: FrozenList[str] = ["dev", "test", "lint", "docs"]
@@ -106,22 +107,25 @@ pub model Resolved:
         return JsonValue.object(fields)
 
     def requirement_document(self) -> JsonValue:
-        """The active toolchain, the effective requirement (null when nothing constrains it), its layers and the verdict."""
+        """
+        The active toolchain, the effective requirement (null when nothing constrains it), its layers and the verdict;
+        a requirement that does not parse is not satisfied, and its `error` says why, as the text form's `invalid` does.
+        """
         layers = [JsonValue.object(
             {"source": JsonValue.string(layer.source), "requirement": JsonValue.string(layer.requirement)},
         ) for layer in self.requirements]
         mut effective = JsonValue.null()
         if len(self.requirements) > 0:
             effective = JsonValue.string(self.requirement_text())
-        mut holds = false
-        match satisfied(self.requirements):
-            Ok(verdict) => holds = verdict
-            Err(_) => pass
         mut fields: Dict[str, JsonValue] = {}
         fields["active_version"] = JsonValue.string(TOOLCHAIN)
         fields["effective"] = effective
         fields["layers"] = JsonValue.array(layers)
-        fields["satisfied"] = JsonValue.bool(holds)
+        match satisfied(self.requirements):
+            Ok(verdict) => fields["satisfied"] = JsonValue.bool(verdict)
+            Err(reason) =>
+                fields["satisfied"] = JsonValue.bool(false)
+                fields["error"] = JsonValue.string(reason)
         return JsonValue.object(fields)
 
 
@@ -195,17 +199,14 @@ pub def env_command(request: EnvRequest) -> Result[i32, str]:
     """Run one `oven env` request against the selected project's manifest."""
     root = selected_root(request.project)?
     # The manifest is validated as every project command validates it, so an invalid requirement is refused here too.
-    read_project(root).map_err((error) => error.message())?
+    intake_result(read_project(root))?
     document = manifest(root)?
-    declared = with_workspace_fragments(declared_environments(document)?, root)
+    declared = with_workspace_fragments(declared_environments(document)?, root)?
     if request.action == "list":
         names = environment_names(declared)
         if request.format == "json":
             println(
-                JsonValue
-                    .array([JsonValue.string(name) for name in names])
-                    .to_pretty_json()
-                    .map_err((error) => error.message())?,
+                json_result(JsonValue.array([JsonValue.string(name) for name in names]).to_pretty_json())?,
             )
         else:
             println("\n".join(names))
@@ -214,14 +215,14 @@ pub def env_command(request: EnvRequest) -> Result[i32, str]:
         match request.environment:
             None =>
                 if request.format == "json":
-                    println(overview_document(document, declared)?.to_pretty_json().map_err((error) => error.message())?)
+                    println(json_result(overview_document(document, declared)?.to_pretty_json())?)
                 else:
                     println(overview(document, declared)?)
                 return Ok(0)
             Some(name) =>
                 resolved = resolve(document, declared, name)?
                 if request.format == "json":
-                    println(resolved.document(root).to_pretty_json().map_err((error) => error.message())?)
+                    println(json_result(resolved.document(root).to_pretty_json())?)
                 else:
                     println(resolved.shown())
                 return Ok(0)
@@ -248,13 +249,13 @@ def manifest(root: Path) -> Result[TomlValue, str]:
 
 def declared_environments(document: TomlValue) -> Result[Dict[str, TomlValue], str]:
     """The `[envs.NAME]` tables, by name."""
-    root = document.as_table().map_err((error) => error.message())?
+    root = toml_result(document.as_table())?
     if "envs" not in root:
         return Ok({})
     return root["envs"].as_table().map_err((error) => f"[envs]: {error.message()}")
 
 
-def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Dict[str, TomlValue]:
+def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Result[Dict[str, TomlValue], str]:
     """
     The project's environments and, as `workspace:NAME`, its workspace root's `[workspace.envs.NAME]` fragments, which
     an environment reaches only through `extends`, as in 0.5.1.
@@ -262,10 +263,12 @@ def with_workspace_fragments(declared: Dict[str, TomlValue], root: Path) -> Dict
     mut available: Dict[str, TomlValue] = {}
     for name in sorted([name for name in declared.keys()]):
         available[name] = declared[name]
-    fragments = workspace_envs(root.joinpath("loaf.toml").0)
+    fragments = workspace_envs(root.joinpath("loaf.toml").0).map_err(
+        (error) => f"workspace environment fragments: {error.message()}",
+    )?
     for name in sorted([name for name in fragments.keys()]):
         available[f"{WORKSPACE_FRAGMENT}{name}"] = fragments[name]
-    return available
+    return Ok(available)
 
 
 pub def environment_names(declared: Dict[str, TomlValue]) -> list[str]:
@@ -375,7 +378,7 @@ def script_argv(value: TomlValue, field_name: str) -> Result[list[str], str]:
 
 pub def project_requirements(document: TomlValue) -> Result[list[Layer], str]:
     """The project's own `requires-incan`, when it declares one."""
-    match document.get_optional[str]("project.requires-incan").map_err((error) => error.message())?:
+    match toml_result(document.get_optional[str]("project.requires-incan"))?:
         None => return Ok([])
         Some(requirement) => return Ok([Layer(source="project.requires-incan", requirement=requirement)])
 

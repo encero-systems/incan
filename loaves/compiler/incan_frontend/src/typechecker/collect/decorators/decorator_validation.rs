@@ -1,6 +1,12 @@
 //! Native attribute applications, decorator validation, testing markers, derive arguments, and decorator ids.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, ConstValue, Decorator, DecoratorArg, DecoratorArgValue, DecoratorId, DecoratorValidationTarget,
+    Expr, HashSet, HirSourceSpan, ImportPath, ListEntry, Literal, NativeAttribute, NativeAttributeArgument,
+    NativeAttributeRefusal, NativeAttributeValue, SemanticSourceTargetKind, Span, Spanned, SymbolKind, SymbolNamespace,
+    SymbolOrigin, TraitBound, TypeChecker, TypeInfo, Visibility, decorator_resolution, decorators, decorators_named,
+    derives, errors, is_scalar_attribute_type, resolve_decorator_path,
+};
 
 impl TypeChecker {
     /// Select an exported derive macro only from a declared crate's inspected facts. Forwarding to rustc does not

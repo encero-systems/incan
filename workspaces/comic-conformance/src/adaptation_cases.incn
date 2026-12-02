@@ -7,6 +7,7 @@ from std.primitives.crumb.types import AbsentPolicy, ContainerKind, TypeNode
 from std.primitives.text import encode_utf8
 from case_data import ExpectedStatus, FixtureValueKind, array, expected_status, field, fields, text
 from hash_cases import check_projections
+from error_text import json_result
 
 
 pub def check_adaptation(value: JsonValue, mut budget: Budget) -> Result[bool, str]:
@@ -53,7 +54,7 @@ pub def convert(value: JsonValue, plan: ValuePlan) -> Result[JsonValue, str]:
     match plan:
         ValuePlan.Identity => return Ok(value.clone())
         ValuePlan.Widen(target) =>
-            mut object = value.expect_object().map_err((error) => error.message())?
+            mut object = json_result(value.expect_object())?
             object["type"] = JsonValue.string(target.value())
             return Ok(JsonValue.object(object))
         ValuePlan.Wrap(children) => return Ok(some(convert(value, children[0])?))

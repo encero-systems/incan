@@ -12,12 +12,13 @@ from engine_lowering_evidence import LoweringWork, ProofSelection
 from engine_programs import ProgramOutcome
 from pub::incan_platform.store import SnapshotAdmission, Transaction, begin, commit, get, put
 from store_path_conversion import snapshot, store_path
+from pub::incan_platform.error_text import store_result
 
 
 pub def retain(store: Path, run: str, capture: CaptureCounters, produced: Borrowed[ProgramOutcome]) -> Result[str, str]:
     """Retain one requested report; ordinary unchanged requests never write a report or grow the store."""
     mut admission = SnapshotAdmission.for_store(store_path(store))
-    _ = commit(prepare_report(admission, run, capture, produced)?).map_err((error) => error.message())?
+    _ = store_result(commit(prepare_report(admission, run, capture, produced)?))?
     return Ok(run)
 
 
@@ -70,7 +71,7 @@ pub def prepare_report(
         "store_digest_only_payload_bytes": produced.store_digest_only_payload_bytes,
         "store_digest_only_reads": produced.store_digest_only_reads,
     }
-    selected = admission.open().map_err((error) => error.message())?
+    selected = store_result(admission.open())?
     mut transaction = begin(selected)
     mut lowering: Option[LoweringWork] = None
     if let Some(work) = produced.lowering_work:
@@ -92,6 +93,7 @@ pub def prepare_report(
 def encode_proof(
     run: str, checker: str, counts: Dict[str, int], refusals: Dict[str, int], frames: list[Value], demands: list[Value],
 ) -> Result[bytes, str]:
+    """Encode one proof-report row for `run`; a paged proof's summary row carries no frames or demands."""
     return encode_graph_row(PROOF, proof_description(), [
         required_value(b"checks", Value.Text(checker)),
         required_value(b"counts", integer_map(counts)),
@@ -103,6 +105,7 @@ def encode_proof(
 
 
 def integer_map(values: Dict[str, int]) -> Value:
+    """Convert named counts into the name-sorted `(name, count)` list that proof rows store."""
     return Value.List([Value.Tuple([Value.Text(name), signed(values[name])]) for name in sorted([key for key in values.keys()])])
 
 
@@ -112,9 +115,9 @@ pub def report(store: Path, run: str, selection: Option[ProofSelection] = None) 
         return Err("a proof run id must contain 32 hexadecimal digits")
     for character in run:
         if character not in "0123456789abcdef":
-            return Err("invalid proof run id")
-    selected = snapshot(store).map_err((error) => error.message())?
-    match get(selected, report_key(run)).map_err((error) => error.message())?:
+            return Err(f"invalid proof run id {run}")
+    selected = store_result(snapshot(store))?
+    match store_result(get(selected, report_key(run)))?:
         None => return Err("no retained proof report for this run")
         Some(encoded) =>
             if encoded[:4] != b"CRMB":

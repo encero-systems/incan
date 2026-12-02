@@ -1,0 +1,132 @@
+"""Publish authenticated native link companions for the ordinary Rust source publisher."""
+
+from std.fs import Path
+from bakery import library_directory, lookup
+from closure_compile import PreparedUnit
+from files import make_directory
+from indexed_link_archive import ArchiveObject, indexed_archive
+from observation import trace
+from rust_activation import TargetConfiguration, target_matches
+from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust
+from rust_fact_out import PreparedOut
+from rust_link_execution import compile_link_object
+from rust_link_owner import select_link_owner
+from rust_link_plan import LinkInvocation, prepare_link_invocation
+from rust_link_records import LinkRecord
+from rust_publisher_inputs import PublisherArchive
+from unit_freshness import fingerprint
+from unit_publication import publication
+from error_text import intake_result
+
+
+model PlannedArchive:
+    """A link record, its work directory and the compiler invocations that build its archive."""
+
+    record: LinkRecord
+    work: Path
+    invocations: list[LinkInvocation]
+
+
+pub def materialize_archives(
+    unit: PreparedUnit, restored: Option[PreparedOut], work: Path, target: TargetConfiguration,
+) -> Result[list[PublisherArchive], str]:
+    """Admit every selected object before executing any child for this Rust facet."""
+    fact = match unit.fact:
+        None => return Ok([])
+        Some(selected) => selected
+    if len(fact.tools) > 0:
+        return Err("the selected Rust fact has no admitted native tool producer")
+    if len(fact.links) == 0:
+        return Ok([])
+    out = restored.unwrap_or(PreparedOut(root=work.joinpath("unrestored-out"), files={}))
+    mut planned: list[PlannedArchive] = []
+    manifest = unit.activation.source_root.joinpath("loaf.toml").0
+    for position in range(len(fact.links)):
+        record = fact.links[position]
+        active = target_matches(record.target, target, manifest, ["rust", "facts", "link"])
+        if intake_result(active)?:
+            selected = unit.activation.source.source
+            plan = plan_archive(unit.activation.source_root, record, out, work.joinpath(f"link-{position}")).map_err(
+                (reason) => f"{selected.loaf} {selected.version}: {reason}",
+            )?
+            planned.append(plan)
+    mut archived: list[PublisherArchive] = []
+    for plan in planned:
+        archived.append(publish_archive(unit, plan, target.triple)?)
+    return Ok(archived)
+
+
+def plan_archive(source: Path, record: LinkRecord, restored: PreparedOut, work: Path) -> Result[PlannedArchive, str]:
+    """Frame the pinned owner and exact typed source, output and dependency paths."""
+    if record.library_kind != "static" or not archive_alias(record.library):
+        return Err(f"{record.name}: the recorded link must name a supported static archive")
+    selected = select_link_owner(record)?
+    objects = work.joinpath("objects")
+    make_directory(objects)?
+    mut invocations: list[LinkInvocation] = []
+    for object in record.objects:
+        invocations.append(prepare_link_invocation(record, object, selected, source, restored, objects)?)
+    return Ok(PlannedArchive(record=record, work=work, invocations=invocations))
+
+
+def publish_archive(unit: PreparedUnit, plan: PlannedArchive, target: str) -> Result[PublisherArchive, str]:
+    """Reuse or publish the exact recipe archive within the existing durable Bakery view."""
+    alias = plan.record.library
+    products = plan.work.joinpath("product")
+    active = unit.activation
+    source = active.source.source
+    binding = match unit.fact:
+        None => return Err("a publisher link archive requires a selected recorded fact")
+        Some(fact) => fact.binding
+    recipe = fingerprint(
+        ["incan.oven.publisher-link/2", source.issuer, source.loaf, source.version, str(source.revision),
+         source.checksum, active.source.manifest_digest, active.binding.domain, target, alias, plan.record.library_kind,
+         binding.toolchain, binding.target, binding.profile, plan.record.executable.owner]
+        + active.binding.features + [invocation.recipe for invocation in plan.invocations],
+    )?
+    store = rust_store()?
+    name = rust_unit_name("publisher-link", alias, recipe)
+    held = claim_rust(store, name)?
+    if let Some(identity) = lookup(store, name)?:
+        if baked_rust(store, identity, products, active.source_root.0, name)?:
+            bound = bound_archive(store, products, alias, recipe, identity)?
+            trace(f"publisher-native reused archive={bound.path.0} unit={identity} payload={bound.digest}")
+            _ = held
+            return Ok(bound)
+    digest = compile_archive(plan, target, products, alias)?
+    identity = "sha256:" + fingerprint([recipe, digest])?
+    archive = products.joinpath(f"lib{alias}.a")
+    seal_rust(store, identity, name, identity, [active.source_root.0], products, [archive], [], active.source_root.0, [])?
+    bound = bound_archive(store, products, alias, recipe, identity)?
+    trace(f"publisher-native archive={bound.path.0} owner={plan.record.executable.owner} unit={identity} payload={digest}")
+    _ = held
+    return Ok(bound)
+
+
+def compile_archive(plan: PlannedArchive, target: str, products: Path, alias: str) -> Result[str, str]:
+    """Execute ordered admitted compiler objects before writing the indexed archive in process."""
+    mut objects: list[ArchiveObject] = []
+    for invocation in plan.invocations:
+        objects.append(compile_link_object(invocation)?)
+    make_directory(products)?
+    return indexed_archive(target, objects, products.joinpath(f"lib{alias}.a"))
+
+
+def bound_archive(store: Path, directory: Path, alias: str, recipe: str, identity: str) -> Result[PublisherArchive, str]:
+    """Tie the selected library view to both the original authorized recipe and its exact finished payload."""
+    bound = library_directory(store, directory)?.joinpath(f"lib{alias}.a")
+    observed, payload = publication(bound)?
+    digest = "sha256:" + payload
+    if observed != identity or "sha256:" + fingerprint([recipe, digest])? != identity:
+        return Err(f"{bound.0}: published native archive is not the verified indexed output")
+    return Ok(PublisherArchive(alias=alias, path=bound, unit=identity, digest=digest))
+
+
+def archive_alias(value: str) -> bool:
+    """Use a single portable compiler-visible static library alias."""
+    if value == "":
+        return false
+    for character in value:
+        if character not in "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-":
+            return false
+    return true

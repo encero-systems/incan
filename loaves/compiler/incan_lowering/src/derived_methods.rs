@@ -1,5 +1,6 @@
 //! Standard derive methods: Clone of any admitted carrier, Display and comparison dunders.
 
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     CalleeKind, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
 };
@@ -11,7 +12,7 @@ use incan_semantics_core::body_ir::{
 use crate::assignments::lower_assignment;
 use crate::callable_calls::lower_callable_result;
 use crate::checked_values::scalar_place;
-use crate::decls::library_enum_item;
+use crate::decls::{has_derive, library_enum_item};
 use crate::element_places::is_element_place;
 use crate::frame::{Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves};
 use crate::list_methods::materialized_receiver;
@@ -19,6 +20,7 @@ use crate::method_calls::is_std_primitives_method;
 use crate::numerics::numeric_carrier;
 use crate::operators::{binary_operator, scalar_operator_operand};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
+use crate::plan_indices::{plan_index, table_position};
 use crate::sequence_builtins::source_operand_type;
 use crate::text_plan::clone_text;
 use crate::trait_links::contains;
@@ -109,17 +111,17 @@ fn clone_place(
             clone_into(builder, source, reference, callee, ty.clone(), destination, span)
         }
         PlanType::Enum(index, name) => {
-            if *index >= builder.enums().len() as i64 {
+            if *index >= plan_index(builder.enums().len()) {
                 return clone_builtin_place(builder, source, destination, span);
             }
             if *index < 0 {
                 return Err("unsupported Body IR enum Clone without a derived Clone".into());
             }
-            let declaration = &builder.enums()[*index as usize];
+            let declaration = &builder.enums()[table_position(*index)];
             if !library_enum_item(declaration).is_empty() {
                 return clone_builtin_place(builder, source, destination, span);
             }
-            if !declaration.derives.iter().any(|derive| derive == "Clone") {
+            if !has_derive(&declaration.derives, DeriveId::Clone) {
                 return Err("unsupported Body IR enum Clone without a derived Clone".into());
             }
             let reference = PlanType::EnumRef(*index, name.clone());
@@ -346,7 +348,7 @@ fn has_native_comparison(
         let functions = builder
             .program
             .comparison_functions
-            .get(owner as usize)
+            .get(table_position(owner))
             .map_or(0, Vec::len);
         return Ok(functions >= count);
     }
@@ -444,7 +446,7 @@ fn declares_own_method(
         return Ok(false);
     }
     match source_operand_type(builder, receiver, span)? {
-        PlanType::Model(index, _) => match builder.nominals().get(index as usize) {
+        PlanType::Model(index, _) => match builder.nominals().get(table_position(index)) {
             Some(declaration) => Ok(owns_method(module, &declaration.canonical, names)),
             None => Err("invalid Body IR receiver model owner".into()),
         },

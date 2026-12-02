@@ -1,7 +1,7 @@
 """Preparation work bounds carried by the existing graph cases."""
 
 from std.fs import Path
-from files import make_directory, parse_json, read, required_text, remove, write
+from files import make_directory, parse_json, read, required_text, remove, write, io_result
 from run import invoke, trace_lines
 
 
@@ -26,7 +26,7 @@ pub def check_registry_preparation(incan: str, project: Path) -> Result[None, st
     mut pages = 0
     mut decoded: list[str] = []
     mut closure = ""
-    for path in directory.iterdir().map_err((error) => error.message())?:
+    for path in io_result(directory.iterdir())?:
         for line in read(path)?.split("\n"):
             if line == "":
                 continue
@@ -42,7 +42,7 @@ pub def check_registry_preparation(incan: str, project: Path) -> Result[None, st
                 decoded.append(required_text(record, "key")?)
         remove(path)?
     # 3. Observation files never become fixture inputs for a later command.
-    directory.rmdir().map_err((error) => error.message())?
+    io_result(directory.rmdir())?
     if readings != 1:
         return Err(f"one inspection read the registry closure {readings} times; expected once")
     if completions != 1:
@@ -84,7 +84,7 @@ pub def check_source_preparation(incan: str, project: Path) -> Result[None, str]
                    if line.startswith(f"oven: graph unit discovery {context.0}:")]
     mut manifests: Dict[str, int] = {}
     mut activations: Dict[str, int] = {}
-    for path in directory.iterdir().map_err((error) => error.message())?:
+    for path in io_result(directory.iterdir())?:
         if path.name().endswith(".jsonl"):
             for line in read(path)?.split("\n"):
                 if line == "":
@@ -97,7 +97,7 @@ pub def check_source_preparation(incan: str, project: Path) -> Result[None, str]
                     name = required_text(record, "key")?.split("|")[0]
                     activations[name] = activations.get(name).unwrap_or(0) + 1
         remove(path)?
-    directory.rmdir().map_err((error) => error.message())?
+    io_result(directory.rmdir())?
     if len(discoveries) != 1:
         return Err(f"one inspection prepared the same source project {len(discoveries)} times; expected once")
     for name in [manifest.0, context.joinpath("loaf.toml").0]:

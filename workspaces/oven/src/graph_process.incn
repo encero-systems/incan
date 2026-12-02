@@ -2,11 +2,18 @@
 
 from rust::std::process import Command
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from graph_cache import output_text
 from graph_coverage import coverage_facts
 from graph_queries import nested, text
 from unit_freshness import fingerprint
+from error_text import json_result
+from files import parse_json
+
+# Where each count and the path sit in a numstat line `ADDED\tREMOVED\tPATH`.
+const ADDED_COLUMN: int = 0
+const REMOVED_COLUMN: int = 1
+const PATH_COLUMN: int = 2
 
 
 model Commit:
@@ -44,14 +51,14 @@ def history(document: str) -> Result[list[Commit], str]:
             current = Commit(oid=fields[0], author="\t".join(fields[1:]))
             continue
         fields = line.split("\t")
-        if current.oid == "" or len(fields) != 3 or fields[2].startswith('"'):
+        if current.oid == "" or len(fields) != 3 or fields[PATH_COLUMN].startswith('"'):
             continue
         mut added = -1
         mut removed = -1
-        if fields[0] != "-" and fields[1] != "-":
-            added = line_count(fields[0])?
-            removed = line_count(fields[1])?
-        current.changes[fields[2]] = [added, removed]
+        if fields[ADDED_COLUMN] != "-" and fields[REMOVED_COLUMN] != "-":
+            added = line_count(fields[ADDED_COLUMN])?
+            removed = line_count(fields[REMOVED_COLUMN])?
+        current.changes[fields[PATH_COLUMN]] = [added, removed]
     if current.oid != "":
         commits.append(current)
     return Ok(commits)
@@ -159,4 +166,4 @@ def file_observation(
 
 def line_count(value: str) -> Result[int, str]:
     """Require git's numeric line count; binary counts are handled before this conversion."""
-    return parse(value).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return json_result(parse_json(value)?.expect_int())

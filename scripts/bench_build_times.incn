@@ -6,8 +6,7 @@ from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.environ import args
 from std.fs import Path
-from std.regex import Regex
-from check_support import repository_root, write_stderr
+from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
 
 
 pub model Toolchain:
@@ -31,15 +30,15 @@ pub model BenchmarkOptions:
     pub def benchmark(self) -> Result[None, str]:
         """Prepare isolated homes, collect every timing row, publish the report, and enforce verified regressions."""
         if self.scratch.exists():
-            self.scratch.remove_tree().map_err((error) => error.message())?
-        self.scratch.mkdir(true, false).map_err((error) => error.message())?
+            io_result(self.scratch.remove_tree())?
+        io_result(self.scratch.mkdir(true, false))?
         mut rows: list[TimingRow] = []
         for index in range(len(self.toolchains)):
             rows.append(self.measure(self.toolchains[index], index)?)
         self.write_report(rows)?
         self.enforce_warm_ceiling(rows)?
         if not self.keep_work:
-            self.scratch.remove_tree().map_err((error) => error.message())?
+            io_result(self.scratch.remove_tree())?
         else:
             println(f"Scratch retained at {self.scratch.0}")
         return Ok(None)
@@ -49,7 +48,7 @@ pub model BenchmarkOptions:
         println(f"======== {toolchain.label} ========")
         home = self.scratch.joinpath(f"home-{index}")
         project_directory = self.scratch.joinpath(f"project-{index}")
-        home.mkdir(true, true).map_err((error) => error.message())?
+        make_directory(home)?
         project = prepare_project(self.project, toolchain, home, project_directory)?
 
         cold = invoke(toolchain.command, ["build"], project, home)?
@@ -98,10 +97,8 @@ pub model BenchmarkOptions:
         ]
         for row in rows:
             lines.append(f"| {row.label} | {row.cold} | {row.warm} | {row.incremental} |")
-        self.output.parent().mkdir(true, true).map_err((error) => error.message())?
-        return self.output
-            .write_text("\n".join(lines) + "\n", "utf-8", "strict", None)
-            .map_err((error) => error.message())
+        make_directory(self.output.parent())?
+        return write(self.output, "\n".join(lines) + "\n")
 
     def enforce_warm_ceiling(self, rows: list[TimingRow]) -> Result[None, str]:
         """Apply a warm ceiling only where the incremental build proved that this toolchain rebuilds edits."""
@@ -222,17 +219,17 @@ def prepare_project(source: Option[Path], toolchain: Toolchain, home: Path, dest
         Some(existing) =>
             if not existing.is_dir():
                 return Err(f"project is not a directory: {existing.0}")
-            _ = existing.copy(destination, true, true).map_err((error) => error.message())?
+            _ = io_result(existing.copy(destination, true, true))?
         None =>
-            destination.mkdir(true, false).map_err((error) => error.message())?
+            io_result(destination.mkdir(true, false))?
             _ = invoke(toolchain.command, ["new", "bench", "--yes"], destination, home)?
             project = destination.joinpath("bench")
     for relative in [".incan", "target", "oven.lock", "incan.lock"]:
         path = project.joinpath(relative)
         if path.is_dir() and not path.is_symlink():
-            path.remove_tree().map_err((error) => error.message())?
+            io_result(path.remove_tree())?
         elif path.exists() or path.is_symlink():
-            path.unlink().map_err((error) => error.message())?
+            io_result(path.unlink())?
     return Ok(project)
 
 
@@ -256,19 +253,19 @@ def measure_incremental(
     """Time source edits only when each edit reaches the launched program's observable output."""
     mut entry = project.joinpath("src/main.incn")
     if not entry.is_file():
-        entries = project.joinpath("src").rglob("*.incn").map_err((error) => error.message())?
+        entries = io_result(project.joinpath("src").rglob("*.incn"))?
         if len(entries) == 0:
             return Err(f"no Incan source found below {project.0}")
         entry = entries[0]
-    returns = Regex("return \"[^\"]*\"").map_err((error) => error.message())?
+    returns = compile_pattern("return \"[^\"]*\"")?
     mut best: Option[int] = None
     for repetition in range(repetitions):
         token = f"bench-edit-{toolchain_index}-{repetition}"
-        original = entry.read_text("utf-8", "strict").map_err((error) => error.message())?
+        original = read(entry)?
         changed = returns.replace_all(original, f"return \"{token}\"")
         if changed == original:
             return Err(f"benchmark entry has no observable string return: {entry.0}")
-        entry.write_text(changed, "utf-8", "strict", None).map_err((error) => error.message())?
+        write(entry, changed)?
         elapsed = invoke(toolchain.command, ["build"], project, home)?.milliseconds
         observed = invoke(toolchain.command, ["run"], project, home)?.stdout
         if token not in observed:

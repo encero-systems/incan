@@ -1,6 +1,9 @@
 //! Tests for checked ownership contracts, source flow and projection.
 
-use super::*;
+use super::{
+    CallableSource, CanonicalSymbolId, Expr, InputCall, InputCallKind, InputFlow, OwnershipMode, ResolvedType, Span,
+    TypeChecker, flow, source,
+};
 
 mod body_projection;
 mod contracts_and_modes;

@@ -27,7 +27,9 @@ use crate::models::model_place;
 use crate::newtype_constants::numeric_newtype_literal;
 use crate::numerics::{numeric_carrier, numeric_constant};
 use crate::options::{carrier_payload_value, clone_tuple_operand};
+use crate::plan_indices::{plan_index, table_position};
 use crate::scalar_reads::scalar_storage_place;
+use crate::slice_inputs::{slice_snapshot, slice_view};
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::text_plan::{clone_text, owned_literal};
@@ -36,11 +38,11 @@ use crate::unions::union_projection;
 
 /// Map the checked byte offset to its line and byte column through borrowed UTF-8 line views.
 pub fn location(span: &HirSourceSpan, source: &str, file: &str) -> SourceSpan {
-    let offset = span.start as i64;
+    let offset = plan_index(span.start);
     let mut start: i64 = 0;
     let mut number: i64 = 1;
     for line in source.split('\n') {
-        let width = line.len() as i64;
+        let width = plan_index(line.len());
         if offset <= start + width {
             return source_span(file, number, offset - start + 1);
         }
@@ -55,7 +57,7 @@ pub fn line_starts(source: &str) -> Vec<i64> {
     let mut starts = vec![0];
     let mut start: i64 = 0;
     for line in source.split('\n') {
-        start += line.len() as i64 + 1;
+        start += plan_index(line.len()) + 1;
         starts.push(start);
     }
     starts
@@ -63,7 +65,7 @@ pub fn line_starts(source: &str) -> Vec<i64> {
 
 /// Map a byte offset as `location` does, by binary search over the frame's line starts.
 pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> SourceSpan {
-    let offset = span.start as i64;
+    let offset = plan_index(span.start);
     let mut low: usize = 0;
     let mut high: usize = starts.len() - 1;
     while low < high {
@@ -76,9 +78,9 @@ pub fn indexed_location(starts: &[i64], span: &HirSourceSpan, file: &str) -> Sou
     }
     // An offset past the last line takes the line after it, at its first column.
     if low == starts.len() - 1 {
-        return source_span(file, low as i64 + 1, 1);
+        return source_span(file, plan_index(low) + 1, 1);
     }
-    source_span(file, low as i64 + 1, offset - starts[low] + 1)
+    source_span(file, plan_index(low) + 1, offset - starts[low] + 1)
 }
 
 /// Map a span in the frame's source through its line starts; a frame without them scans its source.
@@ -203,8 +205,8 @@ pub fn place_read(
         && value.projection.is_empty()
         && let Some(local) = value.local_id()
     {
-        let index = local.index() as i64 + 1 + builder.local_offset;
-        if is_exclusive_borrow(&builder.locals[index as usize].ty) {
+        let index = builder.plan_local(local);
+        if is_exclusive_borrow(&builder.locals[table_position(index)].ty) {
             return Ok(read_place(plan_place(index, span), true, span));
         }
     }
@@ -259,14 +261,14 @@ pub fn reference_value_read(
     let Some(local) = value.local_id() else {
         return Ok(None);
     };
-    let index = local.index() as i64 + 1 + builder.local_offset;
+    let index = builder.plan_local(local);
     if !builder.reference_values.contains(&index) {
         return Ok(None);
     }
     if !reference_read_fact(fact) {
         return Err("unsupported Body IR reference value without a checked copy or transfer".into());
     }
-    if is_exclusive_borrow(&builder.locals[index as usize].ty) && fact != OwnershipFact::Move {
+    if is_exclusive_borrow(&builder.locals[table_position(index)].ty) && fact != OwnershipFact::Move {
         return Err("unsupported Body IR exclusive reference value without a checked transfer".into());
     }
     Ok(Some(read_place(
@@ -371,8 +373,11 @@ fn owned_target_read(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
+    if let Some((view, element)) = slice_view(builder, &target, span) {
+        return slice_read(builder, view, &element, fact, span);
+    }
     let selected = place_type(&builder.locals, &target);
-    let holder = builder.locals[target.local as usize].ty.clone();
+    let holder = builder.locals[table_position(target.local)].ty.clone();
     match fact {
         OwnershipFact::Copy => Ok(Operand {
             kind: OperandKind::Copy(target),
@@ -430,6 +435,27 @@ fn owned_target_read(
         OwnershipFact::Borrow => borrowed_target_read(builder, target, selected, &holder, span),
         OwnershipFact::MutBorrow => Err("unsupported Body IR ownership MutBorrow".into()),
         OwnershipFact::Unknown => Err("unsupported Body IR ownership Unknown".into()),
+    }
+}
+
+/// Read a lent slice: a borrow or a copy of the loan reads the view itself, as either read of a lent vector reads its
+/// reference, and an owned use, a move of the input or a clone, reads a copy of its elements, the value a by-value
+/// list input carries.
+fn slice_read(
+    builder: &mut Builder,
+    view: Operand,
+    element: &PlanType,
+    fact: OwnershipFact,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    match fact {
+        OwnershipFact::Borrow | OwnershipFact::Copy => Ok(view),
+        OwnershipFact::Move | OwnershipFact::Clone => {
+            Ok(read_place(slice_snapshot(builder, view, element, span)?, true, span))
+        }
+        _ => Err(format!(
+            "unsupported Body IR shared list parameter read with ownership {fact:?}"
+        )),
     }
 }
 
@@ -550,7 +576,7 @@ pub fn partial_flags(builder: &Builder, local: i64) -> Option<&[bool]> {
 /// Reject a lexical capture before any source read or write can enter an uninitialized callback frame.
 pub fn validate_callback_place(builder: &Builder, value: &SourcePlace) -> Result<(), String> {
     if let Some(local) = value.local_id() {
-        let index = local.index() as i64 + 1 + builder.local_offset;
+        let index = builder.plan_local(local);
         if builder.forbidden_reads.contains(&index) {
             return Err("unsupported Body IR Race callback capture".into());
         }
@@ -609,7 +635,7 @@ pub fn clone_nominal_operand(builder: &mut Builder, value: Place, span: &SourceS
             // SDK enums own their Clone implementation; the local derive callee cannot validate a foreign layout.
             let native = builder
                 .enums()
-                .get(index as usize)
+                .get(table_position(index))
                 .is_some_and(|declaration| !crate::decls::library_enum_item(declaration).is_empty());
             if index >= 0 && native {
                 return carrier_payload_value(builder, value, span);

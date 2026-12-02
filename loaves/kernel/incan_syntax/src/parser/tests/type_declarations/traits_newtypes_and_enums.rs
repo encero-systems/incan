@@ -1,16 +1,21 @@
 //! Trait supertraits and adoptions, newtypes and rusttypes, interop edges, metadata keys and enums.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Declaration, InteropAdapterKind, InteropDirection, ParseCase, Receiver,
+    RefusalCase, Type, ValueEnumLiteral, ValueEnumType, collections, parse_str, parse_str_err, require_class_decl,
+    require_enum_decl, require_newtype_decl, require_simple_type, require_trait_decl, run_parse_cases,
+    run_refusal_cases, test_failure,
+};
 
 #[test]
-fn test_parse_method_trait_target_after_return_type_is_rejected() {
+fn test_parse_method_trait_target_after_return_type_is_rejected() -> Result<(), Vec<CompileError>> {
     let source = r#"
 type UserId = rusttype i64 with Display:
     def fmt(self, f: Formatter) -> Result[None, FmtError] for Display:
         pass
 "#;
     let Err(errors) = parse_str(source) else {
-        panic!("method trait target after return type should be rejected");
+        return Err(test_failure("method trait target after return type should be rejected"));
     };
     assert!(
         errors.iter().any(|err| err
@@ -18,6 +23,7 @@ type UserId = rusttype i64 with Display:
             .contains("Method trait target must appear before the return type")),
         "expected focused method trait target placement diagnostic, got {errors:?}"
     );
+    Ok(())
 }
 
 #[test]
@@ -67,7 +73,7 @@ type Email = rusttype RustEmailAddress:
 }
 
 #[test]
-fn duplicate_rename_and_canonical_metadata_keys_are_refused() {
+fn duplicate_rename_and_canonical_metadata_keys_are_refused() -> Result<(), Vec<CompileError>> {
     for (metadata, key) in [
         ("renamed_from=\"email\", renamed_from=[\"address\"]", "renamed_from"),
         ("canonical=true, canonical=false", "canonical"),
@@ -76,17 +82,18 @@ fn duplicate_rename_and_canonical_metadata_keys_are_refused() {
         ("renamed_from { name=\"old\", since=\"0.5\", since=\"0.6\" }", "since"),
     ] {
         let source = format!("model Account:\n  value [{metadata}]: str\n");
-        let errors = parse_str_err(&source, "expected a duplicate field metadata key");
+        let errors = parse_str_err(&source, "expected a duplicate field metadata key")?;
         assert!(
             errors[0].message.contains(&format!("Duplicate '{key}'")),
             "Unexpected error: {}",
             errors[0].message
         );
     }
+    Ok(())
 }
 
 #[test]
-fn test_parse_non_string_metadata_value_error() {
+fn test_parse_non_string_metadata_value_error() -> Result<(), Vec<CompileError>> {
     let cases = [
         ("alias=123", "alias", "string literal"),
         ("description=true", "description", "string literal"),
@@ -100,7 +107,7 @@ fn test_parse_non_string_metadata_value_error() {
     ];
     for (metadata, key, expected) in cases {
         let source = format!("model Account:\n  type_ [{metadata}]: str\n");
-        let errors = parse_str_err(&source, "expected an invalid field metadata value");
+        let errors = parse_str_err(&source, "expected an invalid field metadata value")?;
         assert!(
             errors[0].message.contains(key),
             "Unexpected error: {}",
@@ -117,6 +124,7 @@ fn test_parse_non_string_metadata_value_error() {
             errors[0].message
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -328,7 +336,7 @@ model Weird:
         check: |_source, program| {
             let model = match &program.declarations[0].node {
                 Declaration::Model(m) => m,
-                _ => panic!("Expected model"),
+                _ => return Err(test_failure("Expected model")),
             };
             let field = &model.fields[0].node;
             assert_eq!(field.metadata.alias.as_deref(), Some("1"));
@@ -352,7 +360,7 @@ model User with Describable:
                     assert_eq!(m.traits.len(), 1);
                     assert_eq!(m.traits[0].node.name, "Describable");
                 }
-                _ => panic!("Expected model"),
+                _ => return Err(test_failure("Expected model")),
             }
             Ok(())
         },
@@ -378,7 +386,7 @@ model User with A, B:
                     assert_eq!(m.traits[0].node.name, "A");
                     assert_eq!(m.traits[1].node.name, "B");
                 }
-                _ => panic!("Expected model"),
+                _ => return Err(test_failure("Expected model")),
             }
             Ok(())
         },
@@ -401,7 +409,7 @@ model UserId with From[int]:
                     assert_eq!(m.traits[0].node.name, "From");
                     assert_eq!(m.traits[0].node.type_args.len(), 1);
                 }
-                _ => panic!("Expected model"),
+                _ => return Err(test_failure("Expected model")),
             }
             Ok(())
         },
@@ -529,7 +537,7 @@ enum Env(str) with From[str]:
                     assert!(e.variants.iter().all(|variant| variant.node.value.is_none()));
                     assert_eq!(e.variants[2].node.fields.len(), 1);
                 }
-                _ => panic!("Expected enum"),
+                _ => return Err(test_failure("Expected enum")),
             }
             Ok(())
         },

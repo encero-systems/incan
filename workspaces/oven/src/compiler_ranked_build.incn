@@ -34,6 +34,7 @@ from store_path_conversion import snapshot
 from toolchain import Toolchain
 from unit import UnitDescription
 from unit_freshness import Key
+from pub::incan_platform.error_text import store_result
 
 
 const CERTIFICATE_FAMILY: str = "incan.compiler.namespace-order"
@@ -84,7 +85,7 @@ def digest(value: bytes) -> str:
 
 def required(graph: Snapshot, key: str) -> Result[bytes, str]:
     """Distinguish missing graph authority from an unsupported owner."""
-    match get(graph, key).map_err((error) => error.message())?:
+    match store_result(get(graph, key))?:
         Some(value) => return Ok(value)
         None => return Err("ranked compiler preparation lost " + key)
 
@@ -96,7 +97,7 @@ def changed_owner(graph: Snapshot, prior: RecordKey, captured: Borrowed[Dict[str
     if not prior.identity.startswith("function:"):
         return Ok(None)
     basis_key = checking_basis_key(prior)?
-    pointer = match get(graph, basis_key).map_err((error) => error.message())?:
+    pointer = match store_result(get(graph, basis_key))?:
         Some(value) => value
         None => return Ok(None)
 
@@ -220,11 +221,11 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
     output.context = "current"
     demand = encode_demand_page(DemandPage(keys=[output, owner.prior] + owner.predecessors))?
     demand_root = digest(demand)
-    mut staging = begin(snapshot(store, view).map_err((error) => error.message())?)
+    mut staging = begin(store_result(snapshot(store, view))?)
     for key in owner.inputs.keys():
         stage_put(staging, key, owner.inputs[key])
     stage_put(staging, envelope_key(DEMAND_FAMILY, demand_root)?, demand)
-    exact = commit(staging).map_err((error) => error.message())?
+    exact = store_result(commit(staging))?
     roots = [CHECKING_BASIS, CERTIFICATE_FAMILY, RECEIPT_FAMILY, COMPLETION_FAMILY, DEMAND_FAMILY, PREPARED_FAMILY,
         WORK_FAMILY, "module-header", "owner-source", "owner-census", "scope-name", "prior-declaration", "declaration", "local"]
     lease = stage_selected_snapshot(compiler_home()?, Path(toolchain.console).parent(), bakery_location()?, store, exact, roots, SNAPSHOT_FORMAT_PROFILE)?
@@ -239,7 +240,7 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
         RecordMessage.CompilerFault(fault) => return Err("ranked compiler preparation: " + fault.fault_root)
         _ => return Err("ranked closed owner preparation returned an unexpected disposition")
 
-    staged = snapshot(store, view).map_err((error) => error.message())?
+    staged = store_result(snapshot(store, view))?
     encoded = required(staged, envelope_key(PREPARED_FAMILY, prepared_root)?)?
     if digest(encoded) != prepared_root:
         return Err("prepared compiler input differs from its root")
@@ -254,7 +255,7 @@ def submit(store: Path, view: str, toolchain: Toolchain, owner: Borrowed[BuildOw
 def page(graph: Snapshot, kind: str, root: str) -> Result[bytes, str]:
     """Authenticate every produced page against the exact root returned by the compiler worker."""
     if not valid_digest(root):
-        return Err("invalid ranked compiler output root")
+        return Err(f"invalid ranked compiler output root {root} for {kind}")
     value = required(graph, staged_key(kind, root))?
     if digest(value) != root:
         return Err("ranked compiler output differs from its root")
@@ -279,7 +280,7 @@ def evaluate(store: Path, view: str, toolchain: Toolchain, pending: BuildOwner, 
         _ => return Err("ranked closed owner evaluation returned an unexpected disposition")
 
     finish_producer(attempt, "produced")
-    staged = snapshot(store, view).map_err((error) => error.message())?
+    staged = store_result(snapshot(store, view))?
     value = page(staged, "value", produced.staged_root)?
     encoded = page(staged, "receipt", produced.witness_root)?
     if len(page(staged, "diagnostic", produced.diagnostic_root)?) != 0 or page(staged, "counter", produced.counter_root)? != f"evaluations=1\nsemantic=sha256:{produced.staged_root}".encode("utf-8"):

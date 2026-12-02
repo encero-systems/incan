@@ -1,6 +1,15 @@
 //! Reference and call records, file records, diagnostics, and finishing the record set.
 
-use super::*;
+use super::{
+    BTreeMap, CODEGRAPH_SCHEMA_VERSION, CanonicalSymbolId, CodegraphBuilder, CodegraphCallRecord, CodegraphFileRecord,
+    CodegraphHeaderRecord, CodegraphImportBinding, CodegraphLanguage, CodegraphProvenance, CodegraphRecord,
+    CodegraphReferenceRecord, CodegraphRegistryReexportProjection, CompilerNodeId, Declaration, Expr, INCAN_VERSION,
+    ImportKind, ParsedModule, Path, Span, Spanned, StableDiagnostic, codegraph_canonical_identity,
+    codegraph_import_item_names, codegraph_source_import_path, containment_record, dedup_diagnostics,
+    diagnostic_record, module_segments_for_file, path_string, provenance_for_identity, record_degraded,
+    reference_language, registry_identity_path, registry_subject_path, represented_languages,
+    resolve_codegraph_alias_target, sanitize_record_label, source_span,
+};
 
 impl<'analysis> CodegraphBuilder<'analysis> {
     /// Push one source-level reference record and its owner containment edge.

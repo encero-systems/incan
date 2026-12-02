@@ -1,6 +1,6 @@
 //! Explicit ownership contracts across methods, headers, call arguments, call replay and call-site facts.
 
-use super::*;
+use super::{InputCallKind, InputFlow, OwnershipMode, ResolvedType, TypeChecker, checked, flow, source_graph};
 use crate::test_rows::{SourceRow, run_source_rows};
 
 /// Methods retain their own receiver and parameter identities; local loans must not disappear merely because

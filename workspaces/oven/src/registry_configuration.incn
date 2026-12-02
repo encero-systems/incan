@@ -11,6 +11,7 @@ from registry_trust import Key, KeyKind, Root, pin
 from storage_policy import parse_duration
 from trust_policy import organization_config, refuse_project_config, user_config
 from x509 import expect as der_expect, public_key as ec_public_key
+from error_text import encoding_result
 
 const ED25519_SPKI_HEADER: str = "302a300506032b6570032100"
 
@@ -111,14 +112,14 @@ def read_registration(alias: str, value: TomlValue, file: str) -> Result[Option[
     )
 
 
-def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
+pub def configured_root(identifier: str, encoded: str) -> Result[Root, str]:
     """Check RFC 117 spellings and pin the digest of the unwrapped key material."""
     if not identifier.startswith("sha256:"):
         return Err("registry id must use sha256:<lowercase root digest>")
     parts = encoded.split(":")
     if len(parts) != 2:
         return Err("root-keys must contain an algorithm and a base64 DER public key")
-    der = b64decode(parts[1]).map_err((error) => error.message())?
+    der = encoding_result(b64decode(parts[1]))?
     if b64encode(der) != parts[1]:
         return Err("the registry root public key uses noncanonical base64")
     return pin(identifier[7:], spki_key(parts[0], der)?)

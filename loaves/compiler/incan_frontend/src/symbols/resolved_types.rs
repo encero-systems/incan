@@ -1,6 +1,10 @@
 //! The checked `ResolvedType` vocabulary, its queries, and its source and descriptor display.
 
-use super::*;
+use super::{
+    BuiltinTypeName, CallableParam, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId, SurfaceTypeId,
+    TraitId, UNION_TYPE_NAME, builtin_type_name, collections, conventions, numerics,
+    split_module_qualified_nominal_name, stringlike, surface_types, traits,
+};
 use incan_lang::lang::types::ownership::OwnershipMode;
 
 /// Write a nominal type name the way users spell it: a module-qualified union member as `module.Name`.

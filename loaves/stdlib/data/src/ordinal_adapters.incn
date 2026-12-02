@@ -12,6 +12,10 @@ from collections import (
     _ORDINAL_ENCODING_STR,
 )
 
+# A decimal key holds its signed coefficient in its first sixteen bytes and its scale in the byte after them.
+const DECIMAL_COEFFICIENT_BYTES: int = 16
+const DECIMAL_SCALE_BYTE: int = 16
+
 
 pub model _OrdinalTextKey with OrdinalKey:
     """Adapt a primitive text value to the source-owned canonical UTF-8 key contract."""
@@ -46,14 +50,12 @@ pub model _OrdinalTextKey with OrdinalKey:
         """Return the primitive payload of a successfully decoded source adapter.
 
         1. Decode through the same source-owned OrdinalKey implementation.
-        2. Project its primitive payload or propagate its structured error.
+        2. Project its primitive payload.
         """
-        # 1. Decode through the source-owned key implementation.
-        decoded = _OrdinalTextKey.from_ordinal_bytes(data)
-        # 2. Project its primitive payload or propagate the structured error.
-        match decoded:
-            Ok(key) => return Ok(key.value)
-            Err(error) => return Err(error)
+        # 1. Decode through the source-owned key implementation, propagating its structured error.
+        key = _OrdinalTextKey.from_ordinal_bytes(data)?
+        # 2. Project its primitive payload.
+        return Ok(key.value)
 
     def ordinal_bytes(self) -> bytes:
         """Encode exactly the receiver's UTF-8 bytes.
@@ -255,11 +257,11 @@ pub model _OrdinalDecimalKey with OrdinalKey:
         2. Decode the coefficient and construct its existing native decimal carrier.
         """
         # 1. Require the exact width and a supported scale.
-        if len(data) != 17 or data[16] > 38u8:
+        if len(data) != 17 or data[DECIMAL_SCALE_BYTE] > 38u8:
             return Err(OrdinalMapError.invalid_key_record("decimal key requires 17 bytes and scale at most 38"))
         # 2. Decode the coefficient and preserve its stored scale.
-        coefficient = _signed_value(data[:16], 16)?
-        value = NativeDecimal.new(coefficient, data[16])
+        coefficient = _signed_value(data[:DECIMAL_COEFFICIENT_BYTES], DECIMAL_COEFFICIENT_BYTES)?
+        value = NativeDecimal.new(coefficient, data[DECIMAL_SCALE_BYTE])
         return Ok(_OrdinalDecimalKey(value=value))
 
     @staticmethod
@@ -278,7 +280,7 @@ pub model _OrdinalDecimalKey with OrdinalKey:
         2. Append its stored scale byte.
         """
         # 1. Encode the signed coefficient in sixteen bytes.
-        coefficient = _signed_bytes(NativeDecimal.coefficient(self.value), 16)
+        coefficient = _signed_bytes(NativeDecimal.coefficient(self.value), DECIMAL_COEFFICIENT_BYTES)
         mut result: list[u8] = []
         for byte in coefficient:
             narrow: u8 = byte.wrapping_resize()

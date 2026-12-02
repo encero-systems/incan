@@ -4,7 +4,7 @@ from rust::std::env import var
 from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
-from check_support import repository_root
+from check_support import filesystem_error, repository_root
 
 
 pub model Outcome:
@@ -17,8 +17,8 @@ pub model Outcome:
 pub def write(root: Path, name: str, text: str) -> Result[None, str]:
     """Create fixture parents and write strict UTF-8 without normalizing newlines."""
     path = root.joinpath(name)
-    path.parent().mkdir(True, True).map_err((error) => error.message())?
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    path.parent().mkdir(true, true).map_err(filesystem_error)?
+    return path.write_text(text, "utf-8", "strict", None).map_err(filesystem_error)
 
 
 pub def run_check(script: str, root: Path, arguments: list[str] = []) -> Result[Outcome, str]:

@@ -14,6 +14,7 @@ from native_build import (
 )
 from release_support import TOOLCHAIN_DIRECTORY, append_timing, digest, same_bytes
 from relink_driver import Relink, run as relink
+from check_support import io_result, make_directory, write
 
 
 pub model Artifact:
@@ -35,7 +36,7 @@ pub def prove_fixed_point(context: NativeContext, driver: Path) -> Result[None, 
     6. Retain all three digest sets and refuse any fixed-point mismatch.
     """
     evidence = context.evidence.joinpath("generations")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(evidence)?
     # 1-2. Generation one was authenticated by candidate production. Its Oven builds generation two. Candidate
     # production builds no release runner, so generation one's is built here before its files are retained.
     _ = build_tool(context, "contracts", false, "generation-one-runner")?
@@ -77,13 +78,13 @@ def named_artifacts(context: NativeContext, driver: Path) -> Result[list[Artifac
 def snapshot_generation(evidence: Path, artifacts: list[Artifact], generation: str) -> Result[Dict[str, Path], str]:
     """Copy one generation's named files before its successor replaces their stable destinations."""
     directory = evidence.joinpath(generation)
-    directory.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(directory)?
     mut snapshots: Dict[str, Path] = {}
     for artifact in artifacts:
         if not artifact.path.is_file():
             return Err(f"missing {generation} {artifact.name}: {artifact.path.0}")
         retained = directory.joinpath(artifact.name)
-        _ = artifact.path.copy(retained, true, true).map_err((error) => error.message())?
+        _ = io_result(artifact.path.copy(retained, true, true))?
         snapshots[artifact.name] = retained
     return Ok(snapshots)
 
@@ -155,7 +156,4 @@ def write_evidence(
                 third[artifact.name],
             )?}\t{artifact.name not in mismatches}\t{artifact.path.0}",
         )
-    return evidence
-        .joinpath("generation-bytes.tsv")
-        .write_text("\n".join(lines) + "\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    return write(evidence.joinpath("generation-bytes.tsv"), "\n".join(lines) + "\n")

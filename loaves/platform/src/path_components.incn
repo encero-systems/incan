@@ -1,0 +1,19 @@
+"""Which relative paths and path components name no entry of their own."""
+
+
+pub def names_no_entry(component: str) -> bool:
+    """Whether `component` is empty, `.` or `..`: a component that names no entry below its directory."""
+    return component in ["", ".", ".."]
+
+
+pub def names_current_directory(path: str) -> bool:
+    """Whether `path` is empty or `.`: a relative path, or one component of a path, that stays in its directory."""
+    return path in ["", "."]
+
+
+pub def has_unnamed_component(path: str) -> bool:
+    """Whether any `/`-separated component of `path` is empty, `.` or `..`, so `path` is not a plain relative path."""
+    for component in path.split("/"):
+        if names_no_entry(component):
+            return true
+    return false

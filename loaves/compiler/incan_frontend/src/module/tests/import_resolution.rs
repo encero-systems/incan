@@ -1,6 +1,11 @@
 //! Source import path resolution, logical candidates and source module import classification.
 
-use super::*;
+use super::{
+    ImportDecl, ImportKind, ImportPath, Path, PathBuf, SourceModuleImportResolution, Visibility, lexer,
+    logical_module_segments_from_file, logical_source_import_candidates, parser, relative_from_import,
+    relative_module_import, resolve_import_path, resolve_program_source_imports, resolve_source_module_import,
+    resolve_source_module_import_from_source_file, stdlib_dependencies_of,
+};
 use crate::test_rows::{MutRow, run_rows};
 
 #[test]

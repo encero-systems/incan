@@ -12,6 +12,7 @@ use crate::crumb_rows::{
 };
 use crate::graph_crumb_fields::{decode_graph_row, encode_graph_row};
 use crate::hex_text::hexlify;
+use crate::record_lengths::record_length;
 use crate::record_scope::MAX_CHECKER_ROW_BYTES;
 use crate::settled_call_reads::{call_read_values, decoded_call_reads};
 use CodecFault::{BodyChanged, Limit, LimitExceeded, Malformed, OwnerMismatch, ProfileMismatch, Unsupported};
@@ -135,10 +136,10 @@ fn record_value(record: &CheckedRecord) -> Result<Value, CodecFault> {
 
 /// Admit exactly one checker-model row and reconstruct all schema-owned fields.
 fn decoded_record(encoded: &[u8]) -> Result<CheckedRecord, CodecFault> {
-    if encoded.len() as i64 > MAX_CHECKER_ROW_BYTES {
+    if record_length(encoded.len()) > MAX_CHECKER_ROW_BYTES {
         return Err(LimitExceeded(
             "checker-record-bytes".into(),
-            encoded.len() as i64,
+            record_length(encoded.len()),
             MAX_CHECKER_ROW_BYTES,
         ));
     }
@@ -176,7 +177,7 @@ fn decoded_fields(values: Vec<String>) -> Result<Vec<CanonicalField>, CodecFault
         if offset + 4 > values.len() {
             return Err(Malformed);
         }
-        let count = decimal(&values[offset + 3])? as usize;
+        let count = usize::try_from(decimal(&values[offset + 3])?).map_err(|_| Malformed)?;
         if count > MAX_FIELDS || offset + 4 + count > values.len() {
             return Err(Malformed);
         }
@@ -701,7 +702,7 @@ pub fn decode_graph_namespace_view(view: &MappedView) -> Result<GraphNamespaceVi
     let mut proof = Vec::new();
     if has_proof {
         let proof_view = binary(&mut budget, b"zproof").map_err(|_| Malformed)?;
-        if view_len(&proof_view) == 0 || view_len(&proof_view) > MAX_PROOF_BYTES as i64 {
+        if view_len(&proof_view) == 0 || view_len(&proof_view) > record_length(MAX_PROOF_BYTES) {
             return Err(Malformed);
         }
         proof = view_bytes(&proof_view);

@@ -14,6 +14,7 @@ from scratch import scratch_directory
 from trace_adapter import finish as finish_trace
 from unit import UnitDescription
 from unit_freshness import description_digest
+from pub::incan_platform.error_text import io_result
 
 
 def clove(root: str, identity: str, definitions: list[str]) -> CloveUnit:
@@ -143,8 +144,8 @@ pub def test_editing_one_configuration_recompiles_only_that_clove_unit() -> Resu
 
 def edit_one_configuration(root: str) -> Result[None, str]:
     """Build two configuration-specific sources, edit one, and build the Clove again."""
-    Path(root).joinpath("include").mkdir(true, true).map_err((error) => error.message())?
-    Path(root).joinpath("csrc").mkdir(true, true).map_err((error) => error.message())?
+    io_result(Path(root).joinpath("include").mkdir(true, true))?
+    io_result(Path(root).joinpath("csrc").mkdir(true, true))?
     write(Path(root).joinpath("include/proof.h"), "int proof_value(void);\n")?
     default_source = Path(root).joinpath("csrc/default.c")
     write(default_source, "int proof_value(void) { return 1; }\n")?

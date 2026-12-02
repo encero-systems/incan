@@ -34,6 +34,7 @@ def fib(n: int) -> int:
 
 
 def main() -> None:
+    """Print the first ten Fibonacci values in order."""
     for i in range(10):
         result = fib(i)
         println(f"fib({i}) = {result}")

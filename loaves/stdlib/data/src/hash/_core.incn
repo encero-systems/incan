@@ -147,9 +147,11 @@ pub class _Sha224Hasher with ByteDigestHasher:
         return _Sha224Hasher(handle=Sha224.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 28-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -164,9 +166,11 @@ pub class _Sha384Hasher with ByteDigestHasher:
         return _Sha384Hasher(handle=Sha384.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 48-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -181,9 +185,11 @@ pub class _Sha512Hasher with ByteDigestHasher:
         return _Sha512Hasher(handle=Sha512.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 64-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -198,9 +204,11 @@ pub class _Sha3_224Hasher with ByteDigestHasher:
         return _Sha3_224Hasher(handle=Sha3_224.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 28-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -215,9 +223,11 @@ pub class _Sha3_256Hasher with ByteDigestHasher:
         return _Sha3_256Hasher(handle=Sha3_256.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 32-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -232,9 +242,11 @@ pub class _Sha3_384Hasher with ByteDigestHasher:
         return _Sha3_384Hasher(handle=Sha3_384.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 48-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -249,9 +261,11 @@ pub class _Sha3_512Hasher with ByteDigestHasher:
         return _Sha3_512Hasher(handle=Sha3_512.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 64-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -266,9 +280,11 @@ pub class _Shake128Hasher with ShakeDigestHasher:
         return _Shake128Hasher(handle=Shake128.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Update.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self, length: int) -> Result[bytes, HashError]:
+        """Return `length` bytes and reset the hasher. Refuse non-positive lengths."""
         if length <= 0:
             return Err(_invalid_error("shake128", "invalid_length", "SHAKE digest length must be positive"))
         mut out = _zeros(length)
@@ -288,9 +304,11 @@ pub class _Shake256Hasher with ShakeDigestHasher:
         return _Shake256Hasher(handle=Shake256.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Update.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self, length: int) -> Result[bytes, HashError]:
+        """Return `length` bytes and reset the hasher. Refuse non-positive lengths."""
         if length <= 0:
             return Err(_invalid_error("shake256", "invalid_length", "SHAKE digest length must be positive"))
         mut out = _zeros(length)
@@ -310,9 +328,11 @@ pub class _Blake2bHasher with ByteDigestHasher:
         return _Blake2bHasher(handle=Blake2b512.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 64-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -327,9 +347,11 @@ pub class _Blake2sHasher with ByteDigestHasher:
         return _Blake2sHasher(handle=Blake2s256.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 32-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -344,9 +366,11 @@ pub class _Blake3Hasher with ByteDigestHasher:
         return _Blake3Hasher(handle=Blake3Hasher.new())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         self.handle.update(chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 32-byte digest for the input received so far."""
         return self.handle.finalize().as_bytes().to_vec()
 
 
@@ -361,9 +385,11 @@ pub class _Md5Hasher with ByteDigestHasher:
         return _Md5Hasher(handle=Md5.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 16-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -378,9 +404,11 @@ pub class _Sha1Hasher with ByteDigestHasher:
         return _Sha1Hasher(handle=Sha1.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         Digest.update(self.handle, chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the 20-byte digest and reset the hasher for a new stream."""
         return self.handle.finalize_reset().to_vec()
 
 
@@ -395,12 +423,15 @@ pub class _Xxh32Hasher with Hash32DigestHasher:
         return _Xxh32Hasher(handle=Xxh32.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         self.handle.update(chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the current hash as 4 little-endian bytes."""
         return _u32_to_le_bytes(self.finalize_u32())
 
     def finalize_u32(mut self) -> u32:
+        """Return the current hash as an unsigned 32-bit integer."""
         return self.handle.digest()
 
 
@@ -415,12 +446,15 @@ pub class _Xxh64Hasher with Hash64DigestHasher:
         return _Xxh64Hasher(handle=Xxh64.default())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         self.handle.update(chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the current hash as 8 little-endian bytes."""
         return _u64_to_le_bytes(self.finalize_u64())
 
     def finalize_u64(mut self) -> u64:
+        """Return the current hash as an unsigned 64-bit integer."""
         return self.handle.digest()
 
 
@@ -435,12 +469,15 @@ pub class _Xxh3_64Hasher with Hash64DigestHasher:
         return _Xxh3_64Hasher(handle=Xxh3Default.new())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         self.handle.update(chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the current hash as 8 little-endian bytes."""
         return _u64_to_le_bytes(self.finalize_u64())
 
     def finalize_u64(mut self) -> u64:
+        """Return the current hash as an unsigned 64-bit integer."""
         return self.handle.digest()
 
 
@@ -455,12 +492,15 @@ pub class _Xxh3_128Hasher with Hash128DigestHasher:
         return _Xxh3_128Hasher(handle=Xxh3Default.new())
 
     def update(mut self, chunk: bytes) -> None:
+        """Add the next chunk of input without finalizing the digest."""
         self.handle.update(chunk.as_slice())
 
     def finalize_bytes(mut self) -> bytes:
+        """Return the current hash as 16 little-endian bytes."""
         return _u128_to_le_bytes(self.finalize_u128())
 
     def finalize_u128(mut self) -> u128:
+        """Return the current hash as an unsigned 128-bit integer."""
         return self.handle.digest128()
 
 
@@ -469,10 +509,12 @@ pub class sha224:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 28-byte SHA-224 digest of the input."""
         return _must_digest_bytes(data, "sha224", 0)
 
     @staticmethod
     pub def new() -> _Sha224Hasher:
+        """Create an empty incremental SHA-224 hasher."""
         return _Sha224Hasher()
 
 
@@ -481,10 +523,12 @@ pub class sha384:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 48-byte SHA-384 digest of the input."""
         return _must_digest_bytes(data, "sha384", 0)
 
     @staticmethod
     pub def new() -> _Sha384Hasher:
+        """Create an empty incremental SHA-384 hasher."""
         return _Sha384Hasher()
 
 
@@ -493,10 +537,12 @@ pub class sha512:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 64-byte SHA-512 digest of the input."""
         return _must_digest_bytes(data, "sha512", 0)
 
     @staticmethod
     pub def new() -> _Sha512Hasher:
+        """Create an empty incremental SHA-512 hasher."""
         return _Sha512Hasher()
 
 
@@ -505,10 +551,12 @@ pub class sha3_224:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 28-byte SHA3-224 digest of the input."""
         return _must_digest_bytes(data, "sha3_224", 0)
 
     @staticmethod
     pub def new() -> _Sha3_224Hasher:
+        """Create an empty incremental SHA3-224 hasher."""
         return _Sha3_224Hasher()
 
 
@@ -517,10 +565,12 @@ pub class sha3_256:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 32-byte SHA3-256 digest of the input."""
         return _must_digest_bytes(data, "sha3_256", 0)
 
     @staticmethod
     pub def new() -> _Sha3_256Hasher:
+        """Create an empty incremental SHA3-256 hasher."""
         return _Sha3_256Hasher()
 
 
@@ -529,10 +579,12 @@ pub class sha3_384:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 48-byte SHA3-384 digest of the input."""
         return _must_digest_bytes(data, "sha3_384", 0)
 
     @staticmethod
     pub def new() -> _Sha3_384Hasher:
+        """Create an empty incremental SHA3-384 hasher."""
         return _Sha3_384Hasher()
 
 
@@ -541,10 +593,12 @@ pub class sha3_512:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 64-byte SHA3-512 digest of the input."""
         return _must_digest_bytes(data, "sha3_512", 0)
 
     @staticmethod
     pub def new() -> _Sha3_512Hasher:
+        """Create an empty incremental SHA3-512 hasher."""
         return _Sha3_512Hasher()
 
 
@@ -553,10 +607,12 @@ pub class shake128:
 
     @staticmethod
     pub def digest(data: bytes, length: int) -> Result[bytes, HashError]:
+        """Hash the input and return `length` bytes. Refuse non-positive lengths."""
         return _digest_bytes(data, "shake128", length)
 
     @staticmethod
     pub def new() -> _Shake128Hasher:
+        """Create an empty incremental SHAKE128 hasher."""
         return _Shake128Hasher()
 
 
@@ -565,10 +621,12 @@ pub class shake256:
 
     @staticmethod
     pub def digest(data: bytes, length: int) -> Result[bytes, HashError]:
+        """Hash the input and return `length` bytes. Refuse non-positive lengths."""
         return _digest_bytes(data, "shake256", length)
 
     @staticmethod
     pub def new() -> _Shake256Hasher:
+        """Create an empty incremental SHAKE256 hasher."""
         return _Shake256Hasher()
 
 
@@ -577,10 +635,12 @@ pub class blake2b:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 64-byte BLAKE2b digest of the input."""
         return _must_digest_bytes(data, "blake2b", 64)
 
     @staticmethod
     pub def new() -> _Blake2bHasher:
+        """Create an empty incremental BLAKE2b hasher."""
         return _Blake2bHasher()
 
 
@@ -589,10 +649,12 @@ pub class blake2s:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 32-byte BLAKE2s digest of the input."""
         return _must_digest_bytes(data, "blake2s", 32)
 
     @staticmethod
     pub def new() -> _Blake2sHasher:
+        """Create an empty incremental BLAKE2s hasher."""
         return _Blake2sHasher()
 
 
@@ -601,10 +663,12 @@ pub class blake3:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 32-byte BLAKE3 digest of the input."""
         return _must_digest_bytes(data, "blake3", 0)
 
     @staticmethod
     pub def new() -> _Blake3Hasher:
+        """Create an empty incremental BLAKE3 hasher."""
         return _Blake3Hasher()
 
 
@@ -613,10 +677,12 @@ pub class md5:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 16-byte MD5 digest of the input."""
         return _must_digest_bytes(data, "md5", 0)
 
     @staticmethod
     pub def new() -> _Md5Hasher:
+        """Create an empty incremental MD5 hasher."""
         return _Md5Hasher()
 
 
@@ -625,10 +691,12 @@ pub class sha1:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Compute the 20-byte SHA-1 digest of the input."""
         return _must_digest_bytes(data, "sha1", 0)
 
     @staticmethod
     pub def new() -> _Sha1Hasher:
+        """Create an empty incremental SHA-1 hasher."""
         return _Sha1Hasher()
 
 
@@ -637,14 +705,17 @@ pub class xxh3_64:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Hash the input and return the result as 8 little-endian bytes."""
         return _must_digest_bytes(data, "xxh3_64", 0)
 
     @staticmethod
     pub def hash_u64(data: bytes) -> u64:
+        """Hash the input and return the native unsigned 64-bit result."""
         return _must_hash_u64(data, "xxh3_64")
 
     @staticmethod
     pub def new() -> _Xxh3_64Hasher:
+        """Create an empty incremental XXH3 64-bit hasher."""
         return _Xxh3_64Hasher()
 
 
@@ -653,14 +724,17 @@ pub class xxh3_128:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Hash the input and return the result as 16 little-endian bytes."""
         return _must_digest_bytes(data, "xxh3_128", 0)
 
     @staticmethod
     pub def hash_u128(data: bytes) -> u128:
+        """Hash the input and return the native unsigned 128-bit result."""
         return _must_hash_u128(data, "xxh3_128")
 
     @staticmethod
     pub def new() -> _Xxh3_128Hasher:
+        """Create an empty incremental XXH3 128-bit hasher."""
         return _Xxh3_128Hasher()
 
 
@@ -669,14 +743,17 @@ pub class xxh64:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Hash the input and return the result as 8 little-endian bytes."""
         return _must_digest_bytes(data, "xxh64", 0)
 
     @staticmethod
     pub def hash_u64(data: bytes) -> u64:
+        """Hash the input and return the native unsigned 64-bit result."""
         return _must_hash_u64(data, "xxh64")
 
     @staticmethod
     pub def new() -> _Xxh64Hasher:
+        """Create an empty incremental xxHash64 hasher."""
         return _Xxh64Hasher()
 
 
@@ -685,14 +762,17 @@ pub class xxh32:
 
     @staticmethod
     pub def digest(data: bytes) -> bytes:
+        """Hash the input and return the result as 4 little-endian bytes."""
         return _must_digest_bytes(data, "xxh32", 0)
 
     @staticmethod
     pub def hash_u32(data: bytes) -> u32:
+        """Hash the input and return the native unsigned 32-bit result."""
         return _must_hash_u32(data, "xxh32")
 
     @staticmethod
     pub def new() -> _Xxh32Hasher:
+        """Create an empty incremental xxHash32 hasher."""
         return _Xxh32Hasher()
 
 

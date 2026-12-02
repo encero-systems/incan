@@ -9,6 +9,9 @@ from scratch import scratch_directory
 from pub::incan_platform.store import EXPECT_ABSENT, Snapshot, begin, commit, durable_syncs, get, put, read_counts, segments
 from store_path_conversion import oven_path, payload_path, put_payload, snapshot
 from sealed_set import (
+    MANIFEST_ENTRIES_PART,
+    MANIFEST_ORIGIN_PART,
+    MANIFEST_PROFILE_PART,
     ExternalReference,
     Profile,
     Record,
@@ -21,6 +24,10 @@ from sealed_set import (
     readmit,
     verify,
 )
+from error_text import hash_result, json_result
+from files import json_text, read_bytes
+from json_fields import array_value
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result[None, str]:
@@ -38,10 +45,10 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     source = base.joinpath("source")
     other = base.joinpath("other")
     payload_file = base.joinpath("native-file")
-    payload_file.write_bytes(b"shared native file").map_err((error) => error.message())?
-    prepared = put_payload(source, payload_file).map_err((error) => error.message())?
+    io_result(payload_file.write_bytes(b"shared native file"))?
+    prepared = store_result(put_payload(source, payload_file))?
     payload = prepared.digest
-    other_prepared = put_payload(other, payload_file).map_err((error) => error.message())?
+    other_prepared = store_result(put_payload(other, payload_file))?
     assert other_prepared.digest == payload
     first = write_value(source, "entry", b"shared value")?
     write_value(other, "unrelated", b"history")?
@@ -51,46 +58,44 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
     right = base.joinpath("right")
 
     # 1. Local generations, unselected records and physical segment layouts never enter the exported identity.
-    root = export_set(first, spec, left).map_err((error) => error.message())?
-    assert export_set(second, spec, right).map_err((error) => error.message())? == root
+    root = store_result(export_set(first, spec, left))?
+    assert store_result(export_set(second, spec, right))? == root
     assert inventory(left)? == inventory(right)?
-    verify(left, root, profile).map_err((error) => error.message())?
+    store_result(verify(left, root, profile))?
 
     # 2. Ownership remains separate even when all the value bytes are shared.
     home = base.joinpath("home")
-    admitted = admit(home, left, root, profile).map_err((error) => error.message())?
+    admitted = store_result(admit(home, left, root, profile))?
     payloads_before = inventory(home.joinpath("payloads"))?
     other_spec = specification(profile, "package-two", [payload])
     other_set = base.joinpath("other-set")
-    other_root = export_set(second, other_spec, other_set).map_err((error) => error.message())?
-    both = admit(home, other_set, other_root, profile).map_err((error) => error.message())?
+    other_root = store_result(export_set(second, other_spec, other_set))?
+    both = store_result(admit(home, other_set, other_root, profile))?
     assert root != other_root
-    left_key = record_key(spec, spec.records[0]).map_err((error) => error.message())?
-    right_key = record_key(other_spec, other_spec.records[0]).map_err((error) => error.message())?
+    left_key = store_result(record_key(spec, spec.records[0]))?
+    right_key = store_result(record_key(other_spec, other_spec.records[0]))?
     assert left_key != right_key
-    assert get(both, left_key).map_err((error) => error.message())?.unwrap_or(b"")[:4] == b"CRMB"
-    assert get(both, "sealed/set/" + root).map_err((error) => error.message())?.unwrap_or(b"")[:4] == b"CRMB"
-    assert get(both, right_key).map_err((error) => error.message())? != None
+    assert store_result(get(both, left_key))?.unwrap_or(b"")[:4] == b"CRMB"
+    assert store_result(get(both, "sealed/set/" + root))?.unwrap_or(b"")[:4] == b"CRMB"
+    assert store_result(get(both, right_key))? != None
     prove_mapped_value(both, spec, payload)?
     prove_previous_local_frames(base.joinpath("previous-home"), left, root, spec, payload)?
     assert inventory(home.joinpath("payloads"))? == payloads_before
     bundle_spec = specification(profile, "toolchain-bundle", [payload])
     bundle = base.joinpath("bundle")
-    bundle_root = export_set(second, bundle_spec, bundle).map_err((error) => error.message())?
-    bundled = admit(home, bundle, bundle_root, profile).map_err((error) => error.message())?
+    bundle_root = store_result(export_set(second, bundle_spec, bundle))?
+    bundled = store_result(admit(home, bundle, bundle_root, profile))?
     assert bundled.generation > both.generation
     assert inventory(home.joinpath("payloads"))? == payloads_before
 
     # 3. The import receipt is available, but an existing plan selection stays untouched.
-    selected = commit(put(begin(bundled), "plan/selected", b"previous", EXPECT_ABSENT)).map_err(
-        (error) => error.message(),
-    )?
+    selected = store_result(commit(put(begin(bundled), "plan/selected", b"previous", EXPECT_ABSENT)))?
     before = inventory(home)?
-    repeated = admit(home, left, root, profile).map_err((error) => error.message())?
+    repeated = store_result(admit(home, left, root, profile))?
     assert repeated.generation == selected.generation
     assert inventory(home)? == before, "repeat admission changed the store inventory"
-    assert get(repeated, "plan/selected").map_err((error) => error.message())? == Some(b"previous")
-    assert get(admitted, "plan/selected").map_err((error) => error.message())? == None
+    assert store_result(get(repeated, "plan/selected"))? == Some(b"previous")
+    assert store_result(get(admitted, "plan/selected"))? == None
     println(
         f"S2 sealed admission: origins=3 retained_payload_bytes={payload_bytes(home.joinpath("payloads"))?} repeat_growth_bytes=0 repeat_manifest_writes=0",
     )
@@ -106,34 +111,36 @@ pub def test_sealed_sets_are_canonical_shared_idempotent_and_checked() -> Result
 
 def prove_previous_local_frames(home: Path, directory: Path, root: str, spec: SetSpec, payload: str) -> Result[None, str]:
     """An earlier installation kept the portable manifest and its member envelope directly in the bakery."""
-    view = admit(home, directory, root, spec.profile).map_err((error) => error.message())?
-    key = record_key(spec, spec.records[0]).map_err((error) => error.message())?
+    view = store_result(admit(home, directory, root, spec.profile))?
+    key = store_result(record_key(spec, spec.records[0]))?
     manifest_path = directory.joinpath("manifest.json")
-    manifest = manifest_path.read_text("utf-8", "strict").map_err((error) => error.message())?
-    table = JsonValue.parse(manifest).and_then((value) => value.expect_array()).map_err((error) => error.message())?
-    members = table[5].expect_array().map_err((error) => error.message())?
-    envelope = JsonValue.array([table[1], table[2], members[0]]).to_json().map_err((error) => error.message())?.encode("utf-8")
+    manifest = io_result(manifest_path.read_text("utf-8", "strict"))?
+    table = json_result(JsonValue.parse(manifest).and_then((value) => value.expect_array()))?
+    members = array_value(table[MANIFEST_ENTRIES_PART])?
+    profile, origin = table[MANIFEST_PROFILE_PART], table[MANIFEST_ORIGIN_PART]
+    envelope = json_text(JsonValue.array([profile, origin, members[0]]))?
+        .encode("utf-8")
     receipt = "sealed/set/" + root
-    earlier = commit(put(put(begin(view), key, envelope), receipt, manifest.encode("utf-8"))).map_err((error) => error.message())?
+    earlier = store_result(commit(put(put(begin(view), key, envelope), receipt, manifest.encode("utf-8"))))?
     value = hexlify(sha256.digest(b"shared value"))
-    assert payload_references(key, envelope).map_err((error) => error.message())? == [value, payload]
-    assert payload in payload_references(receipt, manifest.encode("utf-8")).map_err((error) => error.message())?
-    reopened = admit(home, directory, root, spec.profile).map_err((error) => error.message())?
+    assert store_result(payload_references(key, envelope))? == [value, payload]
+    assert payload in store_result(payload_references(receipt, manifest.encode("utf-8")))?
+    reopened = store_result(admit(home, directory, root, spec.profile))?
     assert reopened.generation == earlier.generation
-    assert mapped_value(reopened, spec, spec.records[0], value).map_err((error) => error.message())?.to_bytes() == b"shared value"
-    repaired = readmit(home, directory, root, spec.profile).map_err((error) => error.message())?
-    assert get(repaired, key).map_err((error) => error.message())? == Some(envelope)
-    assert get(repaired, receipt).map_err((error) => error.message())? == Some(manifest.encode("utf-8"))
+    assert store_result(mapped_value(reopened, spec, spec.records[0], value))?.to_bytes() == b"shared value"
+    repaired = store_result(readmit(home, directory, root, spec.profile))?
+    assert store_result(get(repaired, key))? == Some(envelope)
+    assert store_result(get(repaired, receipt))? == Some(manifest.encode("utf-8"))
     return Ok(None)
 
 
 def prove_mapped_value(view: Snapshot, spec: SetSpec, other_digest: str) -> Result[None, str]:
     """Map an exact revision while copying only its envelope, and refuse a different selected value digest."""
-    key = record_key(spec, spec.records[0]).map_err((error) => error.message())?
-    envelope = get(view, key).map_err((error) => error.message())?.unwrap_or(b"")
+    key = store_result(record_key(spec, spec.records[0]))?
+    envelope = store_result(get(view, key))?.unwrap_or(b"")
     value_digest = hexlify(sha256.digest(b"shared value"))
     before = read_counts().decoded
-    mapped = mapped_value(view, spec, spec.records[0], value_digest).map_err((error) => error.message())?
+    mapped = store_result(mapped_value(view, spec, spec.records[0], value_digest))?
     assert read_counts().decoded - before == len(envelope)
     assert mapped.to_bytes() == b"shared value"
     match mapped_value(view, spec, spec.records[0], other_digest):
@@ -157,36 +164,36 @@ def prove_refusals(
     before = inventory(home)?
     profile = spec.profile
     manifest = left.joinpath("manifest.json")
-    original = manifest.read_bytes().map_err((error) => error.message())?
-    manifest.write_bytes(b"damaged").map_err((error) => error.message())?
+    original = read_bytes(manifest)?
+    io_result(manifest.write_bytes(b"damaged"))?
     match admit(home, left, root, profile):
         Ok(_) =>
             assert false, "a damaged manifest was admitted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
     assert inventory(home)? == before
-    manifest.write_bytes(original).map_err((error) => error.message())?
+    io_result(manifest.write_bytes(original))?
     payload_file = left.joinpath("payloads").joinpath(payload)
-    payload_bytes = payload_file.read_bytes().map_err((error) => error.message())?
-    payload_file.chmod(false).map_err((error) => error.message())?
-    payload_file.write_bytes(b"damaged payload").map_err((error) => error.message())?
+    payload_bytes = read_bytes(payload_file)?
+    io_result(payload_file.chmod(false))?
+    io_result(payload_file.write_bytes(b"damaged payload"))?
     match admit(home, left, root, profile):
         Ok(_) =>
             assert false, "a damaged payload was admitted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
     assert inventory(home)? == before
-    payload_file.write_bytes(payload_bytes).map_err((error) => error.message())?
+    io_result(payload_file.write_bytes(payload_bytes))?
     prove_manifest_length(left, root, profile, payload, len(payload_bytes))?
-    payload_file.unlink().map_err((error) => error.message())?
-    payload_file.symlink_to(base.joinpath("native-file")).map_err((error) => error.message())?
+    io_result(payload_file.unlink())?
+    io_result(payload_file.symlink_to(base.joinpath("native-file")))?
     match verify(left, root, profile):
         Ok(_) =>
             assert false, "a symlinked payload was accepted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    payload_file.unlink().map_err((error) => error.message())?
-    payload_file.write_bytes(payload_bytes).map_err((error) => error.message())?
+    io_result(payload_file.unlink())?
+    io_result(payload_file.write_bytes(payload_bytes))?
     incompatible = Profile(identity=profile.identity, schema=profile.schema, codec="unsupported/2")
     match verify(left, root, incompatible):
         Ok(_) =>
@@ -195,7 +202,7 @@ def prove_refusals(
             assert error.kind == "format", error.message()
     changed = write_value(source, "entry", b"conflicting bytes")?
     conflict = base.joinpath("conflict")
-    conflict_root = export_set(changed, spec, conflict).map_err((error) => error.message())?
+    conflict_root = store_result(export_set(changed, spec, conflict))?
     match admit(home, conflict, conflict_root, profile):
         Ok(_) =>
             assert false, "one immutable revision accepted different values"
@@ -205,9 +212,9 @@ def prove_refusals(
     prove_dependencies(base, view, spec, left, root)?
     prove_invalid_selections(base, view, spec)?
     installed = payload_path(home, payload)
-    saved = installed.read_bytes().map_err((error) => error.message())?
-    installed.chmod(false).map_err((error) => error.message())?
-    installed.write_bytes(b"damaged installed object").map_err((error) => error.message())?
+    saved = read_bytes(installed)?
+    io_result(installed.chmod(false))?
+    io_result(installed.write_bytes(b"damaged installed object"))?
     damaged = inventory(home)?
     match admit(home, left, root, profile):
         Ok(_) =>
@@ -215,10 +222,10 @@ def prove_refusals(
         Err(error) =>
             assert error.kind == "integrity", error.message()
     assert inventory(home)? == damaged
-    installed.write_bytes(saved).map_err((error) => error.message())?
-    installed.chmod(true).map_err((error) => error.message())?
+    io_result(installed.write_bytes(saved))?
+    io_result(installed.chmod(true))?
     index = left.joinpath("index.seg")
-    index.write_bytes(b"damaged index").map_err((error) => error.message())?
+    io_result(index.write_bytes(b"damaged index"))?
     match verify(left, root, profile):
         Ok(_) =>
             assert false, "a damaged index was accepted"
@@ -233,7 +240,7 @@ def prove_dependencies(base: Path, view: Snapshot, spec: SetSpec, original: Path
     dependent.origin = "consumer"
     dependent.dependencies = [root]
     directory = base.joinpath("dependent")
-    digest = export_set(view, dependent, directory).map_err((error) => error.message())?
+    digest = store_result(export_set(view, dependent, directory))?
     empty = base.joinpath("missing-dependency")
     match admit(empty, directory, digest, spec.profile):
         Ok(_) =>
@@ -242,8 +249,8 @@ def prove_dependencies(base: Path, view: Snapshot, spec: SetSpec, original: Path
             assert error.kind == "integrity", error.message()
     assert not empty.exists(), "missing-dependency refusal created an empty store"
     home = base.joinpath("dependencies-home")
-    admit(home, original, root, spec.profile).map_err((error) => error.message())?
-    assert admit(home, directory, digest, spec.profile).map_err((error) => error.message())?.generation > 0
+    store_result(admit(home, original, root, spec.profile))?
+    assert store_result(admit(home, directory, digest, spec.profile))?.generation > 0
     return Ok(None)
 
 
@@ -253,22 +260,22 @@ def prove_overlap(base: Path, source: Path, spec: SetSpec, original: Path, root:
     mut expanded = spec
     expanded.records.append(Record(key="extra", revision="one", payloads=[], references=["entry"]))
     directory = base.joinpath("expanded")
-    digest = export_set(view, expanded, directory).map_err((error) => error.message())?
+    digest = store_result(export_set(view, expanded, directory))?
     mut reordered = expanded
     reordered.records = [expanded.records[1], expanded.records[0]]
     reordered_directory = base.joinpath("reordered")
-    assert export_set(view, reordered, reordered_directory).map_err((error) => error.message())? == digest
+    assert store_result(export_set(view, reordered, reordered_directory))? == digest
     assert inventory(directory)? == inventory(reordered_directory)?
     home = base.joinpath("overlap-home")
-    first = admit(home, original, root, spec.profile).map_err((error) => error.message())?
+    first = store_result(admit(home, original, root, spec.profile))?
     objects_before = len(inventory(home.joinpath("payloads"))?)
-    second = admit(home, directory, digest, spec.profile).map_err((error) => error.message())?
-    reached_first = segments(first).map_err((error) => error.message())?
-    assert len(segments(second).map_err((error) => error.message())?) == len(reached_first) + 1
+    second = store_result(admit(home, directory, digest, spec.profile))?
+    reached_first = store_result(segments(first))?
+    assert len(store_result(segments(second))?) == len(reached_first) + 1
     assert segment_count(second, added_segment(first, second)?)? == 2
     assert len(inventory(home.joinpath("payloads"))?) == objects_before + 1
     before = inventory(home)?
-    repeated = admit(home, directory, digest, spec.profile).map_err((error) => error.message())?
+    repeated = store_result(admit(home, directory, digest, spec.profile))?
     assert repeated.generation == second.generation
     assert inventory(home)? == before
     return Ok(None)
@@ -277,18 +284,18 @@ def prove_overlap(base: Path, source: Path, spec: SetSpec, original: Path, root:
 def prove_manifest_length(directory: Path, root: str, profile: Profile, payload: str, length: int) -> Result[None, str]:
     """A correctly hashed manifest still refuses an inconsistent object length."""
     path = directory.joinpath("manifest.json")
-    original = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    original = io_result(path.read_text("utf-8", "strict"))?
     changed = original.replace(f"[\"{payload}\",{length}]", f"[\"{payload}\",{length + 1}]")
     assert changed != original
-    path.write_bytes(changed.encode("utf-8")).map_err((error) => error.message())?
+    io_result(path.write_bytes(changed.encode("utf-8")))?
     changed_root = hexlify(sha256.digest(changed.encode("utf-8")))
     match verify(directory, changed_root, profile):
         Ok(_) =>
             assert false, "an inconsistent object length was accepted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    path.write_bytes(original.encode("utf-8")).map_err((error) => error.message())?
-    verify(directory, root, profile).map_err((error) => error.message())?
+    io_result(path.write_bytes(original.encode("utf-8")))?
+    store_result(verify(directory, root, profile))?
     return Ok(None)
 
 
@@ -333,8 +340,8 @@ def specification(profile: Profile, origin: str, payloads: list[str] = []) -> Se
 
 def write_value(root: Path, key: str, value: bytes) -> Result[Snapshot, str]:
     """Write one source record through the store's public transaction boundary."""
-    view = snapshot(root).map_err((error) => error.message())?
-    return commit(put(begin(view), key, value)).map_err((error) => error.message())
+    view = store_result(snapshot(root))?
+    return store_result(commit(put(begin(view), key, value)))
 
 
 def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
@@ -342,20 +349,20 @@ def inventory(directory: Path, prefix: str = "") -> Result[list[str], str]:
     if not directory.is_dir():
         return Ok([])
     mut entries: list[str] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         name = prefix + entry.name()
         if entry.is_dir():
             entries.extend(inventory(entry, name + "/")?)
         else:
-            digest = hexlify(file_digest(entry, "sha256").map_err((error) => error.message())?)
+            digest = hexlify(hash_result(file_digest(entry, "sha256"))?)
             entries.append(f"{name} {digest}")
     return Ok(sorted(entries))
 
 
 def added_segment(before: Snapshot, after: Snapshot) -> Result[str, str]:
     """The one segment `after` reaches that `before` does not: the segment its commit wrote."""
-    earlier = segments(before).map_err((error) => error.message())?
-    added = [name for name in segments(after).map_err((error) => error.message())? if name not in earlier]
+    earlier = store_result(segments(before))?
+    added = [name for name in store_result(segments(after))? if name not in earlier]
     if len(added) != 1:
         return Err(f"a commit reached {len(added)} new segments")
     return Ok(added[0])
@@ -364,10 +371,10 @@ def added_segment(before: Snapshot, after: Snapshot) -> Result[str, str]:
 def segment_count(view: Snapshot, digest: str) -> Result[int, str]:
     """Count retained frames from the segment header, independently of the snapshot's descriptor representation."""
     path = oven_path(view.root).joinpath("segments").joinpath(f"{digest}.seg")
-    reader = BytesIO(path.read_bytes().map_err((error) => error.message())?)
-    reader.seek(8, 0).map_err((error) => error.message())?
+    reader = BytesIO(read_bytes(path)?)
+    io_result(reader.seek(8, 0))?
     count: Result[u64, IoError] = reader.read(Endian.Little)
-    return Ok(int(count.map_err((error) => error.message())?))
+    return Ok(int(io_result(count)?))
 
 
 def prove_external_membership(
@@ -379,7 +386,7 @@ def prove_external_membership(
 ) -> Result[None, str]:
     """An external target must belong to the exact supplying set; availability alone cannot authorize admission."""
     profile = dependency.profile
-    target = record_key(dependency, dependency.records[0]).map_err((error) => error.message())?
+    target = store_result(record_key(dependency, dependency.records[0]))?
     external = ExternalReference(
         set_root=root,
         key=target,
@@ -397,45 +404,45 @@ def prove_external_membership(
         records=[Record(key="consumer", revision="one", payloads=[], references=[], external=[external])],
     )
     directory = base.joinpath("external-set")
-    selected = export_set(view, consumer, directory).map_err((error) => error.message())?
+    selected = store_result(export_set(view, consumer, directory))?
     home = base.joinpath("external-home")
     match admit(home, directory, selected, profile):
         Ok(_) =>
             assert false, "an unadmitted dependency was accepted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    admit(home, original, root, profile).map_err((error) => error.message())?
-    admitted = admit(home, directory, selected, profile).map_err((error) => error.message())?
+    store_result(admit(home, original, root, profile))?
+    admitted = store_result(admit(home, directory, selected, profile))?
     before = inventory(home)?
-    assert admit(home, directory, selected, profile).map_err((error) => error.message())?.digest == admitted.digest
+    assert store_result(admit(home, directory, selected, profile))?.digest == admitted.digest
     assert inventory(home)? == before
     # The same target supplied by another receipt keeps its logical identity and immutable envelope.
     mut alternate = dependency
     alternate.receipt = "other receipt"
     alternate_directory = base.joinpath("alternate-dependency")
-    alternate_root = export_set(view, alternate, alternate_directory).map_err((error) => error.message())?
-    alternate_admitted = admit(home, alternate_directory, alternate_root, profile).map_err((error) => error.message())?
+    alternate_root = store_result(export_set(view, alternate, alternate_directory))?
+    alternate_admitted = store_result(admit(home, alternate_directory, alternate_root, profile))?
     mut transported = consumer
     transported.dependencies = [alternate_root]
     transported.records[0].external = [
         ExternalReference(set_root=alternate_root, key=target, revision="revision-one", value=external.value),
     ]
     transport_directory = base.joinpath("alternate-consumer")
-    transport_root = export_set(view, transported, transport_directory).map_err((error) => error.message())?
-    overlap = admit(home, transport_directory, transport_root, profile).map_err((error) => error.message())?
+    transport_root = store_result(export_set(view, transported, transport_directory))?
+    overlap = store_result(admit(home, transport_directory, transport_root, profile))?
     assert segment_count(overlap, added_segment(alternate_admitted, overlap)?)? == 1
     # An unrelated set cannot vouch for an available record, even with the same key spelling and value.
     mut unrelated = dependency
     unrelated.origin = "unrelated-owner"
     unrelated_directory = base.joinpath("unrelated-dependency")
-    unrelated_root = export_set(view, unrelated, unrelated_directory).map_err((error) => error.message())?
-    admit(home, unrelated_directory, unrelated_root, profile).map_err((error) => error.message())?
+    unrelated_root = store_result(export_set(view, unrelated, unrelated_directory))?
+    store_result(admit(home, unrelated_directory, unrelated_root, profile))?
     transported.dependencies = [unrelated_root]
     transported.records[0].external = [
         ExternalReference(set_root=unrelated_root, key=target, revision="revision-one", value=external.value),
     ]
     invalid_directory = base.joinpath("invalid-consumer")
-    invalid_root = export_set(view, transported, invalid_directory).map_err((error) => error.message())?
+    invalid_root = store_result(export_set(view, transported, invalid_directory))?
     before_failure = inventory(home)?
     match admit(home, invalid_directory, invalid_root, profile):
         Ok(_) =>
@@ -449,11 +456,11 @@ def prove_external_membership(
 def payload_bytes(directory: Path) -> Result[int, str]:
     """Logical retained content lengths, excluding envelopes, transport copies and filesystem allocation metadata."""
     mut total = 0
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if entry.is_dir():
             total += payload_bytes(entry)?
         else:
-            total += entry.stat().map_err((error) => error.message())?.size().map_err((error) => error.message())?
+            total += io_result(io_result(entry.stat())?.size())?
     return Ok(total)
 
 
@@ -466,10 +473,10 @@ def prove_frozen_readmission(
 ) -> Result[None, str]:
     """A frozen payload refuses normal admission after damage; explicit re-admission restores verified exact bytes."""
     home = base.joinpath("frozen-repair")
-    original = admit(home, directory, root, profile).map_err((error) => error.message())?
+    original = store_result(admit(home, directory, root, profile))?
     path = payload_path(home, payload)
-    path.chmod(false).map_err((error) => error.message())?
-    path.write_bytes(b"damaged").map_err((error) => error.message())?
+    io_result(path.chmod(false))?
+    io_result(path.write_bytes(b"damaged"))?
     before = inventory(home)?
     match admit(home, directory, root, profile):
         Ok(_) =>
@@ -477,34 +484,34 @@ def prove_frozen_readmission(
         Err(error) =>
             assert error.kind == "integrity", error.message()
     assert inventory(home)? == before
-    restored = readmit(home, directory, root, profile).map_err((error) => error.message())?
+    restored = store_result(readmit(home, directory, root, profile))?
     assert restored.digest == original.digest
     assert payload_bytes(home.joinpath("payloads"))? == 30
     assert home.joinpath("quarantine").is_dir()
-    spec = verify(directory, root, profile).map_err((error) => error.message())?
+    spec = store_result(verify(directory, root, profile))?
     digest = hexlify(sha256.digest(b"shared value"))
     value_file = payload_path(home, digest)
-    value_file.chmod(false).map_err((error) => error.message())?
-    value_file.write_bytes(b"damaged value").map_err((error) => error.message())?
+    io_result(value_file.chmod(false))?
+    io_result(value_file.write_bytes(b"damaged value"))?
     match mapped_value(restored, spec, spec.records[0], digest):
         Ok(_) =>
             assert false, "a damaged mapped value was accepted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    readmit(home, directory, root, profile).map_err((error) => error.message())?
-    reached = segments(restored).map_err((error) => error.message())?
+    store_result(readmit(home, directory, root, profile))?
+    reached = store_result(segments(restored))?
     assert len(reached) == 1, f"the restored set reached {len(reached)} segments"
     segment = home.joinpath("segments").joinpath(f"{reached[0]}.seg")
-    bytes = segment.read_bytes().map_err((error) => error.message())?
-    segment.write_bytes(bytes[:len(bytes) - 1]).map_err((error) => error.message())?
+    bytes = read_bytes(segment)?
+    io_result(segment.write_bytes(bytes[:len(bytes) - 1]))?
     match admit(home, directory, root, profile):
         Ok(_) =>
             assert false, "a damaged frozen frame was accepted"
         Err(error) =>
             assert error.kind == "integrity", error.message()
-    repaired_records = readmit(home, directory, root, profile).map_err((error) => error.message())?
+    repaired_records = store_result(readmit(home, directory, root, profile))?
     assert repaired_records.generation > restored.generation
-    admit(home, directory, root, profile).map_err((error) => error.message())?
+    store_result(admit(home, directory, root, profile))?
     return Ok(None)
 
 
@@ -520,18 +527,18 @@ pub def test_a_sealed_set_installs_all_its_new_objects_behind_one_drive_flush() 
     mut payloads: list[str] = []
     for index in range(6):
         file = base.joinpath(f"native-{index}")
-        file.write_bytes(f"native file {index}".encode("utf-8")).map_err((error) => error.message())?
-        payloads.append(put_payload(source, file).map_err((error) => error.message())?.digest)
+        io_result(file.write_bytes(f"native file {index}".encode("utf-8")))?
+        payloads.append(store_result(put_payload(source, file))?.digest)
     first = write_value(source, "entry", b"set value")?
     spec = specification(profile, "package", payloads)
     exported = base.joinpath("exported")
-    root = export_set(first, spec, exported).map_err((error) => error.message())?
+    root = store_result(export_set(first, spec, exported))?
     home = base.joinpath("home")
     flushes = durable_syncs()
-    _ = admit(home, exported, root, profile).map_err((error) => error.message())?
+    _ = store_result(admit(home, exported, root, profile))?
     made = durable_syncs() - flushes
     assert made <= 2, f"admitting {len(payloads) + 1} objects flushed the drive {made} times"
     for digest in payloads:
         stored = payload_path(home, digest)
-        assert hexlify(file_digest(stored, "sha256").map_err((error) => error.message())?) == digest
+        assert hexlify(hash_result(file_digest(stored, "sha256"))?) == digest
     return Ok(None)

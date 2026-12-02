@@ -132,7 +132,8 @@ fn a_named_carrier_demand_visits_only_its_ordered_signatures() -> Result<(), Str
         retained.iter().copied().eq(ordered.iter().map(String::as_str)),
         "{retained:?}"
     );
-    let layout_bytes = serde_json::to_vec(&layouts).map_err(|error| error.to_string())?;
+    let layout_bytes =
+        serde_json::to_vec(&layouts).map_err(|error| format!("cannot encode the carrier layouts: {error}"))?;
     println!(
         "ordered layout bytes={}, sha256={}",
         layout_bytes.len(),
@@ -211,7 +212,8 @@ fn continuation_selections(mut module: BodyIrModule, target: &NamedCallableTarge
         continuation.observe(&module, &mut layouts, &[target, &missing])?,
         (3, 1, 3 * position_bytes)
     );
-    let initial_layouts = serde_json::to_vec(&layouts).map_err(|error| error.to_string())?;
+    let initial_layouts =
+        serde_json::to_vec(&layouts).map_err(|error| format!("cannot encode the carrier layouts: {error}"))?;
 
     let mut unrelated = empty_body("new_unrelated_body");
     unrelated.canonical = Some(identity("new_unrelated_body"));
@@ -222,7 +224,7 @@ fn continuation_selections(mut module: BodyIrModule, target: &NamedCallableTarge
     let repeated = continuation.observe(&module, &mut layouts, &[&renamed, &missing])?;
     let restored = checked_type_restorations() - before_restore;
     assert_eq!(
-        serde_json::to_vec(&layouts).map_err(|error| error.to_string())?,
+        serde_json::to_vec(&layouts).map_err(|error| format!("cannot encode the carrier layouts: {error}"))?,
         initial_layouts
     );
 

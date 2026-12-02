@@ -1,6 +1,10 @@
 //! Provenance checks for values projected into compiler temporaries and for iterator items derived from them.
 
-use super::*;
+use super::{
+    Candidate, CollectionTypeId, FieldTypes, HashSet, IncanPrimitiveType, IncanType, ReadContext, Signatures,
+    argument_uses, bir, borrowed_temporary, operand_type, place_type, place_uses, projection_uses, read_only_callee,
+    shared_statement, through_payload, uses, walk, walk_mut,
+};
 
 /// Follow each compiler temporary initialized from the candidate and every builtin iteration item it yields. Returning,
 /// storing, mutating or capturing a derived value refuses the owner before its initial read is rewritten as a loan.

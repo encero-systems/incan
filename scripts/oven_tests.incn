@@ -38,8 +38,7 @@ from rust::std::time import Duration, Instant
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
-from std.regex import Regex
-from check_support import read, repository_root, write_stderr
+from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
 from release_support import (
     ReleaseMember,
     ReleaseSpan,
@@ -66,6 +65,10 @@ const NEEDS_SETTLED_INSTALLATION: FrozenList[str] = ["test_engine_protocol.incn"
 # How long a running invocation's observed process tree stands before it is probed again: each probe starts `ps`.
 pub const CUSTODY_INTERVAL_MS: int = 1000
 const OPENING_INVOCATIONS: int = 4
+# Where the label, the value and its unit sit in a `/proc/meminfo` line such as `MemTotal: VALUE kB`.
+const MEMINFO_LABEL_WORD: int = 0
+const MEMINFO_VALUE_WORD: int = 1
+const MEMINFO_UNIT_WORD: int = 2
 const USAGE: str = "usage: oven_tests.incn OVEN EVIDENCE [--jobs N] [--memory GIB] [--keep-going]"
 # The step reports failures under the installed-verification program's name.
 const REPORTER: str = "verify-installation"
@@ -213,7 +216,7 @@ pub def parse_options(arguments: list[str], configured: str, cores: int, physica
         return Err(f"`{pending}` needs a positive number")
     if len(operands) != 2:
         return Err("OVEN and EVIDENCE are required")
-    evidence = Path(operands[1]).absolute().map_err((error) => error.message())?
+    evidence = io_result(Path(operands[1]).absolute())?
     return Ok(Options(oven=operands[0], evidence=evidence, jobs=jobs, memory=memory, keep_going=keep_going))
 
 
@@ -247,7 +250,7 @@ def run(options: Options) -> Result[str, str]:
     """Plan the invocations, run them, join their logs and return the outcome when every expected test passed."""
     root = repository_root()?
     logs = options.evidence.joinpath("oven-tests")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     bakery = selected_builder_bakery(get_or("INCAN_BUILDER_BAKERY", ""), get_or("INCAN_BUILDER_HOME", ""))
     planned = invocations(root, options.evidence, logs, options.jobs, bakery)?
     outcome = planned_outcome(options.oven, planned, options.jobs, options.memory, options.keep_going)?
@@ -453,29 +456,18 @@ pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     Contracts project fixtures at their checkout-relative paths. Return the Oven project.
     """
     project = checkout.joinpath("workspaces/oven")
-    project.mkdir(true, true).map_err((error) => error.message())?
-    _ = root
-        .joinpath("workspaces/oven/loaf.toml")
-        .copy(project.joinpath("loaf.toml"), true, false)
-        .map_err((error) => error.message())?
-    _ = root
-        .joinpath("workspaces/oven/src")
-        .copy(project.joinpath("src"), true, false)
-        .map_err((error) => error.message())?
-    _ = root
-        .joinpath("workspaces/oven/tests")
-        .copy(project.joinpath("tests"), true, false)
-        .map_err((error) => error.message())?
-    _ = root.joinpath("workbench").copy(checkout.joinpath("workbench"), true, false).map_err((error) => error.message())?
-    checkout.joinpath("loaves").symlink_to(root.joinpath("loaves")).map_err((error) => error.message())?
+    make_directory(project)?
+    _ = io_result(root.joinpath("workspaces/oven/loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
+    _ = io_result(root.joinpath("workspaces/oven/src").copy(project.joinpath("src"), true, false))?
+    _ = io_result(root.joinpath("workspaces/oven/tests").copy(project.joinpath("tests"), true, false))?
+    _ = io_result(root.joinpath("workbench").copy(checkout.joinpath("workbench"), true, false))?
+    io_result(checkout.joinpath("loaves").symlink_to(root.joinpath("loaves")))?
     # Tests read example projects as fixtures through the same relative path as in the checkout.
-    checkout.joinpath("examples").symlink_to(root.joinpath("examples")).map_err((error) => error.message())?
+    io_result(checkout.joinpath("examples").symlink_to(root.joinpath("examples")))?
     contracts_fixtures = "workspaces/contracts/fixtures"
-    checkout.joinpath(contracts_fixtures).mkdir(true, true).map_err((error) => error.message())?
+    make_directory(checkout.joinpath(contracts_fixtures))?
     project_fixtures = f"{contracts_fixtures}/project"
-    checkout.joinpath(project_fixtures).symlink_to(root.joinpath(project_fixtures)).map_err(
-        (error) => error.message(),
-    )?
+    io_result(checkout.joinpath(project_fixtures).symlink_to(root.joinpath(project_fixtures)))?
     return Ok(project)
 
 
@@ -528,7 +520,7 @@ def listed_tests(directory: Path) -> Result[list[Path], str]:
     if not directory.is_dir():
         return Ok([])
     mut found: list[Path] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         name = entry.name()
         if name.startswith("test_") and name.endswith(".incn"):
             found.append(entry)
@@ -549,7 +541,7 @@ def loaf_tests(loaves: Path) -> Result[list[Path], str]:
 def visible_directories(directory: Path) -> Result[list[Path], str]:
     """The directories a shell `*` selects in `directory`: hidden names are skipped."""
     mut found: list[Path] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         if entry.is_dir() and not entry.name().startswith("."):
             found.append(entry)
     return Ok(found)
@@ -878,7 +870,7 @@ def start(oven: str, planned: Invocation, worker: str, observe_timing: bool) -> 
         command.env(name, planned.environment[name])
     if observe_timing:
         directory = planned.log.parent().joinpath(f"{planned.log.stem()}-trace")
-        directory.mkdir(true, false).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, false))?
         command.env("INCAN_ENGINE_TRACE", directory.0)
         command.env("INCAN_NATIVE_TIMING", "1")
     # The scheduler drains each child's descendants when the invocation settles. Keep its resident compiler
@@ -896,14 +888,14 @@ pub def join_logs(planned: list[Invocation], log: Path) -> Result[str, str]:
     for item in planned:
         mut part = File.open(item.log.0).map_err((error) => f"{item.log.0}: {error}")?
         _ = copy_stream(part, joined).map_err((error) => f"{log.0}: {error}")?
-    data = log.read_bytes().map_err((error) => error.message())?
+    data = io_result(log.read_bytes())?
     return Ok(str(RustString.from_utf8_lossy(data)))
 
 
 pub def summarize(log: str, expected: str) -> Result[Summary, str]:
     """Count passing and failing test lines, and sort the passing ids and the expected list in byte order."""
-    passing = Regex(PASSED).map_err((error) => error.message())?
-    failing = Regex(FAILED).map_err((error) => error.message())?
+    passing = compile_pattern(PASSED)?
+    failing = compile_pattern(FAILED)?
     mut passed_ids: list[str] = []
     mut failed = 0
     for line in log.split("\n"):
@@ -931,7 +923,7 @@ def report(evidence: Path, summary: Summary, succeeded: bool) -> Result[str, str
     write_lines(passed, summary.passed_ids)?
     write_lines(expected, summary.expected_ids)?
     counts = evidence.joinpath("oven-tests.json")
-    counts.write_text(summary_document(summary), "utf-8", "strict", None).map_err((error) => error.message())?
+    write(counts, summary_document(summary))?
     identical = unified_diff(expected, passed, evidence.joinpath("oven-test-diff.txt"))?
     outcome = f"Oven tests: {summary.passed} PASS, {summary.failed} FAIL"
     if not succeeded or not identical or summary.failed != 0:
@@ -950,7 +942,7 @@ def write_lines(path: Path, lines: list[str]) -> Result[None, str]:
     mut text = ""
     for line in lines:
         text += f"{line}\n"
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, text)
 
 
 def unified_diff(expected: Path, passed: Path, output: Path) -> Result[bool, str]:
@@ -988,8 +980,11 @@ pub def host_memory() -> int:
         return 0
     for line in read(meminfo).unwrap_or("").split("\n"):
         fields = [field for field in line.split(" ") if field != ""]
-        if len(fields) == 3 and fields[0] == "MemTotal:" and fields[2] == "kB" and positive_bytes(fields[1]):
-            return int(fields[1]) * 1024
+        if (
+            len(fields) == 3 and fields[MEMINFO_LABEL_WORD] == "MemTotal:" and fields[MEMINFO_UNIT_WORD] == "kB"
+            and positive_bytes(fields[MEMINFO_VALUE_WORD])
+        ):
+            return int(fields[MEMINFO_VALUE_WORD]) * 1024
     return 0
 
 

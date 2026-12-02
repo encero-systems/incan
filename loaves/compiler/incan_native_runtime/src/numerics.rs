@@ -14,20 +14,65 @@ use incan_std_primitives::strings::float_to_string;
 
 use crate::integer_helpers::integer_power;
 
+/// The language `int` cast of a 128-bit signed carrier: its low 64 bits in two's complement.
+fn truncate_i128(value: i128) -> i64 {
+    low_word(value.to_le_bytes())
+}
+
+/// The language `int` cast of a 128-bit unsigned carrier: its low 64 bits, read in two's complement.
+fn truncate_u128(value: u128) -> i64 {
+    low_word(value.to_le_bytes())
+}
+
+/// The two's-complement `int` that the low eight of sixteen little-endian bytes spell.
+fn low_word(bytes: [u8; 16]) -> i64 {
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = bytes;
+    i64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
+}
+
+/// The language `int` cast of a pointer-sized signed carrier, which is at most 64 bits wide on every target Rust
+/// supports and so keeps its value; a wider target would saturate instead of truncating.
+fn isize_int(value: isize) -> i64 {
+    i64::try_from(value).unwrap_or(if value < 0 { i64::MIN } else { i64::MAX })
+}
+
+/// The language `int` cast of a pointer-sized unsigned carrier: its 64-bit pattern read in two's complement, as for
+/// `u64`. It is at most 64 bits wide on every target Rust supports; a wider target would saturate first.
+fn usize_int(value: usize) -> i64 {
+    u64::try_from(value).unwrap_or(u64::MAX).cast_signed()
+}
+
+/// Define the free functions the native backend calls for one exact integer carrier, under the names the invocation
+/// gives: its text form, the integer and float casts, modulo, floor division and power, with the carrier's own
+/// signed or unsigned Python-semantics helpers behind modulo and floor division.
+///
+/// `integer_carrier!(i8, format_i8, int_i8, i64::from, float_i8, py_mod_i8, py_floor_div_i8, power_i8, py_mod_signed,
+/// py_floor_div_signed)` expands to seven functions, among them:
+///
+/// ```ignore
+/// pub fn format_i8(value: i8) -> String { value.to_string() }
+/// pub fn int_i8(value: i8) -> i64 { i64::from(value) }
+/// pub fn py_mod_i8(left: i8, right: i8) -> i8 { py_mod_signed(left, right) }
+/// pub fn power_i8(left: i8, right: i64) -> i8 { integer_power(left, right, 1) }
+/// ```
+///
+/// The backend calls each function by its per-carrier name, which is why a single generic function would not
+/// replace the macro.
 macro_rules! integer_carrier {
-    ($carrier:ty, $format:ident, $int:ident, $float:ident, $modulo:ident, $floor:ident, $power:ident, $py_mod:ident, $py_floor:ident) => {
+    ($carrier:ty, $format:ident, $int:ident, $to_int:path, $float:ident, $modulo:ident, $floor:ident, $power:ident, $py_mod:ident, $py_floor:ident) => {
         /// Format the exact carrier with its native integer spelling.
         pub fn $format(value: $carrier) -> String {
             value.to_string()
         }
 
-        /// Apply the language integer cast to the exact carrier.
+        /// Apply the language integer cast to the exact carrier through the conversion that names its truncation.
         pub fn $int(value: $carrier) -> i64 {
-            value as i64
+            $to_int(value)
         }
 
-        /// Apply the language float cast to the exact carrier.
+        /// Apply the language float cast to the exact carrier: the nearest `f64`, ties to even.
         pub fn $float(value: $carrier) -> f64 {
+            // Rust names no lossy integer-to-float conversion; `as` is the one that rounds to nearest, ties to even.
             value as f64
         }
 
@@ -48,6 +93,17 @@ macro_rules! integer_carrier {
     };
 }
 
+/// Define a wrapping negation function for each listed carrier.
+///
+/// `negation!(i8 => negate_i8)` expands to:
+///
+/// ```ignore
+/// pub fn negate_i8(value: i8) -> i8 {
+///     value.wrapping_neg()
+/// }
+/// ```
+///
+/// The backend calls each function by its per-carrier name, so a generic function would not replace the macro.
 macro_rules! negation {
     ($($carrier:ty => $negate:ident),*) => {
         $(
@@ -63,6 +119,7 @@ integer_carrier!(
     i8,
     format_i8,
     int_i8,
+    i64::from,
     float_i8,
     py_mod_i8,
     py_floor_div_i8,
@@ -74,6 +131,7 @@ integer_carrier!(
     i16,
     format_i16,
     int_i16,
+    i64::from,
     float_i16,
     py_mod_i16,
     py_floor_div_i16,
@@ -85,6 +143,7 @@ integer_carrier!(
     i32,
     format_i32,
     int_i32,
+    i64::from,
     float_i32,
     py_mod_i32,
     py_floor_div_i32,
@@ -96,6 +155,7 @@ integer_carrier!(
     i128,
     format_i128,
     int_i128,
+    truncate_i128,
     float_i128,
     py_mod_i128,
     py_floor_div_i128,
@@ -107,6 +167,7 @@ integer_carrier!(
     isize,
     format_isize,
     int_isize,
+    isize_int,
     float_isize,
     py_mod_isize,
     py_floor_div_isize,
@@ -118,6 +179,7 @@ integer_carrier!(
     u8,
     format_u8,
     int_u8,
+    i64::from,
     float_u8,
     py_mod_u8,
     py_floor_div_u8,
@@ -129,6 +191,7 @@ integer_carrier!(
     u16,
     format_u16,
     int_u16,
+    i64::from,
     float_u16,
     py_mod_u16,
     py_floor_div_u16,
@@ -140,6 +203,7 @@ integer_carrier!(
     u32,
     format_u32,
     int_u32,
+    i64::from,
     float_u32,
     py_mod_u32,
     py_floor_div_u32,
@@ -151,6 +215,7 @@ integer_carrier!(
     u64,
     format_u64,
     int_u64,
+    u64::cast_signed,
     float_u64,
     py_mod_u64,
     py_floor_div_u64,
@@ -162,6 +227,7 @@ integer_carrier!(
     u128,
     format_u128,
     int_u128,
+    truncate_u128,
     float_u128,
     py_mod_u128,
     py_floor_div_u128,
@@ -173,6 +239,7 @@ integer_carrier!(
     usize,
     format_usize,
     int_usize,
+    usize_int,
     float_usize,
     py_mod_usize,
     py_floor_div_usize,
@@ -194,6 +261,7 @@ pub fn format_f32(value: f32) -> String {
 
 /// Apply the language integer cast to f32: saturating, NaN to zero.
 pub fn int_f32(value: f32) -> i64 {
+    // Rust names no safe saturating float-to-integer conversion; `as` is the one that saturates and maps NaN to zero.
     value as i64
 }
 
@@ -209,6 +277,7 @@ pub fn format_f64(value: f64) -> String {
 
 /// Apply the language integer cast to f64: saturating, NaN to zero.
 pub fn int_f64(value: f64) -> i64 {
+    // Rust names no safe saturating float-to-integer conversion; `as` is the one that saturates and maps NaN to zero.
     value as i64
 }
 

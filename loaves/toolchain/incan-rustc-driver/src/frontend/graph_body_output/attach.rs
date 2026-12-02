@@ -1,0 +1,368 @@
+//! Attach the completed Body IR result to the graph output's checker owners and module namespaces.
+
+use super::{
+    BTreeMap, BodyIrModule, CompilerNodeId, ExecutableOwnerInputs, ExecutableScopeRecords, ExecutableScopeWitness,
+    GraphBodyOutput, ParsedModule, PendingBodyValue, PendingNamespaceValue, TypeChecker, canonical_lowering_inputs,
+    encode_graph_executable_namespace, encode_graph_executable_owner,
+};
+
+/// The settled lowering witness of each body, by its direct call identity.
+type LoweringWitnesses<'a> = std::collections::HashMap<&'a CompilerNodeId, &'a String>;
+/// One module's pending owner values by source span, in capture order.
+type OwnersBySpan = BTreeMap<incan_frontend::ast::Span, Vec<usize>>;
+
+/// One module's inputs to attaching its namespace and owner rows.
+struct ModuleAttachment<'a> {
+    module_path: &'a str,
+    call_reads: Option<&'a Vec<incan_frontend::body_ir::SettledCallRead>>,
+    owners: Option<&'a OwnersBySpan>,
+    scopes: Option<&'a ExecutableScopeRecords>,
+}
+
+impl GraphBodyOutput {
+    /// Attach the ordinary completed Body IR result to every eligible checker owner without projecting another
+    /// semantic schema. The kernel codec retains the native `Body` contract and its module/source provenance.
+    pub(crate) fn attach_body_ir(
+        &mut self,
+        modules: &[ParsedModule],
+        body_ir: &mut [BodyIrModule],
+        lowering_inputs: &[(incan_semantics_core::CompilerNodeId, String)],
+        call_reads: &std::collections::BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
+        access: Option<&incan_frontend::body_ir::SettledCallInputs>,
+    ) -> Result<(), String> {
+        if self.path.is_none() {
+            return Ok(());
+        }
+        if modules.len() != body_ir.len() {
+            return Err("graph Body IR output is not aligned with authored modules".into());
+        }
+        let lowering: LoweringWitnesses<'_> = lowering_inputs
+            .iter()
+            .map(|(owner, witness)| (owner, witness))
+            .collect();
+        let owners = owners_by_module(&self.values);
+        let retain = self.published_namespaces && access.is_some();
+        let mut namespaces = std::collections::HashMap::with_capacity(self.namespaces.len());
+        for namespace in &mut self.namespaces {
+            if namespaces.insert(namespace.module.clone(), namespace).is_some() {
+                return Err("multiple checked namespaces for one module".into());
+            }
+        }
+        for (module, lowered) in modules.iter().zip(body_ir) {
+            let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
+                continue;
+            };
+            let module_path = module_path.to_string_lossy().into_owned();
+            let scopes = (self.typed_executable
+                && (namespaces.contains_key(&module_path) || owners.contains_key(&module_path)))
+            .then(|| {
+                ExecutableScopeRecords::pack(&module_path, lowered)
+                    .map_err(|error| format!("checked executable scopes for {module_path}: {error}"))
+            })
+            .transpose()?;
+            let attachment = ModuleAttachment {
+                module_path: &module_path,
+                call_reads: call_reads.get(&module_path),
+                owners: owners.get(&module_path),
+                scopes: scopes.as_ref(),
+            };
+            let mut namespace = namespaces.remove(&module_path);
+            if let Some(namespace) = namespace.as_deref_mut() {
+                attach_namespace(namespace, &attachment, lowered, &lowering, access, &self.values, retain)?;
+            }
+            let mut referenced_scopes = std::collections::BTreeSet::new();
+            let unreferenced = namespace.is_none().then_some(&mut referenced_scopes);
+            attach_owner_rows(&mut self.values, &attachment, lowered, unreferenced)?;
+            if let Some(scopes) = scopes {
+                place_scopes(&mut self.scope_values, scopes, namespace, &referenced_scopes)?;
+            }
+        }
+        self.retire_rowless_methods();
+        self.retire_shared_identities();
+        if let Some(value) = self.values.iter().find(|value| value.body_ir.is_empty()) {
+            return Err(format!(
+                "compiled graph output has no Body IR row for {} in {}",
+                value.identity, value.module
+            ));
+        }
+        if let Some(value) = self.namespaces.iter().find(|value| value.body_ir.is_empty()) {
+            return Err(format!(
+                "compiled graph output has no Body IR namespace row for {}",
+                value.module
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Each module's pending owners by source span, preserving capture order when generated owners share a span.
+fn owners_by_module(values: &[PendingBodyValue]) -> BTreeMap<String, OwnersBySpan> {
+    let mut owners = BTreeMap::<String, OwnersBySpan>::new();
+    for (index, value) in values.iter().enumerate() {
+        owners
+            .entry(value.module.clone())
+            .or_default()
+            .entry(value.span)
+            .or_default()
+            .push(index);
+    }
+    owners
+}
+
+/// The pending owner a body belongs to: the value captured at its span with its name.
+fn owner_of(
+    owners: Option<&OwnersBySpan>,
+    values: &[PendingBodyValue],
+    body: &incan_semantics_core::body_ir::Body,
+) -> Option<usize> {
+    owners.and_then(|owners| owners.get(&body.span)).and_then(|candidates| {
+        candidates
+            .iter()
+            .copied()
+            .find(|&index| values[index].name == body.name)
+    })
+}
+
+/// A module namespace's settled call reads, encoded Body IR, lowering inputs and witnesses, and call contracts.
+fn attach_namespace(
+    namespace: &mut PendingNamespaceValue,
+    module: &ModuleAttachment<'_>,
+    lowered: &mut BodyIrModule,
+    lowering: &LoweringWitnesses<'_>,
+    access: Option<&incan_frontend::body_ir::SettledCallInputs>,
+    values: &[PendingBodyValue],
+    retain: bool,
+) -> Result<(), String> {
+    let module_path = module.module_path;
+    namespace.call_reads = module
+        .call_reads
+        .into_iter()
+        .flatten()
+        .cloned()
+        .map(|read| internal_models::SettledCallRead {
+            reader: read.reader,
+            target: read.target,
+            digest: read.digest,
+        })
+        .collect();
+    namespace.body_ir = match module.scopes {
+        Some(scopes) => encode_graph_executable_namespace(module_path, lowered, &scopes.digests, &scopes.slots)
+            .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?,
+        None => incan_semantics_core::executable_representation::encode_namespace_module(lowered)
+            .map_err(|error| format!("Body IR namespace row output refused: {error}"))?,
+    };
+    let mut inputs = Vec::new();
+    for body in &lowered.bodies {
+        let Some(&witness) = lowering.get(&body.direct_call_id) else {
+            continue;
+        };
+        if retain {
+            namespace
+                .settled_inputs
+                .push((body.direct_call_id.clone(), witness.clone()));
+        }
+        inputs.push(vec![body.direct_call_id.path().to_owned(), witness.clone()]);
+        if let Some(canonical) = &body.canonical
+            && let Some(stable) = namespace.member_owners.get(canonical)
+        {
+            namespace.member_witnesses.push(vec![
+                incan_semantics_core::encode_incan_symbol_identity(canonical),
+                stable.clone(),
+                witness.clone(),
+            ]);
+        }
+    }
+    if let Some(access) = access {
+        namespace.call_contracts = Some(settled_call_contracts(namespace, module, lowered, access, values)?);
+    }
+    namespace.member_witnesses.sort();
+    namespace
+        .settled_inputs
+        .sort_unstable_by(|a, b| a.0.path().cmp(b.0.path()));
+    namespace.lowering_inputs = canonical_lowering_inputs(inputs)?;
+    Ok(())
+}
+
+/// The call contracts a namespace's bodies supply, and those its reads consume from restored providers.
+fn settled_call_contracts(
+    namespace: &PendingNamespaceValue,
+    module: &ModuleAttachment<'_>,
+    lowered: &BodyIrModule,
+    access: &incan_frontend::body_ir::SettledCallInputs,
+    values: &[PendingBodyValue],
+) -> Result<Vec<internal_models::SettledCallContract>, String> {
+    let mut contracts = BTreeMap::new();
+    for body in &lowered.bodies {
+        let Some((target, digest)) = body.canonical.as_ref().and_then(|id| access.supplied_by(id)) else {
+            continue;
+        };
+        let owner = owner_of(module.owners, values, body)
+            .map(|index| values[index].identity.clone())
+            .unwrap_or_default();
+        contracts.insert(
+            target.to_owned(),
+            internal_models::SettledCallContract {
+                target: target.to_owned(),
+                digest: digest.to_owned(),
+                reader: body.direct_call_id.path().to_owned(),
+                owner,
+            },
+        );
+    }
+    // A restored provider may have no namespace row in this transaction. Use the supplier's current settled
+    // parameters to authenticate the consumer's read across that boundary.
+    for read in &namespace.call_reads {
+        let digest = access.contract(&read.target).ok_or("missing settled call supplier")?;
+        if digest != read.digest {
+            return Err("executable call witness differs from its settled supplier".into());
+        }
+        contracts
+            .entry(read.target.clone())
+            .or_insert_with(|| internal_models::SettledCallContract {
+                target: read.target.clone(),
+                digest: digest.to_owned(),
+                reader: String::new(),
+                owner: String::new(),
+            });
+    }
+    Ok(contracts.into_values().collect())
+}
+
+/// Encode each checker owner's Body IR row, with its call witness and scope. Without a namespace in this output,
+/// `referenced_scopes` collects the scopes the rows name.
+fn attach_owner_rows(
+    values: &mut [PendingBodyValue],
+    module: &ModuleAttachment<'_>,
+    lowered: &mut BodyIrModule,
+    mut referenced_scopes: Option<&mut std::collections::BTreeSet<String>>,
+) -> Result<(), String> {
+    let module_path = module.module_path;
+    let mut by_reader = BTreeMap::<&str, Vec<internal_models::SettledCallRead>>::new();
+    for read in module.call_reads.into_iter().flatten() {
+        by_reader
+            .entry(&read.reader)
+            .or_default()
+            .push(internal_models::SettledCallRead {
+                reader: read.reader.clone(),
+                target: read.target.clone(),
+                digest: read.digest.clone(),
+            });
+    }
+    let no_reads = Vec::new();
+    for (body_index, body) in lowered.bodies.iter_mut().enumerate() {
+        let Some(index) = owner_of(module.owners, values, body) else {
+            continue;
+        };
+        let pending = &mut values[index];
+        let witness = if module.call_reads.is_some() && incan_frontend::body_ir::needs_call_witness(body) {
+            let reader = body.direct_call_id.path();
+            let reads = by_reader.get(reader).unwrap_or(&no_reads);
+            Some(internal_models::encode_owner_call_reads(
+                &pending.identity,
+                reader,
+                module_path,
+                reads,
+            )?)
+        } else {
+            None
+        };
+        let Some(scopes) = module.scopes else {
+            pending.body_ir = incan_semantics_core::executable_representation::encode_graph_owner(
+                &lowered.module_id,
+                module_path,
+                &pending.identity,
+                body,
+                pending.physical_inputs,
+            )
+            .map_err(|error| format!("Body IR owner row output refused: {error}"))?;
+            if pending.physical_inputs.is_some() && TypeChecker::graph_body_has_scalar_placement(body) {
+                incan_semantics_core::executable_representation::append_owner_coordinates(
+                    &mut pending.body_ir,
+                    &pending.coordinates,
+                );
+            }
+            if let Some(witness) = witness {
+                pending.body_ir.extend_from_slice(&witness);
+            }
+            continue;
+        };
+        let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
+        if let Some(referenced) = referenced_scopes.as_deref_mut() {
+            referenced.extend(scope_digest.map(str::to_owned));
+        }
+        let physical_inputs = pending.physical_inputs.filter(|_| {
+            body.nominal_instantiation.is_empty()
+                && body.trait_default_instantiation.is_none()
+                && body.native_attributes.is_empty()
+        });
+        let coordinates = if physical_inputs.is_some()
+            && TypeChecker::graph_body_has_scalar_placement(body)
+            && pending.coordinates.len() <= incan_semantics_core::executable_representation::MAX_OWNER_COORDINATES
+        {
+            pending.coordinates.as_slice()
+        } else {
+            &[]
+        };
+        pending.body_ir = encode_graph_executable_owner(
+            ExecutableOwnerInputs {
+                module: &lowered.module_id,
+                source: module_path,
+                identity: &pending.identity,
+                physical_inputs,
+                coordinates,
+                call_witness: witness.as_deref(),
+                scope_digest,
+            },
+            body,
+        )
+        .map_err(|error| {
+            format!(
+                "checked executable owner {} in {module_path}: {error}",
+                pending.identity
+            )
+        })?;
+    }
+    Ok(())
+}
+
+/// Give a namespace its packed scopes' witnesses, or keep only the scopes the owner rows reference, then merge the
+/// scope values into the output.
+fn place_scopes(
+    scope_values: &mut BTreeMap<String, Vec<u8>>,
+    mut scopes: ExecutableScopeRecords,
+    namespace: Option<&mut PendingNamespaceValue>,
+    referenced_scopes: &std::collections::BTreeSet<String>,
+) -> Result<(), String> {
+    if let Some(namespace) = namespace {
+        // The complete namespace references every packed scope. Move their exact witnesses into it.
+        namespace.executable_scopes = scopes
+            .digests
+            .into_iter()
+            .zip(scopes.bindings)
+            .filter_map(|(digest, bindings)| {
+                digest.map(|digest| ExecutableScopeWitness {
+                    digest,
+                    revision: None,
+                    bindings,
+                })
+            })
+            .collect();
+    } else {
+        scopes.values.retain(|digest, _| referenced_scopes.contains(digest));
+        if scopes.values.len() != referenced_scopes.len() {
+            return Err("missing compiler-produced executable scope".into());
+        }
+    }
+    for (digest, value) in scopes.values {
+        match scope_values.entry(digest) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(value);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &value => {
+                return Err("different compiler-produced scopes share one digest".into());
+            }
+            std::collections::btree_map::Entry::Occupied(_) => {}
+        }
+    }
+    Ok(())
+}

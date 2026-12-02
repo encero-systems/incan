@@ -14,15 +14,18 @@ const OWNER: str = "function:main::greeting"
 
 
 def wire_rows(outputs: CompiledBodyOutputs) -> Result[list[bytes], str]:
+    """Encode the fixture's output rows through the production writer."""
     return encode_compiled_body_rows(outputs).map_err((_) => "compiled row encoding refused")
 
 
 def frame(family: CheckedFamily) -> Result[bytes, str]:
+    """Encode an empty checker frame for the fixture's fixed owner and root."""
     record = CheckedRecord(profile=CHECKER_PROFILE, family=family, owner=OWNER, root=ROOT, fields=[])
     return encode_record(record).map_err((_) => "checker frame")
 
 
 pub def test_scoped_value_wire_binds_names_and_exact_dependency_reads() -> Result[None, str]:
+    """Round-trip canonical scope names and require each dependency name to appear in scope."""
     mut owner = CompiledBodyValue(module="main.incn", name="greeting", identity=OWNER, declaration=frame(CheckedFamily.Declaration)?,
         local=frame(CheckedFamily.Local)?, final=frame(CheckedFamily.Final)?, body_ir=b"body")
     empty_names: list[str] = []
@@ -53,6 +56,7 @@ pub def test_scoped_value_wire_binds_names_and_exact_dependency_reads() -> Resul
 
 
 pub def test_namespace_wire_preserves_absent_empty_and_supplied_call_contracts() -> Result[None, str]:
+    """Keep omitted, explicitly empty, and populated call contracts distinct across encoding."""
     proof = encode_namespace_proof("main.incn", 1u32, "main", ["main"], sha256.digest(b"interface"))?
     mut namespace = CompiledNamespaceValue(module="main.incn", interface=b"interface", body_ir=b"body", identity_proof=proof, dependencies=[])
     supplied = SettledCallContract(reader="callee#1", target="main::callee", digest=ROOT, owner="function:main::callee")
@@ -68,6 +72,7 @@ pub def test_namespace_wire_preserves_absent_empty_and_supplied_call_contracts()
 
 
 pub def test_namespace_wire_carries_the_exact_published_record() -> Result[None, str]:
+    """Recover the published namespace bytes and the transport row's dependency and call contracts."""
     source = "main.incn"
     durable = encode_graph_namespace_value(
         GraphNamespaceValue(module=source, interface=b"checked declarations", body_ir=b"lowered body", lowering_inputs=[]),

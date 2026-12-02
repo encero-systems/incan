@@ -1,6 +1,12 @@
 //! Trait implementations and adoptions, field metadata, nominal declarations, native carriers and held Rust items.
 
-use super::*;
+use super::{
+    AggregateKind, Body, BodyIrModule, CanonicalSymbolId, ClassMethodImplementation, CompilerNodeId, Deserialize,
+    EnumDeclaration, IncanType, MethodPartialDefaults, NewtypeDeserialize, NewtypeStringConversion, Rvalue,
+    SemanticSourceTargetKind, Serialize, SharedIdentities, Statement, StatementKind, StaticInitializer,
+    SymbolNamespace, SymbolOrigin, shared_identities,
+};
+use std::fmt::Write as _;
 
 /// One non-generic concrete adopter's implementation of a source-local trait method.
 ///

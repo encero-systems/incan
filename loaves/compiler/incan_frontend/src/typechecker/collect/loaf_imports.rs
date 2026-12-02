@@ -12,7 +12,10 @@ use crate::api_metadata::{
     model_export_from_api, newtype_export_from_api, partial_export_from_api, partial_export_with_target_defaults,
     trait_export_from_api,
 };
-use crate::ast::*;
+use crate::ast::{
+    CallArg, DictEntry, Expr, FloatLiteral, Ident, ImportItem, ImportPath, IntLiteral, ListEntry, Literal, ParamKind,
+    Receiver, Span, Spanned,
+};
 use crate::diagnostics::errors;
 use crate::library_exports::{CheckedParamDefault, CheckedParamDefaultArg, CheckedParamDefaultCallSignature};
 use crate::library_manifest::{
@@ -22,7 +25,12 @@ use crate::library_manifest::{
     PartialExport, PartialTargetKindExport, PresetValueExport, PropertyExport, ProviderFactKind, ReceiverExport,
     StaticExport, TraitExport, TypeAliasExport, TypeBoundExport, TypeParamExport, resolved_type_from_manifest_type_ref,
 };
-use crate::symbols::*;
+use crate::symbols::{
+    CallableParam, ClassInfo, EnumInfo, FieldInfo, FunctionInfo, FunctionOverloadInfo, ImplementationTraitBoundInfo,
+    ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo, MethodInfo, MethodScope, ModelInfo, NewtypeInfo,
+    PropertyInfo, ResolvedType, RustImportBindingKind, RustItemInfo, StaticInfo, Symbol, SymbolKind, SymbolTable,
+    TraitInfo, TypeBoundInfo, TypeInfo, ValueEnumBacking, ValueEnumInfo, ValueEnumValue, VariableInfo, VariantInfo,
+};
 use crate::testing_markers::testing_marker_semantics_from_manifest;
 use crate::typechecker::{
     PartialProjectionInfo, PartialProjectionPreset, PartialProjectionTargetKind, PublicLibraryTypeIdentity,

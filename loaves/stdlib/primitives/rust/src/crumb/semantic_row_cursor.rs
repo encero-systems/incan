@@ -112,7 +112,7 @@ impl<'a> Span<'a> {
         if size > self.remaining() {
             return Err(at("truncated", self.end()));
         }
-        budget.bytes(size as u64).place(offset)?;
+        budget.bytes(size).place(offset)?;
         let taken = &self.data[self.position..self.position + size];
         self.position += size;
         Ok(taken)
@@ -141,7 +141,7 @@ impl<'a> Span<'a> {
                 }
                 return usize::try_from(value)
                     .ok()
-                    .filter(|count| *count <= i64::MAX as usize)
+                    .filter(|count| i64::try_from(*count).is_ok())
                     .ok_or_else(|| at("limit_exceeded", start));
             }
         }
@@ -186,7 +186,7 @@ impl<'a> Span<'a> {
 pub(super) fn bounded_count(cursor: &mut Span, budget: &mut Budget) -> Positioned<usize> {
     let offset = cursor.absolute();
     let count = cursor.length(budget)?;
-    budget.elements(count as u64).place(offset)?;
+    budget.elements(count).place(offset)?;
     if count > cursor.remaining() {
         return Err(at("truncated", cursor.absolute() + cursor.remaining()));
     }
@@ -197,7 +197,7 @@ pub(super) fn bounded_count(cursor: &mut Span, budget: &mut Budget) -> Positione
 pub(super) fn read_text(cursor: &mut Span, budget: &mut Budget) -> Positioned<String> {
     let offset = cursor.absolute();
     let raw = cursor.frame(budget)?;
-    budget.bytes(2 * raw.len() as u64).place(offset)?;
+    budget.bytes(raw.len().saturating_mul(2)).place(offset)?;
     String::from_utf8(raw.to_vec()).map_err(|_| at("invalid_utf8", offset))
 }
 
@@ -219,11 +219,13 @@ pub(super) fn read_index<'a>(cursor: &mut Span<'a>, count: usize, budget: &mut B
     if !matches!(width, 1 | 2 | 4 | 8) {
         return Err(at("invalid_offset_width", offset));
     }
-    if count > i64::MAX as usize / width - 1 {
-        return Err(at("limit_exceeded", offset));
-    }
-    let size = (count + 1) * width;
-    budget.elements(count as u64).place(offset)?;
+    // The table holds one offset more than its cells, and its size must stay an `i64` offset.
+    let size = count
+        .checked_add(1)
+        .and_then(|offsets| offsets.checked_mul(width))
+        .filter(|size| i64::try_from(*size).is_ok())
+        .ok_or_else(|| at("limit_exceeded", offset))?;
+    budget.elements(count).place(offset)?;
     let table_origin = cursor.absolute();
     let table = cursor.take(size, budget)?;
     let data_origin = cursor.absolute();
@@ -268,7 +270,7 @@ fn offset_at(table: &[u8], index: usize, width: usize, origin: usize, budget: &m
         return Err(at("invalid_offsets", origin));
     }
     let position = index * width;
-    budget.bytes(width as u64).place(origin + position)?;
+    budget.bytes(width).place(origin + position)?;
     budget.elements(1).place(origin + position)?;
     let value = table[position..position + width]
         .iter()
@@ -276,7 +278,7 @@ fn offset_at(table: &[u8], index: usize, width: usize, origin: usize, budget: &m
         .fold(0u64, |value, byte| (value << 8) | u64::from(*byte));
     usize::try_from(value)
         .ok()
-        .filter(|value| *value <= i64::MAX as usize)
+        .filter(|value| i64::try_from(*value).is_ok())
         .ok_or_else(|| at("invalid_offsets", origin + position))
 }
 

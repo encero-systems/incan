@@ -1,18 +1,27 @@
 //! Helpers that more than one parser test module uses: lexing and parsing a source string, the exact-span fixture
 //! lookup, and the declaration-shape accessors. A helper only one module needs stays private in that module.
 
-use super::*;
+use super::{
+    ClassDecl, CompileError, Declaration, FunctionDecl, ModelDecl, NewtypeDecl, Program, Span, Spanned, TraitDecl,
+    lexer, parse,
+};
 
 pub(super) fn parse_str(source: &str) -> Result<Program, Vec<CompileError>> {
     let tokens = lexer::lex(source).map_err(|_| vec![])?;
     parse(&tokens)
 }
 
-pub(super) fn parse_str_err(source: &str, context: &str) -> Vec<CompileError> {
+/// Parses `source` and returns the errors the parser reports; the test fails with `context` when the source parses.
+pub(super) fn parse_str_err(source: &str, context: &str) -> Result<Vec<CompileError>, Vec<CompileError>> {
     match parse_str(source) {
-        Err(errs) => errs,
-        Ok(_) => panic!("{context}"),
+        Err(errs) => Ok(errs),
+        Ok(_) => Err(test_failure(context)),
     }
+}
+
+/// The failure a parser test returns when its fixture does not have the expected shape.
+pub(super) fn test_failure(message: impl Into<String>) -> Vec<CompileError> {
+    vec![CompileError::new(message.into(), Span::default())]
 }
 
 /// Return the exact span of one fixture occurrence without introducing a panic path in fallible parser tests.

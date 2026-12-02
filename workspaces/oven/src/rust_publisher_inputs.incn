@@ -1,0 +1,71 @@
+"""Bind publisher-selected Rust arguments and published native inputs to one ordinary local compile."""
+
+from std.fs import Path
+from bakery_views import read_view
+from rust_fact_out import PreparedOut
+from toolchain_types import NativeCrate
+from unit_publication import publication
+
+
+pub model PublisherArchive:
+    """A static link alias and the actual complete archive publication selected for it."""
+
+    pub alias: str
+    pub path: Path
+    pub unit: str
+    pub digest: str
+
+
+pub model PublisherRustInputs:
+    """The already selected and prepared fact inputs carried by an authenticated publisher request."""
+
+    pub cfg: list[str] = []
+    pub environment: Dict[str, str] = {}
+    pub archives: list[PublisherArchive] = []
+    pub out: Option[PreparedOut] = None
+
+
+pub def publisher_arguments(arguments: list[str], selected: PublisherRustInputs) -> Result[list[str], str]:
+    """Revalidate each exact archive before adding its native search directory and static alias."""
+    mut searches: list[str] = []
+    mut links: list[str] = []
+    mut directories: set[str] = set()
+    mut names: set[str] = set()
+    for archive in selected.archives:
+        if archive.alias in names or archive.path.name() != f"lib{archive.alias}.a":
+            return Err(f"{archive.path.0}: unexpected or repeated publisher archive alias {archive.alias}")
+        names.add(archive.alias)
+        unit, digest = publication(archive.path)?
+        if unit != archive.unit or "sha256:" + digest != archive.digest:
+            return Err(f"{archive.path.0}: selected publisher archive changed before Rust compilation")
+        parent = archive.path.parent()
+        match read_view(parent)?:
+            Some(marker) =>
+                if marker.identity != archive.unit or marker.recorded_layout() is None:
+                    return Err(f"{archive.path.0}: publisher archive names another Bakery layout")
+            None => return Err(f"{archive.path.0}: publisher archive has no retained Bakery view")
+        if parent.0 not in directories:
+            directories.add(parent.0)
+            searches.extend(["-L", "native=" + parent.0])
+        links.extend(["-l", "static=" + archive.alias])
+    # Preserve the source operand, then prefer these exact native paths to all other search paths.
+    return Ok(arguments[:1] + searches + arguments[1:] + selected.cfg + links)
+
+
+pub def publisher_paths(paths: list[str], publisher: Option[PublisherRustInputs]) -> list[str]:
+    """Retain selected archive inputs in the ordinary key, observation and Bakery reach inventory."""
+    if let Some(inputs) = publisher:
+        return paths + [archive.path.0 for archive in inputs.archives]
+    return paths
+
+
+pub def observed_publisher_externs(arguments: list[str], publisher: Option[PublisherRustInputs]) -> list[NativeCrate]:
+    """Read aliases and exact paths from the arguments the ordinary producer framed for this native result."""
+    if publisher is None:
+        return []
+    mut bindings: list[NativeCrate] = []
+    for position in range(1, len(arguments)):
+        if arguments[position - 1] == "--extern" and "=" in arguments[position]:
+            fields = arguments[position].split("=")
+            bindings.append(NativeCrate(name=fields[0], path="=".join(fields[1:])))
+    return bindings

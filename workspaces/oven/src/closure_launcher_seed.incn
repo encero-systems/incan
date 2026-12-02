@@ -1,0 +1,11 @@
+"""The seed-built launcher admits only the release's pinned source-replay bootstrap."""
+
+pub from bootstrap_dispatch import lock_project
+from bootstrap_dispatch import run_bootstrap_closure
+from closure_compile import ClosureOptions
+from closure_seed_producer import seed_producer
+
+
+pub def run_compile_closure(options: ClosureOptions) -> Result[i32, str]:
+    """Run the ordinary command grammar against the release transaction's admitted sources."""
+    return run_bootstrap_closure(options, seed_producer())

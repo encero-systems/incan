@@ -367,6 +367,7 @@ fn schedule_call<'a>(
     for argument in type_args {
         match substitute(argument, names, arguments) {
             Ok(value) => closed.push(value),
+            // The only refusal is an unresolved binder, which contributes no layout.
             Err(_) => return Ok(()),
         }
     }

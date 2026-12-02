@@ -4,6 +4,7 @@ use crate::crumb_rows::{ModelField, model_description, required_value};
 use crate::graph_crumb_fields::{KEY_TYPE, decode_graph_row, encode_graph_row, items, key_value, read_key, text};
 use crate::hex_text::hexlify;
 use crate::namespace_order::ranked_output_suffix;
+use crate::record_lengths::record_length;
 use crate::record_scope::{
     DEFAULT_READ_BYTES, MemberFact, MemberSelection, ReadFault, ReadScope, RecordKey, RecordRead, RecordRequest,
     RecordSelection,
@@ -194,7 +195,7 @@ pub fn read_method_members(scope: &ReadScope, request: &RecordRequest, encoded: 
         return RecordRead::Failed(ReadFault::DamagedRecord);
     };
     let value = members.join("\n").into_bytes();
-    if value.len() as i64 > request.byte_limit {
+    if record_length(value.len()) > request.byte_limit {
         return RecordRead::Failed(ReadFault::InvalidEvidence);
     }
     let preimage = format!(

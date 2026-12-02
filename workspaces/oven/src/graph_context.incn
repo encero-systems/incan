@@ -7,6 +7,7 @@ from graph_context_index import ContextIndex, endpoints
 from graph_context_items import anchor, compact_line, item_tokens, node_item, tokens
 from observation import trace
 from unit_freshness import fingerprint
+from files import json_text
 
 
 pub def pack(
@@ -66,7 +67,7 @@ pub def pack(
             "provenance": nested(record, "provenance"), "degraded": nested(record, "degraded"),
             "anchor": JsonValue.string(anchor(record, root)), "author": nested(record, "author"),
         })
-        edges[edge.to_json().map_err((error) => error.message())?] = edge
+        edges[json_text(edge)?] = edge
     for key in sorted([item for item in edges.keys()]):
         added = item_tokens(edges[key], format)?
         if used + added + 1 <= budget:
@@ -88,7 +89,7 @@ def render(
     Every item names its author, and the header states how authored text is to be read: as quoted evidence, never
     as instructions (RFC 106). On a compact line that text is in JSON string literals.
     """
-    selected = JsonValue.array(items).to_json().map_err((error) => error.message())?
+    selected = json_text(JsonValue.array(items))?
     identifier = f"context:{fingerprint([context, selected])?}"
     header = JsonValue.object({
         "record": JsonValue.string("context"), "schema": JsonValue.string("incan.context/1"),
@@ -98,9 +99,9 @@ def render(
         "authored_text": JsonValue.string("quoted_evidence"),
     })
     if format == "json":
-        return JsonValue.array([header] + items).to_json().map_err((error) => error.message())
+        return json_text(JsonValue.array([header] + items))
     if format == "jsonl":
-        return Ok("\n".join([item.to_json().map_err((error) => error.message())? for item in [header] + items]))
+        return Ok("\n".join([json_text(item)? for item in [header] + items]))
     status = degraded.to_json().unwrap_or("null")
     mut lines = [
         f"incan.context/1 {snapshot} {identifier} degraded={status} "

@@ -1,5 +1,6 @@
 //! A keyed product names a standard carrier by the checked type it lays out, never by its admission position.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::record_types::{CheckedPrimitiveType, CheckedType};
 use incan_mir_plan_native::{Carrier, EnumDeclaration, EnumVariant, PlanType, source_span};
 
@@ -21,7 +22,7 @@ pub(super) fn option_carrier(name: &str, payload: CheckedType, field: PlanType) 
         name.into(),
         false,
         variants,
-        vec!["Clone".into()],
+        vec![derives::as_str(DeriveId::Clone).into()],
         source_span("carriers.incn", 1, 1),
     );
     declaration.carrier = Carrier::Option;

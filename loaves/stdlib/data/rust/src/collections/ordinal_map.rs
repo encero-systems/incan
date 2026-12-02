@@ -92,7 +92,7 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
                             return Err($ordinal_map_error(
                                 OrdinalMapErrorKind::MissingKey.clone(),
                                 "OrdinalMap key is not present".to_string(),
-                                index as i64,
+                                i64::try_from(index).unwrap_or(i64::MAX),
                             ));
                         }
                     }
@@ -146,16 +146,15 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
             /// Return the ordinal-map value at a precomputed slot index.
             #[inline]
             fn __incan_ordinal_at_fast(&self, record_index: i64) -> i64 {
-                if record_index < 0 {
+                let Ok(position) = usize::try_from(record_index) else {
                     return $missing_ordinal();
-                }
-                let record_index = record_index as usize;
-                if let Some(value) = self.ordinal_values.get(record_index) {
+                };
+                if let Some(value) = self.ordinal_values.get(position) {
                     *value
                 } else {
                     self.__incan_ordinal_read_compact_int_fast(
                         self.ordinals.as_slice(),
-                        record_index as i64 * self.ordinal_width,
+                        record_index * self.ordinal_width,
                         self.ordinal_width,
                     )
                 }
@@ -164,11 +163,9 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
             /// Return the compact hash stored for a precomputed ordinal-map slot.
             #[inline]
             fn __incan_ordinal_hash_at_fast(&self, record_index: i64) -> i64 {
-                if record_index < 0 {
-                    return -1i64;
-                }
-                self.hash_values
-                    .get(record_index as usize)
+                usize::try_from(record_index)
+                    .ok()
+                    .and_then(|position| self.hash_values.get(position))
                     .copied()
                     .unwrap_or(-1i64)
             }
@@ -176,11 +173,10 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
             /// Return the compact slot metadata stored at a precomputed ordinal-map offset.
             #[inline]
             fn __incan_ordinal_slot_at_fast(&self, slot_index: i64) -> i64 {
-                if slot_index < 0 {
+                let Ok(slot_position) = usize::try_from(slot_index) else {
                     return 0i64;
-                }
-                let slot_index_usize = slot_index as usize;
-                if let Some(value) = self.slot_values.get(slot_index_usize) {
+                };
+                if let Some(value) = self.slot_values.get(slot_position) {
                     *value
                 } else {
                     self.__incan_ordinal_read_compact_int_fast(
@@ -194,11 +190,10 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
             /// Return whether the compact key bytes at an offset match the provided string key.
             #[inline]
             fn __incan_ordinal_key_bytes_equal_str(&self, record_index: i64, key_bytes: &[u8]) -> bool {
-                if record_index < 0 {
+                let Ok(position) = usize::try_from(record_index) else {
                     return false;
-                }
-                let record_index_usize = record_index as usize;
-                if let Some(stored) = self.key_byte_values.get(record_index_usize) {
+                };
+                if let Some(stored) = self.key_byte_values.get(position) {
                     return stored.as_slice() == key_bytes;
                 }
 
@@ -212,10 +207,11 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
                     (record_index + 1i64) * self.key_offset_width,
                     self.key_offset_width,
                 );
-                if start < 0 || end < start {
+                // A negative offset names no key, and an end before its start selects no bytes.
+                let (Ok(start), Ok(end)) = (usize::try_from(start), usize::try_from(end)) else {
                     return false;
-                }
-                match self.key_records.get(start as usize..end as usize) {
+                };
+                match self.key_records.get(start..end) {
                     Some(stored) => stored == key_bytes,
                     None => false,
                 }
@@ -224,11 +220,10 @@ macro_rules! __incan_ordinal_map_string_fast_impls {
             /// Read a compact little-endian integer from ordinal-map metadata.
             #[inline]
             fn __incan_ordinal_read_compact_int_fast(&self, data: &[u8], offset: i64, width: i64) -> i64 {
-                if offset < 0 {
+                let Ok(offset) = usize::try_from(offset) else {
                     return 0i64;
-                }
-                let offset = offset as usize;
-                let byte = |index: usize| data.get(offset + index).copied().unwrap_or(0) as i64;
+                };
+                let byte = |index: usize| i64::from(data.get(offset + index).copied().unwrap_or(0));
                 let mut value = byte(0);
                 if width >= 2 {
                     value += byte(1) * 256i64;

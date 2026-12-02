@@ -1,6 +1,12 @@
 //! Function body validation: locals, places, field projections, operands and control-flow edges.
 
-use super::*;
+use super::{
+    BTreeSet, BorrowedAliasInventory, CalleeKind, Constant, DeriveId, Function, Operand, OperandKind, Place, Plan,
+    PlanError, PlanType, Projection, Scalar, StatementKind, TerminatorKind, Unwind, carried_output, derives,
+    enum_declaration, external_signature_type, identifier, invalid, model, range_field_types, rvalue, scalar,
+    sized_numeric, source_parameter_type, source_return_type, span, terminator, validate_array_length,
+    validate_model_type,
+};
 
 /// Check the parameter-local convention and all nodes in one function. Exact scalar inputs borrow caller
 /// storage; return types keep their separate lifetime and representation gate. Validated future boxing frames also

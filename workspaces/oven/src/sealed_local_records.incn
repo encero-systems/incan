@@ -6,16 +6,49 @@ from pub::internal_models.crumb_rows import ModelField, model_description, requi
 from pub::internal_models.graph_crumb_fields import (
     decode_graph_field, decode_graph_row, encode_graph_row, integer as signed, items, number, text, tuple_items,
 )
-from sealed_set_types import Entry, ExternalReference, Object, Profile, Record, SetSpec, VerifiedSet
+from sealed_set_types import (
+    ENTRY_EXTERNAL_PART,
+    ENTRY_KEY_PART,
+    ENTRY_PAYLOADS_PART,
+    ENTRY_REFERENCES_PART,
+    ENTRY_REVISION_PART,
+    ENTRY_VALUE_PART,
+    EXTERNAL_KEY_PART,
+    EXTERNAL_REVISION_PART,
+    EXTERNAL_SET_ROOT_PART,
+    EXTERNAL_VALUE_PART,
+    PROFILE_CODEC_PART,
+    PROFILE_IDENTITY_PART,
+    PROFILE_SCHEMA_PART,
+    Entry,
+    ExternalReference,
+    Object,
+    Profile,
+    Record,
+    SetSpec,
+    VerifiedSet,
+)
 
 const ENVELOPE: bytes = b"sealen\x00"
 const RECEIPT: bytes = b"sealrc\x00"
 const STRINGS: str = "list<string>"
 const PROFILE: str = "tuple<string,string,string>"
 const MEMBER: str = "tuple<string,string,string,list<string>,list<string>,list<tuple<string,string,string,string>>>"
+# Where each field of a decoded receipt row sits: Crumb orders a record's fields by identity.
+const RECEIPT_DEPENDENCIES_FIELD: int = 0
+const RECEIPT_ENTRIES_FIELD: int = 1
+const RECEIPT_INDEX_FIELD: int = 2
+const RECEIPT_NAMESPACES_FIELD: int = 3
+const RECEIPT_OBJECTS_FIELD: int = 4
+const RECEIPT_ORIGIN_FIELD: int = 5
+const RECEIPT_PRODUCER_FIELD: int = 6
+const RECEIPT_PROFILE_FIELD: int = 7
+const RECEIPT_RECEIPT_FIELD: int = 8
+const RECEIPT_ROOT_FIELD: int = 9
 
 
 def envelope_description() -> Description:
+    """Describe one admitted revision and the objects and references it retains."""
     return model_description(ENVELOPE, "incan.sealed.revision/1", [
         ModelField(identity=b"extern", name="external_revisions", storage="list<tuple<string,string,string>>"),
         ModelField(identity=b"key___", name="record_key", storage="string"),
@@ -28,6 +61,7 @@ def envelope_description() -> Description:
 
 
 def receipt_description() -> Description:
+    """Describe the verified membership and transport identifiers retained for a sealed set."""
     return model_description(RECEIPT, "incan.sealed.receipt/1", [
         ModelField(identity=b"deps__", name="set_dependencies", storage=STRINGS),
         ModelField(identity=b"entrie", name="entries", storage=f"list<{MEMBER}>"),
@@ -43,10 +77,12 @@ def receipt_description() -> Description:
 
 
 def strings(values: list[str]) -> Value:
+    """Encode an ordered receipt or envelope field as a list of Crumb text values."""
     return Value.List([Value.Text(item) for item in values])
 
 
 def read_strings(value: Value) -> Result[list[str], str]:
+    """Restore the ordered field and reject entries that are not text."""
     mut found: list[str] = []
     for item in items(value)?:
         found.append(text(item)?)
@@ -54,6 +90,7 @@ def read_strings(value: Value) -> Result[list[str], str]:
 
 
 def profile_value(profile: Profile) -> Value:
+    """Store the profile identity, schema, and codec in reader order."""
     return Value.Tuple([Value.Text(profile.identity), Value.Text(profile.schema), Value.Text(profile.codec)])
 
 
@@ -79,6 +116,7 @@ pub def local_envelope_objects(data: bytes) -> Result[list[str], str]:
 
 
 def member(item: Entry) -> Value:
+    """Encode one receipt member with its payloads, references, and external supplying sets."""
     mut references: list[Value] = []
     for reference in item.record.external:
         references.append(Value.Tuple([Value.Text(reference.set_root), Value.Text(reference.key), Value.Text(reference.revision), Value.Text(reference.value)]))
@@ -103,26 +141,40 @@ pub def local_receipt(root: str, supplied: VerifiedSet) -> Result[bytes, str]:
 pub def read_local_receipt(root: str, data: bytes) -> Result[VerifiedSet, str]:
     """Reconstruct the exact admitted facts used to authenticate the portable set root."""
     f = decode_graph_row(data, RECEIPT, receipt_description(), 10)?
-    if text(f[9].value)? != root:
+    if text(f[RECEIPT_ROOT_FIELD].value)? != root:
         return Err("sealed receipt names another transport root")
     mut entries: list[Entry] = []
-    for item in items(f[1].value)?:
+    for item in items(f[RECEIPT_ENTRIES_FIELD].value)?:
         values = tuple_items(item, 6)?
         mut external: list[ExternalReference] = []
-        for reference in items(values[5])?:
+        for reference in items(values[ENTRY_EXTERNAL_PART])?:
             parts = tuple_items(reference, 4)?
-            external.append(ExternalReference(set_root=text(parts[0])?, key=text(parts[1])?, revision=text(parts[2])?, value=text(parts[3])?))
-        entries.append(Entry(record=Record(key=text(values[0])?, revision=text(values[1])?, payloads=read_strings(values[3])?,
-            references=read_strings(values[4])?, external=external), value=text(values[2])?))
+            external.append(ExternalReference(
+                set_root=text(parts[EXTERNAL_SET_ROOT_PART])?, key=text(parts[EXTERNAL_KEY_PART])?,
+                revision=text(parts[EXTERNAL_REVISION_PART])?, value=text(parts[EXTERNAL_VALUE_PART])?,
+            ))
+        record = Record(
+            key=text(values[ENTRY_KEY_PART])?, revision=text(values[ENTRY_REVISION_PART])?,
+            payloads=read_strings(values[ENTRY_PAYLOADS_PART])?,
+            references=read_strings(values[ENTRY_REFERENCES_PART])?,
+            external=external,
+        )
+        entries.append(Entry(record=record, value=text(values[ENTRY_VALUE_PART])?))
     mut objects: list[Object] = []
-    for object_value in items(f[4].value)?:
+    for object_value in items(f[RECEIPT_OBJECTS_FIELD].value)?:
         parts = tuple_items(object_value, 2)?
         length = number(parts[1])?
         if length < 0:
             return Err("negative sealed object length")
         objects.append(Object(digest=text(parts[0])?, length=length))
-    contract = tuple_items(f[7].value, 3)?
-    spec = SetSpec(profile=Profile(identity=text(contract[0])?, schema=text(contract[1])?, codec=text(contract[2])?),
-        origin=text(f[5].value)?, producer=text(f[6].value)?, receipt=text(f[8].value)?,
-        namespaces=read_strings(f[3].value)?, dependencies=read_strings(f[0].value)?, records=[item.record for item in entries])
-    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=text(f[2].value)?, document=b""))
+    contract = tuple_items(f[RECEIPT_PROFILE_FIELD].value, 3)?
+    profile = Profile(
+        identity=text(contract[PROFILE_IDENTITY_PART])?, schema=text(contract[PROFILE_SCHEMA_PART])?,
+        codec=text(contract[PROFILE_CODEC_PART])?,
+    )
+    spec = SetSpec(profile=profile, origin=text(f[RECEIPT_ORIGIN_FIELD].value)?,
+        producer=text(f[RECEIPT_PRODUCER_FIELD].value)?, receipt=text(f[RECEIPT_RECEIPT_FIELD].value)?,
+        namespaces=read_strings(f[RECEIPT_NAMESPACES_FIELD].value)?,
+        dependencies=read_strings(f[RECEIPT_DEPENDENCIES_FIELD].value)?, records=[item.record for item in entries])
+    index = text(f[RECEIPT_INDEX_FIELD].value)?
+    return Ok(VerifiedSet(spec=spec, entries=entries, objects=objects, index=index, document=b""))

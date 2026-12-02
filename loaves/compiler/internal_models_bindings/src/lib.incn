@@ -27,6 +27,7 @@ from std.primitives.crumb.encoding_index import read_index, selected
 pub from std.primitives.crumb.errors import CrumbError
 pub from std.fs import Path
 pub from std.json import JsonValue
+from pub::incan_platform.error_text import io_result
 
 
 pub def create_budget(octets: int, elements: int, depth: int) -> Result[Budget, CrumbError]:
@@ -152,10 +153,12 @@ pub def single_row_reference_prefix(prefix: bytes, selector: bytes) -> bool:
     """Identify a complete first reference selector in a bounded row prefix without admitting its body."""
     match referenced_prefix(prefix, selector):
         Ok(declared) => return declared
+        # A prefix that does not decode is not the note: the answer only tells the note apart and never admits a row.
         Err(_) => return false
 
 
 def referenced_prefix(prefix: bytes, selector: bytes) -> Result[bool, BinaryError]:
+    """Decide whether `prefix` opens a row envelope whose only description references `selector`; a short read fails."""
     owner = MappedFile.owned(prefix).map_err((_) => failure(BinaryFailure.Truncated, 0))?
     view = match complete_view(owner):
         Some(value) => value
@@ -192,17 +195,17 @@ pub def path_is_file(path: Path) -> bool:
 
 pub def path_read(path: Path) -> Result[bytes, str]:
     """Read a whole file with the standard error text."""
-    return path.read_bytes().map_err((error) => error.message())
+    return io_result(path.read_bytes())
 
 
 pub def path_write(path: Path, data: bytes) -> Result[None, str]:
     """Replace a file's bytes with the standard error text."""
-    return path.write_bytes(data).map_err((error) => error.message())
+    return io_result(path.write_bytes(data))
 
 
 pub def path_unlink(path: Path) -> Result[None, str]:
     """Remove a file with the standard error text."""
-    return path.unlink().map_err((error) => error.message())
+    return io_result(path.unlink())
 
 
 pub def path_suffixed(path: Path, suffix: str) -> Path:

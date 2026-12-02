@@ -1,6 +1,7 @@
 //! Narrow queries over checked types and literals that lowering maps to Body IR primitives.
 
-use super::*;
+use super::{CollectionTypeId, ConstructorId, IncanPrimitiveType, IncanType, ast, bir, constructors};
+use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 /// Return the checked payload types of an intrinsic `Result[ok, error]` carrier.
 ///
@@ -250,7 +251,7 @@ pub(super) fn lower_checked_literal(lit: &ast::Literal, ty: &IncanType) -> bir::
         return bir::Constant::FrozenStr(value.clone());
     }
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Float)) = (lit, ty) {
-        return bir::Constant::Float((value.magnitude as f64).to_string());
+        return bir::Constant::Float(nearest_f64(value.magnitude).to_string());
     }
     let typed = match (lit, ty) {
         (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Numeric(kind))) => {
@@ -264,7 +265,7 @@ pub(super) fn lower_checked_literal(lit: &ast::Literal, ty: &IncanType) -> bir::
                 }),
                 NumericFamily::BinaryFloat => match kind {
                     NumericTypeId::F32 => {
-                        let value = value.magnitude as f32;
+                        let value = nearest_f32(value.magnitude);
                         value
                             .is_finite()
                             .then_some(bir::TypedNumericConstant::F32 { bits: value.to_bits() })
@@ -310,7 +311,7 @@ pub(super) fn lower_checked_negative_literal(lit: &ast::Literal, ty: &IncanType)
     use incan_lang::lang::types::numerics::{NumericFamily, NumericTypeId, info_for};
 
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Float)) = (lit, ty) {
-        return Some(bir::Constant::Float((-(value.magnitude as f64)).to_string()));
+        return Some(bir::Constant::Float((-nearest_f64(value.magnitude)).to_string()));
     }
     // Admit the signed literal before narrowing: the minimum has no representable positive `int` intermediate.
     if let (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Int)) = (lit, ty)
@@ -329,7 +330,7 @@ pub(super) fn lower_checked_negative_literal(lit: &ast::Literal, ty: &IncanType)
             }
         }
         (ast::Literal::Int(value), IncanType::Primitive(IncanPrimitiveType::Numeric(NumericTypeId::F32))) => {
-            let value = -(value.magnitude as f32);
+            let value = -nearest_f32(value.magnitude);
             value
                 .is_finite()
                 .then_some(bir::TypedNumericConstant::F32 { bits: value.to_bits() })?

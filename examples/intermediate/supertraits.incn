@@ -8,28 +8,38 @@ This example demonstrates:
 """
 
 trait Carton[T]:
+    """Require adopters to report the number of contained values."""
+
     def size(self) -> int: ...
 
 
 trait OrderedCarton[T] with Carton[T]:
+    """Add a text label to the inherited size requirement."""
+
     def label(self) -> str: ...
 
 
 model BoxedValue[T] with OrderedCarton:
+    """Store a list whose element count supplies both size and label."""
+
     values: list[T]
 
     def size(self) -> int:
+        """Count the values stored in this carton."""
         return len(self.values)
 
     def label(self) -> str:
+        """Label the carton with its current size."""
         return f"count={self.size()}"
 
 
 def take_size(items: Carton[int]) -> int:
+    """Read the size through the base carton trait."""
     return items.size()
 
 
 def take_label(items: OrderedCarton[int]) -> str:
+    """Use the label added by the ordered carton trait."""
     return items.label()
 
 
@@ -39,6 +49,7 @@ def as_carton(items: OrderedCarton[int]) -> Carton[int]:
 
 
 def main() -> None:
+    """Pass the same carton through both trait interfaces and compare their results."""
     values = BoxedValue(values=[10, 20, 30])
     println(f"size={take_size(values)}")
     println(f"label={take_label(values)}")

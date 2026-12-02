@@ -26,11 +26,14 @@ from compiler_source_projection import positioned_source_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_graph_records import (
-    EditCutoff, OutputSlots, family_outputs, matching_plan_evaluation, prepare_evaluation, retire_output,
+    EditCutoff, OutputSlots, decode_record_key, family_outputs, matching_plan_evaluation, prepare_evaluation,
+    retire_output,
 )
 from compiler_plan_values import AdmittedPlanModule, LOWERING_PROFILE, admitted_plan, canonical_digest
 from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
 from jec import begin as begin_work, record as record_work
+from error_text import encoding_result
+from pub::incan_platform.error_text import io_result
 
 pub model StagedPlan:
     """One plan function a request staged: where its module's record is kept, and what the record says of it."""
@@ -74,6 +77,7 @@ def ordered_plans(plans: list[StagedPlan]) -> Result[list[StagedPlan], str]:
 
 
 def module_value(plans: list[StagedPlan]) -> Result[bytes, str]:
+    """Encode the plan-module record of non-empty, already ordered `plans`, named by the first plan's module."""
     functions = [plan.function for plan in plans]
     return encode_plan_module(PlanModuleValue(module=plans[0].module, functions=functions)).map_err(
         (error) => f"plan-module record refused: {error:?}",
@@ -98,17 +102,7 @@ pub def retire_unfolded(
 
     slots = OutputSlots(origin=origin, identity_profile=IDENTITY_PROFILE, included=Some(rechecked), excluded=folded)
     for output in family_outputs(prior, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(slots))?:
-        fields = output.split("\t")
-        if len(fields) != 6:
-            return Err("plan-module output index returned a malformed record key")
-        key = RecordKey(
-            family=fields[0],
-            identity_profile=fields[1],
-            origin=fields[2],
-            identity=fields[3],
-            facet=fields[4],
-            context=fields[5],
-        )
+        key = decode_record_key(output).map_err((_) => "plan-module output index returned a malformed record key")?
         retire_output(prepared, LOWERING_PROFILE, key)?
     return Ok(None)
 
@@ -149,6 +143,14 @@ def read_admission_notes(
     authority: Option[str],
     whole_only: bool = false,
 ) -> Result[PlanModuleAdmissions, str]:
+    """
+    Collect the scalar and compact module admission notes in `report`, keyed by module.
+
+    `whole_only` skips partial notes, and a missing directory has none. With `authority`, the dispatched selection
+    must be present, every note must be an ordinary file, and a compact whole-module note must match that selection,
+    its filename and its selected module's current graph page. Every note must agree with its filename, and a module
+    may have only one.
+    """
     mut modules = PlanModuleAdmissions()
     mut positions: Dict[str, int] = {}
     mut snapshot = ""
@@ -178,7 +180,7 @@ def read_admission_notes(
                 if authority is not None:
                     return Err("module admission is not an ordinary staged file")
                 continue
-            octets = unhexlify(name[:len(name) - len(suffix)]).map_err((error) => error.message())?
+            octets = encoding_result(unhexlify(name[:len(name) - len(suffix)]))?
             module = octets.decode().map_err((_) => "plan module note has a malformed name")?
             if let Some(digest) = authority:
                 if let Some(whole) = positioned_admission_at(entry)?:
@@ -209,10 +211,10 @@ def positioned_admission_at(entry: Path) -> Result[Option[WholeModuleAdmission],
     """Read only the prefix for an ordinary note and bound the actual compact bytes before decoding."""
     if entry.is_symlink():
         return Err("module admission is not an ordinary staged file")
-    file = entry.open("rb").map_err((error) => error.message())?
-    length = file.seek(0, 2).map_err((error) => error.message())?
-    _ = file.seek(0, 0).map_err((error) => error.message())?
-    prefix = file.read_exact(min([length, 32])).map_err((error) => error.message())?
+    file = io_result(entry.open("rb"))?
+    length = io_result(file.seek(0, 2))?
+    _ = io_result(file.seek(0, 0))?
+    prefix = io_result(file.read_exact(min([length, 32])))?
     if not single_row_reference_prefix(prefix, WHOLE_ADMISSION_SELECTOR.to_vec()):
         return Ok(None)
     if length > int(MAX_PLAN_MODULE_SELECTION_BYTES):
@@ -220,9 +222,9 @@ def positioned_admission_at(entry: Path) -> Result[Option[WholeModuleAdmission],
     companion = entry.parent().joinpath(entry.name() + ".placement")
     if companion.exists() or companion.is_symlink():
         return Err("whole-module admission has a stale placement companion")
-    _ = file.seek(0, 0).map_err((error) => error.message())?
-    encoded = file.read_exact(length).map_err((error) => error.message())?
-    if encoded[:len(prefix)] != prefix or file.seek(0, 2).map_err((error) => error.message())? != length:
+    _ = io_result(file.seek(0, 0))?
+    encoded = io_result(file.read_exact(length))?
+    if encoded[:len(prefix)] != prefix or io_result(file.seek(0, 2))? != length:
         return Err("whole-module admission changed while reading its selected bytes")
     return Ok(Some(decode_whole_module_admission(encoded)?))
 

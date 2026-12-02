@@ -5,12 +5,23 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
-from files import read, write
+from std.json import JsonValue
+from files import parse_json, read, write
 from observation import file_digest
 from engine_protocol_fixtures import json_text_is, stop_engine
-from lowering_record_fixtures import command_proof, proof_count
+from lowering_record_fixtures import FINGERPRINT_NAME_COLUMN, FINGERPRINT_VALUE_COLUMN, command_proof, proof_count
 from scratch import scratch_directory
+from error_text import json_result
+from json_fields import required_flag, required_text, string_value
+from pub::incan_platform.error_text import io_result
+
+# Where each column sits in a native plan report's `mono-item` line, as the driver writes it: the item's category, its
+# codegen unit count and units, its definition and its symbol.
+const ITEM_CATEGORY_COLUMN: int = 2
+const ITEM_UNIT_COUNT_COLUMN: int = 4
+const ITEM_UNITS_COLUMN: int = 5
+const ITEM_DEFINITION_COLUMN: int = 6
+const ITEM_SYMBOL_COLUMN: int = 7
 
 
 model CallableObject:
@@ -35,7 +46,7 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
     if OS != "macos":
         return Ok(None)
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     outcome = exercise_development_link(root, binary)
     if root.joinpath("bakery/CURRENT").is_file():
@@ -46,7 +57,7 @@ pub def test_development_link_does_not_rehash_an_unchanged_regular_object() -> R
 def exercise_development_link(root: Path, binary: str) -> Result[None, str]:
     """Reuse one compiler and require a selected object independently of its hash observation."""
     trace = root.joinpath("trace")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    io_result(trace.mkdir(true, true))?
     seed = link_edit(root, binary, "hello", [])?
     signature = verify_main_signature(root, trace)
     seen = trace_names(trace)?
@@ -113,16 +124,19 @@ def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
     mut selected: list[str] = []
     for line in report.split("\n"):
         fields = line.split("\t")
-        if len(fields) == 4 and fields[0] != "" and fields[1] == "main" and len(fields[2]) == 64:
+        if (
+            len(fields) == 4 and fields[0] != "" and fields[FINGERPRINT_NAME_COLUMN] == "main"
+            and len(fields[FINGERPRINT_VALUE_COLUMN]) == 64
+        ):
             selected.append(line)
     if len(selected) != 1:
         return Err("seed did not issue one selected native main")
     input = selected[0]
     fields = input.split("\t")
-    fingerprint = fields[2]
+    fingerprint = fields[FINGERPRINT_VALUE_COLUMN]
     source = root.joinpath("main.incn").0
     mut counts: list[int] = []
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if entry.is_file() and entry.name().startswith("engine-compiler-"):
             if let Some(count) = main_signature_count(read(entry)?, source, input, fingerprint)?:
                 counts.append(count)
@@ -144,10 +158,10 @@ def main_signature_count(lines: str, source: str, input: str, fingerprint: str) 
     for line in lines.split("\n"):
         if line == "":
             continue
-        row = parse(line).map_err((error) => error.message())?
+        row = parse_json(line)?
         if json_text_is(row, "kind", "begin"):
             if json_text_is(row, "function", "incan_rustc_driver::compile_unit"):
-                fields = row.require("fields").map_err((error) => error.message())?
+                fields = json_result(row.require("fields"))?
                 if json_text_is(fields, "input", source):
                     if compile != "" or completed:
                         return Err("seed compiler observed main twice")
@@ -172,11 +186,11 @@ def main_signature_count(lines: str, source: str, input: str, fingerprint: str) 
             continue
         key = signature_text(row, "key")?
         if key.startswith("native-time: "):
-            timing = parse(key[len("native-time: "):]).map_err((error) => error.message())?
+            timing = parse_json(key[len("native-time: "):])?
             if json_text_is(timing, "boundary", "rustc_analysis"):
                 analysis += 1
         if key.startswith("native-fn-sig: "):
-            value = parse(key[len("native-fn-sig: "):]).map_err((error) => error.message())?
+            value = parse_json(key[len("native-fn-sig: "):])?
             if (
                 analysis != 0
                 or not json_text_is(value, "source", source)
@@ -186,7 +200,7 @@ def main_signature_count(lines: str, source: str, input: str, fingerprint: str) 
             ):
                 return Err("native signature completion did not match its selected declaration and analysis")
             for field in ["selected", "closed", "typed_equal"]:
-                if not value.require(field).and_then((item) => item.expect_bool()).map_err((error) => error.message())?:
+                if not required_flag(value, field)?:
                     return Err(f"native main signature did not prove {field}")
             count += 1
     if compile != "" or native != "":
@@ -198,7 +212,7 @@ def main_signature_count(lines: str, source: str, input: str, fingerprint: str) 
 
 def signature_text(row: JsonValue, field: str) -> Result[str, str]:
     """Read a required string from the existing trace format."""
-    return row.require(field).and_then((value) => value.expect_str()).map_err((error) => error.message())
+    return required_text(row, field)
 
 
 def select_callable(native: str, debug_map: str, source: Path, bakery: Path, name: str) -> Result[CallableObject, str]:
@@ -210,8 +224,13 @@ def select_callable(native: str, debug_map: str, source: Path, bakery: Path, nam
             found_source = True
         if line.startswith("mono-item\t"):
             fields = line.split("\t")
-            if len(fields) == 8 and fields[2] == "function" and fields[4] == "1" and fields[6].startswith("__incan_unit_") and fields[6].endswith(f"::{name}"):
-                selected.append(CallableObject(group=fields[5], symbol=fields[7]))
+            if (
+                len(fields) == 8 and fields[ITEM_CATEGORY_COLUMN] == "function"
+                and fields[ITEM_UNIT_COUNT_COLUMN] == "1"
+                and fields[ITEM_DEFINITION_COLUMN].startswith("__incan_unit_")
+                and fields[ITEM_DEFINITION_COLUMN].endswith(f"::{name}")
+            ):
+                selected.append(CallableObject(group=fields[ITEM_UNITS_COLUMN], symbol=fields[ITEM_SYMBOL_COLUMN]))
     if not found_source or len(selected) != 1:
         return Err(f"{name} does not name one authored native callable in the ordinary Plan")
     mut result = selected[0]
@@ -238,14 +257,14 @@ def select_callable(native: str, debug_map: str, source: Path, bakery: Path, nam
 
 def trace_names(trace: Path) -> Result[list[str], str]:
     """Names present before the edit, including the original completed linker process."""
-    entries = trace.iterdir().map_err((error) => error.message())?
+    entries = io_result(trace.iterdir())?
     return Ok([entry.name() for entry in entries if entry.is_file()])
 
 
 def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableObject, greeting: CallableObject) -> Result[EditLink, str]:
     """Count only regular staged source hashes issued by the new program linker."""
     mut found: list[EditLink] = []
-    for entry in trace.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(trace.iterdir())?:
         if not entry.is_file() or entry.name() in seen or not entry.name().startswith("engine-compiler-"):
             continue
         mut ran = false
@@ -254,15 +273,15 @@ def issued_hash_counts(root: Path, trace: Path, seen: list[str], main: CallableO
         for line in read(entry)?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if not json_text_is(row, "kind", "begin"):
                 continue
             if json_text_is(row, "function", "incan_rustc_driver::run_linker"):
                 ran = True
             if not json_text_is(row, "function", "incan_rustc_driver::link_input_digest"):
                 continue
-            fields = row.require("fields").map_err((error) => error.message())?.expect_object().map_err((error) => error.message())?
-            path = Path(fields["input"].expect_str().map_err((error) => error.message())?)
+            fields = json_result(json_result(row.require("fields"))?.expect_object())?
+            path = Path(string_value(fields["input"])?)
             if not path.0.startswith(root.joinpath("target/incan/units").0 + "/") or not path.parent().name().endswith(".rustc-output") or not path.name().endswith(".rcgu.o"):
                 continue
             if path.name().startswith(f"main.{main.group}."):

@@ -15,6 +15,7 @@ use crate::frame::{Builder, drop_owned, exhaust_loop, read_place, temporary, ter
 use crate::function_frames::frame_parameters;
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::{plan_index, table_position};
 use crate::tuples::{generic_tuple_type, tuple_type, type_name};
 use crate::unions::collect_unions;
 
@@ -37,7 +38,7 @@ pub fn generator_type(ty: &IncanType) -> Option<Result<PlanType, String>> {
     }
     match generator_item(&args[0]) {
         Ok((leaf, depth)) => Some(Ok(PlanType::Generator(leaf, depth))),
-        Err(_) => Some(Err(format!("unsupported Body IR type {}", type_name(ty)))),
+        Err(cause) => Some(Err(format!("unsupported Body IR type {}: {cause}", type_name(ty)))),
     }
 }
 
@@ -92,7 +93,7 @@ pub fn generator_element(leaf: &ListLeaf, depth: i64) -> PlanType {
 pub fn producer_frame(function: &mut Function, handle: i64, leaf: &ListLeaf, depth: i64) {
     // Body IR's local mapping remains unchanged during lowering. Only the completed plan is permuted, so the implicit
     // runtime argument never impersonates a checked source local or changes evaluation order.
-    let handle_slot = handle as usize;
+    let handle_slot = table_position(handle);
     if handle_slot >= 1 {
         function.locals[1..=handle_slot].rotate_right(1);
     } else {
@@ -289,7 +290,7 @@ pub fn generator_constructor(
             ty: parameter_declaration.ty.clone(),
             span: parameter_declaration.span.clone(),
         });
-        let parameter = plan_place(index as i64 + 1, span);
+        let parameter = plan_place(plan_index(index) + 1, span);
         captures.push(read_place(parameter.clone(), true, span));
         // Legacy validates exact f32 ingress before constructing the deferred producer.
         if parameter_declaration.ty == PlanType::F32 {
@@ -297,7 +298,7 @@ pub fn generator_constructor(
                 kind: CalleeKind::External("incan_std_primitives::num::require_finite_f32".into()),
                 span: span.clone(),
             };
-            let next = blocks.len() as i64 + 1;
+            let next = plan_index(blocks.len()) + 1;
             blocks.push(plan_block(
                 Vec::new(),
                 TerminatorKind::Call(
@@ -311,7 +312,7 @@ pub fn generator_constructor(
             ));
         }
     }
-    let next = blocks.len() as i64 + 1;
+    let next = plan_index(blocks.len()) + 1;
     blocks.push(plan_block(
         Vec::new(),
         TerminatorKind::Call(call, captures, output, next, Unwind::Continue),
@@ -327,7 +328,7 @@ pub fn generator_yield(builder: &mut Builder, value: Operand, span: &SourceSpan)
         return Err("unsupported Body IR Yield outside generator producer".into());
     }
     let handle = plan_place(builder.generator_handle, span);
-    let PlanType::GeneratorYield(leaf, depth) = builder.locals[handle.local as usize].ty.clone() else {
+    let PlanType::GeneratorYield(leaf, depth) = builder.locals[table_position(handle.local)].ty.clone() else {
         return Err("invalid native generator yield handle".into());
     };
     if value_type(builder, &value)? != generator_element(&leaf, depth) {
@@ -353,7 +354,7 @@ pub fn generator_collect(
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let ty = builder.locals[receiver.local as usize].ty.clone();
+    let ty = builder.locals[table_position(receiver.local)].ty.clone();
     let Some((leaf, depth)) = generator_shape(&ty) else {
         return Err("unsupported Body IR generator collect receiver".into());
     };
@@ -372,7 +373,7 @@ pub fn generator_collect(
 
 /// Borrow the live generator or reborrow an existing iterator alias without copying its mutable reference.
 pub fn generator_reference(builder: &mut Builder, receiver: Place, span: &SourceSpan) -> Result<Operand, String> {
-    let ty = builder.locals[receiver.local as usize].ty.clone();
+    let ty = builder.locals[table_position(receiver.local)].ty.clone();
     let Some((leaf, depth)) = generator_shape(&ty) else {
         return Err("unsupported Body IR generator borrow receiver".into());
     };
@@ -419,7 +420,7 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     if builder.loops.is_empty() {
         return Err("invalid Body IR generator poll outside loop".into());
     }
-    let Some((leaf, depth)) = generator_shape(&builder.locals[receiver.local as usize].ty) else {
+    let Some((leaf, depth)) = generator_shape(&builder.locals[table_position(receiver.local)].ty) else {
         return Err("unsupported Body IR generator poll receiver".into());
     };
     let element = generator_element(&leaf, depth);
@@ -491,4 +492,28 @@ pub fn generator_next(builder: &mut Builder, receiver: Place, output: &Place, sp
     }
     drop_owned(builder, storage.local, span);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use incan_semantics_core::IncanType;
+
+    /// A generator whose item has no list layout is refused with the item's own refusal, which names the leaf.
+    #[test]
+    fn a_generator_of_an_unsupported_item_names_the_item_s_refusal() -> Result<(), String> {
+        let ty = IncanType::Generic {
+            base: "Generator".into(),
+            args: vec![IncanType::Named("Point".into())],
+        };
+        let refusal = match super::generator_type(&ty) {
+            Some(Err(refusal)) => refusal,
+            other => return Err(format!("an unsupported generator item was admitted: {other:?}")),
+        };
+        assert!(
+            refusal.starts_with("unsupported Body IR type ")
+                && refusal.contains(": unsupported Body IR collection leaf"),
+            "{refusal}"
+        );
+        Ok(())
+    }
 }

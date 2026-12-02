@@ -1,6 +1,10 @@
 //! Model, class, capability, trait, enum, alias, partial, type alias and newtype formatting.
 
-use super::*;
+use super::{
+    AliasDecl, AssociatedTypeDecl, CapabilityDecl, ClassDecl, EnumDecl, EnumVariantAliasDecl, Formatter,
+    InteropAdapterKind, InteropDirection, ModelDecl, NewtypeDecl, PartialDecl, TraitDecl, TypeAliasDecl,
+    ValueEnumLiteral, ValueEnumType, VariantDecl, escape_value_enum_string,
+};
 
 impl Formatter {
     // ---- Models, classes, traits ----

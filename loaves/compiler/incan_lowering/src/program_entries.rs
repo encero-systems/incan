@@ -27,6 +27,7 @@ use crate::generators::append_generator_constructor;
 use crate::instance_products::{encode_requests, restore_requests};
 use crate::lowering::Inventories;
 use crate::nominal_records::{product_nominal_table, retain_named_scalar, sync_carriers};
+use crate::plan_indices::table_position;
 use crate::plan_modules::{AdmittedProduct, ModulePage, PlanAdmissions, admitted_page, report_admitted};
 use crate::plan_product_inputs::{ProductInputs, linked_crates, ordinary_product_inputs, producer_generation};
 use crate::producer_trace::{enter_producer, finish_producer};
@@ -983,10 +984,9 @@ fn test_return_type(ty: &PlanType, enums: &[EnumDeclaration]) -> bool {
     let PlanType::Enum(owner, _) = ty else {
         return false;
     };
-    if *owner < 0 || *owner as usize >= enums.len() {
+    let Some(declaration) = enums.get(table_position(*owner)) else {
         return false;
-    }
-    let declaration = &enums[*owner as usize];
+    };
     if declaration.carrier != Carrier::Result || declaration.variants.len() != 2 {
         return false;
     }

@@ -4,7 +4,7 @@ from rust::std::io import Write, stderr, stdin, stdout
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.environ import get_optional, get_or
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
@@ -49,6 +49,9 @@ from engine_overlay import (
 )
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.path_components import names_no_entry
+from files import json_text, parse_json
+from pub::incan_platform.error_text import io_result, store_result
 
 # The schema of the document an overlay request answers with.
 const OVERLAY_DIAGNOSTICS_SCHEMA: str = "incan.overlay-diagnostics/1"
@@ -156,7 +159,7 @@ def answer_overlay(
             relative = path[len(prefix):]
             mut editable = path.endswith(".incn")
             for part in relative.split("/"):
-                if part in ["", ".", ".."]:
+                if names_no_entry(part):
                     return Err(f"an editor buffer needs a canonical source path: {path}")
                 if part.startswith(".") or part == "target":
                     editable = false
@@ -166,7 +169,7 @@ def answer_overlay(
             mut ancestor = Path(path)
             while not ancestor.exists() and not ancestor.is_symlink():
                 ancestor = ancestor.parent()
-            canonical = ancestor.resolve().map_err((error) => error.message())?
+            canonical = io_result(ancestor.resolve())?
             if canonical.0 != ancestor.0:
                 return Err(f"an editor buffer needs a canonical source path: {path}")
             siblings[relative] = request.open_buffers[path]
@@ -174,7 +177,7 @@ def answer_overlay(
     overlay = store.parent().joinpath("editor").joinpath(editor)
     _ = mirror_into(mirror, program, overlay, document, text, siblings)?
     # 2. The editor view starts from the records every build reads, and nothing it publishes reaches them.
-    if snapshot(store, editor).map_err((error) => error.message())?.index == "":
+    if store_result(snapshot(store, editor))?.index == "":
         fork_project_view(store, HOME_VIEW, editor)?
     # 3. A keystroke's check runs no lowering, planning or native compile. A save builds the overlay instead, so the
     # project's next build of the same bytes finds its unit.
@@ -199,7 +202,7 @@ def answer_overlay(
     ), "editor_view": JsonValue.string(editor), "diagnostics": JsonValue.array(entries)}
     if request.report:
         fields["work"] = checked.work
-    return JsonValue.object(fields).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(fields))
 
 
 def hover_answer(
@@ -213,7 +216,7 @@ def hover_answer(
 ) -> Result[str, str]:
     """Answer a hover from the editor view's records, or from the home view's before the editor view's first request."""
     mut view = editor
-    if snapshot(store, editor).map_err((error) => error.message())?.index == "":
+    if store_result(snapshot(store, editor))?.index == "":
         view = str(HOME_VIEW)
     mut hover = JsonValue.null()
     if let Some(signature) = overlay_hover(
@@ -231,7 +234,7 @@ def hover_answer(
     answer = {"schema": JsonValue.string(OVERLAY_HOVER_SCHEMA), "version": JsonValue.int(request.version), "editor_view": JsonValue.string(
         editor,
     ), "hover": hover}
-    return JsonValue.object(answer).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(answer))
 
 
 def built_overlay(editor: str, target: Path, request: OverlayRequest) -> Result[str, str]:
@@ -247,7 +250,7 @@ def built_overlay(editor: str, target: Path, request: OverlayRequest) -> Result[
     answer = {"schema": JsonValue.string(OVERLAY_DIAGNOSTICS_SCHEMA), "version": JsonValue.int(request.version), "ok": JsonValue.bool(
         code == 0,
     ), "editor_view": JsonValue.string(editor), "built": JsonValue.bool(true), "diagnostics": JsonValue.array(none)}
-    return JsonValue.object(answer).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(answer))
 
 
 def submit_check(
@@ -283,7 +286,7 @@ def submit_check(
     complete, _ = completed?
     mut work = JsonValue.null()
     if complete.observation_handle != "":
-        work = parse(report(store, complete.observation_handle)?).map_err((error) => error.message())?
+        work = parse_json(report(store, complete.observation_handle)?)?
     return Ok(
         CheckAnswer(passed=complete.status == CompletionStatus.Success, report=report_text, errors=errors, work=work),
     )
@@ -305,7 +308,7 @@ def failed_answer(version: int, reason: str) -> Result[str, str]:
             reason,
         )},
     )
-    return answer.to_json().map_err((error) => error.message())
+    return json_text(answer)
 
 
 def diagnostic_json(found: OverlayDiagnostic) -> JsonValue:
@@ -413,7 +416,7 @@ def execute_in(
     store.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
     compiler = installed_compiler()?
     mut admission = preflight.take_reader(store)
-    selected = admission.open(view).map_err((error) => error.message())?
+    selected = store_result(admission.open(view))?
     if selected.index == "":
         # A program's first build in a home starts its project view as a copy-on-write fork of the home's view.
         if let Some(found) = bound:
@@ -503,7 +506,7 @@ def fork_project_view(store: Path, home_view: str, view: str) -> Result[None, st
     Start a program's project view as a fork of the home's view: it shares the home view's index pages and copies none
     of its records. A request that forked it first leaves it as that request made it.
     """
-    match fork(snapshot(store, home_view).map_err((error) => error.message())?, view):
+    match fork(store_result(snapshot(store, home_view))?, view):
         Ok(_) => return Ok(None)
         Err(error) =>
             if error.kind == "conflict":
@@ -541,7 +544,7 @@ def execute_local(
         None => return Ok(None)
     handle = program_handle(captured.identity, compiler, view)?
     selecting = begin_work()
-    exact = view_snapshot(captured.snapshot, view).map_err((error) => error.message())?
+    exact = store_result(view_snapshot(captured.snapshot, view))?
     match selected_program(exact, handle)?:
         None => return Ok(None)
 
@@ -624,7 +627,7 @@ def installation_compiler(store: Path, view: str) -> Result[str, str]:
         known = admitted_installation(store, view, key, admission)?
     if let Some(compiler) = known:
         return Ok(compiler)
-    _held = claim(store, f"incan.engine.installation\t{view}").map_err((error) => error.message())?
+    _held = store_result(claim(store, f"incan.engine.installation\t{view}"))?
     if let Some(compiler) = admitted_installation(store, view, key, admission)?:
         return Ok(compiler)
     return record_installation(store, view, key, admission, compiler_fingerprint(load_toolchain()?)?)
@@ -632,7 +635,7 @@ def installation_compiler(store: Path, view: str) -> Result[str, str]:
 
 pub def admitted_installation(store: Path, view: str, key: str, admission: str) -> Result[Option[str], str]:
     """The compiler admitted for one installation in `view` of the bakery, if any."""
-    return admitted_compiler(snapshot(store, view).map_err((error) => error.message())?, key, admission)
+    return admitted_compiler(store_result(snapshot(store, view))?, key, admission)
 
 
 const INSTALLATION_ROW: bytes = b"engins\x00"
@@ -651,19 +654,19 @@ pub def record_installation(store: Path, view: str, key: str, admission: str, co
     value = encode_graph_row(INSTALLATION_ROW, compiler_admission_description(), [
         required_value(b"admitt", Value.Text(admission)), required_value(b"compil", Value.Text(compiler)),
     ])?
-    selected = snapshot(store, view).map_err((error) => error.message())?
-    _ = commit(put(begin(selected), key, value)).map_err((error) => error.message())?
+    selected = store_result(snapshot(store, view))?
+    _ = store_result(commit(put(begin(selected), key, value)))?
     return Ok(compiler)
 
 
 def selected_installation(directory: Path) -> Result[tuple[str, Snapshot], str]:
     """Return the installation identity and its catalog view, reopening only after a missing page is admitted."""
     store = installation_catalog()?
-    catalog = snapshot(store).map_err((error) => error.message())?
+    catalog = store_result(snapshot(store))?
     if let Some(identity) = admitted_identity_at(directory, catalog)?:
         return Ok((identity, catalog))
     _ = load_toolchain()?
-    admitted = snapshot(store).map_err((error) => error.message())?
+    admitted = store_result(snapshot(store))?
     match admitted_identity_at(directory, admitted)?:
         Some(identity) => return Ok((identity, admitted))
         None => return Err("toolchain installation did not publish its admitted page")
@@ -671,14 +674,14 @@ def selected_installation(directory: Path) -> Result[tuple[str, Snapshot], str]:
 
 def admitted_compiler(selected: Snapshot, key: str, admission: str) -> Result[Option[str], str]:
     """Read the portable compiler identity selected by the immutable installation-page identity in its key."""
-    if let Some(data) = get(selected, key).map_err((error) => error.message())?:
+    if let Some(data) = store_result(get(selected, key))?:
         if data[:4] == b"CRMB":
             fields = decode_graph_row(data, INSTALLATION_ROW, compiler_admission_description(), 2)?
             if text(fields[0].value)? == admission:
                 return Ok(Some(text(fields[1].value)?))
             return Ok(None)
         prior = RustString.from_utf8(data).map_err((error) => str(error))?
-        previous = parse(str(prior)).map_err((error) => error.message())?
+        previous = parse_json(str(prior))?
         if required_text(previous, "admission")? == admission:
             return Ok(Some(required_text(previous, "compiler")?))
     return Ok(None)

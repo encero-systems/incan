@@ -34,6 +34,8 @@ from std.serde import json
 
 # Simple data container — like a Python dataclass
 model Point:
+    """Represent an integer coordinate pair without custom behavior."""
+
     x: int
     y: int
 
@@ -41,6 +43,8 @@ model Point:
 # Model with derived behaviors
 @derive(Eq, json)
 model User:
+    """Keep a user ID and contact details with derived equality and JSON support."""
+
     id: int
     name: str
     email: str
@@ -49,6 +53,8 @@ model User:
 # Model representing API response
 @derive(json)
 model ApiResponse:
+    """Represent a success flag, message, and optional JSON response payload."""
+
     success: bool
     message: str
     data: Option[str]
@@ -61,35 +67,46 @@ model ApiResponse:
 
 # Trait that classes can implement
 trait Describable:
+    """Require a display description from each adopter."""
+
     def describe(self) -> str
 
 
 # Class with behavior and trait implementation
 class Animal with Describable:
+    """Describe an animal and update its age when it has a birthday."""
+
     pub name: str
     pub age: int
 
     def describe(self) -> str:
+        """Format the animal's name and current age."""
         return f"{self.name} is {self.age} years old"
 
     pub def have_birthday(mut self) -> None:
+        """Increase the stored age by one year."""
         self.age = self.age + 1
 
 
 # Class that uses inheritance (extends Animal)
 class Pet extends Animal:
+    """Add species and owner information to the inherited animal fields."""
+
     species: str
     owner: str
 
     @staticmethod
     pub def new(name: str, age: int, species: str, owner: str) -> Pet:
+        """Create a pet with an initial name, age, species, and owner."""
         return Pet(name=name, age=age, species=species, owner=owner)
 
     # Override parent's describe method
     def describe(self) -> str:
+        """Report the pet's current name together with its species and owner."""
         return f"{self.name} the {self.species}, owned by {self.owner}"
 
     pub def rename(mut self, new_name: str) -> None:
+        """Replace the pet's inherited name."""
         self.name = new_name
 
 
@@ -98,6 +115,7 @@ class Pet extends Animal:
 # ============================================
 
 def main() -> None:
+    """Show model field access alongside class methods and state changes."""
     println("=== Models vs Classes Demo ===")
     println("")
 

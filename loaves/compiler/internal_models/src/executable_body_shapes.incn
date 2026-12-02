@@ -116,6 +116,7 @@ pub def descriptions() -> list[Description]:
     ]
 
 def describe_abi_v0_runtime_requirement() -> Description:
+    """Describe the runtime facilities a checked body needs under ABI version zero."""
     return enum_schema(b"\x97\x27\x43\x00\xc9\x03\x00", "incan.graph.executable/1/AbiV0RuntimeRequirement", [
         variant_schema(b"\x0f\x63\xea\x09\xb0\xe0", "RuntimeHelper", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="string", canonical=true)]),
         variant_schema(b"\x24\x83\x79\xe3\xde\x07", "HostedStd", []),
@@ -125,6 +126,7 @@ def describe_abi_v0_runtime_requirement() -> Description:
     ])
 
 def describe_aggregate_kind() -> Description:
+    """Distinguish aggregate construction by the resulting container, constructor, or variant."""
     return enum_schema(b"\xa0\x0f\x9d\xe7\x2a\x9d\x00", "incan.graph.executable/1/AggregateKind", [
         variant_schema(b"\xbe\xa0\x50\xa2\x67\xa6", "OptionSome", []),
         variant_schema(b"\xf1\x36\xee\x78\xc3\x3b", "Tuple", []),
@@ -136,6 +138,7 @@ def describe_aggregate_kind() -> Description:
     ])
 
 def describe_argument_binding() -> Description:
+    """Distinguish unresolved positional arguments from bindings resolved to parameter slots."""
     return enum_schema(b"\x26\x65\xe0\x6e\x85\x10\x00", "incan.graph.executable/1/ArgumentBinding", [
         variant_schema(b"\x34\x27\x5a\xbc\xab\xbf", "UnresolvedPositional", []),
         variant_schema(b"\x5b\xe3\xc2\xc8\x35\x4e", "Resolved", [ModelField(identity=b"\xb1\x92\x01\x7d\xa4\x7f", name="arguments", storage="list<record@9bbdbaf0a025>", canonical=true), ModelField(identity=b"\xcc\xa3\xdf\xdd\xa8\x03", name="defaulted_slots", storage="list<u64>", canonical=true)]),
@@ -143,6 +146,7 @@ def describe_argument_binding() -> Description:
     ])
 
 def describe_argument_element() -> Description:
+    """Distinguish positional values, named values, and spreads in the written argument list."""
     return enum_schema(b"\x0e\x54\xdd\x37\xad\x71\x00", "incan.graph.executable/1/ArgumentElement", [
         variant_schema(b"\x8b\x12\x50\x77\x83\xd5", "One", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@ff6ff3cd7413", canonical=true)]),
         variant_schema(b"\x86\x05\x60\x5a\xe0\x26", "Named", [ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true), ModelField(identity=b"\x0b\x08\x1d\x24\xf7\xf5", name="operand", storage="enum@ff6ff3cd7413", canonical=true)]),
@@ -150,6 +154,7 @@ def describe_argument_element() -> Description:
     ])
 
 def describe_assertion_kind() -> Description:
+    """Distinguish assertions that test a condition, match a pattern, or expect an error."""
     return enum_schema(b"\x5f\x0f\x24\x8c\xe0\x7c\x00", "incan.graph.executable/1/AssertionKind", [
         variant_schema(b"\x39\xb3\x6d\x38\xd6\xeb", "Condition", [ModelField(identity=b"\x0a\xb2\xdd\x2f\x64\xc9", name="cond", storage="enum@ff6ff3cd7413", canonical=true)]),
         variant_schema(b"\x42\x88\xad\xe7\x3f\xf9", "Pattern", [ModelField(identity=b"\x84\xfa\x17\xe0\xc3\xba", name="scrutinee", storage="enum@ff6ff3cd7413", canonical=true), ModelField(identity=b"\x1f\xd3\x8d\x5c\xbd\x2a", name="pattern", storage="enum@b72ec24445fd", canonical=true)]),
@@ -157,6 +162,7 @@ def describe_assertion_kind() -> Description:
     ])
 
 def describe_bin_op() -> Description:
+    """Describe arithmetic, comparison, identity, logical, and bitwise operations in binary expressions."""
     return enum_schema(b"\x67\x24\x67\x1c\xda\x69\x00", "incan.graph.executable/1/BinOp", [
         variant_schema(b"\x9f\xd7\x28\xc6\x6c\x9a", "Add", []),
         variant_schema(b"\x21\xc1\xeb\x89\x1c\x68", "Sub", []),
@@ -183,12 +189,14 @@ def describe_bin_op() -> Description:
     ])
 
 def describe_block() -> Description:
+    """Describe a lexical scope and its ordered statements."""
     return model_description(b"\xc9\x4b\x69\x2a\xe8\xf8\x00", "incan.graph.executable/1/Block", [
         ModelField(identity=b"\x5f\x16\x1c\x91\x49\x88", name="scope", storage="record@d91dc21d6981", canonical=true),
         ModelField(identity=b"\xba\xbf\x02\xd5\x5f\xfe", name="stmts", storage="list<record@b17cd373d0cc>", canonical=true),
     ])
 
 def describe_body() -> Description:
+    """Describe a checked callable body with its identity, inputs, locals, and executable block."""
     return model_description(b"\x02\xff\x73\xc4\xb3\x17\x00", "incan.graph.executable/1/Body", [
         ModelField(identity=b"\xa1\xc4\xe8\xba\x64\xbd", name="type_parameters", storage="list<string>", canonical=true),
         ModelField(identity=b"\xf4\xd2\x7f\xac\xff\x97", name="decl_id", storage="record@18421a55ad93", canonical=true),
@@ -213,12 +221,14 @@ def describe_body() -> Description:
     ])
 
 def describe_bound_argument() -> Description:
+    """Relate a resolved parameter slot to its position in the written argument list."""
     return model_description(b"\x9b\xbd\xba\xf0\xa0\x25\x00", "incan.graph.executable/1/BoundArgument", [
         ModelField(identity=b"\x65\x58\x83\x83\x31\xb7", name="slot", storage="u64", canonical=true),
         ModelField(identity=b"\x4e\x4e\x06\xb0\x77\xa7", name="written_position", storage="u64", canonical=true),
     ])
 
 def describe_builtin_fn_id() -> Description:
+    """Identify a built-in function selected by the checker."""
     return enum_schema(b"\x10\x89\xdf\x5d\xd3\x0d\x00", "incan.graph.executable/1/BuiltinFnId", [
         variant_schema(b"\xdf\x0f\xe7\x98\x98\xef", "Print", []),
         variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
@@ -241,6 +251,7 @@ def describe_builtin_fn_id() -> Description:
     ])
 
 def describe_builtin_method_id() -> Description:
+    """Identify a built-in method by receiver family and operation."""
     return enum_schema(b"\x44\x8d\xff\xa4\x71\xfd\x00", "incan.graph.executable/1/BuiltinMethodId", [
         variant_schema(b"\x80\x84\xa5\x1b\x3c\x64", "Str", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@03cd29eacd38", canonical=true)]),
         variant_schema(b"\x4f\xab\xe1\x57\xe8\xf9", "FrozenStr", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@03cd29eacd38", canonical=true)]),
@@ -264,12 +275,14 @@ def describe_builtin_method_id() -> Description:
     ])
 
 def describe_bytes_method_id() -> Description:
+    """Distinguish decoding bytes from borrowing them as a slice."""
     return enum_schema(b"\x74\x76\xa7\xe2\xd4\xde\x00", "incan.graph.executable/1/BytesMethodId", [
         variant_schema(b"\x1a\xe3\xfc\xff\x1a\x58", "Decode", []),
         variant_schema(b"\xc6\x4a\x95\x3e\x4b\x13", "AsSlice", []),
     ])
 
 def describe_callable_param() -> Description:
+    """Describe a parameter's local binding, declared type, default, and input access."""
     return model_description(b"\xe2\x58\xff\xf0\xfa\x7a\x00", "incan.graph.executable/1/CallableParam", [
         ModelField(identity=b"\x25\xbf\x8e\x1a\x23\x93", name="local", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
@@ -283,6 +296,7 @@ def describe_callable_param() -> Description:
     ])
 
 def describe_callable_param_default() -> Description:
+    """Distinguish required inputs, source defaults, captured presets, and unsupported defaults."""
     return enum_schema(b"\xef\x70\xad\x2d\xca\x90\x00", "incan.graph.executable/1/CallableParamDefault", [
         variant_schema(b"\x48\x50\xb1\x74\xb7\x13", "Required", []),
         variant_schema(b"\x0e\x57\x0c\xa6\xfa\xbe", "Source", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@662b734568fa", canonical=true)]),
@@ -291,6 +305,7 @@ def describe_callable_param_default() -> Description:
     ])
 
 def describe_callable_representation() -> Description:
+    """Record which locals, parameters, or return values carry function pointers or closures."""
     return model_description(b"\x97\x7d\x72\x7c\x6f\xda\x00", "incan.graph.executable/1/CallableRepresentation", [
         ModelField(identity=b"\x36\x3a\x14\xe8\x2a\x77", name="function_pointer_locals", storage="list<record@41bbcf7a3323>", canonical=true),
         ModelField(identity=b"\xcd\x2f\xc3\x0d\x93\xe4", name="closure_holding_locals", storage="list<record@41bbcf7a3323>", canonical=true),
@@ -299,12 +314,14 @@ def describe_callable_representation() -> Description:
     ])
 
 def describe_callable_target() -> Description:
+    """Distinguish a named callable from a callable obtained through a local operand."""
     return enum_schema(b"\x23\xad\x3a\x23\x32\xf1\x00", "incan.graph.executable/1/CallableTarget", [
         variant_schema(b"\x86\x05\x60\x5a\xe0\x26", "Named", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@4c2a3af416f0", canonical=true)]),
         variant_schema(b"\x8c\x31\xe6\xe7\x22\x30", "Local", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@906c7dd8f654", canonical=true)]),
     ])
 
 def describe_callee() -> Description:
+    """Distinguish callable targets, helper and provider operations, type metadata, and foreign or bridge calls."""
     return enum_schema(b"\x47\x81\x0e\x53\xee\xfe\x00", "incan.graph.executable/1/Callee", [
         variant_schema(b"\xc8\x03\x71\x03\x02\xd5", "Function", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@23ad3a2332f1", canonical=true)]),
         variant_schema(b"\x52\xa0\xf9\xb6\x5b\x27", "Method", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@9ad12f7d4b70", canonical=true)]),
@@ -316,6 +333,7 @@ def describe_callee() -> Description:
     ])
 
 def describe_checked_bridge_call() -> Description:
+    """Record the authority, operation, and result type of a checked bridge call."""
     return model_description(b"\x4d\x3b\x07\xbf\x87\x8c\x00", "incan.graph.executable/1/CheckedBridgeCall", [
         ModelField(identity=b"\x8f\x76\xfd\x50\x1b\xb6", name="authority", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x9b\xf5\xa2\x4e\x4a\xa7", name="operation", storage="enum@ccb36fdcaa6f", canonical=true),
@@ -323,6 +341,7 @@ def describe_checked_bridge_call() -> Description:
     ])
 
 def describe_checked_bridge_operation() -> Description:
+    """Identify the checked bridge operation for string, slot, or span storage."""
     return enum_schema(b"\xcc\xb3\x6f\xdc\xaa\x6f\x00", "incan.graph.executable/1/CheckedBridgeOperation", [
         variant_schema(b"\xfe\x75\x0b\xd0\xd5\xe0", "MakeCString", []),
         variant_schema(b"\xe6\x2d\x86\x97\xd5\x04", "CStringPointer", []),
@@ -338,6 +357,7 @@ def describe_checked_bridge_operation() -> Description:
     ])
 
 def describe_checked_foreign_call() -> Description:
+    """Record a checked foreign symbol, its link inputs, and its parameter and result types."""
     return model_description(b"\x4e\x08\x2b\x21\xa0\x30\x00", "incan.graph.executable/1/CheckedForeignCall", [
         ModelField(identity=b"\x80\xf7\x0a\xfe\xef\x3c", name="binding", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xe3\x1a\xb6\x43\xc4\x4f", name="member", storage="string", canonical=true),
@@ -352,12 +372,14 @@ def describe_checked_foreign_call() -> Description:
     ])
 
 def describe_checked_input_parameter() -> Description:
+    """Associate a parameter slot with its checked input access mode."""
     return model_description(b"\xe9\x3e\xb3\x3b\x0e\xfd\x00", "incan.graph.executable/1/CheckedInputParameter", [
         ModelField(identity=b"\x65\x58\x83\x83\x31\xb7", name="slot", storage="u64", canonical=true),
         ModelField(identity=b"\xa0\x56\x1f\xd6\x49\xcd", name="access", storage="enum@e1e24db15d4d", canonical=true),
     ])
 
 def describe_checked_input_profile() -> Description:
+    """Describe the checked input contract with its owner, version, and result requirements."""
     return model_description(b"\x2d\xa1\xec\xcc\xe8\x2b\x00", "incan.graph.executable/1/CheckedInputProfile", [
         ModelField(identity=b"\x4d\xf5\xdd\x21\x70\x1f", name="result_requirements", storage="list<tuple<record@74a6fa8e9339,enum@b0e0f36c4c22>>", canonical=true),
         ModelField(identity=b"\x5c\xa4\xf3\x85\x0c\xcc", name="version", storage="u32", canonical=true),
@@ -367,6 +389,7 @@ def describe_checked_input_profile() -> Description:
     ])
 
 def describe_checked_owned_initializer() -> Description:
+    """Relate the source and destination of an owned initializer to its assignment."""
     return model_description(b"\x2f\xc3\xfd\x93\xf8\x6c\x00", "incan.graph.executable/1/CheckedOwnedInitializer", [
         ModelField(identity=b"\x41\xcf\x67\x94\xba\x42", name="source", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xb5\xc7\x55\xaa\xab\x10", name="destination", storage="record@28cdd429f7ec", canonical=true),
@@ -374,11 +397,13 @@ def describe_checked_owned_initializer() -> Description:
     ])
 
 def describe_clone_method_id() -> Description:
+    """Identify the built-in operation that explicitly clones a value."""
     return enum_schema(b"\xa4\x03\x33\x99\x9f\x3a\x00", "incan.graph.executable/1/CloneMethodId", [
         variant_schema(b"\x57\x79\xf3\x2f\xab\x00", "Clone", []),
     ])
 
 def describe_closure_body() -> Description:
+    """Describe how a closure captures its environment and computes its result."""
     return model_description(b"\xdd\xa5\xa9\x34\x00\x00\x00", "incan.graph.executable/1/ClosureBody", [
         ModelField(identity=b"\xd3\xec\xee\x8f\x80\xd3", name="native_storage", storage="option<record@4ab837522cb1>", canonical=true),
         ModelField(identity=b"\x9b\xf1\x17\x8c\x34\x7b", name="original_callable", storage="option<record@28cdd429f7ec>", canonical=true),
@@ -390,12 +415,14 @@ def describe_closure_body() -> Description:
     ])
 
 def describe_compiler_node_id() -> Description:
+    """Identify a compiler graph node by kind and path."""
     return model_description(b"\x18\x42\x1a\x55\xad\x93\x00", "incan.graph.executable/1/CompilerNodeId", [
         ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@8314ab346afa", canonical=true),
         ModelField(identity=b"\xa0\xaf\x9f\x86\x5b\xf6", name="path", storage="string", canonical=true),
     ])
 
 def describe_compiler_node_kind() -> Description:
+    """Distinguish package, module, declaration, statement, expression, local, and type identities."""
     return enum_schema(b"\x83\x14\xab\x34\x6a\xfa\x00", "incan.graph.executable/1/CompilerNodeKind", [
         variant_schema(b"\x59\xde\x12\x1d\xb1\xb8", "Package", []),
         variant_schema(b"\xf1\x48\x22\x4a\xe4\x4f", "Module", []),
@@ -407,6 +434,7 @@ def describe_compiler_node_kind() -> Description:
     ])
 
 def describe_constant() -> Description:
+    """Distinguish literal constants, frozen values, type tokens, and native or declared items."""
     return enum_schema(b"\x50\x67\x8b\xb8\x5a\xbb\x00", "incan.graph.executable/1/Constant", [
         variant_schema(b"\xeb\x90\x0d\x77\x64\xd0", "TypeToken", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@b0e0f36c4c22", canonical=true)]),
         variant_schema(b"\x57\x3d\xce\x05\x8c\x8b", "FrozenAggregate", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@b0e0f36c4c22", canonical=true), ModelField(identity=b"\x84\xff\x87\x3b\xc5\x1d", name="arg1", storage="list<enum@50678bb85abb>", canonical=true)]),
@@ -424,6 +452,7 @@ def describe_constant() -> Description:
     ])
 
 def describe_constructor_target() -> Description:
+    """Identify the constructed declaration and retain its ordered field layout and binding."""
     return model_description(b"\xeb\xeb\xd2\x58\x01\x2f\x00", "incan.graph.executable/1/ConstructorTarget", [
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="option<record@28cdd429f7ec>", canonical=true),
@@ -433,6 +462,7 @@ def describe_constructor_target() -> Description:
     ])
 
 def describe_default_computation() -> Description:
+    """Describe the statements and result operand that compute a source default."""
     return model_description(b"\x66\x2b\x73\x45\x68\xfa\x00", "incan.graph.executable/1/DefaultComputation", [
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
         ModelField(identity=b"\xba\xbf\x02\xd5\x5f\xfe", name="stmts", storage="list<record@b17cd373d0cc>", canonical=true),
@@ -440,12 +470,14 @@ def describe_default_computation() -> Description:
     ])
 
 def describe_dict_entry() -> Description:
+    """Distinguish an explicit key and value pair from a spread mapping."""
     return enum_schema(b"\xc7\xbb\x16\x21\xbf\x13\x00", "incan.graph.executable/1/DictEntry", [
         variant_schema(b"\x98\x9d\xa0\x4b\x0a\xaa", "Pair", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@ff6ff3cd7413", canonical=true), ModelField(identity=b"\x84\xff\x87\x3b\xc5\x1d", name="arg1", storage="enum@ff6ff3cd7413", canonical=true)]),
         variant_schema(b"\xb1\x1f\xb1\xf5\x93\xa8", "Spread", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@8e35f7fd7abf", canonical=true)]),
     ])
 
 def describe_dict_method_id() -> Description:
+    """Identify built-in dictionary operations for traversal, lookup, and insertion."""
     return enum_schema(b"\x21\x5c\xd5\xb8\x2b\x3c\x00", "incan.graph.executable/1/DictMethodId", [
         variant_schema(b"\xf0\xd6\x6a\x79\xc1\x38", "Keys", []),
         variant_schema(b"\x53\xb0\x9e\x10\x4f\x60", "Values", []),
@@ -455,6 +487,7 @@ def describe_dict_method_id() -> Description:
     ])
 
 def describe_enum_variant_target() -> Description:
+    """Identify the enum and variant selected by a bound call."""
     return model_description(b"\x83\xe3\xca\x4a\x2d\xf7\x00", "incan.graph.executable/1/EnumVariantTarget", [
         ModelField(identity=b"\xda\x34\xc1\x90\xc1\x41", name="enum_name", storage="string", canonical=true),
         ModelField(identity=b"\xee\x46\xbe\x2f\x00\xb8", name="variant_name", storage="string", canonical=true),
@@ -464,6 +497,7 @@ def describe_enum_variant_target() -> Description:
     ])
 
 def describe_error_kind() -> Description:
+    """Identify the built-in error expected by an assertion."""
     return enum_schema(b"\x75\x4f\x10\xb3\xeb\x67\x00", "incan.graph.executable/1/ErrorKind", [
         variant_schema(b"\x16\xb0\xfd\x39\x57\x86", "AssertionError", []),
         variant_schema(b"\xb6\x27\x6b\xa7\x2b\xbc", "ValueError", []),
@@ -475,6 +509,7 @@ def describe_error_kind() -> Description:
     ])
 
 def describe_explicit_input_binding() -> Description:
+    """Connect a declared input with the identity and access mode selected by checking."""
     return model_description(b"\x63\xda\xd7\xb7\xa4\xa5\x00", "incan.graph.executable/1/ExplicitInputBinding", [
         ModelField(identity=b"\xab\xcd\x0e\xe1\xfc\x2c", name="declaration", storage="record@74a6fa8e9339", canonical=true),
         ModelField(identity=b"\x68\x9f\x6a\x62\x73\x84", name="identity", storage="option<record@28cdd429f7ec>", canonical=true),
@@ -482,6 +517,7 @@ def describe_explicit_input_binding() -> Description:
     ])
 
 def describe_fieldless_enum_variant_target() -> Description:
+    """Retain declaration IDs and canonical identities for a fieldless enum variant."""
     return model_description(b"\x8b\xf3\xf2\xe8\x35\xaf\x00", "incan.graph.executable/1/FieldlessEnumVariantTarget", [
         ModelField(identity=b"\xd4\x4a\xf7\xff\xba\x27", name="enum_declaration_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\xf0\x00\x32\x14\xc9\x67", name="enum_canonical", storage="record@28cdd429f7ec", canonical=true),
@@ -492,6 +528,7 @@ def describe_fieldless_enum_variant_target() -> Description:
     ])
 
 def describe_float_method_id() -> Description:
+    """Identify a built-in floating-point operation, including math and classification."""
     return enum_schema(b"\x62\x0f\xd6\x26\x86\x74\x00", "incan.graph.executable/1/FloatMethodId", [
         variant_schema(b"\x7a\xc7\xd1\xf3\xde\x31", "Sqrt", []),
         variant_schema(b"\xef\x68\x81\x8c\xc2\x2e", "Abs", []),
@@ -513,12 +550,14 @@ def describe_float_method_id() -> Description:
     ])
 
 def describe_format_part() -> Description:
+    """Distinguish literal format text from an interpolated expression."""
     return enum_schema(b"\x8b\x46\xbd\x2a\x17\x3a\x00", "incan.graph.executable/1/FormatPart", [
         variant_schema(b"\xa6\x23\x0c\x2a\x81\xab", "Literal", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="string", canonical=true)]),
         variant_schema(b"\x08\x10\x3d\x81\x08\xb8", "Expr", [ModelField(identity=b"\x0b\x08\x1d\x24\xf7\xf5", name="operand", storage="enum@ff6ff3cd7413", canonical=true), ModelField(identity=b"\xcb\x86\xeb\x2d\x91\x4d", name="style", storage="enum@a2989487410a", canonical=true)]),
     ])
 
 def describe_format_style() -> Description:
+    """Distinguish ordinary display, type-parameter display, and debug formatting."""
     return enum_schema(b"\xa2\x98\x94\x87\x41\x0a\x00", "incan.graph.executable/1/FormatStyle", [
         variant_schema(b"\x34\xe1\x08\xc0\x89\x6d", "Display", []),
         variant_schema(b"\xd8\xe9\x7c\xd1\xab\xf1", "TypeParameterDisplay", []),
@@ -526,6 +565,7 @@ def describe_format_style() -> Description:
     ])
 
 def describe_frozen_bytes_method_id() -> Description:
+    """Identify the supported length, emptiness, and decode operations on frozen bytes."""
     return enum_schema(b"\x69\xe3\x59\x67\x8e\x26\x00", "incan.graph.executable/1/FrozenBytesMethodId", [
         variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
         variant_schema(b"\x93\x23\x05\x14\xd1\xce", "IsEmpty", []),
@@ -533,6 +573,7 @@ def describe_frozen_bytes_method_id() -> Description:
     ])
 
 def describe_frozen_dict_method_id() -> Description:
+    """Identify the supported length, emptiness, and key membership operations on frozen dictionaries."""
     return enum_schema(b"\x14\xb0\x0b\x0d\x15\xc0\x00", "incan.graph.executable/1/FrozenDictMethodId", [
         variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
         variant_schema(b"\x93\x23\x05\x14\xd1\xce", "IsEmpty", []),
@@ -540,12 +581,14 @@ def describe_frozen_dict_method_id() -> Description:
     ])
 
 def describe_frozen_list_method_id() -> Description:
+    """Identify the supported length and emptiness operations on frozen lists."""
     return enum_schema(b"\x02\x60\x09\x53\x31\x01\x00", "incan.graph.executable/1/FrozenListMethodId", [
         variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
         variant_schema(b"\x93\x23\x05\x14\xd1\xce", "IsEmpty", []),
     ])
 
 def describe_frozen_set_method_id() -> Description:
+    """Identify the supported length, emptiness, and membership operations on frozen sets."""
     return enum_schema(b"\xb6\x11\x48\x7f\x45\x4b\x00", "incan.graph.executable/1/FrozenSetMethodId", [
         variant_schema(b"\x58\xfa\x4b\xa6\xb2\xe3", "Len", []),
         variant_schema(b"\x93\x23\x05\x14\xd1\xce", "IsEmpty", []),
@@ -553,6 +596,7 @@ def describe_frozen_set_method_id() -> Description:
     ])
 
 def describe_generator_body() -> Description:
+    """Describe the source local, captures, and statements retained for a generator."""
     return model_description(b"\x58\x4f\x66\x0b\x80\xe8\x00", "incan.graph.executable/1/GeneratorBody", [
         ModelField(identity=b"\xe4\x83\xab\x69\x5f\xec", name="source_local", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\xb6\x0a\xec\xd2\x76\x39", name="capture_locals", storage="list<record@41bbcf7a3323>", canonical=true),
@@ -560,6 +604,7 @@ def describe_generator_body() -> Description:
     ])
 
 def describe_global_place() -> Description:
+    """Describe a global binding's identity, type, and permitted writes."""
     return model_description(b"\x81\x84\x61\xbd\x09\xeb\x00", "incan.graph.executable/1/GlobalPlace", [
         ModelField(identity=b"\x68\x9f\x6a\x62\x73\x84", name="identity", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x4f\x9d\xb7\xf8\xe5\x06", name="ty", storage="enum@b0e0f36c4c22", canonical=true),
@@ -567,6 +612,7 @@ def describe_global_place() -> Description:
     ])
 
 def describe_global_write_policy() -> Description:
+    """Distinguish read-only globals from projected writes and whole-binding reassignment."""
     return enum_schema(b"\x2f\x8f\x7e\xf0\x16\x16\x00", "incan.graph.executable/1/GlobalWritePolicy", [
         variant_schema(b"\x9d\x69\x6b\xc7\x1c\x27", "ReadOnly", []),
         variant_schema(b"\x4e\x9d\xb1\x53\x4b\x2e", "ProjectionOnly", []),
@@ -574,6 +620,7 @@ def describe_global_write_policy() -> Description:
     ])
 
 def describe_helper_op() -> Description:
+    """Identify the runtime helper selected for a checked operation."""
     return enum_schema(b"\xcd\x9f\x18\x66\x3f\x27\x00", "incan.graph.executable/1/HelperOp", [
         variant_schema(b"\xd6\x0b\x2e\x09\x11\x74", "StrConcat", []),
         variant_schema(b"\xf8\x2a\x19\xaf\x87\x84", "StrEq", []),
@@ -616,6 +663,7 @@ def describe_helper_op() -> Description:
     ])
 
 def describe_integer_helper_family() -> Description:
+    """Distinguish checked, wrapping, and saturating integer arithmetic."""
     return enum_schema(b"\x65\x2c\x9e\x05\xba\xd7\x00", "incan.graph.executable/1/IntegerHelperFamily", [
         variant_schema(b"\x0e\xfd\x92\xa3\x35\x90", "Checked", []),
         variant_schema(b"\xbb\x19\x99\x07\x2b\x6e", "Wrapping", []),
@@ -623,6 +671,7 @@ def describe_integer_helper_family() -> Description:
     ])
 
 def describe_integer_helper_operation() -> Description:
+    """Identify integer addition, subtraction, multiplication, or exponentiation."""
     return enum_schema(b"\xf5\x2f\x5a\x36\x0d\x95\x00", "incan.graph.executable/1/IntegerHelperOperation", [
         variant_schema(b"\x9f\xd7\x28\xc6\x6c\x9a", "Add", []),
         variant_schema(b"\x21\xc1\xeb\x89\x1c\x68", "Sub", []),
@@ -631,6 +680,7 @@ def describe_integer_helper_operation() -> Description:
     ])
 
 def describe_is_instance_rvalue() -> Description:
+    """Record the checked value, its type, and the target of an instance test."""
     return model_description(b"\x4d\x18\x09\xe6\x30\x1b\x00", "incan.graph.executable/1/IsInstanceRvalue", [
         ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="enum@ff6ff3cd7413", canonical=true),
         ModelField(identity=b"\xd7\x94\x09\x7d\xc0\x90", name="value_ty", storage="enum@b0e0f36c4c22", canonical=true),
@@ -638,6 +688,7 @@ def describe_is_instance_rvalue() -> Description:
     ])
 
 def describe_is_instance_target() -> Description:
+    """Identify the type tested by an instance check and where it was named."""
     return model_description(b"\x1b\x6e\xcc\x33\x5b\x0d\x00", "incan.graph.executable/1/IsInstanceTarget", [
         ModelField(identity=b"\x4f\x9d\xb7\xf8\xe5\x06", name="ty", storage="enum@b0e0f36c4c22", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="option<record@28cdd429f7ec>", canonical=true),
@@ -645,12 +696,14 @@ def describe_is_instance_target() -> Description:
     ])
 
 def describe_iter_protocol() -> Description:
+    """Distinguish built-in iteration from a user-defined iteration protocol."""
     return enum_schema(b"\x1a\x15\x06\xbb\x38\x40\x00", "incan.graph.executable/1/IterProtocol", [
         variant_schema(b"\xa6\xa5\x60\x71\xa4\x2b", "Builtin", []),
         variant_schema(b"\x4c\xaa\x20\xa5\x0b\xfb", "UserDefined", [ModelField(identity=b"\x5c\xc3\x2e\xd6\xe8\xb7", name="next_method", storage="string", canonical=true), ModelField(identity=b"\xd2\x00\x7e\x94\xcd\x13", name="fallible", storage="boolean", canonical=true)]),
     ])
 
 def describe_iterator_method_id() -> Description:
+    """Identify built-in iterator adapters and terminal operations."""
     return enum_schema(b"\xef\xb3\x06\xf3\xc7\x1d\x00", "incan.graph.executable/1/IteratorMethodId", [
         variant_schema(b"\x08\x4d\x1b\x79\x6e\x70", "Iter", []),
         variant_schema(b"\xbe\x17\x6b\x00\x15\xc4", "Map", []),
@@ -676,6 +729,7 @@ def describe_iterator_method_id() -> Description:
     ])
 
 def describe_list_method_id() -> Description:
+    """Identify built-in list access, mutation, and capacity operations."""
     return enum_schema(b"\x91\xc6\x22\x65\xfc\x06\x00", "incan.graph.executable/1/ListMethodId", [
         variant_schema(b"\xfc\x15\xcc\x0a\x80\x46", "Append", []),
         variant_schema(b"\x49\x6a\x37\xe3\xa1\x0b", "Extend", []),
@@ -691,6 +745,7 @@ def describe_list_method_id() -> Description:
     ])
 
 def describe_loaf_callable() -> Description:
+    """Record the native item and checked signature of a callable supplied by a Loaf."""
     return model_description(b"\x6f\x7e\x7d\xea\xf6\x1f\x00", "incan.graph.executable/1/LoafCallable", [
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x4a\x33\xea\xcd\x5f\xa6", name="item", storage="string", canonical=true),
@@ -703,6 +758,7 @@ def describe_loaf_callable() -> Description:
     ])
 
 def describe_loaf_trait_call() -> Description:
+    """Identify a Loaf trait's native method with its receiver and type arguments."""
     return model_description(b"\x05\xa7\xef\x74\xf1\xa5\x00", "incan.graph.executable/1/LoafTraitCall", [
         ModelField(identity=b"\x24\xc0\x71\x5f\x72\x4c", name="trait_identity", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\xf1\x2f\xd2\xa7\x0b\x90", name="native_item", storage="string", canonical=true),
@@ -711,12 +767,14 @@ def describe_loaf_trait_call() -> Description:
     ])
 
 def describe_local_callable_target() -> Description:
+    """Describe the callable operand and argument binding of a local call."""
     return model_description(b"\x90\x6c\x7d\xd8\xf6\x54\x00", "incan.graph.executable/1/LocalCallableTarget", [
         ModelField(identity=b"\x0b\x08\x1d\x24\xf7\xf5", name="operand", storage="record@872b05b819e1", canonical=true),
         ModelField(identity=b"\x80\xf7\x0a\xfe\xef\x3c", name="binding", storage="enum@2665e06e8510", canonical=true),
     ])
 
 def describe_local_decl() -> Description:
+    """Record a local's identity, type, scope, and source origin."""
     return model_description(b"\x84\x94\x6c\x4d\x1b\x93\x00", "incan.graph.executable/1/LocalDecl", [
         ModelField(identity=b"\xa5\x61\x45\x27\x0c\xe6", name="id", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="option<string>", canonical=true),
@@ -728,11 +786,13 @@ def describe_local_decl() -> Description:
     ])
 
 def describe_local_id() -> Description:
+    """Identify a local binding by its body-local index."""
     return model_description(b"\x41\xbb\xcf\x7a\x33\x23\x00", "incan.graph.executable/1/LocalId", [
         ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="u32", canonical=true),
     ])
 
 def describe_local_origin() -> Description:
+    """Describe how a local originates, including an opaque local for an unresolved source reference."""
     return enum_schema(b"\xbd\x6a\xf5\x8d\xb2\x7a\x00", "incan.graph.executable/1/LocalOrigin", [
         variant_schema(b"\xdd\x06\x6e\xc1\xbf\x1d", "Parameter", []),
         variant_schema(b"\x67\x9a\x91\x5f\x55\x3a", "UserBinding", []),
@@ -743,6 +803,7 @@ def describe_local_origin() -> Description:
     ])
 
 def describe_match_arm() -> Description:
+    """Describe an arm's pattern, guard computation, body statements, and result."""
     return model_description(b"\xa8\xd1\x91\xeb\xca\x0e\x00", "incan.graph.executable/1/MatchArm", [
         ModelField(identity=b"\x1f\xd3\x8d\x5c\xbd\x2a", name="pattern", storage="enum@b72ec24445fd", canonical=true),
         ModelField(identity=b"\x20\x6b\x75\xb0\x51\x77", name="guard_stmts", storage="list<record@b17cd373d0cc>", canonical=true),
@@ -752,6 +813,7 @@ def describe_match_arm() -> Description:
     ])
 
 def describe_method_target() -> Description:
+    """Retain the selected method's identity, type arguments, and dispatch information."""
     return model_description(b"\x9a\xd1\x2f\x7d\x4b\x70\x00", "incan.graph.executable/1/MethodTarget", [
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
         ModelField(identity=b"\x59\xd5\x0b\x58\xb2\x11", name="intrinsic_carrier", storage="option<string>", canonical=true),
@@ -765,6 +827,7 @@ def describe_method_target() -> Description:
     ])
 
 def describe_named_callable_target() -> Description:
+    """Retain the direct-call identity, type arguments, and binding of a named callable."""
     return model_description(b"\x4c\x2a\x3a\xf4\x16\xf0\x00", "incan.graph.executable/1/NamedCallableTarget", [
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
         ModelField(identity=b"\x7e\x8f\x06\xe5\x05\xb0", name="direct_call_id", storage="option<record@18421a55ad93>", canonical=true),
@@ -776,12 +839,14 @@ def describe_named_callable_target() -> Description:
     ])
 
 def describe_native_callable_parameter() -> Description:
+    """Relate a native callable parameter slot to the type-argument slot that describes it."""
     return model_description(b"\x9a\x1c\x32\xdb\xd8\xc6\x00", "incan.graph.executable/1/NativeCallableParameter", [
         ModelField(identity=b"\x58\xe8\x0a\x8e\xc5\x04", name="parameter_slot", storage="u64", canonical=true),
         ModelField(identity=b"\xbf\xad\x82\x91\xb6\xba", name="type_argument_slot", storage="u64", canonical=true),
     ])
 
 def describe_native_closure_storage() -> Description:
+    """Record whether native closure storage moves captures and must satisfy Send or Sync."""
     return model_description(b"\x4a\xb8\x37\x52\x2c\xb1\x00", "incan.graph.executable/1/NativeClosureStorage", [
         ModelField(identity=b"\xba\x60\x0a\xe6\x1e\x3d", name="move_capture", storage="boolean", canonical=true),
         ModelField(identity=b"\x27\xce\x1d\x1b\xf4\x27", name="send", storage="boolean", canonical=true),
@@ -789,6 +854,7 @@ def describe_native_closure_storage() -> Description:
     ])
 
 def describe_nominal_pattern_target() -> Description:
+    """Retain the declaration identity and name selected by a nominal pattern."""
     return model_description(b"\xc3\x65\x15\xd8\xc4\x4d\x00", "incan.graph.executable/1/NominalPatternTarget", [
         ModelField(identity=b"\xa6\xb0\x5d\x0b\xca\xad", name="direct_declaration_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="record@28cdd429f7ec", canonical=true),
@@ -796,12 +862,14 @@ def describe_nominal_pattern_target() -> Description:
     ])
 
 def describe_numeric_newtype_constant() -> Description:
+    """Describe the constructor and value of a numeric newtype constant."""
     return model_description(b"\x12\x5d\xdc\x23\x42\xab\x00", "incan.graph.executable/1/NumericNewtypeConstant", [
         ModelField(identity=b"\xe3\xc1\x70\x3a\xbf\x8a", name="constructor", storage="record@ebebd258012f", canonical=true),
         ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="enum@dbde2dd7befe", canonical=true),
     ])
 
 def describe_numeric_resize_method_id() -> Description:
+    """Distinguish lossless, fallible, wrapping, and saturating numeric conversions."""
     return enum_schema(b"\x1b\x52\x67\x98\x8c\x18\x00", "incan.graph.executable/1/NumericResizeMethodId", [
         variant_schema(b"\x4b\x86\xda\xb6\xfd\xea", "Lossless", []),
         variant_schema(b"\x85\xd6\xc0\x71\x8c\xfe", "Try", []),
@@ -810,12 +878,14 @@ def describe_numeric_resize_method_id() -> Description:
     ])
 
 def describe_operand() -> Description:
+    """Distinguish an operand read from storage from a constant value."""
     return enum_schema(b"\xff\x6f\xf3\xcd\x74\x13\x00", "incan.graph.executable/1/Operand", [
         variant_schema(b"\xe9\x46\x3d\xcc\xf0\x54", "Place", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@872b05b819e1", canonical=true)]),
         variant_schema(b"\x8a\xb2\x53\xe4\xaa\xb6", "Constant", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@50678bb85abb", canonical=true)]),
     ])
 
 def describe_option_method_id() -> Description:
+    """Identify built-in Option operations for access, inspection, defaults, and cloning."""
     return enum_schema(b"\x0e\xad\xb3\x7e\x39\xa7\x00", "incan.graph.executable/1/OptionMethodId", [
         variant_schema(b"\xb7\x79\x0f\xad\x7d\x64", "AsMut", []),
         variant_schema(b"\x8d\x52\x5e\x5f\x15\x8b", "Copied", []),
@@ -827,6 +897,7 @@ def describe_option_method_id() -> Description:
     ])
 
 def describe_ownership_fact() -> Description:
+    """Distinguish copy, move, clone, shared borrow, mutable borrow, and unknown ownership."""
     return enum_schema(b"\x41\x98\x66\x65\x2c\x9b\x00", "incan.graph.executable/1/OwnershipFact", [
         variant_schema(b"\xe2\x1f\x93\x5f\x11\xd7", "Copy", []),
         variant_schema(b"\x6e\xcc\x3d\xf6\xbf\xfd", "Move", []),
@@ -837,12 +908,14 @@ def describe_ownership_fact() -> Description:
     ])
 
 def describe_panic_fact() -> Description:
+    """Record a potential panic with its source span and cause."""
     return model_description(b"\x55\xdb\x15\x39\x85\x66\x00", "incan.graph.executable/1/PanicFact", [
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
         ModelField(identity=b"\x8f\xcf\xcc\xf6\x75\xb1", name="reason", storage="enum@3d3042559807", canonical=true),
     ])
 
 def describe_panic_reason() -> Description:
+    """Distinguish assertion failure, division or modulo, and a helper that may panic."""
     return enum_schema(b"\x3d\x30\x42\x55\x98\x07\x00", "incan.graph.executable/1/PanicReason", [
         variant_schema(b"\x0a\x64\x9b\x75\xe4\x1c", "AssertFailure", []),
         variant_schema(b"\x2e\x15\xc1\xe0\xe4\x53", "DivisionOrModulo", []),
@@ -850,6 +923,7 @@ def describe_panic_reason() -> Description:
     ])
 
 def describe_pattern() -> Description:
+    """Describe the checked pattern tested against a value, including its nested pattern forms."""
     return enum_schema(b"\xb7\x2e\xc2\x44\x45\xfd\x00", "incan.graph.executable/1/Pattern", [
         variant_schema(b"\xd0\x73\xb0\xd3\xcb\x4c", "Wildcard", []),
         variant_schema(b"\x60\x52\x98\x03\xe0\xf9", "Var", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@008652e0584b", canonical=true)]),
@@ -865,6 +939,7 @@ def describe_pattern() -> Description:
     ])
 
 def describe_pattern_binding() -> Description:
+    """Record the local, ownership fact, and last-use marker produced by a pattern binding."""
     return model_description(b"\x00\x86\x52\xe0\x58\x4b\x00", "incan.graph.executable/1/PatternBinding", [
         ModelField(identity=b"\x25\xbf\x8e\x1a\x23\x93", name="local", storage="record@41bbcf7a3323", canonical=true),
         ModelField(identity=b"\x1e\x7d\xc6\xd6\xc1\x65", name="fact", storage="enum@419866652c9b", canonical=true),
@@ -872,12 +947,14 @@ def describe_pattern_binding() -> Description:
     ])
 
 def describe_place() -> Description:
+    """Describe a storage root and the ordered projections that select a value within it."""
     return model_description(b"\xcd\x17\x9a\x1b\xe1\x1a\x00", "incan.graph.executable/1/Place", [
         ModelField(identity=b"\x48\x13\x49\x4d\x13\x7e", name="root", storage="enum@ce3c28d3459d", canonical=true),
         ModelField(identity=b"\x1b\x25\x0e\xa1\x99\xbe", name="projection", storage="list<enum@5281cbfdfe69>", canonical=true),
     ])
 
 def describe_place_elem() -> Description:
+    """Distinguish field, index, slice, payload, and dereference projections through storage."""
     return enum_schema(b"\x52\x81\xcb\xfd\xfe\x69\x00", "incan.graph.executable/1/PlaceElem", [
         variant_schema(b"\xf4\x5f\xc1\xdf\xdc\x96", "Field", [ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true), ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="option<record@28cdd429f7ec>", canonical=true), ModelField(identity=b"\xad\xf0\xd3\xf5\xf1\xad", name="structural", storage="boolean", canonical=true)]),
         variant_schema(b"\x39\xc3\xbe\x11\x98\xa2", "Index", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@ff6ff3cd7413", canonical=true)]),
@@ -888,6 +965,7 @@ def describe_place_elem() -> Description:
     ])
 
 def describe_place_operand() -> Description:
+    """Record a storage read with its ownership fact and last-use marker."""
     return model_description(b"\x87\x2b\x05\xb8\x19\xe1\x00", "incan.graph.executable/1/PlaceOperand", [
         ModelField(identity=b"\x81\xdf\x63\x58\x0c\xc9", name="place", storage="record@cd179a1be11a", canonical=true),
         ModelField(identity=b"\x1e\x7d\xc6\xd6\xc1\x65", name="fact", storage="enum@419866652c9b", canonical=true),
@@ -895,12 +973,14 @@ def describe_place_operand() -> Description:
     ])
 
 def describe_place_root() -> Description:
+    """Distinguish storage rooted in a local binding from storage rooted in a global binding."""
     return enum_schema(b"\xce\x3c\x28\xd3\x45\x9d\x00", "incan.graph.executable/1/PlaceRoot", [
         variant_schema(b"\x8c\x31\xe6\xe7\x22\x30", "Local", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@41bbcf7a3323", canonical=true)]),
         variant_schema(b"\xa2\x58\xb3\x0f\x88\xc3", "Global", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="record@818461bd09eb", canonical=true)]),
     ])
 
 def describe_provider_activation() -> Description:
+    """Record the provider key, module path, and activation state."""
     return model_description(b"\x9c\xb6\x0d\x7e\x27\x35\x00", "incan.graph.executable/1/ProviderActivation", [
         ModelField(identity=b"\x02\xb5\x50\x8d\xea\x12", name="provider_key", storage="string", canonical=true),
         ModelField(identity=b"\x81\x51\x94\x99\x5b\xb8", name="module_path", storage="list<string>", canonical=true),
@@ -908,6 +988,7 @@ def describe_provider_activation() -> Description:
     ])
 
 def describe_provider_activation_state() -> Description:
+    """Distinguish active, disabled, and unavailable providers."""
     return enum_schema(b"\xf1\x2b\x5a\x6f\x0f\x69\x00", "incan.graph.executable/1/ProviderActivationState", [
         variant_schema(b"\x92\x34\x06\x95\x89\x9b", "Active", []),
         variant_schema(b"\x75\x08\x1b\x59\x3d\x15", "Disabled", []),
@@ -915,6 +996,7 @@ def describe_provider_activation_state() -> Description:
     ])
 
 def describe_provider_operation_input() -> Description:
+    """Relate a provider input slot to its written position, checked type, and source span."""
     return model_description(b"\x95\xb0\x10\xbe\xeb\xfa\x00", "incan.graph.executable/1/ProviderOperationInput", [
         ModelField(identity=b"\x65\x58\x83\x83\x31\xb7", name="slot", storage="u64", canonical=true),
         ModelField(identity=b"\x4e\x4e\x06\xb0\x77\xa7", name="written_position", storage="u64", canonical=true),
@@ -923,6 +1005,7 @@ def describe_provider_operation_input() -> Description:
     ])
 
 def describe_provider_operation_plan() -> Description:
+    """Describe a provider call with its operation, required capability, and checked inputs."""
     return model_description(b"\x7c\x25\x71\x8f\xbe\x28\x00", "incan.graph.executable/1/ProviderOperationPlan", [
         ModelField(identity=b"\x9b\xf5\xa2\x4e\x4a\xa7", name="operation", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x5c\x4c\x19\x64\x34\x0a", name="provider", storage="record@9cb60d7e2735", canonical=true),
@@ -933,6 +1016,7 @@ def describe_provider_operation_plan() -> Description:
     ])
 
 def describe_race_arm() -> Description:
+    """Describe the awaited value, binding, body, and result of a race arm."""
     return model_description(b"\xd0\x04\x2a\x6e\x5a\xd0\x00", "incan.graph.executable/1/RaceArm", [
         ModelField(identity=b"\xeb\x77\x60\x72\x52\xd4", name="awaitable", storage="enum@ff6ff3cd7413", canonical=true),
         ModelField(identity=b"\x80\xf7\x0a\xfe\xef\x3c", name="binding", storage="record@41bbcf7a3323", canonical=true),
@@ -941,6 +1025,7 @@ def describe_race_arm() -> Description:
     ])
 
 def describe_reflection_operation() -> Description:
+    """Distinguish metadata, typed and string projections, and built-in reflection."""
     return enum_schema(b"\xaa\x74\x9c\x8f\xb7\x99\x00", "incan.graph.executable/1/ReflectionOperation", [
         variant_schema(b"\x9e\xdd\xf5\x73\xcb\x50", "Metadata", []),
         variant_schema(b"\x81\x62\x25\x39\xb1\x5e", "TypedValue", []),
@@ -952,6 +1037,7 @@ def describe_reflection_operation() -> Description:
     ])
 
 def describe_result_method_id() -> Description:
+    """Identify built-in Result operations for transforming, inspecting, or recovering values."""
     return enum_schema(b"\xfe\xc2\xbd\xc7\xc8\xf3\x00", "incan.graph.executable/1/ResultMethodId", [
         variant_schema(b"\xbe\x17\x6b\x00\x15\xc4", "Map", []),
         variant_schema(b"\xc4\x3b\xc5\x84\xf6\x37", "MapErr", []),
@@ -966,6 +1052,7 @@ def describe_result_method_id() -> Description:
     ])
 
 def describe_result_variant() -> Description:
+    """Describe the success or error payload and the checked types of both alternatives."""
     return model_description(b"\x8a\x76\x81\xc9\xd6\xff\x00", "incan.graph.executable/1/ResultVariant", [
         ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@7f00146bb601", canonical=true),
         ModelField(identity=b"\x23\x9f\x59\xed\x55\xe7", name="payload", storage="enum@ff6ff3cd7413", canonical=true),
@@ -975,12 +1062,14 @@ def describe_result_variant() -> Description:
     ])
 
 def describe_result_variant_kind() -> Description:
+    """Distinguish the success and error alternatives of Result."""
     return enum_schema(b"\x7f\x00\x14\x6b\xb6\x01\x00", "incan.graph.executable/1/ResultVariantKind", [
         variant_schema(b"\x84\x3a\xc0\x11\x49\xcc", "Ok", []),
         variant_schema(b"\xf2\x65\xd4\xd8\xf5\xe4", "Err", []),
     ])
 
 def describe_returned_view() -> Description:
+    """Relate a returned borrowed view to the input slot and access mode that support it."""
     return model_description(b"\x30\x84\xd1\xc0\x25\x90\x00", "incan.graph.executable/1/ReturnedView", [
         ModelField(identity=b"\x65\x58\x83\x83\x31\xb7", name="slot", storage="u64", canonical=true),
         ModelField(identity=b"\xa0\x56\x1f\xd6\x49\xcd", name="access", storage="enum@e1e24db15d4d", canonical=true),
@@ -989,6 +1078,7 @@ def describe_returned_view() -> Description:
     ])
 
 def describe_rvalue() -> Description:
+    """Distinguish checked computations that produce a value, including operations, aggregates, and closures."""
     return enum_schema(b"\x84\xb7\x51\x50\xd2\xeb\x00", "incan.graph.executable/1/Rvalue", [
         variant_schema(b"\xc3\x6d\x81\x9e\x7b\xc6", "Use", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@ff6ff3cd7413", canonical=true)]),
         variant_schema(b"\xe7\x16\x13\x91\x6b\x9e", "UnaryOp", [ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="enum@f8a76f1dfc8b", canonical=true), ModelField(identity=b"\x84\xff\x87\x3b\xc5\x1d", name="arg1", storage="enum@ff6ff3cd7413", canonical=true)]),
@@ -1006,11 +1096,13 @@ def describe_rvalue() -> Description:
     ])
 
 def describe_scope_id() -> Description:
+    """Identify a lexical scope by its body-local index."""
     return model_description(b"\xd9\x1d\xc2\x1d\x69\x81\x00", "incan.graph.executable/1/ScopeId", [
         ModelField(identity=b"\xcc\x1d\x0d\xe5\xa7\x73", name="arg0", storage="u32", canonical=true),
     ])
 
 def describe_scope_info() -> Description:
+    """Describe a lexical scope's identity, enclosing scope, and source span."""
     return model_description(b"\xdf\xf2\xc3\x9a\xbe\x85\x00", "incan.graph.executable/1/ScopeInfo", [
         ModelField(identity=b"\xa5\x61\x45\x27\x0c\xe6", name="id", storage="record@d91dc21d6981", canonical=true),
         ModelField(identity=b"\xe4\x71\x25\x96\x8b\x3b", name="parent", storage="option<record@d91dc21d6981>", canonical=true),
@@ -1018,30 +1110,35 @@ def describe_scope_info() -> Description:
     ])
 
 def describe_set_method_id() -> Description:
+    """Identify built-in set insertion and membership operations."""
     return enum_schema(b"\x74\x71\xc8\x41\xce\x96\x00", "incan.graph.executable/1/SetMethodId", [
         variant_schema(b"\x9f\xd7\x28\xc6\x6c\x9a", "Add", []),
         variant_schema(b"\x2e\xae\xcb\x3d\x0c\xf1", "Contains", []),
     ])
 
 def describe_spread_element() -> Description:
+    """Record the operand being spread and the kind of expansion it uses."""
     return model_description(b"\x8e\x35\xf7\xfd\x7a\xbf\x00", "incan.graph.executable/1/SpreadElement", [
         ModelField(identity=b"\x41\xcf\x67\x94\xba\x42", name="source", storage="enum@ff6ff3cd7413", canonical=true),
         ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@2efe672dced1", canonical=true),
     ])
 
 def describe_spread_kind() -> Description:
+    """Distinguish expansion of a positional sequence from expansion of a mapping."""
     return enum_schema(b"\x2e\xfe\x67\x2d\xce\xd1\x00", "incan.graph.executable/1/SpreadKind", [
         variant_schema(b"\x07\x40\xf4\xba\xde\x2a", "Sequence", []),
         variant_schema(b"\x1f\xf9\xa5\xf8\xb4\xbd", "Mapping", []),
     ])
 
 def describe_statement() -> Description:
+    """Associate an executable statement with its source span."""
     return model_description(b"\xb1\x7c\xd3\x73\xd0\xcc\x00", "incan.graph.executable/1/Statement", [
         ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@4682eac32958", canonical=true),
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
     ])
 
 def describe_statement_kind() -> Description:
+    """Distinguish checked actions for control flow, calls, storage, and asynchronous execution."""
     return enum_schema(b"\x46\x82\xea\xc3\x29\x58\x00", "incan.graph.executable/1/StatementKind", [
         variant_schema(b"\x7a\xff\x0a\x0a\xf1\x61", "UnsafeRegion", [ModelField(identity=b"\x29\xf2\x79\x39\x14\xd5", name="acknowledgment", storage="record@e823264185d9", canonical=true), ModelField(identity=b"\x23\x0d\x83\x58\xdc\x8e", name="body", storage="record@c94b692ae8f8", canonical=true)]),
         variant_schema(b"\x8e\xce\x89\x5c\x9b\x32", "Assign", [ModelField(identity=b"\x81\xdf\x63\x58\x0c\xc9", name="place", storage="record@cd179a1be11a", canonical=true), ModelField(identity=b"\x74\xda\x0d\x30\x7b\x24", name="rvalue", storage="enum@84b75150d2eb", canonical=true)]),
@@ -1063,6 +1160,7 @@ def describe_statement_kind() -> Description:
     ])
 
 def describe_string_method_id() -> Description:
+    """Identify built-in string operations for transformation, search, and inspection."""
     return enum_schema(b"\x03\xcd\x29\xea\xcd\x38\x00", "incan.graph.executable/1/StringMethodId", [
         variant_schema(b"\xad\xa6\xd7\xa6\x62\xf0", "Upper", []),
         variant_schema(b"\x4e\x8b\xbf\x3a\x2b\xea", "Lower", []),
@@ -1082,6 +1180,7 @@ def describe_string_method_id() -> Description:
     ])
 
 def describe_try_error_routing() -> Description:
+    """Distinguish direct error propagation, propagation requiring conversion, and unresolved routing."""
     return enum_schema(b"\x5f\x9b\x4d\x49\x6e\x2c\x00", "incan.graph.executable/1/TryErrorRouting", [
         variant_schema(b"\x0c\x3b\x7e\x50\xd1\x5d", "SameType", [ModelField(identity=b"\xe5\xbd\xba\x7c\x7b\xee", name="error_type", storage="enum@b0e0f36c4c22", canonical=true)]),
         variant_schema(b"\x85\x77\xfb\x80\xe8\xd0", "ConversionRequired", [ModelField(identity=b"\xe6\x35\xed\xd7\xd1\xe1", name="source_error_type", storage="enum@b0e0f36c4c22", canonical=true), ModelField(identity=b"\x71\x75\x5d\xcb\x33\x4f", name="destination_error_type", storage="enum@b0e0f36c4c22", canonical=true)]),
@@ -1089,6 +1188,7 @@ def describe_try_error_routing() -> Description:
     ])
 
 def describe_type_metadata_operation() -> Description:
+    """Distinguish type metadata queries for a class name, field count, or field list."""
     return enum_schema(b"\x08\xb4\x6c\x68\xca\xb8\x00", "incan.graph.executable/1/TypeMetadataOperation", [
         variant_schema(b"\x44\xf6\x4e\xda\xc6\x26", "ClassName", []),
         variant_schema(b"\xa7\x8a\xcb\x8e\xeb\xb4", "FieldCount", []),
@@ -1096,6 +1196,7 @@ def describe_type_metadata_operation() -> Description:
     ])
 
 def describe_type_metadata_target() -> Description:
+    """Record the owner, receiver type, and selected operation of a type metadata access."""
     return model_description(b"\xa0\xf0\x8c\xd5\x09\x74\x00", "incan.graph.executable/1/TypeMetadataTarget", [
         ModelField(identity=b"\xe3\x1a\xb6\x43\xc4\x4f", name="member", storage="record@28cdd429f7ec", canonical=true),
         ModelField(identity=b"\x4c\x10\x29\x69\x7e\xe3", name="owner", storage="record@28cdd429f7ec", canonical=true),
@@ -1104,6 +1205,7 @@ def describe_type_metadata_target() -> Description:
     ])
 
 def describe_typed_numeric_constant() -> Description:
+    """Distinguish signed, unsigned, floating-point, and decimal constant encodings."""
     return enum_schema(b"\xdb\xde\x2d\xd7\xbe\xfe\x00", "incan.graph.executable/1/TypedNumericConstant", [
         variant_schema(b"\x08\x25\x15\x62\xb3\x40", "Signed", [ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@6c502ac236f1", canonical=true), ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="i128", canonical=true)]),
         variant_schema(b"\x9d\xaf\x8e\x05\xc6\x84", "Unsigned", [ModelField(identity=b"\x0b\x27\xc1\x58\xfe\xb3", name="kind", storage="enum@6c502ac236f1", canonical=true), ModelField(identity=b"\xcd\x42\x40\x4d\x52\xad", name="value", storage="u128", canonical=true)]),
@@ -1113,6 +1215,7 @@ def describe_typed_numeric_constant() -> Description:
     ])
 
 def describe_un_op() -> Description:
+    """Distinguish numeric negation, logical negation, and bitwise inversion."""
     return enum_schema(b"\xf8\xa7\x6f\x1d\xfc\x8b\x00", "incan.graph.executable/1/UnOp", [
         variant_schema(b"\xee\x02\xb7\xe6\xde\xb6", "Neg", []),
         variant_schema(b"\xa3\xcb\x7f\xba\x63\x8e", "Not", []),
@@ -1120,6 +1223,7 @@ def describe_un_op() -> Description:
     ])
 
 def describe_unsafe_acknowledgment() -> Description:
+    """Record the receipt and exact source scope of an unsafe acknowledgment."""
     return model_description(b"\xe8\x23\x26\x41\x85\xd9\x00", "incan.graph.executable/1/UnsafeAcknowledgment", [
         ModelField(identity=b"\x6f\x32\x86\x09\x10\xca", name="receipt", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
@@ -1127,6 +1231,7 @@ def describe_unsafe_acknowledgment() -> Description:
     ])
 
 def describe_value_enum_variant_target() -> Description:
+    """Retain declaration IDs and canonical identities for a value enum variant."""
     return model_description(b"\x87\xcc\x03\xd7\x91\x88\x00", "incan.graph.executable/1/ValueEnumVariantTarget", [
         ModelField(identity=b"\xd4\x4a\xf7\xff\xba\x27", name="enum_declaration_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\xf0\x00\x32\x14\xc9\x67", name="enum_canonical", storage="record@28cdd429f7ec", canonical=true),

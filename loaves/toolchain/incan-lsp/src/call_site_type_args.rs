@@ -660,7 +660,9 @@ fn push_local_type_completions(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        Type, call_site_innermost_type_at_offset, offset_in_call_site_type_argument_list, outer_call_site_type_brackets,
+    };
     use incan_frontend::{lexer, parser};
 
     #[test]

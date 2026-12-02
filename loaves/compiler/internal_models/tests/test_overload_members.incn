@@ -5,6 +5,7 @@ from record_scope import ReadScope, RecordKey, RecordRead
 
 
 pub def test_only_a_complete_scoped_lookup_can_authenticate_overload_members() -> Result[None, str]:
+    """Require canonical signatures from a complete lookup bound to the requesting package."""
     rows = [["reader", "main", "Describable", "describe", "signature:int", "signature:str"]]
     lookups = read_method_lookups(encode_method_lookups(rows)?)?
     assert lookups.groups["reader"][0].candidates == ["signature:int", "signature:str"]

@@ -41,7 +41,7 @@ pub def standard_graphs(
     for package in standard_packages(reader)?:
         available[package.name] = package.root
     # 2. One reading covers the selected units and every published standard graph, each read once.
-    mut origins = read_origins_of(units + published_standard_graphs(available, profile, exclude), toolchain)?
+    mut origins = read_origins_of(units + published_standard_graphs(available, profile, exclude)?, toolchain)?
     mut graphs: list[GraphUnit] = []
     mut seen = [exclude] + [unit.package for unit in units if unit.package in available]
     mut queue = units
@@ -63,19 +63,21 @@ pub def standard_graphs(
     return Ok(graphs)
 
 
-def published_standard_graphs(available: Dict[str, str], profile: str, exclude: str) -> list[GraphUnit]:
-    """The graph each available standard package published for `profile`, but the excluded one's."""
+def published_standard_graphs(
+    available: Dict[str, str], profile: str, exclude: str,
+) -> Result[list[GraphUnit], str]:
+    """
+    The graph each available standard package published for `profile`, but the excluded one's; a home that cannot be
+    located is refused, since no standard package's artifacts can be found without it.
+    """
     mut published: list[GraphUnit] = []
     for package in sorted([name for name in available.keys()]):
         if package == exclude:
             continue
-        match standard_artifact_dir(package, profile):
-            Ok(directory) =>
-                graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
-                if graph.is_file():
-                    published.append(GraphUnit(path=graph, root=Path(f"@std/{package}"), package=package))
-            Err(_) => pass
-    return published
+        graph = standard_artifact_dir(package, profile)?.joinpath(f"{artifact_stem(package)}.incngraph")
+        if graph.is_file():
+            published.append(GraphUnit(path=graph, root=Path(f"@std/{package}"), package=package))
+    return Ok(published)
 
 
 def origin_package(line: str, available: Dict[str, str], seen: list[str]) -> Result[Option[str], str]:

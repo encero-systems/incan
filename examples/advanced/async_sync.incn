@@ -11,6 +11,7 @@ from std.async.sync import Mutex, RwLock, Semaphore, Barrier
 
 
 async def increment_worker(counter: Mutex[int], id: int, times: int) -> None:
+    """Acquire the mutex once per increment and print the protected value."""
     for i in range(0..times):
         guard = await counter.lock()
         val: int = guard.get()
@@ -20,6 +21,7 @@ async def increment_worker(counter: Mutex[int], id: int, times: int) -> None:
 
 
 async def mutex_demo() -> None:
+    """Join both increment workers before reading the shared counter."""
     println("=== Mutex Demo ===")
     println("Multiple workers safely incrementing a shared counter:")
     counter = Mutex.new(0)
@@ -41,6 +43,7 @@ async def mutex_demo() -> None:
 # RwLock: Multiple readers OR single writer
 
 async def reader(config: RwLock[int], id: int) -> None:
+    """Take two shared read guards and print the value observed under each."""
     for i in range(0..2):
         guard = await config.read()
         println(f"  Reader {id}: value = {guard.get()}")
@@ -48,6 +51,7 @@ async def reader(config: RwLock[int], id: int) -> None:
 
 
 async def writer(config: RwLock[int]) -> None:
+    """Delay briefly before taking an exclusive guard and updating the value."""
     await sleep(0.03)
     guard = await config.write()
     println(f"  Writer: updating to 100")
@@ -55,6 +59,7 @@ async def writer(config: RwLock[int]) -> None:
 
 
 async def rwlock_demo() -> None:
+    """Run two readers with a writer and read the final value after all three finish."""
     println("=== RwLock Demo ===")
     println("Multiple readers and a single writer:")
     config = RwLock.new(42)
@@ -80,6 +85,7 @@ async def rwlock_demo() -> None:
 # Semaphore: Limit concurrent operations
 
 async def limited_worker(sem: Semaphore, id: int) -> None:
+    """Hold one permit during the simulated work and report acquisition failure."""
     println(f"  Worker {id}: waiting...")
     match await sem.acquire():
         Ok(permit) =>
@@ -90,6 +96,7 @@ async def limited_worker(sem: Semaphore, id: int) -> None:
 
 
 async def semaphore_demo() -> None:
+    """Share two permits among four workers and report any join failures."""
     println("=== Semaphore Demo ===")
     println("4 workers, but only 2 permits (max 2 concurrent):")
     sem = Semaphore.new(2)
@@ -108,6 +115,7 @@ async def semaphore_demo() -> None:
 # Barrier: Sync N tasks at a checkpoint
 
 async def stage_worker(barrier: Barrier, id: int, delay: float) -> None:
+    """Wait at the checkpoint before proceeding to stage two."""
     println(f"  Worker {id}: stage 1")
     await sleep(delay)
     println(f"  Worker {id}: at barrier...")
@@ -116,6 +124,7 @@ async def stage_worker(barrier: Barrier, id: int, delay: float) -> None:
 
 
 async def barrier_demo() -> None:
+    """Start workers with staggered arrivals and release them together at the barrier."""
     println("=== Barrier Demo ===")
     println("3 workers sync at a barrier before stage 2:")
     barrier = Barrier.new(3)
@@ -136,6 +145,7 @@ async def barrier_demo() -> None:
 
 
 async def main() -> None:
+    """Run the lock, semaphore, and barrier demonstrations in sequence."""
     println("Async Synchronization Primitives")
     println("================================")
     println("")

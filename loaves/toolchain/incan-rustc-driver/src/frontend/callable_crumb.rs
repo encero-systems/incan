@@ -54,12 +54,17 @@ pub(super) fn decode(bytes: &[u8], module: &CompilerNodeId, source: &str) -> Res
         return Err("callable inventory exceeds its byte limit".into());
     }
     let root = to_cell(internal_models::decode_callable_inventory(&bytes.to_vec())?)?;
-    CallableBodyProducts::from_crumb_fields(root, module, source, &CheckerRows)
+    Ok(CallableBodyProducts::from_crumb_fields(
+        root,
+        module,
+        source,
+        &CheckerRows,
+    )?)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{CallableBodyProducts, CompilerNodeId, decode, encode};
     use incan_frontend::body_ir::{BodyIrContext, ContextModules, ProviderOperationCatalog, build_body_ir_module};
     use incan_frontend::{lexer, parser, typechecker::TypeChecker};
 

@@ -1,4 +1,4 @@
-use super::*;
+use super::{BodyIrContext, ProviderOperationCatalog, TypeCheckInfo, TypeChecker, bir};
 
 /// The actual checked generic metadata body must survive publication, not merely a fabricated method target.
 #[test]

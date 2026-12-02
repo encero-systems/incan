@@ -23,9 +23,12 @@ from relink_driver import (
     withdraw_installed_providers,
 )
 from release_support import TOOLCHAIN_DIRECTORY, digest
+from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
 # The fields of an installed manifest every compiler home needs, before its registry fields.
 const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
+# Where the entry directory sits in an installed registry path `registry/entries/sha256-DIGEST/...`.
+const ENTRY_COMPONENT: int = 2
 
 
 def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
@@ -38,36 +41,34 @@ def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
     4. Standard publication that replaces provider paths changes it again and the compiler home names the final
        installed providers, never the earlier home.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     installed = temporary.path().joinpath("home")
     compiler = installed.joinpath("compiler-build")
     toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain)?
     manifest = toolchain.joinpath("toolchain.json")
-    manifest
-        .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[]}")
-        .map_err((error) => error.message())?
+    io_result(
+        manifest.write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[]}"),
+    )?
     # 1. A new compiler home has no manifest yet.
     assert prepare_compiler_home(installed, compiler)?
     # 2. The same installation leaves it as it is.
     assert not prepare_compiler_home(installed, compiler)?
     # 3. Another driver is another manifest.
-    manifest
-        .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[]}")
-        .map_err((error) => error.message())?
+    io_result(
+        manifest.write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[]}"),
+    )?
     assert prepare_compiler_home(installed, compiler)?
     # 4. Provider publication happens after driver installation during a standard relink.
-    manifest
-        .write_bytes(
-            b"{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"final_provider\",\"path\":\"native/final/libfinal.rlib\"}],\"search\":[\"native/final\"]}",
-        )
-        .map_err((error) => error.message())?
+    io_result(
+        manifest
+            .write_bytes(
+                b"{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"final_provider\",\"path\":\"native/final/libfinal.rlib\"}],\"search\":[\"native/final\"]}",
+            ),
+    )?
     assert prepare_compiler_home(installed, compiler)?
-    compiler_text = compiler
-        .joinpath(TOOLCHAIN_DIRECTORY + "/toolchain.json")
-        .read_text("utf-8", "strict")
-        .map_err((error) => error.message())?
-    final_root = installed.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY + "/native/final")
+    compiler_text = read(compiler.joinpath(TOOLCHAIN_DIRECTORY + "/toolchain.json"))?
+    final_root = io_result(installed.resolve())?.joinpath(TOOLCHAIN_DIRECTORY + "/native/final")
     assert final_root.0 in compiler_text, compiler_text
     assert not prepare_compiler_home(installed, compiler)?
     return Ok(None)
@@ -82,18 +83,19 @@ def test_standard_provider_refresh_rebinds_and_readmits_the_compiler_home() -> R
     2. Replacing only extern and search paths triggers a second admission.
     3. The compiler manifest names only the final providers under the installed home.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     installed = temporary.path().joinpath("home")
     compiler = installed.joinpath("compiler-build")
     toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("native/seed").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("native/final").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("native/seed"))?
+    make_directory(toolchain.joinpath("native/final"))?
     manifest = toolchain.joinpath("toolchain.json")
-    manifest
-        .write_bytes(
-            b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"provider\",\"path\":\"native/seed/libprovider.rlib\"}],\"search\":[\"native/seed\"]}",
-        )
-        .map_err((error) => error.message())?
+    io_result(
+        manifest
+            .write_bytes(
+                b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"provider\",\"path\":\"native/seed/libprovider.rlib\"}],\"search\":[\"native/seed\"]}",
+            ),
+    )?
     requests = temporary.path().joinpath("requests")
     builder = temporary.path().joinpath("accepting")
     script = "#!/bin/sh\nprintf '%s %s\\n' \"$INCAN_HOME\" \"$*\" >> " + requests.0 + "\necho re-admitted\n"
@@ -102,24 +104,22 @@ def test_standard_provider_refresh_rebinds_and_readmits_the_compiler_home() -> R
     refresh_compiler_home(builder.0, installed, compiler, [], true)?
     refresh_compiler_home(builder.0, installed, compiler, [], true)?
     # 2. Standard publication changes provider paths without changing the driver.
-    manifest
-        .write_bytes(
-            b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"provider\",\"path\":\"native/final/libprovider.rlib\"}],\"search\":[\"native/final\"]}",
-        )
-        .map_err((error) => error.message())?
+    io_result(
+        manifest
+            .write_bytes(
+                b"{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[{\"name\":\"provider\",\"path\":\"native/final/libprovider.rlib\"}],\"search\":[\"native/final\"]}",
+            ),
+    )?
     refresh_compiler_home(builder.0, installed, compiler, [], true)?
-    recorded = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    recorded = read(requests)?
     expected = f"{compiler.0} --internal-readmit\n{compiler.0} --internal-readmit\n"
     assert recorded == expected, recorded
     # 3. Only the final installed provider paths remain in the compiler manifest.
-    compiler_text = compiler
-        .joinpath(TOOLCHAIN_DIRECTORY + "/toolchain.json")
-        .read_text("utf-8", "strict")
-        .map_err((error) => error.message())?
-    root = installed.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY + "/native")
+    compiler_text = read(compiler.joinpath(TOOLCHAIN_DIRECTORY + "/toolchain.json"))?
+    root = io_result(installed.resolve())?.joinpath(TOOLCHAIN_DIRECTORY + "/native")
     assert root.joinpath("final").0 in compiler_text, compiler_text
     assert root.joinpath("seed").0 not in compiler_text, compiler_text
-    require_moved_compiler_runtime(temporary.path().resolve().map_err((error) => error.message())?, builder, requests)?
+    require_moved_compiler_runtime(io_result(temporary.path().resolve())?, builder, requests)?
     return Ok(None)
 
 
@@ -131,49 +131,49 @@ def require_moved_compiler_runtime(scratch: Path, builder: Path, requests: Path)
     cache = Path("cache/installed-rust")
     member = cache.joinpath("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/sysroot")
     original = home.joinpath(member.0)
-    original.mkdir(true, true).map_err((error) => error.message())?
-    original.joinpath("state").write_bytes(b"immutable runtime").map_err((error) => error.message())?
-    toolchain.joinpath("registry").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(original)?
+    io_result(original.joinpath("state").write_bytes(b"immutable runtime"))?
+    make_directory(toolchain.joinpath("registry"))?
     # An absolute driver keeps the copied compiler manifest bytes identical across the move.
     write_manifest(toolchain, "{\"driver\":\"/immutable/driver\",\"sysroot\":\"sysroot\",\"externs\":[]}")?
-    toolchain.joinpath("sysroot").symlink_to(Path("../../").joinpath(member.0)).map_err((error) => error.message())?
+    io_result(toolchain.joinpath("sysroot").symlink_to(Path("../../").joinpath(member.0)))?
     refresh_compiler_home(builder.0, home, compiler, [], true)?
     source_alias = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("sysroot")
     assert manifest_path(source_alias.parent(), "sysroot")? == source_alias.0
-    assert source_alias.resolve().map_err((error) => error.message())?.0 == original.0
+    assert io_result(source_alias.resolve())?.0 == original.0
 
     moved_home = scratch.joinpath("moved-retained-home")
-    _ = home.copy(moved_home, false, true).map_err((error) => error.message())?
+    _ = io_result(home.copy(moved_home, false, true))?
     moved_compiler = moved_home.joinpath("compiler-build")
     moved_alias = moved_compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath("sysroot")
-    assert moved_alias.resolve().map_err((error) => error.message())?.0 == original.0
+    assert io_result(moved_alias.resolve())?.0 == original.0
     missing_builder = scratch.joinpath("missing-builder")
     match refresh_compiler_home(missing_builder.0, moved_home, moved_compiler, [], true):
         Err(reason) => assert reason.contains(f"cannot run {missing_builder.0}:"), reason
         Ok(_) => return Err("the missing builder must leave the changed runtime awaiting admission")
-    assert moved_alias.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(member.0).0
+    assert io_result(moved_alias.resolve())?.0 == moved_home.joinpath(member.0).0
     copied_cache = moved_compiler.joinpath(cache.0)
-    assert copied_cache.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(cache.0).0
+    assert io_result(copied_cache.resolve())?.0 == moved_home.joinpath(cache.0).0
     copied_registry = moved_alias.parent().joinpath("registry")
     moved_registry = moved_home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("registry")
-    assert copied_registry.resolve().map_err((error) => error.message())?.0 == moved_registry.0
-    assert source_alias.resolve().map_err((error) => error.message())?.0 == original.0
-    assert original.joinpath("state").read_bytes().map_err((error) => error.message())? == b"immutable runtime"
+    assert io_result(copied_registry.resolve())?.0 == moved_registry.0
+    assert io_result(source_alias.resolve())?.0 == original.0
+    assert io_result(original.joinpath("state").read_bytes())? == b"immutable runtime"
 
-    before = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    before = read(requests)?
     refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
     refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
-    after = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    after = read(requests)?
     request = f"{moved_compiler.0} --internal-readmit\n"
     assert after == before + request, after
 
     # Restoring the cache link re-establishes admission even when the alias and manifest already select this root.
-    copied_cache.unlink().map_err((error) => error.message())?
+    io_result(copied_cache.unlink())?
     refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
     refresh_compiler_home(builder.0, moved_home, moved_compiler, [], true)?
-    repaired = requests.read_text("utf-8", "strict").map_err((error) => error.message())?
+    repaired = read(requests)?
     assert repaired == after + request, repaired
-    assert moved_alias.resolve().map_err((error) => error.message())?.0 == moved_home.joinpath(member.0).0
+    assert io_result(moved_alias.resolve())?.0 == moved_home.joinpath(member.0).0
     return Ok(None)
 
 
@@ -188,12 +188,12 @@ def test_the_compiler_home_reads_an_installed_registry_through_its_own_link() ->
        installed one.
     3. A registry the installation names by an absolute path elsewhere stays as written.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     installed = temporary.path().joinpath("home")
     compiler = installed.joinpath("compiler-build")
     toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("registry").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("registry/closure.json").write_bytes(b"installed closure").map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("registry"))?
+    io_result(toolchain.joinpath("registry/closure.json").write_bytes(b"installed closure"))?
     registry_extern = "{\"name\":\"serde\",\"path\":\"registry/entries/sha256-a/artifacts/libserde.rlib\"}"
     native_extern = "{\"name\":\"native\",\"path\":\"native/final/libnative.rlib\"}"
     providers = f"\"externs\":[{registry_extern},{native_extern}],\"search\":[\"registry\",\"registry/entries/sha256-a/artifacts\",\"registry/../native\",\"registry-other\",\"native/final\"],"
@@ -201,37 +201,31 @@ def test_the_compiler_home_reads_an_installed_registry_through_its_own_link() ->
     write_manifest(toolchain, MANIFEST_HEAD.replace("\"externs\":[],", providers) + registry)?
     _ = prepare_compiler_home(installed, compiler)?
     # 1. Both resolve against the compiler home's own toolchain directory, inside its `registry` link.
-    selected = compiler.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY)
+    selected = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
     units = manifest_path(selected, "registry_units")?
     assert units == selected.joinpath("registry/closure.json").0, units
     lock = manifest_path(selected, "registry_lock")?
     assert lock == selected.joinpath("registry/selected.json").0, lock
-    compiler_text = selected.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    compiler_manifest = JsonValue.parse(compiler_text).map_err((error) => error.message())?
-    externs = compiler_manifest
-        .require("externs")
-        .and_then((value) => value.expect_array())
-        .map_err((error) => error.message())?
-    serde = externs[0].require("path").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    compiler_text = read(selected.joinpath("toolchain.json"))?
+    compiler_manifest = json_result(JsonValue.parse(compiler_text))?
+    externs = required_items(compiler_manifest, "externs")?
+    serde = required_text(externs[0], "path")?
     assert serde == "registry/entries/sha256-a/artifacts/libserde.rlib", serde
-    search = compiler_manifest
-        .require("search")
-        .and_then((value) => value.expect_array())
-        .map_err((error) => error.message())?
-    registry_root = search[0].expect_str().map_err((error) => error.message())?
+    search = required_items(compiler_manifest, "search")?
+    registry_root = json_result(search[0].expect_str())?
     assert registry_root == "registry", registry_root
-    registry_search = search[1].expect_str().map_err((error) => error.message())?
+    registry_search = json_result(search[1].expect_str())?
     assert registry_search == "registry/entries/sha256-a/artifacts", registry_search
     # 2. The link selects the installed tree, while providers outside it stay anchored to the installed home.
-    assert Path(units).read_bytes().map_err((error) => error.message())? == b"installed closure"
-    installed_toolchain = toolchain.resolve().map_err((error) => error.message())?
-    native = externs[1].require("path").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    assert io_result(Path(units).read_bytes())? == b"installed closure"
+    installed_toolchain = io_result(toolchain.resolve())?
+    native = required_text(externs[1], "path")?
     assert native == installed_toolchain.joinpath("native/final/libnative.rlib").0, native
-    escaped_search = search[2].expect_str().map_err((error) => error.message())?
+    escaped_search = json_result(search[2].expect_str())?
     assert escaped_search == installed_toolchain.joinpath("registry/../native").0, escaped_search
-    adjacent_search = search[3].expect_str().map_err((error) => error.message())?
+    adjacent_search = json_result(search[3].expect_str())?
     assert adjacent_search == installed_toolchain.joinpath("registry-other").0, adjacent_search
-    native_search = search[4].expect_str().map_err((error) => error.message())?
+    native_search = json_result(search[4].expect_str())?
     assert native_search == installed_toolchain.joinpath("native/final").0, native_search
     # 3. An absolute registry outside the installation is not the compiler home's to rename.
     write_manifest(toolchain, MANIFEST_HEAD + "\"registry_units\":\"/elsewhere/closure.json\"}")?
@@ -253,40 +247,40 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
     installed_text = get_or("INCAN_HOME", "")
     if installed_text == "":
         return Err("INCAN_HOME is required for the real compiler-home readmission regression")
-    installed = Path(installed_text).resolve().map_err((error) => error.message())?
+    installed = io_result(Path(installed_text).resolve())?
     builder = installed.joinpath("bin/incan")
     if not builder.is_file():
         return Err(f"installed builder is missing: {builder.0}")
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     compiler = temporary.path().joinpath("compiler-build")
     _ = prepare_compiler_home(installed, compiler)?
-    toolchain = compiler.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY)
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
+    toolchain = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
     mut selected = ""
     for entry in (
-        manifest.require("externs").and_then((value) => value.expect_array()).map_err((error) => error.message())?
+        required_items(manifest, "externs")?
     ):
-        path = entry.require("path").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+        path = required_text(entry, "path")?
         if path.startswith("registry/entries/sha256-"):
             selected = path
     if selected == "":
         return Err("installed toolchain has no direct registry extern for the real readmission regression")
     artifact = toolchain.joinpath(selected)
     components = selected.split("/")
-    if len(components) < 3 or not components[2].startswith("sha256-"):
+    if len(components) < 3 or not components[ENTRY_COMPONENT].startswith("sha256-"):
         return Err(f"registry extern has no entry identity: {selected}")
-    identity = "sha256:" + components[2][len("sha256-"):]
+    identity = "sha256:" + components[ENTRY_COMPONENT][len("sha256-"):]
     # 2. The production reader authenticates the sibling alias as part of the compiler home's admission.
     installed_toolchain = installed.joinpath(TOOLCHAIN_DIRECTORY)
     installed_sysroot = installed_toolchain.joinpath("sysroot")
     if installed_sysroot.is_symlink() and manifest_path(installed_toolchain, "sysroot")? == installed_sysroot.0:
         sysroot = manifest_path(toolchain, "sysroot")?
         assert sysroot == toolchain.joinpath("sysroot").0
-        original = installed_sysroot.resolve().map_err((error) => error.message())?
-        assert Path(sysroot).resolve().map_err((error) => error.message())?.0 == original.0
+        original = io_result(installed_sysroot.resolve())?
+        assert io_result(Path(sysroot).resolve())?.0 == original.0
     readmit(builder.0, compiler, [])?
-    physical = artifact.resolve().map_err((error) => error.message())?
+    physical = io_result(artifact.resolve())?
     assert physical.0 != artifact.0
     directory = compiler.joinpath("cache/unit-admissions")
     for spelling in [artifact, physical]:
@@ -294,14 +288,14 @@ def test_the_compiler_home_readmits_a_direct_registry_extern_by_its_link_spellin
         current = directory.joinpath(f"{located}.crumb")
         mut admitted = ""
         if current.is_file():
-            raw = current.read_bytes().map_err((error) => error.message())?
+            raw = io_result(current.read_bytes())?
             proof = decode_unit_admission(raw, spelling.0)?
             assert proof.refusal == ""
             admitted = proof.identity
         else:
             legacy = directory.joinpath(f"{located}.json")
-            document = JsonValue.parse(legacy.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err((error) => error.message())?
-            admitted = document.require("unit").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+            document = json_result(JsonValue.parse(read(legacy)?))?
+            admitted = required_text(document, "unit")?
         assert admitted == identity, f"{spelling.0}: expected {identity}, admitted {admitted}"
     return Ok(None)
 
@@ -316,38 +310,38 @@ def test_the_compiler_home_reads_a_release_candidates_registry_where_the_candida
     1. The closure resolves in the candidate's toolchain directory, not under the compiler home's link.
     2. The producer's selection resolves in the candidate's toolchain directory too.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     producer = temporary.path().joinpath("seed/registry")
-    producer.joinpath("entries").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(producer.joinpath("entries"))?
     candidate = temporary.path().joinpath("build-home")
     compiler = candidate.joinpath("compiler-build")
     toolchain = candidate.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("registry").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("registry/closure.json").write_bytes(b"candidate closure").map_err((error) => error.message())?
-    toolchain.joinpath("registry/entries").symlink_to(producer.joinpath("entries")).map_err((error) => error.message())?
-    toolchain.joinpath("registry-producer").symlink_to(producer).map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("registry"))?
+    io_result(toolchain.joinpath("registry/closure.json").write_bytes(b"candidate closure"))?
+    io_result(toolchain.joinpath("registry/entries").symlink_to(producer.joinpath("entries")))?
+    io_result(toolchain.joinpath("registry-producer").symlink_to(producer))?
     registry_extern = "{\"name\":\"serde\",\"path\":\"registry/entries/sha256-a/artifacts/libserde.rlib\"}"
     providers = f"\"externs\":[{registry_extern}],\"search\":[\"registry/entries/sha256-a/artifacts\"],"
     registry = "\"registry_units\":\"registry/closure.json\",\"registry_lock\":\"registry-producer/selected.json\"}"
     write_manifest(toolchain, MANIFEST_HEAD.replace("\"externs\":[],", providers) + registry)?
     _ = prepare_compiler_home(candidate, compiler)?
-    selected = compiler.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY)
-    named = candidate.resolve().map_err((error) => error.message())?.joinpath(TOOLCHAIN_DIRECTORY)
+    selected = io_result(compiler.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    named = io_result(candidate.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
     # 1. The candidate's own closure, where the candidate's Loaves name its units.
     units = manifest_path(selected, "registry_units")?
     assert units == named.joinpath("registry/closure.json").0, units
     # 2. The producer's selection, as the candidate names it.
     lock = manifest_path(selected, "registry_lock")?
     assert lock == named.joinpath("registry-producer/selected.json").0, lock
-    text = selected.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
-    externs = manifest.require("externs").and_then((value) => value.expect_array()).map_err((error) => error.message())?
-    serde = externs[0].require("path").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    text = read(selected.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    externs = required_items(manifest, "externs")?
+    serde = required_text(externs[0], "path")?
     assert serde == named.joinpath("registry/entries/sha256-a/artifacts/libserde.rlib").0, serde
-    search = manifest.require("search").and_then((value) => value.expect_array()).map_err((error) => error.message())?
-    registry_search = search[0].expect_str().map_err((error) => error.message())?
+    search = required_items(manifest, "search")?
+    registry_search = json_result(search[0].expect_str())?
     assert registry_search == named.joinpath("registry/entries/sha256-a/artifacts").0, registry_search
-    require_release_seed_runtime(temporary.path().resolve().map_err((error) => error.message())?)?
+    require_release_seed_runtime(io_result(temporary.path().resolve())?)?
     return Ok(None)
 
 
@@ -355,19 +349,19 @@ def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
     """Preserve the source runtime while a release and its compiler home bind their own aliases."""
     root = scratch.joinpath("cache/release-rust")
         .joinpath("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb/toolchains/runtime")
-    root.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(root)?
     seed = scratch.joinpath("retained-seed").joinpath(TOOLCHAIN_DIRECTORY)
-    seed.mkdir(true, true).map_err((error) => error.message())?
-    seed.joinpath("sysroot").symlink_to(root).map_err((error) => error.message())?
+    make_directory(seed)?
+    io_result(seed.joinpath("sysroot").symlink_to(root))?
     raw = MANIFEST_HEAD + "\"search\":[]}"
-    manifest = JsonValue.parse(raw).map_err((error) => error.message())?
+    manifest = json_result(JsonValue.parse(raw))?
     candidate_home = scratch.joinpath("retained-candidate")
     candidate = candidate_home.joinpath(TOOLCHAIN_DIRECTORY)
-    candidate.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(candidate)?
     write_manifest(candidate, release_seed_manifest(manifest, seed, candidate)?)?
     candidate_alias = candidate.joinpath("sysroot")
     assert manifest_path(candidate, "sysroot")? == candidate_alias.0
-    assert candidate_alias.resolve().map_err((error) => error.message())?.0 == root.0
+    assert io_result(candidate_alias.resolve())?.0 == root.0
     assert manifest_path(candidate, "driver")? == seed.joinpath("bin/incan-rustc-driver-a").0
 
     compiler = candidate_home.joinpath("compiler-build")
@@ -375,33 +369,32 @@ def require_release_seed_runtime(scratch: Path) -> Result[None, str]:
     compiler_toolchain = compiler.joinpath(TOOLCHAIN_DIRECTORY)
     compiler_alias = compiler_toolchain.joinpath("sysroot")
     assert manifest_path(compiler_toolchain, "sysroot")? == compiler_alias.0
-    assert compiler_alias.resolve().map_err((error) => error.message())?.0 == root.0
-    assert seed.joinpath("sysroot").resolve().map_err((error) => error.message())?.0 == root.0
+    assert io_result(compiler_alias.resolve())?.0 == root.0
+    assert io_result(seed.joinpath("sysroot").resolve())?.0 == root.0
 
     configured = scratch.joinpath("configured-runtime")
-    configured.mkdir(true, true).map_err((error) => error.message())?
-    mut fields = JsonValue.parse(raw)
-        .and_then((value) => value.expect_object()).map_err((error) => error.message())?
+    make_directory(configured)?
+    mut fields = json_result(JsonValue.parse(raw).and_then((value) => value.expect_object()))?
     fields["sysroot"] = JsonValue.string(configured.0)
     other_candidate = scratch.joinpath("configured-candidate").joinpath(TOOLCHAIN_DIRECTORY)
-    other_candidate.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(other_candidate)?
     write_manifest(other_candidate, release_seed_manifest(JsonValue.object(fields), seed, other_candidate)?)?
     assert manifest_path(other_candidate, "sysroot")? == configured.0
-    assert other_candidate.joinpath("sysroot").resolve().map_err((error) => error.message())?.0 == configured.0
+    assert io_result(other_candidate.joinpath("sysroot").resolve())?.0 == configured.0
     return Ok(None)
 
 
 def write_manifest(toolchain: Path, text: str) -> Result[None, str]:
     """Write an installed toolchain's `toolchain.json`."""
     manifest = toolchain.joinpath("toolchain.json")
-    return manifest.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(manifest, text)
 
 
 def manifest_path(toolchain: Path, key: str) -> Result[str, str]:
     """A path the manifest in `toolchain` names, as a builder selecting that directory reads it."""
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
-    path: str = manifest.require(key).and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    path: str = required_text(manifest, key)?
     if path.startswith("/"):
         return Ok(path)
     return Ok(toolchain.joinpath(path).0)
@@ -414,7 +407,7 @@ def test_readmission_asks_the_builder_for_the_rewritten_home() -> Result[None, s
     1. A builder that accepts the request is run once, with `--internal-readmit`, that home and the removed files.
     2. A builder that refuses fails the relink with its message.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     home = temporary.path().joinpath("home")
     record = temporary.path().joinpath("requests")
     # 1. The stub records what it was asked and for which home.
@@ -422,7 +415,7 @@ def test_readmission_asks_the_builder_for_the_rewritten_home() -> Result[None, s
     script = "#!/bin/sh\nprintf '%s %s\\n' \"$INCAN_HOME\" \"$*\" >> " + record.0 + "\necho re-admitted\n"
     executable(accepting, script)?
     readmit(accepting.0, home, ["/old/bin/incan-rustc-driver-a"])?
-    requests = record.read_text("utf-8", "strict").map_err((error) => error.message())?
+    requests = read(record)?
     assert requests == f"{home.0} --internal-readmit /old/bin/incan-rustc-driver-a\n", requests
     # 2. A refusal names the home and keeps the builder's reason.
     refusing = temporary.path().joinpath("refusing")
@@ -440,19 +433,20 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     A relinked installation names its driver and Rust ABI cache relative to the toolchain, as an installed one does, so
     a copied or moved home uses and packs its own driver, never the one in the home it was relinked in.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("rust-abi").mkdir(true, true).map_err((error) => error.message())?
-    toolchain
-        .joinpath("toolchain.json")
-        .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}")
-        .map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("rust-abi"))?
+    io_result(
+        toolchain
+            .joinpath("toolchain.json")
+            .write_bytes(b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"),
+    )?
     built = temporary.path().joinpath("incan-rustc-driver")
-    built.write_bytes(b"driver").map_err((error) => error.message())?
+    io_result(built.write_bytes(b"driver"))?
     driver_digest = digest(built)?
     linker = temporary.path().joinpath("separate-view/incan-link")
-    linker.parent().mkdir(true, true).map_err((error) => error.message())?
-    linker.write_bytes(b"linker").map_err((error) => error.message())?
+    make_directory(linker.parent())?
+    io_result(linker.write_bytes(b"linker"))?
     reported = f"binary: {built.0}\nbinary: {linker.0}\n"
     selected = selected_driver_build(reported)?
     assert selected.executable.0 == built.0
@@ -464,16 +458,13 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     name = f"incan-rustc-driver-{suffix}"
     sysroot = fixture_sysroot(toolchain)?
     _ = install_driver(toolchain, selected.executable, selected.companion, sysroot.0, fixture_standard_abi)?
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
-    driver = manifest.require("driver").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    driver = required_text(manifest, "driver")?
     assert driver == f"bin/{name}", driver
-    caches: list[JsonValue] = manifest
-        .require("rust_abi")
-        .and_then((value) => value.expect_array())
-        .map_err((error) => error.message())?
+    caches: list[JsonValue] = required_items(manifest, "rust_abi")?
     assert len(caches) == 1
-    cache = caches[0].expect_str().map_err((error) => error.message())?
+    cache = json_result(caches[0].expect_str())?
     abi_digest = hexlify(sha256.digest(b"abi"))
     assert cache == f"rust-abi/std-{abi_digest}.rustabi", cache
     return Ok(None)
@@ -484,26 +475,21 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
     The bundle's compiler records describe the Loaves its own compiler built, so the relinked compiler keeps no pin to
     them, as a release candidate home keeps none.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("rust-abi").mkdir(true, true).map_err((error) => error.message())?
-    toolchain
-        .joinpath("toolchain.json")
-        .write_text(
-            "{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]," + "\"compiler_records\":{\"root\":\"compiler-records\",\"digest\":\"cf96ccd9\"}}",
-            "utf-8",
-            "strict",
-            None,
-        )
-        .map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("rust-abi"))?
+    write(
+        toolchain.joinpath("toolchain.json"),
+        "{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]," + "\"compiler_records\":{\"root\":\"compiler-records\",\"digest\":\"cf96ccd9\"}}",
+    )?
     built = temporary.path().joinpath("incan-rustc-driver")
-    built.write_bytes(b"driver").map_err((error) => error.message())?
+    io_result(built.write_bytes(b"driver"))?
     linker = built.parent().joinpath("incan-link")
-    linker.write_bytes(b"linker").map_err((error) => error.message())?
+    io_result(linker.write_bytes(b"linker"))?
     sysroot = fixture_sysroot(toolchain)?
     _ = install_driver(toolchain, built, linker, sysroot.0, fixture_standard_abi)?
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
     assert manifest.get("compiler_records") == None, text
     return Ok(None)
 
@@ -514,29 +500,24 @@ def test_a_standard_relink_withdraws_the_installed_providers_before_it_builds_su
     runtime or standard provider and which holds no standard Loaf: an edited support crate's dependents are then
     built against it, never left naming the installed one. Every other manifest field stays.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     home = temporary.path().joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     library = toolchain.joinpath("loaves/incan_stdlib_primitives/release")
-    library.mkdir(true, true).map_err((error) => error.message())?
-    library.joinpath("libincan_stdlib_primitives.rlib").write_bytes(b"rlib").map_err((error) => error.message())?
-    home.joinpath("native-support/earlier").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(library)?
+    io_result(library.joinpath("libincan_stdlib_primitives.rlib").write_bytes(b"rlib"))?
+    make_directory(home.joinpath("native-support/earlier"))?
     installed = "{\"name\":\"incan_std_primitives\",\"path\":\"native/a/libincan_std_primitives-0.rlib\"}"
-    toolchain
-        .joinpath("toolchain.json")
-        .write_text(
-            MANIFEST_HEAD.replace("\"externs\":[]", f"\"externs\":[{installed}]") + "\"search\":[\"native/a\"],\"registry_units\":\"registry/units.json\"}",
-            "utf-8",
-            "strict",
-            None,
-        )
-        .map_err((error) => error.message())?
+    write(
+        toolchain.joinpath("toolchain.json"),
+        MANIFEST_HEAD.replace("\"externs\":[]", f"\"externs\":[{installed}]") + "\"search\":[\"native/a\"],\"registry_units\":\"registry/units.json\"}",
+    )?
     withdraw_installed_providers(home)?
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
-    externs = manifest.require("externs").and_then((value) => value.expect_array()).map_err((e) => e.message())?
-    search = manifest.require("search").and_then((value) => value.expect_array()).map_err((e) => e.message())?
-    units = manifest.require("registry_units").and_then((value) => value.expect_str()).map_err((e) => e.message())?
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    externs = required_items(manifest, "externs")?
+    search = required_items(manifest, "search")?
+    units = required_text(manifest, "registry_units")?
     assert len(externs) == 0, text
     assert len(search) == 0, text
     assert units == "registry/units.json", text
@@ -579,20 +560,20 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     Both standard relinks into one lane build the helper with the seed's native sources and the driver with the
     candidate's, and a seed that names no commit is refused before any child runs.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     repo = root.joinpath("repo")
     oven = repo.joinpath("workspaces/oven")
     sources = oven.joinpath("src")
-    sources.mkdir(true, true).map_err((error) => error.message())?
-    oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n").map_err((error) => error.message())?
-    sources.joinpath("toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n").map_err((error) => error.message())?
+    make_directory(sources)?
+    io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
+    io_result(sources.joinpath("toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
     _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
     for generation in ["seed", "candidate"]:
         for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
             package = repo.joinpath(loaf)
-            package.mkdir(true, true).map_err((error) => error.message())?
-            package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")).map_err((error) => error.message())?
+            make_directory(package)?
+            io_result(package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")))?
         _ = fixture_git(repo, ["add", "."])?
         _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", generation])?
     seed = fixture_git(repo, ["rev-parse", "HEAD^"])?.strip()
@@ -601,7 +582,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     executable(builder, RELINK_OBSERVER)?
     home = root.joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain)?
     write_manifest(toolchain, MANIFEST_HEAD + "\"search\":[]}")?
     lane = root.joinpath("lane")
 
@@ -614,11 +595,11 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
         match run(observed_relink(repo, lane, home, builder, seed)):
             Ok(_) => assert false, "the fixture supplies no installable driver"
             Err(reason) => assert reason.startswith("driver build must report one incan-rustc-driver"), reason
-    actual = root.joinpath("requests").read_text("utf-8", "strict").map_err((error) => error.message())?
+    actual = read(root.joinpath("requests"))?
     expected = "helper:seed\ndriver:candidate:candidate\n" + "helper:seed\ndriver:candidate:candidate\n"
     assert actual == expected, f"source generations observed by relink children:\n{actual}"
     helper = lane.joinpath("out/native-builds/toolchain-native")
-    assert helper.read_bytes().map_err((error) => error.message())? == b"seed", "the helper published other source bytes"
+    assert io_result(helper.read_bytes())? == b"seed", "the helper published other source bytes"
     return Ok(None)
 
 
@@ -656,7 +637,7 @@ def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:
 
 def executable(path: Path, text: str) -> Result[None, str]:
     """Write a stub program the test runs in place of an Oven."""
-    path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(path, text)?
     status = Command.new("chmod").arg("755").arg(path.0).status().map_err((error) => error.to_string())?
     if not status.success():
         return Err(f"cannot make {path.0} executable")
@@ -665,19 +646,19 @@ def executable(path: Path, text: str) -> Result[None, str]:
 
 def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_one() -> Result[None, str]:
     """Select the current pair and sysroot ABI, preserving earlier files and refusing conflicting bytes."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
-    toolchain.joinpath("rust-abi").mkdir(true, true).map_err((error) => error.message())?
-    toolchain.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("rust-abi"))?
+    make_directory(toolchain.joinpath("bin"))?
     earlier = toolchain.joinpath("bin/incan-rustc-driver-a")
     earlier_linker = toolchain.joinpath("bin/incan-link-a")
-    earlier.write_bytes(b"old driver").map_err((error) => error.message())?
-    earlier_linker.write_bytes(b"old linker").map_err((error) => error.message())?
+    io_result(earlier.write_bytes(b"old driver"))?
+    io_result(earlier_linker.write_bytes(b"old linker"))?
     manifest = toolchain.joinpath("toolchain.json")
     original = b"{\"driver\":\"bin/incan-rustc-driver-a\",\"rust_abi\":[],\"sysroot\":\"sysroot\",\"externs\":[]}"
-    manifest.write_bytes(original).map_err((error) => error.message())?
+    io_result(manifest.write_bytes(original))?
     built = temporary.path().joinpath("incan-rustc-driver")
-    built.write_bytes(b"driver").map_err((error) => error.message())?
+    io_result(built.write_bytes(b"driver"))?
     source_linker = built.parent().joinpath("incan-link")
     driver_digest = digest(built)?
     sysroot = fixture_sysroot(toolchain)?
@@ -686,99 +667,97 @@ def test_a_relinked_driver_ships_its_development_linker_and_retires_the_earlier_
     match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
         Ok(_) => assert false, "installed a driver with no built companion"
         Err(message) => assert "needs a built companion" in message, message
-    assert manifest.read_bytes().map_err((error) => error.message())? == original
-    source_linker.write_bytes(b"first linker").map_err((error) => error.message())?
+    assert io_result(manifest.read_bytes())? == original
+    io_result(source_linker.write_bytes(b"first linker"))?
     first_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
     alias = temporary.path().joinpath("rust-sysroot-alias")
-    alias.symlink_to(sysroot).map_err((error) => error.message())?
+    io_result(alias.symlink_to(sysroot))?
     first = install_driver(toolchain, built, source_linker, alias.0, fixture_standard_abi)?
     assert first.name() == f"incan-rustc-driver-{first_suffix}"
     first_abi = selected_abi(toolchain)?
-    first_manifest = manifest.read_bytes().map_err((error) => error.message())?
+    first_manifest = io_result(manifest.read_bytes())?
     same = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
     assert same.0 == first.0
     assert selected_abi(toolchain)?.0 == first_abi.0
-    assert manifest.read_bytes().map_err((error) => error.message())? == first_manifest
+    assert io_result(manifest.read_bytes())? == first_manifest
 
     # 2. Changed metadata at the same sysroot path selects another ABI with the same driver and companion.
     metadata = sysroot.joinpath("fixture.abi")
-    metadata.write_bytes(b"changed abi").map_err((error) => error.message())?
+    io_result(metadata.write_bytes(b"changed abi"))?
     changed = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
     assert changed.0 == first.0
     changed_abi = selected_abi(toolchain)?
     assert changed_abi.0 != first_abi.0
-    assert first_abi.read_bytes().map_err((error) => error.message())? == b"abi"
-    assert changed_abi.read_bytes().map_err((error) => error.message())? == b"changed abi"
+    assert io_result(first_abi.read_bytes())? == b"abi"
+    assert io_result(changed_abi.read_bytes())? == b"changed abi"
 
     # 3. A changed companion selects a fresh pair while retaining the identical ABI.
-    source_linker.write_bytes(b"second linker").map_err((error) => error.message())?
+    io_result(source_linker.write_bytes(b"second linker"))?
     second_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
     second = install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi)?
     assert second.0 != first.0
     assert second.name() == f"incan-rustc-driver-{second_suffix}"
     assert selected_abi(toolchain)?.0 == changed_abi.0
-    before = manifest.read_bytes().map_err((error) => error.message())?
-    selected = JsonValue.parse(manifest.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err(
-        (error) => error.message(),
-    )?
-    relative = selected.require("driver").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    before = io_result(manifest.read_bytes())?
+    selected = json_result(JsonValue.parse(read(manifest)?))?
+    relative = required_text(selected, "driver")?
     assert relative == f"bin/{second.name()}", relative
 
     # 4. Neither a wrong ABI nor a wrong companion at a generation path changes the current manifest.
-    metadata.write_bytes(b"third abi").map_err((error) => error.message())?
+    io_result(metadata.write_bytes(b"third abi"))?
     third_abi_digest = hexlify(sha256.digest(b"third abi"))
     abi_conflict = toolchain.joinpath(f"rust-abi/std-{third_abi_digest}.rustabi")
-    abi_conflict.write_bytes(b"wrong abi").map_err((error) => error.message())?
+    io_result(abi_conflict.write_bytes(b"wrong abi"))?
     match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
         Ok(_) => assert false, "selected an ABI with the wrong digest"
         Err(message) => assert "ABI conflicts" in message, message
-    assert manifest.read_bytes().map_err((error) => error.message())? == before
-    assert abi_conflict.read_bytes().map_err((error) => error.message())? == b"wrong abi"
-    source_linker.write_bytes(b"third linker").map_err((error) => error.message())?
+    assert io_result(manifest.read_bytes())? == before
+    assert io_result(abi_conflict.read_bytes())? == b"wrong abi"
+    io_result(source_linker.write_bytes(b"third linker"))?
     conflict_suffix = paired_driver_suffix(driver_digest, digest(source_linker)?)
     conflict = toolchain.joinpath(f"bin/incan-link-{conflict_suffix}")
-    conflict.write_bytes(b"conflicting bytes").map_err((error) => error.message())?
+    io_result(conflict.write_bytes(b"conflicting bytes"))?
     match install_driver(toolchain, built, source_linker, sysroot.0, fixture_standard_abi):
         Ok(_) => assert false, "installed an immutable generation despite a conflicting development linker"
         Err(message) => assert "development linker generation conflicts" in message, message
-    assert manifest.read_bytes().map_err((error) => error.message())? == before
+    assert io_result(manifest.read_bytes())? == before
     assert not toolchain.joinpath(f"bin/incan-rustc-driver-{conflict_suffix}").exists()
-    assert conflict.read_bytes().map_err((error) => error.message())? == b"conflicting bytes"
-    assert first.read_bytes().map_err((error) => error.message())? == b"driver"
-    assert second.read_bytes().map_err((error) => error.message())? == b"driver"
+    assert io_result(conflict.read_bytes())? == b"conflicting bytes"
+    assert io_result(first.read_bytes())? == b"driver"
+    assert io_result(second.read_bytes())? == b"driver"
     first_linker = toolchain.joinpath(f"bin/incan-link-{first_suffix}")
     second_linker = toolchain.joinpath(f"bin/incan-link-{second_suffix}")
-    assert first_linker.read_bytes().map_err((error) => error.message())? == b"first linker"
-    assert second_linker.read_bytes().map_err((error) => error.message())? == b"second linker"
-    assert earlier.read_bytes().map_err((error) => error.message())? == b"old driver"
-    assert earlier_linker.read_bytes().map_err((error) => error.message())? == b"old linker"
+    assert io_result(first_linker.read_bytes())? == b"first linker"
+    assert io_result(second_linker.read_bytes())? == b"second linker"
+    assert io_result(earlier.read_bytes())? == b"old driver"
+    assert io_result(earlier_linker.read_bytes())? == b"old linker"
     return Ok(None)
 
 
 def fixture_sysroot(toolchain: Path) -> Result[Path, str]:
     """Place fixture metadata below the manifest's sysroot."""
     sysroot = toolchain.joinpath("sysroot")
-    sysroot.mkdir(true, true).map_err((error) => error.message())?
-    sysroot.joinpath("fixture.abi").write_bytes(b"abi").map_err((error) => error.message())?
+    make_directory(sysroot)?
+    io_result(sysroot.joinpath("fixture.abi").write_bytes(b"abi"))?
     return Ok(sysroot)
 
 
 def fixture_standard_abi(_driver: Path, sysroot: str, output: Path) -> Result[None, str]:
     """Use the canonical sysroot's fixture metadata as the extractor output for the real publisher."""
     selected = Path(sysroot)
-    assert selected.resolve().map_err((error) => error.message())?.0 == sysroot
-    data = selected.joinpath("fixture.abi").read_bytes().map_err((error) => error.message())?
-    output.write_bytes(data).map_err((error) => error.message())?
+    assert io_result(selected.resolve())?.0 == sysroot
+    data = io_result(selected.joinpath("fixture.abi").read_bytes())?
+    io_result(output.write_bytes(data))?
     return Ok(None)
 
 
 def selected_abi(toolchain: Path) -> Result[Path, str]:
     """Read the one ABI path selected by the manifest."""
-    text = toolchain.joinpath("toolchain.json").read_text("utf-8", "strict").map_err((error) => error.message())?
-    manifest = JsonValue.parse(text).map_err((error) => error.message())?
-    caches = manifest.require("rust_abi").and_then((value) => value.expect_array()).map_err((error) => error.message())?
+    text = read(toolchain.joinpath("toolchain.json"))?
+    manifest = json_result(JsonValue.parse(text))?
+    caches = required_items(manifest, "rust_abi")?
     assert len(caches) == 1
-    return Ok(toolchain.joinpath(caches[0].expect_str().map_err((error) => error.message())?))
+    return Ok(toolchain.joinpath(json_result(caches[0].expect_str())?))
 
 
 def test_a_candidate_home_installs_its_runtime_where_an_installed_home_has_it() -> Result[None, str]:
@@ -802,18 +781,18 @@ def test_a_candidate_home_adds_a_generation_beside_the_seeds_without_writing_int
     2. A generation the candidate installs there exists in the candidate only.
     3. A seed that publishes no such tree gives the candidate none.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     seed = temporary.path().joinpath("seed")
-    seed.joinpath("native/a").mkdir(true, true).map_err((error) => error.message())?
-    seed.joinpath("native/a/libsupport.rlib").write_bytes(b"support").map_err((error) => error.message())?
+    make_directory(seed.joinpath("native/a"))?
+    io_result(seed.joinpath("native/a/libsupport.rlib").write_bytes(b"support"))?
     candidate = temporary.path().joinpath("candidate")
-    candidate.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(candidate)?
     share_seed_generations(seed, candidate, "native")?
     # 1. The seed's generation, by the candidate's own path.
-    shared = candidate.joinpath("native/a/libsupport.rlib").read_bytes().map_err((error) => error.message())?
+    shared = io_result(candidate.joinpath("native/a/libsupport.rlib").read_bytes())?
     assert shared == b"support"
     # 2. The candidate's runtime generation never reaches the seed.
-    runtime_root(candidate).joinpath("b").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(runtime_root(candidate).joinpath("b"))?
     assert candidate.joinpath("native/b").is_dir()
     assert not seed.joinpath("native/b").exists(), "the candidate's generation was written into the seed"
     # 3. Nothing to share is not an error.

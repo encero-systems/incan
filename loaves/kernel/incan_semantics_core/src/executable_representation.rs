@@ -22,11 +22,16 @@ mod surface_build;
 mod surface_reading;
 
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
-pub use module_codec::*;
+pub use module_codec::{
+    MAX_OWNER_COORDINATES, append_owner_coordinates, decode_module, decode_owner, encode_graph_owner, encode_module,
+    encode_owner, representation_version, require_supported_version, supports_version, validate_required_trait_fields,
+};
+use module_codec::{append_trait_fields, restore_trait_fields};
 pub use namespace_codec::{
     decode_namespace_module, encode_namespace_module, executable_owner_scopes, executable_scope_directory,
 };
-pub use surface_build::*;
+use surface_build::malformed;
+pub use surface_build::{LinkedLayoutProducer, PreparedSurface, build_surface, prepare_surface};
 
 use crate::CanonicalSymbolId;
 use crate::CompilerNodeId;
@@ -96,12 +101,14 @@ use crate::body_ir::{
 /// their typed operation, so older owners with by-value parameter frames cannot be reused under this ABI.
 /// Version 57 lends the eligible immutable parameters of published callables by the same inference, so a published
 /// signature built under version 56 may pass by value what this one lends.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 57;
+/// Version 58 lends an immutable list parameter of a synchronous frame as a slice of the caller's list, so a published
+/// signature built under version 57 takes a reference to a vector where this one takes a slice.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 58;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
 /// views, conditional profiles or the component carrying a view.
-const OLDEST_SUPPORTED_VERSION: u32 = 57;
+const OLDEST_SUPPORTED_VERSION: u32 = 58;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]

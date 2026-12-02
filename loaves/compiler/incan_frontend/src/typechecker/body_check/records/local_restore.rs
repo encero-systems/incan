@@ -1,6 +1,11 @@
 //! Restoration of one local record row into the native local maps it names.
 
-use super::*;
+use super::{
+    BTreeMap, BodyLocal, CanonicalSymbolId, NodeBindingError, Positions, SemanticSourceTargetKind, Span,
+    StableDeclarationId, TypeChecker, call_artifacts_generated, inputs, next, protocol_artifacts_generated,
+    read_number, read_parameters, read_type, read_type_identity_path, restore_identity_context, restored_identity,
+    retain_builtin_method_identity, retain_registry_identity, rust_artifacts_generated, span_of,
+};
 use crate::symbols::ResolvedType;
 
 /// The remaining typed fields of one local record row, after its kind, span and subkind.

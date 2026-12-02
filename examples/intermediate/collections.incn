@@ -28,6 +28,7 @@ def main():
 """
 
 def main() -> None:
+    """Inspect values and sizes across the four built-in collection types."""
     numbers = [10, 25, 3, 47, 8]
     first = numbers[0]
     println(f"List - First element: {first}")

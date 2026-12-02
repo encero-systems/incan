@@ -270,6 +270,7 @@ pub type UUID = newtype u128 with OrdinalKey:
         """
         match self.canonical():
             Ok(value) => return value
+            # Sixteen bytes of a 128-bit value always fit the writer, so the canonical spelling cannot fail.
             Err(_) => return ""
 
     pub def to_hex(self) -> str:

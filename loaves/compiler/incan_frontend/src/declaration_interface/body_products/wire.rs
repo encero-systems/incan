@@ -1,7 +1,10 @@
 //! Admission and reconstruction of a single source module's private callable products.
 //! Checker records and executable owners stay in their ordinary compiler-owned durable representations.
 
-use super::*;
+use super::{
+    BodyProduct, CallableBodyProducts, CheckedCallableInterface, CheckedCallableModule, CheckedCallableRead,
+    CheckedDeclarationFingerprints, LibraryManifestError, ReadGuard,
+};
 use crate::declaration_interface::callable_module::{CallableEntry, CallableLookupWitness};
 use crate::library_manifest::CheckedExportReplay;
 use crate::typechecker::callable_projection::{CallableHeader, CallableInventory, CallableOwner, CallableRead};
@@ -22,6 +25,31 @@ pub enum CallableRowFamily {
     Declaration,
     Local,
     Final,
+}
+
+/// Why a module's callable products cannot be projected into, or restored from, their namespace cell.
+#[derive(Debug, thiserror::Error)]
+pub enum CallableProductsError {
+    /// The products fail the callable module's own validation.
+    #[error("{0}")]
+    Invalid(#[from] LibraryManifestError),
+    /// The products' callable module schema is not 1.
+    #[error("unsupported checked callable module schema")]
+    Schema,
+    /// The namespace cell does not restore to a callable inventory.
+    #[error("{0}")]
+    Restore(String),
+    /// One callable's header, checker rows or inline executable owner cannot be projected or restored; the text is
+    /// that callable's own refusal.
+    #[error("{0}")]
+    Callable(String),
+}
+
+impl From<CallableProductsError> for String {
+    /// Render a callable products failure as the message a String-reporting compiler stage carries.
+    fn from(error: CallableProductsError) -> Self {
+        error.to_string()
+    }
 }
 
 impl CallableHeader {
@@ -227,8 +255,8 @@ impl CallableBodyProducts {
         module: &CompilerNodeId,
         source_path: &str,
         rows: &impl CallableCheckerRows,
-    ) -> Result<NamespaceCell, String> {
-        self.validate().map_err(|e| e.to_string())?;
+    ) -> Result<NamespaceCell, CallableProductsError> {
+        self.validate()?;
         let Self {
             namespace,
             environment,
@@ -236,13 +264,14 @@ impl CallableBodyProducts {
             entries,
         } = self;
         if interface.schema != 1 {
-            return Err("unsupported checked callable module schema".into());
+            return Err(CallableProductsError::Schema);
         }
         let callables = interface
             .callables
             .iter()
             .map(|entry| Ok((CallableHeader::from_header(&entry.header)?, entry.signature.clone())))
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, String>>()
+            .map_err(CallableProductsError::Callable)?;
         Ok(CallableInventory {
             namespace: namespace.clone(),
             environment: environment.clone(),
@@ -251,7 +280,8 @@ impl CallableBodyProducts {
             entries: entries
                 .iter()
                 .map(|e| CallableOwner::from_owner(e, module, source_path, rows))
-                .collect::<Result<_, _>>()?,
+                .collect::<Result<_, _>>()
+                .map_err(CallableProductsError::Callable)?,
         }
         .project())
     }
@@ -262,14 +292,14 @@ impl CallableBodyProducts {
         module: &CompilerNodeId,
         source_path: &str,
         rows: &impl CallableCheckerRows,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, CallableProductsError> {
         let CallableInventory {
             namespace,
             environment,
             origin,
             callables,
             entries,
-        } = CallableInventory::restore(root)?;
+        } = CallableInventory::restore(root).map_err(CallableProductsError::Restore)?;
         let callables = callables
             .into_iter()
             .map(|(header, signature)| {
@@ -278,7 +308,8 @@ impl CallableBodyProducts {
                     signature,
                 })
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<_, String>>()
+            .map_err(CallableProductsError::Callable)?;
         let result = Self {
             namespace,
             environment,
@@ -290,9 +321,10 @@ impl CallableBodyProducts {
             entries: entries
                 .into_iter()
                 .map(|entry| entry.into_owner(module, source_path, rows))
-                .collect::<Result<_, _>>()?,
+                .collect::<Result<_, _>>()
+                .map_err(CallableProductsError::Callable)?,
         };
-        result.validate().map_err(|e| e.to_string())?;
+        result.validate()?;
         Ok(result)
     }
 }

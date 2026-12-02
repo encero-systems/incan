@@ -16,6 +16,7 @@ from pub::internal_models import (
     encode_prepared_inputs,
     encode_ready_work,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub model RankedActivation:
@@ -93,7 +94,7 @@ pub def persist_activation(
         work_key,
         work_bytes,
     )
-    published = commit(transaction).map_err((error) => error.message())?
+    published = store_result(commit(transaction))?
     return Ok(
         PersistedActivation(
             snapshot=published,

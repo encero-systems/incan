@@ -490,7 +490,7 @@ impl RowAdmission {
                 budget,
             )?)
         };
-        budget.bytes(entry.key.len() as u64).place(record.origin)?;
+        budget.bytes(entry.key.len()).place(record.origin)?;
         let mut nodes = Vec::new();
         flatten_root(entry, &value, &rows.dictionary, &mut nodes).place(record.origin)?;
         Ok(items(nodes))
@@ -512,7 +512,7 @@ fn charge_inner(value: &Meta, budget: &mut Budget) -> Result<(), columns::Refuse
         Meta::Null | Meta::Boolean(_) => budget.bytes(1),
         Meta::Integer(_) => budget.bytes(16),
         Meta::Text(text) | Meta::Symbol(text) => charge_text(text, budget),
-        Meta::Binary(data) => budget.bytes(data.len() as u64),
+        Meta::Binary(data) => budget.bytes(data.len()),
         Meta::List(children) => children.iter().try_for_each(|child| charge_copy(child, budget)),
         Meta::Map(entries) => entries.iter().try_for_each(|(key, child)| {
             budget.elements(1)?;
@@ -524,7 +524,7 @@ fn charge_inner(value: &Meta, budget: &mut Budget) -> Result<(), columns::Refuse
 
 /// Reserve a UTF-8 upper bound for one retained name or text, as `metadata_values.charge_text` does.
 fn charge_text(text: &str, budget: &mut Budget) -> Result<(), columns::Refused> {
-    (0..4).try_for_each(|_| budget.bytes(text.len() as u64))
+    (0..4).try_for_each(|_| budget.bytes(text.len()))
 }
 
 /// Flatten one root record or enum value through its written description.
@@ -595,7 +595,7 @@ fn scalar(kind: &str, value: &Value) -> Result<Item, &'static str> {
         if !signed {
             return Ok(Item::Unsigned(*magnitude));
         }
-        let signed = *magnitude as i128;
+        let signed = magnitude.cast_signed();
         return Ok(Item::Signed(if *negative { signed.wrapping_neg() } else { signed }));
     }
     Ok(match (kind, value) {
@@ -605,6 +605,7 @@ fn scalar(kind: &str, value: &Value) -> Result<Item, &'static str> {
             let narrow = if wide.is_nan() {
                 0x7fc0_0000
             } else {
+                // Rust names no other f64 to f32 narrowing; `as` rounds to the nearest `f32`, which this cell keeps.
                 (wide as f32).to_bits()
             };
             Item::Float(32, narrow.to_be_bytes().to_vec())
@@ -716,7 +717,7 @@ fn flatten_metadata(value: &Meta, out: &mut Vec<Item>) {
 mod tests {
     use super::super::row_entry::RowRequest;
     use super::super::rows;
-    use super::*;
+    use super::{Budget, Item, RowAdmission, Value, columns, hash};
 
     const IDENTITY: [u8; 6] = [0x01, 0x3f, 0x54, 0x40, 0x0c, 0x82];
 
@@ -851,7 +852,7 @@ mod tests {
         let encoded = writer.write();
         assert!(encoded.category.is_empty(), "{}", encoded.category);
 
-        let extent = encoded.data.len() as i64;
+        let extent = crate::positions::int_length(encoded.data.len());
         let anchor = MappedFile::owned([b"prefix!".as_slice(), &encoded.data].concat())?;
         let view = anchor.view(7, extent).ok_or("envelope extends past its owner")?;
         let start = view.as_bytes().as_ptr();
@@ -863,7 +864,7 @@ mod tests {
         assert_eq!(admitted.record_field_count(0), 1);
         let cell = admitted.binary_field_cell(0, IDENTITY.to_vec(), 256, 256, 128);
         assert!(cell.succeeded() && cell.present, "{}", cell.category);
-        assert_eq!(cell.length, payload.len() as i64);
+        assert_eq!(cell.length, crate::positions::int_length(payload.len()));
         let (_, record) = admitted.row(0).map_err(|error| error.category.to_string())?;
         let Value::Record(fields) = &record.value else {
             return Err("binary fixture has no logical record".into());
@@ -872,7 +873,10 @@ mod tests {
             return Err("admission materialized a mapped binary".into());
         };
         assert_eq!(view.as_bytes(), payload);
-        assert_eq!(view.as_bytes().as_ptr(), start.wrapping_add(cell.origin as usize));
+        assert_eq!(
+            view.as_bytes().as_ptr(),
+            start.wrapping_add(crate::positions::index_position(cell.origin))
+        );
         assert_eq!(
             admitted.read_field(0, IDENTITY.to_vec(), 256, 256, 128).items,
             vec![Item::Binary(payload.to_vec())]

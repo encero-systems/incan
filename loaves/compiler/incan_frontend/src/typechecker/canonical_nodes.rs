@@ -9,7 +9,7 @@ use incan_semantics_core::CanonicalSymbolId;
 use incan_semantics_core::stable_identity::{StableDeclarationContext, StableDeclarationId};
 
 use super::TypeChecker;
-use super::diagnostic_values::OwnerSyntax;
+use super::diagnostic_values::{DiagnosticValueFault, OwnerSyntax};
 use crate::ast::{Declaration, Program, Span};
 
 /// The typed declaration owns these method nodes and their lexical relation to a nominal source owner.
@@ -80,6 +80,10 @@ pub enum NodeBindingError {
     /// A malformed or no-longer-present structural path must not select an approximate range.
     #[error("canonical node reference is missing")]
     MissingNode,
+    /// Settling the selected owner met a diagnostic that cannot be stored or published: the compiler's own
+    /// inconsistency, not a capability the profile lacks.
+    #[error("internal compiler error: {0}")]
+    DiagnosticValue(#[from] DiagnosticValueFault),
 }
 
 /// Activation-owned positions for exactly one source callable; dropping this value releases every native coordinate.

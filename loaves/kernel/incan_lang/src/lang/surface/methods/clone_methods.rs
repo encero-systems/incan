@@ -1,7 +1,7 @@
 //! Compiler-owned Clone method surface vocabulary.
 
 use super::LangItemInfo;
-use crate::lang::registry::{RFC, Since, Stability};
+use crate::lang::registry::{RFC, Since, Stability, same_spelling};
 
 /// Stable identifier for the compiler-owned Clone trait method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -37,8 +37,24 @@ pub fn as_str(id: CloneMethodId) -> &'static str {
 
 /// Return the full metadata entry for a Clone method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: CloneMethodId) -> &'static CloneMethodInfo {
-    super::info_for_impl(CLONE_METHODS, id, "Clone method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`CLONE_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: CloneMethodId) -> &'static CloneMethodInfo {
+    match id {
+        CloneMethodId::Clone => const { &CLONE_METHODS[0] },
+    }
 }
+
+/// Every entry of [`CLONE_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's entry.
+const _: () = {
+    let mut index = 0;
+    while index < CLONE_METHODS.len() {
+        let entry = &CLONE_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a Clone method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};

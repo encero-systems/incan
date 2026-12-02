@@ -3,6 +3,7 @@
 use incan_mir_plan_native::{Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign};
 
 use crate::frame::{Builder, drop_owned, external_call, forget_owned, read_place, temporary, text_literal, value_type};
+use crate::plan_indices::plan_index;
 
 /// Allocate an owned string from literal text, through the same runtime concatenation the legacy route uses.
 pub fn owned_literal(builder: &mut Builder, text: &str, span: &SourceSpan) -> Place {
@@ -51,11 +52,11 @@ pub fn clone_text_reference(builder: &mut Builder, reference: Operand, span: &So
 /// The literal texts and the displayed values become two fixed-size arrays, borrowed as slices for the call. The
 /// value array takes ownership of the displayed strings and is dropped after the call.
 pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String], values: &[Place], span: &SourceSpan) {
-    let literals = temporary(builder, PlanType::StrArray(parts.len() as i64), span);
+    let literals = temporary(builder, PlanType::StrArray(plan_index(parts.len())), span);
     let texts = parts.iter().map(|part| text_literal(part, span)).collect();
     builder.emit(plan_assign(literals.clone(), RvalueKind::Array(texts), span));
 
-    let strings = temporary(builder, PlanType::StringArray(values.len() as i64), span);
+    let strings = temporary(builder, PlanType::StringArray(plan_index(values.len())), span);
     let mut operands = Vec::with_capacity(values.len());
     for value in values {
         operands.push(read_place(value.clone(), true, span));
@@ -66,8 +67,8 @@ pub fn format_parts(builder: &mut Builder, destination: Place, parts: &[String],
     builder.owned.push(strings.local);
 
     // `&[T; N]` coerces to `&[T]`: borrow each array, then unsize the borrow into a slice.
-    let literal_reference = temporary(builder, PlanType::StrArrayRef(parts.len() as i64), span);
-    let string_reference = temporary(builder, PlanType::StringArrayRef(values.len() as i64), span);
+    let literal_reference = temporary(builder, PlanType::StrArrayRef(plan_index(parts.len())), span);
+    let string_reference = temporary(builder, PlanType::StringArrayRef(plan_index(values.len())), span);
     builder.emit(plan_assign(
         literal_reference.clone(),
         RvalueKind::Borrow(literals),

@@ -22,6 +22,7 @@ extern crate thin_vec;
 mod adapter;
 mod ast_build;
 mod bodies;
+mod byte_lengths;
 mod callable_bridges;
 mod callees;
 mod captured_generators;
@@ -150,7 +151,9 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
             top,
             seal,
             prefix,
-            i64::try_from(maximum).map_err(|e| e.to_string())?,
+            i64::try_from(maximum).map_err(|error| {
+                format!("directory read limit {maximum} does not fit a signed 64-bit count: {error}")
+            })?,
         )?;
         Ok((
             answer
@@ -158,7 +161,12 @@ fn command() -> Result<(), Box<dyn std::error::Error>> {
                 .into_iter()
                 .map(|member| (member.key, member.revision))
                 .collect(),
-            usize::try_from(answer.checked_bytes).map_err(|e| e.to_string())?,
+            usize::try_from(answer.checked_bytes).map_err(|error| {
+                format!(
+                    "checked directory byte count {} does not fit a size: {error}",
+                    answer.checked_bytes
+                )
+            })?,
         ))
     });
     incan_driver::invocation_trace::initialize()?;
@@ -296,7 +304,15 @@ mod identity_reply_tests {
             )
         );
         let unknown = [sysroot, capability, "incan.driver-capabilities/4".into()];
-        assert!(identity_reply(&unknown, |_| panic!("a malformed request reached verification")).is_err());
+        let verified = std::cell::Cell::new(false);
+        let malformed = identity_reply(&unknown, |_| {
+            verified.set(true);
+            Err(identity::IdentityError::Mismatch(
+                "a malformed request reached verification".into(),
+            ))
+        });
+        assert!(malformed.is_err());
+        assert!(!verified.get(), "a malformed request reached verification");
         let refused = identity_reply(
             &[
                 unknown[0].clone(),

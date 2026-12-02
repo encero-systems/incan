@@ -21,6 +21,7 @@ from rust_manifest import RustFacet, package_environment, rust_facet
 from rust_target import decoded, target_configuration
 from rust_units import build_rust, library_compile_arguments
 from rust_unit_receipts import read_receipt
+from error_text import intake_result
 
 # How to install the clippy the pinned toolchain needs, named when it is missing.
 const CLIPPY_INSTALL: str = "rustup component add --toolchain 1.98.0 clippy"
@@ -141,7 +142,7 @@ def lint_library(
             continue
         arguments.append(compiled[index])
         index += 1
-    flags = read_project(Path(facet.project), request.manifests).map_err((error) => error.message())?.intent.rust_lints.flags()
+    flags = intake_result(read_project(Path(facet.project), request.manifests))?.intent.rust_lints.flags()
     sysroot = Path(request.rustc).parent().parent().0
     arguments = arguments + ["--sysroot", sysroot] + flags
     # 3. Clippy's diagnostics are the findings; a failed exit means at least one was an error.

@@ -5,7 +5,10 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ast::*;
+use crate::ast::{
+    CallArg, ClassDecl, Decorator, DecoratorArg, DecoratorArgValue, Expr, ImportPath, ListEntry, Literal, Span,
+    Spanned, TraitBound, Visibility,
+};
 use crate::decorator_resolution;
 use crate::diagnostics::{CompileError, errors};
 use crate::symbols::{ResolvedType, SymbolKind, SymbolTable, TypeInfo};

@@ -60,6 +60,7 @@ model Origin:
                         if self.identity == "":
                             match SystemTime.now().duration_since(UNIX_EPOCH):
                                 Ok(epoch) => self.identity = f"{id()}-{epoch.as_nanos()}"
+                                # A wall clock before the epoch leaves the uptime to tell this process's runs apart.
                                 Err(_) => self.identity = f"{id()}-{started}"
                         return started
 
@@ -138,7 +139,7 @@ pub model Writer:
     @staticmethod
     pub def open(destination: str) -> Result[Writer, TraceError]:
         """Open a bounded native buffer once; ownership stays behind the typed writer API."""
-        if destination == "" or destination == "-":
+        if names_no_file(destination):
             return Err(TraceError.Channel)
         mut options = OpenOptions.new()
         options.create(true).append(true)
@@ -340,9 +341,11 @@ pub model ProducerAttempt:
 
     @staticmethod
     pub def opened(clock: Clock, channel: str, producer: str, address: str) -> Self:
+        """Bind the attempt's clock and producer address to its trace channel."""
         return ProducerAttempt(clock=clock, channel=channel, producer=producer, address=address)
 
     pub def event(self, kind: str, outcome: str) -> None:
+        """Append and flush an event for this attempt when its trace writer is available."""
         work = f"{id()}:{self.clock.span}"
         span = complete(self.clock, self.producer, kind, self.address, work=work, outcome=outcome)
         # Preserve the entrance even if the evaluator exits or rejects its inputs before it reports a result.
@@ -474,6 +477,11 @@ def bounded(value: Borrowed[str]) -> bool:
     return int(value.len()) <= MAX_TEXT
 
 
+def names_no_file(destination: str) -> bool:
+    """Whether a trace destination names no file: empty, or `-`, a console stream that no channel writes to."""
+    return destination in ["", "-"]
+
+
 pub def record(destination: str, span: Borrowed[EngineSpan]) -> Result[None, TraceError]:
     """Append one complete schema record to a file; no schema output can select a console stream."""
     if destination == "":
@@ -485,7 +493,7 @@ pub def record(destination: str, span: Borrowed[EngineSpan]) -> Result[None, Tra
 
 pub def append(destination: str, text: Borrowed[str]) -> Result[None, TraceError]:
     """Queue one bounded record on a retained channel; callers flush at their process lifecycle boundary."""
-    if destination == "" or destination == "-":
+    if names_no_file(destination):
         return Err(TraceError.Channel)
     if len(text) > MAX_RECORD:
         return Err(TraceError.RecordBound)

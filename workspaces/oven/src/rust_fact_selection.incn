@@ -1,0 +1,195 @@
+"""Decode and select the producer's exact bound Rust fact without executing publisher work."""
+
+from std.toml import TomlValue
+from pub::incan_platform.path_components import names_no_entry
+from rust_fact_values import RecordedOutFile, fact_digest
+from rust_link_records import LinkRecord, read_links, refuse_tool_out
+from toml_fields import required_string, optional_strings
+from error_text import toml_result
+
+
+@derive(Clone, Eq)
+pub model FactBinding:
+    """The complete compiler, target, profile and feature binding that recorded this fact."""
+
+    pub toolchain: str
+    pub target: str
+    pub profile: str
+    pub features: list[str]
+
+
+pub enum FactVariableValue:
+    """A fact variable's value: a literal, or a path in the build's out directory."""
+
+    Literal(str)
+    Out(str)
+
+
+pub model FactVariable:
+    """One named variable a Rust fact sets."""
+
+    pub name: str
+    pub value: FactVariableValue
+
+
+pub model RecordedRustFact:
+    """One parsed registry manifest row. Publisher declarations still require their own typed native admission."""
+
+    pub binding: FactBinding
+    pub cfg: list[str]
+    pub out: list[RecordedOutFile]
+    pub environment: list[FactVariable]
+    pub links: list[LinkRecord]
+    pub tools: list[TomlValue]
+
+
+pub enum SelectedFact:
+    """What a Loaf's Rust facts select: nothing to record, one recorded fact, or the reason none is available."""
+
+    Plain
+    Recorded(RecordedRustFact)
+    Unavailable(str)
+
+
+pub def recorded_facts(document: TomlValue) -> Result[list[RecordedRustFact], str]:
+    """Read from the ordinary admitted manifest's existing TOML projection."""
+    root = toml_result(document.as_table())?
+    if "rust" not in root:
+        return Ok([])
+    facet = toml_result(root["rust"].as_table())?
+    mut facts: list[RecordedRustFact] = []
+    for entry in items(facet, "facts")?:
+        facts.append(read_fact(entry)?)
+    return Ok(facts)
+
+
+pub def selected_fact(
+    package: str, required: bool, requested: FactBinding, facts: list[RecordedRustFact],
+) -> Result[SelectedFact, str]:
+    """Match one exact normalized binding. An absent required fact is the ordinary policy refusal inventory."""
+    binding = FactBinding(
+        toolchain=requested.toolchain, target=requested.target, profile=requested.profile,
+        features=sorted(requested.features),
+    )
+    mut matches: list[RecordedRustFact] = []
+    for fact in facts:
+        if fact.binding == binding:
+            matches.append(fact)
+    if len(matches) > 1:
+        return Err(f"{package}: multiple recorded build facts for the exact binding")
+    if len(matches) == 1:
+        return Ok(SelectedFact.Recorded(matches[0]))
+    if required:
+        feature_text = ", ".join(binding.features)
+        detail = f"{binding.toolchain}, {binding.target}, {binding.profile}, features [{feature_text}]"
+        return Ok(SelectedFact.Unavailable(f"{package} requires a recorded build fact for this exact binding: {detail}"))
+    return Ok(SelectedFact.Plain)
+
+
+pub def fact_cfg(fact: RecordedRustFact) -> list[str]:
+    """Keep the recorded resolved cfg list in order as ordinary separate Rust arguments."""
+    mut arguments: list[str] = []
+    for value in fact.cfg:
+        arguments.append("--cfg")
+        arguments.append(value)
+    return arguments
+
+
+def read_fact(record: TomlValue) -> Result[RecordedRustFact, str]:
+    """Decode the registry's current projected fact vocabulary, excluding harvested evidence from execution authority."""
+    table = toml_result(record.as_table())?
+    allowed = ["toolchain", "target", "profile", "features", "cfg", "out", "environment", "link", "tool", "harvested-from"]
+    closed_fields(table, allowed, "rust.facts")?
+    profile = required_string(record, "profile")?
+    target = required_string(record, "target")?
+    toolchain = required_string(record, "toolchain")?
+    if profile not in ["debug", "release"] or target == "" or toolchain == "":
+        return Err("rust.facts needs an exact toolchain, target and debug or release profile")
+    if "harvested-from" in table and not fact_digest(required_string(record, "harvested-from")?):
+        return Err("rust.facts.harvested-from must name a canonical receipt digest")
+    features = required_sorted_list(record, "features")?
+    cfg = required_sorted_list(record, "cfg")?
+    tools = items(table, "tool")?
+    refuse_tool_out(tools)?
+    return Ok(
+        RecordedRustFact(
+            binding=FactBinding(toolchain=toolchain, target=target, profile=profile, features=features),
+            cfg=cfg, out=read_outputs(items(table, "out")?)?, environment=read_environment(items(table, "environment")?)?,
+            links=read_links(items(table, "link")?)?, tools=tools,
+        ),
+    )
+
+
+def required_sorted_list(record: TomlValue, field: str) -> Result[list[str], str]:
+    """Read a stated list of strings, refusing empty, repeated or unsorted entries."""
+    values = match optional_strings(record, field)?:
+        Some(found) => found
+        None => return Err(f"rust.facts.{field} must be a stated list")
+    mut prior = ""
+    for value in values:
+        if value == "" or value <= prior:
+            return Err(f"rust.facts.{field} must be sorted, unique and nonempty at each item")
+        prior = value
+    return Ok(values)
+
+
+def read_outputs(values: list[TomlValue]) -> Result[list[RecordedOutFile], str]:
+    """Read a fact's out files, each with its name, path and digest."""
+    mut files: list[RecordedOutFile] = []
+    for value in values:
+        table = toml_result(value.as_table())?
+        closed_fields(table, ["name", "path", "digest"], "rust.facts.out")?
+        name = required_string(value, "name")?
+        path = required_string(value, "path")?
+        digest = required_string(value, "digest")?
+        if name == "" or path == "" or not fact_digest(digest):
+            return Err("rust.facts.out needs a declared name, committed path and canonical digest")
+        files.append(RecordedOutFile(name=name, path=path, digest=digest))
+    return Ok(files)
+
+
+def read_environment(values: list[TomlValue]) -> Result[list[FactVariable], str]:
+    """Read the current array of literal or restored-out path values without reading the process environment."""
+    mut variables: list[FactVariable] = []
+    mut prior = ""
+    for value in values:
+        table = toml_result(value.as_table())?
+        closed_fields(table, ["name", "literal", "out"], "rust.facts.environment")?
+        name = required_string(value, "name")?
+        if name == "" or name <= prior or "=" in name or ("literal" in table) == ("out" in table):
+            return Err("rust.facts.environment needs unique sorted names and exactly one literal or out value")
+        prior = name
+        if "literal" in table:
+            literal = required_string(value, "literal")?
+            variables.append(FactVariable(name=name, value=FactVariableValue.Literal(literal)))
+        else:
+            path = required_string(value, "out")?
+            if not portable_out_path(path):
+                return Err(f"rust.facts.environment {name} has an invalid restored out path")
+            variables.append(FactVariable(name=name, value=FactVariableValue.Out(path)))
+    return Ok(variables)
+
+
+def portable_out_path(path: str) -> bool:
+    """Whether an out path is `.` or a relative path without empty, `.` or `..` components."""
+    if path == ".":
+        return true
+    for part in path.split("/"):
+        if names_no_entry(part):
+            return false
+    return true
+
+
+def items(table: Dict[str, TomlValue], key: str) -> Result[list[TomlValue], str]:
+    """Read an optional array field, which is empty when absent."""
+    if key not in table:
+        return Ok([])
+    return table[key].as_array().map_err((error) => f"rust.facts.{key}: {error.message()}")
+
+
+def closed_fields(table: Dict[str, TomlValue], allowed: list[str], label: str) -> Result[None, str]:
+    """Refuse a table field outside the allowed set."""
+    for key in table.keys():
+        if key not in allowed:
+            return Err(f"{label} contains unknown field `{key}`")
+    return Ok(None)

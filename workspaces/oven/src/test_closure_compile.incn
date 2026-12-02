@@ -1,0 +1,245 @@
+"""`oven compile-closure` compiles a lock's registry Loaves from their admitted archives into a closure document."""
+
+from std.fs import Path
+from closure_fixture import LOAVES_PUB, archived, indexed, items, produce_closure, registry_entry, rooted, text
+from files import make_directory, parse_json, read, read_bytes, write
+from lock_format import (
+    LockDependency,
+    LockFeatures,
+    LockLoaf,
+    LockToolchain,
+    OvenLock,
+    graph_identity,
+    read_lock,
+    write_lock,
+)
+from observation import file_digest
+from rust_target import host_triple
+from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
+from pub::incan_platform.error_text import io_result
+
+
+def fixture_archive(name: str, sources: Path) -> Result[str, str]:
+    """Archive one fixture Loaf's source into the sources' blob store and return its digest."""
+    return archived(io_result(Path(f"tests/fixtures/compile-closure/{name}").resolve())?, sources)
+
+
+def fixture_index(index: Path, name: str, checksum: str) -> Result[None, str]:
+    """Publish one fixture Loaf's index line and manifest at version 1.0.0, revision 1."""
+    manifest = read(Path(f"tests/fixtures/compile-closure/{name}/loaf.toml"))?
+    return indexed(index, name, "1.0.0", manifest, checksum)
+
+
+def fixture_lock(
+    path: Path,
+    first: str,
+    second: str,
+    target: str,
+    first_revision: int = 1,
+    link_tiny_a: bool = true,
+) -> Result[None, str]:
+    """Write the matching lock or a valid alternative with different revision or graph authority."""
+    edge_a = LockDependency(key="tiny-a", loaf="crates-io/tiny-a", version="1.0.0", entry="sha256:tiny-a")
+    edge_b = LockDependency(key="tiny-b", loaf="crates-io/tiny-b", version="1.0.0", entry="sha256:tiny-b")
+    mut root_edges = [edge_b]
+    mut second_edges = [edge_a]
+    if not link_tiny_a:
+        root_edges = [edge_a, edge_b]
+        second_edges = []
+    root = LockLoaf(name="app", version="0.1.0", origin="root", dependencies=root_edges)
+    mut lock = OvenLock(
+        format=1,
+        mode="lowest",
+        graph="",
+        toolchain=LockToolchain(version="0.6.0-dev.9", identity="fixture"),
+        loaves=[
+            root,
+            registry_entry("tiny-a", first, target, ["wide"], [], revision=first_revision),
+            registry_entry("tiny-b", second, target, [], second_edges),
+        ],
+    )
+    lock.graph = graph_identity(lock)?
+    return write_lock(path, lock)
+
+
+def expected_refusal(
+    root: Path,
+    locks: list[Path],
+    sources: Path,
+    index: Path,
+    out: Path,
+    subject: str,
+    reason: str,
+) -> Result[None, str]:
+    """Require the ordinary producer to refuse the input before it can publish a closure."""
+    mut original: list[str] = []
+    for lock in locks:
+        original.append(read(lock)?)
+    status, _stdout, stderr = produce_closure(root, locks, sources, index, out)?
+    assert status == 1i32, stderr
+    assert subject in stderr and reason in stderr, stderr
+    assert not out.joinpath("closure.json").exists(), "refused input published a closure document"
+    assert not out.joinpath("entries").exists(), "refused input published closure entries"
+    mut after: list[str] = []
+    for lock in locks:
+        after.append(read(lock)?)
+    assert after == original, "the refusal rewrote an input lock"
+    return Ok(None)
+
+
+def incorrectly_named_archive(root: Path, sources: Path, first: str, second: str) -> Result[Path, str]:
+    """Put different real archive bytes at the filename the first Loaf's lock names."""
+    corrupt = root.joinpath("other-sources")
+    blobs = corrupt.joinpath("blobs/sha256")
+    make_directory(blobs)?
+    second_archive = sources.joinpath(f"blobs/sha256/{second[7:]}.tar")
+    contents = read_bytes(second_archive)?
+    mislabeled = blobs.joinpath(f"{first[7:]}.tar")
+    mismatched_digest = second[7:]
+    assert first != second and file_digest(second_archive)? == mismatched_digest
+    io_result(mislabeled.write_bytes(contents))?
+    return Ok(corrupt)
+
+
+def wrong_lock_graph(
+    root: Path,
+    lock: Path,
+    sources: Path,
+    index: Path,
+    first: str,
+    second: str,
+    target: str,
+) -> Result[None, str]:
+    """Use a valid lock whose edge differs from the dependency the selected manifest actually links."""
+    wrong = root.joinpath("wrong-graph.oven.lock")
+    fixture_lock(wrong, first, second, target, link_tiny_a=false)?
+    original_graph = read_lock(lock)?.graph
+    wrong_graph = read_lock(wrong)?.graph
+    assert original_graph != wrong_graph
+    return expected_refusal(
+        root,
+        [wrong],
+        sources,
+        index,
+        root.joinpath("wrong-graph-result"),
+        "crates-io/tiny-b 1.0.0",
+        "resolved dependency graph",
+    )
+
+
+def conflicting_revisions(
+    root: Path,
+    lock: Path,
+    sources: Path,
+    index: Path,
+    first: str,
+    second: str,
+    target: str,
+) -> Result[None, str]:
+    """Submit two valid locks whose first carrier has identical archive bytes at different admitted revisions."""
+    other = root.joinpath("different-revision.oven.lock")
+    fixture_lock(other, first, second, target, first_revision=2)?
+    original_graph = read_lock(lock)?.graph
+    other_graph = read_lock(other)?.graph
+    assert original_graph != other_graph
+    current = index.joinpath("crates-io/tiny-a/1.0.0/loaf.toml")
+    historical = index.joinpath("crates-io/tiny-a/1.0.0/r1/loaf.toml")
+    make_directory(historical.parent())?
+    write(historical, read(current)?)?
+    line = "{\"adopted\": {\"revision\": 2}, \"cksum\": \"" + first + "\", \"vers\": \"1.0.0\"}\n"
+    write(index.joinpath("index/crates-io/tiny-a"), line)?
+    return expected_refusal(
+        root,
+        [lock, other],
+        sources,
+        index,
+        root.joinpath("conflicting-result"),
+        "crates-io/tiny-a 1.0.0",
+        "conflicting lock",
+    )
+
+
+pub def test_a_lock_s_registry_loaves_compile_from_their_archives_into_a_closure_document() -> Result[None, str]:
+    """
+    Each registry Loaf the lock names is admitted from the archive its digest names, given the index's manifest and
+    compiled at the profile asked for, with its locked features. The closure document names each unit by the identity
+    this Oven computed, with its payload digest, its lock's registry, revision and archive digest, and the entries it
+    links; its entry holds `artifact.json` and the library. Missing or mislabeled archives, a wrong resolved graph,
+    and conflicting locks refuse without replacing the first admitted closure.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    sources = root.joinpath("sources")
+    index = root.joinpath("index")
+    first = fixture_archive("tiny-a", sources)?
+    second = fixture_archive("tiny-b", sources)?
+    fixture_index(index, "tiny-a", first)?
+    fixture_index(index, "tiny-b", second)?
+    rooted(index)?
+    lock = root.joinpath("app.oven.lock")
+    target = host_triple(rust_compiler(load_toolchain()?))?
+    fixture_lock(lock, first, second, target)?
+    original = read(lock)?
+    result = root.joinpath("result")
+    status, stdout, stderr = produce_closure(root, [lock], sources, index, result)?
+    assert status == 0i32, f"compile-closure exited {status}: {stdout}{stderr}"
+    assert read(lock)? == original, "compile-closure rewrote its input lock"
+    closure = result.joinpath("closure.json")
+    original_closure = file_digest(closure)?
+    document = parse_json(read(closure)?)?
+    assert text(document, "schema")? == "incan.oven.closure/1"
+    units = items(document, "units")?
+    assert len(units) == 2, f"{len(units)} units"
+    mut entries: Dict[str, str] = {}
+    mut artifact_metadata: Dict[str, str] = {}
+    for unit in units:
+        entries[text(unit, "loaf")?] = text(unit, "entry")?
+    for unit in units:
+        loaf = text(unit, "loaf")?
+        entry = text(unit, "entry")?
+        assert entry == text(unit, "unit")? and entry.startswith("sha256:"), f"{loaf}: {entry}"
+        assert text(unit, "registry")? == LOAVES_PUB and text(unit, "profile")? == "release", loaf
+        assert text(unit, "revision")? == "1", loaf
+        stored = result.joinpath(text(unit, "artifact")?)
+        assert stored.is_file(), stored.0
+        assert f"sha256:{file_digest(stored)?}" == text(unit, "payload_digest")?, loaf
+        metadata = result.joinpath(f"entries/sha256-{entry[7:]}/artifact.json")
+        artifact_metadata[entry] = file_digest(metadata)?
+        mut linked: list[str] = []
+        for dependency in items(unit, "dependencies")?:
+            linked.append(text(dependency, "entry")?)
+        if loaf == "crates-io/tiny-b":
+            assert text(unit, "checksum")? == second
+            assert linked == [entries["crates-io/tiny-a"]], f"{linked}"
+        else:
+            assert text(unit, "checksum")? == first
+            assert linked == [], f"{linked}"
+    refused = items(document, "refused")?
+    assert len(refused) == 0, f"{len(refused)} refused"
+    # A lock entry whose archive the sources do not hold refuses the command, naming the Loaf.
+    absent = "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    missing = root.joinpath("missing.oven.lock")
+    fixture_lock(missing, absent, second, target)?
+    # The index agrees with the lock, so the refusal is the archive the sources lack.
+    missing_index = root.joinpath("missing-index")
+    fixture_index(missing_index, "tiny-a", absent)?
+    fixture_index(missing_index, "tiny-b", second)?
+    rooted(missing_index)?
+    subject = "crates-io/tiny-a 1.0.0"
+    expected_refusal(
+        root, [missing], sources, missing_index, root.joinpath("missing-result"), subject, "no source archive",
+    )?
+    mismatched = incorrectly_named_archive(root, sources, first, second)?
+    expected_refusal(root, [lock], mismatched, index, root.joinpath("mismatched-result"), subject, "the lock records")?
+    wrong_lock_graph(root, lock, sources, index, first, second, target)?
+    conflicting_revisions(root, lock, sources, index, first, second, target)?
+    assert file_digest(closure)? == original_closure, "a refused input changed the admitted closure"
+    for unit in units:
+        entry = text(unit, "entry")?
+        artifact = result.joinpath(text(unit, "artifact")?)
+        assert f"sha256:{file_digest(artifact)?}" == text(unit, "payload_digest")?
+        metadata = result.joinpath(f"entries/sha256-{entry[7:]}/artifact.json")
+        assert file_digest(metadata)? == artifact_metadata[entry]
+    return Ok(None)
+

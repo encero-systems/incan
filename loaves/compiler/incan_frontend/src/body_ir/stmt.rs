@@ -1,7 +1,13 @@
 //! Lowering for statements and every assignment form: field, index, compound, tuple, and chained.
 
-use super::refusals::*;
-use super::*;
+use super::refusals::{
+    tuple_element_types, tuple_type_elements, unsupported_stmt_label, unsupported_tuple_destructure,
+};
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompilerNodeId, HashMap, HirSourceSpan, IncanPrimitiveType,
+    IncanType, ReadCountdown, ResolvedOperatorKind, SemanticSourceTargetKind, ast, bir, conditional_inputs,
+    count_reads_in_expr, hir_span, runtime_nominals, rust_values,
+};
 
 mod assignments;
 mod blocks_and_control;

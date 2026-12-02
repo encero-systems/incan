@@ -83,6 +83,7 @@ def report_frame(frame: bytes) -> None:
 
 
 def main() -> None:
+    """Encode one frame and read a feed whose last frame is truncated."""
     match encode_frame(220, 4):
         Ok(frame) => report_frame(frame)
         Err(error) => println(f"could not encode frame: {error.detail}")

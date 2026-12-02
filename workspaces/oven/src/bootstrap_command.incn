@@ -1,0 +1,73 @@
+"""Bind the existing lock and compile-closure commands during the release's first launcher stage."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from bootstrap_source_activation import activate_bootstrap_sources
+from closure_command import BootstrapLockAdmission, ClosureSourceAdmission, compile_closure_command
+from closure_installed import BootstrapInstalledPin, admit_bootstrap_installed
+from closure_compile import ClosureOptions, ClosureProducer
+from closure_output import ClosureToolchain
+from closure_sources import SourceIndex, stage_issued_manifests
+from home_paths import TOOLCHAIN
+from lock_format import LockToolchain
+from project_lock import LockCommand, LockResult
+from registry_source_lock import BootstrapUnitPin, lock_issued_project
+from rust_target import compiler_version, target_configuration
+from toolchain import load_toolchain, rust_compiler
+from unit_freshness import compiler_fingerprint
+from unix_source_mode import set_unix_source_mode
+from pub::incan_platform.error_text import io_result
+
+
+pub model BootstrapSources:
+    """The one release-owned, verified offline plan carried by the staged command binding."""
+
+    pub project: Path
+    pub archives: Path
+    pub result: Path
+    pub index: SourceIndex
+    pub pins: list[BootstrapUnitPin]
+    pub installed: BootstrapInstalledPin
+    pub profile: str
+
+
+pub def bootstrap_lock(command: LockCommand, plan: BootstrapSources) -> Result[LockResult, str]:
+    """Resolve the staged project with the ordinary lock grammar and current selected Rust target."""
+    requested = io_result(Path(command.path).resolve())?
+    if requested.0 != plan.project.0:
+        return Err(f"{command.path}: the staged launcher locks only its assigned release bootstrap project")
+    selected = load_toolchain()?
+    identity = compiler_fingerprint(selected)?
+    configuration = target_configuration(rust_compiler(selected))?
+    installed = admit_bootstrap_installed(plan.installed, selected, configuration.triple, plan.profile)?
+    work = io_result(TemporaryDirectory.try_new())?
+    root = io_result(work.path().resolve())?
+    manifests = stage_issued_manifests([pin.source for pin in plan.pins], plan.index, root)?
+    return lock_issued_project(
+        command, LockToolchain(version=TOOLCHAIN, identity=identity), configuration,
+        activate_bootstrap_sources, manifests, plan.pins, installed,
+    )
+
+
+pub def bootstrap_compile(
+    options: ClosureOptions, plan: BootstrapSources, producer: ClosureProducer,
+) -> Result[i32, str]:
+    """Compile the exact lock generated in that stage with the existing public argument and result format."""
+    source = io_result(Path(options.sources).resolve())?
+    if source.0 != plan.archives.0 or options.profile != plan.profile:
+        return Err("the staged launcher requires its approved source archive scope and producer profile")
+    output = io_result(Path(options.out).absolute())?
+    if output.0 != plan.result.0:
+        return Err("the staged launcher writes only its assigned compiled closure result")
+    toolchain = load_toolchain()?
+    rustc = rust_compiler(toolchain)
+    configuration = target_configuration(rustc)?
+    version = compiler_version(rustc)?.split("\n")[0].strip()
+    identity = compiler_fingerprint(toolchain)?
+    selected = ClosureToolchain(rustc=version, target=configuration.triple, compiler=identity)
+    installed = admit_bootstrap_installed(plan.installed, toolchain, configuration.triple, plan.profile)?
+    admission = ClosureSourceAdmission(
+        index=plan.index, set_source_mode=set_unix_source_mode,
+        bootstrap=Some(BootstrapLockAdmission(project=plan.project, pins=plan.pins, installed=installed)),
+    )
+    return compile_closure_command(options, admission, producer, selected, toolchain, configuration)

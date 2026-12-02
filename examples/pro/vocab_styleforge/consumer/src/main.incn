@@ -18,6 +18,7 @@ def gutter() -> None:
 
 
 def main() -> None:
+    """Print the library name and demonstrate a style block and a standalone spacing value."""
     let name = styleforge_name()
     print(name)
     card_theme()

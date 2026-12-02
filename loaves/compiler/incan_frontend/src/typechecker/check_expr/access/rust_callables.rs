@@ -1,6 +1,11 @@
 //! Rust field types and Rust callable aliases for closures and method arguments.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, Expr, GenericArgument, PathArguments, ResolvedType, ReturnType, RustCallableAliasParam,
+    RustCallableAliasSignature, RustCheckedFieldValue, RustFieldInfo, RustItemKind, RustItemMetadata, RustTypeInfo,
+    RustVisibility, ScopeKind, SemanticSourceTargetKind, Span, Spanned, Symbol, SymbolKind, SynType, ToTokens,
+    TypeChecker, TypeParamBound, VariableInfo, errors,
+};
 
 impl TypeChecker {
     /// Resolve a source-facing Rust field spelling to the metadata field it names.

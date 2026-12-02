@@ -1,0 +1,15 @@
+"""A call whose failure type the table does not name, and one whose type differs by function."""
+
+from std.fs import Path
+
+
+def first(rows: Rows, budget: Budget) -> Result[Record, str]:
+    """A row record."""
+    return rows.read_record(0, budget).map_err((error) => error.message())
+
+
+def second(rows: Columns, budget: Budget) -> Result[Record, str]:
+    """A column record, then a call the table does not know."""
+    record = rows.read_record(0, budget).map_err((error) => error.message())?
+    shaped = unheard_of(record).map_err((error) => error.message())?
+    return Ok(shaped)

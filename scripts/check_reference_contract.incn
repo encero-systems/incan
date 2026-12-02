@@ -4,7 +4,15 @@ from rust::std::env import args, var
 from rust::std::process import exit
 from std.fs import Path
 from std.regex import Regex
-from check_support import git, read, repository_root, source_lines, write_stderr
+from check_support import (
+    compile_pattern as regex,
+    filesystem_error,
+    git,
+    read,
+    repository_root,
+    source_lines,
+    write_stderr,
+)
 
 const USAGE: str = "usage: incan run scripts/check_reference_contract.incn -- [-h] [--base BASE] [--all] [paths ...]"
 const HELP: str = """
@@ -18,6 +26,10 @@ options:
   -h, --help   show this help message and exit
   --base BASE
   --all        check every reference page"""
+# Where each column sits in a reference exception row `PAGE\tPHRASE\tREASON`.
+const PAGE_COLUMN: int = 0
+const PHRASE_COLUMN: int = 1
+const REASON_COLUMN: int = 2
 
 
 pub model Finding:
@@ -128,7 +140,7 @@ def selected_pages(root: Path, docs: Path, options: Options) -> Result[list[str]
     if not options.all:
         return changed_pages(root, options.base)
     mut pages: list[str] = []
-    for path in docs.rglob("*.md").map_err((error) => error.message())?:
+    for path in docs.rglob("*.md").map_err(filesystem_error)?:
         relative = path.0[len(docs.0) + 1:]
         if is_reference_page(relative):
             pages.append(relative)
@@ -195,12 +207,12 @@ def load_allow(path: Path) -> Result[list[tuple[str, str]], str]:
         fields = line.split("\t")
         if len(fields) < 2:
             continue
-        phrase = fields[1]
+        phrase = fields[PHRASE_COLUMN]
         if phrase.strip() == "":
             return Err(f"{path.0}:{index + 1}: expected a nonempty exact phrase")
-        if len(fields) < 3 or fields[2].strip() == "":
+        if len(fields) < 3 or fields[REASON_COLUMN].strip() == "":
             return Err(f"{path.0}:{index + 1}: expected a nonempty exception reason")
-        allowed.append((fields[0].strip(), phrase))
+        allowed.append((fields[PAGE_COLUMN].strip(), phrase))
     return Ok(allowed)
 
 
@@ -279,11 +291,6 @@ def prose_rules(internal: bool) -> Result[list[Rule], str]:
         compiler_terms = compiler_words + "|\\btype ?checker\\b|\\bgenerated Rust\\b"
         rules.append(Rule(name="compiler-internal vocabulary", pattern=regex(compiler_terms)?))
     return Ok(rules)
-
-
-def regex(pattern: str) -> Result[Regex, str]:
-    """Compile a contract pattern while retaining the standard regex diagnostic."""
-    return Regex(pattern).map_err((error) => error.message())
 
 
 def fence_language(info: str) -> str:

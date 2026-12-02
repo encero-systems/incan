@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use crate::ast::{Declaration, MethodDecl, Program, Span, Spanned, Statement};
 use crate::diagnostics::{CompileError, DiagnosticRanges, DiagnosticRecipe, ErrorKind};
+use crate::numeric_conversions::recorded_length;
 use incan_semantics_core::SymbolOrigin;
 
 /// A stored diagnostic: the catalog recipe it was built from, without coordinates, and one anchor per source range
@@ -108,6 +109,19 @@ pub(crate) enum AnchorFault {
     SupplementMismatch,
     /// The owner's syntax could not be serialized.
     Encoding(String),
+}
+
+/// A diagnostic of the checked revision that cannot be stored, or a stored one that cannot be published to the
+/// revision that stored it or validated its reuse. Either is an inconsistency inside the compiler, never a source
+/// refusal: the checker reports it as an internal compiler error and the check fails.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub(crate) enum DiagnosticValueFault {
+    /// Capture found no structural anchor for a range of a diagnostic of the checked syntax.
+    #[error("a checked diagnostic has no structural anchor: {0:?}")]
+    Unanchored(AnchorFault),
+    /// A stored value whose applicability was established does not bind to the current revision's ranges.
+    #[error("a stored diagnostic does not bind to its revision: {0:?}")]
+    Unbound(AnchorFault),
 }
 
 /// Revision-bound positions of one checked program: owner keys for every declaration and, built on first use, each
@@ -241,18 +255,18 @@ impl<'program> DiagnosticPositions<'program> {
     }
 
     /// Store a diagnostic of the checked revision. Capture is total over this revision's syntax, so a fault means
-    /// the checked syntax cannot be serialized: an internal inconsistency, never a source refusal.
-    pub(crate) fn store(&mut self, error: CompileError) -> AnchoredDiagnostic {
+    /// the checked syntax cannot be serialized: an internal inconsistency, never a source refusal, which the caller
+    /// returns as [`DiagnosticValueFault::Unanchored`].
+    pub(crate) fn store(&mut self, error: CompileError) -> Result<AnchoredDiagnostic, DiagnosticValueFault> {
         self.stored += 1;
-        self.capture(error)
-            .unwrap_or_else(|fault| panic!("a checked diagnostic has no structural anchor: {fault:?}"))
+        self.capture(error).map_err(DiagnosticValueFault::Unanchored)
     }
 
     /// Publish a stored value whose applicability to this revision is established: it was stored from this revision,
-    /// or its caller validated the reuse. A fault is an internal inconsistency, never a source refusal.
-    pub(crate) fn publish(&mut self, value: &AnchoredDiagnostic) -> CompileError {
-        self.render(value)
-            .unwrap_or_else(|fault| panic!("a stored diagnostic does not bind to its revision: {fault:?}"))
+    /// or its caller validated the reuse. A fault is an internal inconsistency, never a source refusal, which the
+    /// caller returns as [`DiagnosticValueFault::Unbound`].
+    pub(crate) fn publish(&mut self, value: &AnchoredDiagnostic) -> Result<CompileError, DiagnosticValueFault> {
+        self.render(value).map_err(DiagnosticValueFault::Unbound)
     }
 
     // ---- Anchors ----
@@ -552,7 +566,7 @@ impl SyntaxInventory<'_> {
     /// Hash a tagged, length-delimited value.
     fn scalar(&mut self, tag: u8, bytes: &[u8]) -> InventoryResult {
         self.hasher.update([tag]);
-        self.hasher.update((bytes.len() as u64).to_le_bytes());
+        self.hasher.update(recorded_length(bytes.len()).to_le_bytes());
         self.hasher.update(bytes);
         Ok(())
     }
@@ -566,14 +580,18 @@ impl SyntaxInventory<'_> {
         match span.field {
             "start" => span.start = value,
             "end" => span.end = value,
-            _ => span.expansion.get_or_insert_with(Vec::new).push(value as u8),
+            _ => {
+                let byte = u8::try_from(value)
+                    .map_err(|_| InventoryError(format!("span expansion element {value} does not fit a byte")))?;
+                span.expansion.get_or_insert_with(Vec::new).push(byte);
+            }
         }
         Ok(())
     }
 
     /// Enter a named role of the structural path and hash the role name.
     fn enter(&mut self, role: &str) {
-        self.hasher.update((role.len() as u64).to_le_bytes());
+        self.hasher.update(recorded_length(role.len()).to_le_bytes());
         self.hasher.update(role.as_bytes());
         self.path.push(role.to_owned());
     }
@@ -598,7 +616,8 @@ impl SyntaxInventory<'_> {
     fn open(&mut self, tag: u8, length: Option<usize>) {
         if self.span.is_none() {
             self.hasher.update([tag]);
-            self.hasher.update((length.unwrap_or_default() as u64).to_le_bytes());
+            self.hasher
+                .update(recorded_length(length.unwrap_or_default()).to_le_bytes());
             self.indices.push(0);
         }
     }

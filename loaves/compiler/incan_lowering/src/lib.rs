@@ -13,6 +13,7 @@ use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 
 pub mod corpus;
 pub mod corpus_recording;
+pub mod file_access;
 pub mod reuse_proof;
 
 mod array_views;
@@ -122,6 +123,7 @@ mod pair_generators;
 mod parallel_ranges;
 mod partial_callables;
 mod patterns;
+mod plan_indices;
 mod plan_modules;
 mod plan_product_inputs;
 mod primitive_traits;
@@ -156,6 +158,7 @@ mod sdk_generic_callables;
 mod sequence_builtins;
 mod shared_callables;
 mod signature_lifetimes;
+mod slice_inputs;
 mod statements;
 mod static_guards;
 mod static_link_exports;
@@ -187,9 +190,32 @@ mod value_enums;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{UnitContinuation, UnitPlanning};
 pub use nominal_records::RecordedLayouts;
-pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection, read_plan_module_admissions};
+pub use plan_modules::{AuthenticatedWholeAdmission, PlanAdmissions, PlanModuleSelection};
 pub use runtime_requirements::{RefusalPlanning, RuntimeRequirement};
 pub use trace_channel::emit as emit_engine_trace;
+
+/// Why one of Lowering's entry points failed. Each variant carries Lowering's own text, which its callers report as it
+/// is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum LoweringError {
+    /// The unit holds a construct or an input Lowering cannot lower. The text names it, and it is the refusal the
+    /// golden corpus records for the call.
+    #[error("{0}")]
+    Refused(String),
+    /// A records request's plan outputs cannot be published beside its report.
+    #[error("{0}")]
+    Publication(String),
+    /// The activation's staged module selection or compact module admissions cannot be read or do not authenticate.
+    #[error("{0}")]
+    Admission(String),
+}
+
+impl From<LoweringError> for String {
+    /// Render a Lowering failure as the message a String-reporting driver stage carries.
+    fn from(error: LoweringError) -> Self {
+        error.to_string()
+    }
+}
 
 /// Source provenance, collected tests and the unit's integer overflow policy, aligned with the module list.
 #[derive(Clone, Debug, Default)]
@@ -256,8 +282,8 @@ pub fn unit_plan(
     kind: &str,
     published: &mut Vec<NativeUnionDeclaration>,
     admissions: &mut PlanAdmissions,
-) -> Result<UnitPlanning, String> {
-    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions)
+) -> Result<UnitPlanning, LoweringError> {
+    lowering::unit_plan(modules, &inputs.unit(entry, kind), published, admissions).map_err(LoweringError::Refused)
 }
 
 /// Resume retained work against the exact runtime declarations the driver resolved.
@@ -268,12 +294,12 @@ pub fn resume_unit_plan(
     entry: i64,
     kind: &str,
     published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, String> {
+) -> Result<UnitPlanning, LoweringError> {
     let mut unit = inputs.unit(entry, kind);
     // A resumed attempt never reads keyed products again: its frames were captured by the first attempt.
     unit.scalar_products = None;
     unit.record_report = None;
-    lowering::resume_unit_plan(continuation, modules, &unit, published)
+    lowering::resume_unit_plan(continuation, modules, &unit, published).map_err(LoweringError::Refused)
 }
 
 /// Complete a recorded runtime batch within the current request's lowering attempt. The driver authenticated
@@ -282,8 +308,8 @@ pub fn complete_recorded_runtime_plan(
     continuation: UnitContinuation,
     inputs: &RecordedRuntimeInputs<'_>,
     published: &mut Vec<NativeUnionDeclaration>,
-) -> Result<UnitPlanning, String> {
-    lowering::complete_recorded_runtime_plan(continuation, inputs, published)
+) -> Result<UnitPlanning, LoweringError> {
+    lowering::complete_recorded_runtime_plan(continuation, inputs, published).map_err(LoweringError::Refused)
 }
 
 /// Collect every body's first refusal, or all of one selected body's, for the refusal census.
@@ -330,8 +356,17 @@ pub fn publish_plan_records(
     products: &str,
     report: &str,
     admissions: &PlanAdmissions,
-) -> Result<Option<incan_mir_plan_native::CompactAdmissionPin>, String> {
-    record_plan_outputs::publish_plan_records(plan, products, report, admissions)
+) -> Result<Option<incan_mir_plan_native::CompactAdmissionPin>, LoweringError> {
+    record_plan_outputs::publish_plan_records(plan, products, report, admissions).map_err(LoweringError::Publication)
+}
+
+/// Read all exact compact admissions the current activation staged under `products`, in canonical module-name order,
+/// each authenticated against the independently accepted `selection`.
+pub fn read_plan_module_admissions(
+    products: &std::path::Path,
+    selection: Option<&PlanModuleSelection>,
+) -> Result<Vec<AuthenticatedWholeAdmission>, LoweringError> {
+    plan_modules::read_plan_module_admissions(products, selection).map_err(LoweringError::Admission)
 }
 
 /// Whether a plan type is an ordinary or sized numeric carrier, shared with native owned-result validation.

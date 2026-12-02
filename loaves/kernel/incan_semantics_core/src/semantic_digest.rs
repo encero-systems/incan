@@ -24,8 +24,16 @@ use std::fmt::Display;
 
 /// Length-delimit a semantic value so adjoining values cannot forge the same hash input by shifting a boundary.
 fn update_delimited(hasher: &mut Sha256, value: &[u8]) {
-    hasher.update((value.len() as u64).to_le_bytes());
+    hasher.update(length_bytes(value.len()));
     hasher.update(value);
+}
+
+/// The little-endian 64-bit spelling of a length or count that a digest records.
+///
+/// A `usize` is at most 64 bits wide on every target Rust supports, so the length keeps its value; `u64::MAX` stands
+/// in only for a wider target, where no value reaches it.
+fn length_bytes(length: usize) -> [u8; 8] {
+    u64::try_from(length).unwrap_or(u64::MAX).to_le_bytes()
 }
 
 /// Node-identifier fields excluded from every semantic digest.
@@ -300,7 +308,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
     fn serialize_seq(mut self, length: Option<usize>) -> Result<Self, DigestError> {
         self.tag(0x14);
         if self.mode == DigestMode::Meaning {
-            self.hasher.update((length.unwrap_or_default() as u64).to_le_bytes());
+            self.hasher.update(length_bytes(length.unwrap_or_default()));
         }
         Ok(self)
     }
@@ -326,7 +334,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
         self.tag(0x15);
         self.bytes(variant.as_bytes());
         if self.mode == DigestMode::Meaning {
-            self.hasher.update((length as u64).to_le_bytes());
+            self.hasher.update(length_bytes(length));
         }
         Ok(self)
     }
@@ -335,7 +343,7 @@ impl<'hasher, 'body> ser::Serializer for DigestSerializer<'hasher, 'body> {
     fn serialize_map(mut self, length: Option<usize>) -> Result<Self, DigestError> {
         self.tag(0x16);
         if self.mode == DigestMode::Meaning {
-            self.hasher.update((length.unwrap_or_default() as u64).to_le_bytes());
+            self.hasher.update(length_bytes(length.unwrap_or_default()));
         }
         Ok(self)
     }
@@ -675,7 +683,7 @@ pub fn body_docstring(body: &crate::body_ir::Body) -> Option<&str> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Serialize, semantic_digest};
 
     /// Adjacent variable-length values must not be able to run together.
     ///

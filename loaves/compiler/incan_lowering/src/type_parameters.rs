@@ -13,6 +13,7 @@ use incan_semantics_core::{
 };
 
 use crate::native_type_identity::{ConstructorIndex, OWNED_CALLABLE_STORAGE};
+use crate::plan_indices::table_position;
 use crate::symbols::type_component;
 
 /// The refusal for a placeholder no binder of the instantiated frame closes; callers that may leave owner
@@ -409,10 +410,10 @@ fn source_nominal_identity(identity: &CanonicalSymbolId) -> bool {
 fn owned_callable_parameters(body: &Body, slots: &[i64]) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
     for slot in slots {
-        if *slot < 0 || *slot as usize >= body.params.len() {
+        let Some(parameter) = body.params.get(table_position(*slot)) else {
             return Err("invalid owned callable storage slot".into());
-        }
-        match &body.params[*slot as usize].ty {
+        };
+        match &parameter.ty {
             IncanType::TypeVar(name) => names.push(name.clone()),
             _ => return Err("invalid owned callable storage binder".into()),
         }
@@ -440,10 +441,14 @@ fn retain_owned_callable_storage(original: &Body, slots: &[i64], arguments: &[In
     }
     let mut names = Vec::new();
     for slot in slots {
-        if *slot < 0 || *slot as usize >= original.params.len() || original.params[*slot as usize].mutable {
+        let Some(parameter) = original
+            .params
+            .get(table_position(*slot))
+            .filter(|parameter| !parameter.mutable)
+        else {
             return Err("unsupported Body IR owned generic callable parameter".into());
-        }
-        match &original.params[*slot as usize].ty {
+        };
+        match &parameter.ty {
             IncanType::TypeVar(name) => names.push(name.clone()),
             _ => return Err("invalid Body IR owned callable slot outside a generic value parameter".into()),
         }

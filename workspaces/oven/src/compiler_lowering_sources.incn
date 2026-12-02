@@ -17,8 +17,7 @@ from compiler_executable_scopes import ExecutableScopeInputs
 from compiler_body_projection import dependency_read_key, dependency_signature_key, dependency_span_key, root
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
-from compiler_namespace_products import member_plan_inputs, retained_member_product
-from compiler_prepared_records import PreparedBodyRecordSource, prepared_product_request
+from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
 from compiler_source_projection import SourceProjection, scope_key, signature_scope_key
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
 from unit import UnitDescription, dependency_source_roots
@@ -126,7 +125,7 @@ pub def lowering_event_source(
     identity = event.identity
     has_body = identity in bodies
     if not has_body and retained_namespace_event(unit, rechecked, identity)?:
-        match retained_member_product(source, orders, selected, cutoff, unit, origin, event)?:
+        match source.retained_member_product(orders, selected, cutoff, unit, origin, event)?:
             Some((module, reads, order)) =>
                 return Ok(Some(LoweringEventSource(identity=identity, module=module, order=order, body_reads=reads)))
             None => return Ok(None)

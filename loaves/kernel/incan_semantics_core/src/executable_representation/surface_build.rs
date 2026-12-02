@@ -1,6 +1,10 @@
 //! Surface index construction: checked candidates, reachability, coverage and declaration projection.
 
-use super::*;
+use super::{
+    AdmittedDeclaration, BTreeMap, BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CoverageReason,
+    DeclarationCoverage, EXECUTABLE_REPRESENTATION_VERSION, ExecutableDeclaration, ExecutableRepresentationError,
+    SurfaceIndex, append_trait_fields, linked_layout_codec, publication,
+};
 
 /// Build public coverage and its deterministic execution closure from one declaring compilation.
 ///

@@ -3,6 +3,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::body_ir::SharedIdentities;
+use incan_semantics_core::executable_representation::ExecutableRepresentationError;
+
+use crate::numeric_conversions::recorded_length;
 
 /// Logical cells passed across the checked frontend to graph-adapter boundary. A field selector is a six-byte
 /// Crumb member identity, represented as a u64 only while the native adapter carries the logical value.
@@ -35,6 +38,32 @@ pub trait NamespaceCrumb {
     fn read(&self, encoded: &[u8]) -> Result<NamespaceCell, String>;
 }
 
+/// Why a checked namespace or executable value cannot be projected, written, read or installed.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum CheckedNamespaceError {
+    /// The compiler-record Crumb codec refused the bytes or the value; the message is the codec's own.
+    #[error("{0}")]
+    Codec(String),
+    /// A namespace cell or record does not restore to the checked value its projection expects: a cell of the
+    /// wrong shape, or restored fields that disagree with their own provenance.
+    #[error("{0}")]
+    Restore(String),
+    /// Checked values disagree with each other, with their provider, with their digest or with their provenance, so
+    /// they cannot be published or installed.
+    #[error("{0}")]
+    Invalid(String),
+    /// A restored module's executable representation fails its portable admission checks.
+    #[error("{0}")]
+    Representation(#[from] ExecutableRepresentationError),
+}
+
+impl From<CheckedNamespaceError> for String {
+    /// Render a checked namespace failure as the message a String-reporting compiler stage carries.
+    fn from(error: CheckedNamespaceError) -> Self {
+        error.to_string()
+    }
+}
+
 type Cell = NamespaceCell;
 pub(crate) trait Project: Sized {
     /// Represent this value as a logical namespace cell for the Crumb writer.
@@ -54,6 +83,23 @@ pub(crate) trait Project: Sized {
     }
 }
 
+/// Implement [`Project`] for a scalar type that is one `Cell` variant holding a clone of itself.
+///
+/// `scalar!(String, Text)` expands to:
+///
+/// ```ignore
+/// impl Project for String {
+///     fn project(&self) -> Cell { Cell::Text(self.clone()) }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         match value {
+///             Cell::Text(value) => Ok(value),
+///             _ => Err("expected namespace String".into()),
+///         }
+///     }
+/// }
+/// ```
+///
+/// The impls differ only in type and variant, so a generic impl would need a per-type `Cell` conversion trait first.
 macro_rules! scalar {
     ($ty:ty, $tag:ident) => {
         impl Project for $ty {
@@ -104,22 +150,32 @@ impl Project for u128 {
         }
     }
 }
-macro_rules! unsigned {
-    ($ty:ty) => {
-        impl Project for $ty {
-            fn project(&self) -> Cell {
-                Cell::Unsigned(*self as u64)
-            }
-            fn restore(value: Cell) -> Result<Self, String> {
-                u64::restore(value)?
-                    .try_into()
-                    .map_err(|_| concat!("namespace integer exceeds ", stringify!($ty)).into())
-            }
-        }
-    };
+impl Project for u32 {
+    /// Carry the value in Crumb's 64-bit unsigned cell, which holds every `u32`.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(u64::from(*self))
+    }
+
+    /// Restore a `u32`, refusing a cell past its range.
+    fn restore(value: Cell) -> Result<Self, String> {
+        u64::restore(value)?
+            .try_into()
+            .map_err(|_| "namespace integer exceeds u32".into())
+    }
 }
-unsigned!(u32);
-unsigned!(usize);
+impl Project for usize {
+    /// Carry a position or count in Crumb's 64-bit unsigned cell, which holds it as a recorded length.
+    fn project(&self) -> Cell {
+        Cell::Unsigned(recorded_length(*self))
+    }
+
+    /// Restore a `usize`, refusing a cell past this target's range.
+    fn restore(value: Cell) -> Result<Self, String> {
+        u64::restore(value)?
+            .try_into()
+            .map_err(|_| "namespace integer exceeds usize".into())
+    }
+}
 impl Project for u8 {
     fn project(&self) -> Cell {
         Cell::Unsigned(u64::from(*self))
@@ -266,12 +322,61 @@ fn read_fields<const N: usize>(fields: Vec<(u64, Cell)>, expected: [u64; N]) -> 
     Ok(fields.map(|(_, value)| value))
 }
 
+/// Implement [`Project`] for a model whose fields are each projected under a fixed member identity.
+///
+/// `model!(Point { x: 0x1, y: 0x2 })` expands to:
+///
+/// ```ignore
+/// impl Project for Point {
+///     fn project(&self) -> Cell {
+///         let Self { x, y } = self;
+///         Cell::Record(vec![(0x1, x.project()), (0x2, y.project())])
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Record(fields) = value else { return Err("expected namespace model Point".into()) };
+///         let [x, y] = read_fields(fields, [0x1, 0x2])?;
+///         Ok(Self { x: Project::restore(x)?, y: Project::restore(y)? })
+///     }
+/// }
+/// ```
+///
+/// Naming every field in the destructuring makes adding a field to the model a compile error here, which a generic
+/// impl over field lists could not give.
 macro_rules! model { ($ty:ty { $($f:ident : $id:literal),* $(,)? }) => {impl Project for $ty {
     /// Project the model as a record cell of its fields under their member identities.
     fn project(&self) -> Cell { let Self{$($f),*}=self; Cell::Record(vec![$(($id,$f.project())),*]) }
     /// Restore the model from a record cell carrying exactly its member identities, in any order.
     fn restore(value: Cell) -> Result<Self,String> { let Cell::Record(fields)=value else{return Err(concat!("expected namespace model ",stringify!($ty)).into())}; let [$($f),*]=read_fields(fields,[$($id),*])?; Ok(Self{$($f:Project::restore($f)?),*}) }
 }}; }
+/// Implement [`Project`] for a sum type: each variant is a tagged `Cell::Variant` whose payload fields, positional
+/// or named, travel under fixed member identities.
+///
+/// `sum!(Shape { Circle = 1 { radius: 0x1 }, Pair = 2 (left: 0x1, right: 0x2) })` expands to:
+///
+/// ```ignore
+/// impl Project for Shape {
+///     fn project(&self) -> Cell {
+///         match self {
+///             Self::Circle { radius } => Cell::Variant(1, vec![(0x1, radius.project())]),
+///             Self::Pair(left, right) => Cell::Variant(2, vec![(0x1, left.project()), (0x2, right.project())]),
+///         }
+///     }
+///     fn restore(value: Cell) -> Result<Self, String> {
+///         let Cell::Variant(tag, fields) = value else { return Err("expected namespace sum Shape".into()) };
+///         match tag {
+///             1 => {
+///                 let [radius] = read_fields(fields, [0x1])?;
+///                 Ok(Self::Circle { radius: Project::restore(radius)? })
+///             }
+///             2 => {
+///                 let [left, right] = read_fields(fields, [0x1, 0x2])?;
+///                 Ok(Self::Pair(Project::restore(left)?, Project::restore(right)?))
+///             }
+///             _ => Err("unknown namespace alternative for Shape".into()),
+///         }
+///     }
+/// }
+/// ```
 macro_rules! sum { ($ty:ty { $($v:ident = $tag:literal $( ( $($p:ident : $pid:literal),* ) )? $( { $($f:ident : $fid:literal),* } )? ),* $(,)? }) => {impl Project for $ty {
     /// Project the alternative as a variant cell: its tag, and its payload fields under their member identities.
     fn project(&self)->Cell { match self {$(Self::$v $( ( $($p),* ) )? $( { $($f),* } )? => Cell::Variant($tag,vec![$($(( $pid, $p.project() )),*)? $($(( $fid, $f.project() )),*)?]),)*} }
@@ -291,10 +396,31 @@ pub use executable::{
     executable_body_value, executable_module_value, restore_executable_body_value, restore_executable_module_value,
 };
 
-/// Project a checked namespace interface into its root namespace cell.
-pub(super) fn project(value: &super::CheckedNamespaceInterface) -> NamespaceCell {
-    value.project()
+impl super::CheckedNamespaceInterface {
+    /// Project the checked declarations into their compiler-owned Crumb schemas.
+    pub fn to_bytes(&self, codec: &impl NamespaceCrumb) -> Result<Vec<u8>, CheckedNamespaceError> {
+        codec.write(self.wire_value()?).map_err(CheckedNamespaceError::Codec)
+    }
+
+    /// The complete checked value, before selecting its stored or semantic projection.
+    pub fn wire_value(&self) -> Result<NamespaceCell, CheckedNamespaceError> {
+        self.validate().map_err(CheckedNamespaceError::Invalid)?;
+        Ok(self.project())
+    }
+
+    /// Admit the bounded typed Crumb before installing any identities or checked tables in a consumer.
+    pub fn from_bytes(bytes: &[u8], codec: &impl NamespaceCrumb) -> Result<Self, CheckedNamespaceError> {
+        Self::from_wire_value(codec.read(bytes).map_err(CheckedNamespaceError::Codec)?)
+    }
+
+    /// Validate and hydrate an already decoded compiler-owned Crumb projection.
+    pub fn from_wire_value(root: NamespaceCell) -> Result<Self, CheckedNamespaceError> {
+        let value = restore(root).map_err(CheckedNamespaceError::Restore)?;
+        value.validate().map_err(CheckedNamespaceError::Invalid)?;
+        Ok(value)
+    }
 }
+
 /// Restore a checked namespace interface from its root namespace cell.
 pub(super) fn restore(value: NamespaceCell) -> Result<super::CheckedNamespaceInterface, String> {
     super::CheckedNamespaceInterface::restore(value)
@@ -306,6 +432,6 @@ pub fn executable_scope_value(scope: &SharedIdentities) -> NamespaceCell {
 }
 
 /// Restore one authenticated nominal map as a single shared handle for its executable owners.
-pub fn restore_executable_scope_value(value: NamespaceCell) -> Result<SharedIdentities, String> {
-    SharedIdentities::restore(value)
+pub fn restore_executable_scope_value(value: NamespaceCell) -> Result<SharedIdentities, CheckedNamespaceError> {
+    SharedIdentities::restore(value).map_err(CheckedNamespaceError::Restore)
 }

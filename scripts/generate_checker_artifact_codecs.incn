@@ -4,7 +4,7 @@ from rust::std::process import exit
 from std.encoding.hex import hexlify
 from std.fs import Path
 from std.hash import sha256
-from check_support import read, repository_root, write_stderr
+from check_support import read, repository_root, write, write_stderr
 
 
 model ArtifactField:
@@ -841,26 +841,15 @@ def run() -> Result[None, str]:
         "loaves/compiler/incan_frontend/src/typechecker/body_check/records/call_artifacts_generated.rs",
     )
     generator = read(generator_path)?
-    output.write_text(generated_source(generator, call_fields()), "utf-8", "strict", None).map_err(
-        (error) => error.message(),
-    )?
+    write(output, generated_source(generator, call_fields()))?
     rust_output = root.joinpath(
         "loaves/compiler/incan_frontend/src/typechecker/body_check/records/rust_artifacts_generated.rs",
     )
-    rust_output.write_text(generated_rust_source(generator, rust_fields()), "utf-8", "strict", None).map_err(
-        (error) => error.message(),
-    )?
+    write(rust_output, generated_rust_source(generator, rust_fields()))?
     protocol_output = root.joinpath(
         "loaves/compiler/incan_frontend/src/typechecker/body_check/records/protocol_artifacts_generated.rs",
     )
-    return protocol_output.write_text(
-        generated_protocol_source(generator, protocol_fields()),
-        "utf-8",
-        "strict",
-        None,
-    ).map_err(
-        (error) => error.message(),
-    )
+    return write(protocol_output, generated_protocol_source(generator, protocol_fields()))
 
 
 def main() -> None:

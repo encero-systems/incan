@@ -86,7 +86,10 @@ fn frozen_set_method_arity(id: FrozenSetMethodId) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        CollectionTypeId, builtin_collection_method_arity, dict_methods, frozen_dict_methods, frozen_list_methods,
+        frozen_set_methods, list_methods, set_methods,
+    };
 
     #[test]
     fn every_builtin_collection_method_has_an_arity() -> Result<(), String> {

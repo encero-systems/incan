@@ -45,12 +45,7 @@ from crate.datetime.civil.naive._format_text import (
     _parse_fractional_nanos,
 )
 from crate.datetime.civil.naive._fixed_offset import _format_offset
-from crate.datetime.civil.naive._strptime_fields import (
-    _StrptimeFields,
-    _parse_temporal_literal,
-    _parse_temporal_directive,
-    _resolve_parsed_hour,
-)
+from crate.datetime.civil.naive._strptime_fields import _StrptimeFields, _resolve_parsed_hour
 pub from crate.datetime.civil.naive._calendar import is_leap_year, days_in_month
 pub from crate.datetime.civil.naive._fixed_offset import FixedOffset, utc, _ParsedOffset, _parse_offset
 pub from crate.datetime.civil.naive._ordinal_bytes import (
@@ -62,6 +57,16 @@ pub from crate.datetime.civil.naive._ordinal_bytes import (
     ordinal_key_read_signed_magnitude_i64,
     ordinal_key_signed_magnitude_i64_is_canonical,
 )
+
+# Where each field sits in a `Date` ordinal key: the nine-byte signed-magnitude year, then the month and the day.
+const DATE_YEAR_BYTE: int = 0
+const DATE_MONTH_BYTE: int = 9
+const DATE_DAY_BYTE: int = 10
+# Where each field sits in a `Time` ordinal key: the hour, minute and second, then the little-endian nanoseconds.
+const TIME_HOUR_BYTE: int = 0
+const TIME_MINUTE_BYTE: int = 1
+const TIME_SECOND_BYTE: int = 2
+const TIME_NANOSECOND_BYTE: int = 3
 
 
 pub model Date with OrdinalKey:
@@ -160,11 +165,11 @@ pub model Date with OrdinalKey:
         """
         if len(data) != 11:
             return Err(OrdinalMapError.invalid_key_record("Date OrdinalMap key bytes must be 11 bytes"))
-        if not ordinal_key_signed_magnitude_i64_is_canonical(data, 0):
+        if not ordinal_key_signed_magnitude_i64_is_canonical(data, DATE_YEAR_BYTE):
             return Err(OrdinalMapError.invalid_key_record("Date OrdinalMap year must use canonical signed-magnitude encoding"))
-        year = ordinal_key_read_signed_magnitude_i64(data, 0)
-        month = int(data[9])
-        day = int(data[10])
+        year = ordinal_key_read_signed_magnitude_i64(data, DATE_YEAR_BYTE)
+        month = int(data[DATE_MONTH_BYTE])
+        day = int(data[DATE_DAY_BYTE])
         match Date.from_fields(year, month, day):
             Ok(value) => return Ok(value)
             Err(err) => return Err(OrdinalMapError.invalid_key_record(err.message()))
@@ -378,6 +383,7 @@ pub model Date with OrdinalKey:
         return self._ordinal() < other._ordinal()
 
     def _next_day(self) -> Date:
+        """Return the following calendar day, rolling over month and year ends."""
         if self.day < days_in_month(self.year, self.month):
             return Date(year=self.year, month=self.month, day=self.day + 1)
         if self.month < _MONTHS_PER_YEAR:
@@ -385,6 +391,7 @@ pub model Date with OrdinalKey:
         return Date(year=self.year + 1, month=1, day=1)
 
     def _previous_day(self) -> Date:
+        """Return the preceding calendar day, rolling back over month and year starts."""
         if self.day > 1:
             return Date(year=self.year, month=self.month, day=self.day - 1)
         if self.month > 1:
@@ -393,6 +400,12 @@ pub model Date with OrdinalKey:
         return Date(year=self.year - 1, month=12, day=31)
 
     pub def _ordinal(self) -> int:
+        """
+        Return the proleptic Gregorian day number, with 0001-01-01 as day 1.
+
+        Weekdays, date ordering and date differences all derive from it. Years below 1 add no days, so dates before
+        0001-01-01 do not get distinct day numbers.
+        """
         mut total = 0
         mut year = 1
         while year < self.year:
@@ -477,10 +490,10 @@ pub model Time with OrdinalKey:
         """
         if len(data) != 7:
             return Err(OrdinalMapError.invalid_key_record("Time OrdinalMap key bytes must be 7 bytes"))
-        hour = int(data[0])
-        minute = int(data[1])
-        second = int(data[2])
-        nanosecond = ordinal_key_read_u32_le(data, 3)
+        hour = int(data[TIME_HOUR_BYTE])
+        minute = int(data[TIME_MINUTE_BYTE])
+        second = int(data[TIME_SECOND_BYTE])
+        nanosecond = ordinal_key_read_u32_le(data, TIME_NANOSECOND_BYTE)
         match Time.from_fields(hour, minute, second, nanosecond):
             Ok(value) => return Ok(value)
             Err(err) => return Err(OrdinalMapError.invalid_key_record(err.message()))
@@ -819,23 +832,28 @@ pub model DateTime with OrdinalKey:
         return self.date < other.date
 
     pub def _epoch_seconds(self) -> int:
+        """Return whole seconds on the `_ordinal()` day scale, dropping nanoseconds; only differences are meaningful."""
         day_seconds = self.time.seconds_since_midnight()
         date_seconds = self.date._ordinal() * _SECONDS_PER_DAY
         return date_seconds + day_seconds
 
 
 pub model _ParsedTemporal:
+    """A parsed civil datetime with its fixed offset, UTC unless `has_offset` records that `%z` set it."""
+
     pub datetime: DateTime
     pub offset: FixedOffset
     pub has_offset: bool
 
 
 def _strptime_datetime(value: str, format: str, allow_date: bool, allow_time: bool) -> Result[DateTime, DateTimeError]:
+    """Parse a naive `DateTime`, refusing offset directives and any date or time directive the caller disallows."""
     parsed = _strptime_temporal(value, format, allow_date, allow_time, false)?
     return Ok(parsed.datetime)
 
 
 def _strftime_date(date: Date, format: str) -> Result[str, DateTimeError]:
+    """Render `date` with `format` after expanding compound aliases; time and offset directives are refused."""
     expanded = _expand_format_aliases(format)?
     mut out = ""
     mut index = 0
@@ -859,6 +877,7 @@ def _strftime_date(date: Date, format: str) -> Result[str, DateTimeError]:
 
 
 def _strftime_time(time: Time, format: str) -> Result[str, DateTimeError]:
+    """Render `time` with `format` after expanding compound aliases; date and offset directives are refused."""
     expanded = _expand_format_aliases(format)?
     mut out = ""
     mut index = 0
@@ -882,10 +901,17 @@ def _strftime_time(time: Time, format: str) -> Result[str, DateTimeError]:
 
 
 def _strftime_datetime(datetime: DateTime, format: str) -> Result[str, DateTimeError]:
+    """Render a naive `DateTime` with `format`; `%z` is refused because the value carries no offset."""
     return _strftime_datetime_inner(datetime, FixedOffset.utc(), false, format)
 
 
 pub def _strftime_datetime_inner(datetime: DateTime, offset: FixedOffset, has_offset: bool, format: str) -> Result[str, DateTimeError]:
+    """
+    Render a datetime with `format` for both `DateTime` and `DateTimeOffset`.
+
+    `%z` prints `offset` as `+HHMM`, or `+HH:MM` as `%:z`, and is refused unless `has_offset`. `%Z` and unknown
+    directives are refused.
+    """
     expanded = _expand_format_aliases(format)?
     mut out = ""
     mut index = 0
@@ -920,6 +946,7 @@ pub def _strftime_datetime_inner(datetime: DateTime, offset: FixedOffset, has_of
 
 
 def _format_date_directive(date: Date, directive: str, padding: str) -> Result[str, DateTimeError]:
+    """Format one date directive under its padding flag (`%e` pads with spaces by default); others are refused."""
     mut actual_padding = padding
     match directive:
         "Y" => return Ok(_format_padded(date.year, 4, actual_padding))
@@ -954,6 +981,7 @@ def _format_date_directive(date: Date, directive: str, padding: str) -> Result[s
 
 
 def _format_time_directive(time: Time, directive: str, padding: str) -> Result[str, DateTimeError]:
+    """Format one time directive under its padding flag (`%f` always prints nine digits); others are refused."""
     match directive:
         "H" => return Ok(_format_padded(time.hour, 2, padding))
         "I" => return Ok(_format_padded(_hour_12(time.hour), 2, padding))
@@ -987,19 +1015,19 @@ pub def _strptime_temporal(
     """
     # 1. Compound directives share the ordinary parser and its default civil fields.
     expanded = _expand_format_aliases(format)?
-    mut fields = _StrptimeFields(offset=FixedOffset.utc())
+    mut fields = _StrptimeFields(text=value, offset=FixedOffset.utc())
     mut format_index = 0
 
     # 2. Fields retain the last authored value while literals consume exactly one matching character.
     while format_index < len(expanded):
         if expanded[format_index:format_index + 1] != "%":
-            _parse_temporal_literal(fields, value, expanded[format_index:format_index + 1])?
+            fields.parse_literal(expanded[format_index:format_index + 1])?
             format_index += 1
         else:
             parsed = _read_directive(expanded, format_index)?
             directive = expanded[parsed.value:parsed.value + 1]
             format_index = parsed.next
-            _parse_temporal_directive(fields, value, directive, allow_date, allow_time, allow_offset)?
+            fields.parse_directive(directive, allow_date, allow_time, allow_offset)?
 
     # 3. Complete consumption precedes derived-field checks, preserving the first reported error.
     if fields.next != len(value):
@@ -1045,6 +1073,7 @@ def _resolve_parsed_date(fields: _StrptimeFields) -> Result[Date, DateTimeError]
 
 
 def _iso_year(date: Date) -> int:
+    """Return the ISO week-numbering year, which differs from `date.year` at year ends that share a week."""
     week = date.iso_week()
     if date.month == 1 and week >= 52:
         return date.year - 1
@@ -1054,6 +1083,7 @@ def _iso_year(date: Date) -> int:
 
 
 def _week_number_sunday(date: Date) -> int:
+    """Return the `%U` week of the year: weeks start on Sunday and days before the first Sunday are week 0."""
     first = Date(year=date.year, month=1, day=1)
     first_sunday = 1 + ((7 - first.weekday()) % 7)
     if date.day_of_year() < first_sunday:
@@ -1062,6 +1092,7 @@ def _week_number_sunday(date: Date) -> int:
 
 
 def _week_number_monday(date: Date) -> int:
+    """Return the `%W` week of the year: weeks start on Monday and days before the first Monday are week 0."""
     first = Date(year=date.year, month=1, day=1)
     first_monday = 1 + ((8 - first.weekday()) % 7)
     if date.day_of_year() < first_monday:
@@ -1070,6 +1101,7 @@ def _week_number_monday(date: Date) -> int:
 
 
 def _date_from_ordinal(year: int, ordinal: int) -> Result[Date, DateTimeError]:
+    """Return day `ordinal` of `year`, counting January 1 as 1; refuses an ordinal outside that year's days."""
     mut limit = _DAYS_PER_YEAR
     if is_leap_year(year):
         limit = _DAYS_PER_LEAP_YEAR
@@ -1084,6 +1116,12 @@ def _date_from_calendar_week(
     iso_weekday: int,
     starts_monday: bool,
 ) -> Result[Date, DateTimeError]:
+    """
+    Resolve a `%U` or `%W` week number and an ISO weekday to a date.
+
+    `starts_monday` selects `%W`. Week 0 holds the days before the year's first week start, and a day that falls
+    outside `year` carries into the adjacent year.
+    """
     jan1 = Date(year=year, month=1, day=1)
     mut first_day_index = jan1.weekday()
     mut day_index = iso_weekday
@@ -1101,6 +1139,7 @@ def _date_from_calendar_week(
 
 
 def _date_from_year_ordinal_offset(year: int, ordinal: int) -> Result[Date, DateTimeError]:
+    """Return day `ordinal` of `year`, carrying an ordinal below 1 or past the year's end into an adjacent year."""
     mut target_year = year
     mut target_ordinal = ordinal
     while target_ordinal < 1:
@@ -1122,6 +1161,7 @@ def _date_from_year_ordinal_offset(year: int, ordinal: int) -> Result[Date, Date
 
 
 def _datetime_from_unix_nanoseconds_utc(nanoseconds: int) -> DateTime:
+    """Convert nanoseconds since 1970-01-01T00:00 UTC into that instant's naive UTC `DateTime`."""
     days = nanoseconds // _NANOS_PER_DAY
     nanos_of_day = nanoseconds % _NANOS_PER_DAY
     seconds = nanos_of_day // _NANOS_PER_SECOND

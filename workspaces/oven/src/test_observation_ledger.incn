@@ -1,11 +1,13 @@
 """Persisted input observations preserve selected digests and reobserve unavailable or foreign ledgers."""
 
-from files import make_directory, write
+from files import make_directory, read_bytes, write
 from observation import load_ledger
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
+    """Reuse unchanged typed observations and refresh them after damage, a filter change, or a source edit."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("project")
     make_directory(root)?
@@ -20,7 +22,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     code = first.code_digest(source)?
     assert first.listed == 1 and first.hashed == 2
     first.save()?
-    encoded = named.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(named)?
     assert encoded[:4] == b"CRMB" and old.is_file()
     mut warm = load_ledger(named, 0)
     assert warm.sources(root, true)? == [source.0]
@@ -28,7 +30,7 @@ pub def test_reconciled_observations_use_typed_rows() -> Result[None, str]:
     assert warm.listed == 0 and warm.hashed == 0
     mut foreign = load_ledger(named, 0, ".rs")
     assert len(foreign.sources(root, true)?) == 0 and foreign.listed == 1
-    named.write_bytes(encoded[:12]).map_err((error) => error.message())?
+    io_result(named.write_bytes(encoded[:12]))?
     mut damaged = load_ledger(named, 0)
     assert damaged.digest(source)? == digest and damaged.hashed == 1
     damaged.save()?

@@ -1,6 +1,7 @@
 //! Native COMIC tokenization with Unicode-scalar source positions, mirroring `text_tokens` and `text_names`.
 
 use super::super::scalar_text;
+use crate::positions::int_length;
 
 /// One refusal: its category and one-based scalar position.
 pub(super) type Failure = (&'static str, i64, i64);
@@ -266,7 +267,8 @@ fn binary_token(scanner: &mut Scanner, start: (i64, i64)) -> Read<Token> {
             return Err(("unexpected_end", scanner.line, scanner.column));
         }
         match scanner.advance() {
-            escape @ ('\\' | '"') => data.push(escape as u8),
+            '\\' => data.push(b'\\'),
+            '"' => data.push(b'"'),
             'x' => {
                 let mut digits = String::new();
                 for _ in 0..2 {
@@ -291,7 +293,7 @@ fn binary_token(scanner: &mut Scanner, start: (i64, i64)) -> Read<Token> {
 
 /// One printable ASCII byte.
 fn ascii_byte(character: char) -> Option<u8> {
-    (character.is_ascii() && (' '..='~').contains(&character)).then_some(character as u8)
+    u8::try_from(character).ok().filter(|byte| (b' '..=b'~').contains(byte))
 }
 
 /// Admit one core name: an identifier that is already NFC.
@@ -314,7 +316,7 @@ pub(super) fn require_path(value: &str, line: i64, column: i64, invalid: &'stati
     let mut offset = 0;
     for segment in value.split('.') {
         require_name(segment, line, column + offset, invalid)?;
-        offset += segment.chars().count() as i64 + 1;
+        offset += int_length(segment.chars().count()) + 1;
     }
     Ok(value.to_string())
 }

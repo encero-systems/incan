@@ -7,7 +7,10 @@
 //! argument. The explicit view route stays for an `Owned[T]` or `Reference[T]` input, an explicit or carried result
 //! mode, a receiver or field-path source, and a trait slot.
 
-use super::*;
+use super::{
+    AssignmentStmt, CallArg, CompileError, Expr, FunctionDecl, Param, ResolvedType, Spanned, SymbolKind, Type,
+    TypeChecker, errors,
+};
 use incan_lang::lang::types::ownership::OwnershipMode;
 use std::borrow::Cow;
 use std::collections::HashMap;

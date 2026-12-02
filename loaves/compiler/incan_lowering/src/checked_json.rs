@@ -19,6 +19,7 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 use crate::options::{result_layout, retain_body_carriers, retain_carrier};
+use crate::plan_indices::{plan_index, table_position};
 use crate::string_input::owned_string_frame;
 use crate::type_parameters::{Instance, merge_instance_requests, request_instance};
 use crate::unions::collect_unions;
@@ -58,7 +59,7 @@ pub fn lower_checked_deserialize(
         let arguments = checked_owner_arguments(declaration, instances)?;
         let (hook, selected) = selected_deserialize_hook(module, declaration, &arguments)?;
         retain_body_carriers(constructors, module, intrinsics, &selected, file)?;
-        let owner = PlanType::Model(owner_index as i64, declaration.name.to_string());
+        let owner = PlanType::Model(plan_index(owner_index), declaration.name.to_string());
         let success = checked_success(&selected)?;
         let output = generic(
             "Result".into(),
@@ -191,10 +192,10 @@ fn checked_result_layout(builder: &Builder, ty: &PlanType) -> Result<EnumDeclara
     let PlanType::Enum(owner, name) = ty else {
         return Err("unsupported Body IR checked Deserialize Result carrier".into());
     };
-    if !is_carrier_index(*owner) || carrier_position(*owner) >= builder.intrinsics.len() as i64 {
+    if !is_carrier_index(*owner) || carrier_position(*owner) >= plan_index(builder.intrinsics.len()) {
         return Err("unsupported Body IR checked Deserialize Result index".into());
     }
-    if builder.intrinsics[carrier_position(*owner) as usize].name != *name {
+    if builder.intrinsics[table_position(carrier_position(*owner))].name != *name {
         return Err("unsupported Body IR checked Deserialize Result name".into());
     }
     // A Result carrier lays out Ok then Err; its variant spellings are presentation only.

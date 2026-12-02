@@ -1,0 +1,181 @@
+"""A build fact's link work (RFC 119 rule 6) compiles its C objects with the declared, owner-resolved compiler."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from closure_fixture import archived, indexed, installed_oven, items, produce_closure, registry_entry, rooted, text
+from files import make_directory, parse_json, read, write
+from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, write_lock
+from observation import file_digest
+from rust_target import compiler_version, host_triple
+from scratch import scratch_directory
+from toolchain import load_toolchain, rust_compiler
+from pub::incan_platform.error_text import io_result
+
+const C_SOURCE: str = "int incan_twice(int value) { return 2 * value; }\n"
+const COMPILER_PATH: str = "bin/cc"
+# The issued manifest of a Loaf whose release build fact for this host builds one C object into a static library.
+const LINKED_MANIFEST: str = """[project]
+name = "crates-io/linked"
+version = "1.0.0"
+
+[rust]
+type = "lib"
+build-script = true
+
+[[rust.facts]]
+toolchain = "TOOLCHAIN"
+target = "TARGET"
+profile = "release"
+features = []
+cfg = []
+
+[[rust.facts.link]]
+name = "twice"
+target = "TARGET"
+executable = { name = "cc", owner = "OWNER", path = "COMPILER_PATH", digest = "sha256:COMPILER" }
+sources = [{ name = "twice-c", kind = "file", path = "c/twice.c", digest = "SOURCE" }]
+objects = [{ name = "twice.o", language = "c", arguments = [{ literal = "-resource-dir" }, { owner = "resource" }, { literal = "-isysroot" }, { owner = "sdk" }, { literal = "-nostdinc" }, { literal = "-O2" }, { literal = "-c" }, { input = "twice-c" }, { literal = "-o" }, { output = "twice.o" }] }]
+library = { kind = "static", name = "twice" }
+"""
+
+
+def link_owner_identity(compiler_digest: str) -> str:
+    """The owner inventory identity of the fixture's compiler and its two empty typed directories."""
+    inventory = f"file\t{COMPILER_PATH}\tsha256:{compiler_digest}\ndir\tresource\t\ndir\tsdk\t\n"
+    return "sha256:" + hexlify(sha256.digest(inventory.encode("utf-8")))
+
+
+def stage_link_owner(owner: Path) -> Result[str, str]:
+    """Copy this host's physical Clang into the headerless C fixture's owner and return its digest."""
+    found = Command.new("xcrun").args(["--find", "clang"]).output().map_err((error) => str(error))?
+    assert found.status.success(), "the link fixture needs Clang from `xcrun --find clang`"
+    source = Path(str(from_utf8(found.stdout).map_err((error) => str(error))?).strip())
+    physical = io_result(source.resolve())?
+    for directory in ["bin", "resource", "sdk"]:
+        make_directory(owner.joinpath(directory))?
+    candidate = owner.joinpath(COMPILER_PATH)
+    io_result(physical.copy(candidate, false, true))?
+    return Ok(file_digest(candidate)?)
+
+
+def linked_loaf(root: Path, rustc: str, owner_identity: str, compiler_digest: str) -> Result[Path, str]:
+    """The source tree of the issued Loaf: its manifest with the bound link fact, its Rust side and its C source."""
+    loaf = root.joinpath("linked")
+    make_directory(loaf.joinpath("src"))?
+    make_directory(loaf.joinpath("c"))?
+    write(loaf.joinpath("src/lib.rs"), "// The Rust side of a Loaf whose C library a link fact builds.\n")?
+    write(loaf.joinpath("c/twice.c"), C_SOURCE)?
+    source = "sha256:" + file_digest(loaf.joinpath("c/twice.c"))?
+    toolchain = compiler_version(rustc)?.split("\n")[0].strip()
+    bound = LINKED_MANIFEST.replace("TOOLCHAIN", toolchain).replace("TARGET", host_triple(rustc)?)
+    manifest = bound.replace("OWNER", owner_identity).replace("COMPILER_PATH", COMPILER_PATH)
+    write(loaf.joinpath("loaf.toml"), manifest.replace("COMPILER", compiler_digest).replace("SOURCE", source))?
+    return Ok(loaf)
+
+
+def published(root: Path, loaf: Path, target: str) -> Result[tuple[Path, Path, Path], str]:
+    """Issue the Loaf as loaves.pub would: its archive, its index line under the registry root, and a lock naming it."""
+    sources = root.joinpath("sources")
+    index = root.joinpath("index")
+    checksum = archived(loaf, sources)?
+    indexed(index, "linked", "1.0.0", read(loaf.joinpath("loaf.toml"))?, checksum)?
+    rooted(index)?
+    edge = LockDependency(key="linked", loaf="crates-io/linked", version="1.0.0", entry="sha256:linked")
+    mut lock = OvenLock(
+        format=1,
+        mode="lowest",
+        graph="",
+        toolchain=LockToolchain(version="0.6.0-dev.9", identity="fixture"),
+        loaves=[
+            LockLoaf(name="app", version="0.1.0", origin="root", dependencies=[edge]),
+            registry_entry("linked", checksum, target, [], []),
+        ],
+    )
+    lock.graph = graph_identity(lock)?
+    path = root.joinpath("app.oven.lock")
+    write_lock(path, lock)?
+    return Ok((sources, index, path))
+
+
+def linked_library(result: Path) -> Result[tuple[Path, str], str]:
+    """The compiled Rust library of `crates-io/linked` and its payload digest from the closure document."""
+    document = parse_json(read(result.joinpath("closure.json"))?)?
+    assert len(items(document, "refused")?) == 0, "the producer refused the linked Loaf"
+    mut libraries: list[tuple[Path, str]] = []
+    for unit in items(document, "units")?:
+        if text(unit, "loaf")? == "crates-io/linked":
+            libraries.append((result.joinpath(text(unit, "artifact")?), text(unit, "payload_digest")?))
+    assert len(libraries) == 1, f"{len(libraries)} linked units"
+    return Ok(libraries[0])
+
+
+def defines_twice(library: Path) -> Result[bool, str]:
+    """Whether the library carries the C object's `incan_twice` definition, as the static archive bundled it."""
+    listed = Command.new("nm").args(["-g", "--defined-only", library.0]).output().map_err((error) => str(error))?
+    symbols = str(from_utf8(listed.stdout).map_err((error) => str(error))?)
+    return Ok(" T _incan_twice" in symbols or " T incan_twice" in symbols)
+
+
+pub def test_a_link_fact_builds_its_static_library_with_the_owner_s_verified_compiler() -> Result[None, str]:
+    """
+    1. Compile the issued Loaf with the owner present: its library carries the C object, and a warm run reuses it.
+    2. Refuse an absent owner and a compiler whose bytes differ from the record, publishing nothing.
+    3. Refuse the same manifest as a local project: build facts are the registry's to write.
+    """
+    scratch = scratch_directory()?
+    root = io_result(scratch.path().resolve())?
+    rustc = rust_compiler(load_toolchain()?)
+    target = host_triple(rustc)?
+    owner = root.joinpath("owner")
+    compiler_digest = stage_link_owner(owner)?
+    owner_identity = link_owner_identity(compiler_digest)
+    loaf = linked_loaf(root, rustc, owner_identity, compiler_digest)?
+    sources, index, lock = published(root, loaf, target)?
+
+    # 1. The publisher path, cold and warm.
+    cold = root.joinpath("cold")
+    status, stdout, stderr = produce_closure(root, [lock], sources, index, cold, owner.0)?
+    assert status == 0i32, f"compile-closure exited {status}: {stdout}{stderr}"
+    library, payload = linked_library(cold)?
+    assert defines_twice(library)?, f"{library.0} lacks the linked C object"
+    warm = root.joinpath("warm")
+    warm_status, warm_stdout, warm_stderr = produce_closure(root, [lock], sources, index, warm, owner.0)?
+    assert warm_status == 0i32, f"{warm_stdout}{warm_stderr}"
+    _warm_library, warm_payload = linked_library(warm)?
+    assert warm_payload == payload, "the reused link recipe changed the library"
+
+    # 2. Owner refusals.
+    absent = root.joinpath("absent")
+    absent_owner = root.joinpath("absent-owner")
+    absent_status, _absent_stdout, absent_stderr = produce_closure(root, [lock], sources, index, absent, absent_owner.0)?
+    assert absent_status == 1i32, absent_stderr
+    assert "crates-io/linked 1.0.0" in absent_stderr and "owner" in absent_stderr, absent_stderr
+    assert not absent.exists(), "an absent owner published a closure"
+    candidate = owner.joinpath(COMPILER_PATH)
+    io_result(candidate.unlink())?
+    write(candidate, "other compiler bytes\n")?
+    # Keep the inventory valid so this control reaches the independent compiler digest check.
+    changed_identity = link_owner_identity(file_digest(candidate)?)
+    changed_root = root.joinpath("changed")
+    make_directory(changed_root)?
+    changed_loaf = linked_loaf(changed_root, rustc, changed_identity, compiler_digest)?
+    changed_sources, changed_index, changed_lock = published(changed_root, changed_loaf, target)?
+    changed = changed_root.joinpath("result")
+    changed_status, _changed_stdout, changed_stderr = produce_closure(
+        changed_root, [changed_lock], changed_sources, changed_index, changed, owner.0,
+    )?
+    assert changed_status == 1i32, changed_stderr
+    assert "selected compiler executable digest differs from its record" in changed_stderr, changed_stderr
+    assert not changed.exists(), "a foreign compiler published a closure"
+
+    # 3. The ordinary consumer.
+    mut command = Command.new(installed_oven()?.0)
+    command.args(["build", ".", "--profile", "release"]).current_dir(loaf.0).env("OVEN_OWNER", "off")
+    local = command.output().map_err((error) => str(error))?
+    local_stderr = str(from_utf8(local.stderr).map_err((error) => str(error))?)
+    assert not local.status.success(), "a local project ran registry link work"
+    assert "outside local intake" in local_stderr, local_stderr
+    return Ok(None)

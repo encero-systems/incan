@@ -33,6 +33,7 @@ use crate::list_methods::materialized_receiver;
 use crate::method_refusals::owner_method_refusal;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
+use crate::plan_indices::table_position;
 use crate::reflection::lower_reflection;
 use crate::result_carriers::lower_carrier_method;
 use crate::result_combinators::{lower_result_combinator, result_combinator};
@@ -199,7 +200,7 @@ fn selected_library_method(
         return Ok(false);
     }
     if let Some(PlanType::Model(owner, _)) = element_method_owner(builder, receiver)?
-        && library_item(&module.nominal_declarations[owner as usize]).is_empty()
+        && library_item(&module.nominal_declarations[table_position(owner)]).is_empty()
     {
         return Ok(false);
     }
@@ -383,7 +384,7 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
             Some(PlanType::Model(*owner, name.clone()))
         }
         PlanType::Enum(owner, name) | PlanType::EnumRef(owner, name)
-            if (*owner as usize) < module.enum_declarations.len() =>
+            if table_position(*owner) < module.enum_declarations.len() =>
         {
             Some(PlanType::Enum(*owner, name.clone()))
         }
@@ -395,12 +396,12 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
 fn owner_identity(module: &BodyIrModule, owner: &PlanType) -> Result<CanonicalSymbolId, String> {
     match owner {
         PlanType::Model(index, _) => {
-            if let Some(declaration) = module.nominal_declarations.get(*index as usize) {
+            if let Some(declaration) = module.nominal_declarations.get(table_position(*index)) {
                 return Ok(declaration.canonical.clone());
             }
         }
         PlanType::Enum(index, _) => {
-            if let Some(declaration) = module.enum_declarations.get(*index as usize) {
+            if let Some(declaration) = module.enum_declarations.get(table_position(*index)) {
                 return Ok(declaration.canonical.clone());
             }
         }
@@ -423,11 +424,11 @@ fn receiver_fills_source_slot(
     let source = match &owner {
         PlanType::Model(index, _) => module
             .nominal_declarations
-            .get(*index as usize)
+            .get(table_position(*index))
             .is_some_and(|declaration| library_item(declaration).is_empty()),
         PlanType::Enum(index, _) => module
             .enum_declarations
-            .get(*index as usize)
+            .get(table_position(*index))
             .is_some_and(|declaration| library_enum_item(declaration).is_empty()),
         _ => false,
     };
@@ -780,7 +781,7 @@ fn retain_sdk_factory_result(
     let PlanType::Model(owner, _) = &result else {
         return Ok(());
     };
-    if library_item(&module.nominal_declarations[*owner as usize]).is_empty() {
+    if library_item(&module.nominal_declarations[table_position(*owner)]).is_empty() {
         return Ok(());
     }
     let declared = checked_type_arguments(builder, std::slice::from_ref(&delegation.return_type))?;
@@ -799,7 +800,7 @@ fn retain_sdk_factory_result(
     if expected != place_type(&builder.locals, &output) {
         return Err("the standard library factory result differs from its destination type".into());
     }
-    builder.locals[output.local as usize].ty = result;
+    builder.locals[table_position(output.local)].ty = result;
     Ok(())
 }
 
@@ -1137,7 +1138,7 @@ fn concrete_iterator_collect(
     let PlanType::Model(owner, _) = argument_type(builder, arguments, 0, span)? else {
         return Err("unsupported Body IR opaque Iterator.collect without concrete receiver".into());
     };
-    let declaration = &module.nominal_declarations[owner as usize];
+    let declaration = &module.nominal_declarations[table_position(owner)];
     if library_item(declaration).is_empty() {
         return Err("opaque Iterator.collect requires a standard library owner".into());
     }

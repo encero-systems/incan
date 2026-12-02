@@ -3,6 +3,7 @@
 from rust::std::primitive import i128 as RustI128
 from rust::std::str import FromStr
 from crate.primitives.crumb.budget import Budget
+from crate.primitives.crumb.errors import CrumbFailure
 from crate.primitives.crumb.text_syntax import last_segment
 from crate.primitives.crumb.text_names import require_name, require_path
 from crate.primitives.crumb.text_tokens import TextToken, TextTokenKind, TextTokens, tokenize
@@ -15,11 +16,210 @@ from crate.primitives.crumb.text_types import (
     TextPosition,
     TextRootValue,
 )
-from crate.primitives.crumb.text_values import parse_root_values
+from crate.primitives.crumb.text_values import ValueReader
 from crate.primitives.crumb.identity import member_identity
 from crate.primitives.crumb.types import AbsentPolicy, ContainerKind, FieldShape, NominalKind, TypeNode, VariantShape
 from crate.primitives.crumb.values import Metadata, MetadataEntry
 from crate.primitives.text import decode_utf8
+
+
+pub class DocumentReader:
+    """Read a COMIC document's declarations, and its values through the value reader that owns the token stream."""
+
+    pub values: ValueReader
+
+    pub def parse_description(mut self, context: TextContext, mut budget: Budget) -> Result[TextDescription, TextError]:
+        """Read one core or locally registered declaration without resolving profile code."""
+        match budget.enter():
+            Err(_) => return Err(limit_error(self.values.tokens.peek()?.position))
+            Ok(_) => pass
+        path = self.require_path_word(TextFailure.InvalidEntry)?
+        self.values.tokens.require("=")?
+        kind_token = self.values.tokens.peek()?
+        kind = self.require_path_word(TextFailure.UnknownKind)?
+        shape = registered_shape(kind, context, kind_token.position, budget)?
+        self.values.tokens.require("{")?
+        mut properties: list[MetadataEntry] = []
+        mut fields: list[FieldShape] = []
+        mut variants: list[VariantShape] = []
+        while not self.values.tokens.accepts("}")?:
+            if self.values.tokens.peek()?.kind == TextTokenKind.End:
+                return Err(TextError(kind=TextFailure.UnexpectedEnd, position=self.values.tokens.peek()?.position))
+            next = self.values.tokens.peek_at(1)?
+            if self.values.tokens.text(next)? == "=":
+                position = self.values.tokens.peek()?.position
+                property = self.parse_property(budget)?
+                refuse_duplicate_property(properties, property, position)?
+                properties.append(property)
+            elif shape == NominalKind.Enum:
+                variants.append(self.parse_variant(budget)?)
+            else:
+                fields.append(self.parse_field(budget)?)
+            self.values.tokens.accepts(",")?
+        match budget.leave():
+            Err(_) => return Err(limit_error(self.values.tokens.peek()?.position))
+            Ok(_) => pass
+        return Ok(
+            TextDescription(
+                path=path,
+                kind=kind,
+                shape=shape,
+                identity=None,
+                properties=Metadata.Map(properties),
+                fields=fields,
+                variants=variants,
+            ),
+        )
+
+    def parse_field(mut self, mut budget: Budget) -> Result[FieldShape, TextError]:
+        """Read a field, retaining metadata while projecting canonical and absent policies."""
+        name_token = self.values.tokens.peek()?
+        name = self.require_name_word(TextFailure.InvalidFields)?
+        if name.startswith("___"):
+            return Err(TextError(kind=TextFailure.ReservedField, position=name_token.position))
+        mut properties: list[MetadataEntry] = []
+        if self.values.tokens.accepts("[")?:
+            while not self.values.tokens.accepts("]")?:
+                position = self.values.tokens.peek()?.position
+                property = self.parse_property(budget)?
+                refuse_duplicate_property(properties, property, position)?
+                properties.append(property)
+                self.values.tokens.accepts(",")?
+        self.values.tokens.require(":")?
+        storage = self.values.tokens.parse_type(budget)?
+        mut absent = AbsentPolicy.Required
+        if self.values.tokens.accepts("=")?:
+            if self.values.tokens.accepts("None")?:
+                absent = AbsentPolicy.NoneValue
+            elif self.values.tokens.accepts("[")?:
+                self.values.tokens.require("]")?
+                absent = AbsentPolicy.Empty
+            elif self.values.tokens.accepts("{")?:
+                self.values.tokens.require("}")?
+                absent = AbsentPolicy.Empty
+            else:
+                return Err(TextError(kind=TextFailure.InvalidAbsentValue, position=self.values.tokens.peek()?.position))
+        mut canonical = true
+        for property in properties:
+            if property.key == "canonical":
+                match property.value:
+                    Metadata.Boolean(value) => canonical = value
+                    _ => return Err(TextError(kind=TextFailure.InvalidMetadata, position=name_token.position))
+        renamed_from = rename_history(properties, name_token.position)?
+        mut identity_name = name
+        if len(renamed_from) > 0:
+            identity_name = renamed_from[0]
+        identity = member_identity(identity_name, budget).map_err(
+            (_) => TextError(kind=TextFailure.Limit, position=name_token.position),
+        )?
+        return Ok(
+            FieldShape(
+                identity=identity,
+                storage_type=storage,
+                absent=absent,
+                canonical=canonical,
+                name=name,
+                renamed_from=renamed_from,
+            ),
+        )
+
+    def parse_variant(mut self, mut budget: Budget) -> Result[VariantShape, TextError]:
+        """Read one enum variant, its identity history and its optional named payload description."""
+        name_token = self.values.tokens.peek()?
+        name = self.require_name_word(TextFailure.UnknownVariant)?
+        mut properties: list[MetadataEntry] = []
+        if self.values.tokens.accepts("[")?:
+            while not self.values.tokens.accepts("]")?:
+                position = self.values.tokens.peek()?.position
+                property = self.parse_property(budget)?
+                refuse_duplicate_property(properties, property, position)?
+                properties.append(property)
+                self.values.tokens.accepts(",")?
+        mut fields: list[FieldShape] = []
+        if self.values.tokens.accepts("(")?:
+            while not self.values.tokens.accepts(")")?:
+                fields.append(self.parse_field(budget)?)
+                if self.values.tokens.accepts(")")?:
+                    break
+                self.values.tokens.require(",")?
+        renamed_from = rename_history(properties, name_token.position)?
+        mut identity_name = name
+        if len(renamed_from) > 0:
+            identity_name = renamed_from[0]
+        identity = member_identity(identity_name, budget).map_err((_) => limit_error(name_token.position))?
+        return Ok(VariantShape(identity=identity, fields=fields, name=name, renamed_from=renamed_from))
+
+    def parse_property(mut self, mut budget: Budget) -> Result[MetadataEntry, TextError]:
+        """Read inert description metadata in its authored order."""
+        position = self.values.tokens.peek()?.position
+        name = self.require_name_word(TextFailure.InvalidProperty)?
+        if "." in name:
+            return Err(TextError(kind=TextFailure.InvalidProperty, position=position))
+        self.values.tokens.require("=")?
+        return Ok(MetadataEntry(key=name, value=self.parse_property_value(budget)?))
+
+    def parse_property_value(mut self, mut budget: Budget) -> Result[Metadata, TextError]:
+        """Read symbols, scalars, lists and nested property groups without evaluation."""
+        match budget.enter():
+            Err(_) => return Err(limit_error(self.values.tokens.peek()?.position))
+            Ok(_) => pass
+        token = self.values.tokens.peek()?
+        spelling = self.values.tokens.text(token)?
+        mut result = Metadata.Symbol("")
+        if token.kind == TextTokenKind.String:
+            result = Metadata.Text(self.values.tokens.text(self.values.tokens.take()?)?)
+        elif token.kind == TextTokenKind.Binary:
+            result = Metadata.Binary(self.values.tokens.data(self.values.tokens.take()?)?)
+        elif spelling == "true" or spelling == "false":
+            result = Metadata.Boolean(self.values.tokens.text(self.values.tokens.take()?)? == "true")
+        elif spelling == "None":
+            self.values.tokens.take()?
+            result = Metadata.Null
+        elif token.kind == TextTokenKind.Number:
+            number = self.values.tokens.take()?
+            match RustI128.from_str(self.values.tokens.text(number)?):
+                Ok(value) => result = Metadata.Integer(value)
+                Err(_) => return Err(TextError(kind=TextFailure.InvalidProperty, position=number.position))
+        elif self.values.tokens.accepts("[")?:
+            mut items: list[Metadata] = []
+            while not self.values.tokens.accepts("]")?:
+                items.append(self.parse_property_value(budget)?)
+                if self.values.tokens.accepts("]")?:
+                    break
+                self.values.tokens.require(",")?
+            result = Metadata.List(items)
+        elif self.values.tokens.accepts("{")?:
+            mut properties: list[MetadataEntry] = []
+            while not self.values.tokens.accepts("}")?:
+                position = self.values.tokens.peek()?.position
+                property = self.parse_property(budget)?
+                refuse_duplicate_property(properties, property, position)?
+                properties.append(property)
+                self.values.tokens.accepts(",")?
+            result = Metadata.Map(properties)
+        elif token.kind == TextTokenKind.Word:
+            result = Metadata.Symbol(self.require_name_word(TextFailure.InvalidProperty)?)
+        else:
+            return Err(TextError(kind=TextFailure.InvalidProperty, position=token.position))
+        budget.leave().map_err((_) => limit_error(token.position))?
+        return Ok(result)
+
+    def word_token(mut self, kind: TextFailure) -> Result[TextToken, TextError]:
+        """Consume one nonempty word token or return the caller-selected refusal category."""
+        token = self.values.tokens.peek()?
+        if token.kind != TextTokenKind.Word or self.values.tokens.text(token)? == "":
+            return Err(TextError(kind=kind, position=token.position))
+        return self.values.tokens.take()
+
+    def require_name_word(mut self, kind: TextFailure) -> Result[str, TextError]:
+        """Consume and admit one core UAX #31 name without normalizing its spelling."""
+        token = self.word_token(kind)?
+        return require_name(self.values.tokens.text(token)?, token.position, kind)
+
+    def require_path_word(mut self, kind: TextFailure) -> Result[str, TextError]:
+        """Consume and admit one dotted path under the shared segment rule."""
+        token = self.word_token(kind)?
+        return require_path(self.values.tokens.text(token)?, token.position, kind)
 
 
 pub def read_comic(data: bytes, context: TextContext, mut budget: Budget) -> Result[TextDocument, TextError]:
@@ -33,72 +233,24 @@ pub def read_comic(data: bytes, context: TextContext, mut budget: Budget) -> Res
 
 pub def read_comic_text(source: str, context: TextContext, mut budget: Budget) -> Result[TextDocument, TextError]:
     """Read one owned text snapshot under the same bounded token and value budget."""
-    mut tokens = tokenize(source, budget)?
+    mut reader = DocumentReader(values=ValueReader(tokens=tokenize(source, budget)?, descriptions=[]))
     mut descriptions: list[TextDescription] = []
     mut values: list[TextRootValue] = []
-    while tokens.peek()?.kind != TextTokenKind.End:
-        lookahead = tokens.peek_at(1)?
-        if tokens.text(lookahead)? == "=":
-            declaration_position = tokens.peek()?.position
-            description = parse_description(tokens, context, budget)?
+    while reader.values.tokens.peek()?.kind != TextTokenKind.End:
+        lookahead = reader.values.tokens.peek_at(1)?
+        if reader.values.tokens.text(lookahead)? == "=":
+            declaration_position = reader.values.tokens.peek()?.position
+            description = reader.parse_description(context, budget)?
             refuse_duplicate_declaration(descriptions, description, declaration_position)?
             descriptions.append(description)
-        elif tokens.text(lookahead)? == "<<":
-            admitted = resolve_descriptions(descriptions, context)?
-            for value in parse_root_values(tokens, admitted, budget)?:
+        elif reader.values.tokens.text(lookahead)? == "<<":
+            reader.values.descriptions = resolve_descriptions(descriptions, context)?
+            for value in reader.values.parse_root_values(budget)?:
                 values.append(value)
         else:
-            return Err(TextError(kind=TextFailure.InvalidEntry, position=tokens.peek()?.position))
+            return Err(TextError(kind=TextFailure.InvalidEntry, position=reader.values.tokens.peek()?.position))
     resolved = resolve_descriptions(descriptions, context)?
     return Ok(TextDocument(descriptions=resolved, values=values))
-
-
-def parse_description(
-    mut tokens: TextTokens,
-    context: TextContext,
-    mut budget: Budget,
-) -> Result[TextDescription, TextError]:
-    """Read one core or locally registered declaration without resolving profile code."""
-    match budget.enter():
-        Err(_) => return Err(limit_error(tokens.peek()?.position))
-        Ok(_) => pass
-    path = require_path_word(tokens, TextFailure.InvalidEntry)?
-    tokens.require("=")?
-    kind_token = tokens.peek()?
-    kind = require_path_word(tokens, TextFailure.UnknownKind)?
-    shape = registered_shape(kind, context, kind_token.position, budget)?
-    tokens.require("{")?
-    mut properties: list[MetadataEntry] = []
-    mut fields: list[FieldShape] = []
-    mut variants: list[VariantShape] = []
-    while not tokens.accepts("}")?:
-        if tokens.peek()?.kind == TextTokenKind.End:
-            return Err(TextError(kind=TextFailure.UnexpectedEnd, position=tokens.peek()?.position))
-        next = tokens.peek_at(1)?
-        if tokens.text(next)? == "=":
-            position = tokens.peek()?.position
-            property = parse_property(tokens, budget)?
-            refuse_duplicate_property(properties, property, position)?
-            properties.append(property)
-        elif shape == NominalKind.Enum:
-            variants.append(parse_variant(tokens, budget)?)
-        else:
-            fields.append(parse_field(tokens, budget)?)
-        tokens.accepts(",")?
-    match budget.leave():
-        Err(_) => return Err(limit_error(tokens.peek()?.position))
-        Ok(_) => pass
-    return Ok(
-        TextDescription(
-            path=path,
-            kind=kind,
-            shape=shape,
-            identity=None,
-            properties=Metadata.Map(properties),
-            fields=fields,
-            variants=variants,
-        ),
-    )
 
 
 def registered_shape(
@@ -107,147 +259,16 @@ def registered_shape(
     position: TextPosition,
     mut budget: Budget,
 ) -> Result[NominalKind, TextError]:
-    """Map core kinds directly and every profile kind only through caller-supplied registration."""
+    """
+    Map core kinds directly and every profile kind only through caller-supplied registration. A lookup the budget
+    cannot charge is a limit refusal, never an unknown kind.
+    """
     match context.kinds.shape(kind, budget):
         Ok(shape) => return Ok(shape)
-        Err(_) => return Err(TextError(kind=TextFailure.UnknownKind, position=position))
-
-
-def parse_field(mut tokens: TextTokens, mut budget: Budget) -> Result[FieldShape, TextError]:
-    """Read a field, retaining metadata while projecting canonical and absent policies."""
-    name_token = tokens.peek()?
-    name = require_name_word(tokens, TextFailure.InvalidFields)?
-    if name.startswith("___"):
-        return Err(TextError(kind=TextFailure.ReservedField, position=name_token.position))
-    mut properties: list[MetadataEntry] = []
-    if tokens.accepts("[")?:
-        while not tokens.accepts("]")?:
-            position = tokens.peek()?.position
-            property = parse_property(tokens, budget)?
-            refuse_duplicate_property(properties, property, position)?
-            properties.append(property)
-            tokens.accepts(",")?
-    tokens.require(":")?
-    storage = tokens.parse_type(budget)?
-    mut absent = AbsentPolicy.Required
-    if tokens.accepts("=")?:
-        if tokens.accepts("None")?:
-            absent = AbsentPolicy.NoneValue
-        elif tokens.accepts("[")?:
-            tokens.require("]")?
-            absent = AbsentPolicy.Empty
-        elif tokens.accepts("{")?:
-            tokens.require("}")?
-            absent = AbsentPolicy.Empty
-        else:
-            return Err(TextError(kind=TextFailure.InvalidAbsentValue, position=tokens.peek()?.position))
-    mut canonical = true
-    for property in properties:
-        if property.key == "canonical":
-            match property.value:
-                Metadata.Boolean(value) => canonical = value
-                _ => return Err(TextError(kind=TextFailure.InvalidMetadata, position=name_token.position))
-    renamed_from = rename_history(properties, name_token.position)?
-    mut identity_name = name
-    if len(renamed_from) > 0:
-        identity_name = renamed_from[0]
-    identity = member_identity(identity_name, budget).map_err(
-        (_) => TextError(kind=TextFailure.Limit, position=name_token.position),
-    )?
-    return Ok(
-        FieldShape(
-            identity=identity,
-            storage_type=storage,
-            absent=absent,
-            canonical=canonical,
-            name=name,
-            renamed_from=renamed_from,
-        ),
-    )
-
-
-def parse_variant(mut tokens: TextTokens, mut budget: Budget) -> Result[VariantShape, TextError]:
-    """Read one enum variant, its identity history and its optional named payload description."""
-    name_token = tokens.peek()?
-    name = require_name_word(tokens, TextFailure.UnknownVariant)?
-    mut properties: list[MetadataEntry] = []
-    if tokens.accepts("[")?:
-        while not tokens.accepts("]")?:
-            position = tokens.peek()?.position
-            property = parse_property(tokens, budget)?
-            refuse_duplicate_property(properties, property, position)?
-            properties.append(property)
-            tokens.accepts(",")?
-    mut fields: list[FieldShape] = []
-    if tokens.accepts("(")?:
-        while not tokens.accepts(")")?:
-            fields.append(parse_field(tokens, budget)?)
-            if tokens.accepts(")")?:
-                break
-            tokens.require(",")?
-    renamed_from = rename_history(properties, name_token.position)?
-    mut identity_name = name
-    if len(renamed_from) > 0:
-        identity_name = renamed_from[0]
-    identity = member_identity(identity_name, budget).map_err((_) => limit_error(name_token.position))?
-    return Ok(VariantShape(identity=identity, fields=fields, name=name, renamed_from=renamed_from))
-
-
-def parse_property(mut tokens: TextTokens, mut budget: Budget) -> Result[MetadataEntry, TextError]:
-    """Read inert description metadata in its authored order."""
-    position = tokens.peek()?.position
-    name = require_name_word(tokens, TextFailure.InvalidProperty)?
-    if "." in name:
-        return Err(TextError(kind=TextFailure.InvalidProperty, position=position))
-    tokens.require("=")?
-    return Ok(MetadataEntry(key=name, value=parse_property_value(tokens, budget)?))
-
-
-def parse_property_value(mut tokens: TextTokens, mut budget: Budget) -> Result[Metadata, TextError]:
-    """Read symbols, scalars, lists and nested property groups without evaluation."""
-    match budget.enter():
-        Err(_) => return Err(limit_error(tokens.peek()?.position))
-        Ok(_) => pass
-    token = tokens.peek()?
-    spelling = tokens.text(token)?
-    mut result = Metadata.Symbol("")
-    if token.kind == TextTokenKind.String:
-        result = Metadata.Text(tokens.text(tokens.take()?)?)
-    elif token.kind == TextTokenKind.Binary:
-        result = Metadata.Binary(tokens.data(tokens.take()?)?)
-    elif spelling == "true" or spelling == "false":
-        result = Metadata.Boolean(tokens.text(tokens.take()?)? == "true")
-    elif spelling == "None":
-        tokens.take()?
-        result = Metadata.Null
-    elif token.kind == TextTokenKind.Number:
-        number = tokens.take()?
-        match RustI128.from_str(tokens.text(number)?):
-            Ok(value) => result = Metadata.Integer(value)
-            Err(_) => return Err(TextError(kind=TextFailure.InvalidProperty, position=number.position))
-    elif tokens.accepts("[")?:
-        mut items: list[Metadata] = []
-        while not tokens.accepts("]")?:
-            items.append(parse_property_value(tokens, budget)?)
-            if tokens.accepts("]")?:
-                break
-            tokens.require(",")?
-        result = Metadata.List(items)
-    elif tokens.accepts("{")?:
-        mut properties: list[MetadataEntry] = []
-        while not tokens.accepts("}")?:
-            position = tokens.peek()?.position
-            property = parse_property(tokens, budget)?
-            refuse_duplicate_property(properties, property, position)?
-            properties.append(property)
-            tokens.accepts(",")?
-        result = Metadata.Map(properties)
-    elif token.kind == TextTokenKind.Word:
-        result = Metadata.Symbol(require_name_word(tokens, TextFailure.InvalidProperty)?)
-    else:
-        return Err(TextError(kind=TextFailure.InvalidProperty, position=token.position))
-    budget.leave().map_err((_) => limit_error(token.position))?
-    return Ok(result)
+        Err(error) =>
+            if error.kind == CrumbFailure.Limit:
+                return Err(limit_error(position))
+            return Err(TextError(kind=TextFailure.UnknownKind, position=position))
 
 
 def refuse_duplicate_property(
@@ -407,26 +428,6 @@ def resolve_node(
                 return Err(TextError(kind=TextFailure.InvalidType, position=position))
             return Ok(TypeNode.Reference([resolve_node(items[0], descriptions, context, position)?]))
         _ => return Ok(node)
-
-
-def word_token(mut tokens: TextTokens, kind: TextFailure) -> Result[TextToken, TextError]:
-    """Consume one nonempty word token or return the caller-selected refusal category."""
-    token = tokens.peek()?
-    if token.kind != TextTokenKind.Word or tokens.text(token)? == "":
-        return Err(TextError(kind=kind, position=token.position))
-    return tokens.take()
-
-
-def require_name_word(mut tokens: TextTokens, kind: TextFailure) -> Result[str, TextError]:
-    """Consume and admit one core UAX #31 name without normalizing its spelling."""
-    token = word_token(tokens, kind)?
-    return require_name(tokens.text(token)?, token.position, kind)
-
-
-def require_path_word(mut tokens: TextTokens, kind: TextFailure) -> Result[str, TextError]:
-    """Consume and admit one dotted path under the shared segment rule."""
-    token = word_token(tokens, kind)?
-    return require_path(tokens.text(token)?, token.position, kind)
 
 
 def refuse_duplicate_declaration(

@@ -1,4 +1,8 @@
-use super::*;
+use super::{
+    Decimal128, Ordering, gcd_i64, lcm_i64, py_div, py_div_f32, py_div_int, py_floor_div, py_floor_div_f32,
+    py_floor_div_i64, py_floor_div_signed, py_floor_div_unsigned, py_mod, py_mod_f32, py_mod_i64, py_mod_signed,
+    py_mod_unsigned, require_finite_f32, saturating_resize, try_resize,
+};
 use incan_lang::{NumericOp, NumericTy, result_numeric_type};
 use std::any::Any;
 use std::f64;
@@ -83,10 +87,10 @@ fn test_lcm_i64_matches_python_shape() {
 }
 
 #[test]
-fn test_gcd_i64_reports_unrepresentable_result() {
+fn test_gcd_i64_reports_unrepresentable_result() -> Result<(), String> {
     let result = std::panic::catch_unwind(|| gcd_i64(i64::MIN, 0));
     let panic = match result {
-        Ok(_) => panic!("expected overflow panic"),
+        Ok(_) => return Err("expected overflow panic".to_string()),
         Err(panic) => panic,
     };
     let message = panic
@@ -98,13 +102,14 @@ fn test_gcd_i64_reports_unrepresentable_result() {
         message.contains("ValueError: math.gcd result overflows Incan int"),
         "unexpected panic message: {message}"
     );
+    Ok(())
 }
 
 #[test]
-fn test_lcm_i64_reports_unrepresentable_result() {
+fn test_lcm_i64_reports_unrepresentable_result() -> Result<(), String> {
     let result = std::panic::catch_unwind(|| lcm_i64(i64::MIN, 1));
     let panic = match result {
-        Ok(_) => panic!("expected overflow panic"),
+        Ok(_) => return Err("expected overflow panic".to_string()),
         Err(panic) => panic,
     };
     let message = panic
@@ -116,6 +121,7 @@ fn test_lcm_i64_reports_unrepresentable_result() {
         message.contains("ValueError: math.lcm result overflows Incan int"),
         "unexpected panic message: {message}"
     );
+    Ok(())
 }
 
 #[test]
@@ -138,6 +144,25 @@ fn test_integer_resize_helpers() {
     assert_eq!(saturating_resize::<_, i8>(240_i16), i8::MAX);
     assert_eq!(saturating_resize::<_, u8>(-1_i16), 0_u8);
     assert_eq!(saturating_resize::<_, i8>(255_u16), i8::MAX);
+}
+
+/// Every saturating resize keeps a value the target holds and clamps any other one to the nearer target bound.
+#[test]
+fn saturating_resizes_keep_or_clamp_in_every_direction() {
+    assert_eq!(saturating_resize::<_, i8>(-100_i32), -100_i8);
+    assert_eq!(saturating_resize::<_, i8>(-300_i16), i8::MIN);
+    assert_eq!(saturating_resize::<_, i64>(i128::MIN), i64::MIN);
+    assert_eq!(saturating_resize::<_, i64>(i128::MAX), i64::MAX);
+    assert_eq!(saturating_resize::<_, i128>(i64::MIN), i128::from(i64::MIN));
+    assert_eq!(saturating_resize::<_, u8>(0_i64), 0_u8);
+    assert_eq!(saturating_resize::<_, u8>(200_i64), 200_u8);
+    assert_eq!(saturating_resize::<_, u8>(300_i64), u8::MAX);
+    assert_eq!(saturating_resize::<_, u64>(i64::MIN), 0_u64);
+    assert_eq!(saturating_resize::<_, i64>(u64::MAX), i64::MAX);
+    assert_eq!(saturating_resize::<_, i32>(7_u8), 7_i32);
+    assert_eq!(saturating_resize::<_, u8>(300_u16), u8::MAX);
+    assert_eq!(saturating_resize::<_, u16>(300_u64), 300_u16);
+    assert_eq!(saturating_resize::<_, u32>(u128::MAX), u32::MAX);
 }
 
 #[test]

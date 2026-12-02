@@ -1,0 +1,70 @@
+"""The ordinary compile-closure entry shared by the two staged release launcher bindings."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from closure_compile import ClosureInputs, ClosureOptions, ClosureProducer, NativeClosureContext, verify_closure_paths
+from closure_installed import BootstrapInstalled
+from closure_output import ClosureToolchain, publish_closure_result
+from closure_sources import ClosureLock, SourceIndex, lock_inputs, locked_sources, stage_sources
+from files import make_directory
+from home_paths import TOOLCHAIN
+from lock_format import LockLoaf, lock_path
+from registry_units import RegistryUnits
+from rust_activation import TargetConfiguration
+from toolchain_types import Toolchain
+from registry_source_lock import BootstrapUnitPin, verify_bootstrap_lock
+from pub::incan_platform.error_text import io_result
+
+
+pub model BootstrapLockAdmission:
+    """The only project and issued unit set in the private release bootstrap transaction."""
+
+    pub project: Path
+    pub pins: list[BootstrapUnitPin]
+    pub installed: BootstrapInstalled
+
+
+pub model ClosureSourceAdmission:
+    """Selected index and source archive verification from the authenticated publisher operator."""
+
+    pub index: SourceIndex
+    pub set_source_mode: (Path, bool) -> Result[None, str]
+    pub bootstrap: Option[BootstrapLockAdmission] = None
+    pub installed: RegistryUnits = RegistryUnits(units=[], search=[])
+
+
+pub def compile_closure_command(
+    options: ClosureOptions, admission: ClosureSourceAdmission, producer: ClosureProducer, toolchain: ClosureToolchain,
+    selected: Toolchain, configuration: TargetConfiguration,
+) -> Result[i32, str]:
+    """Plan, stage and verify the declared lock bindings through the same ordinary command and result wire."""
+    verify_closure_paths(options, admission.index)?
+    mut borrowed: Option[BootstrapInstalled] = None
+    mut locked_entry: Option[LockLoaf] = None
+    locks = lock_inputs(options.locks)?
+    if let Some(bootstrap) = admission.bootstrap:
+        locked_entry = Some(verify_bootstrap_input(locks, bootstrap, toolchain.compiler)?)
+        borrowed = Some(bootstrap.installed)
+    sources = locked_sources(locks, admission.index, locked_entry)?
+    inputs = ClosureInputs(options=options, index=admission.index, locks=locks, sources=sources)
+    work = io_result(TemporaryDirectory.try_new())?
+    root = io_result(work.path().resolve())?
+    scratch = root.joinpath("sources")
+    make_directory(scratch)?
+    staged = stage_sources(inputs.sources, Path(options.sources), inputs.index, scratch, admission.set_source_mode)?
+    native = NativeClosureContext(
+        toolchain=selected, configuration=configuration, profile=options.profile, work=root.joinpath("compile"),
+        installed=admission.installed, borrowed=borrowed, borrowed_entry=locked_entry,
+    )
+    println(publish_closure_result(inputs, staged, producer, toolchain, native, admission.bootstrap.is_some())?)
+    return Ok(0)
+
+
+def verify_bootstrap_input(locks: list[ClosureLock], plan: BootstrapLockAdmission, identity: str) -> Result[LockLoaf, str]:
+    """Check the already-read lock bytes, exact staged owner, and complete approved issued unit set."""
+    if len(locks) != 1 or locks[0].path != lock_path(plan.project).0:
+        return Err("the staged launcher compiles only the lock from its assigned release bootstrap project")
+    lock = locks[0].lock
+    if lock.toolchain.version != TOOLCHAIN or lock.toolchain.identity != identity:
+        return Err("the bootstrap lock names another selected toolchain")
+    return verify_bootstrap_lock(lock, plan.pins, plan.installed)

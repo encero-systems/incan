@@ -7,6 +7,7 @@ from std.json import JsonValue
 from corpus import load
 from case_data import CaseOperation, CaseStatus, ExpectedStatus, expected_status, field, text, hex_bytes
 from column_reader_cases import check_columns
+from error_text import json_result
 
 
 def run(manifest: str) -> Result[i32, str]:
@@ -49,7 +50,7 @@ def run(manifest: str) -> Result[i32, str]:
             executions,
         ), "verified_original_shape_roundtrips": JsonValue.int(roundtrips), "cases": JsonValue.array(results)},
     )
-    println(document.to_json().map_err((e) => e.message())?)
+    println(json_result(document.to_json())?)
     if failed != 0 or passed != 107 or executions != 292 or roundtrips != 52:
         return Ok(1)
     return Ok(0)

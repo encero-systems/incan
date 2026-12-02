@@ -1,6 +1,9 @@
 //! Trait, derivation, expression, reference and const artifacts recorded for lowering.
 
-use super::*;
+use super::{
+    BTreeMap, CallableParam, CanonicalSymbolId, ComputedPropertyAccessInfo, ConstValue, HashMap, HashSet, IdentKind,
+    MethodInfo, ResolvedType, SourceTargetInfo, Span, ValidatedNewtypeCoercionInfo, const_eval,
+};
 
 /// Trait hierarchy metadata consumed by trait impl and default-method lowering.
 #[derive(Debug, Default, Clone)]

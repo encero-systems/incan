@@ -2,6 +2,7 @@ from pub::pricing import LineItem, Session, subtotal
 
 
 def main() -> None:
+    """Price items through the imported subtotal function and public session API."""
     item = LineItem(name="keyboard", quantity=2, unit_price=79.5)
     println(f"{item.name}: {subtotal(item)}")
 

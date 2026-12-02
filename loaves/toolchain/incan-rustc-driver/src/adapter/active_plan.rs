@@ -1,6 +1,6 @@
 //! One compilation's record-backed native definitions and stable rustc definition index.
 
-use super::*;
+use super::{Arc, DriverError, Path, Plan, TyCtxt};
 use incan_mir_plan_native::AdmittedDefinition;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::DefId;
@@ -8,7 +8,8 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::sync::OnceLock;
 
-const NATIVE_CGU_PARTITIONS: usize = 16;
+/// The fixed number of native codegen partitions; a `u64` so the partition hash is reduced the same way on every host.
+const NATIVE_CGU_PARTITIONS: u64 = 16;
 
 /// The exact record input attached to one compiler definition.
 #[derive(Clone)]
@@ -143,7 +144,11 @@ impl PlanReader {
     ) -> Result<HashMap<String, DefinitionInput>, String> {
         let mut paths = std::fs::read_dir(report)
             .map_err(|error| format!("cannot read native plan report: {error}"))?
-            .map(|entry| entry.map(|value| value.path()).map_err(|error| error.to_string()))
+            .map(|entry| {
+                entry
+                    .map(|value| value.path())
+                    .map_err(|error| format!("cannot list {}: {error}", report.display()))
+            })
             .collect::<Result<Vec<_>, _>>()?;
         paths.sort();
         let mut inputs = HashMap::new();
@@ -395,7 +400,8 @@ fn stable_partition(value: &str) -> usize {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    hash as usize % NATIVE_CGU_PARTITIONS
+    // The remainder is below the partition count, so it fits every target's `usize`.
+    usize::try_from(hash % NATIVE_CGU_PARTITIONS).unwrap_or_default()
 }
 
 impl std::ops::Deref for PlanReader {

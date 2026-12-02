@@ -33,6 +33,7 @@ use crate::list_values::value_operand;
 use crate::loop_exits::exits_to;
 use crate::matches::join_branch_owners;
 use crate::operand_borrows::lower_discarded_operand;
+use crate::plan_indices::{plan_index, table_position};
 use crate::races::lower_native_race;
 use crate::result_carriers::lower_try_propagation;
 use crate::tuples::tuple_has_owners;
@@ -164,9 +165,8 @@ pub fn lower_statement(
             else_block,
         } => lower_if(module, builder, cond, then_block, else_block.as_ref(), &span),
         SourceStatementKind::Loop { body } => {
-            let clause = later_clause_index(builder, clause_iterator(body));
-            if clause >= 0 {
-                return lower_later_clause(module, builder, clause as usize, body, &span);
+            if let Ok(clause) = usize::try_from(later_clause_index(builder, clause_iterator(body))) {
+                return lower_later_clause(module, builder, clause, body, &span);
             }
             lower_loop(module, builder, body, &span)
         }
@@ -177,7 +177,7 @@ pub fn lower_statement(
         },
         SourceStatementKind::Continue => lower_loop_exit(builder, true, &span),
         SourceStatementKind::Drop { local } => {
-            let index = local.index() as i64 + 1 + builder.local_offset;
+            let index = builder.plan_local(*local);
             drop_owned(builder, index, &span);
             // Parameters stay in caller-provided storage for the whole invocation, even after their value drops.
             if index > builder.parameter_count {
@@ -287,7 +287,7 @@ fn lower_loop_exit(builder: &mut Builder, repeat: bool, span: &SourceSpan) -> Re
         return Ok(());
     }
     drop_loop_local_owners(builder, span);
-    let end = builder.current as i64;
+    let end = plan_index(builder.current);
     let owners = builder.owned.clone();
     if let Some(exits) = builder.loop_exit_blocks.last_mut() {
         exits.push(end);
@@ -333,7 +333,7 @@ fn lower_if(
     builder.select(then_index);
     lower_block(module, builder, then_body)?;
     if !builder.closed[builder.current] {
-        branch_ends.push(builder.current as i64);
+        branch_ends.push(plan_index(builder.current));
         branch_owners.push(builder.owned.clone());
     }
 
@@ -343,7 +343,7 @@ fn lower_if(
         lower_block(module, builder, body)?;
     }
     if !builder.closed[builder.current] {
-        branch_ends.push(builder.current as i64);
+        branch_ends.push(plan_index(builder.current));
         branch_owners.push(builder.owned.clone());
     }
 
@@ -352,7 +352,7 @@ fn lower_if(
         builder.owned = join_branch_owners(builder, after, &branch_ends, &branch_owners, span)?;
     }
     builder.select(after);
-    builder.closed[after as usize] = branch_ends.is_empty();
+    builder.closed[table_position(after)] = branch_ends.is_empty();
     Ok(())
 }
 
@@ -403,7 +403,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
     let incoming = builder.owned.clone();
     builder.loops.push((header, after));
     builder.loop_owners.push(incoming.clone());
-    builder.loop_scopes.push(body.scope.0 as i64);
+    builder.loop_scopes.push(i64::from(body.scope.0));
     builder.loop_exit_blocks.push(Vec::new());
     builder.loop_exit_owners.push(Vec::new());
     lower_block(module, builder, body)?;
@@ -435,7 +435,7 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         }
     }
     // A loop nothing leaves (`loop:` or `while true:` without `break`) never falls through to what follows it.
-    builder.closed[after as usize] = !exits_to(&builder.blocks, header, after);
+    builder.closed[table_position(after)] = !exits_to(&builder.blocks, header, after);
     Ok(())
 }
 
@@ -485,7 +485,8 @@ fn lower_yield(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) 
     if builder.generator_handle < 0 {
         return Err("unsupported Body IR Yield outside generator producer".into());
     }
-    let PlanType::GeneratorYield(leaf, depth) = builder.locals[builder.generator_handle as usize].ty.clone() else {
+    let PlanType::GeneratorYield(leaf, depth) = builder.locals[table_position(builder.generator_handle)].ty.clone()
+    else {
         return Err("invalid native generator yield handle".into());
     };
     let operand = value_operand(builder, value, span)?;

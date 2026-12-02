@@ -17,14 +17,15 @@ use crate::element_borrows::{mutable_element_place, shared_element_place, shared
 use crate::element_places::is_element_place;
 use crate::formatting::native_format_text;
 use crate::frame::{
-    Builder, drop_owned, exhaust_loop, external_call, literal, place_type, read_place, temporary, value_type,
+    Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
+    value_type,
 };
 use crate::frozen_plan::frozen_collection_literal;
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::iterable_call;
 use crate::layout_types::collection_leaf;
 use crate::list_methods::{argument_value, call_destination, materialized_receiver, shared_receiver_place};
-use crate::list_values::{collection_read_storage, list_base_place, list_borrow, value_operand};
+use crate::list_values::{collection_read_storage, list_base_place, list_borrow, owned_slice_element, value_operand};
 use crate::lists::{
     exclusive_reference, is_builtin_iteration, is_list, is_mutable_list_reference, list_element, list_shape,
     require_list_shape,
@@ -32,7 +33,9 @@ use crate::lists::{
 use crate::models::field_step_type;
 use crate::operand_borrows::borrow_text_operand;
 use crate::owned_lists::{is_owned_list_iterator, owned_list_next};
+use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
+use crate::slice_inputs::{slice_element, slice_element_place, slice_length, slice_view};
 use crate::statements::{drop_loop_owners, is_nominal_type};
 use crate::static_storage::computed_static_root;
 use crate::tuple_iterators::{zip_next, zip_shape};
@@ -75,7 +78,7 @@ pub fn inherit_borrowed_item(builder: &mut Builder, target: &Place, value: &Rval
         return;
     }
     if let Some(local) = read.place.local_id() {
-        let root = local.index() as i64 + 1 + builder.local_offset;
+        let root = builder.plan_local(local);
         if builder.borrowed_items.contains(&root) {
             borrow_iteration_item(builder, target.local);
         }
@@ -96,7 +99,7 @@ pub fn initialize_text_iterator(
     };
     let reference = borrow_text_operand(builder, operand, span)?;
     let items = PlanType::List(ListLeaf::Str, 1);
-    builder.locals[target.local as usize].ty = items.clone();
+    builder.locals[table_position(target.local)].ty = items.clone();
     let local = target.local;
     external_call(
         builder,
@@ -437,9 +440,10 @@ pub fn list_next(
         let target = list_root_place(builder, destination, span)?;
         return generator_next(builder, receiver, &target, span);
     }
-    let element = match list_shape(&ty) {
-        Some((leaf, depth)) => list_element(&leaf, depth),
-        None => {
+    let element = match (list_shape(&ty), slice_element(&ty)) {
+        (Some((leaf, depth)), _) => list_element(&leaf, depth),
+        (None, Some(element)) => element,
+        (None, None) => {
             let mut arguments = collection_arguments(&ty);
             if arguments.is_empty() {
                 return Err("unsupported Body IR noncollection IterNext".into());
@@ -489,18 +493,22 @@ fn poll_cursor(
     position: &Operand,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let reference = list_borrow(builder, receiver.clone(), false, span)?;
     let length = temporary(builder, PlanType::Int, span);
-    iterable_call(
-        builder,
-        ty,
-        "length",
-        Vec::new(),
-        PlanType::Int,
-        vec![reference],
-        length.clone(),
-        span,
-    )?;
+    if let Some((view, element)) = slice_view(builder, receiver, span) {
+        slice_length(builder, view, &element, length.clone(), span)?;
+    } else {
+        let reference = list_borrow(builder, receiver.clone(), false, span)?;
+        iterable_call(
+            builder,
+            ty,
+            "length",
+            Vec::new(),
+            PlanType::Int,
+            vec![reference],
+            length.clone(),
+            span,
+        )?;
+    }
     let condition = temporary(builder, PlanType::Bool, span);
     builder.emit(plan_assign(
         condition.clone(),
@@ -540,6 +548,9 @@ fn bind_item(
     if is_shared_item(&place_type(&builder.locals, &target), &element) {
         return shared_item(builder, receiver, target, position, span);
     }
+    if let Some((view, _)) = slice_view(builder, &receiver, span) {
+        return slice_item(builder, view, target, element, position, span);
+    }
     let item_reference = list_borrow(builder, receiver, false, span)?;
     drop_owned(builder, target.local, span);
     if element == PlanType::String || is_list(&element) || is_nominal_type(&element) {
@@ -576,6 +587,40 @@ fn bind_item(
             RvalueKind::NumericCast(byte, PlanType::U8, PlanType::Int),
             span,
         ));
+    }
+    Ok(())
+}
+
+/// Bind a copy of a lent slice's element at the cursor, as a vector cursor's `nth` copies it.
+fn slice_item(
+    builder: &mut Builder,
+    view: Operand,
+    target: Place,
+    element: PlanType,
+    position: Operand,
+    span: &SourceSpan,
+) -> Result<(), String> {
+    if place_type(&builder.locals, &target) != element {
+        return Err("unsupported Body IR slice loop item carrier".into());
+    }
+    drop_owned(builder, target.local, span);
+    if element == PlanType::String || is_list(&element) || is_nominal_type(&element) {
+        borrow_iteration_item(builder, target.local);
+    }
+    let shared = slice_element_place(builder, view, &element, position, span)?;
+    let item = owned_slice_element(builder, shared, span)?;
+    let owned = owned_carrier(&element)
+        || element == PlanType::String
+        || is_owned_collection(&element)
+        || tuple_has_owners(&element);
+    forget_owned(builder, item.local);
+    builder.emit(plan_assign(
+        target.clone(),
+        RvalueKind::Use(read_place(item, owned, span)),
+        span,
+    ));
+    if owned {
+        builder.owned.push(target.local);
     }
     Ok(())
 }
@@ -634,7 +679,7 @@ fn in_place_item(
     let Some(reference_type) = exclusive_reference(&element) else {
         return Err("unsupported Body IR in-place iteration over tuple or scalar elements".into());
     };
-    builder.locals[item.local as usize].ty = reference_type.clone();
+    builder.locals[table_position(item.local)].ty = reference_type.clone();
     if !builder.in_place_items.contains(&item.local) {
         builder.in_place_items.push(item.local);
     }
@@ -683,6 +728,16 @@ pub fn iterator_assignment(
         _ => return Err("unsupported Body IR list iterator initialization ownership".into()),
     };
     let mut root = iteration_root(builder, &read.place, exclusive, span)?;
+    // A lent slice is the cursor's view itself; its elements cannot change in place.
+    if let Some((view, _)) = slice_view(builder, &root, span) {
+        if exclusive {
+            return Err("unsupported Body IR in-place iteration over a shared list parameter".into());
+        }
+        builder.locals[table_position(destination.local)].ty = value_type(builder, &view)?;
+        builder.emit(plan_assign(destination.clone(), RvalueKind::Use(view), span));
+        initialize_list_iterator(builder, &destination, value, span);
+        return Ok(());
+    }
     if let PlanType::FrozenCollection(..) = place_type(&builder.locals, &root) {
         if exclusive {
             return Err("unsupported Body IR mutable frozen iteration".into());
@@ -696,7 +751,7 @@ pub fn iterator_assignment(
     }
     let reference = list_borrow(builder, root, exclusive, span)?;
     if exclusive {
-        builder.locals[destination.local as usize].ty = value_type(builder, &reference)?;
+        builder.locals[table_position(destination.local)].ty = value_type(builder, &reference)?;
     }
     builder.emit(plan_assign(destination.clone(), RvalueKind::Use(reference), span));
     initialize_list_iterator(builder, &destination, value, span);
@@ -737,9 +792,7 @@ pub fn list_root_place(builder: &mut Builder, value: &SourcePlace, span: &Source
     let Some(local) = value.local_id() else {
         return Err("unsupported Body IR global list root projection".into());
     };
-    let mut ty = builder.locals[(local.index() as i64 + 1 + builder.local_offset) as usize]
-        .ty
-        .clone();
+    let mut ty = builder.locals[table_position(builder.plan_local(local))].ty.clone();
     // A receiver reference projects its model's fields.
     ty = match ty {
         PlanType::ModelRef(owner, name) | PlanType::ModelMutRef(owner, name) => PlanType::Model(owner, name),

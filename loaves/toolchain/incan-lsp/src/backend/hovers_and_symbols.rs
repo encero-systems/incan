@@ -1,6 +1,16 @@
 //! Rust origin symbols and diagnostics, document symbols, source hovers, and inactive-declaration notes.
 
-use super::*;
+use super::{
+    BTreeSet, CheckedIdentityOccurrence, CompileError, Declaration, Diagnostic, DiagnosticPhase, DocumentState,
+    HashMap, Hover, HoverContents, MarkupContent, MarkupKind, Program, RelatedDeclarationSources, RustItemKind,
+    RustOriginSymbol, Span, Spanned, SymbolKind, Url, builtin_list_repeat_hover, c_binding_preview_at_offset,
+    checked_identity_at_offset, checked_identity_hover, classmethod_cls_detail, classmethod_context_at_offset,
+    compile_error_to_diagnostic_with_phase_and_sources, decorators, embedded_dsl_ownership_at_offset,
+    embedded_dsl_ownership_hover_markdown, enum_completion_detail, find_decorator_at_position,
+    format_function_signature, format_partial_decl_signature, format_type, identifier_at_offset,
+    is_private_function_binding, keywords, loaves, registry_preview_at_offset, rust_hover, span_to_range, typechecker,
+    unchecked_lookup_hover,
+};
 
 /// Every checked symbol that a Rust import bound, with the origin the binding recorded, for the completion and hover
 /// surfaces that present Rust-backed names.

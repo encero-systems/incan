@@ -223,7 +223,10 @@ impl StableDeclarationId {
 #[cfg(test)]
 mod tests {
     use super::source_signature::SourceSignatureContext;
-    use super::*;
+    use super::{
+        CanonicalSymbolId, DeclarationSignature, SemanticSourceTargetKind, StableDeclarationContext,
+        StableDeclarationId, SymbolNamespace, SymbolOrigin,
+    };
     use crate::facts::ScopeDiscriminant;
     use crate::hir::HirSourceSpan;
     use crate::types::{IncanCallableParam, IncanCallableParamKind, IncanPrimitiveType, IncanType};

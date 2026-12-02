@@ -1,6 +1,6 @@
 //! Invocation projection, argument evaluation order, source accesses, copy evidence and transfer inventories.
 
-use super::*;
+use super::{InputFlow, ResolvedType, TypeChecker, checked, flow};
 use crate::test_rows::{SourceMutRow, SourceRow, run_rows, run_source_rows};
 
 /// Owned calls transfer even when the callee only compares the value; a later caller use is a source conflict.

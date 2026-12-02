@@ -1,5 +1,7 @@
 //! Deterministic body-weighted source-module ranges shared by parallel lowering stages.
 
+use crate::plan_indices::{plan_index, table_position};
+
 /// Split source order into at most `worker_limit` nonempty contiguous ranges balanced by body count.
 pub fn balanced_module_ranges(weights: &[i64], worker_limit: i64) -> Vec<(usize, usize)> {
     let mut ranges = Vec::new();
@@ -8,15 +10,12 @@ pub fn balanced_module_ranges(weights: &[i64], worker_limit: i64) -> Vec<(usize,
     }
     let mut remaining_weight: i64 = weights.iter().sum();
     let mut start = 0usize;
-    let mut workers_left = worker_limit;
-    if (weights.len() as i64) < workers_left {
-        workers_left = weights.len() as i64;
-    }
+    let mut workers_left = worker_limit.min(plan_index(weights.len()));
     while start < weights.len() {
         let target_weight = (remaining_weight + workers_left - 1).div_euclid(workers_left);
         let mut selected_weight = 0;
         let mut end = start;
-        let maximum_end = (weights.len() as i64 - workers_left + 1) as usize;
+        let maximum_end = table_position(plan_index(weights.len()) - workers_left + 1);
         while end < maximum_end && (end == start || selected_weight < target_weight) {
             selected_weight += weights[end];
             end += 1;

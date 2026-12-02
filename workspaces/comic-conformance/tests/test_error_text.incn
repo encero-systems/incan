@@ -1,0 +1,54 @@
+"""The corpus runner's converters report a failure as exactly the failure's own message."""
+
+from std.encoding.hex import unhexlify
+from std.fs import Path
+from std.json import JsonValue
+from std.primitives.crumb import Budget
+from std.primitives.crumb.admission import AdmissionError, AdmissionFailure
+from std.primitives.crumb.column_errors import ColumnError, ColumnFailure, failure
+from std.primitives.crumb.encoding_errors import BinaryError, BinaryFailure
+from std.primitives.crumb.text_types import TextError, TextFailure, TextPosition
+from std.testing import fail
+from error_text import admission_result, binary_result, column_result, comic_text_result, crumb_result, encoding_result
+from error_text import io_result, json_result
+
+
+def test_converters_carry_exactly_the_failure_message() -> Result[None, str]:
+    """Each converter's refusal is exactly its failure's own message, as the inline closure it replaces rendered."""
+    match Budget.create(bytes=-1, elements=0, depth=0):
+        Ok(_) => fail("a negative budget was created")
+        Err(error) => assert refusal(crumb_result(Budget.create(bytes=-1, elements=0, depth=0))) == error.message()
+    missing = Path("/nonexistent/comic-conformance/missing.json")
+    match missing.read_bytes():
+        Ok(_) => fail("a missing file was read")
+        Err(error) => assert refusal(io_result(missing.read_bytes())) == error.message()
+    match JsonValue.int(1).expect_str():
+        Ok(_) => fail("an integer read as a string")
+        Err(error) => assert refusal(json_result(JsonValue.int(1).expect_str())) == error.message()
+    match unhexlify("zz"):
+        Ok(_) => fail("non-hex text decoded")
+        Err(error) => assert refusal(encoding_result(unhexlify("zz"))) == error.message()
+    return Ok(None)
+
+
+def test_codec_converters_carry_exactly_the_failure_message() -> Result[None, str]:
+    """The binary, column, text and admission converters refuse with exactly their failure's message."""
+    binary: Result[int, BinaryError] = Err(BinaryError(kind=BinaryFailure.LimitExceeded, offset=3))
+    assert refusal(binary_result(binary)) == "Crumb binary limit_exceeded at byte 3"
+    column: Result[int, ColumnError] = Err(failure(ColumnFailure.Shared, 5))
+    assert refusal(column_result(column)) == failure(ColumnFailure.Shared, 5).message()
+    position = TextPosition(line=2, column=7)
+    text: Result[int, TextError] = Err(TextError(kind=TextFailure.AmbiguousOrUnknownType, position=position))
+    assert refusal(comic_text_result(text)) == "ambiguous_or_unknown_type at 2:7"
+    admission: Result[int, AdmissionError] = Err(AdmissionError(kind=AdmissionFailure.IdentityWidth, path="a.b"))
+    assert refusal(admission_result(admission)) == "IdentityWidth at a.b"
+    return Ok(None)
+
+
+def refusal[T](result: Result[T, str]) -> str:
+    """The text of a refused result; a success fails the test."""
+    match result:
+        Ok(_) =>
+            fail("the operation unexpectedly succeeded")
+            return ""
+        Err(reason) => return reason

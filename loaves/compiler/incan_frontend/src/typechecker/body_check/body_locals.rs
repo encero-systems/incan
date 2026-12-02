@@ -1,6 +1,10 @@
 //! Taking, installing, finalizing and ordering a body's local check state.
 
-use super::*;
+use super::{
+    AnchoredDiagnostic, Arc, BTreeMap, BodyCheckInput, BodyDiagnosticOrder, BodyLocal, CheckedBodyView, CompileError,
+    DiagnosticPositions, DiagnosticValueFault, LocalOwnerKind, Span, TypeCheckInfo, TypeChecker, append_c_abi,
+    append_calls, append_local_expressions, append_protocols, append_references, append_rust, append_traits,
+};
 
 impl BodyLocal {
     /// Detach only body-owned artifact families and pending decisions; declaration, imported metadata and signature
@@ -163,13 +167,14 @@ impl BodyLocal {
 impl BodyLocal {
     /// Finalize one complete lexical owner using only its recorded uses, destinations and final callee effects.
     /// The temporary writer exposes the existing unifier, not a second inference implementation or a local check.
-    /// The owner's diagnostics are captured as anchored values, and the writer publishes their renderings.
+    /// The owner's diagnostics are captured as anchored values, and the writer publishes their renderings. A
+    /// diagnostic that cannot be stored or published returns the compiler's own [`DiagnosticValueFault`].
     pub(in crate::typechecker) fn finalize(
         mut self,
         checker: &mut TypeChecker,
         effects: &super::mutation::MutationEffects,
         positions: &mut DiagnosticPositions<'_>,
-    ) -> CheckedBodyView {
+    ) -> Result<CheckedBodyView, DiagnosticValueFault> {
         // ---- Complete lexical destinations ----
         let owner = self.owner;
         let kind = self.kind;
@@ -195,36 +200,35 @@ impl BodyLocal {
         let diagnostics = diagnostic_slots
             .into_iter()
             .map(|slot| publish_stored(&mut checker.errors[slot], positions))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let warnings = warning_slots
             .into_iter()
             .map(|slot| publish_stored(&mut checker.warnings[slot], positions))
-            .collect();
-        let open = open.into_iter().map(|error| positions.store(error)).collect();
+            .collect::<Result<_, _>>()?;
+        let open = open
+            .into_iter()
+            .map(|error| positions.store(error))
+            .collect::<Result<_, _>>()?;
 
         // ---- Recorded caller and dictionary decisions ----
         let mut mutation = Vec::new();
         local.mutation.finalize_arguments(effects, &mut mutation);
-        let mutation = store_decisions(mutation, positions);
+        let mutation = store_decisions(mutation, positions)?;
         let dictionary = local
             .dictionary
             .iter()
             .filter(|(_, span, _)| !local.expressions.read_only_dict_lookups.contains(span))
             .map(|(order, span, value)| {
-                (
-                    *order,
-                    positions.store(crate::diagnostics::errors::kept_dict_lookup_value_cannot_be_copied(
-                        value, *span,
-                    )),
-                )
+                let refusal = crate::diagnostics::errors::kept_dict_lookup_value_cannot_be_copied(value, *span);
+                Ok((*order, positions.store(refusal)?))
             })
-            .collect();
+            .collect::<Result<_, DiagnosticValueFault>>()?;
         if local.kind == LocalOwnerKind::Declaration {
             checker.check_work.declaration_finalizations += 1;
         } else {
             checker.check_work.body_finalizations += 1;
         }
-        CheckedBodyView {
+        Ok(CheckedBodyView {
             effect_reads: local.mutation.effect_reads(effects),
             local: Arc::new(local),
             diagnostics,
@@ -232,26 +236,31 @@ impl BodyLocal {
             mutation,
             dictionary,
             open,
-        }
+        })
     }
 }
 
 /// Capture one writer entry as its stored value and replace the entry with that value's rendering, so the published
-/// diagnostic is the stored one bound to the current revision.
-pub(super) fn publish_stored(slot: &mut CompileError, positions: &mut DiagnosticPositions<'_>) -> AnchoredDiagnostic {
-    let value = positions.store(slot.clone());
-    *slot = positions.publish(&value);
-    value
+/// diagnostic is the stored one bound to the current revision. A value that cannot be stored or published returns
+/// its [`DiagnosticValueFault`] and leaves the entry unchanged.
+pub(super) fn publish_stored(
+    slot: &mut CompileError,
+    positions: &mut DiagnosticPositions<'_>,
+) -> Result<AnchoredDiagnostic, DiagnosticValueFault> {
+    let value = positions.store(slot.clone())?;
+    *slot = positions.publish(&value)?;
+    Ok(value)
 }
 
-/// Store ordered deferred decisions as anchored values, keeping their traversal ordinals.
+/// Store ordered deferred decisions as anchored values, keeping their traversal ordinals. The first decision that
+/// cannot be stored returns its [`DiagnosticValueFault`].
 pub(super) fn store_decisions(
     decisions: Vec<(usize, CompileError)>,
     positions: &mut DiagnosticPositions<'_>,
-) -> Vec<(usize, AnchoredDiagnostic)> {
+) -> Result<Vec<(usize, AnchoredDiagnostic)>, DiagnosticValueFault> {
     decisions
         .into_iter()
-        .map(|(order, error)| (order, positions.store(error)))
+        .map(|(order, error)| Ok((order, positions.store(error)?)))
         .collect()
 }
 
@@ -264,15 +273,16 @@ impl BodyCheckInput {
         }
     }
 
-    /// Reuse an equal completed value or re-finalize only the callee projections this caller subscribed to.
+    /// Reuse an equal completed value or re-finalize only the callee projections this caller subscribed to. A
+    /// diagnostic that cannot be stored or published returns the compiler's own [`DiagnosticValueFault`].
     pub(super) fn finalize(
         self,
         checker: &mut TypeChecker,
         effects: &super::mutation::MutationEffects,
         positions: &mut DiagnosticPositions<'_>,
-    ) -> Arc<CheckedBodyView> {
+    ) -> Result<Arc<CheckedBodyView>, DiagnosticValueFault> {
         match self {
-            Self::Local(local) => Arc::new(local.finalize(checker, effects, positions)),
+            Self::Local(local) => Ok(Arc::new(local.finalize(checker, effects, positions)?)),
             Self::Reuse { checked, .. } => {
                 let reads = checked.local.mutation.effect_reads(effects);
                 if reads == checked.effect_reads {
@@ -281,7 +291,7 @@ impl BodyCheckInput {
                     } else {
                         checker.check_work.body_view_reuses += 1;
                     }
-                    return checked;
+                    return Ok(checked);
                 }
                 let mut mutation = Vec::new();
                 checked.local.mutation.finalize_arguments(effects, &mut mutation);
@@ -290,15 +300,15 @@ impl BodyCheckInput {
                 } else {
                     checker.check_work.body_finalizations += 1;
                 }
-                Arc::new(CheckedBodyView {
+                Ok(Arc::new(CheckedBodyView {
                     local: Arc::clone(&checked.local),
                     effect_reads: reads,
                     diagnostics: checked.diagnostics.clone(),
                     warnings: checked.warnings.clone(),
-                    mutation: store_decisions(mutation, positions),
+                    mutation: store_decisions(mutation, positions)?,
                     dictionary: checked.dictionary.clone(),
                     open: checked.open.clone(),
-                })
+                }))
             }
         }
     }

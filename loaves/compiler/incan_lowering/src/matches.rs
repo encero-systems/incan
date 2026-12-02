@@ -30,6 +30,7 @@ use crate::patterns::{
     binds_in_place, carrier_pattern_slot, enum_pattern_place, has_refutable_payload, nominal_field, pattern_binds,
     pattern_tests,
 };
+use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{is_nominal_type, lower_statement};
 use crate::text_plan::clone_text;
 use crate::tuples::{is_tuple_type, owned_carrier, tuple_fields, tuple_has_owners};
@@ -66,7 +67,7 @@ pub fn join_branch_owners(
             if live.contains(local) {
                 continue;
             }
-            if !releases_only_memory(&builder.locals[*local as usize].ty)
+            if !releases_only_memory(&builder.locals[table_position(*local)].ty)
                 && !builder.closure_releases_only_storage(*local)
             {
                 return Err("unsupported Body IR owned-value branch merge".into());
@@ -132,7 +133,7 @@ pub fn lower_enum_match(
         };
         let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
         if let Some(owned) = consumed.ended {
-            arm_ends.push(builder.current as i64);
+            arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
         }
         owners = skip_consumed_guard(builder, missed, next_arm, &owners, &consumed.guard, span);
@@ -213,7 +214,7 @@ fn finish_match(
     let join_owners = join_branch_owners(builder, join, &ends, &kept, span)?;
     let reaches_join = !arm_ends.is_empty();
     builder.select(join);
-    builder.closed[join as usize] = !reaches_join;
+    builder.closed[table_position(join)] = !reaches_join;
     builder.owned = join_owners;
     let ty = place_type(&builder.locals, target);
     let owned_result = ty == PlanType::String
@@ -399,7 +400,7 @@ fn tuple_paths(
         pattern_tests(builder, &paths.fields[index], alternative, matched, retry, span)?;
         builder.select(matched);
         let mut chosen = choices.clone();
-        chosen[index] = choice as i64;
+        chosen[index] = plan_index(choice);
         let owners = tuple_paths(builder, paths, index + 1, chosen, retry, span)?;
         if choice == 0 {
             bound = owners;
@@ -424,7 +425,9 @@ fn bind_tuple_item(
         return bind_structural_pattern(builder, field, item, span);
     }
     match item {
-        Pattern::Or(alternatives) => bind_structural_pattern(builder, field, &alternatives[choice as usize], span),
+        Pattern::Or(alternatives) => {
+            bind_structural_pattern(builder, field, &alternatives[table_position(choice)], span)
+        }
         _ => Err("invalid Body IR binding alternation".into()),
     }
 }
@@ -548,7 +551,7 @@ fn lower_structural_match(
         };
         let consumed = lower_matched_arm(module, builder, arm, &arm_target, source.local, next_arm, span)?;
         if let Some(owned) = consumed.ended {
-            arm_ends.push(builder.current as i64);
+            arm_ends.push(plan_index(builder.current));
             arm_owners.push(owned);
         }
         owners = skip_consumed_guard(builder, missed, next_arm, &owners, &consumed.guard, span);
@@ -596,7 +599,7 @@ fn lower_arm_guard(
     for local in incoming {
         if !builder.owned.contains(local) {
             if *local == scrutinee
-                || (!releases_only_memory(&builder.locals[*local as usize].ty)
+                || (!releases_only_memory(&builder.locals[table_position(*local)].ty)
                     && !builder.closure_releases_only_storage(*local))
             {
                 return Err("unsupported Body IR match guard consuming an owner".into());
@@ -696,7 +699,7 @@ fn release_unshared_replacements(
                 drop_owned(builder, *local, span);
             }
         }
-        settled_ends.push(builder.current as i64);
+        settled_ends.push(plan_index(builder.current));
         settled_owners.push(builder.owned.clone());
     }
     (settled_ends, settled_owners)
@@ -711,12 +714,12 @@ pub fn bind_structural_pattern(
 ) -> Result<(), String> {
     match pattern {
         Pattern::Var(binding) => {
-            let local = binding.local.index() as i64 + 1 + builder.local_offset;
+            let local = builder.plan_local(binding.local);
             let ty = place_type(&builder.locals, source);
-            if builder.locals[local as usize].ty != ty {
+            if builder.locals[table_position(local)].ty != ty {
                 // A borrowed subject binds its components as shared references to them.
                 let reference = borrowed_binding_type(&ty);
-                if reference == PlanType::Unit || builder.locals[local as usize].ty != reference {
+                if reference == PlanType::Unit || builder.locals[table_position(local)].ty != reference {
                     return Err("invalid Body IR structural pattern binding carrier".into());
                 }
                 builder.emit(plan_assign(
@@ -933,7 +936,7 @@ pub fn read_generic_decorator(
     if slot < 0 {
         return Ok(None);
     }
-    let Some(binding) = builder.decorated_bindings().get(slot as usize) else {
+    let Some(binding) = builder.decorated_bindings().get(table_position(slot)) else {
         return Err("invalid Body IR generic decorator frame slot".into());
     };
     if binding.original_body.canonical.as_ref() != Some(&global.identity) {

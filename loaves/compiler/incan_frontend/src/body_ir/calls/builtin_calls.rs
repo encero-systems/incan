@@ -1,6 +1,10 @@
 //! Checked builtin method, length, list repetition and module-qualified calls.
 
-use super::*;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, BuiltinCollectionHelperId, BuiltinFnId, CollectionTypeId, DeclaredSlot,
+    IdentKind, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind, SemanticSourceTargetKind,
+    ast, bir, collection_helpers, collections, fixed_elements, hir_span, legacy_enumerate_argument, slot_ordered_pair,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower a method-shaped explicit builtin call from the typechecker's retained builtin selection.

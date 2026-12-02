@@ -1,5 +1,6 @@
 //! A checked model type resolves only through one authenticated nominal owner, or one unique legacy spelling.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -121,7 +122,7 @@ fn stored_layout_identity_follows_nested_arguments_across_a_source_move() -> Res
     let witness = |model: &NominalDeclaration| model_layout_witness(model).map_err(|error| error.to_string());
     let same = witness(&after)?;
     assert!(witness(&before)? == same);
-    after.derives = vec!["Clone".into()];
+    after.derives = vec![derives::as_str(DeriveId::Clone).into()];
     let changed = witness(&after)?;
     assert!(changed.0 == same.0 && changed.1 != same.1);
     after.native_type_arguments = vec![generic(

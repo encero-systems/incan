@@ -21,6 +21,7 @@ from row_reader_cases import check_reader
 from column_reader_cases import check_columns
 from case_data import CaseOperation, CaseStatus, ExpectedStatus, expected_status, field, fields, hex_bytes, nodes, text
 from text_cases import check_text_print, check_text_read
+from error_text import crumb_result, json_result
 
 
 pub enum Outcome:
@@ -84,25 +85,29 @@ def evaluate(item: CorpusCase, texts: dict[str, bytes]) -> Outcome:
 
 def check(item: CorpusCase, texts: dict[str, bytes]) -> Result[bool, str]:
     """Each case owns one shared budget; hashing supplied expected bytes is never an implementation."""
-    mut budget = Budget.create(bytes=1048576, elements=1048576, depth=128).map_err((error) => error.message())?
+    mut budget = crumb_result(Budget.create(bytes=1048576, elements=1048576, depth=128))?
     match item.operation:
         CaseOperation.MemberIdentity =>
-            value = member_identity(text(item.document, "earliest_name")?, budget).map_err((error) => error.message())?
-            expected = field(item.document, "expected")?.expect_str().map_err((error) => error.message())?
+            value = crumb_result(member_identity(text(item.document, "earliest_name")?, budget))?
+            expected = json_result(field(item.document, "expected")?.expect_str())?
             return Ok(hexlify(value) == expected)
         CaseOperation.NominalIdentity =>
-            value = declaration_identity(
-                text(item.document, "registry")?,
-                text(item.document, "package")?,
-                text(item.document, "earliest_path")?,
-                budget,
-            ).map_err((error) => error.message())?
-            preimage = declaration_preimage(
-                text(item.document, "registry")?,
-                text(item.document, "package")?,
-                text(item.document, "earliest_path")?,
-                budget,
-            ).map_err((error) => error.message())?
+            value = crumb_result(
+                declaration_identity(
+                    text(item.document, "registry")?,
+                    text(item.document, "package")?,
+                    text(item.document, "earliest_path")?,
+                    budget,
+                ),
+            )?
+            preimage = crumb_result(
+                declaration_preimage(
+                    text(item.document, "registry")?,
+                    text(item.document, "package")?,
+                    text(item.document, "earliest_path")?,
+                    budget,
+                ),
+            )?
             expected = field(item.document, "expected")?
             same_identity = hexlify(value) == text(expected, "identity_hex")?
             same_preimage = hexlify(preimage) == text(expected, "preimage_hex")?
@@ -126,17 +131,17 @@ def check_selector(value: JsonValue, mut budget: Budget) -> Result[bool, str]:
     input = field(value, "input")?
     mut arguments: list[TypeNode] = []
     if let Some(items) = input.get("arguments"):
-        arguments = nodes(items.expect_array().map_err((error) => error.message())?)?
+        arguments = nodes(json_result(items.expect_array())?)?
     kind = match NominalKind.from_value(text(input, "kind")?):
         Some(value) => value
         None => return Err("unknown nominal kind")
 
     node = TypeNode.Nominal(kind, "", Some(hex_bytes(text(input, "declaration_hex")?)?), arguments)
     if let Some(parameters) = input.get("parameter_names"):
-        count = len(parameters.expect_array().map_err((error) => error.message())?)
-        check_arity(node, count).map_err((error) => error.message())?
-    key = closed_selector(node, budget).map_err((error) => error.message())?
-    spelling = selector_spelling(node, budget).map_err((error) => error.message())?
+        count = len(json_result(parameters.expect_array())?)
+        crumb_result(check_arity(node, count))?
+    key = crumb_result(closed_selector(node, budget))?
+    spelling = crumb_result(selector_spelling(node, budget))?
     expected = field(value, "expected")?
     return Ok(hexlify(key) == text(expected, "preimage_hex")? and spelling == text(expected, "selector")?)
 

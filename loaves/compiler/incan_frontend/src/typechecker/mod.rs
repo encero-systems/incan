@@ -144,7 +144,14 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::ast::*;
+use crate::ast::{
+    AssertKind, AssertStmt, AssignmentStmt, CallArg, ComprehensionClause, Condition, ConstDecl, Declaration,
+    DecoratorArg, DictComp, DictEntry, EnumVariantAliasDecl, Expr, FStringPart, FieldDecl, FunctionDecl, GeneratorExpr,
+    IfExpr, IfStmt, ImportItem, ImportKind, ImportPath, ListComp, ListEntry, Literal, MatchArm, MatchBody,
+    MethodAliasDecl, MethodDecl, MethodPartialDecl, Param, ParamKind, PartialArg, Program, PropertyDecl, RaceForBody,
+    Span, Spanned, Statement, StaticDecl, SurfaceExprPayload, TraitBound, TraitDecl, Type, TypeAliasDecl, TypeParam,
+    VariantDecl, Visibility,
+};
 use crate::diagnostics::{CompileError, ErrorKind, errors};
 use crate::loaf_index::{LoafIdentity, LoafIndex};
 use crate::module::{
@@ -154,7 +161,12 @@ use crate::module::{
 use crate::nominal_inventory::{InventoryRevision, NominalInventory};
 use crate::resolved_type_subst::{substitute_resolved_type, type_param_subst_map};
 use crate::surface_semantics::SurfaceContext;
-use crate::symbols::*;
+use crate::symbols::{
+    BindingRegistration, CallableParam, ClassInfo, EnumInfo, FieldInfo, FunctionInfo, FunctionOverloadInfo, MethodInfo,
+    ModelInfo, ModuleInfo, NewtypeInfo, PropertyInfo, ResolvedType, RustImportBindingKind, RustItemInfo, StaticInfo,
+    Symbol, SymbolId, SymbolKind, SymbolTable, TraitInfo, TypeBoundInfo, TypeInfo, UNION_TYPE_NAME, VariableInfo,
+    VariantInfo, register_binding, resolve_type, resolve_type_with_rust_arg_renderer, union_ty,
+};
 use helpers::{collection_name, collection_type_id, render_resolved_type_as_rust_arg, stringlike_type_id};
 use incan_lang::interop::{
     RUST_NEVER_TYPE_DISPLAY, RustFunctionSig, RustItemKind, RustItemMetadata, RustParam, RustPayloadCarrier,
@@ -183,7 +195,7 @@ use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, SemanticSourceTarge
 
 pub(crate) use dependency_interface::{CheckedCellProjection, callable_projection};
 pub use dependency_interface::{
-    CheckedNamespaceInterface, DependencyInterfacePreparationCache, ModuleDependencyInterface,
+    CheckedNamespaceError, CheckedNamespaceInterface, DependencyInterfacePreparationCache, ModuleDependencyInterface,
     ModuleDependencyInterfaceSnapshot, NamespaceCell, NamespaceCrumb, executable_body_value, executable_frames,
     executable_module_value, executable_scope_value, restore_executable_body_value, restore_executable_module_value,
     restore_executable_scope_value, to_atom, to_cell,

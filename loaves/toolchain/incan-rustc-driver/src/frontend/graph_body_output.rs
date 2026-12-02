@@ -22,6 +22,7 @@ use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::{CanonicalSymbolId, CompilerNodeId};
 use sha2::{Digest, Sha256};
 
+mod attach;
 mod generic_members;
 
 /// Recognize the same published executable format the request's input marker must select.
@@ -486,299 +487,6 @@ impl GraphBodyOutput {
         Ok(())
     }
 
-    /// Attach the ordinary completed Body IR result to every eligible checker owner without projecting another
-    /// semantic schema. The kernel codec retains the native `Body` contract and its module/source provenance.
-    pub(super) fn attach_body_ir(
-        &mut self,
-        modules: &[ParsedModule],
-        body_ir: &mut [BodyIrModule],
-        lowering_inputs: &[(incan_semantics_core::CompilerNodeId, String)],
-        call_reads: &std::collections::BTreeMap<String, Vec<incan_frontend::body_ir::SettledCallRead>>,
-        access: Option<&incan_frontend::body_ir::SettledCallInputs>,
-    ) -> Result<(), String> {
-        if self.path.is_none() {
-            return Ok(());
-        }
-        if modules.len() != body_ir.len() {
-            return Err("graph Body IR output is not aligned with authored modules".into());
-        }
-        let lowering: std::collections::HashMap<_, _> = lowering_inputs
-            .iter()
-            .map(|(owner, witness)| (owner, witness))
-            .collect();
-        let mut namespaces = std::collections::HashMap::with_capacity(self.namespaces.len());
-        for namespace in &mut self.namespaces {
-            if namespaces.insert(namespace.module.clone(), namespace).is_some() {
-                return Err("multiple checked namespaces for one module".into());
-            }
-        }
-        // Preserve capture order when generated owners share a source span.
-        let mut owners = BTreeMap::<String, BTreeMap<_, Vec<usize>>>::new();
-        for (index, value) in self.values.iter().enumerate() {
-            owners
-                .entry(value.module.clone())
-                .or_default()
-                .entry(value.span)
-                .or_default()
-                .push(index);
-        }
-        for (module, lowered) in modules.iter().zip(body_ir) {
-            let Ok(module_path) = module.file_path.strip_prefix(&self.project_root) else {
-                continue;
-            };
-            let module_path = module_path.to_string_lossy().into_owned();
-            let scopes = (self.typed_executable
-                && (namespaces.contains_key(&module_path) || owners.contains_key(&module_path)))
-            .then(|| {
-                ExecutableScopeRecords::pack(&module_path, lowered)
-                    .map_err(|error| format!("checked executable scopes for {module_path}: {error}"))
-            })
-            .transpose()?;
-            let mut referenced_scopes = std::collections::BTreeSet::new();
-            let mut namespace = namespaces.remove(&module_path);
-            if let Some(namespace) = namespace.as_deref_mut() {
-                namespace.call_reads = call_reads
-                    .get(&module_path)
-                    .into_iter()
-                    .flatten()
-                    .cloned()
-                    .map(|read| internal_models::SettledCallRead {
-                        reader: read.reader,
-                        target: read.target,
-                        digest: read.digest,
-                    })
-                    .collect();
-                namespace.body_ir = match &scopes {
-                    Some(scopes) => {
-                        encode_graph_executable_namespace(&module_path, lowered, &scopes.digests, &scopes.slots)
-                            .map_err(|error| format!("checked executable namespace {module_path}: {error}"))?
-                    }
-                    None => incan_semantics_core::executable_representation::encode_namespace_module(lowered)
-                        .map_err(|error| format!("Body IR namespace row output refused: {error}"))?,
-                };
-                let mut inputs = Vec::new();
-                let retain = self.published_namespaces && access.is_some();
-                for body in &lowered.bodies {
-                    let Some(&witness) = lowering.get(&body.direct_call_id) else {
-                        continue;
-                    };
-                    if retain {
-                        namespace
-                            .settled_inputs
-                            .push((body.direct_call_id.clone(), witness.clone()));
-                    }
-                    inputs.push(vec![body.direct_call_id.path().to_owned(), witness.clone()]);
-                    if let Some(canonical) = &body.canonical
-                        && let Some(stable) = namespace.member_owners.get(canonical)
-                    {
-                        namespace.member_witnesses.push(vec![
-                            incan_semantics_core::encode_incan_symbol_identity(canonical),
-                            stable.clone(),
-                            witness.clone(),
-                        ]);
-                    }
-                }
-                if let Some(access) = access {
-                    let mut contracts = BTreeMap::new();
-                    for body in &lowered.bodies {
-                        let Some((target, digest)) = body.canonical.as_ref().and_then(|id| access.supplied_by(id))
-                        else {
-                            continue;
-                        };
-                        let owner = owners
-                            .get(&module_path)
-                            .and_then(|by_span| by_span.get(&body.span))
-                            .and_then(|candidates| {
-                                candidates
-                                    .iter()
-                                    .map(|&i| &self.values[i])
-                                    .find(|v| v.name == body.name)
-                            })
-                            .map(|pending| pending.identity.clone())
-                            .unwrap_or_default();
-                        contracts.insert(
-                            target.to_owned(),
-                            internal_models::SettledCallContract {
-                                target: target.to_owned(),
-                                digest: digest.to_owned(),
-                                reader: body.direct_call_id.path().to_owned(),
-                                owner,
-                            },
-                        );
-                    }
-                    // A restored provider may have no namespace row in this transaction. Use the supplier's
-                    // current settled parameters to authenticate the consumer's read across that boundary.
-                    for read in &namespace.call_reads {
-                        let digest = access.contract(&read.target).ok_or("missing settled call supplier")?;
-                        if digest != read.digest {
-                            return Err("executable call witness differs from its settled supplier".into());
-                        }
-                        contracts
-                            .entry(read.target.clone())
-                            .or_insert_with(|| internal_models::SettledCallContract {
-                                target: read.target.clone(),
-                                digest: digest.to_owned(),
-                                reader: String::new(),
-                                owner: String::new(),
-                            });
-                    }
-                    namespace.call_contracts = Some(contracts.into_values().collect());
-                }
-                namespace.member_witnesses.sort();
-                namespace
-                    .settled_inputs
-                    .sort_unstable_by(|a, b| a.0.path().cmp(b.0.path()));
-                namespace.lowering_inputs = canonical_lowering_inputs(inputs)?;
-            }
-            let mut by_reader = BTreeMap::<&str, Vec<internal_models::SettledCallRead>>::new();
-            if let Some(reads) = call_reads.get(&module_path) {
-                for read in reads {
-                    by_reader
-                        .entry(&read.reader)
-                        .or_default()
-                        .push(internal_models::SettledCallRead {
-                            reader: read.reader.clone(),
-                            target: read.target.clone(),
-                            digest: read.digest.clone(),
-                        });
-                }
-            }
-            let no_reads = Vec::new();
-            let owners_in_module = owners.get(&module_path);
-            for (body_index, body) in lowered.bodies.iter_mut().enumerate() {
-                let Some(index) = owners_in_module
-                    .and_then(|owners| owners.get(&body.span))
-                    .and_then(|candidates| {
-                        candidates
-                            .iter()
-                            .copied()
-                            .find(|&index| self.values[index].name == body.name)
-                    })
-                else {
-                    continue;
-                };
-                let pending = &mut self.values[index];
-                let witness =
-                    if call_reads.contains_key(&module_path) && incan_frontend::body_ir::needs_call_witness(body) {
-                        let reader = body.direct_call_id.path();
-                        let reads = by_reader.get(reader).unwrap_or(&no_reads);
-                        Some(internal_models::encode_owner_call_reads(
-                            &pending.identity,
-                            reader,
-                            &module_path,
-                            reads,
-                        )?)
-                    } else {
-                        None
-                    };
-                if let Some(scopes) = &scopes {
-                    let scope_digest = scopes.digests[scopes.slots[body_index]].as_deref();
-                    if namespace.is_none() {
-                        referenced_scopes.extend(scope_digest.map(str::to_owned));
-                    }
-                    let physical_inputs = pending.physical_inputs.filter(|_| {
-                        body.nominal_instantiation.is_empty()
-                            && body.trait_default_instantiation.is_none()
-                            && body.native_attributes.is_empty()
-                    });
-                    let coordinates = if physical_inputs.is_some()
-                        && TypeChecker::graph_body_has_scalar_placement(body)
-                        && pending.coordinates.len()
-                            <= incan_semantics_core::executable_representation::MAX_OWNER_COORDINATES
-                    {
-                        pending.coordinates.as_slice()
-                    } else {
-                        &[]
-                    };
-                    pending.body_ir = encode_graph_executable_owner(
-                        ExecutableOwnerInputs {
-                            module: &lowered.module_id,
-                            source: &module_path,
-                            identity: &pending.identity,
-                            physical_inputs,
-                            coordinates,
-                            call_witness: witness.as_deref(),
-                            scope_digest,
-                        },
-                        body,
-                    )
-                    .map_err(|error| {
-                        format!(
-                            "checked executable owner {} in {module_path}: {error}",
-                            pending.identity
-                        )
-                    })?;
-                } else {
-                    pending.body_ir = incan_semantics_core::executable_representation::encode_graph_owner(
-                        &lowered.module_id,
-                        &module_path,
-                        &pending.identity,
-                        body,
-                        pending.physical_inputs,
-                    )
-                    .map_err(|error| format!("Body IR owner row output refused: {error}"))?;
-                    if pending.physical_inputs.is_some() && TypeChecker::graph_body_has_scalar_placement(body) {
-                        incan_semantics_core::executable_representation::append_owner_coordinates(
-                            &mut pending.body_ir,
-                            &pending.coordinates,
-                        );
-                    }
-                    if let Some(witness) = witness {
-                        pending.body_ir.extend_from_slice(&witness);
-                    }
-                }
-            }
-            if let Some(mut scopes) = scopes {
-                if let Some(namespace) = namespace {
-                    // The complete namespace references every packed scope. Move their exact witnesses into it.
-                    namespace.executable_scopes = scopes
-                        .digests
-                        .into_iter()
-                        .zip(scopes.bindings)
-                        .filter_map(|(digest, bindings)| {
-                            digest.map(|digest| ExecutableScopeWitness {
-                                digest,
-                                revision: None,
-                                bindings,
-                            })
-                        })
-                        .collect();
-                } else {
-                    scopes.values.retain(|digest, _| referenced_scopes.contains(digest));
-                    if scopes.values.len() != referenced_scopes.len() {
-                        return Err("missing compiler-produced executable scope".into());
-                    }
-                }
-                for (digest, value) in scopes.values {
-                    match self.scope_values.entry(digest) {
-                        std::collections::btree_map::Entry::Vacant(entry) => {
-                            entry.insert(value);
-                        }
-                        std::collections::btree_map::Entry::Occupied(entry) if entry.get() != &value => {
-                            return Err("different compiler-produced scopes share one digest".into());
-                        }
-                        std::collections::btree_map::Entry::Occupied(_) => {}
-                    }
-                }
-            }
-        }
-        self.retire_rowless_methods();
-        self.retire_shared_identities();
-        if let Some(value) = self.values.iter().find(|value| value.body_ir.is_empty()) {
-            return Err(format!(
-                "compiled graph output has no Body IR row for {} in {}",
-                value.identity, value.module
-            ));
-        }
-        if let Some(value) = self.namespaces.iter().find(|value| value.body_ir.is_empty()) {
-            return Err(format!(
-                "compiled graph output has no Body IR namespace row for {}",
-                value.module
-            ));
-        }
-        Ok(())
-    }
-
     /// Publish each checked method the module's Body IR gives no row of its own as a fallback owner with its reason.
     ///
     /// A trait's abstract method has no executable body, and a method lowered once per implementation has no row at
@@ -851,7 +559,7 @@ impl GraphBodyOutput {
         self.values
             .into_iter()
             .map(|value| {
-                let fields = |bytes: &Vec<u8>| {
+                let fields = |bytes: &[u8]| {
                     internal_models::decode_owned_record(bytes, &profile, &value.identity)
                         .and_then(|record| internal_models::native_fields(&record))
                         .map_err(|error| format!("current checker output refused: {error:?}"))
@@ -881,28 +589,12 @@ impl GraphBodyOutput {
             .collect()
     }
 
-    /// Encode every eligible triple and explicit fallback through the shared schema, then atomically publish it.
-    pub(super) fn publish(
-        mut self,
+    /// The checker's record counts for Oven: reusable and all declarations, artifact refusals, and what was
+    /// restored. A selected record the checker refused is checked afresh here, so it no longer counts as restored.
+    fn checker_report(
+        &mut self,
         selected: &incan_frontend::checker_records::GraphBodyRecords,
-    ) -> Result<(), String> {
-        let Some(path) = self.path else {
-            return Ok(());
-        };
-        let _invocation = tracing::trace_span!(
-            target: "incan::invocation",
-            "incan_rustc_driver::publish_graph_body_output"
-        )
-        .entered();
-        if let Some(error) = self.error {
-            return Err(error);
-        }
-        self.values
-            .sort_by(|left, right| (&left.module, &left.identity).cmp(&(&right.module, &right.identity)));
-        self.fallbacks.sort_by(|left, right| {
-            (&left.module, &left.name, &left.identity).cmp(&(&right.module, &right.name, &right.identity))
-        });
-        self.namespaces.sort_by(|left, right| left.module.cmp(&right.module));
+    ) -> Result<Vec<u8>, String> {
         let reusable_declarations = self.values.len();
         let all_declarations = reusable_declarations + self.fallbacks.len();
         let mut artifact_refusals = BTreeMap::<String, usize>::new();
@@ -934,7 +626,7 @@ impl GraphBodyOutput {
             .filter(|value| value.restored)
             .map(|value| value.identity.clone())
             .collect::<Vec<_>>();
-        let report = internal_models::encode_checker_counts(&internal_models::CheckerRecordCounts {
+        internal_models::encode_checker_counts(&internal_models::CheckerRecordCounts {
             all_declarations: i64::try_from(all_declarations).map_err(|_| "checker declaration count exceeds i64")?,
             reusable_declarations: i64::try_from(reusable_declarations)
                 .map_err(|_| "checker declaration count exceeds i64")?,
@@ -951,7 +643,32 @@ impl GraphBodyOutput {
                 .filter(|value| value.restored_body_ir)
                 .map(|value| value.identity.clone())
                 .collect(),
-        })?;
+        })
+    }
+
+    /// Encode every eligible triple and explicit fallback through the shared schema, then atomically publish it.
+    pub(super) fn publish(
+        mut self,
+        selected: &incan_frontend::checker_records::GraphBodyRecords,
+    ) -> Result<(), String> {
+        let Some(path) = self.path.take() else {
+            return Ok(());
+        };
+        let _invocation = tracing::trace_span!(
+            target: "incan::invocation",
+            "incan_rustc_driver::publish_graph_body_output"
+        )
+        .entered();
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        self.values
+            .sort_by(|left, right| (&left.module, &left.identity).cmp(&(&right.module, &right.identity)));
+        self.fallbacks.sort_by(|left, right| {
+            (&left.module, &left.name, &left.identity).cmp(&(&right.module, &right.name, &right.identity))
+        });
+        self.namespaces.sort_by(|left, right| left.module.cmp(&right.module));
+        let report = self.checker_report(selected)?;
         let body_ir_bytes: usize = self.values.iter().map(|value| value.body_ir.len()).sum();
         let values: Vec<internal_models::CompiledBodyValue> = self
             .values

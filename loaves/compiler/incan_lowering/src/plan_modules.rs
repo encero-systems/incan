@@ -18,6 +18,9 @@ use incan_mir_plan_native::{
 
 use sha2::{Digest, Sha256};
 
+use crate::LoweringError;
+use crate::file_access;
+use crate::plan_indices::recorded_length;
 use crate::resident_products::{ResidentPage, resident_full_page, resident_page};
 
 pub use compact::{AuthenticatedWholeAdmission, read_plan_module_admissions};
@@ -101,12 +104,15 @@ fn parse_frame_list(text: &str) -> Option<HashMap<String, ListedFrame>> {
 }
 
 /// A staged page's bytes: its copy, or the store frame range its directory's frame list names. The caller checks them
-/// against the page's content digest.
-fn staged_bytes(path: &Path) -> Option<Vec<u8>> {
+/// against the page's content digest. A page with neither is refused, and a copy that cannot be read is refused with
+/// the reason.
+fn staged_bytes(path: &Path) -> Result<Vec<u8>, String> {
     match std::fs::read(path) {
-        Ok(bytes) => Some(bytes),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => framed_bytes(&listed_frame(path)?),
-        Err(_) => None,
+        Ok(bytes) => Ok(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => listed_frame(path)
+            .and_then(|frame| framed_bytes(&frame))
+            .ok_or_else(|| format!("cannot read staged page {}", path.display())),
+        Err(error) => Err(format!("cannot read staged page {}: {error}", path.display())),
     }
 }
 
@@ -114,7 +120,7 @@ fn staged_bytes(path: &Path) -> Option<Vec<u8>> {
 /// companion names, which is read only with the content digest the page is named by and only when it matches.
 pub(crate) fn staged_page(path: &Path) -> Result<Vec<u8>, String> {
     count_staged_read(path);
-    let bytes = staged_bytes(path).ok_or_else(|| format!("cannot read staged page {}", path.display()))?;
+    let bytes = staged_bytes(path)?;
     match named_content(path) {
         Some(content) if <[u8; 32]>::from(Sha256::digest(&bytes)) == content => Ok(bytes),
         Some(_) => Err(format!("staged page {} differs from its named digest", path.display())),
@@ -133,7 +139,7 @@ pub(crate) fn admitted_plan_page(path: &Path) -> Result<Arc<PlanModuleValue>, St
     let read = || {
         let bytes = staged_page(path)?;
         let page = decode_plan_module(&bytes).map_err(|error| format!("admitted plan module refused: {error:?}"))?;
-        Ok((page, bytes.len() as u64))
+        Ok((page, recorded_length(bytes.len())))
     };
     match named_content(path) {
         Some(content) => resident_full_page(&content, read),
@@ -262,10 +268,10 @@ impl ModulePage {
 }
 
 /// Read a page's bytes into `cell` once, from its copy or its store frame, keeping them only when their digest is
-/// `content`.
+/// `content`. A page that cannot be read admits nothing, as [`admitted_page`] describes.
 fn page_bytes<'a>(cell: &'a OnceLock<Option<Vec<u8>>>, path: &Path, content: &[u8; 32]) -> Option<&'a [u8]> {
     cell.get_or_init(|| {
-        let bytes = staged_bytes(path)?;
+        let bytes = staged_bytes(path).ok()?;
         (<[u8; 32]>::from(Sha256::digest(&bytes)) == *content).then_some(bytes)
     })
     .as_deref()
@@ -300,22 +306,28 @@ impl PlanModuleSelection {
         Self { record, digest }
     }
 
-    /// Read the canonical staged descriptor under the current activation's independent selection authority.
-    pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, String> {
+    /// Read the canonical staged descriptor under the current activation's independent selection authority. A
+    /// descriptor that cannot be read, decoded or authenticated against `expected` is an admission failure.
+    pub fn read(products: &Path, expected: [u8; 32]) -> Result<Self, LoweringError> {
+        let refused = LoweringError::Admission;
         let path = products.join(PLAN_MODULE_SELECTION_PAGE);
         let mut companion = path.as_os_str().to_os_string();
         companion.push(".digest");
-        if read_selection_file(Path::new(&companion), 64)? != hex::encode(expected).as_bytes() {
-            return Err("staged plan-module selection does not name the accepted digest".into());
+        if read_selection_file(Path::new(&companion), 64).map_err(refused)? != hex::encode(expected).as_bytes() {
+            return Err(refused(
+                "staged plan-module selection does not name the accepted digest".into(),
+            ));
         }
         // Oven forms this descriptor for the activation, so it has no retained store frame to read here.
-        let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES)?;
+        let encoded = read_selection_file(&path, MAX_PLAN_MODULE_SELECTION_BYTES).map_err(refused)?;
         if <[u8; 32]>::from(Sha256::digest(&encoded)) != expected {
-            return Err("staged plan-module selection differs from the accepted digest".into());
+            return Err(refused(
+                "staged plan-module selection differs from the accepted digest".into(),
+            ));
         }
         Ok(Self {
             digest: expected,
-            record: decode_plan_module_selection(&encoded)?,
+            record: decode_plan_module_selection(&encoded).map_err(refused)?,
         })
     }
 
@@ -349,11 +361,18 @@ fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
             path.display()
         ));
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
+    let capacity = usize::try_from(metadata.len()).map_err(|_| {
+        format!(
+            "{} of {} bytes does not fit this target's address space",
+            path.display(),
+            metadata.len()
+        )
+    })?;
+    let mut bytes = Vec::with_capacity(capacity);
     file.take(limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-    if bytes.len() as u64 > limit {
+    if recorded_length(bytes.len()) > limit {
         return Err(format!(
             "{} exceeds the staged selection file limit of {limit} bytes",
             path.display()
@@ -364,11 +383,11 @@ fn read_selection_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
 
 /// The final events of an admitted module, by the native function name of the body each belongs to.
 ///
-/// Bakery writes the page only for a module whose every witness still validates. No page, or a page that does not
-/// decode or names another module, admits nothing: every body then takes the keyed route. A page is known by the
-/// digest of its bytes: the one Oven names it by when it stages one, else the digest of the bytes read here. A page
-/// this worker already read for that content is the page it kept, with the products it restored from it, and its
-/// bytes are not read again.
+/// Bakery writes the page only for a module whose every witness still validates. No page, or a page that cannot be
+/// read, does not decode or names another module, admits nothing: every body then takes the keyed route. A page is
+/// known by the digest of its bytes: the one Oven names it by when it stages one, else the digest of the bytes read
+/// here. A page this worker already read for that content is the page it kept, with the products it restored from it,
+/// and its bytes are not read again.
 pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&str>) -> ModulePage {
     let (Some(directory), Some(_)) = (products, generation) else {
         return ModulePage::empty();
@@ -379,7 +398,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
     let content = match named_content(&path) {
         Some(content) => content,
         None => {
-            let Some(bytes) = staged_bytes(&path) else {
+            let Ok(bytes) = staged_bytes(&path) else {
                 return ModulePage::empty();
             };
             let content = Sha256::digest(&bytes).into();
@@ -393,7 +412,7 @@ pub fn admitted_page(products: Option<&str>, module: &str, generation: Option<&s
         let page = read_page(bytes, module, inspect)?;
         let kept = without_event_bytes(&page);
         let _ = full.set(Some(page));
-        Some((kept, bytes.len() as u64))
+        Some((kept, recorded_length(bytes.len())))
     });
     let Some(resident) = resident else {
         return ModulePage::empty();
@@ -533,7 +552,7 @@ pub(crate) fn report_admitted(
             let path = private.join(format!("{basename}{suffix}"));
             for stale in [placement_path(&path), path, root.join(format!("{basename}{suffix}"))] {
                 if stale.is_file() {
-                    std::fs::remove_file(&stale).map_err(|error| error.to_string())?;
+                    file_access::remove_file(&stale)?;
                 }
             }
         }
@@ -662,15 +681,15 @@ fn write_admitted_note(path: &Path, diagnostic: &Path, note: &AdmittedModule) ->
 /// Ensure the request-private admission directory exists before emitting either note shape.
 fn prepare_note_directory(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        file_access::create_dir(parent)?;
     }
     Ok(())
 }
 
 /// Preserve the exact request-private bytes in the public diagnostic copy.
 fn write_note_bytes(path: &Path, diagnostic: &Path, encoded: &[u8]) -> Result<(), String> {
-    std::fs::write(path, encoded).map_err(|error| error.to_string())?;
-    std::fs::write(diagnostic, encoded).map_err(|error| error.to_string())
+    file_access::write_file(path, encoded)?;
+    Ok(file_access::write_file(diagnostic, encoded)?)
 }
 
 /// The coordinates beside the note Oven reads.
@@ -690,10 +709,7 @@ fn read_admitted(directory: &Path) -> Result<Vec<AdmittedModule>, String> {
     if !directory.is_dir() {
         return Ok(notes);
     }
-    let mut paths: Vec<PathBuf> = std::fs::read_dir(directory)
-        .map_err(|error| error.to_string())?
-        .map(|entry| entry.map(|entry| entry.path()).map_err(|error| error.to_string()))
-        .collect::<Result<_, _>>()?;
+    let mut paths = file_access::read_dir(directory)?;
     paths.sort_by_key(|path| path.to_string_lossy().into_owned());
     for path in paths {
         let text = path.to_string_lossy();

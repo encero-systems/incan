@@ -16,7 +16,24 @@
 //! # }
 //! ```
 
-use crate::ast::*;
+use crate::ast::{
+    AliasDecl, AssertKind, AssertStmt, AssignmentStmt, AssociatedTypeDecl, BinaryOp, BindingKind, CallArg,
+    CapabilityDecl, CapabilityScopeDim, ChainedAssignmentStmt, ClassDecl, CompoundAssignmentStmt, CompoundOp,
+    ComprehensionClause, Condition, ConstDecl, Declaration, Decorator, DecoratorArg, DecoratorArgValue, DictComp,
+    DictEntry, EmbeddedAttr, EmbeddedDeclaration, EmbeddedElement, EmbeddedFragmentExpr, EmbeddedNode,
+    EmbeddedStyleRule, EmbeddedTypeShape, EmbeddedValue, EnumDecl, EnumVariantAliasDecl, Expr, FStringFormat,
+    FStringPart, FieldAssignmentStmt, FieldDecl, FieldMetadata, ForStmt, FunctionDecl, GeneratorExpr, Ident, IfExpr,
+    IfStmt, ImportDecl, ImportItem, ImportKind, ImportPath, IndexAssignmentStmt, IntLiteral, InteropAdapterKind,
+    InteropDirection, InteropEdgeDecl, LifecycleMetadata, ListComp, ListEntry, Literal, LoopExpr, LoopStmt,
+    MadePrivateMetadata, MatchArm, MatchBody, MethodAliasDecl, MethodDecl, MethodPartialDecl, ModelDecl, NewtypeDecl,
+    Param, ParamKind, PartialArg, PartialDecl, PartialExpr, Pattern, PatternArg, Program, PropertyDecl, RaceForArm,
+    RaceForBody, RaceForExpr, RebindingDecl, Receiver, ResultSource, ScopedSurfaceOwner, SliceExpr, Span, Spanned,
+    Statement, StaticDecl, SurfaceExpr, SurfaceExprPayload, SurfaceModifier, SurfaceStmt, SurfaceStmtPayload,
+    TestModuleDecl, TraitBound, TraitDecl, TupleAssignStmt, TupleUnpackStmt, Type, TypeAliasDecl, TypeConstraint,
+    TypeConstraintKey, TypeParam, UnaryOp, UnsafeStmt, ValueEnumLiteral, ValueEnumType, VariantDecl, Visibility,
+    VocabBlockStmt, VocabExpressionItemModifierStmt, VocabExpressionItemStmt, VocabKeywordBinding, VocabSignatureHead,
+    WhileStmt,
+};
 use crate::diagnostics::{CompileError, errors};
 use crate::lexer::{FStringPart as LexFStringPart, Token, TokenKind};
 use incan_lang::lang::conventions::validate_package_feature_identifier;

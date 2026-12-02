@@ -5,7 +5,12 @@
 //! together.
 
 use super::schema_layout_type_records::{EXCLUSIVE_CLOSURE, EXCLUSIVE_CLOSURE_REF};
-use crate::records::prelude::*;
+use crate::records::prelude::{
+    Carrier, CheckedCallableParam, CheckedCallableParamKind, CheckedInputAccess, CheckedNumericType,
+    CheckedPrimitiveType, CheckedRuntimeBuiltin, CheckedType, ListLeaf, PlanType, SizedNumeric, TupleElement, Wire,
+    WireField, WirePositions, alternative, boolean_value, list, number, optional, read_list, read_optional, required,
+    text, unit, unsigned_value, wire_fields, wire_variant,
+};
 
 /// The stored form of `StoredInstanceRequest` in the native-plan profile.
 #[derive(Clone, Debug, PartialEq)]
@@ -379,8 +384,8 @@ fn read_checked_type_alternative(
             read_list(&fields[1].value, |item0| read_checked_type(item0, positions))?,
         ),
         b"\x18Q}3-\x1b" if fields.len() == 2 => CheckedType::Decimal(
-            unsigned_value(&fields[0].value)? as u8,
-            unsigned_value(&fields[1].value)? as u8,
+            decimal_digits(&fields[0].value, "precision")?,
+            decimal_digits(&fields[1].value, "scale")?,
         ),
         b"\xc8\x03q\x03\x02\xd5" if fields.len() == 2 => CheckedType::Function(
             read_list(&fields[0].value, |item0| read_checked_callable_param(item0, positions))?,
@@ -425,6 +430,13 @@ fn read_checked_type_alternative(
         b"\xed\x5c1CFF" if fields.is_empty() => CheckedType::NativeCChar,
         _ => return Err("unknown or incomplete StoredLayoutCheckedType alternative".to_owned()),
     })
+}
+
+/// Read a decimal type's precision or scale, which the checked type holds in one byte; a stored value past a byte is
+/// refused instead of wrapping onto a smaller digit count.
+fn decimal_digits(value: &Wire, role: &str) -> Result<u8, String> {
+    let digits = unsigned_value(value)?;
+    u8::try_from(digits).map_err(|_| format!("native plan decimal {role} {digits} exceeds a byte"))
 }
 
 /// Project one `StoredLayoutListLeaf` alternative onto its identity and positional payload.
@@ -1158,4 +1170,26 @@ fn read_tuple_element_alternative(
         ),
         _ => return Err("unknown or incomplete StoredLayoutTupleElement alternative".to_owned()),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_checked_type;
+    use crate::positions::WirePositions;
+    use crate::record_types::CheckedType;
+    use crate::wire::{Wire, alternative};
+
+    /// A stored decimal's precision and scale keep their value, and a precision past a byte is refused instead of
+    /// wrapping onto a smaller one.
+    #[test]
+    fn a_decimal_precision_past_a_byte_is_refused() -> Result<(), String> {
+        let decimal = |precision| alternative(b"\x18Q}3-\x1b", vec![Wire::Unsigned(precision), Wire::Unsigned(2)]);
+        let positions = WirePositions::preserve();
+        assert!(matches!(
+            read_checked_type(&decimal(38), &positions)?,
+            CheckedType::Decimal(38, 2)
+        ));
+        assert!(read_checked_type(&decimal(300), &positions).is_err());
+        Ok(())
+    }
 }

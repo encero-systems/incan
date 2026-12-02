@@ -5,7 +5,7 @@ from rust::std::process import exit
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.regex import Regex
-from check_support import git, read, repository_root, source_lines, write_stderr
+from check_support import compile_pattern, filesystem_error, git, read, repository_root, source_lines, write_stderr
 from english_spellings import spellings
 
 const USAGE: str = """usage: incan run scripts/check_us_english.incn -- [-h] [--root ROOT] [--allow ALLOW] [--fix]
@@ -73,7 +73,7 @@ def run() -> Result[int, str]:
     # 1. Select inputs and validate configuration.
     arguments: list[str] = [argument for argument in args()]
     options = command_options(arguments[1:])
-    root = options.root.resolve().map_err((error) => error.message())?
+    root = options.root.resolve().map_err(filesystem_error)?
     mut allow_path = root.joinpath("scripts/check_us_english.allow")
     if options.allow != "":
         allow_path = Path(options.allow)
@@ -100,7 +100,7 @@ def run() -> Result[int, str]:
                 lines[index] = replaced_line(line, found)
                 changed += len(found)
         if changed > 0:
-            path.write_text("\n".join(lines), "utf-8", "strict", None).map_err((error) => error.message())?
+            path.write_text("\n".join(lines), "utf-8", "strict", None).map_err(filesystem_error)?
             rewritten += 1
             println(f"{relative}: {changed}")
 
@@ -182,7 +182,7 @@ def tracked_text_files(root: Path, requested: list[str]) -> Result[list[str], st
     nul = RustString.from_utf8(b"\x00").map_err((error) => error.to_string())?
     mut wanted: list[str] = []
     for name in requested:
-        resolved = Path(name).resolve().map_err((error) => error.message())?
+        resolved = Path(name).resolve().map_err(filesystem_error)?
         wanted.append(resolved.0)
     mut result: list[str] = []
     for name in git(root, ["ls-files", "-z"])?.split(nul):
@@ -212,7 +212,7 @@ def skipped(name: str) -> bool:
 
 def binary(path: Path) -> Result[bool, str]:
     """Recognize binary inputs by a zero byte in the original 8192-byte prefix."""
-    content = path.read_bytes().map_err((error) => error.message())?
+    content = path.read_bytes().map_err(filesystem_error)?
     for byte in content[:8192]:
         if byte == 0:
             return Ok(true)
@@ -226,7 +226,7 @@ pub def hits(line: str, table: Dict[str, str]) -> Result[list[Hit], str]:
 
 def letter_pattern() -> Result[Regex, str]:
     """Compile the shared letter-run pattern once for a complete audit."""
-    return Regex("[\\p{L}\\p{Nl}\\p{No}]+").map_err((error) => error.message())
+    return compile_pattern("[\\p{L}\\p{Nl}\\p{No}]+")
 
 
 def line_hits(line: str, table: Dict[str, str], letters: Borrowed[Regex]) -> list[Hit]:
@@ -327,7 +327,7 @@ def exempt_hit(path: str, line: str, hit: Hit, rules: list[ExceptionRule]) -> bo
 
 def read_verbatim(path: Path) -> Result[str, str]:
     """Decode strict UTF-8 without translating CRLF before byte-preserving spelling replacements."""
-    data = path.read_bytes().map_err((error) => error.message())?
+    data = path.read_bytes().map_err(filesystem_error)?
     return RustString.from_utf8(data).map_err((error) => f"cannot decode {path.0} as UTF-8: {error.to_string()}")
 
 

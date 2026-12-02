@@ -1,5 +1,7 @@
 //! Typed carrier operands at call, return and collection boundaries, and retained reference values.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_lang::lang::surface::option_methods::OptionMethodId;
 use incan_lang::lang::surface::result_methods::ResultMethodId;
 use incan_mir_plan_native::{
@@ -28,6 +30,7 @@ use crate::model_lists::structural_prefix;
 use crate::options::{
     carrier_layout, lower_carrier_method_plan, none_operand, propagate_result, replace_owned_destination,
 };
+use crate::plan_indices::{plan_index, table_position};
 use crate::statements::{carrier_payload, is_nominal_type};
 
 /// Materialize checked carrier and text conversions at a concrete call, return, or collection boundary.
@@ -147,6 +150,7 @@ pub fn retained_reference_value(
                     return Ok(None);
                 }
             }
+            // A type with no shared reference form is not a retained reference read; the caller lowers it otherwise.
             Err(_) => return Ok(None),
         }
         let reference = temporary(builder, expected.clone(), span);
@@ -166,7 +170,7 @@ fn retained_reference_place(
         return Ok(None);
     };
     if source.projection.is_empty() {
-        return Ok(Some(plan_place(local.index() as i64 + 1 + builder.local_offset, span)));
+        return Ok(Some(plan_place(builder.plan_local(local), span)));
     }
     match structural_prefix(builder, source)? {
         Some((count, _)) => {
@@ -182,19 +186,15 @@ fn retained_reference_place(
 /// Require retained native Copy capability for the exact owned carrier requested by a typed boundary.
 fn native_copy_type(builder: &Builder, ty: &PlanType) -> bool {
     match ty {
-        PlanType::Model(owner, _) => match builder.nominals().get(*owner as usize) {
+        PlanType::Model(owner, _) => match builder.nominals().get(table_position(*owner)) {
             Some(declaration) => {
-                *owner >= 0
-                    && !declaration.native_item.is_empty()
-                    && declaration.derives.iter().any(|derive| derive == "Copy")
+                *owner >= 0 && !declaration.native_item.is_empty() && has_derive(&declaration.derives, DeriveId::Copy)
             }
             None => false,
         },
-        PlanType::Enum(owner, _) => match builder.enums().get(*owner as usize) {
+        PlanType::Enum(owner, _) => match builder.enums().get(table_position(*owner)) {
             Some(declaration) => {
-                *owner >= 0
-                    && !declaration.native_item.is_empty()
-                    && declaration.derives.iter().any(|derive| derive == "Copy")
+                *owner >= 0 && !declaration.native_item.is_empty() && has_derive(&declaration.derives, DeriveId::Copy)
             }
             None => false,
         },
@@ -236,10 +236,10 @@ pub fn lower_result_construction(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let owner = enum_owner(&place_type(&builder.locals, &target))?;
-    if owner < builder.enums().len() as i64 {
+    if owner < plan_index(builder.enums().len()) {
         return Err("invalid Body IR Result destination".into());
     }
-    let declaration = builder.intrinsics[carrier_position(owner) as usize].clone();
+    let declaration = builder.intrinsics[table_position(carrier_position(owner))].clone();
     if declaration.carrier != Carrier::Result || !variant.has_complete_canonical_types() {
         return Err("invalid Body IR Result payload identity".into());
     }
@@ -248,7 +248,7 @@ pub fn lower_result_construction(
     replace_owned_destination(
         builder,
         target,
-        RvalueKind::Enum(owner, slot as i64, vec![operand]),
+        RvalueKind::Enum(owner, plan_index(slot), vec![operand]),
         span,
     );
     Ok(())
@@ -262,8 +262,8 @@ pub fn lower_option_construction(
     span: &SourceSpan,
 ) -> Result<(), String> {
     let owner = enum_owner(&place_type(&builder.locals, &target))?;
-    if owner < builder.enums().len() as i64
-        || builder.intrinsics[carrier_position(owner) as usize].carrier != Carrier::Option
+    if owner < plan_index(builder.enums().len())
+        || builder.intrinsics[table_position(carrier_position(owner))].carrier != Carrier::Option
         || elements.len() != 1
     {
         return Err("invalid Body IR Some destination or payload".into());
@@ -271,7 +271,7 @@ pub fn lower_option_construction(
     let Some(payload) = elements[0].as_one() else {
         return Err("unsupported Body IR Some spread payload".into());
     };
-    let ty = builder.intrinsics[carrier_position(owner) as usize].variants[1].fields[0].clone();
+    let ty = builder.intrinsics[table_position(carrier_position(owner))].variants[1].fields[0].clone();
     let value = carrier_payload(builder, payload, &ty, span)?;
     replace_owned_destination(builder, target, RvalueKind::Enum(owner, 1, vec![value]), span);
     Ok(())

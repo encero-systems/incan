@@ -4,7 +4,7 @@
 //! methods on collection values. Keep them separate from `methods.rs` so tooling and docs do not accidentally imply
 //! that `xs.repeat(...)` is valid for a runtime list value.
 
-use crate::lang::registry::{LangItemInfo, RFC, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, Since, Stability, same_spelling};
 
 /// Stable identifier for a built-in collection helper.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -48,14 +48,28 @@ pub fn from_parts(receiver: &str, member: &str) -> Option<BuiltinCollectionHelpe
 
 /// Return the full metadata entry for a helper id.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: BuiltinCollectionHelperId) -> &'static BuiltinCollectionHelperInfo {
-    BUILTIN_COLLECTION_HELPERS
-        .iter()
-        .find(|helper| helper.item.id == id)
-        .unwrap_or_else(|| panic!("built-in collection helper info missing"))
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`BUILTIN_COLLECTION_HELPERS`], so the lookup cannot miss. The check after
+/// this function proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: BuiltinCollectionHelperId) -> &'static BuiltinCollectionHelperInfo {
+    match id {
+        BuiltinCollectionHelperId::ListRepeat => const { &BUILTIN_COLLECTION_HELPERS[0] },
+    }
 }
+
+/// Every entry of [`BUILTIN_COLLECTION_HELPERS`] is the one [`info_for`] returns for its id, so no arm reads another
+/// helper's entry.
+const _: () = {
+    let mut index = 0;
+    while index < BUILTIN_COLLECTION_HELPERS.len() {
+        let entry = &BUILTIN_COLLECTION_HELPERS[index];
+        assert!(
+            same_spelling(info_for(entry.item.id).item.canonical, entry.item.canonical),
+            "a collection helper lookup arm reads another helper's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Return the canonical full name for a built-in collection helper.
 pub fn full_name(id: BuiltinCollectionHelperId) -> &'static str {

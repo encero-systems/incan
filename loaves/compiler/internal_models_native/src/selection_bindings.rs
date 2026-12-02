@@ -35,7 +35,7 @@ pub fn read_binding(key: &str, data: &[u8]) -> Result<String, String> {
     if &data[..data.len().min(4)] != b"CRMB" {
         return std::str::from_utf8(data)
             .map(str::to_owned)
-            .map_err(|error| error.to_string());
+            .map_err(|error| format!("selection for store key {key} is not UTF-8 text: {error}"));
     }
     let fields = decode_graph_row(data, SELECTION, &description(), 2)?;
     if text(&fields[0].value)? != key {

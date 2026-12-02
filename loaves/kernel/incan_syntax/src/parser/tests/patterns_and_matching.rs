@@ -1,7 +1,11 @@
 //! Patterns and matching: named-key and qualified unit patterns, alternation and grouping, `if let` / `while let`
 //! conditions, match arm guards, fat-arrow arm bodies and their blank-line handling.
 
-use super::*;
+use super::{
+    CompileError, Condition, Declaration, Expr, MatchArm, MatchBody, ParseCase, Pattern, PatternArg, Program,
+    RefusalCase, Span, Spanned, Statement, parse_str, parse_str_err, require_function_decl, require_source_span,
+    run_parse_cases, run_refusal_cases, test_failure,
+};
 
 /// Return the exact span of the last fixture occurrence without introducing a panic path.
 fn require_last_source_span(source: &str, needle: &str) -> Result<Span, Vec<CompileError>> {
@@ -146,12 +150,13 @@ def f(found: Result[tuple[list[int], int], str]) -> int:
 }
 
 #[test]
-fn mut_in_a_pattern_needs_a_plain_name() {
+fn mut_in_a_pattern_needs_a_plain_name() -> Result<(), Vec<CompileError>> {
     for pattern in ["mut _", "mut Some(value)", "mut 1"] {
         let source = format!("def f(found: Option[int]) -> int:\n  match found:\n    {pattern} => return 0\n");
-        let errors = parse_str_err(&source, "`mut` must be followed by a plain name");
+        let errors = parse_str_err(&source, "`mut` must be followed by a plain name")?;
         assert!(!errors.is_empty(), "expected `{pattern}` to be refused");
     }
+    Ok(())
 }
 
 #[test]
@@ -170,15 +175,15 @@ def f(a: Foo) -> int:
         check: |source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             let arm = &arms[0].node;
             match &arm.pattern.node {
@@ -197,7 +202,7 @@ def f(a: Foo) -> int:
                     let field_start = require_source_span(source, "type=x", 0)?.start;
                     assert_eq!(field.span, Span::new(field_start, field_start + "type".len()));
                 }
-                _ => panic!("Expected constructor pattern"),
+                _ => return Err(test_failure("Expected constructor pattern")),
             }
             Ok(())
         },
@@ -214,15 +219,15 @@ def f(x: int) -> int:
         check: |source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             let arm = &arms[0].node;
             match &arm.pattern.node {
@@ -232,13 +237,13 @@ def f(x: int) -> int:
                     assert_eq!(name.span, Span::new(start, start + "shapes.Kind.Read".len()));
                     assert!(args.is_empty());
                 }
-                _ => panic!("Expected constructor pattern"),
+                _ => return Err(test_failure("Expected constructor pattern")),
             }
 
             let errors = parse_str_err(
                 "def f(x: int) -> int:\n  match x:\n    shapes.Kind. => return 1\n",
                 "a qualified pattern ending in a dot should fail",
-            );
+            )?;
             assert!(
                 errors
                     .iter()
@@ -257,15 +262,15 @@ def f(kind: Kind) -> int:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function"),
+                _ => return Err(test_failure("Expected function")),
             };
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             match &arms[0].node.pattern.node {
                 Pattern::Or(patterns) => {
@@ -278,7 +283,7 @@ def f(kind: Kind) -> int:
                     );
                     assert!(matches!(&patterns[2].node, Pattern::Wildcard));
                 }
-                _ => panic!("Expected pattern alternation"),
+                _ => return Err(test_failure("Expected pattern alternation")),
             }
             Ok(())
         },
@@ -297,16 +302,16 @@ def f(kind: Kind) -> int:
         check: |_source, program| {
             let func = require_function_decl(&program.declarations[0])?;
             let Statement::Expr(match_expr) = &func.body[0].node else {
-                panic!("Expected match expression statement");
+                return Err(test_failure("Expected match expression statement"));
             };
             let Expr::Match(_, arms) = &match_expr.node else {
-                panic!("Expected match expression");
+                return Err(test_failure("Expected match expression"));
             };
             match &arms[0].node.pattern.node {
                 Pattern::Group(inner) => {
                     assert!(matches!(&inner.node, Pattern::Or(patterns) if patterns.len() == 3));
                 }
-                _ => panic!("Expected grouped pattern alternation"),
+                _ => return Err(test_failure("Expected grouped pattern alternation")),
             }
             Ok(())
         },
@@ -323,7 +328,7 @@ def f(opt: Option[int]) -> int:
             let func = require_function_decl(&program.declarations[0])?;
             let stmt = &func.body[0].node;
             let Statement::If(if_stmt) = stmt else {
-                panic!("Expected if statement");
+                return Err(test_failure("Expected if statement"));
             };
             match &if_stmt.condition {
                 Condition::Let { pattern, value } => {
@@ -337,10 +342,10 @@ def f(opt: Option[int]) -> int:
                                     if matches!(&pat.node, Pattern::Binding(binding) if binding == "value")
                             ));
                         }
-                        _ => panic!("Expected constructor pattern"),
+                        _ => return Err(test_failure("Expected constructor pattern")),
                     }
                 }
-                Condition::Expr(_) => panic!("Expected let condition"),
+                Condition::Expr(_) => return Err(test_failure("Expected let condition")),
             }
             Ok(())
         },
@@ -356,12 +361,12 @@ def f(result: Result[int, int]) -> int:
         check: |_source, program| {
             let func = require_function_decl(&program.declarations[0])?;
             let Statement::If(if_stmt) = &func.body[0].node else {
-                panic!("Expected if statement");
+                return Err(test_failure("Expected if statement"));
             };
             match &if_stmt.condition {
                 Condition::Let { pattern, value } => {
                     let Expr::Ident(value_name) = &value.node else {
-                        panic!("Expected identifier value");
+                        return Err(test_failure("Expected identifier value"));
                     };
                     assert_eq!(value_name, "result");
                     match &pattern.node {
@@ -380,10 +385,10 @@ def f(result: Result[int, int]) -> int:
                                         && matches!(&args[0], PatternArg::Positional(pat) if matches!(&pat.node, Pattern::Binding(binding) if binding == "value"))
                             ));
                         }
-                        _ => panic!("Expected pattern alternation"),
+                        _ => return Err(test_failure("Expected pattern alternation")),
                     }
                 }
-                Condition::Expr(_) => panic!("Expected let condition"),
+                Condition::Expr(_) => return Err(test_failure("Expected let condition")),
             }
             Ok(())
         },
@@ -400,7 +405,7 @@ def drain(current: Option[int]) -> int:
             let func = require_function_decl(&program.declarations[0])?;
             let stmt = &func.body[0].node;
             let Statement::While(while_stmt) = stmt else {
-                panic!("Expected while statement");
+                return Err(test_failure("Expected while statement"));
             };
             match &while_stmt.condition {
                 Condition::Let { pattern, value } => {
@@ -416,7 +421,7 @@ def drain(current: Option[int]) -> int:
                                 )
                     ));
                 }
-                Condition::Expr(_) => panic!("Expected let condition"),
+                Condition::Expr(_) => return Err(test_failure("Expected let condition")),
             }
             Ok(())
         },
@@ -448,16 +453,16 @@ def f() -> int:
             assert_eq!(program.declarations.len(), 1);
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             assert_eq!(func.body.len(), 1);
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             assert_eq!(arms.len(), 2);
             for arm in arms {
@@ -466,7 +471,9 @@ def f() -> int:
                         assert_eq!(stmts.len(), 1);
                         assert!(matches!(stmts[0].node, Statement::Return(_)));
                     }
-                    MatchBody::Expr(_) => panic!("Expected inline return to parse as statement block"),
+                    MatchBody::Expr(_) => {
+                        return Err(test_failure("Expected inline return to parse as statement block"));
+                    }
                 }
             }
             Ok(())
@@ -485,16 +492,16 @@ def f() -> str:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             assert_eq!(func.body.len(), 3);
             let match_expr = match &func.body[1].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             assert_eq!(arms.len(), 2);
             for arm in arms {
@@ -503,7 +510,11 @@ def f() -> str:
                         assert_eq!(stmts.len(), 1);
                         assert!(matches!(stmts[0].node, Statement::CompoundAssignment(_)));
                     }
-                    MatchBody::Expr(_) => panic!("Expected inline compound assignment to parse as statement block"),
+                    MatchBody::Expr(_) => {
+                        return Err(test_failure(
+                            "Expected inline compound assignment to parse as statement block",
+                        ));
+                    }
                 }
             }
             Ok(())
@@ -523,15 +534,15 @@ def f() -> int:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             assert_eq!(arms.len(), 2);
             assert!(matches!(arms[1].node.body, MatchBody::Block(ref stmts) if stmts.len() == 1));
@@ -554,19 +565,19 @@ def f(result: Result[int, str]) -> int:
         check: |_source, program| {
             let func = match &program.declarations[0].node {
                 Declaration::Function(func) => func,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let match_expr = match &func.body[0].node {
                 Statement::Expr(expr) => expr,
-                _ => panic!("Expected match expression statement"),
+                _ => return Err(test_failure("Expected match expression statement")),
             };
             let arms = match &match_expr.node {
                 Expr::Match(_, arms) => arms,
-                _ => panic!("Expected match expression"),
+                _ => return Err(test_failure("Expected match expression")),
             };
             let err_body = match &arms[1].node.body {
                 MatchBody::Block(stmts) => stmts,
-                _ => panic!("Expected block match body"),
+                _ => return Err(test_failure("Expected block match body")),
             };
             assert_eq!(err_body.len(), 1);
             assert_eq!(

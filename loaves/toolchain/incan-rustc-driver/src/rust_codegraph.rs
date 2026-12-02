@@ -252,15 +252,19 @@ fn encode_link_names(names: &[String]) -> Vec<u8> {
     encoded
 }
 
-/// Hash exactly one archive member payload, excluding its unstable extended filename.
-fn member_digest(archive: &mut std::fs::File, mut remaining: u64) -> Result<[u8; 32], std::io::Error> {
+/// Hash exactly one archive member payload of `size` bytes, excluding its unstable extended filename.
+///
+/// A member larger than this host's address space is refused rather than hashed in part.
+fn member_digest(archive: &mut std::fs::File, size: u64) -> Result<[u8; 32], std::io::Error> {
+    let mut remaining = usize::try_from(size)
+        .map_err(|_| std::io::Error::other(format!("archive member of {size} bytes exceeds this host's range")))?;
     let mut digest = Sha256::new();
     let mut buffer = [0_u8; 64 * 1024];
     while remaining > 0 {
-        let length = remaining.min(buffer.len() as u64) as usize;
+        let length = remaining.min(buffer.len());
         archive.read_exact(&mut buffer[..length])?;
         digest.update(&buffer[..length]);
-        remaining -= length as u64;
+        remaining -= length;
     }
     Ok(digest.finalize().into())
 }

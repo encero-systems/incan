@@ -1,7 +1,10 @@
 //! RFC 164 one type: a `Borrowed[T]` or `BorrowedMut[T]` contract presents the value type `T` to every caller, on
 //! every dependency route, exactly as a caller in the declaring module sees it.
 
-use super::*;
+use super::{
+    CallableSource, CanonicalSymbolId, Expr, InputCall, InputCallKind, InputFlow, ResolvedType, Span, TypeChecker,
+    checked, flow, source,
+};
 use std::sync::Arc;
 
 /// Parse one module's source.

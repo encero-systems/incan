@@ -1,13 +1,12 @@
 """Check that folded compiler test setup returns errors to its named table rows."""
 
-from std.regex import Regex
-from check_support import read, repository_root, source_lines, write_stderr
+from check_support import compile_pattern, read, repository_root, source_lines, write_stderr
 
 
 def main() -> Result[None, str]:
     """Report direct panic helpers in the audited fixture sources."""
     root = repository_root()?
-    direct_call = Regex("^\\s*[^/\\s].*(\\.unwrap\\(\\)|\\.expect\\(\")").map_err((error) => error.message())?
+    direct_call = compile_pattern("^\\s*[^/\\s].*(\\.unwrap\\(\\)|\\.expect\\(\")")?
     paths = [
         "loaves/compiler/incan_driver/src/rust_abi.rs",
         "loaves/compiler/incan_frontend/src/loaf_index/compiler_record_set/tests.rs",

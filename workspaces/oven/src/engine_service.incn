@@ -42,8 +42,17 @@ from engine_wire import Refusal, RefusalKind, zero_id
 from files import discard_file
 from intake import read_project
 from unit import project_root_of
+from error_text import intake_result
 
 const MAX_CLIENTS: int = 16
+# Where each operand of the internal engine role sits: its store directory, store id, profile, service and compiler
+# generations, and idle seconds.
+const STORE_ARGUMENT: int = 0
+const STORE_ID_ARGUMENT: int = 1
+const PROFILE_ARGUMENT: int = 2
+const SERVICE_GENERATION_ARGUMENT: int = 3
+const COMPILER_GENERATION_ARGUMENT: int = 4
+const IDLE_SECONDS_ARGUMENT: int = 5
 
 
 pub class Client:
@@ -70,18 +79,23 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
                 "internal engine requires store directory, store id, profile, service/compiler generations and idle seconds",
             ),
         )
-    root = Path(arguments[0])
+    root = Path(arguments[STORE_ARGUMENT])
     uid = owner_uid(root)?
     identity = Identity(
-        store_id=arguments[1],
-        profile=arguments[2],
-        service_generation=arguments[3],
-        compiler_generation=arguments[4],
+        store_id=arguments[STORE_ID_ARGUMENT],
+        profile=arguments[PROFILE_ARGUMENT],
+        service_generation=arguments[SERVICE_GENERATION_ARGUMENT],
+        compiler_generation=arguments[COMPILER_GENERATION_ARGUMENT],
         uid=uid,
     )
-    if arguments[5] == "" or len(arguments[5]) > 9 or not digits_only(arguments[5]) or int(arguments[5]) < 1:
+    if not positive_seconds(arguments[IDLE_SECONDS_ARGUMENT]):
         return Err(transport("engine idle timeout must be positive seconds"))
-    return serve_at(root, identity, int(arguments[5]))
+    return serve_at(root, identity, int(arguments[IDLE_SECONDS_ARGUMENT]))
+
+
+def positive_seconds(text: str) -> bool:
+    """Whether `text` spells a positive whole number of seconds in at most nine digits."""
+    return text != "" and len(text) <= 9 and digits_only(text) and int(text) >= 1
 
 
 pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None, Refusal]:
@@ -123,7 +137,11 @@ def event_loop(mut listener: Listener, state: ServiceState, idle: int) -> Result
 
 
 def greet_ready(greetings: list[Greeting], mut clients: list[Client], state: ServiceState, now: int) -> list[Greeting]:
-    """Admit every ready Hello while silent peers wait independently until their bounded handshake expires."""
+    """
+    Admit every ready Hello while silent peers wait independently until their bounded handshake expires. A peer whose
+    Hello is refused, or whose connection fails, is dropped: `greet` sends it the refusal where the protocol has one,
+    and the service keeps serving every other peer.
+    """
     mut waiting: list[Greeting] = []
     for index in range(len(greetings)):
         mut greeting = greetings[index]
@@ -546,7 +564,7 @@ def normalized(submit: Submit) -> Result[tuple[Submit, str], str]:
     mut canonical = submit
     canonical.requested_roots = source.0
     if let Some(root) = project_root_of(source):
-        project = read_project(root).map_err((error) => error.message())?
+        project = intake_result(read_project(root))?
         return Ok((canonical, project.intent.name))
     return Ok((canonical, source.stem()))
 

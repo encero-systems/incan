@@ -1,6 +1,11 @@
 //! Callee signatures, generator and closure calls, and terminator validation.
 
-use super::*;
+use super::{
+    BinaryOp, Callee, CalleeKind, DeriveId, Function, Leaf, ListLeaf, Operand, OperandKind, Plan, PlanError, PlanType,
+    Projection, Scalar, TerminatorKind, callable_object_signature, checked_list_leaf_type, derives, edge,
+    enum_declaration, identifier, invalid, model, operand, place, require, scalar, sized_integer, span, unwind,
+    validate_model_type, writable_tuple_place,
+};
 
 /// Resolve a function reference against source-named declarations before invoking rustc.
 pub(super) fn signature(plan: &Plan, function: &Function, callee: &Callee) -> Result<(Vec<Scalar>, Scalar), PlanError> {

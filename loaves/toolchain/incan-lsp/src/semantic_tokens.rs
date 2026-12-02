@@ -39,13 +39,15 @@ use tower_lsp::lsp_types::{SemanticToken, SemanticTokenModifier, SemanticTokenTy
 
 use incan_frontend::ast_walk::any_expr_in_program;
 
+use crate::diagnostics::protocol_count;
+
 mod fragments_and_comments;
 mod regions;
 mod token_classification;
 
-use fragments_and_comments::*;
-use regions::*;
-use token_classification::*;
+use fragments_and_comments::{apply_fragments, comment_ranges};
+use regions::{collect_regions, resolve_regions};
+use token_classification::classify_token_stream;
 
 // ============================================================================
 // LEGEND
@@ -102,8 +104,10 @@ pub fn legend() -> SemanticTokensLegend {
 /// A classification, named rather than written as a bare legend index at each call site.
 ///
 /// Discriminants are the legend indices, so [`Category::index`] is the identity mapping and the two lists cannot
-/// drift apart without the compiler noticing.
+/// drift apart without the compiler noticing. The `u32` representation makes the discriminant the protocol's own index
+/// type, so reading it cannot truncate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Category {
     Keyword = 0,
     Operator = 1,
@@ -135,8 +139,10 @@ impl Category {
     }
 }
 
-/// Bit position of a modifier in [`TOKEN_MODIFIERS`], as the protocol's modifier bitset expects.
+/// Bit position of a modifier in [`TOKEN_MODIFIERS`], as the protocol's modifier bitset expects; the `u32`
+/// representation makes the discriminant the bitset's own shift type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
 pub enum Modifier {
     Declaration = 0,
     Definition = 1,
@@ -145,9 +151,14 @@ pub enum Modifier {
 }
 
 impl Modifier {
+    /// Index of this modifier in [`TOKEN_MODIFIERS`], which is also its bit position.
+    pub fn index(self) -> u32 {
+        self as u32
+    }
+
     /// This modifier as a one-bit mask, ready to be `|`-combined into a token's modifier bitset.
     pub fn mask(self) -> u32 {
-        1 << (self as u32)
+        1 << self.index()
     }
 }
 
@@ -423,7 +434,7 @@ impl LineIndex {
         let line_start = self.starts.get(line).copied().unwrap_or(0);
         source[line_start..offset.min(source.len())]
             .chars()
-            .map(|character| character.len_utf16() as u32)
+            .map(|character| protocol_count(character.len_utf16()))
             .sum()
     }
 
@@ -447,10 +458,10 @@ fn line_pieces_indexed(source: &str, index: &LineIndex, start: usize, end: usize
             let column = index.utf16_column(source, line, cursor);
             let width: u32 = source[cursor..line_end]
                 .chars()
-                .map(|character| character.len_utf16() as u32)
+                .map(|character| protocol_count(character.len_utf16()))
                 .sum();
             if width > 0 {
-                pieces.push((line as u32, column, width));
+                pieces.push((protocol_count(line), column, width));
             }
         }
         // Step past this line's newline; a range ending exactly at the newline stops here.

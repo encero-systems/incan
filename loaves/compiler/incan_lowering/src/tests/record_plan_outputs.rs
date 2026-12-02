@@ -10,6 +10,7 @@ use incan_mir_plan_native::{
     encode_lowering_refusal, product_nominals, read_module_admission, source_span,
 };
 
+use crate::file_access;
 use crate::plan_modules::{
     AdmittedProduct, PlanAdmissions, PlanModuleSelection, admitted_page, report_admitted, staged_page_reads,
 };
@@ -29,9 +30,9 @@ impl Request {
         let root = std::env::temp_dir().join(format!("incan-record-outputs-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let (products, report) = (root.join("products"), root.join("report"));
-        std::fs::create_dir_all(&products).map_err(|error| error.to_string())?;
-        std::fs::create_dir_all(&report).map_err(|error| error.to_string())?;
-        std::fs::write(products.join("producer-profile"), "keyed-plan-test").map_err(|error| error.to_string())?;
+        file_access::create_dir(&products)?;
+        file_access::create_dir(&report)?;
+        file_access::write_file(products.join("producer-profile"), "keyed-plan-test")?;
         Ok(Request {
             products: products.to_string_lossy().into_owned(),
             report: report.to_string_lossy().into_owned(),
@@ -47,10 +48,9 @@ impl Request {
     /// Every refusal the report holds.
     fn refusals(&self) -> Result<Vec<LoweringRefusal>, String> {
         let mut refusals = Vec::new();
-        for entry in std::fs::read_dir(&self.report).map_err(|error| error.to_string())? {
-            let path = entry.map_err(|error| error.to_string())?.path();
+        for path in file_access::read_dir(&self.report)? {
             if path.to_string_lossy().ends_with(".refusal") {
-                refusals.push(decode_lowering_refusal(&read(&path)?)?);
+                refusals.push(decode_lowering_refusal(&file_access::read_file(&path)?)?);
             }
         }
         Ok(refusals)
@@ -58,7 +58,7 @@ impl Request {
 
     /// The encoded plan of the published native-interface record.
     fn interface_plan(&self) -> Result<Plan, String> {
-        decode_record_plan(&decode_native_interface(&read(&self.report(INTERFACE_REPORT))?)?.plan)
+        decode_record_plan(&decode_native_interface(&file_access::read_file(&self.report(INTERFACE_REPORT))?)?.plan)
     }
 }
 
@@ -66,10 +66,6 @@ impl Drop for Request {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.root);
     }
-}
-
-fn read(path: &Path) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|error| error.to_string())
 }
 
 fn keyed_span() -> SourceSpan {
@@ -121,12 +117,8 @@ fn retain_product(request: &Request, function: &Function, reused: bool) -> Resul
         Some(&request.report),
         &event(request, &inputs, &function.name, reused, &[]),
     )?;
-    for entry in std::fs::read_dir(&request.report).map_err(|error| error.to_string())? {
-        let name = entry
-            .map_err(|error| error.to_string())?
-            .file_name()
-            .to_string_lossy()
-            .into_owned();
+    for path in file_access::read_dir(&request.report)? {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         if let Some(key) = name.strip_suffix(".event") {
             return Ok(key.to_owned());
         }
@@ -149,8 +141,8 @@ fn fresh_keyed_plan_retains_the_whole_program_function() -> Result<(), String> {
     let key = retain_product(&request, &unit_function("main", 2), false)?;
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
-    let reported = decode_lowering_event(&read(&request.report(&format!("{key}.event")))?)?;
-    let retained = read(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
+    let reported = decode_lowering_event(&file_access::read_file(&request.report(&format!("{key}.event")))?)?;
+    let retained = file_access::read_file(&Path::new(&request.products).join(format!("{key}.incnfunction")))?;
     assert_eq!(reported.product, retained);
     assert_eq!(decode_plan_function_record(&reported.product)?.inputs, inputs(&whole));
     Ok(())
@@ -163,12 +155,12 @@ fn runtime_retry_keeps_current_requests_product_fresh() -> Result<(), String> {
     let captured = unit_function("main", 2);
     let key = retain_product(&request, &captured, false)?;
     let path = request.report(&format!("{key}.event"));
-    let record = decode_plan_function_record(&decode_lowering_event(&read(&path)?)?.product)?;
+    let record = decode_plan_function_record(&decode_lowering_event(&file_access::read_file(&path)?)?.product)?;
     report_scalar(
         Some(&request.report),
         &event(&request, &record.inputs, &captured.name, true, &[]),
     )?;
-    assert!(!decode_lowering_event(&read(&path)?)?.reused);
+    assert!(!decode_lowering_event(&file_access::read_file(&path)?)?.reused);
     let unit = plan(vec![unit_function("main", 1)], &["main"]);
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
     assert_eq!(request.interface_plan()?, unit);
@@ -185,11 +177,10 @@ fn reused_keyed_plan_must_equal_whole_program_plan() -> Result<(), String> {
         function: "helper".into(),
         refusal: "checker supplied no complete scalar body witness".into(),
     };
-    std::fs::write(request.report("helper.refusal"), encode_lowering_refusal(&refusal)?)
-        .map_err(|error| error.to_string())?;
+    file_access::write_file(&request.report("helper.refusal"), encode_lowering_refusal(&refusal)?)?;
     retain_product(&request, &unit_function("main", 2), true)?;
     match publish_plan_records(&unit, &request.products, &request.report, &request.admissions) {
-        Ok(_) => panic!("a reused keyed plan that differs from the whole-program plan was accepted"),
+        Ok(_) => return Err("a reused keyed plan that differs from the whole-program plan was accepted".to_string()),
         Err(message) => assert!(
             message.contains("plan-function main differs from the whole-program plan"),
             "{message}"
@@ -385,7 +376,7 @@ fn admitted_definition_publication_uses_settled_products_without_reading_pages()
     );
     let unit = plan(vec![unit_function("main", 1), unit_function("helper", 2)], &[]);
     publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
-    let definitions = decode_admitted_definitions(&read(&request.report(ADMITTED_DEFINITIONS))?)?;
+    let definitions = decode_admitted_definitions(&file_access::read_file(&request.report(ADMITTED_DEFINITIONS))?)?;
     assert_eq!(definitions.len(), 1);
     assert_eq!(definitions[0].function, "main");
     assert_eq!(definitions[0].identity, "stable.main");
@@ -418,14 +409,12 @@ fn incomplete_compact_member(
         Some(&request.report),
         &event(request, &inputs, &owner.name, false, &references),
     )?;
-    let files = std::fs::read_dir(&request.report).map_err(|error| error.to_string())?;
-    let event_path = files
-        .filter_map(Result::ok)
-        .map(|entry| entry.path())
+    let event_path = file_access::read_dir(&request.report)?
+        .into_iter()
         .find(|path| path.extension().is_some_and(|suffix| suffix == "event"))
         .ok_or("the retained function has no original event")?;
-    let mut event = decode_lowering_event(&read(&event_path)?)?;
-    std::fs::remove_file(event_path).map_err(|error| error.to_string())?;
+    let mut event = decode_lowering_event(&file_access::read_file(&event_path)?)?;
+    file_access::remove_file(event_path)?;
     event.module = "m".into();
     let record = decode_plan_function_record(&event.product)?;
     let page = encode_plan_module(&PlanModuleValue {
@@ -440,9 +429,11 @@ fn incomplete_compact_member(
     })?;
     let digest: [u8; 32] = Sha256::digest(&page).into();
     let path = Path::new(&request.products).join(format!("6d{POSITIONED_MODULE_PAGE}"));
-    std::fs::write(&path, page).map_err(|error| error.to_string())?;
-    std::fs::write(PathBuf::from(format!("{}.digest", path.display())), hex::encode(digest))
-        .map_err(|error| error.to_string())?;
+    file_access::write_file(&path, page)?;
+    file_access::write_file(
+        &PathBuf::from(format!("{}.digest", path.display())),
+        hex::encode(digest),
+    )?;
     Ok((
         AdmittedFunction {
             function: event.function,
@@ -505,7 +496,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     let changed = unit_function("main", 2);
     let changed_key = retain_product(&request, &changed, false)?;
     let changed_path = request.report(&format!("{changed_key}.event"));
-    let changed_bytes = read(&changed_path)?;
+    let changed_bytes = file_access::read_file(&changed_path)?;
     let output = format!(
         "plan-module	incan.stable-declaration/1	probe	m.incn	checked	{}",
         hex::encode(digest)
@@ -541,7 +532,7 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     let counts = (materialized_settled_events(), publication_member_visits());
     assert_eq!(staged_page_reads(&page), before);
     let name = format!("6d{ADMITTED_MODULE_NOTE}");
-    let note = read(&Path::new(&request.products).join("admissions").join(&name))?;
+    let note = file_access::read_file(&Path::new(&request.products).join("admissions").join(&name))?;
     let decoded = decode_whole_module_admission(&note)?;
     assert_eq!(decoded.module, "m");
     assert_eq!(decoded.output, output);
@@ -549,13 +540,13 @@ fn verify_incomplete_compact_publication() -> Result<(), String> {
     assert_eq!(decoded.count, 1);
     assert_eq!(decoded.selection, hex::encode(pin));
     assert_eq!(note, encode_whole_module_admission(&decoded)?);
-    assert_eq!(read(&request.report(&name))?, note);
+    assert_eq!(file_access::read_file(&request.report(&name))?, note);
     assert_eq!(
         settled,
         Some(compact_admission_pin([("m", Sha256::digest(&note).into())])?)
     );
     assert_eq!(ordinary_events(&request)?, ["main"]);
-    assert_eq!(read(&changed_path)?, changed_bytes);
+    assert_eq!(file_access::read_file(&changed_path)?, changed_bytes);
     assert!(!request.report(INTERFACE_REPORT).is_file());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
     require_exact_helper_definitions(&request, &unit, &evidence)?;
@@ -601,7 +592,7 @@ fn require_exact_helper_definitions(request: &Request, unit: &Plan, evidence: &A
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let encoded = read(&request.report(NATIVE_DEFINITIONS))?;
+    let encoded = file_access::read_file(&request.report(NATIVE_DEFINITIONS))?;
     assert!(decode_admitted_definitions(&encoded)? == definitions);
     assert_eq!(encoded, encode_admitted_definitions(&definitions)?);
     let mut refused = request
@@ -676,7 +667,7 @@ fn admitted_positions_are_private_to_the_compiler_request() -> Result<(), String
 
 /// The native inputs a plan report names, by function.
 fn native_inputs(request: &Request) -> Result<std::collections::BTreeMap<String, (String, String)>, String> {
-    let definitions = decode_admitted_definitions(&read(&request.report(NATIVE_DEFINITIONS))?)?;
+    let definitions = decode_admitted_definitions(&file_access::read_file(&request.report(NATIVE_DEFINITIONS))?)?;
     Ok(definitions
         .into_iter()
         .map(|definition| (definition.function, (definition.key, definition.digest)))
@@ -712,12 +703,11 @@ fn every_function_without_an_event_has_a_native_input() -> Result<(), String> {
         publish_plan_records(&unit, &request.products, &request.report, &request.admissions)?;
         assert!(!request.report(INTERFACE_REPORT).is_file());
         let named = native_inputs(&request)?;
-        let key = std::fs::read_dir(&request.report)
-            .map_err(|error| error.to_string())?
-            .filter_map(|entry| entry.ok())
-            .find_map(|entry| {
-                entry
-                    .file_name()
+        let key = file_access::read_dir(&request.report)?
+            .into_iter()
+            .find_map(|path| {
+                path.file_name()
+                    .unwrap_or_default()
                     .to_string_lossy()
                     .strip_suffix(".event")
                     .map(str::to_owned)
@@ -757,7 +747,7 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     let function = unit_function("main", 1);
     let key = retain_product(&request, &function, false)?;
     let event_path = request.report(&format!("{key}.event"));
-    let mut event = decode_lowering_event(&read(&event_path)?)?;
+    let mut event = decode_lowering_event(&file_access::read_file(&event_path)?)?;
     event.module = "m".into();
     let record = decode_plan_function_record(&event.product)?;
     let page = PlanModuleValue {
@@ -771,8 +761,8 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
         }],
     };
     let path = Path::new(&request.products).join(format!("6d{POSITIONED_MODULE_PAGE}"));
-    std::fs::write(path, encode_plan_module(&page)?).map_err(|error| error.to_string())?;
-    std::fs::remove_file(event_path).map_err(|error| error.to_string())?;
+    file_access::write_file(path, encode_plan_module(&page)?)?;
+    file_access::remove_file(event_path)?;
     let owner = AdmittedFunction {
         function: event.function,
         identity: event.identity,
@@ -797,11 +787,9 @@ fn complete_admitted_interface_matches_the_whole_plan_bytes() -> Result<(), Stri
     )?;
     let whole = plan(vec![function], &[]);
     publish_plan_records(&whole, &request.products, &request.report, &request.admissions)?;
-    let produced = postcard::to_allocvec(&request.interface_plan()?).map_err(|error| error.to_string())?;
-    let expected = postcard::to_allocvec(&whole).map_err(|error| error.to_string())?;
-    assert_eq!(produced, expected);
-    let interface = decode_native_interface(&read(&request.report(INTERFACE_REPORT))?)?;
-    std::fs::remove_file(request.report(&format!("{}.event", interface.entry))).map_err(|error| error.to_string())?;
+    assert_interface_plan_matches(&request, &whole)?;
+    let interface = decode_native_interface(&file_access::read_file(&request.report(INTERFACE_REPORT))?)?;
+    file_access::remove_file(request.report(&format!("{}.event", interface.entry)))?;
 
     evidence.digest = format!("sha256:{}", "ef".repeat(32));
     report_admitted(
@@ -835,8 +823,8 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let unchanged = unit_function("unchanged", 1);
     let keyed = retain_product(&request, &unchanged, false)?;
     let initial = request.report(&format!("{keyed}.event"));
-    let mut event = decode_lowering_event(&read(&initial)?)?;
-    std::fs::remove_file(initial).map_err(|error| error.to_string())?;
+    let mut event = decode_lowering_event(&file_access::read_file(&initial)?)?;
+    file_access::remove_file(initial)?;
     event.module = "m".into();
     let product = decode_plan_function_record(&event.product)?;
     let page = encode_plan_module(&PlanModuleValue {
@@ -852,8 +840,8 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
     let products = PathBuf::from(&request.products);
     let basename = format!("6d{POSITIONED_MODULE_PAGE}");
     let digest = hex::encode(Sha256::digest(&page));
-    std::fs::write(products.join(&basename), page).map_err(|error| error.to_string())?;
-    std::fs::write(products.join(format!("{basename}.digest")), &digest).map_err(|error| error.to_string())?;
+    file_access::write_file(products.join(&basename), page)?;
+    file_access::write_file(products.join(format!("{basename}.digest")), &digest)?;
     let pin = [0x39; 32];
     let output = format!("plan-module\tincan.stable-declaration/1\tprobe\tm.incn\tchecked\t{digest}");
     let selection = positioned_selection(&digest, &output, pin);
@@ -909,7 +897,7 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
         1,
         "the complete interface opens its selected page once"
     );
-    let encoded = read(&note_path)?;
+    let encoded = file_access::read_file(&note_path)?;
     let note_digest = Sha256::digest(&encoded);
     let verified = compact_admission_pin([("m", note_digest.into())])?;
     assert_eq!(settled, Some(verified));
@@ -918,19 +906,21 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
         (note.module, note.output, note.digest, note.count, note.selection),
         ("m".into(), output, digest, 1, hex::encode(pin))
     );
-    assert_eq!(read(&request.report(&name))?, encoded);
+    assert_eq!(file_access::read_file(&request.report(&name))?, encoded);
     assert!(!products.join("admissions").join(format!("{name}.placement")).exists());
     assert!(!request.report(ADMITTED_DEFINITIONS).is_file());
-    let changed_event = decode_lowering_event(&read(&request.report(&format!("{changed_key}.event")))?)?;
+    let changed_event = decode_lowering_event(&file_access::read_file(
+        &request.report(&format!("{changed_key}.event")),
+    )?)?;
     assert_eq!(changed_event.function, "main");
     assert_eq!(ordinary_events(&request)?, ["main"]);
-    let interface = read(&request.report(INTERFACE_REPORT))?;
+    let interface = file_access::read_file(&request.report(INTERFACE_REPORT))?;
     let selected_entry = decode_native_interface(&interface)?.entry;
-    std::fs::remove_file(request.report(&format!("{selected_entry}.event"))).map_err(|error| error.to_string())?;
+    file_access::remove_file(request.report(&format!("{selected_entry}.event")))?;
     assert_eq!(publish(&mut request, None, owner, evidence, &unit)?, None);
     let scalar = read_module_admission(&note_path.to_string_lossy())?;
     assert!(scalar.complete && scalar.functions.len() == 1);
-    assert_eq!(read(&request.report(INTERFACE_REPORT))?, interface);
+    assert_eq!(file_access::read_file(&request.report(INTERFACE_REPORT))?, interface);
     println!(
         "compact fixture notes={} set={} private_note={} interface={} full_page_reads=1",
         verified.count,
@@ -938,8 +928,14 @@ fn settled_positioned_module_emits_one_compact_note() -> Result<(), String> {
         hex::encode(&encoded),
         hex::encode(Sha256::digest(&interface)),
     );
-    let native = postcard::to_allocvec(&request.interface_plan()?).map_err(|error| error.to_string())?;
-    let expected = postcard::to_allocvec(&unit).map_err(|error| error.to_string())?;
+    assert_interface_plan_matches(&request, &unit)
+}
+
+/// Assert that the interface plan a request recorded encodes exactly as the unit plan it was built from.
+fn assert_interface_plan_matches(request: &Request, unit: &Plan) -> Result<(), String> {
+    let native = postcard::to_allocvec(&request.interface_plan()?)
+        .map_err(|error| format!("cannot encode the interface plan: {error}"))?;
+    let expected = postcard::to_allocvec(unit).map_err(|error| format!("cannot encode the unit plan: {error}"))?;
     assert_eq!(native, expected);
     Ok(())
 }
@@ -977,10 +973,9 @@ fn positioned_selection(digest: &str, output: &str, pin: [u8; 32]) -> PlanModule
 /// Report actual emitted scalar definitions, omitting the ordinary pseudo-entry binding.
 fn ordinary_events(request: &Request) -> Result<Vec<String>, String> {
     let mut names = Vec::new();
-    for entry in std::fs::read_dir(&request.report).map_err(|error| error.to_string())? {
-        let path = entry.map_err(|error| error.to_string())?.path();
+    for path in file_access::read_dir(&request.report)? {
         if path.extension().is_some_and(|suffix| suffix == "event") {
-            let event = decode_lowering_event(&read(&path)?)?;
+            let event = decode_lowering_event(&file_access::read_file(&path)?)?;
             if event.role != "entry" {
                 names.push(event.function);
             }

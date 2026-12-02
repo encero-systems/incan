@@ -1,0 +1,65 @@
+"""Resolve the seed-built release's admitted source candidates through shared Loaf feature activation."""
+
+from std.fs import Path
+from closure_sources import IssuedManifest
+from intake import ManifestReader
+from loaf_local_graph import IssuedSourceCandidate, IssuedSourceResolver, IssuedSourceSelection, LocalDemand, local_facets
+from registry_source_lock import IssuedSourceGraph
+from rust_activation import DependencyDomain, TargetConfiguration, version_matches
+from rust_source import RustDependencyDeclaration
+from semver_req import compare_version_order, parse_version
+from error_text import intake_result
+
+
+pub def activate_bootstrap_sources(
+    root: Path, configuration: TargetConfiguration, mode: str, sources: Dict[str, IssuedManifest],
+) -> Result[IssuedSourceGraph, str]:
+    """Select ordinary manifest edges and unify their feature demands once from this root."""
+    candidates = [
+        IssuedSourceCandidate(loaf=unit.source.loaf, version=unit.source.version, root=unit.root) for unit in sources.values()
+    ]
+    mut installed_edges: Dict[str, list[str]] = {}
+    for unit in sources.values():
+        if unit.source.loaf == "crates-io/object" and unit.source.version == "0.39.1":
+            installed_edges[unit.root.0] = ["memchr"]
+    selection = IssuedSourceSelection(
+        project=root.0, mode=mode, candidates=candidates, installed_target_edges=installed_edges,
+    )
+    resolver = IssuedSourceResolver(selection=selection, select=source_for)
+    demand = LocalDemand(project=root.0, domain=DependencyDomain.Target, features=[], defaults=true)
+    mut manifests: Dict[str, str] = {}
+    for unit in sources.values():
+        manifests[unit.root.joinpath("loaf.toml").0] = unit.manifest_digest
+    facets = local_facets(demand, configuration, reader=ManifestReader.for_issued(manifests), issued=Some(resolver))?
+    return Ok(IssuedSourceGraph(facets=facets, sources=sources))
+
+
+def source_for(
+    selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
+) -> Result[Path, str]:
+    """Choose from the enrolled issuer's compatible source versions before ordinary feature activation."""
+    requirement = match edge.version_requirement:
+        Some(stated) => stated
+        None => return Err(f"{parent.project}: registry dependency `{edge.alias}` has no version requirement")
+    mut selected: Option[IssuedSourceCandidate] = None
+    mut versions: set[str] = set()
+    mode = selection.mode
+    lowest = mode == "lowest" or (mode == "lowest-direct" and parent.project == selection.project)
+    for candidate in selection.candidates:
+        if candidate.loaf != edge.package:
+            continue
+        if not intake_result(version_matches(requirement, candidate.version, edge.alias))?:
+            continue
+        if candidate.version in versions:
+            return Err(f"{edge.package} {candidate.version}: more than one admitted source revision was offered")
+        versions.add(candidate.version)
+        match selected:
+            Some(previous) =>
+                order = compare_version_order(parse_version(candidate.version)?, parse_version(previous.version)?)
+                if (lowest and order < 0) or (not lowest and order > 0):
+                    selected = Some(candidate)
+            None =>
+                selected = Some(candidate)
+    match selected:
+        Some(found) => return Ok(found.root)
+        None => return Err(f"{parent.project}: no admitted source of {edge.package} satisfies {requirement}")

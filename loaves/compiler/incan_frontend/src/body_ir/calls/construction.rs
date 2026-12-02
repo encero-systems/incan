@@ -1,7 +1,11 @@
 //! Callee declarations, call-site type arguments, newtype coercions, nominal construction, and spread-capable
 //! arguments.
 
-use super::*;
+use super::{
+    BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, HashSet, IncanType,
+    SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, defaults, fixed_elements,
+    hir_span, nominal_argument_expressions, parameter_types,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Retain a nonlocal callable's checked signature by the exact selected identity, including imported overloads.

@@ -50,6 +50,8 @@ from installation_page import admitted_identity, restore_selection
 from surfaces import expose_entry_points
 from compiler_record_admission import CompilerRecordPin, convert, installed_records, shipped_pin
 from release_trust import CARRIED_TRUST, admit_release, anchor, record as record_signer, ship, stamped
+from error_text import json_result
+from pub::incan_platform.error_text import io_result
 
 # The file extensions of the native libraries an archive keeps in a Loaf's profile directory.
 const NATIVE_LIBRARY_SUFFIXES: FrozenList[str] = [".rlib", ".dylib", ".so", ".a", ".lib"]
@@ -390,11 +392,11 @@ def stage_registry(toolchain: Toolchain, stage: Path) -> Result[set[str], str]:
     # externs are keyed by registry entry, so an entry that stays behind takes its extern along.
     document = read_json(source)?
     mut externs: Dict[str, JsonValue] = {}
-    table = document.require("externs").map_err((error) => error.message())?
+    table = json_result(document.require("externs"))?
     for name in table.keys():
         if name.startswith("sha256:") and name not in shipped:
             continue
-        value = table.require(name).map_err((error) => error.message())?
+        value = json_result(table.require(name))?
         artifact = required_text(value, "path")?
         path = Path(located(source.parent(), artifact))
         relative = stage_artifact(path, stage)?
@@ -595,7 +597,7 @@ def stage_native(source: Path, destination: Path, stage: Path, prefix: str) -> R
     document = read_json(source)?
     anchors = native_anchors()?
     # 1. The prefix names the archive root from this closure's destination directory.
-    listed = document.require("externs").map_err((error) => error.message())?
+    listed = json_result(document.require("externs"))?
     externs = stage_extern_pairs(source, listed, stage, prefix, anchors)?
     # 2. The directories the closure searches are staged and named the same way, and missing ones are dropped.
     mut directories: list[str] = []
@@ -783,7 +785,7 @@ def replaced(document: JsonValue, key: str, value: JsonValue) -> Result[JsonValu
     """Replace one field while preserving all unrelated closure metadata."""
     mut fields: Dict[str, JsonValue] = {}
     for name in document.keys():
-        fields[name] = document.require(name).map_err((error) => error.message())?
+        fields[name] = json_result(document.require(name))?
     fields[key] = value
     return Ok(JsonValue.object(fields))
 
@@ -793,7 +795,7 @@ def without_fields(document: JsonValue, omitted: list[str]) -> Result[JsonValue,
     mut fields: Dict[str, JsonValue] = {}
     for name in document.keys():
         if name not in omitted:
-            fields[name] = document.require(name).map_err((error) => error.message())?
+            fields[name] = json_result(document.require(name))?
     return Ok(JsonValue.object(fields))
 
 
@@ -906,7 +908,7 @@ def install_staged(
     symlink(install_runtime_link(sysroot), sysroot_link.0).map_err(
         (error) => f"cannot link Rust sysroot {sysroot.root()} at {sysroot_link.0}: {error}",
     )?
-    if sysroot_link.resolve().map_err((error) => error.message())?.0 != sysroot.root():
+    if io_result(sysroot_link.resolve())?.0 != sysroot.root():
         return Err(f"{sysroot_link.0}: staged loader alias differs from the verified Rust runtime")
     plan_selection_driver = probe_driver_capability(toolchain.driver, toolchain.sysroot)?
     # A sealed set the archive ships is verified in place; only an archive without one has its records converted.
@@ -964,9 +966,7 @@ def validate_paths(document: JsonValue) -> Result[None, str]:
     for path in manifest_paths(document)?:
         if path == "":
             return Err(f"toolchain manifest path is not portable: {path}")
-        match admit_archive_member(path):
-            Ok(_) => pass
-            Err(_) => return Err(f"toolchain manifest path is not portable: {path}")
+        admit_archive_member(path).map_err((reason) => f"toolchain manifest path is not portable: {reason}")?
     if required_text(document, "sysroot")? != "sysroot":
         return Err("packed toolchain sysroot must name its local `sysroot` link")
     return Ok(None)

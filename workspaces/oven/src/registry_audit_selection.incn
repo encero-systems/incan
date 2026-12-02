@@ -5,6 +5,7 @@ from lock_format import OvenLock
 from registry_advisory import VerifiedAdvisory, active_advisories
 from registry_audit_wire import VerifiedAudit
 from registry_checkpoint import Checkpoint
+from files import json_text
 
 pub const NO_REGISTRY_ORIGIN: str = "no registry origin: not covered"
 const UNCOVERED_ORIGINS: FrozenList[str] = ["template", "mix", "asset"]
@@ -105,7 +106,7 @@ pub def audit_json(report: LockedRegistryAudit) -> Result[str, str]:
         "advisories": JsonValue.array([advisory_json(item) for item in report.advisories]),
         "checkpoints": JsonValue.object(checkpoints),
     }
-    return JsonValue.object(fields).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(fields))
 
 
 def coverage_json(row: AuditCoverage) -> JsonValue:

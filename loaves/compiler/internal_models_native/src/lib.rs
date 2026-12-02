@@ -40,6 +40,7 @@ pub mod overload_members;
 pub mod plan_wire_rows;
 mod published_defaults;
 pub mod read_receipts;
+pub mod record_lengths;
 pub mod record_scope;
 pub mod record_service;
 pub mod runtime_requirement_rows;

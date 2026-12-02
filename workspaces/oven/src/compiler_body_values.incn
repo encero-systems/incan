@@ -37,6 +37,7 @@ from compiler_graph_records import (
     reusable_namespace_records,
     reusable_owner_records,
 )
+from pub::incan_platform.error_text import store_result
 
 
 pub model SelectedBodyValues:
@@ -130,7 +131,7 @@ pub def select_namespace_inventory_except(
         if certificate == "compiled-check":
             continue
         if certificate not in orders:
-            page = get(selected, "incan.compiler.namespace-order\t" + certificate).map_err((error) => error.message())?
+            page = store_result(get(selected, "incan.compiler.namespace-order\t" + certificate))?
             match page:
                 None => continue
                 Some(value) =>
@@ -181,6 +182,7 @@ pub model CoveredBodyOwners:
     pub symbols: Dict[str, str] = {}
 
     pub def include(mut self, module: str, owner: str, symbol: str) -> Result[None, str]:
+        """Record `owner` under `module` and `symbol`; refuses a symbol or owner that another plan module claims."""
         if symbol in self.symbols and self.symbols[symbol] != owner:
             return Err("overlapping plan modules disagree on the owner of a native symbol")
         self.symbols[symbol] = owner

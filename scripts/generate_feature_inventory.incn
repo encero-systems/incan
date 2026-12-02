@@ -5,7 +5,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
-from check_support import read, repository_root
+from check_support import json_result, read, repository_root, write
 
 const SOURCE: str = "loaves/stdlib/primitives/src/features.incn"
 const OUTPUT: str = "workspaces/docs-site/docs/language/reference/feature_inventory.md"
@@ -44,7 +44,7 @@ def main() -> Result[None, str]:
     output = root.joinpath(OUTPUT)
     text = render(features)
     if not output.is_file() or read(output)? != text:
-        output.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+        write(output, text)?
     println(f"feature inventory: {len(features)} checked entries")
     return Ok(None)
 
@@ -68,7 +68,7 @@ def checked_features(graph: str) -> Result[list[Feature], str]:
     for line in graph.split("\n"):
         if line.strip() == "":
             continue
-        record = JsonValue.parse(line).map_err((error) => error.message())?
+        record = json_result(JsonValue.parse(line))?
         if text(record, "record")? != "registry":
             continue
         if text(record, "registry_identity")? != "features::features":

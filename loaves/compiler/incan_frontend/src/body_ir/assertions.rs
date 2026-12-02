@@ -5,8 +5,11 @@ use incan_lang::lang::testing::{self, TestingAssertHelperId};
 use incan_semantics_core::SymbolOrigin;
 
 use super::match_::PatternReadScope;
-use super::refusals::*;
-use super::*;
+use super::refusals::match_pattern_is_supported;
+use super::{
+    AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, HashMap, HirSourceSpan, IncanType,
+    SemanticSourceTargetKind, ast, bir, hir_span,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Lower any of RFC 018's three `assert` forms into one [`bir::StatementKind::Assert`], recording a

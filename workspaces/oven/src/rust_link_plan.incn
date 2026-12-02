@@ -1,0 +1,166 @@
+"""Prepare the publisher's ordinary native compiler argv without starting a child."""
+
+from std.fs import Path
+from observation import file_digest
+from rust_fact_out import PreparedOut, publisher_tree_digest
+from rust_link_out import declared_out_reads, generated_link_path
+from rust_link_owner import VerifiedLinkOwner
+from rust_link_records import LinkArgument, LinkInput, LinkObject, LinkRecord, used_sources
+from unit_freshness import fingerprint
+from pub::incan_platform.error_text import io_result
+
+
+pub model LinkInvocation:
+    """One native child request within the authenticated publisher compute and read boundary."""
+
+    pub program: Path
+    pub owner: str
+    pub cwd: Path
+    pub arguments: list[str]
+    pub derived_object: Path
+    pub generated_root: Path
+    pub generated_reads: set[str]
+    pub input_digests: Dict[str, str]
+    pub owner_digests: Dict[str, str]
+    pub dependency_file: Path
+    pub recipe: str
+
+
+pub def prepare_link_invocation(
+    link: LinkRecord, object: LinkObject, selected: VerifiedLinkOwner, source_root: Path, prepared_out: PreparedOut,
+    objects: Path,
+) -> Result[LinkInvocation, str]:
+    """Resolve selected data and ordered argv after all source names and compiler owner bytes are admitted."""
+    if selected.identity != link.executable.owner:
+        return Err(f"{link.name}: compiler owner differs from the selected link record")
+    if len(link.environment) != 0:
+        return Err(f"{link.name}: compiler environment needs its governed producer selection")
+    names = set([source.name for source in link.sources])
+    reached = used_sources(object.name, object.arguments, object.reads, names)?
+    mut inputs: Dict[str, Path] = {}
+    mut digests: Dict[str, str] = {}
+    for source in link.sources:
+        if source.name not in reached:
+            continue
+        mut physical = source_root
+        if source.kind == "out":
+            physical = generated_link_path(prepared_out, source)?
+        else:
+            physical = package_link_path(source_root, source)?
+        inputs[source.name] = physical
+        if len(source.members) == 0:
+            digests[physical.0] = source.digest
+        else:
+            for member in source.members:
+                digests[physical.joinpath(member.path).0] = member.digest
+    product = objects.joinpath(object.name)
+    if product.exists() or product.is_symlink():
+        return Err(f"{product.0}: the declared object already exists")
+    arguments = framed_arguments(object.arguments, selected, inputs, product)?
+    for argument in arguments:
+        if argument in ["-M", "-MM", "-MD", "-MMD", "-MG", "-MP"] or argument.startswith("-MF"):
+            return Err(f"{object.name}: the publisher owns the native dependency receipt path")
+    depends = objects.joinpath(object.name + ".d")
+    if depends.exists() or depends.is_symlink():
+        return Err(f"{depends.0}: the native dependency receipt already exists")
+    return Ok(
+        LinkInvocation(
+            program=selected.executable, owner=selected.identity, cwd=source_root,
+            arguments=arguments + ["-MD", "-MF", depends.0], derived_object=product,
+            generated_root=prepared_out.root, generated_reads=declared_out_reads(link, object)?,
+            input_digests=digests, owner_digests=selected.reads, dependency_file=depends,
+            recipe=compile_recipe(link, object, reached)?,
+        ),
+    )
+
+
+def compile_recipe(link: LinkRecord, object: LinkObject, reached: set[str]) -> Result[str, str]:
+    """Keep the complete typed argv and actually selected inputs, spelled without machine paths."""
+    mut parts = [
+        "incan.oven.publisher-c-invocation/1", link.executable.owner, link.executable.path, link.executable.digest,
+        link.target, object.name, object.language, "env", "LC_ALL", "C",
+    ]
+    for argument in object.arguments:
+        match argument:
+            LinkArgument.Literal(value) => parts.extend(["argv", "literal", value])
+            LinkArgument.Owner(path) => parts.extend(["argv", "owner", path])
+            LinkArgument.Input(name) => parts.extend(["argv", "input", name])
+            LinkArgument.Output(name) => parts.extend(["argv", "output", name])
+    parts.extend(["argv", "literal", "-MD", "argv", "literal", "-MF", "argv", "output", object.name + ".d"])
+    for source in link.sources:
+        if source.name in reached:
+            parts.extend(["input", source.name, source.kind, source.path, source.digest])
+            for leaf in source.members:
+                parts.extend(["member", leaf.path, leaf.digest])
+    for item in object.reads:
+        parts.extend(["read", item])
+    return fingerprint(parts)
+
+def framed_arguments(
+    declared: list[LinkArgument], selected: VerifiedLinkOwner, inputs: Dict[str, Path], output: Path,
+) -> Result[list[str], str]:
+    """Preserve the publisher's ordered vector and substitute only admitted input, owner and output paths."""
+    mut arguments: list[str] = []
+    for argument in declared:
+        match argument:
+            LinkArgument.Literal(value) => arguments.append(value)
+            LinkArgument.Owner(relative) =>
+                if relative not in selected.paths:
+                    return Err(f"{relative}: compiler argument has no verified owner input")
+                arguments.append(selected.paths[relative].0)
+            LinkArgument.Input(name) =>
+                if name not in inputs:
+                    return Err(f"{name}: compiler argument has no admitted selected input")
+                arguments.append(inputs[name].0)
+            LinkArgument.Output(_) => arguments.append(output.0)
+    return Ok(arguments)
+
+
+def package_link_path(root: Path, source: LinkInput) -> Result[Path, str]:
+    """Verify the immutable package archive's selected file or declared C-read tree member digest."""
+    mut path = root
+    if source.path != ".":
+        path = root.joinpath(source.path)
+    if source.kind == "file":
+        verify_package_file(path, source.digest)?
+        return Ok(path)
+    if source.kind != "tree" or not path.is_dir() or path.is_symlink():
+        return Err(f"{source.name}: native source does not name a physical package tree")
+    physical = io_result(path.resolve())?
+    if physical.0 != path.0 or publisher_tree_digest(source.members)? != source.digest:
+        return Err(f"{source.name}: declared package source tree differs from its recorded digest or location")
+    for member in source.members:
+        verify_package_file(path.joinpath(member.path), member.digest)?
+    return Ok(path)
+
+
+def verify_package_file(path: Path, expected: str) -> Result[None, str]:
+    """Require a package member at its own physical path, with the digest the link record names."""
+    physical = path.resolve().map_err((error) => f"{path.0}: {error.message()}")?
+    if physical.0 != path.0 or not path.is_file():
+        return Err(f"{path.0}: expected a regular package member at its contained physical path")
+    if "sha256:" + file_digest(path)? != expected:
+        return Err(f"{path.0}: selected native source bytes differ from the link record")
+    return Ok(None)
+
+pub def verify_link_reads(invocation: LinkInvocation, observed: list[str]) -> Result[None, str]:
+    """Require a complete compiler dependency receipt within the selected package, generated and owner inventories."""
+    if len(observed) == 0:
+        return Err("the native compiler did not produce a dependency read receipt")
+    prefix = invocation.generated_root.0 + "/"
+    mut seen: set[str] = set()
+    for name in observed:
+        mut path = Path(name)
+        if not name.startswith("/"):
+            path = invocation.cwd.joinpath(name)
+        physical = path.resolve().map_err((error) => f"{path.0}: {error.message()}")?
+        if physical.0 in seen:
+            continue
+        seen.add(physical.0)
+        if physical.0.startswith(prefix) and physical.0[len(prefix):] not in invocation.generated_reads:
+            return Err(f"{path.0}: compiler read an undeclared generated input from OUT_DIR")
+        expected = invocation.input_digests.get(physical.0, invocation.owner_digests.get(physical.0, ""))
+        if expected == "":
+            return Err(f"{path.0}: compiler read outside the declared source and owner closure")
+        verify_package_file(physical, expected)?
+    return Ok(None)

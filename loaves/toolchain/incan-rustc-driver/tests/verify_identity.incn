@@ -4,10 +4,16 @@ from rust::std::env::consts import OS
 from rust::std::fs import File
 from rust::std::process import Child, Command, Stdio, exit
 from rust::std::string import String as RustString
-from std.encoding.hex import unhexlify
+from std.encoding.hex import EncodingError, unhexlify
 from std.environ import args
-from std.fs import Path
-from std.json import JsonValue
+from std.fs import IoError, Path
+from std.json import JsonError, JsonValue
+
+# Where each operand sits on the command line `DRIVER SYSROOT UNIT NEW_SCRATCH_DIRECTORY`.
+const DRIVER_ARGUMENT: int = 0
+const SYSROOT_ARGUMENT: int = 1
+const UNIT_ARGUMENT: int = 2
+const SCRATCH_ARGUMENT: int = 3
 
 
 pub model Settings:
@@ -59,10 +65,10 @@ pub def parse(arguments: list[str]) -> Result[Settings, str]:
         return Err("expected DRIVER SYSROOT UNIT NEW_SCRATCH_DIRECTORY")
     return Ok(
         Settings(
-            driver=Path(arguments[0]),
-            sysroot=Path(arguments[1]),
-            unit=Path(arguments[2]),
-            scratch=Path(arguments[3]),
+            driver=Path(arguments[DRIVER_ARGUMENT]),
+            sysroot=Path(arguments[SYSROOT_ARGUMENT]),
+            unit=Path(arguments[UNIT_ARGUMENT]),
+            scratch=Path(arguments[SCRATCH_ARGUMENT]),
         ),
     )
 
@@ -82,7 +88,7 @@ pub def verify(settings: Settings) -> Result[None, str]:
     compile(context, "cold")?
     require_cached(context, "cold", false)?
     expected = context.scratch.joinpath("expected.proof")
-    _ = context.proof.copy(expected, true, true).map_err((error) => error.message())?
+    _ = io_result(context.proof.copy(expected, true, true))?
     compile(context, "warm")?
     require_cached(context, "warm", true)?
     require_same(context.proof, expected)?
@@ -106,32 +112,32 @@ pub def verify(settings: Settings) -> Result[None, str]:
         require_same(context.proof, expected)?
 
     # 2. Invalid storage never becomes authority, and simultaneous misses converge on one complete proof.
-    context.proof.write_text("incomplete", "utf-8", "strict", None).map_err((error) => error.message())?
+    write(context.proof, "incomplete")?
     compile(context, "malformed")?
     require_cached(context, "malformed", false)?
     require_same(context.proof, expected)?
     saved = context.scratch.joinpath("saved.proof")
-    _ = context.proof.move(saved).map_err((error) => error.message())?
-    context.proof.mkdir(false, false).map_err((error) => error.message())?
+    _ = io_result(context.proof.move(saved))?
+    io_result(context.proof.mkdir(false, false))?
     compile(context, "unreadable")?
     require_cached(context, "unreadable", false)?
     if not context.proof.is_dir():
         return Err("an unreadable proof directory was replaced")
-    context.proof.remove_tree().map_err((error) => error.message())?
-    context.proof.symlink_to(saved).map_err((error) => error.message())?
+    io_result(context.proof.remove_tree())?
+    io_result(context.proof.symlink_to(saved))?
     compile(context, "symlink")?
     require_cached(context, "symlink", false)?
     if context.proof.is_symlink():
         return Err("the proof remained a symlink")
     require_same(context.proof, expected)?
     before_unwritable = context.scratch.joinpath("before_unwritable.proof")
-    _ = context.proof.move(before_unwritable).map_err((error) => error.message())?
-    context.home.chmod(true).map_err((error) => error.message())?
+    _ = io_result(context.proof.move(before_unwritable))?
+    io_result(context.home.chmod(true))?
     compile(context, "unwritable")?
     require_cached(context, "unwritable", false)?
     if context.proof.exists():
         return Err("an unwritable home unexpectedly stored its proof")
-    context.home.chmod(false).map_err((error) => error.message())?
+    io_result(context.home.chmod(false))?
     concurrent(context)?
     require_same(context.proof, expected)?
     compile(context, "after_concurrent")?
@@ -151,10 +157,7 @@ pub def verify(settings: Settings) -> Result[None, str]:
     verify_loaded_library(context, expected)?
 
     # 4. A copied driver remains usable when the installation manifest is absent, without reusing its proof.
-    _ = context.home
-        .joinpath("toolchain.json")
-        .move(context.home.joinpath("toolchain.json.saved"))
-        .map_err((error) => error.message())?
+    _ = io_result(context.home.joinpath("toolchain.json").move(context.home.joinpath("toolchain.json.saved")))?
     compile(context, "uninstalled")?
     require_cached(context, "uninstalled", false)?
     println(
@@ -218,12 +221,12 @@ def prepare(settings: Settings) -> Result[Context, str]:
     if settings.scratch.exists():
         return Err(f"scratch directory already exists: {settings.scratch.0}")
     home = settings.scratch.joinpath("toolchain")
-    home.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
-    settings.scratch.joinpath("logs").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(home.joinpath("bin"))?
+    make_directory(settings.scratch.joinpath("logs"))?
     driver = home.joinpath("bin/incan-rustc-driver")
-    _ = settings.driver.copy(driver, true, true).map_err((error) => error.message())?
-    home.joinpath("sysroot").symlink_to(settings.sysroot).map_err((error) => error.message())?
-    home.joinpath("toolchain.json").write_text("{}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    _ = io_result(settings.driver.copy(driver, true, true))?
+    io_result(home.joinpath("sysroot").symlink_to(settings.sysroot))?
+    write(home.joinpath("toolchain.json"), "{}\n")?
     return Ok(
         Context(
             driver=driver,
@@ -240,7 +243,7 @@ def compile(context: Context, name: str) -> Result[None, str]:
     """Compile one probe and require exactly one identity decision in its trace."""
     output = context.scratch.joinpath(name)
     trace = context.scratch.joinpath(f"logs/{name}")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(trace)?
     result = run(
         context.driver,
         ["--unit", context.unit.0, "identity_probe", output.0, context.sysroot.0],
@@ -279,7 +282,7 @@ def concurrent(context: Context) -> Result[None, str]:
 def start_compile(context: Context, name: str) -> Result[Child, str]:
     """Start one direct compile with file-backed streams so simultaneous misses cannot interleave evidence."""
     trace = context.scratch.joinpath(f"logs/{name}")
-    trace.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(trace)?
     stdout = File.create(context.scratch.joinpath(f"{name}.stdout").0).map_err((error) => str(error))?
     stderr = File.create(context.scratch.joinpath(f"{name}.stderr").0).map_err((error) => str(error))?
     mut command = Command.new(context.driver.0)
@@ -328,8 +331,8 @@ def refused(
 def verify_other_sysroot(context: Context) -> Result[None, str]:
     """Require a compiler unlike the pinned sysroot compiler to refuse before output publication."""
     directory = context.scratch.joinpath("other-compiler/bin")
-    directory.mkdir(true, true).map_err((error) => error.message())?
-    directory.joinpath("rustc").symlink_to(Path("/usr/bin/clang")).map_err((error) => error.message())?
+    make_directory(directory)?
+    io_result(directory.joinpath("rustc").symlink_to(Path("/usr/bin/clang")))?
     return refused(
         context,
         "other_sysroot",
@@ -349,13 +352,13 @@ def verify_other_sysroot(context: Context) -> Result[None, str]:
 def verify_loaded_library(context: Context, expected: Path) -> Result[None, str]:
     """Require identical compiler-library bytes loaded from a different path to refuse."""
     proof = read_json(expected)?
-    encoded = proof.require("path").and_then((value) => value.expect_str()).map_err((error) => error.message())?
-    decoded = unhexlify(encoded).map_err((error) => error.message())?
+    encoded = json_text(proof, "path")?
+    decoded = encoding_result(unhexlify(encoded))?
     library_text = RustString.from_utf8(decoded).map_err((error) => error.to_string())?
     library = Path(library_text)
     other = context.scratch.joinpath("other-library")
-    other.mkdir(true, true).map_err((error) => error.message())?
-    _ = library.copy(other.joinpath(library.name()), true, true).map_err((error) => error.message())?
+    make_directory(other)?
+    _ = io_result(library.copy(other.joinpath(library.name()), true, true))?
     mut loader = ""
     if OS == "macos":
         loader = "DYLD_LIBRARY_PATH"
@@ -378,10 +381,8 @@ def write_invalid_proof(expected: Path, proof: Path, key: str) -> Result[None, s
     mut value = read_json(expected)?
     if value.get(key) is None:
         return Err(f"identity proof has no `{key}` field")
-    value.set(key, JsonValue.string("invalid")).map_err((error) => error.message())?
-    return proof
-        .write_text(value.to_json().map_err((error) => error.message())?, "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    json_result(value.set(key, JsonValue.string("invalid")))?
+    return write(proof, json_result(value.to_json())?)
 
 
 def begin_count(trace: Path) -> Result[int, str]:
@@ -402,15 +403,15 @@ def cached_values(trace: Path) -> Result[list[bool], str]:
     for record in trace_records(trace)?:
         if json_text(record, "kind")? != "event":
             continue
-        fields = record.require("fields").map_err((error) => error.message())?
+        fields = json_result(record.require("fields"))?
         # Structured compiler events can carry counters without a message.
         message = match fields.get("message"):
-            Some(value) => value.expect_str().map_err((error) => error.message())?
+            Some(value) => json_result(value.expect_str())?
             None => continue
 
         if message == "loaded compiler library proof":
             values.append(
-                fields.require("cached").and_then((value) => value.expect_bool()).map_err((error) => error.message())?,
+                json_result(fields.require("cached").and_then((value) => value.expect_bool()))?,
             )
     return Ok(values)
 
@@ -418,12 +419,12 @@ def cached_values(trace: Path) -> Result[list[bool], str]:
 def trace_records(directory: Path) -> Result[list[JsonValue], str]:
     """Decode every non-empty JSONL trace record in deterministic file order."""
     mut records: list[JsonValue] = []
-    paths = sorted([path.0 for path in directory.rglob("*.jsonl").map_err((error) => error.message())?])
+    paths = sorted([path.0 for path in io_result(directory.rglob("*.jsonl"))?])
     for path_text in paths:
-        source = Path(path_text).read_text("utf-8", "strict").map_err((error) => error.message())?
+        source = read(Path(path_text))?
         for line in source.split("\n"):
             if line != "":
-                records.append(JsonValue.parse(line).map_err((error) => error.message())?)
+                records.append(json_result(JsonValue.parse(line))?)
     return Ok(records)
 
 
@@ -446,8 +447,8 @@ def run(
     output = process.output().map_err((error) => f"cannot run {command.0}: {error}")?
     stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
-    directory.joinpath(f"{name}.stdout").write_text(stdout, "utf-8", "strict", None).map_err((error) => error.message())?
-    directory.joinpath(f"{name}.stderr").write_text(stderr, "utf-8", "strict", None).map_err((error) => error.message())?
+    write(directory.joinpath(f"{name}.stdout"), stdout)?
+    write(directory.joinpath(f"{name}.stderr"), stderr)?
     code = match output.status.code():
         Some(value) => int(value)
         None => 128
@@ -457,8 +458,8 @@ def run(
 
 def require_same(left: Path, right: Path) -> Result[None, str]:
     """Require byte-identical proof files."""
-    left_bytes = left.read_bytes().map_err((error) => error.message())?
-    right_bytes = right.read_bytes().map_err((error) => error.message())?
+    left_bytes = io_result(left.read_bytes())?
+    right_bytes = io_result(right.read_bytes())?
     if left_bytes != right_bytes:
         return Err(f"proof files differ: {left.0}, {right.0}")
     return Ok(None)
@@ -466,10 +467,47 @@ def require_same(left: Path, right: Path) -> Result[None, str]:
 
 def read_json(path: Path) -> Result[JsonValue, str]:
     """Read one strict UTF-8 JSON document."""
-    source = path.read_text("utf-8", "strict").map_err((error) => error.message())?
-    return JsonValue.parse(source).map_err((error) => error.message())
+    source = read(path)?
+    return json_result(JsonValue.parse(source))
 
 
 def json_text(value: JsonValue, key: str) -> Result[str, str]:
     """Return one required JSON string field."""
-    return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => error.message())
+    return json_result(value.require(key).and_then((entry) => entry.expect_str()))
+
+
+def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+def encoding_result[T](result: Result[T, EncodingError]) -> Result[T, str]:
+    """`result` with a text-encoding failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+
+def read(path: Path) -> Result[str, str]:
+    """Read a strict UTF-8 file; a failure names the operation and the path."""
+    return io_result(path.read_text("utf-8", "strict"))
+
+
+def write(path: Path, text: str) -> Result[None, str]:
+    """Create or replace a strict UTF-8 file; a failure names the operation and the path."""
+    return io_result(path.write_text(text, "utf-8", "strict", None))
+
+
+def make_directory(path: Path) -> Result[None, str]:
+    """Create a directory and its missing parents, keeping one that exists; a failure names the path."""
+    return io_result(path.mkdir(true, true))

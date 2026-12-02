@@ -36,8 +36,7 @@ pub(crate) fn activate(request: RecordMessage, home: &str) -> RecordMessage {
 /// family. Unsupported families fault without entering a checker operation.
 fn evaluate(value: incan_worker_host_native::Evaluate, home: &str) -> Result<RecordMessage, String> {
     let snapshot = value.snapshot.clone();
-    let activation =
-        incan_worker_host_native::resolve_checking_activation(home, &value).map_err(|error| error.to_string())?;
+    let activation = incan_worker_host_native::resolve_checking_activation(home, &value)?;
     let output = &activation.ready.output;
     let produced = match output.family.as_str() {
         "declaration" => evaluate_closed_declaration(&activation, snapshot, home),
@@ -58,7 +57,7 @@ fn evaluate_closed_declaration(
     snapshot: String,
     home: &str,
 ) -> Result<RecordMessage, String> {
-    let inputs = incan_worker_host_native::read_local_activation(activation).map_err(|error| error.to_string())?;
+    let inputs = incan_worker_host_native::read_local_activation(activation)?;
     let Some(rows) =
         incan_frontend::checker_records::produce_closed_declaration(&inputs.source, &inputs.owner, inputs.declaration)
             .map_err(|error| format!("closed declaration producer refused: {error:?}"))?
@@ -71,8 +70,7 @@ fn evaluate_closed_declaration(
         internal_models::encode_record(&record).map_err(|error| format!("declaration encoding refused: {error:?}"))?;
     let semantic = format!("sha256:{}", digest(&encoded));
     let produced =
-        incan_worker_host_native::stage_checking_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)
-            .map_err(|error| error.to_string())?;
+        incan_worker_host_native::stage_checking_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)?;
     Ok(RecordMessage::Produced(produced))
 }
 
@@ -86,7 +84,7 @@ fn evaluate_local(
     snapshot: String,
     home: &str,
 ) -> Result<RecordMessage, String> {
-    let inputs = incan_worker_host_native::read_local_activation(activation).map_err(|error| error.to_string())?;
+    let inputs = incan_worker_host_native::read_local_activation(activation)?;
     let environment = environment_values(
         inputs.environment,
         inputs.environment_names,
@@ -104,8 +102,7 @@ fn evaluate_local(
     let encoded =
         internal_models::encode_record(&record).map_err(|error| format!("local record encoding refused: {error:?}"))?;
     let semantic = format!("sha256:{}", digest(&encoded));
-    let produced = incan_worker_host_native::stage_local_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)
-        .map_err(|error| error.to_string())?;
+    let produced = incan_worker_host_native::stage_local_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)?;
     Ok(RecordMessage::Produced(produced))
 }
 
@@ -115,7 +112,7 @@ fn evaluate_final(
     snapshot: String,
     home: &str,
 ) -> Result<RecordMessage, String> {
-    let inputs = incan_worker_host_native::read_final_activation(activation).map_err(|error| error.to_string())?;
+    let inputs = incan_worker_host_native::read_final_activation(activation)?;
     let environment = environment_values(
         inputs.environment,
         inputs.environment_names,
@@ -130,8 +127,7 @@ fn evaluate_final(
         internal_models::encode_record(&record).map_err(|error| format!("final record encoding refused: {error:?}"))?;
     let semantic = format!("sha256:{}", digest(&encoded));
     let produced =
-        incan_worker_host_native::stage_checking_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)
-            .map_err(|error| error.to_string())?;
+        incan_worker_host_native::stage_checking_result(home, &snapshot, &encoded, &inputs.receipt, &semantic)?;
     Ok(RecordMessage::Produced(produced))
 }
 

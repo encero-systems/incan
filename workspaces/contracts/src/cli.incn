@@ -6,6 +6,7 @@ from compare import compare
 from header import Header
 from run import Outcome, invoke, surface, trace_file, trace_lines, traced_setting
 from workers import Invocation, invoke_many
+from files import io_result, make_directory, string_of
 
 # What an expected stdout line writes for the case's own project directory, which differs from run to run.
 pub const PROJECT: str = "<project>"
@@ -32,7 +33,7 @@ pub def compare_cli(incan: str, project: Path, header: Header) -> Result[list[st
         channel = project.joinpath("target").joinpath("trace-invariant").joinpath(str(index))
         index += 1
         if header.trace_invariant:
-            channel.mkdir(true, true).map_err((error) => error.message())?
+            make_directory(channel)?
             environment = header.items("environment") + [f"INCAN_ENGINE_TRACE={channel.0}"]
             traced = Some(invoke(incan, arguments, project, environment, name)?)
         before = trace_lines(trace_file(project))
@@ -98,6 +99,7 @@ pub def located(outcome: Outcome, project: Path) -> Outcome:
     expectations are substrings, and the status stay as they were.
     """
     mut spellings: list[str] = []
+    # A spelling that cannot be formed is not replaced, so a case expecting `<project>` there fails its comparison.
     match project.resolve():
         Ok(resolved) => spellings.append(resolved.0)
         Err(_) => pass
@@ -164,7 +166,7 @@ def trace_invariance(traced: Outcome, plain: Outcome, channel: Path) -> Result[l
     if traced.code != plain.code:
         failures.append(f"tracing changed the exit status: traced {traced.exit_text()}, untraced {plain.exit_text()}")
     mut reasoned = false
-    for path in channel.iterdir().map_err((error) => error.message())?:
+    for path in io_result(channel.iterdir())?:
         categories = file_categories(path)?
         if "reason" in categories:
             reasoned = true
@@ -179,13 +181,13 @@ def trace_invariance(traced: Outcome, plain: Outcome, channel: Path) -> Result[l
 def file_categories(path: Path) -> Result[list[str], str]:
     """The `operation` of every record in one trace file."""
     mut found: list[str] = []
-    text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = io_result(path.read_text("utf-8", "strict"))?
     for line in text.split("\n"):
         if line == "":
             continue
         record = parse(line).map_err((error) => f"{path.0}: {error.message()}")?
         if let Some(value) = record.get("operation"):
-            category = value.expect_str().map_err((error) => error.message())?
+            category = string_of(value)?
             if category not in found:
                 found.append(category)
     return Ok(found)

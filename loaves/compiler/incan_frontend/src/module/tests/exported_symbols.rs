@@ -1,6 +1,11 @@
 //! Exported symbols and exported type-like documentation.
 
-use super::*;
+use super::{
+    BLOCK_DOCSTRING_PUBLIC_TYPE_LIKE, ClassDecl, ConstDecl, Declaration, EnumDecl, ExportedSymbol, ExportedTypeLikeDoc,
+    ExportedTypeLikeKind, Expr, FunctionDecl, ImportDecl, ImportItem, ImportKind, ImportPath, IntLiteral, Literal,
+    ModelDecl, NewtypeDecl, Program, StaticDecl, TraitDecl, Type, VariantDecl, Visibility,
+    assert_docstring_has_marker_lines, exported_symbols, exported_type_like_docs, lexer, make_spanned, parser,
+};
 
 #[test]
 fn test_exported_type_like_docs_reads_body_docstrings_from_parse() -> Result<(), Vec<String>> {
@@ -79,7 +84,7 @@ fn test_exported_symbols_empty_program() {
 }
 
 #[test]
-fn test_exported_symbols_model() {
+fn test_exported_symbols_model() -> Result<(), Box<dyn std::error::Error>> {
     let model = ModelDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -102,12 +107,13 @@ fn test_exported_symbols_model() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Type(name) => assert_eq!(name, "User"),
-        _ => panic!("Expected Type export"),
+        _ => return Err("Expected Type export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_class() {
+fn test_exported_symbols_class() -> Result<(), Box<dyn std::error::Error>> {
     let class = ClassDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -132,12 +138,13 @@ fn test_exported_symbols_class() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Type(name) => assert_eq!(name, "MyClass"),
-        _ => panic!("Expected Type export"),
+        _ => return Err("Expected Type export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_enum_with_variants() {
+fn test_exported_symbols_enum_with_variants() -> Result<(), Box<dyn std::error::Error>> {
     let enum_decl = EnumDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -178,7 +185,7 @@ fn test_exported_symbols_enum_with_variants() {
     // First should be the type
     match &exports[0] {
         ExportedSymbol::Type(name) => assert_eq!(name, "Color"),
-        _ => panic!("Expected Type export"),
+        _ => return Err("Expected Type export".into()),
     }
 
     // Rest are variants
@@ -190,12 +197,13 @@ fn test_exported_symbols_enum_with_variants() {
             assert_eq!(enum_name, "Color");
             assert_eq!(variant_name, "Red");
         }
-        _ => panic!("Expected Variant export"),
+        _ => return Err("Expected Variant export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_newtype() {
+fn test_exported_symbols_newtype() -> Result<(), Box<dyn std::error::Error>> {
     let newtype = NewtypeDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -221,12 +229,13 @@ fn test_exported_symbols_newtype() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Type(name) => assert_eq!(name, "UserId"),
-        _ => panic!("Expected Type export"),
+        _ => return Err("Expected Type export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_trait() {
+fn test_exported_symbols_trait() -> Result<(), Box<dyn std::error::Error>> {
     let trait_decl = TraitDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -248,12 +257,13 @@ fn test_exported_symbols_trait() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Trait(name) => assert_eq!(name, "Printable"),
-        _ => panic!("Expected Trait export"),
+        _ => return Err("Expected Trait export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_function() {
+fn test_exported_symbols_function() -> Result<(), Box<dyn std::error::Error>> {
     let func = FunctionDecl {
         visibility: Visibility::Public,
         decorators: vec![],
@@ -274,8 +284,9 @@ fn test_exported_symbols_function() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Function(name) => assert_eq!(name, "calculate"),
-        _ => panic!("Expected Function export"),
+        _ => return Err("Expected Function export".into()),
     }
+    Ok(())
 }
 
 #[test]
@@ -360,7 +371,7 @@ fn test_exported_symbols_ignores_module_imports() {
 /// A `pub from` import re-exports its items under their local names; the same import without `pub` binds them for
 /// the module alone and exports nothing (RFC 176).
 #[test]
-fn test_exported_symbols_reexports_from_import_items() {
+fn test_exported_symbols_reexports_from_import_items() -> Result<(), Box<dyn std::error::Error>> {
     let program = |visibility: Visibility| Program {
         declarations: vec![make_spanned(Declaration::Import(ImportDecl {
             visibility,
@@ -390,13 +401,14 @@ fn test_exported_symbols_reexports_from_import_items() {
     assert_eq!(exports.len(), 2);
     match &exports[0] {
         ExportedSymbol::Reexported(name) => assert_eq!(name, "route"),
-        _ => panic!("Expected Reexported export"),
+        _ => return Err("Expected Reexported export".into()),
     }
     match &exports[1] {
         ExportedSymbol::Reexported(name) => assert_eq!(name, "METHOD_GET"),
-        _ => panic!("Expected Reexported export"),
+        _ => return Err("Expected Reexported export".into()),
     }
     assert!(exported_symbols(&program(Visibility::Private)).is_empty());
+    Ok(())
 }
 
 #[test]
@@ -411,7 +423,7 @@ fn test_exported_symbols_ignores_docstrings() {
 }
 
 #[test]
-fn test_exported_symbols_const() {
+fn test_exported_symbols_const() -> Result<(), Box<dyn std::error::Error>> {
     let konst = ConstDecl {
         visibility: crate::ast::Visibility::Public,
         name: "X".to_string(),
@@ -427,12 +439,13 @@ fn test_exported_symbols_const() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Const(name) => assert_eq!(name, "X"),
-        _ => panic!("Expected Const export"),
+        _ => return Err("Expected Const export".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbols_static() {
+fn test_exported_symbols_static() -> Result<(), Box<dyn std::error::Error>> {
     let static_decl = StaticDecl {
         visibility: crate::ast::Visibility::Public,
         name: "COUNTER".to_string(),
@@ -448,8 +461,9 @@ fn test_exported_symbols_static() {
     assert_eq!(exports.len(), 1);
     match &exports[0] {
         ExportedSymbol::Static(name) => assert_eq!(name, "COUNTER"),
-        _ => panic!("Expected Static export"),
+        _ => return Err("Expected Static export".into()),
     }
+    Ok(())
 }
 
 #[test]
@@ -508,17 +522,18 @@ fn test_exported_symbols_multiple_declarations() {
 // ========================================
 
 #[test]
-fn test_exported_symbol_type_clone() {
+fn test_exported_symbol_type_clone() -> Result<(), Box<dyn std::error::Error>> {
     let sym = ExportedSymbol::Type("MyType".to_string());
     let cloned = sym.clone();
     match cloned {
         ExportedSymbol::Type(name) => assert_eq!(name, "MyType"),
-        _ => panic!("Clone changed variant"),
+        _ => return Err("Clone changed variant".into()),
     }
+    Ok(())
 }
 
 #[test]
-fn test_exported_symbol_variant_clone() {
+fn test_exported_symbol_variant_clone() -> Result<(), Box<dyn std::error::Error>> {
     let sym = ExportedSymbol::Variant {
         enum_name: "Status".to_string(),
         variant_name: "Active".to_string(),
@@ -532,8 +547,9 @@ fn test_exported_symbol_variant_clone() {
             assert_eq!(enum_name, "Status");
             assert_eq!(variant_name, "Active");
         }
-        _ => panic!("Clone changed variant"),
+        _ => return Err("Clone changed variant".into()),
     }
+    Ok(())
 }
 
 #[test]

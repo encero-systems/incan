@@ -29,6 +29,7 @@ use crate::list_values::list_borrow;
 use crate::options::{
     assign_carrier, carrier_layout, carrier_payload_value, replace_owned_destination, variant_condition,
 };
+use crate::plan_indices::table_position;
 use crate::trait_links::contains;
 
 /// What a combinator does with the selected payload's callback result.
@@ -177,7 +178,7 @@ fn observe(
         callback,
         output,
     } = selection;
-    let payload_type = input.variants[slot as usize].fields[0].clone();
+    let payload_type = input.variants[table_position(slot)].fields[0].clone();
     let selected = builder.new_block(span);
     let join = builder.new_block(span);
     let owners = builder.owned.clone();
@@ -230,9 +231,9 @@ fn transform(
     if result.carrier != Carrier::Result {
         return Err("unsupported Body IR Result combinator output carrier".into());
     }
-    let payload_type = input.variants[slot as usize].fields[0].clone();
+    let payload_type = input.variants[table_position(slot)].fields[0].clone();
     let callback_result = if combinator.effect == Effect::Wrap {
-        result.variants[slot as usize].fields[0].clone()
+        result.variants[table_position(slot)].fields[0].clone()
     } else {
         output_type
     };
@@ -246,13 +247,13 @@ fn transform(
     let owners = builder.owned.clone();
     builder.select(other);
     let kept_slot = 1 - slot;
-    let kept_type = input.variants[kept_slot as usize].fields[0].clone();
+    let kept_type = input.variants[table_position(kept_slot)].fields[0].clone();
     let kept = Place {
         local: source.local,
         projection: Projection::VariantField(kept_slot, 0, kept_type),
         span: span.clone(),
     };
-    let kept_target = result.variants[kept_slot as usize].fields[0].clone();
+    let kept_target = result.variants[table_position(kept_slot)].fields[0].clone();
     let converted = boundary_plan_operand(builder, read_place(kept, true, span), &kept_target, span)?;
     if value_type(builder, &converted)? != kept_target {
         return Err("unsupported Body IR Result combinator changing the untouched side".into());
@@ -387,7 +388,7 @@ fn call_callable_model(
     call: Callback,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let owner = builder.nominals()[index as usize].canonical.clone();
+    let owner = builder.nominals()[table_position(index)].canonical.clone();
     let found: Vec<usize> = module
         .bodies
         .iter()

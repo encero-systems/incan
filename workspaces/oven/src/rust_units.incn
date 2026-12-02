@@ -45,6 +45,7 @@ from rust_freshness import (
     producer_arguments,
 )
 from rust_portable import portable_reusable, record_portable
+from rust_publisher_inputs import observed_publisher_externs, publisher_arguments, publisher_paths
 from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal_rust, view_prior_evidence
 from installed_sources import differing_crates, mismatch
 from source_security import validate_native_sources
@@ -81,6 +82,7 @@ from rust_build import (
 from rust_binaries import compile_binary
 from rust_scheduler import RustUnitSchedule, unit_reservation
 from rust_unit_receipts import read_receipt, receipt_document
+from pub::incan_platform.error_text import io_result
 
 # Installed native support is produced once in release mode and is link-compatible with every consumer profile.
 const INSTALLED_SUPPORT_PROFILE: str = "release"
@@ -173,7 +175,7 @@ def build_prepared_rust(request: RustBuild) -> Result[list[str], str]:
         return Err(f"{len(reports)} of {len(facets)} Rust units did not compile:\n\n{body}")
     # 4. The libraries that were built are recorded, so a later code graph finds them without scanning directories. A
     #    graph whose every unit was installed compiled nothing here, so nothing has created the directory yet.
-    output.mkdir(true, true).map_err((error) => error.message())?
+    io_result(output.mkdir(true, true))?
     publish(output.joinpath("units.json"), json_text(receipt_document(built, false))?)?
     return Ok(binaries)
 
@@ -277,9 +279,7 @@ def start_scheduled_unit(
     publish(inputs, json_text(receipt_document(built, true))?)?
     output = File.create(log.0).map_err((error) => f"{log.0}: {error}")?
     errors = output.try_clone().map_err((error) => str(error))?
-    executable = match scheduler_executable():
-        Some(found) => found
-        None => return Err("the Rust unit scheduler has no Oven executable")
+    executable = scheduler_executable()?
 
     mut command = Command.new(executable)
     command.arg("__rust-unit").arg(facet.key()).arg(inputs.0).arg(result.0).arg(request.project)
@@ -298,14 +298,16 @@ def start_scheduled_unit(
     return Ok(RunningUnit(position=position, child=Rc.new(RefCell.new(child)), result=result, log=log))
 
 
-def scheduler_executable() -> Option[str]:
-    """Select an explicit worker or the active executable after the caller authorizes process delegation."""
+def scheduler_executable() -> Result[str, str]:
+    """
+    Select an explicit worker or the active executable after the caller authorizes process delegation; a running
+    program that cannot be located is refused with the cause.
+    """
     configured = get_or("OVEN_ENGINE_BINARY", "")
     if configured != "":
-        return Some(configured)
-    match current_exe():
-        Err(_) => return None
-        Ok(found) => return Some(str(found.to_string_lossy().into_owned()))
+        return Ok(configured)
+    found = current_exe().map_err((error) => f"the Rust unit scheduler cannot locate the running Oven: {error}")?
+    return Ok(str(found.to_string_lossy().into_owned()))
 
 
 pub def scheduled_unit(request: RustBuild, facet_key: str, inputs: Path, result: Path) -> Result[i32, str]:
@@ -618,9 +620,10 @@ pub def compile_rust_library(
     """
     # 1. An installed native generation is immutable beneath its runtime and standard providers.
     toolchain = selected_toolchain(request)?
-    selected = installed_rust_library(facet, declared, request, built, search, toolchain)?
-    if let Some(unit) = selected:
-        return Ok(unit)
+    if request.publisher is None:
+        selected = installed_rust_library(facet, declared, request, built, search, toolchain)?
+        if let Some(unit) = selected:
+            return Ok(unit)
     # 2. A facet absent from the installed generation retains ordinary local compilation.
     unit = compile_local_rust_library(facet, declared, output, request, built, search, toolchain)?
     return stored_library(unit)
@@ -808,7 +811,7 @@ pub def rust_library_producer_key(
         directory.joinpath("library.d"),
         producer_arguments(arguments) + [f"domain={facet.domain.value()}"],
         environment,
-        extern_artifacts(arguments),
+        publisher_paths(extern_artifacts(arguments), request.publisher),
         toolchain,
         compiler,
     )
@@ -919,9 +922,13 @@ def compile_local_rust_library(
     dependencies = directory.joinpath("library.d")
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     context = artifact_context(facet, declared, request.profile)?
-    arguments = library_compile_arguments(facet, declared, directory, request, built, search)?
-    environment = package_environment(facet.project, declared, declared.crate_name)
-    linked = extern_artifacts(arguments)
+    mut arguments = library_compile_arguments(facet, declared, directory, request, built, search)?
+    mut environment = package_environment(facet.project, declared, declared.crate_name)
+    if let Some(publisher) = request.publisher:
+        arguments = publisher_arguments(arguments, publisher)?
+        environment = publisher.environment
+    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
+    observed = observed_publisher_externs(arguments, request.publisher)
     reached_search = facet_search(facet, built)?
     store = rust_store()?
     name = rust_unit_name("library", declared.crate_name, context)
@@ -934,15 +941,14 @@ def compile_local_rust_library(
                 None => pass
                 Some(artifact) =>
                     trace(f"unit {declared.crate_name} rust: reused identity={identity}")
-                    return Ok(
-                        BuiltUnit(
-                            crate_name=declared.crate_name,
-                            artifact=artifact.0,
-                            directory=directory.0,
-                            reused=true,
-                            search=reached_search,
-                        ),
+                    result = BuiltUnit(
+                        crate_name=declared.crate_name,
+                        artifact=artifact.0,
+                        directory=directory.0,
+                        reused=true,
+                        search=reached_search,
                     )
+                    return Ok(publisher_proof(result, request, observed))
     if let Some(refreshed) = refresh_baked_rust_graph(
         facet,
         declared,
@@ -957,7 +963,7 @@ def compile_local_rust_library(
         reached_search,
         linked,
     )?:
-        return Ok(refreshed)
+        return Ok(publisher_proof(refreshed, request, observed))
     # 3. Compile with rustc's dependency evidence; nothing is baked unless every input held still.
     artifact = compile_rust_producer(facet, declared, directory, arguments, environment, request, toolchain)?
     key = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
@@ -981,15 +987,23 @@ def compile_local_rust_library(
     match library_artifact(directory, declared.crate_name, context, declared.kind)?:
         None => return Err(f"rustc wrote no library for {declared.crate_name} into {directory.0}")
         Some(viewed) =>
-            return Ok(
-                BuiltUnit(
-                    crate_name=declared.crate_name,
-                    artifact=viewed.0,
-                    directory=directory.0,
-                    reused=false,
-                    search=reached_search,
-                ),
+            result = BuiltUnit(
+                crate_name=declared.crate_name,
+                artifact=viewed.0,
+                directory=directory.0,
+                reused=false,
+                search=reached_search,
             )
+            return Ok(publisher_proof(result, request, observed))
+
+
+def publisher_proof(unit: BuiltUnit, request: RustBuild, externs: list[NativeCrate]) -> BuiltUnit:
+    """Keep the aliases from the actual invocation or the exact keyed reuse with its published library."""
+    mut result = unit
+    if let Some(inputs) = request.publisher:
+        result.publisher_externs = externs
+        result.publisher_archives = inputs.archives
+    return result
 
 
 def refresh_baked_rust_graph(
@@ -1099,7 +1113,7 @@ def compile_rust_producer(
     dependencies = directory.joinpath("library.d")
     graph = directory.joinpath(f"{declared.crate_name}.incngraph")
     context = artifact_context(facet, declared, request.profile)?
-    linked = extern_artifacts(arguments)
+    linked = publisher_paths(extern_artifacts(arguments), request.publisher)
     discovered = dependency_arguments(arguments, dependencies) + ["--sysroot", toolchain.sysroot]
     invoke_rustc(request.rustc, discovered, environment, false, declared.crate_name)?
     observations = compilation_observations(Path(facet.project), dependencies, arguments, linked, toolchain)?
@@ -1267,7 +1281,8 @@ pub def native_search(closure: Path, readings: NativeClosureInput = NativeClosur
 pub def closure_search(closure: Path, document: JsonValue) -> Result[list[str], str]:
     """The search directories of the native closure `document` read from `closure`, resolved in the current home."""
     match strings(field(document, "search", []).map_err((_) => f"{closure.0}: missing search")?, ["search"]):
-        Err(_) => return Err(f"{closure.0}: search is not a list of directories")
+        Err(field_path) =>
+            return Err(f"{closure.0}: search is not a list of directories at `{".".join(field_path)}`")
         Ok(directories) =>
             anchors = native_anchors()?
             return Ok([closure_reference(closure.parent(), directory, anchors)? for directory in directories])

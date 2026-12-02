@@ -1,6 +1,11 @@
 //! Source graph builder assignments, compound assignments, loops and statements.
 
-use super::*;
+use super::{
+    Access, AssignmentStmt, BindingKind, Builder, CanonicalSymbolId, CompoundAssignmentStmt, Condition, Event, Expr,
+    FieldAssignmentStmt, ForStmt, IndexAssignmentStmt, Loan, LoanId, LoanKind, LoopEdges, OwnedInitialization,
+    OwnershipMode, Path, Permission, Place, Projection, ResolvedType, Root, SemanticSourceTargetKind, Span, Spanned,
+    Statement, Unavailable, matches, view_error,
+};
 
 impl Builder<'_> {
     /// Bind an explicit local loan to its exact source, or transfer an owned value. Unannotated declarations keep

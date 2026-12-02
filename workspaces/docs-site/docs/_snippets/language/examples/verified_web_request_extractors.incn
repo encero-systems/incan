@@ -6,17 +6,23 @@ from std.serde import json
 
 @derive(json)
 model SearchParams:
+    """Read the required search term from the query string."""
+
     q: str
 
 
 @derive(json)
 model CreateUser:
+    """Read the user name and email from the JSON request body."""
+
     name: str
     email: str
 
 
 @derive(json)
 model User:
+    """Describe a user returned as JSON with a sample identifier."""
+
     id: int
     name: str
     email: str
@@ -24,13 +30,16 @@ model User:
 
 @route("/search", methods=[GET])
 async def search(params: Query[SearchParams]) -> Json[list[User]]:
+    """Return a sample result whose name comes from the search term."""
     return Json([User(id=1, name=params.q, email="search@example.com")])
 
 
 @route("/users", methods=[POST])
 async def create_user(body: Json[CreateUser]) -> Json[User]:
+    """Echo the submitted fields with a sample identifier."""
     return Json(User(id=1, name=body.name, email=body.email))
 
 
 def main() -> None:
+    """Serve both request extractor examples on the local loopback address."""
     App.run(host="127.0.0.1", port=8080)

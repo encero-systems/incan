@@ -1,6 +1,9 @@
 //! Editor-mediated compile-time trust actions backed by Oven's user-configuration command.
 
-use super::*;
+use super::{
+    ADD_TRUST_COMMAND, CodeAction, CodeActionKind, CodeActionOrCommand, Command, Diagnostic, HashMap,
+    IncanLanguageServer, MessageActionItem, MessageType, NumberOrString, Result, json,
+};
 
 use std::os::unix::process::CommandExt;
 
@@ -144,7 +147,7 @@ fn run_trust_add(entry: &TrustEntry) -> std::result::Result<String, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{TrustEntry, json, trust_entries_from_stop, trust_entry_from_arguments};
 
     /// Stable stops yield deduplicated exact entries and ignore unrelated prose.
     #[test]

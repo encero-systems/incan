@@ -11,6 +11,7 @@ use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::lists::parameter_storage_type;
 use crate::options::clone_tuple_operand;
+use crate::plan_indices::table_position;
 use crate::text_plan::clone_text;
 use crate::tuples::is_tuple_type;
 
@@ -58,7 +59,7 @@ fn argument_source(
             let place = scalar_place(builder, &read.place, span)?;
             // A `mut` parameter handed on to another one is reborrowed, so the changes still reach its own caller.
             let exclusive = parameter_storage_type(ty, true);
-            if place.projection == Projection::Whole && builder.locals[place.local as usize].ty == exclusive {
+            if place.projection == Projection::Whole && builder.locals[table_position(place.local)].ty == exclusive {
                 let handed_on = Place {
                     local: place.local,
                     projection: Projection::Deref(ty.clone()),
@@ -91,7 +92,7 @@ fn checked_source(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<Place, String> {
-    if let PlanType::ModelRef(..) = builder.locals[place.local as usize].ty {
+    if let PlanType::ModelRef(..) = builder.locals[table_position(place.local)].ty {
         let site = format!(
             "{} frame local {} at {}:{}",
             builder.name, place.local, span.file, span.line

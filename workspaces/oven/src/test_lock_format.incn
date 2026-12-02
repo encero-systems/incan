@@ -44,6 +44,7 @@ from rust_activation import DependencyDomain
 from rust_registry import resolve_registry
 from scratch import scratch_directory
 from trace_adapter import count_work, finish_counting
+from pub::incan_platform.error_text import io_result
 
 
 def example_lock() -> Result[OvenLock, str]:
@@ -231,7 +232,7 @@ pub def test_a_path_dependency_s_c_interop_contract_is_locked_under_its_package(
     root = scratch.path().joinpath("app")
     dependency = scratch.path().joinpath("bridge")
     for directory in [root, dependency]:
-        directory.mkdir(true, true).map_err((error) => error.message())?
+        io_result(directory.mkdir(true, true))?
     head = "[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[interop.c]\n\n[[interop.c.targets]]\n"
     write(root.joinpath("loaf.toml"), head.replace("{name}", "app") + "target = \"aarch64-apple-darwin\"\n")?
     android = "target = \"aarch64-linux-android\"\nsdk = { capability = \"android\" }\n"
@@ -241,7 +242,7 @@ pub def test_a_path_dependency_s_c_interop_contract_is_locked_under_its_package(
     write(dependency.joinpath("loaf.toml"), head.replace("{name}", "bridge") + android + platform + bundled + placement)?
     write(dependency.joinpath("libruntime.so"), "first\n")?
     projects = [("app", root.0), ("bridge", dependency.0)]
-    resolved = root.resolve().map_err((error) => error.message())?.0
+    resolved = io_result(root.resolve())?.0
     # 1. Each project's contract, the dependency's under its package.
     first = local_interop(resolved, projects, ManifestReader())?
     keys = [(entry.package, entry.target) for entry in first]
@@ -319,7 +320,7 @@ pub def test_a_settled_lock_is_not_resolved_again_until_its_inputs_change() -> R
     make_directory(root.joinpath("src"))?
     write(root.joinpath("loaf.toml"), "[project]\nname = \"app\"\nversion = \"0.1.0\"\n")?
     write(root.joinpath("src/main.incn"), "def main() -> None:\n    println(\"app\")\n")?
-    physical = root.resolve().map_err((error) => error.message())?.0 + "/"
+    physical = io_result(root.resolve())?.0 + "/"
     # 1. The command's no-change reconciliation is retained at once: it is keyed by bytes, not by time.
     _ = lock_project(LockCommand(path=root.0))?
     _ = ensure_project_lock(root, "debug", FeatureRequest(), {}, ManifestReader(), false)?

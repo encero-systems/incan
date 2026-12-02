@@ -1,6 +1,11 @@
 //! Model hashing, nested carrier and retained type validation, frozen values, and derive rules.
 
-use super::*;
+use super::{
+    BTreeSet, Carrier, CollectionTypeId, Constant, DeclarationKind, DeriveId, Function, ListLeaf, Plan, PlanError,
+    PlanType, Scalar, SizedNumeric, SymbolNamespace, SymbolOrigin, callable_object_signature, collections, derives,
+    enum_declaration, identifier, invalid, list_leaf_type, native_payload_type, scalar, scalar_referent,
+    source_signature_type, tuple_element_type,
+};
 
 /// Resolve a checked nominal index without signed conversions or ambient name lookup.
 pub(super) fn model(plan: &Plan, index: i64) -> Option<&crate::plan::ModelDeclaration> {

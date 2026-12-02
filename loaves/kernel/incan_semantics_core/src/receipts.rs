@@ -582,7 +582,10 @@ impl std::fmt::Display for OperationReceipt {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AttributeSensitivity, AuthorityDecision, AuthorityMode, CanonicalSymbolId, OPERATION_RECEIPT_SCHEMA_VERSION,
+        OperationReceipt, ReceiptAttribute, ReceiptContractViolation, ReceiptStatus, ReplayClassification,
+    };
     use crate::facts::{AuthorityDenialReason, AuthorityGrantContext, AuthorityProvenance, SemanticSourceTargetKind};
 
     /// Build an authority decision for `host.http.request` requested by `app.billing.charge`.
@@ -923,11 +926,13 @@ mod tests {
             (failed, "failed", "external"),
             (redacted, "redacted", "redacted"),
         ] {
-            let value = serde_json::to_value(&receipt).map_err(|error| error.to_string())?;
+            let value =
+                serde_json::to_value(&receipt).map_err(|error| format!("cannot encode the receipt: {error}"))?;
             assert_eq!(value["schema_version"], OPERATION_RECEIPT_SCHEMA_VERSION);
             assert_eq!(value["status"], expected_status);
             assert_eq!(value["replay"], expected_replay);
-            let decoded: OperationReceipt = serde_json::from_value(value).map_err(|error| error.to_string())?;
+            let decoded: OperationReceipt =
+                serde_json::from_value(value).map_err(|error| format!("cannot decode the receipt: {error}"))?;
             assert_eq!(decoded, receipt);
         }
         Ok(())
@@ -938,7 +943,8 @@ mod tests {
     fn persisted_receipts_refuse_unknown_schemas_and_cleartext_secrets() -> Result<(), String> {
         let receipt =
             allowed_receipt(Vec::new(), ReplayClassification::External).map_err(|violation| violation.to_string())?;
-        let mut unknown_version = serde_json::to_value(&receipt).map_err(|error| error.to_string())?;
+        let mut unknown_version =
+            serde_json::to_value(&receipt).map_err(|error| format!("cannot encode the receipt: {error}"))?;
         unknown_version["schema_version"] = serde_json::json!(OPERATION_RECEIPT_SCHEMA_VERSION + 1);
         let error = serde_json::from_value::<OperationReceipt>(unknown_version)
             .err()
@@ -949,7 +955,8 @@ mod tests {
                 .contains("unsupported operation-receipt schema version")
         );
 
-        let mut cleartext_secret = serde_json::to_value(&receipt).map_err(|error| error.to_string())?;
+        let mut cleartext_secret =
+            serde_json::to_value(&receipt).map_err(|error| format!("cannot encode the receipt: {error}"))?;
         cleartext_secret["attributes"] = serde_json::json!([{
             "key": "http.authorization",
             "value": "Bearer secret",
@@ -987,7 +994,10 @@ mod tests {
         );
         for (status, wire) in statuses {
             assert_eq!(status.as_str(), wire);
-            assert_eq!(serde_json::to_value(status).map_err(|error| error.to_string())?, wire);
+            assert_eq!(
+                serde_json::to_value(status).map_err(|error| format!("cannot encode status {wire}: {error}"))?,
+                wire
+            );
         }
 
         let replays = [
@@ -1006,7 +1016,10 @@ mod tests {
         );
         for (replay, wire) in replays {
             assert_eq!(replay.as_str(), wire);
-            assert_eq!(serde_json::to_value(replay).map_err(|error| error.to_string())?, wire);
+            assert_eq!(
+                serde_json::to_value(replay).map_err(|error| format!("cannot encode replay {wire}: {error}"))?,
+                wire
+            );
         }
         Ok(())
     }

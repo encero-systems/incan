@@ -31,6 +31,7 @@ async def countdown(n: int) -> None:
 
 
 async def main() -> None:
+    """Await individual calls, feed one result into the next call, and run a countdown."""
     println("=== Async/Await Demo ===")
     println("")
     

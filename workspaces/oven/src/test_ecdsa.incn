@@ -2,6 +2,7 @@
 
 from std.encoding.hex import unhexlify
 from ecdsa import Curve, verify
+from error_text import encoding_result
 
 const P256_KEY: str = "04d6beb17beca0595b674f983ac5706e34fac5fd3524802cf94ed184392f9998e5b9b839666bcf981d39d592a5ebe0215340c610e57f7406f645f8abe93d0a5301"
 const P256_DIGEST: str = "faf099613b6c382dd9a9bce14e2f5a704156dc2f37d9192fc7b2d924dc93bcac"
@@ -15,7 +16,7 @@ const P384_S: str = "8fb9eb6c848a9cff2264c3413aab543281e97606a4a239b7690b75a829d
 
 def octets(text: str) -> Result[bytes, str]:
     """Decode one hexadecimal vector."""
-    return unhexlify(text).map_err((error) => error.message())
+    return encoding_result(unhexlify(text))
 
 
 def flipped(text: str) -> Result[bytes, str]:

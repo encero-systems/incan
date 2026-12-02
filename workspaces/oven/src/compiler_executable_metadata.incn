@@ -5,6 +5,7 @@ from rust::incan_semantics_core::executable_representation import decode_owner
 from std.primitives.views import MappedFile, MappedView
 from pub::internal_models.checker_records import decode_owned_namespace_view
 from pub::internal_models.executable_body_wire import (
+    OWNER_HEADER_IDENTITY, OWNER_HEADER_NAME, OWNER_HEADER_SCOPE, OWNER_HEADER_SOURCE, OWNER_HEADER_SYMBOL,
     NamespaceAtom, PreparedWireReader, executable_graph_output_marker, prepare_executable_namespace_reader, prepare_executable_owner_reader,
     read_executable_namespace_scopes, read_executable_owner_header,
 )
@@ -50,8 +51,11 @@ pub def selected_owner_metadata_reader(typed: bool) -> Result[Option[PreparedWir
 pub def typed_owner_metadata(reader: Borrowed[PreparedWireReader], data: bytes) -> Result[ExecutableOwnerMetadata, str]:
     """Admit an exact typed owner and read only the fields needed by graph publication."""
     fields = read_executable_owner_header(reader, executable_view(data)?)?
-    return Ok(ExecutableOwnerMetadata(identity=metadata_text(fields[0])?, source=metadata_text(fields[1])?,
-        name=metadata_text(fields[2])?, symbol=metadata_text(fields[3])?, scope=scope_digest(fields[4])?))
+    return Ok(ExecutableOwnerMetadata(
+        identity=metadata_text(fields[OWNER_HEADER_IDENTITY])?, source=metadata_text(fields[OWNER_HEADER_SOURCE])?,
+        name=metadata_text(fields[OWNER_HEADER_NAME])?, symbol=metadata_text(fields[OWNER_HEADER_SYMBOL])?,
+        scope=scope_digest(fields[OWNER_HEADER_SCOPE])?,
+    ))
 
 
 pub def predecessor_owner_metadata(data: bytes) -> Result[ExecutableOwnerMetadata, str]:
@@ -90,7 +94,7 @@ def metadata_text(cell: NamespaceAtom) -> Result[str, str]:
     """Read a schema-bound text member."""
     if let NamespaceAtom.Text(value) = cell:
         return Ok(value)
-    return Err("invalid executable metadata text field")
+    return Err(f"invalid executable metadata text field {cell:?}")
 
 
 def scope_digest(cell: NamespaceAtom) -> Result[Option[str], str]:
@@ -103,4 +107,4 @@ def scope_digest(cell: NamespaceAtom) -> Result[Option[str], str]:
                 if complete_scope_digest(digest):
                     return Ok(Some(digest))
         _ => pass
-    return Err("invalid executable scope digest")
+    return Err(f"invalid executable scope digest {cell:?}")

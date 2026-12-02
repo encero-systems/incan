@@ -25,6 +25,8 @@ from registry_trust import (
     verify_statement,
 )
 from semver_req import parse_version
+from error_text import encoding_result, json_result
+from files import json_text, parse_json
 
 const AUDIT_SCHEMA: str = "loaves.pub/audit/1"
 const INITIAL_HEAD: str = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -64,13 +66,13 @@ pub def verify_audit_document(
     3. Verify the final checkpoint, freshness and ancestry before releasing any audit facts.
     """
     # 1. The response names the authority selected by configuration and commits to its complete event array.
-    document = parse(text).map_err((error) => error.message())?
+    document = parse_json(text)?
     require_fields(document, ["schema", "registry", "checkpoint", "events"], "audit document")?
     if required_text(document, "schema")? != AUDIT_SCHEMA:
         return Err("unsupported registry audit schema")
     if required_text(document, "registry")? != root.registry:
         return Err("the audit document does not match the pinned registry")
-    header = document.require("checkpoint").map_err((error) => error.message())?
+    header = json_result(document.require("checkpoint"))?
     require_fields(header, ["head", "length", "timestamp", "key", "signature"], "checkpoint")?
     checkpoint = Checkpoint(
         head=required_text(header, "head")?,
@@ -178,43 +180,44 @@ def project_event(mut log: BorrowedMut[AuditLog], statement: VerifiedStatement, 
 
 def advisory_event(statement: VerifiedStatement, text: str) -> Result[VerifiedAdvisory, str]:
     """Read the exact tuple and action from an authenticated advisory payload."""
-    values = line_fields(text, ["id=", "package=", "version=", "action=", "reason="])?
-    validate_loaf_identity(values[1])?
-    _ = parse_version(values[2])?
-    action = match values[3]:
+    values = line_fields(text, ["id", "package", "version", "action", "reason"])?
+    validate_loaf_identity(values["package"])?
+    _ = parse_version(values["version"])?
+    action = match values["action"]:
         "publish" => AdvisoryAction.Publish
         "withdraw" => AdvisoryAction.Withdraw
         _ => return Err("unsupported registry advisory action")
     return Ok(VerifiedAdvisory(
-        registry=statement.registry, identifier=values[0], package=values[1], version=values[2],
-        action=action, reason=values[4], sequence=statement.sequence,
+        registry=statement.registry, identifier=values["id"], package=values["package"], version=values["version"],
+        action=action, reason=values["reason"], sequence=statement.sequence,
     ))
 
 
 def revocation_event(statement: VerifiedStatement, text: str) -> Result[VerifiedRevocation, str]:
     """Read the publisher or artifact identity from an authenticated revocation payload."""
-    values = line_fields(text, ["kind=", "target=", "reason="])?
-    kind = match values[0]:
+    values = line_fields(text, ["kind", "target", "reason"])?
+    kind = match values["kind"]:
         "publisher" => RevocationKind.Publisher
         "artifact" => RevocationKind.Artifact
         _ => return Err("unsupported delegated registry revocation kind")
     return Ok(VerifiedRevocation(
-        registry=statement.registry, kind=kind, target=values[1], reason=values[2], sequence=statement.sequence,
+        registry=statement.registry, kind=kind, target=values["target"], reason=values["reason"],
+        sequence=statement.sequence,
     ))
 
 
-def line_fields(text: str, fields: list[str]) -> Result[list[str], str]:
-    """Read single-line event fields in canonical order, including one final LF."""
+def line_fields(text: str, fields: list[str]) -> Result[Dict[str, str], str]:
+    """Read single-line `name=value` event fields in canonical order, including one final LF, by their names."""
     lines = text.split("\n")
     if len(lines) != len(fields) + 2 or lines[len(lines) - 1] != "" or "\r" in text:
         return Err("the registry event payload is malformed")
-    mut values: list[str] = []
+    mut values: Dict[str, str] = {}
     for index in range(len(fields)):
-        name = fields[index]
+        prefix = fields[index] + "="
         line = lines[index + 1]
-        if not line.startswith(name) or len(line) == len(name):
-            return Err(f"the registry event payload is malformed at {name}")
-        values.append(line[len(name):])
+        if not line.startswith(prefix) or len(line) == len(prefix):
+            return Err(f"the registry event payload is malformed at {prefix}")
+        values[fields[index]] = line[len(prefix):]
     return Ok(values)
 
 
@@ -232,7 +235,7 @@ def require_ordinary_event(text: str) -> Result[None, str]:
         return Err(f"unsupported registry JSON event kind {kind}")
     if event.get("id").is_some() or event.get("signature").is_some():
         return Err("the signed registry JSON event must be its body without id or signature")
-    if event.to_json().map_err((error) => error.message())? != text:
+    if json_text(event)? != text:
         return Err("the signed registry JSON event body is not canonical")
     return Ok(None)
 
@@ -246,8 +249,8 @@ def require_fields(value: JsonValue, names: list[str], label: str) -> Result[Non
 
 def integer_field(value: JsonValue, name: str) -> Result[int, str]:
     """Read a nonnegative integral wire number without coercion."""
-    field = value.require(name).map_err((error) => error.message())?
-    number = field.expect_int().map_err((error) => error.message())?
+    field = json_result(value.require(name))?
+    number = json_result(field.expect_int())?
     if number < 0:
         return Err(f"the registry {name} must be nonnegative")
     return Ok(number)
@@ -264,7 +267,7 @@ def key_kind(value: str) -> Result[KeyKind, str]:
 
 def signature_field(value: JsonValue) -> Result[Signature, str]:
     """Read the canonical raw or ECDSA signature fields without changing their signed representation."""
-    signature = value.require("signature").map_err((error) => error.message())?
+    signature = json_result(value.require("signature"))?
     require_fields(signature, ["raw", "r", "s"], "signature")?
     raw = hex_field(signature, "raw")?
     r = hex_field(signature, "r")?
@@ -277,7 +280,7 @@ def signature_field(value: JsonValue) -> Result[Signature, str]:
 def hex_field(value: JsonValue, name: str) -> Result[bytes, str]:
     """Decode one lowercase hexadecimal field without folding case."""
     text = required_text(value, name)?
-    data = unhexlify(text).map_err((error) => error.message())?
+    data = encoding_result(unhexlify(text))?
     if hexlify(data) != text:
         return Err(f"the registry {name} must use lowercase hexadecimal")
     return Ok(data)
@@ -286,7 +289,7 @@ def hex_field(value: JsonValue, name: str) -> Result[bytes, str]:
 def payload_bytes(event: JsonValue) -> Result[bytes, str]:
     """Decode and require the wire spelling of the standard padded base64 event payload."""
     text = required_text(event, "payload")?
-    data = b64decode(text).map_err((error) => error.message())?
+    data = encoding_result(b64decode(text))?
     if b64encode(data) != text:
         return Err("the registry event payload has noncanonical base64")
     return Ok(data)

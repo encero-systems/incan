@@ -34,6 +34,18 @@ const CODE_SIGNING: str = "2b06010505070303"
 # Fulcio's issuer extensions: the first holds the text itself, the second a DER UTF8String.
 const SIGSTORE_ISSUER: str = "2b0601040183bf300101"
 const SIGSTORE_ISSUER_V2: str = "2b0601040183bf300108"
+# Where the signed part and the signature sit in a certificate's outer sequence.
+const SIGNED_PART: int = 0
+const SIGNATURE_ALGORITHM_PART: int = 1
+const SIGNATURE_VALUE_PART: int = 2
+# Where each signed field this verifier reads sits in a version 3 certificate, in their fixed order.
+const VERSION_FIELD: int = 0
+const SIGNED_ALGORITHM_FIELD: int = 2
+const ISSUER_FIELD: int = 3
+const VALIDITY_FIELD: int = 4
+const SUBJECT_FIELD: int = 5
+const PUBLIC_KEY_FIELD: int = 6
+const EXTENSIONS_FIELD: int = 7
 
 
 pub enum SignatureHash(str):
@@ -156,13 +168,13 @@ pub def public_key(data: bytes, at: int, limit: int) -> Result[PublicKey, str]:
     info = expect(data, at, limit, SEQUENCE)?
     parts = children(data, info)?
     if len(parts) != 2 or parts[0].tag != SEQUENCE or parts[1].tag != BIT_STRING:
-        return Err("malformed public key")
+        return Err(f"malformed public key at offset {at}")
     algorithm = children(data, parts[0])?
     if len(algorithm) != 2 or identifier(data, algorithm[0]) != EC_PUBLIC_KEY:
         return Err("the public key is not an elliptic-curve key")
     named = identifier(data, algorithm[1])
     if parts[1].end - parts[1].content < 2 or int(data[parts[1].content]) != 0:
-        return Err("malformed public key bits")
+        return Err(f"malformed public key bits at offset {parts[1].start}")
     point = data[parts[1].content + 1:parts[1].end]
     if named == CURVE_P256:
         return Ok(PublicKey(curve=Curve.P256, point=point))
@@ -184,41 +196,42 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
     if outer.end != len(data):
         return Err("octets follow the certificate")
     parts = children(data, outer)?
-    if len(parts) != 3 or parts[0].tag != SEQUENCE or parts[1].tag != SEQUENCE or parts[2].tag != BIT_STRING:
-        return Err("malformed certificate")
-    hash = signature_hash(data, parts[1])?
-    if parts[2].end - parts[2].content < 2 or int(data[parts[2].content]) != 0:
-        return Err("malformed certificate signature")
-    signed_by = signature(data[parts[2].content + 1:parts[2].end])?
+    if (
+        len(parts) != 3 or parts[SIGNED_PART].tag != SEQUENCE or parts[SIGNATURE_ALGORITHM_PART].tag != SEQUENCE
+        or parts[SIGNATURE_VALUE_PART].tag != BIT_STRING
+    ):
+        return Err(f"malformed certificate: {len(parts)} parts, expected 3")
+    hash = signature_hash(data, parts[SIGNATURE_ALGORITHM_PART])?
+    signed_by = signature_value(data, parts[SIGNATURE_VALUE_PART])?
     # 2. The signed fields, in their fixed order.
-    fields = children(data, parts[0])?
-    if len(fields) != 8 or fields[0].tag != VERSION_TAG or fields[7].tag != EXTENSIONS_TAG:
+    fields = children(data, parts[SIGNED_PART])?
+    if len(fields) != 8 or fields[VERSION_FIELD].tag != VERSION_TAG or fields[EXTENSIONS_FIELD].tag != EXTENSIONS_TAG:
         return Err("the certificate is not an X.509 version 3 certificate with extensions")
-    if signature_hash(data, fields[2])? != hash:
+    if signature_hash(data, fields[SIGNED_ALGORITHM_FIELD])? != hash:
         return Err("the certificate names two signature algorithms")
-    window = children(data, fields[4])?
+    window = children(data, fields[VALIDITY_FIELD])?
     if len(window) != 2:
-        return Err("malformed certificate validity")
+        return Err(f"malformed certificate validity: {len(window)} members, expected 2")
     mut found = Certificate(
-        signed=data[parts[0].start:parts[0].end],
+        signed=encoding(data, parts[SIGNED_PART]),
         hash=hash,
         signature=signed_by,
-        issuer=data[fields[3].start:fields[3].end],
-        subject=data[fields[5].start:fields[5].end],
+        issuer=encoding(data, fields[ISSUER_FIELD]),
+        subject=encoding(data, fields[SUBJECT_FIELD]),
         not_before=instant(data, window[0])?,
         not_after=instant(data, window[1])?,
-        key=public_key(data, fields[6].start, fields[6].end)?,
+        key=public_key(data, fields[PUBLIC_KEY_FIELD].start, fields[PUBLIC_KEY_FIELD].end)?,
         authority=false,
         code_signing=false,
         uris=[],
         token_issuer="",
     )
     # 3. The extensions this verifier reads; the others are left to the issuing authority's profile.
-    listed = expect(data, fields[7].content, fields[7].end, SEQUENCE)?
+    listed = expect(data, fields[EXTENSIONS_FIELD].content, fields[EXTENSIONS_FIELD].end, SEQUENCE)?
     for extension in children(data, listed)?:
         inner = children(data, extension)?
         if len(inner) < 2 or inner[0].tag != OBJECT_IDENTIFIER or inner[len(inner) - 1].tag != OCTET_STRING:
-            return Err("malformed certificate extension")
+            return Err(f"malformed certificate extension at offset {extension.start}")
         value = inner[len(inner) - 1]
         name = identifier(data, inner[0])
         if name == BASIC_CONSTRAINTS:
@@ -235,6 +248,18 @@ pub def certificate(data: bytes) -> Result[Certificate, str]:
     return Ok(found)
 
 
+def signature_value(data: bytes, bits: Element) -> Result[Signature, str]:
+    """Read a certificate's signature from its bit string, whose first content octet counts no unused bits."""
+    if bits.end - bits.content < 2 or int(data[bits.content]) != 0:
+        return Err(f"malformed certificate signature at offset {bits.start}")
+    return signature(data[bits.content + 1:bits.end])
+
+
+def encoding(data: bytes, part: Element) -> bytes:
+    """The complete encoding of one element, its tag and length included."""
+    return data[part.start:part.end]
+
+
 def identifier(data: bytes, part: Element) -> str:
     """An object identifier's content octets in hexadecimal; empty for any other element."""
     if part.tag != OBJECT_IDENTIFIER:
@@ -246,7 +271,7 @@ def signature_hash(data: bytes, algorithm: Element) -> Result[SignatureHash, str
     """Read an ECDSA signature algorithm's hash."""
     parts = children(data, algorithm)?
     if len(parts) == 0:
-        return Err("malformed signature algorithm")
+        return Err(f"malformed signature algorithm at offset {algorithm.start}")
     name = identifier(data, parts[0])
     if name == ECDSA_SHA256:
         return Ok(SignatureHash.Sha256)
@@ -294,7 +319,7 @@ def instant(data: bytes, part: Element) -> Result[int, str]:
     for index in range(part.content, part.end - 1):
         digit = int(data[index]) - 48
         if digit < 0 or digit > 9:
-            return Err("malformed certificate time")
+            return Err(f"malformed certificate time at offset {part.start}")
         digits.append(digit)
     if part.end == part.content or int(data[part.end - 1]) != 90:
         return Err("a certificate time is not in UTC")
@@ -311,14 +336,14 @@ def instant(data: bytes, part: Element) -> Result[int, str]:
         year = digits[0] * 1000 + digits[1] * 100 + digits[2] * 10 + digits[3]
         rest = 4
     else:
-        return Err("malformed certificate time")
+        return Err(f"malformed certificate time at offset {part.start}")
     month = digits[rest] * 10 + digits[rest + 1]
     day = digits[rest + 2] * 10 + digits[rest + 3]
     hour = digits[rest + 4] * 10 + digits[rest + 5]
     minute = digits[rest + 6] * 10 + digits[rest + 7]
     second = digits[rest + 8] * 10 + digits[rest + 9]
     if month < 1 or month > 12 or day < 1 or day > 31 or hour > 23 or minute > 59 or second > 60:
-        return Err("malformed certificate time")
+        return Err(f"malformed certificate time at offset {part.start}")
     return Ok(days_from_civil(year, month, day) * 86400 + hour * 3600 + minute * 60 + second)
 
 

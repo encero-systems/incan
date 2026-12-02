@@ -3,6 +3,7 @@
 # N = 1,000,000
 
 def fib_mod(n: int, modulo: int) -> int:
+    """Compute the benchmark's Fibonacci term with modular addition."""
     if n <= 1:
         return n
     
@@ -17,6 +18,7 @@ def fib_mod(n: int, modulo: int) -> int:
     return curr
 
 def main() -> None:
+    """Print the millionth Fibonacci term modulo 1,000,000,007."""
     n = 1_000_000
     modulo = 1_000_000_007
     result = fib_mod(n, modulo)

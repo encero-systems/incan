@@ -1,0 +1,915 @@
+"""
+Rewrite every glob import of one Loaf to the names the compiler resolves through it.
+
+1. Observe: `incan lint`, with clippy's `wildcard_imports` and `enum_glob_use` forced on under
+   `warn-on-all-wildcard-imports`, reports for each glob a library compiles the names rustc resolved through it,
+   including names that only method calls (traits), macros and other modules' paths reach through it.
+2. Re-export: a `pub use x::*` also exports items nothing in the crate uses. After the rewrite, every item of `x`
+   that `unreachable_pub`, `unnameable_types` or `dead_code` newly reports is listed again, up through nested
+   re-exports, so no consumer in another crate, Rust or Incan, loses it.
+3. Converge: a library's ordinary build is checked with `incan lint`, since `incan build` refuses edited compiler
+   Loaves, and the names it reports unused are dropped. Then the Loaf's tests are built, and each error a missing
+   import explains adds the name to the site that supplied it: the site in the error's scope, rustc's import
+   candidates choosing between several, and a name missing through a rewritten module adding it to that module's
+   site in turn. A name only test builds need is imported behind `#[cfg(test)]`, unless its site is compiled only
+   into test builds anyway. Last, lint runs of the Loaf's ordinary build add what its errors show missing there,
+   which a test build compiling the gated imports too cannot show, and move any name it reports unused behind
+   `#[cfg(test)]`.
+4. Finish: a site that imports nothing is removed when a build compiled it, and restored when no build did.
+
+Standard-library Loaves are built through `incan lint`, which checks their edited sources, and their tests through
+`incan lint` with `--test` added to clippy's arguments: an installed home does not compile edited standard-library
+sources for `incan build` or `incan test`.
+"""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.toml import TomlError, TomlErrorKind, TomlValue
+from check_support import filesystem_error, read
+from glob_import_diagnostics import ErrorReader, LintFindings, LintReader, Need, NeedKind, Unreachable, project_output
+from glob_import_holds import HeldLoaf, Holds, refused_crates
+from glob_import_modules import CrateModules, parent_directory, joined
+from glob_import_sources import GlobSite, glob_sites
+
+# Clippy's arguments for observing: the glob lints, `unreachable_pub` and `unnameable_types` as warnings, in JSON.
+const OBSERVE_FLAGS: FrozenList[str] = [
+    "--force-warn=clippy::wildcard_imports",
+    "--force-warn=clippy::enum_glob_use",
+    "--force-warn=unreachable_pub",
+    "--force-warn=unnameable_types",
+    "--error-format=json",
+]
+# Clippy's arguments for reading which imports an ordinary build leaves unused.
+const PRUNE_FLAGS: FrozenList[str] = ["--error-format=json"]
+# Clippy's arguments for checking a standard-library Loaf's tests.
+const TEST_FLAGS: FrozenList[str] = ["--test"]
+# Clippy's arguments for checking a standard-library Loaf's ordinary build.
+const NO_FLAGS: FrozenList[str] = []
+# How clippy-driver separates the arguments of `CLIPPY_ARGS`.
+const CLIPPY_SEPARATOR: str = "__CLIPPY_HACKERY__"
+# How many builds one phase may take before the tool gives up.
+const BUILD_LIMIT: int = 24
+# How many modules a re-export chain may climb from the module an item is defined in.
+const CHAIN_LIMIT: int = 8
+# How closely a site's source module holds the home rustc names when it is that very module.
+const EXACT_HOME: int = 1000
+const STDLIB_PREFIX: str = "loaves/stdlib/"
+const LIBRARY_KINDS: FrozenList[str] = ["lib", "proc-macro"]
+# Where a binary's root file is when its manifest entry names no `path`.
+const BINARY_ROOT: str = "src/main.rs"
+# What Oven says when a test build would compile edited sources of a library the toolchain ships prebuilt.
+const PREBUILT_REFUSAL: str = "sources the installed native generation was built from"
+# What Oven prints before the errors of a crate that did not compile.
+const FAILED_BUILD: str = "rustc failed for "
+
+
+@derive(Eq)
+pub enum BuildKind(str):
+    """The builds a Loaf's rewrite settles: a lint of its ordinary build, a lint of its library's tests, its tests."""
+
+    Check = "ordinary check"
+    LintTests = "library test check"
+    Tests = "test build"
+
+
+pub model Outcome:
+    """Whether a command succeeded, with its standard output followed by its standard error."""
+
+    pub success: bool
+    pub output: str
+
+
+@derive(Clone)
+pub model CrateRoot:
+    """One crate a Loaf compiles: the name its build reports, its root file, and whether only tests compile it."""
+
+    pub name: str
+    pub file: str
+    pub test_only: bool = false
+
+
+pub class LoafRewrite:
+    """The glob sites of one Loaf, the module trees of its crates, and the compiler runs that name the sites."""
+
+    root: Path
+    loaf: str
+    incan: str
+    configuration: str
+    reader: ErrorReader
+    pub holds: Holds
+    library: bool = false
+    roots: list[CrateRoot] = []
+    crates: Dict[str, CrateModules] = {}
+    texts: Dict[str, list[str]] = {}
+    positions: Dict[str, int] = {}
+    candidates: Dict[str, list[str]] = {}
+    traits: Dict[str, str] = {}
+    baseline: list[str] = []
+    prebuilt: bool = false
+    holding: bool = false
+    unbuildable: bool = false
+    pub sites: list[GlobSite] = []
+
+    @staticmethod
+    pub def prepared(
+        root: Path, loaf: str, files: list[str], incan: str, configuration: str, holds: Holds,
+    ) -> Result[LoafRewrite, str]:
+        """Read a Loaf's manifest, its crates' module trees and the glob sites of `files`, before any build."""
+        mut rewrite = LoafRewrite(
+            root=root, loaf=loaf, incan=incan, configuration=configuration, reader=ErrorReader.compiled()?, holds=holds,
+        )
+        rewrite.read_manifest().map_err((message) => f"{loaf}/loaf.toml: {message}")?
+        for crate_root in rewrite.roots:
+            mut modules = CrateModules(loaf=root.joinpath(loaf))
+            modules.visit(crate_root.file, "crate", parent_directory(crate_root.file), crate_root.test_only)?
+            rewrite.crates[crate_root.name] = modules
+        for file in files:
+            rewrite.read_sites(file)?
+        return Ok(rewrite)
+
+    pub def run(mut self) -> Result[None, str]:
+        """
+        Name every site of the Loaf, then write the finished rewrite.
+
+        1. A Loaf with a library observes it with clippy, restores what its `pub` globs exported, checks that the
+           library still builds (`incan build` refuses edited compiler Loaves, so a lint run is that check), and
+           drops the names that build reports unused.
+        2. The Loaf's test build converges, adding the names its errors show missing.
+        3. The ordinary build of every crate of the Loaf converges again: a test build compiles an import behind
+           `#[cfg(test)]` too, so it cannot show that ordinary code reaches a name through one. Then a name that build
+           reports unused was added for tests alone, through a module that test code imports from, and moves behind
+           `#[cfg(test)]`.
+        4. The finished rewrite drops empty compiled sites and restores sites no build compiled.
+        """
+        # 1. Clippy's exact names for every glob a library compiles.
+        if self.library:
+            self.observe()?
+            self.export()?
+            self.converge(false)?
+            self.prune(false)?
+        # 2. Test builds, with the Loaves held back for them released afterwards.
+        tested = self.converge(true)
+        self.holds.release(self.root)?
+        tested?
+        # 3. The ordinary build, then the names only the tests use.
+        self.converge(false)?
+        self.prune(true)?
+        # 4. The finished files, naming every glob no build compiled.
+        self.write(true)?
+        for site in self.sites:
+            if not site.observed and len(site.names()) == 0:
+                println(f"{self.loaf}: {site.key()}: no build compiled this glob, which stays")
+        return Ok(None)
+
+    def read_manifest(mut self) -> Result[None, str]:
+        """The Loaf's library, binaries and integration tests, from `loaf.toml` and its `tests/` directory."""
+        path = self.root.joinpath(self.loaf).joinpath("loaf.toml")
+        manifest = TomlValue.parse(read(path)?).map_err(manifest_error)?
+        base = manifest.get_optional[str]("rust.source.root").map_err(manifest_error)?.unwrap_or("")
+        kind = manifest.get_optional[str]("rust.type").map_err(manifest_error)?.unwrap_or("")
+        match manifest.get_optional[str]("rust.name").map_err(manifest_error)?:
+            Some(name) =>
+                if kind in LIBRARY_KINDS:
+                    self.library = true
+                    self.roots.append(CrateRoot(name=name, file=joined(base, "src/lib.rs")))
+            None => pass
+        match optional_value(manifest, "rust.bin")?:
+            Some(binaries) =>
+                for binary in binaries.as_array().map_err(manifest_error)?:
+                    name = binary.get[str]("name").map_err(manifest_error)?
+                    file = binary.get_optional[str]("path").map_err(manifest_error)?.unwrap_or(BINARY_ROOT)
+                    self.roots.append(CrateRoot(name=name, file=file))
+            None => pass
+        tests = self.root.joinpath(self.loaf).joinpath(joined(base, "tests"))
+        if tests.is_dir():
+            for entry in sorted([child.0 for child in tests.glob("*.rs").map_err(filesystem_error)?]):
+                name = Path(entry).stem()
+                self.roots.append(CrateRoot(name=name, file=joined(base, f"tests/{name}.rs"), test_only=true))
+        return Ok(None)
+
+    def read_sites(mut self, file: str) -> Result[None, str]:
+        """Record a file's text and its glob sites, each placed in its crate's module tree."""
+        text = read(self.root.joinpath(self.loaf).joinpath(file))?
+        lines = text.split("\n")
+        self.texts[file] = lines
+        for found in glob_sites(file, lines)?:
+            mut site = found.clone()
+            column = len(site.indent) + 1
+            match self.crate_of(file, ""):
+                Some(name) =>
+                    modules = self.crates[name]
+                    site.crate_name = name
+                    site.module = modules.module_at(file, site.line, column)
+                    site.region = modules.files[file].innermost(site.line, column)
+                    site.source = modules.resolve(site.module, site.path)
+                    site.test_only = site.test_only or modules.test_at(file, site.line, column)
+                None => pass
+            self.positions[site.key()] = len(self.sites)
+            self.sites.append(site)
+        return Ok(None)
+
+    def crate_of(self, file: str, reported: str) -> Option[str]:
+        """The crate whose module tree holds a file: the reported crate when it does, else the first that does."""
+        if reported in self.crates and file in self.crates[reported].file_modules:
+            return Some(reported)
+        for crate_root in self.roots:
+            if crate_root.name in self.crates and file in self.crates[crate_root.name].file_modules:
+                return Some(crate_root.name)
+        return None
+
+    def observe(mut self) -> Result[None, str]:
+        """Apply clippy's names to every glob it reports, mark unused globs compiled, and keep the unreachable items."""
+        outcome = self.lint(OBSERVE_FLAGS)
+        failures = self.needs_of(outcome, true)?
+        if len(failures) > 0:
+            return Err(f"{self.loaf} does not build before the rewrite:\n{failures[0].describe()}")
+        findings = self.findings(outcome.output)?
+        for suggestion in findings.suggestions:
+            index = self.site_at(suggestion.file, suggestion.line)
+            if index >= 0:
+                self.sites[index].observed = true
+                for name in suggestion.names:
+                    _ = self.sites[index].add(name, false)
+        for key in findings.unused:
+            if key in self.positions:
+                self.sites[self.positions[key]].observed = true
+        self.baseline = [item.key() for item in findings.unreachable]
+        observed = len([site for site in self.sites if site.observed])
+        named = len(findings.suggestions)
+        println(f"{self.loaf}: clippy named {named} of {len(self.sites)} globs, {observed} compiled")
+        return Ok(None)
+
+    def export(mut self) -> Result[None, str]:
+        """
+        Restore what each `pub use x::*` exported: every `pub` item at the top of `x` that the rewrite made
+        unreachable from other crates, until no new unreachable item remains and the library still builds.
+        """
+        if len([site for site in self.sites if site.visibility == "pub "]) == 0:
+            return Ok(None)
+        for attempt in range(BUILD_LIMIT):
+            self.write(false)?
+            outcome = self.lint(OBSERVE_FLAGS)
+            failures = self.needs_of(outcome, true)?
+            if len(failures) > 0:
+                self.settle(failures, false, f"re-export check {attempt + 1}")?
+                continue
+            added = self.reexport(self.findings(outcome.output)?.unreachable)
+            println(f"{self.loaf}: re-export check {attempt + 1}: {added} exported names restored")
+            if added == 0:
+                return Ok(None)
+        return Err(f"{self.loaf}: re-exports did not settle in {BUILD_LIMIT} lint runs")
+
+    def prune(mut self, gate: bool) -> Result[None, str]:
+        """
+        Act on each name the library's ordinary build reports unused at a rewritten site, until it reports none.
+
+        Before the test builds, the name is dropped: clippy also names names that globs importing each other only
+        seem to supply, and a test build that needs one of them adds it back behind `#[cfg(test)]`. After them
+        (`gate`), the name stays for the tests that needed it, behind `#[cfg(test)]`.
+        """
+        mut label = "unused-import check"
+        mut verb = "unused names dropped"
+        if gate:
+            label = "test-only check"
+            verb = "names moved behind #[cfg(test)]"
+        for attempt in range(BUILD_LIMIT):
+            self.write(false)?
+            outcome = self.lint(PRUNE_FLAGS)
+            failures = self.needs_of(outcome, true)?
+            if len(failures) > 0:
+                self.settle(failures, false, f"{label} {attempt + 1}")?
+                continue
+            mut acted = 0
+            for item in self.findings(outcome.output)?.unused_names:
+                index = self.site_at(item.file, item.line)
+                if index < 0:
+                    continue
+                if gate and self.sites[index].gate(item.name):
+                    acted += 1
+                elif not gate and self.sites[index].drop_always(item.name):
+                    acted += 1
+            println(f"{self.loaf}: {label} {attempt + 1}: {acted} {verb}")
+            if acted == 0:
+                return Ok(None)
+        return Err(f"{self.loaf}: {label} did not settle in {BUILD_LIMIT} lint runs")
+
+    def reexport(mut self, items: list[Unreachable]) -> int:
+        """
+        Add each newly unreachable top-level item of a module to the `pub` sites that glob that module, and on up
+        through the `pub` sites that glob each of those sites' modules, as the nested globs exported it.
+        """
+        mut added = 0
+        for item in items:
+            if item.key() in self.baseline:
+                continue
+            match self.crate_of(item.file, ""):
+                Some(name) =>
+                    modules = self.crates[name]
+                    module = modules.module_at(item.file, item.line, item.column)
+                    shape = modules.files[item.file].clone()
+                    region = shape.item_region(shape.innermost(item.line, item.column))
+                    if module not in modules.locations or modules.locations[module].region != region:
+                        continue
+                    added += self.export_up(name, module, item.name)
+                None => pass
+        return added
+
+    def export_up(mut self, crate_name: str, module: str, name: str) -> int:
+        """Add `name` to each `pub` site that globs `module`, then to those that glob that site's module, and so on."""
+        mut added = 0
+        mut current = module.clone()
+        for _ in range(CHAIN_LIMIT):
+            globs = self.module_globs(crate_name, current)
+            holders = [index for index in globs if self.sites[index].visibility == "pub "]
+            if len(holders) == 0:
+                return added
+            for index in holders:
+                if self.sites[index].add(name, false):
+                    self.sites[index].observed = true
+                    added += 1
+            current = self.sites[holders[0]].module.clone()
+        return added
+
+    def converge(mut self, test: bool) -> Result[None, str]:
+        """
+        Settle the Loaf's ordinary build or its test build.
+
+        1. The ordinary build is a lint run of the Loaf, which checks every crate it builds.
+        2. A standard-library Loaf's tests are checked by lint runs with `--test`.
+        3. Any other Loaf's tests are built with `incan test`. When the toolchain ships the Loaf's library prebuilt, it
+           refuses that build of edited library sources: the library's tests are then checked by lint runs with
+           `--test`, and the Loaf's other crates are built with `incan test` while the library keeps its globs.
+        """
+        # 1. The ordinary build.
+        if not test:
+            return self.settle_builds(BuildKind.Check)
+        # 2. A standard-library Loaf.
+        if self.loaf.startswith(STDLIB_PREFIX):
+            return self.settle_builds(BuildKind.LintTests)
+        # 3. The test build, or the prebuilt library's two steps.
+        self.settle_builds(BuildKind.Tests)?
+        if not self.prebuilt:
+            return Ok(None)
+        if not self.holding:
+            self.settle_builds(BuildKind.LintTests)?
+        if self.unbuildable or len([site for site in self.sites if site.crate_name != self.roots[0].name]) == 0:
+            return Ok(None)
+        self.holding = true
+        self.settle_builds(BuildKind.Tests)?
+        self.holding = false
+        return Ok(None)
+
+    def settle_builds(mut self, kind: BuildKind) -> Result[None, str]:
+        """
+        Build until the build succeeds, adding the names its errors show missing.
+
+        Each unobserved site that imports nothing carries a probe name, so the first build that compiles it says so.
+        When the toolchain refuses a test build over edited sources of its native crates, the Loaves of this run that
+        own them are held back and the build runs again; with nothing left to hold, the refusal settles the build.
+        """
+        for attempt in range(BUILD_LIMIT):
+            for index in range(len(self.sites)):
+                self.sites[index].probing = not self.sites[index].observed and len(self.sites[index].names()) == 0
+            self.write(false)?
+            outcome = self.build(kind)
+            if kind == BuildKind.Tests and PREBUILT_REFUSAL in outcome.output:
+                refused = refused_crates(outcome.output)
+                if self.holds.hold(self.root, [name for name in refused if name not in self.crates])?:
+                    continue
+                return self.refused(refused)
+            lint = kind != BuildKind.Tests
+            needs = self.needs_of(outcome, lint)?
+            if len(needs) == 0 and built(outcome, lint):
+                for index in range(len(self.sites)):
+                    self.sites[index].probing = false
+                println(f"{self.loaf}: {kind.value()} {attempt + 1}: builds")
+                return Ok(None)
+            if len(needs) == 0:
+                detail = ending(outcome.output)
+                return Err(f"{self.loaf}: {kind.value()} failed without errors the tool reads:\n{detail}")
+            self.settle(needs, kind != BuildKind.Check, f"{kind.value()} {attempt + 1}")?
+        return Err(f"{self.loaf}: {kind.value()} did not settle in {BUILD_LIMIT} builds")
+
+    def refused(mut self, refused: list[str]) -> Result[None, str]:
+        """
+        Settle a test build the toolchain refuses with nothing left to hold back. When the library is one of the
+        native crates it ships, the library's tests are checked through lint, and its other crates build while it is
+        held; when the refusal names sources outside this run, or the held library still differs, only the library's
+        tests can be checked, through lint.
+        """
+        if not self.library:
+            return Err(f"{self.loaf}: the toolchain refuses test builds over these sources: {", ".join(refused)}")
+        self.prebuilt = true
+        if self.holding or len([name for name in refused if name in self.crates]) == 0:
+            self.unbuildable = true
+            println(f"{self.loaf}: no test build runs over these sources; the library's tests are checked through lint")
+            return Ok(None)
+        println(f"{self.loaf}: the toolchain ships this library prebuilt; its tests are checked through lint")
+        return Ok(None)
+
+    def settle(mut self, needs: list[Need], test: bool, label: str) -> Result[None, str]:
+        """
+        Apply every need of one build once, since rustc can report one error twice (a refused re-export must narrow
+        one step, not two); a build whose needs change nothing ends the rewrite with them listed.
+        """
+        mut applied = 0
+        mut unresolved: list[str] = []
+        mut seen: list[str] = []
+        for need in needs:
+            identity = f"{need.kind.value()}:{need.file}:{need.line}:{need.name}"
+            if identity in seen:
+                continue
+            seen.append(identity)
+            result = self.apply(need, test)
+            if result > 0:
+                applied += 1
+            elif result < 0:
+                unresolved.append(need.describe())
+        println(f"{self.loaf}: {label}: {len(needs)} errors, {applied} changes")
+        if applied == 0:
+            mut listed = "\n".join(unresolved)
+            if len(unresolved) == 0:
+                listed = "\n".join([need.describe() for need in needs])
+            return Err(f"{self.loaf}: {label}: errors no glob explains:\n{listed}")
+        return Ok(None)
+
+    def apply(mut self, need: Need, test: bool) -> int:
+        """Change the site a need points at: 1 when something changed, 0 when it already holds, -1 when no site fits."""
+        match need.kind:
+            NeedKind.Probe => return self.probed(need)
+            NeedKind.Conflict => return self.conflict(need)
+            NeedKind.Private => return self.at_site(need, false)
+            NeedKind.Narrow => return self.at_site(need, true)
+            NeedKind.Scope =>
+                self.remember(need.name, need.candidates)
+                return self.supply(self.scope_sites(need), need.name, self.test_need(need, test))
+            NeedKind.Method => return self.supply_trait(need, self.test_need(need, test))
+            NeedKind.Mismatch =>
+                self.remember(need.name, need.candidates)
+                return self.supply_mismatch(need, self.test_need(need, test))
+            NeedKind.Module => return self.supply_module(need, test)
+            NeedKind.Other => return -1
+
+    def supply_mismatch(mut self, need: Need, gated: bool) -> int:
+        """
+        A name that resolves to an item of the wrong kind: a site of the scope imports the name, but not the item the
+        code meant, which the glob brought in from the site's own module under the same name, so that module's sites
+        import it in turn; with no such site, the name is missing from the scope.
+        """
+        sites = self.scope_sites(need)
+        holders = [index for index in sites if self.sites[index].has(need.name)]
+        if len(holders) == 0:
+            return self.supply(sites, need.name, gated)
+        mut result = -1
+        for index in holders:
+            upstream = self.module_sites(self.sites[index].crate_name, self.sites[index].source)
+            outcome = self.supply(upstream, need.name, gated)
+            if outcome > result:
+                result = outcome
+        return result
+
+    def probed(mut self, need: Need) -> int:
+        """A probe the build reached: its site is compiled, and imports nothing."""
+        index = self.site_at(need.file, need.line)
+        if index < 0 or not self.sites[index].probing:
+            return 0
+        self.sites[index].observed = true
+        self.sites[index].probing = false
+        return 1
+
+    def at_site(mut self, need: Need, narrow: bool) -> int:
+        """
+        Narrow a refused re-export, or drop a name the error shows the glob never imported, at the site the error
+        points at: one that conflicts with another, or a private one, which a glob cannot import.
+        """
+        index = self.site_at(need.file, need.line)
+        if index < 0:
+            return -1
+        if narrow:
+            return changed(self.sites[index].narrow(need.name))
+        return changed(self.sites[index].reject(need.name))
+
+    def conflict(mut self, need: Need) -> int:
+        """
+        A name defined twice in one module. At a rewritten site, that site stops importing it. At the definition of
+        an item, a site of the module that imports the name from a source module holding a module of that name now
+        imports that module alone, `name::{self}`: the glob gave way to the local item only in its own namespace.
+        """
+        index = self.site_at(need.file, need.line)
+        if index >= 0:
+            return changed(self.sites[index].reject(need.name))
+        match self.crate_of(need.file, need.crate_name):
+            None => return -1
+            Some(name) =>
+                modules = self.crates[name]
+                module = modules.module_at(need.file, need.line, need.column)
+                mut result = -1
+                for site in self.module_sites(name, module):
+                    nested = f"{self.sites[site].source}::{need.name}"
+                    if self.sites[site].has(need.name) and nested in modules.locations:
+                        result = changed(self.sites[site].import_module_only(need.name))
+                return result
+
+    def supply_trait(mut self, need: Need, gated: bool) -> int:
+        """Import the first trait rustc suggests for a method call through the site in the call's scope."""
+        if len(need.candidates) == 0:
+            return -1
+        sites = self.scope_sites(need)
+        mut result = -1
+        for candidate in need.candidates:
+            segments = candidate.split("::")
+            name = segments[len(segments) - 1].split(" ")[0]
+            self.remember(name, [candidate])
+            if name not in self.traits:
+                self.traits[name] = candidate.split(" ")[0]
+            outcome = self.supply(sites, name, gated)
+            if outcome > 0:
+                return 1
+            if outcome == 0:
+                result = 0
+        return result
+
+    def supply_module(mut self, need: Need, test: bool) -> int:
+        """
+        A name missing in a module: add it to that module's own sites, only for tests when the rewritten site that
+        asked for it imports it only for tests. A rewritten site that asked for it stops importing it when the sites
+        that import the name from one another form a cycle, which supplies nothing: clippy reports such names through
+        globs that import each other while rustc resolves them elsewhere, as an extern crate or prelude name; when it
+        was the wrong guess among its scope's sites; and when the module has no site left to supply it.
+        """
+        index = self.site_at(need.file, need.line)
+        mut gated = self.test_need(need, test)
+        if index >= 0 and self.sites[index].has(need.name):
+            gated = self.sites[index].only_in_tests(need.name)
+        mut module = need.module.clone()
+        match self.crate_of(need.file, need.crate_name):
+            Some(name) =>
+                modules = self.crates[name]
+                if module not in modules.locations:
+                    module = modules.resolve(modules.module_at(need.file, need.line, need.column), module)
+                if index >= 0 and need.name in self.traits and self.sites[index].has(need.name):
+                    trait_path = self.traits[need.name]
+                    return changed(self.sites[index].import_trait(need.name, trait_path, gated))
+                if index >= 0 and (self.cyclic(name, index, need.name) or self.misplaced(index, need.name)):
+                    return changed(self.sites[index].reject(need.name))
+                mut targets = self.module_sites(name, module)
+                if len(targets) == 0:
+                    start = self.home_module(name, need)
+                    if start != "":
+                        return self.supply_chain(self.home_sites(name, start, need), need.name, gated)
+                if len(targets) > 0:
+                    outcome = self.supply(targets, need.name, gated)
+                    if outcome >= 0 or index < 0:
+                        return outcome
+                if index >= 0:
+                    return changed(self.sites[index].reject(need.name))
+                return -1
+            None => return -1
+
+    def home_module(self, crate_name: str, need: Need) -> str:
+        """
+        The module that defines an item a path through an unnamed module misses: where rustc found it out of reach,
+        else the module of the first local import candidate it suggests, else an empty string.
+        """
+        if need.home_file != "":
+            return self.crates[crate_name].module_at(need.home_file, need.home_line, 1)
+        for path in need.candidates:
+            segments = path.split("::")
+            if len(segments) > 2 and segments[0] == "crate":
+                return "::".join(segments[: len(segments) - 1])
+        return ""
+
+    def home_sites(self, crate_name: str, home: str, need: Need) -> list[int]:
+        """
+        For a path through a module the tool cannot name, such as an imported alias of a module: the sites that pass
+        the missing item on from its home module, up through each module that globs the last one, outside its own
+        submodules, until a module of the name the path wrote.
+        """
+        written = need.module.split("::")
+        mut module = home.clone()
+        mut chain: list[int] = []
+        for _ in range(CHAIN_LIMIT):
+            inside = f"{module}::"
+            holders = [
+                index
+                for index in self.module_globs(crate_name, module)
+                if index not in chain and not self.sites[index].module.startswith(inside)
+            ]
+            if len(holders) == 0:
+                return chain
+            chain.extend(holders)
+            module = self.sites[holders[0]].module.clone()
+            if module.split("::")[len(module.split("::")) - 1] == written[len(written) - 1]:
+                return chain
+        return chain
+
+    def module_globs(self, crate_name: str, source: str) -> list[int]:
+        """The sites of one crate that glob `source`; the chain above keeps those outside `source` itself."""
+        return [
+            index
+            for index in range(len(self.sites))
+            if self.sites[index].crate_name == crate_name and self.sites[index].source == source
+        ]
+
+    def supply_chain(mut self, chain: list[int], name: str, gated: bool) -> int:
+        """Add `name` to every site of a re-export chain: 1 when that changed one, -1 for an empty chain."""
+        if len(chain) == 0:
+            return -1
+        mut result = 0
+        for index in chain:
+            if self.supply([index], name, gated) > 0:
+                result = 1
+        return result
+
+    def cyclic(self, crate_name: str, index: int, name: str) -> bool:
+        """
+        Whether following `name` from a site to the site of its source module that imports it, and on from there,
+        comes back to a module already passed: explicit imports that only import each other define nothing.
+        """
+        mut passed: list[str] = [self.sites[index].module]
+        mut current = index.clone()
+        while true:
+            module = self.sites[current].source
+            if module in passed:
+                return true
+            passed.append(module)
+            holders = [site for site in self.module_sites(crate_name, module) if self.sites[site].has(name)]
+            if len(holders) == 0:
+                return false
+            current = holders[0]
+        return false
+
+    def misplaced(self, index: int, name: str) -> bool:
+        """
+        Whether a site that failed to import `name` was one guess among several sites of its scope, rather than the
+        only site or one whose module holds the name's home as rustc names it: then another site should supply it.
+        """
+        if self.homes(index, name):
+            return false
+        site = self.sites[index]
+        for other in range(len(self.sites)):
+            peer = self.sites[other]
+            if other != index and peer.file == site.file and peer.module == site.module and peer.region == site.region:
+                if name not in peer.rejected:
+                    return true
+        return false
+
+    def supply(mut self, sites: list[int], name: str, gated: bool) -> int:
+        """Add `name` to the best of `sites`, behind `#[cfg(test)]` when `gated` and the site is not test-only."""
+        chosen = self.choose(sites, name)
+        if len(chosen) == 0:
+            return -1
+        mut result = 0
+        for index in chosen:
+            self.sites[index].observed = true
+            self.sites[index].probing = false
+            if self.sites[index].add(name, gated and not self.sites[index].test_only):
+                result = 1
+        return result
+
+    def test_need(self, need: Need, test: bool) -> bool:
+        """
+        Whether only test builds need what an error asks for: never in an ordinary build; always in a library's
+        test build, since clippy named everything its ordinary build resolves; elsewhere when the error's position is
+        compiled only into test builds.
+        """
+        if not test:
+            return false
+        match self.crate_of(need.file, need.crate_name):
+            None => return true
+            Some(name) =>
+                if self.library and name == self.roots[0].name:
+                    return true
+                return self.crates[name].test_at(need.file, need.line, need.column)
+
+    def choose(self, sites: list[int], name: str) -> list[int]:
+        """
+        The sites that should supply `name`, never one the compiler showed lacks it: one that already imports it;
+        else the one whose source module holds the name's home most closely, as rustc names it; else every
+        remaining site at once, since the next build rejects the ones that lack the name, all together.
+        """
+        live = [index for index in sites if name not in self.sites[index].rejected]
+        for index in live:
+            if self.sites[index].has(name):
+                return [index]
+        mut best = -1
+        mut depth = 0
+        for index in live:
+            closeness = self.home_depth(index, name)
+            if closeness > depth:
+                best = index
+                depth = closeness
+        if best >= 0:
+            return [best]
+        return live
+
+    def homes(self, index: int, name: str) -> bool:
+        """Whether rustc names a home for `name` in a site's source module or below it."""
+        return self.home_depth(index, name) > 0
+
+    def home_depth(self, index: int, name: str) -> int:
+        """
+        How closely a site's source module holds a home rustc names for `name`: the most for the very module, else
+        the number of segments of the source when a home lies below it, else 0.
+        """
+        source = self.sites[index].source
+        mut depth = 0
+        for path in self.candidates.get(name, []):
+            if path == f"{source}::{name}":
+                return EXACT_HOME
+            if path.startswith(f"{source}::") and len(source.split("::")) > depth:
+                depth = len(source.split("::"))
+        return depth
+
+    def scope_sites(self, need: Need) -> list[int]:
+        """
+        The sites whose names a position can see: the sites of the blocks around it, innermost first, then every
+        site written directly in its module, in any file of it (a file `include!` reads is part of its module).
+        """
+        match self.crate_of(need.file, need.crate_name):
+            None => return []
+            Some(name) =>
+                modules = self.crates[name]
+                shape = modules.files[need.file].clone()
+                module = modules.module_at(need.file, need.line, need.column)
+                mut found: list[int] = []
+                mut region = shape.innermost(need.line, need.column)
+                while region >= 0 and shape.regions[region].module == "":
+                    for index in range(len(self.sites)):
+                        if self.sites[index].file == need.file and self.sites[index].region == region:
+                            found.append(index)
+                    region = shape.regions[region].parent
+                found.extend(self.module_sites(name, module))
+                return found
+
+    def module_sites(self, crate_name: str, module: str) -> list[int]:
+        """The sites of one crate written directly in a module, in any of its files, outside any block of it."""
+        mut found: list[int] = []
+        for index in range(len(self.sites)):
+            if self.sites[index].crate_name != crate_name or self.sites[index].module != module:
+                continue
+            region = self.sites[index].region
+            if region < 0 or self.crates[crate_name].files[self.sites[index].file].regions[region].module != "":
+                found.append(index)
+        return found
+
+    def remember(mut self, name: str, paths: list[str]) -> None:
+        """Keep rustc's import candidates for a name, which later choose between sites of one scope."""
+        mut known = self.candidates.get(name, [])
+        for path in paths:
+            if path not in known:
+                known.append(path)
+        self.candidates[name] = known
+
+    def site_at(self, file: str, line: int) -> int:
+        """The index of the site at a file and line, or -1."""
+        return self.positions.get(f"{file}:{line}", -1)
+
+    def findings(self, output: str) -> Result[LintFindings, str]:
+        """This Loaf's lint findings in `incan lint` output."""
+        mut reader = LintReader.for_project(self.project())
+        reader.read(output)?
+        return Ok(reader.findings)
+
+    def project(self) -> str:
+        """The Loaf's absolute path, as `incan lint` names it in its summary lines."""
+        return self.root.joinpath(self.loaf).0
+
+    def write(self, finished: bool) -> Result[None, str]:
+        """Write every file with sites, each as `rendered` gives it."""
+        for file in sorted([name for name in self.texts.keys()]):
+            path = self.root.joinpath(self.loaf).joinpath(file)
+            path.write_text(self.rendered(file, finished), "utf-8", "strict", None).map_err(filesystem_error)?
+        return Ok(None)
+
+    def rendered(self, file: str, finished: bool) -> str:
+        """
+        A file's text with each site's line rendered in place, removed only by the finished rewrite. While the
+        library is held, its own sites keep their original globs, so its sources match a prebuilt library's.
+        """
+        lines = self.texts[file]
+        mut written: list[str] = []
+        for index in range(len(lines)):
+            position = self.site_at(file, index + 1)
+            if position < 0:
+                written.append(lines[index])
+                continue
+            if self.holding and self.library and self.sites[position].crate_name == self.roots[0].name:
+                written.append(self.sites[position].original())
+                continue
+            match self.sites[position].render(finished):
+                Some(text) => written.append(text)
+                None => pass
+        return "\n".join(written)
+
+    pub def held_loaf(self) -> HeldLoaf:
+        """The Loaf's crates with the original and finished text of every file it rewrote, by repository path."""
+        mut originals: Dict[str, str] = {}
+        mut finished: Dict[str, str] = {}
+        for file in sorted([name for name in self.texts.keys()]):
+            originals[joined(self.loaf, file)] = "\n".join(self.texts[file])
+            finished[joined(self.loaf, file)] = self.rendered(file, true)
+        crates = [crate_root.name for crate_root in self.roots]
+        return HeldLoaf(loaf=self.loaf, crates=crates, originals=originals, finished=finished)
+
+    def build(self, kind: BuildKind) -> Outcome:
+        """
+        One build of the Loaf: its tests through `incan test --list`, or a lint run, which checks a library's edited
+        sources where `incan build` refuses them, with `--test` added to check the library's tests.
+        """
+        match kind:
+            BuildKind.Tests => return self.incan_command(["test", self.loaf, "--list"], {})
+            BuildKind.LintTests => return self.lint(TEST_FLAGS)
+            BuildKind.Check => return self.lint(NO_FLAGS)
+
+    def needs_of(self, outcome: Outcome, lint: bool) -> Result[list[Need], str]:
+        """
+        The errors of a build that belong to this Loaf: those after a `rustc failed for` line that names one of its
+        crates, and for a lint run also the errors clippy printed in this Loaf's own part of the output.
+        """
+        mut found = [need for need in self.reader.needs(outcome.output) if need.crate_name in self.crates]
+        if lint:
+            own = project_output(outcome.output, self.project())?
+            found.extend([need for need in self.reader.needs(own) if need.crate_name == ""])
+        return Ok(found)
+
+    def lint(self, flags: FrozenList[str]) -> Outcome:
+        """`incan lint` of the Loaf, with `flags` added to clippy's arguments and glob lints on all globs."""
+        mut arguments = ""
+        for flag in flags:
+            arguments += flag + CLIPPY_SEPARATOR
+        environment = {"CLIPPY_ARGS": arguments, "CLIPPY_CONF_DIR": self.configuration}
+        return self.incan_command(["lint", self.loaf], environment)
+
+    def incan_command(self, arguments: list[str], environment: Dict[str, str]) -> Outcome:
+        """Run `incan` from the repository root and keep its exit status and both streams."""
+        mut command = Command.new(self.incan)
+        command.current_dir(self.root.0)
+        for argument in arguments:
+            command.arg(argument)
+        command.env_remove("CLIPPY_ARGS")
+        command.env_remove("CLIPPY_CONF_DIR")
+        for key in sorted([name for name in environment.keys()]):
+            command.env(key, environment[key])
+        match command.output():
+            Err(error) => return Outcome(success=false, output=f"cannot run {self.incan}: {error}")
+            Ok(result) =>
+                output = RustString.from_utf8_lossy(result.stdout).into_owned()
+                errors = RustString.from_utf8_lossy(result.stderr).into_owned()
+                return Outcome(success=result.status.success(), output=f"{output}\n{errors}")
+
+
+def changed(flag: bool) -> int:
+    """A need's result from whether applying it changed a site: 1 when it did, 0 when the site already held."""
+    if flag:
+        return 1
+    return 0
+
+
+pub def optional_value(document: TomlValue, path: str) -> Result[Option[TomlValue], str]:
+    """The value at a dotted manifest path, `None` when it is absent; any other lookup failure is an error."""
+    match document.get_value(path):
+        Ok(value) => return Ok(Some(value))
+        Err(error) =>
+            if error.kind == TomlErrorKind.Missing:
+                return Ok(None)
+            return Err(error.message())
+
+
+pub def rewrite_loaf(
+    root: Path, loaf: str, files: list[str], incan: str, configuration: str, holds: Holds,
+) -> Result[Holds, str]:
+    """
+    Rewrite the glob sites of `files` in one Loaf, with clippy's configuration read from `configuration`, holding
+    back the Loaves this run rewrote before when a test build needs their original sources; return those Loaves with
+    this one added.
+    """
+    mut rewrite = LoafRewrite.prepared(root, loaf, files, incan, configuration, holds)?
+    rewrite.run()?
+    mut rewritten = rewrite.holds.clone()
+    rewritten.add(rewrite.held_loaf())
+    return Ok(rewritten)
+
+
+def built(outcome: Outcome, lint: bool) -> bool:
+    """
+    Whether a build without errors of this Loaf succeeded: a test build by its exit status; a lint run when no
+    compilation failed, since clippy findings that a crate denies fail the command without failing the build.
+    """
+    if lint:
+        return FAILED_BUILD not in outcome.output
+    return outcome.success
+
+
+def ending(output: str) -> str:
+    """The last lines of a command's output, enough to show why it failed."""
+    lines = output.split("\n")
+    if len(lines) <= 60:
+        return output
+    return "\n".join(lines[len(lines) - 60 :])
+
+
+pub def manifest_error(error: TomlError) -> str:
+    """A manifest value that could not be read, by its document path; the caller names the manifest."""
+    return error.message()

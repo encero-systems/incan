@@ -5,7 +5,7 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from pub::incan_platform.store import begin, commit, get, stage_delete, stage_put
 from pub::internal_models.runtime_requirement_rows import (
     RuntimeRequirementRow, decode_runtime_requirement_batches, encode_runtime_requirement_batches,
@@ -20,10 +20,17 @@ from engine_endpoint import connect_with
 from engine_protocol_fixtures import json_text_is
 from engine_messages import Message, Stop
 from engine_wire import zero_id
-from files import write
-from json_fields import required_items, required_text
+from files import json_text, parse_json, read_bytes, write
+from json_fields import required_int, required_items, required_text
 from scratch import scratch_directory
 from store_path_conversion import snapshot
+from error_text import json_result
+from pub::incan_platform.error_text import io_result, store_result
+
+# Where the function and its fingerprint sit in a row of the driver's native fingerprint report
+# `IDENTITY\tNAME\tFINGERPRINT\tPARTITION`.
+pub const FINGERPRINT_NAME_COLUMN: int = 1
+pub const FINGERPRINT_VALUE_COLUMN: int = 2
 
 
 pub def stop_example_engine(binary: str, store: Path) -> Result[None, str]:
@@ -49,7 +56,7 @@ pub def command_proof(output: bytes) -> Result[JsonValue, str]:
     lines = text.split("\n")
     if len(lines) < 2:
         return Err("records command emitted no proof report")
-    return parse(lines[0]).map_err((error) => error.message())
+    return parse_json(lines[0])
 
 
 pub def report_fixture_build(binary: str, project: Path, store: Path, trace: Option[Path] = None) -> Result[JsonValue, str]:
@@ -71,7 +78,7 @@ pub def report_fixture_build(binary: str, project: Path, store: Path, trace: Opt
 
 pub def proof_count(report: JsonValue, name: str) -> Result[int, str]:
     """Read one required producer counter without accepting an absent or nonnumeric field."""
-    return report.require(name).map_err((error) => error.message())?.expect_int().map_err((error) => error.message())
+    return required_int(report, name)
 
 
 pub def lowering_example_run(
@@ -120,7 +127,7 @@ pub model PlanReportPredecessor:
             return Err("the successor used a different Plan report descriptor")
         if not self.path.is_file():
             return Err("the successor removed the preceding Plan report")
-        text = self.path.read_text("utf-8", "strict").map_err((error) => error.message())?
+        text = io_result(self.path.read_text("utf-8", "strict"))?
         if text != self.sentinel:
             return Err("the successor changed the preceding Plan report sentinel")
         return Ok(None)
@@ -131,7 +138,7 @@ pub def mark_plan_report_predecessor(trace: Path, root: Path, prior: Dict[str, s
     requests = plan_report_requests(trace, root)?
     descriptor = changed_plan_report_request(prior, requests)?
     report = Path(descriptor + ".graph-plan-report")
-    report.mkdir(true, true).map_err((error) => error.message())?
+    io_result(report.mkdir(true, true))?
     path = report.joinpath("retained-predecessor")
     sentinel = "previous admitted report remains readable\n"
     write(path, sentinel)?
@@ -140,15 +147,15 @@ pub def mark_plan_report_predecessor(trace: Path, root: Path, prior: Dict[str, s
 
 pub def plan_report_requests(trace: Path, root: Path) -> Result[Dict[str, str], str]:
     """Collect actual unit descriptor requests for this fixture's physical unit directory."""
-    units = root.joinpath("target/incan/units").resolve().map_err((error) => error.message())?
+    units = io_result(root.joinpath("target/incan/units").resolve())?
     mut requests: Dict[str, str] = {}
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-oven-"):
             continue
-        for line in file.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(file.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if not json_text_is(row, "operation", "driver_request") or not json_text_is(row, "outcome", "done"):
                 continue
             key = required_text(row, "key")?
@@ -177,15 +184,15 @@ def changed_plan_report_request(before: Dict[str, str], after: Dict[str, str]) -
 
 pub def plan_report_event_rows(trace: Path, root: Path) -> Result[Dict[str, str], str]:
     """Retain the fixture's actual issued unit, private report and enclosing read windows by raw work identity."""
-    units = root.joinpath("target/incan/units").resolve().map_err((error) => error.message())?
+    units = io_result(root.joinpath("target/incan/units").resolve())?
     mut rows: Dict[str, str] = {}
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().startswith("engine-oven-") or not file.name().endswith(".jsonl"):
             continue
-        for line in file.read_text("utf-8", "strict").map_err((error) => error.message())?.split("\n"):
+        for line in io_result(file.read_text("utf-8", "strict"))?.split("\n"):
             if line == "":
                 continue
-            row = parse(line).map_err((error) => error.message())?
+            row = parse_json(line)?
             if not json_text_is(row, "outcome", "done"):
                 continue
             if not is_plan_report_event_row(row, units)?:
@@ -232,7 +239,7 @@ def plan_events_same_owner(issue: JsonValue, row: JsonValue) -> Result[bool, str
 
 pub def verify_one_module_counts(report: JsonValue) -> Result[None, str]:
     """Preserve the warm request's aggregate lowering and whole-module admission controls."""
-    diagnostic = report.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(report)?
     assert proof_count(report, "plan_function_evaluations")? == 1, diagnostic
     assert proof_count(report, "plan_module_reuses")? == 3, diagnostic
     return Ok(None)
@@ -251,7 +258,7 @@ pub def capture_lowering_report(report: JsonValue, store: Path) -> Result[Loweri
         view = required_text(evidence, "view")?
         if view == "":
             return Err("lowering evidence has no selected project view")
-        selected = snapshot(store, view).map_err((error) => error.message())?
+        selected = store_result(snapshot(store, view))?
         return Ok(LoweringReportSnapshot(report=report, selected=selected.digest))
     # Let both edits finish and keep the ordinary C71 controls before reporting missing evidence.
     return Ok(LoweringReportSnapshot(report=report, selected=""))
@@ -278,7 +285,7 @@ def selected_body_roots(
     proof: Borrowed[LoweringReportSnapshot],
 ) -> Result[tuple[Dict[str, str], Dict[str, str], JsonValue], str]:
     """Keep each canonical owner and its semantic Body root once at the actual selected snapshot."""
-    evidence = proof.report.require("lowering_work").map_err((error) => error.message())?
+    evidence = json_result(proof.report.require("lowering_work"))?
     if proof.selected == "" or not json_text_is(evidence, "snapshot", proof.selected):
         return Err("lowering evidence names another committed snapshot")
     mut roots: Dict[str, str] = {}
@@ -353,7 +360,7 @@ def require_one_read_per_plan_event(
     for work in after.keys():
         if work in before:
             continue
-        row = parse(after[work]).map_err((error) => error.message())?
+        row = parse_json(after[work])?
         if json_text_is(row, "operation", "driver_request"):
             issued.append(row)
         else:
@@ -374,13 +381,14 @@ def require_plan_event_windows(issue: JsonValue, rows: list[JsonValue], edited: 
     for row in rows:
         if not plan_events_same_owner(issue, row)?:
             return Err("the edited Plan event trace spans another request owner")
-        match required_text(row, "operation")?:
+        operation = required_text(row, "operation")?
+        match operation:
             "engine_sidecar_authentication" => reports.append(row)
             "engine_graph_staging" => lowering.append(row)
             "file_read" =>
                 if required_text(row, "key")?.endswith(".event"):
                     reads.append(row)
-            _ => return Err("unexpected Plan event operation")
+            _ => return Err(f"unexpected Plan event operation {operation}")
     if len(reports) != 1 or len(lowering) != 1:
         return Err("the edited request has no unique Plan census and publication windows")
     report = reports[0]
@@ -434,15 +442,15 @@ pub def verify_module_work(previous: Dict[str, int], current: Dict[str, int], ed
 
 pub def verify_comment_only_publication(binary: str, source: Path, store: Path, original: str) -> Result[None, str]:
     """Publish new raw and comment values on an ordinary native cache hit without invalidating code or docs."""
-    before = snapshot(store).map_err((error) => error.message())?
+    before = store_result(snapshot(store))?
     edited = original.replace("# inserted above main", "# retained above main")
     assert edited != original and len(edited.encode("utf-8")) == len(original.encode("utf-8"))
     write(source, edited)?
     report = lowering_example_run(binary, source, store, "hullo")?
-    diagnostic = report.to_json().map_err((error) => error.message())?
+    diagnostic = json_text(report)?
     for counter in ["unit_evaluations", "body_evaluations", "plan_function_evaluations", "native_bakes"]:
         assert proof_count(report, counter)? == 0, diagnostic
-    after = snapshot(store).map_err((error) => error.message())?
+    after = store_result(snapshot(store))?
     assert after.generation > before.generation, "a native cache hit must still publish changed authored source"
 
     raw = raw_source_key("main", "main.incn")
@@ -468,7 +476,7 @@ pub def verify_comment_only_publication(binary: str, source: Path, store: Path, 
 pub def attempt_trace(root: Path, name: str) -> Result[Path, str]:
     """Prepare a separate compiler trace for a measured lowering arm."""
     path = root.joinpath(name)
-    path.mkdir(true, true).map_err((error) => error.message())?
+    io_result(path.mkdir(true, true))?
     return Ok(path)
 
 
@@ -481,10 +489,10 @@ def compiler_trace_count(trace: Option[Path], kind: str, event: str) -> Result[i
     """Count exact trace event fields from the compiler processes this fixture started."""
     mut attempts = 0
     if let Some(directory) = trace:
-        for path in directory.iterdir().map_err((error) => error.message())?:
+        for path in io_result(directory.iterdir())?:
             if not path.name().startswith("engine-compiler-"):
                 continue
-            text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+            text = io_result(path.read_text("utf-8", "strict"))?
             for line in text.split("\n"):
                 if kind in line and event in line:
                     attempts += 1
@@ -518,16 +526,16 @@ pub def verify_generic_runtime_batches() -> Result[None, str]:
     steady_attempts = lowering_attempts(warm_trace)? - seed_attempts
     steady_carriers = compiler_trace_count(warm_trace, trace_line, carrier_event)? - seed_carriers
     steady_unions = compiler_trace_count(warm_trace, trace_line, union_event)? - seed_unions
-    warm_plan = plan.read_bytes().map_err((error) => error.message())?
-    warm_executable = executable.read_bytes().map_err((error) => error.message())?
+    warm_plan = read_bytes(plan)?
+    warm_executable = read_bytes(executable)?
     stop_example_engine(binary, warm_store)?
-    target.remove_tree().map_err((error) => error.message())?
+    io_result(target.remove_tree())?
     fresh_store = root.joinpath("fresh-store")
     fresh_trace = Some(attempt_trace(root, "fresh-trace")?)
     _ = lowering_example_run(binary, source, fresh_store, output, trace=fresh_trace)?
     stop_example_engine(binary, fresh_store)?
-    assert warm_plan == plan.read_bytes().map_err((error) => error.message())?, "two-batch plans differ"
-    assert warm_executable == executable.read_bytes().map_err((error) => error.message())?, "two-batch executables differ"
+    assert warm_plan == read_bytes(plan)?, "two-batch plans differ"
+    assert warm_executable == read_bytes(executable)?, "two-batch executables differ"
     fresh_attempts = lowering_attempts(fresh_trace)?
     verify_stale_runtime_batch(binary, root, source, seed, warm_store)?
     verify_old_runtime_recipe_rebuild(binary, root, source, seed, warm_store)?
@@ -544,8 +552,8 @@ def typed_runtime_fixture_key(source: Path) -> str:
 
 def require_crumb_runtime_recipe(store: Path, source: Path) -> Result[None, str]:
     """Read the compiler-authorized recipe from the fixture's selected home graph."""
-    graph = snapshot(store).map_err((error) => error.message())?
-    selected = get(graph, typed_runtime_fixture_key(source)).map_err((error) => error.message())?
+    graph = store_result(snapshot(store))?
+    selected = store_result(get(graph, typed_runtime_fixture_key(source)))?
     if let Some(value) = selected:
         assert value[:4] == b"CRMB", "the selected runtime recipe is not Crumb"
         batches = decode_runtime_requirement_batches(value)?
@@ -558,20 +566,20 @@ def verify_old_runtime_recipe_rebuild(binary: str, root: Path, source: Path, see
     """An old-only recipe misses on a real edit and retires after the typed plan publication succeeds."""
     old = f"incan.engine.runtime-requirements/1\tprobe\t{source.0}\trelease"
     current = typed_runtime_fixture_key(source)
-    graph = snapshot(store).map_err((error) => error.message())?
+    graph = store_result(snapshot(store))?
     mut edit = begin(graph)
     stage_delete(edit, current)
     stage_put(edit, old, b"incan.plan.runtime-requirements/1\n\x00")
-    selected = commit(edit).map_err((error) => error.message())?
-    assert get(selected, current).map_err((error) => error.message())?.is_none()
-    assert get(selected, old).map_err((error) => error.message())?.is_some()
+    selected = store_result(commit(edit))?
+    assert store_result(get(selected, current))?.is_none()
+    assert store_result(get(selected, old))?.is_some()
     write(source, seed.replace("value + 1", "value + 4"))?
     trace = Some(attempt_trace(root, "old-runtime-recipe")?)
     _ = lowering_example_run(binary, source, store, "4\n7\n1\n7\na\n45", trace=trace)?
     stop_example_engine(binary, store)?
     require_crumb_runtime_recipe(store, source)?
-    after = snapshot(store).map_err((error) => error.message())?
-    assert get(after, old).map_err((error) => error.message())?.is_none(), "legacy recipe was not retired with the typed value"
+    after = store_result(snapshot(store))?
+    assert store_result(get(after, old))?.is_none(), "legacy recipe was not retired with the typed value"
     assert lowering_attempts(trace)? == 3, "the old-only slot did not use ordinary lowering"
     return Ok(None)
 
@@ -581,24 +589,24 @@ def verify_stale_runtime_batch(binary: str, root: Path, source: Path, seed: str,
     stale_saved_runtime_batch(warm_store, source)?
     write(source, seed.replace("value + 1", "value + 3"))?
     target = root.joinpath("target")
-    target.remove_tree().map_err((error) => error.message())?
+    io_result(target.remove_tree())?
     trace = attempt_trace(root, "stale-batch-trace")?
     output = "4\n7\n1\n7\na\n44"
     _ = lowering_example_run(binary, source, warm_store, output, trace=Some(trace))?
     stop_example_engine(binary, warm_store)?
     plan = root.joinpath("native.plan")
     executable = target.joinpath("incan/release/bin/probe")
-    warm_plan = plan.read_bytes().map_err((error) => error.message())?
-    warm_executable = executable.read_bytes().map_err((error) => error.message())?
-    target.remove_tree().map_err((error) => error.message())?
+    warm_plan = read_bytes(plan)?
+    warm_executable = read_bytes(executable)?
+    io_result(target.remove_tree())?
     fresh_store = root.joinpath("fresh-stale-control")
     _ = lowering_example_run(binary, source, fresh_store, output)?
     stop_example_engine(binary, fresh_store)?
-    assert warm_plan == plan.read_bytes().map_err((error) => error.message())?, "stale-batch plan differs from fresh"
-    assert warm_executable == executable.read_bytes().map_err((error) => error.message())?, "stale-batch executable differs from fresh"
-    for path in trace.iterdir().map_err((error) => error.message())?:
+    assert warm_plan == read_bytes(plan)?, "stale-batch plan differs from fresh"
+    assert warm_executable == read_bytes(executable)?, "stale-batch executable differs from fresh"
+    for path in io_result(trace.iterdir())?:
         if path.name().startswith("engine-compiler-"):
-            text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+            text = io_result(path.read_text("utf-8", "strict"))?
             assert "incan_stdlib_primitives::__incan_v0_" not in text, "stale provider binding was read"
     attempts = lowering_attempts(Some(trace))?
     assert attempts == 2, f"stale second batch lowering spans: {attempts}"
@@ -608,8 +616,8 @@ def verify_stale_runtime_batch(binary: str, root: Path, source: Path, seed: str,
 def stale_saved_runtime_batch(store: Path, source: Path) -> Result[None, str]:
     """Replace the second batch's lookup path while retaining the exact typed recipe shape and authority."""
     key = runtime_requirements_key("probe", source.0, "release")
-    graph = snapshot(store).map_err((error) => error.message())?
-    saved = get(graph, key).map_err((error) => error.message())?
+    graph = store_result(snapshot(store))?
+    saved = store_result(get(graph, key))?
     if let Some(value) = saved:
         batches = decode_runtime_requirement_batches(value)?
         assert len(batches) == 2 and len(batches[1]) == 1, "expected two runtime batches and one late binding"
@@ -623,7 +631,7 @@ def stale_saved_runtime_batch(store: Path, source: Path) -> Result[None, str]:
         altered = encode_runtime_requirement_batches([batches[0], [stale]])?
         mut transaction = begin(graph)
         stage_put(transaction, key, altered)
-        _ = commit(transaction).map_err((error) => error.message())?
+        _ = store_result(commit(transaction))?
         return Ok(None)
     return Err("two-batch fixture has no saved runtime recipe")
 

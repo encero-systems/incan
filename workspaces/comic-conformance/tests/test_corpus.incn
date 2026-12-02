@@ -6,36 +6,37 @@ from std.primitives.hash import sha256
 from std.primitives.hex import hexlify
 from std.primitives.text import encode_utf8
 from corpus import load, verify_pin
+from error_text import io_result
 
 
 def test_corrupted_pin_is_refused() -> Result[None, str]:
     """A file whose bytes changed cannot inherit an earlier corpus verification result."""
-    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = io_result(TemporaryDirectory.try_new())?
     path = directory.path().joinpath("data.json")
-    path.write_text("old", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text("old", "utf-8", "strict", None))?
     digest = hexlify(sha256.digest(encode_utf8("old")))
     verify_pin(path, digest)?
-    path.write_text("new", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text("new", "utf-8", "strict", None))?
     assert verify_pin(path, digest).is_err()
     return Ok(None)
 
 
 def test_empty_manifest_is_not_success() -> Result[None, str]:
     """An empty selection is not a zero-failure conformance run."""
-    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = io_result(TemporaryDirectory.try_new())?
     path = directory.path().joinpath("manifest.json")
     empty = "{\"schema\":\"comic.foundation-corpus/1\",\"files\":[],\"text_files\":[]}"
-    path.write_text(empty, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(empty, "utf-8", "strict", None))?
     assert load(path).is_err()
     return Ok(None)
 
 
 def test_duplicate_case_ids_are_refused_after_pin_verification() -> Result[None, str]:
     """A valid digest cannot conceal two cases with one identity in the receipt."""
-    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = io_result(TemporaryDirectory.try_new())?
     root = directory.path()
     data = "{\"operation\":\"member_identity\",\"cases\":[{\"id\":\"same\"},{\"id\":\"same\"}]}"
-    root.joinpath("cases.json").write_text(data, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(root.joinpath("cases.json").write_text(data, "utf-8", "strict", None))?
     digest = hexlify(sha256.digest(encode_utf8(data)))
     manifest = "".join(
         [
@@ -50,7 +51,7 @@ def test_duplicate_case_ids_are_refused_after_pin_verification() -> Result[None,
         ],
     )
     path = root.joinpath("manifest.json")
-    path.write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(manifest, "utf-8", "strict", None))?
     match load(path):
         Ok(_) => return Err("duplicate case was accepted")
         Err(error) =>
@@ -60,13 +61,13 @@ def test_duplicate_case_ids_are_refused_after_pin_verification() -> Result[None,
 
 def test_verified_text_is_retained_after_the_source_changes() -> Result[None, str]:
     """Dispatch uses verified text snapshots even if a source file changes after loading."""
-    directory = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    directory = io_result(TemporaryDirectory.try_new())?
     root = directory.path()
     data = "{\"operation\":\"text_read\",\"cases\":[{\"id\":\"snapshot\"}]}"
-    root.joinpath("cases.json").write_text(data, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(root.joinpath("cases.json").write_text(data, "utf-8", "strict", None))?
     digest = hexlify(sha256.digest(encode_utf8(data)))
     text_path = root.joinpath("input.comic")
-    text_path.write_text("old", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(text_path.write_text("old", "utf-8", "strict", None))?
     text_digest = hexlify(sha256.digest(encode_utf8("old")))
     manifest = "".join(
         [
@@ -84,9 +85,9 @@ def test_verified_text_is_retained_after_the_source_changes() -> Result[None, st
         ],
     )
     path = root.joinpath("manifest.json")
-    path.write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(manifest, "utf-8", "strict", None))?
     corpus = load(path)?
-    text_path.write_text("new", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(text_path.write_text("new", "utf-8", "strict", None))?
     assert corpus.texts["input.comic"] == b"old"
     assert load(path).is_err()
     return Ok(None)

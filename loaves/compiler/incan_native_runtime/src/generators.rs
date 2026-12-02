@@ -6,6 +6,8 @@ use std::collections::HashSet;
 
 use incan_std_primitives::iter::{Generator, batch, enumerate, nonnegative_count, range, zip};
 
+use crate::integer_helpers::int_length;
+
 /// Poll once, appending the item on success and leaving `output` unchanged on exhaustion.
 pub fn poll_generator<T>(values: &mut Generator<T>, output: &mut Vec<T>) -> bool {
     match values.poll() {
@@ -261,7 +263,7 @@ pub fn filter_bool_generator(values: Generator<bool>, predicate: fn(bool) -> boo
 
 /// Drain and count the remaining items.
 pub fn count_generator<T: 'static>(values: Generator<T>) -> i64 {
-    values.count() as i64
+    int_length(values.count())
 }
 
 /// Drain and sum the remaining integers with the release runtime's wrapping addition.

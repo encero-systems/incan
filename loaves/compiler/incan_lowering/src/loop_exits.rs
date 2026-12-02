@@ -2,6 +2,8 @@
 
 use incan_mir_plan_native::{BasicBlock, TerminatorKind};
 
+use crate::plan_indices::table_position;
+
 /// Report whether any block from `start` onward has an edge to `target`.
 ///
 /// A loop's exit block is allocated before its body and only the body's own blocks can leave the loop, so a loop whose
@@ -9,7 +11,7 @@ use incan_mir_plan_native::{BasicBlock, TerminatorKind};
 pub fn exits_to(blocks: &[BasicBlock], start: i64, target: i64) -> bool {
     blocks
         .iter()
-        .skip(start.max(0) as usize)
+        .skip(table_position(start.max(0)))
         .any(|block| edges_to(&block.terminator.kind, target))
 }
 

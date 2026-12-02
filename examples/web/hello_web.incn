@@ -19,11 +19,15 @@ from std.serde import json
 # Models for JSON responses
 @derive(json)
 model Greeting:
+    """Carry the personalized message in the JSON greeting."""
+
     message: str
 
 
 @derive(json)
 model User:
+    """Describe a simulated user returned by the example API."""
+
     id: int
     name: str
     email: str

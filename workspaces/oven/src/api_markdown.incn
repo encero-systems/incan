@@ -5,6 +5,7 @@ bounds, and docstrings, and partials name their target and presets.
 """
 
 from std.json import JsonValue
+from json_fields import array_value
 
 
 pub def api_markdown(api: JsonValue) -> Result[str, str]:
@@ -188,7 +189,7 @@ def items(value: Option[JsonValue]) -> Result[list[JsonValue], str]:
         Some(found) =>
             if found.is_null():
                 return Ok([])
-            return found.expect_array().map_err((error) => error.message())
+            return array_value(found)
 
 
 def texts(value: Option[JsonValue]) -> Result[list[str], str]:

@@ -3,7 +3,7 @@ description = "The lowering from checked Body IR to native plans"
 license = "Apache-2.0"
 name = "incan_lowering"
 private = true
-version = "0.6.0-dev.10"
+version = "0.6.0-dev.11"
 
 [rust]
 edition = "2024"
@@ -27,3 +27,4 @@ postcard = { default-features = false, features = ["use-std"], loaf = "crates-io
 serde = { features = ["derive"], loaf = "crates-io/serde", version = "1.0" }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0" }
 sha2 = { loaf = "crates-io/sha2", version = "0.10.9" }
+thiserror = { loaf = "crates-io/thiserror", version = "2.0" }

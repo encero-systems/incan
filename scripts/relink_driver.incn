@@ -16,7 +16,8 @@ from std.fs import Path
 from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import write_stderr
+from pub::incan_platform.path_components import has_unnamed_component
+from check_support import io_result, json_result, make_directory, write_stderr
 from native_build import (
     NativeContext,
     StandardGeneration,
@@ -167,7 +168,7 @@ pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
     the relink log, and a release's default jobs. A lane machine is shared, so each step may take up to an hour.
     """
     evidence = relink.log.parent().joinpath("relink-standard")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(evidence)?
     return Ok(
         NativeContext(
             repo=relink.repo,
@@ -203,7 +204,7 @@ def seed_tool_source(relink: Relink) -> Result[Path, str]:
     candidate = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
     root = relink.bootstrap.parent().joinpath("seed-tool-source")
     if root.exists():
-        root.remove_tree().map_err((error) => error.message())?
+        io_result(root.remove_tree())?
     _ = command_text("git", ["clone", "--quiet", "--shared", "--no-checkout", relink.repo.0, root.0])?
     _ = command_text("git", ["-C", root.0, "checkout", "--quiet", "--detach", candidate])?
     mut restore = ["-C", root.0, "restore", f"--source={seed}", "--staged", "--worktree", "--"]
@@ -238,16 +239,16 @@ pub def withdraw_installed_providers(home: Path) -> Result[None, str]:
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     loaves = toolchain.joinpath("loaves")
     if loaves.is_symlink():
-        loaves.unlink().map_err((error) => error.message())?
+        io_result(loaves.unlink())?
     elif loaves.exists():
-        loaves.remove_tree().map_err((error) => error.message())?
+        io_result(loaves.remove_tree())?
     support = home.joinpath("native-support")
     if support.exists():
-        support.remove_tree().map_err((error) => error.message())?
-    mut fields = read_manifest(toolchain)?.expect_object().map_err((error) => error.message())?
+        io_result(support.remove_tree())?
+    mut fields = json_result(read_manifest(toolchain)?.expect_object())?
     fields["externs"] = JsonValue.array([])
     fields["search"] = JsonValue.array([])
-    text = JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())?
+    text = json_result(JsonValue.object(fields).to_pretty_json())?
     return replace_text(toolchain.joinpath("toolchain.json"), text)
 
 
@@ -261,16 +262,16 @@ pub def prepare_compiler_home(
     Installed producers are validated against current source by Oven. Removing a shared root would rebake a second code
     generation variant while the runtime and standard Loaves still require the installed producer's exact bytes.
     """
-    compiler_home.mkdir(true, true).map_err((error) => error.message())?
-    installed = installed_home.resolve().map_err((error) => error.message())?
-    compiler = compiler_home.resolve().map_err((error) => error.message())?
+    make_directory(compiler_home)?
+    installed = io_result(installed_home.resolve())?
+    compiler = io_result(compiler_home.resolve())?
     if installed.0 == compiler.0:
         return Err("compiler home must be distinct from the installation")
     selected = installed.joinpath(TOOLCHAIN_DIRECTORY)
     destination = compiler.joinpath(TOOLCHAIN_DIRECTORY)
     if not selected.joinpath("toolchain.json").is_file():
         return Err(f"missing installed manifest: {selected.0}/toolchain.json")
-    destination.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(destination)?
     # Loaf facts name native artifacts under `native/` and the registry closure names units under `registry/`, both
     # relative to the toolchain directory, so the compiler home selects the installed trees rather than a copy.
     nested = compiler.parent().0 == installed.0
@@ -306,7 +307,7 @@ pub def refresh_compiler_home(
     pending = readmission_marker(compiler_home)
     if admit and pending.is_file():
         readmit(builder, compiler_home, removed)?
-        pending.unlink().map_err((error) => error.message())?
+        io_result(pending.unlink())?
     return Ok(None)
 
 
@@ -330,13 +331,13 @@ def share_tree(
     if not source.exists():
         return Ok(false)
     if link.is_symlink() or link.exists():
-        current = link.resolve().map_err((error) => error.message())?
-        wanted = source.resolve().map_err((error) => error.message())?
+        current = io_result(link.resolve())?
+        wanted = io_result(source.resolve())?
         if not link.is_symlink() or current.0 != wanted.0:
             return Err(f"derived home already selects another {link.name()} tree: {link.0}")
         return Ok(false)
     request_readmission(pending)?
-    link.symlink_to(spelling.unwrap_or(source)).map_err((error) => error.message())?
+    io_result(link.symlink_to(spelling.unwrap_or(source)))?
     return Ok(true)
 
 
@@ -350,16 +351,16 @@ def bind_runtime_sysroot(
     alias = source.joinpath(RUST_SYSROOT)
     if sysroot != RUST_SYSROOT or not alias.is_symlink():
         return Ok((absolute(sysroot, source.0), false))
-    root = alias.resolve().map_err((error) => error.message())?
+    root = io_result(alias.resolve())?
     source_home = source.parent().parent()
     destination_home = destination.parent().parent()
     local = source_home.joinpath(LOCAL_RUNTIME_CACHE)
     mut cache_changed = false
     # A local retained generation is recognized through the destination's installed-rust cache link. Release
     # generations already carry a shared release-rust location and need only the sibling sysroot alias.
-    if local.is_dir() and root.parent().parent().0 == local.resolve().map_err((error) => error.message())?.0:
+    if local.is_dir() and root.parent().parent().0 == io_result(local.resolve())?.0:
         link = destination_home.joinpath(LOCAL_RUNTIME_CACHE)
-        link.parent().mkdir(true, true).map_err((error) => error.message())?
+        make_directory(link.parent())?
         spelling = match destination_home.parent().0 == source_home.0:
             true => Some(Path(f"../../{LOCAL_RUNTIME_CACHE}"))
             false => None
@@ -371,17 +372,17 @@ def bind_runtime_sysroot(
 def replace_runtime_alias(link: Path, root: Path, pending: Option[Path]) -> Result[bool, str]:
     """Select one physical runtime with a same-filesystem rename while keeping all generation directories intact."""
     if link.is_symlink():
-        if link.exists() and link.resolve().map_err((error) => error.message())?.0 == root.0:
+        if link.exists() and io_result(link.resolve())?.0 == root.0:
             return Ok(false)
     elif link.exists():
         return Err(f"runtime alias would replace a non-symlink: {link.0}")
     request_readmission(pending)?
     # The staging directory is a child of the link's directory, so move publishes the symlink by rename.
     location = Some(link.parent())
-    temporary = TemporaryDirectory.try_new_with("sysroot-", "", location).map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new_with("sysroot-", "", location))?
     staged = temporary.path().joinpath(RUST_SYSROOT)
-    staged.symlink_to(root).map_err((error) => error.message())?
-    _ = staged.move(link).map_err((error) => error.message())?
+    io_result(staged.symlink_to(root))?
+    _ = io_result(staged.move(link))?
     return Ok(true)
 
 
@@ -408,14 +409,14 @@ def compiler_manifest(manifest: JsonValue, base: str, sysroot: str) -> Result[st
         )
         mut externs: list[JsonValue] = []
         for entry in manifest_entries(manifest, "externs")?:
-            mut extern = entry.expect_object().map_err((error) => error.message())?
+            mut extern = json_result(entry.expect_object())?
             extern["path"] = JsonValue.string(compiler_registry_path(manifest_text(entry, "path")?, base))
             externs.append(JsonValue.object(extern))
         fields["externs"] = JsonValue.array(externs)
         fields["registry_units"] = JsonValue.string(units)
         if lock != "":
             fields["registry_lock"] = JsonValue.string(lock)
-    return JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())
+    return json_result(JsonValue.object(fields).to_pretty_json())
 
 
 def compiler_registry_path(path: str, base: str) -> str:
@@ -427,8 +428,7 @@ def compiler_registry_path(path: str, base: str) -> str:
     prefix = registry + "/"
     if installed.startswith(prefix):
         suffix = installed[len(prefix):]
-        components = suffix.split("/")
-        if "" not in components and "." not in components and ".." not in components:
+        if not has_unnamed_component(suffix):
             return "registry/" + suffix
     return installed
 
@@ -445,19 +445,19 @@ pub def release_seed_manifest(manifest: JsonValue, seed: Path, candidate: Path) 
     sysroot, _ = bind_runtime_sysroot(seed, candidate, manifest_text(manifest, "sysroot")?, None)?
     if sysroot != RUST_SYSROOT:
         # Keep the release's convenience alias for a configured absolute seed path.
-        candidate.joinpath(RUST_SYSROOT).symlink_to(Path(sysroot)).map_err((error) => error.message())?
+        io_result(candidate.joinpath(RUST_SYSROOT).symlink_to(Path(sysroot)))?
     return absolute_manifest(manifest, seed.0, Some(sysroot))
 
 
 pub def absolute_manifest(manifest: JsonValue, base: str, sysroot: Option[str] = None) -> Result[str, str]:
     """Make installed artifact paths absolute and keep an explicitly bound destination sysroot."""
     fields = absolute_fields(manifest, base, sysroot)?
-    return JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())
+    return json_result(JsonValue.object(fields).to_pretty_json())
 
 
 def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Result[Dict[str, JsonValue], str]:
     """The installed manifest's fields made absolute against `base`, with any locally bound sysroot preserved."""
-    mut fields = manifest.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(manifest.expect_object())?
     fields["driver"] = JsonValue.string(absolute(manifest_text(manifest, "driver")?, base))
     selected_sysroot = match sysroot:
         Some(bound) => bound
@@ -468,7 +468,7 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
         fields[key] = JsonValue.array([JsonValue.string(absolute(path, base)) for path in paths])
     mut externs: list[JsonValue] = []
     for entry in manifest_entries(manifest, "externs")?:
-        mut extern = entry.expect_object().map_err((error) => error.message())?
+        mut extern = json_result(entry.expect_object())?
         extern["path"] = JsonValue.string(absolute(manifest_text(entry, "path")?, base))
         externs.append(JsonValue.object(extern))
     fields["externs"] = JsonValue.array(externs)
@@ -481,8 +481,8 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
             None => pass
     match manifest.get("compiler_records"):
         Some(value) =>
-            mut records = value.expect_object().map_err((error) => error.message())?
-            root = records["root"].expect_str().map_err((error) => error.message())?
+            mut records = json_result(value.expect_object())?
+            root = json_result(records["root"].expect_str())?
             records["root"] = JsonValue.string(absolute(root, base))
             fields["compiler_records"] = JsonValue.object(records)
         None => pass
@@ -491,7 +491,7 @@ def absolute_fields(manifest: JsonValue, base: str, sysroot: Option[str]) -> Res
 
 def build_driver(relink: Relink, sysroot: str, compiler_home: Path, log: Path) -> Result[DriverBuild, str]:
     """Build the driver with Oven against the compiler home, keeping the full build output in `log`."""
-    log.parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(log.parent())?
     mut command = Command.new(relink.builder)
     command.current_dir(relink.repo.0).arg("build").arg(str(DRIVER_LOAF)).arg("--profile").arg(relink.profile)
     command.env("OVEN_TRACE", "-").env("RUSTC", f"{sysroot}/bin/rustc")
@@ -550,7 +550,7 @@ pub def install_driver(
     linker_present = installed_pair_member(linker, companion_digest)?
     if driver_present and not linker_present:
         return Err(f"driver and development linker generation is missing an installed companion: {linker.0}")
-    toolchain.joinpath("bin").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(toolchain.joinpath("bin"))?
     # Complete the companion first so an interrupted placement cannot leave a published driver without it.
     if not linker_present:
         place_pair_member(companion, linker, companion_digest)?
@@ -558,7 +558,7 @@ pub def install_driver(
         place_pair_member(built, driver, driver_digest)?
     abi = publish_standard_abi(toolchain.joinpath("rust-abi"), driver, sysroot, extract_abi)?
     # Manifest paths stay relative so a copied or moved home still selects both installed siblings.
-    mut fields = manifest.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(manifest.expect_object())?
     fields["driver"] = JsonValue.string(f"bin/{driver.name()}")
     fields["rust_abi"] = JsonValue.array([JsonValue.string(f"rust-abi/{abi.name()}")])
     fields["codegraph_on_request"] = JsonValue.bool(true)
@@ -578,7 +578,7 @@ pub def install_driver(
     for key in fields.keys():
         if key != "compiler_records":
             retained[key] = fields[key]
-    selected = JsonValue.object(retained).to_pretty_json().map_err((error) => error.message())?
+    selected = json_result(JsonValue.object(retained).to_pretty_json())?
     if selected != original:
         replace_text(manifest_path, selected)?
     return Ok(driver)
@@ -600,12 +600,12 @@ def installed_pair_member(path: Path, expected: str) -> Result[bool, str]:
 
 def place_pair_member(source: Path, destination: Path, expected: str) -> Result[None, str]:
     """Copy and verify in private, then create the final name without replacing a reader's file."""
-    temporary = TemporaryDirectory.try_new_with(".relink-bin-", "", Some(destination.parent())).map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new_with(".relink-bin-", "", Some(destination.parent())))?
     staged = temporary.path().joinpath(destination.name())
-    _ = source.copy(staged, true, true).map_err((error) => error.message())?
+    _ = io_result(source.copy(staged, true, true))?
     if digest(staged)? != expected:
         return Err(f"driver and development linker generation changed while copying: {source.0}")
-    return destination.hardlink_to(staged).map_err((error) => error.message())
+    return io_result(destination.hardlink_to(staged))
 
 
 def publish_standard_abi(
@@ -616,9 +616,9 @@ def publish_standard_abi(
 
     A sysroot's location and the driver pair cannot certify the metadata read by the extractor.
     """
-    selected = Path(sysroot).resolve().map_err((error) => error.message())?
-    directory.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory.try_new_with(".relink-abi-", "", Some(directory)).map_err((error) => error.message())?
+    selected = io_result(Path(sysroot).resolve())?
+    make_directory(directory)?
+    temporary = io_result(TemporaryDirectory.try_new_with(".relink-abi-", "", Some(directory)))?
     staged = temporary.path().joinpath("std.rustabi")
     extract(driver, selected.0, staged)?
     expected = digest(staged)?
@@ -627,7 +627,7 @@ def publish_standard_abi(
         if installed.is_symlink() or not installed.is_file() or digest(installed)? != expected:
             return Err(f"standard Rust ABI conflicts with an installed generation: {installed.0}")
     else:
-        installed.hardlink_to(staged).map_err((error) => error.message())?
+        io_result(installed.hardlink_to(staged))?
     return Ok(installed)
 
 
@@ -649,7 +649,7 @@ def standard_abi(driver: Path, sysroot: str, abi: Path) -> Result[None, str]:
 
 def read_manifest(toolchain: Path) -> Result[JsonValue, str]:
     """Parse a toolchain's `toolchain.json`."""
-    return JsonValue.parse(read_text(toolchain.joinpath("toolchain.json"))?).map_err((error) => error.message())
+    return json_result(JsonValue.parse(read_text(toolchain.joinpath("toolchain.json"))?))
 
 
 def manifest_text(manifest: JsonValue, key: str) -> Result[str, str]:

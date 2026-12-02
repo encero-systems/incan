@@ -1,6 +1,12 @@
 //! C binding record ids and records.
 
-use super::*;
+use super::{
+    CBindingEnum, CBindingEnumVariant, CBindingOutcome, CBindingParameter, CBindingResource, CBindingStruct,
+    CBindingStructField, CBindingSymbol, CBindingType, COutputMode, CResourceAccess, CodegraphCBindingBuffer,
+    CodegraphCBindingEnum, CodegraphCBindingEnumVariant, CodegraphCBindingOutcome, CodegraphCBindingParameter,
+    CodegraphCBindingResource, CodegraphCBindingStruct, CodegraphCBindingStructField, CodegraphCBindingSymbol,
+    CodegraphCBindingType, Declaration, ParsedModule, Span, declaration_id, sanitize_record_label, scalar_type_as_str,
+};
 
 /// Construct the stable record identity shared by a checked C binding declaration and every raw call that selects it.
 pub(super) fn c_binding_record_id(module_id: &str, binding: &str) -> String {

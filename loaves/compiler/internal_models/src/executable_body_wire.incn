@@ -18,6 +18,12 @@ const BODY: bytes = b"\x02\xff\x73\xc4\xb3\x17\x00"
 const MODULE: bytes = b"\x70\x27\x49\xa1\x72\x4a\x00"
 pub const EXECUTABLE_GRAPH_INPUT: str = "executable-graph-format"
 pub const EXECUTABLE_GRAPH_FORMAT: bytes = b"incan.graph.checked-executable/1"
+# Where each field sits in the list `read_executable_owner_header` returns.
+pub const OWNER_HEADER_IDENTITY: int = 0
+pub const OWNER_HEADER_SOURCE: int = 1
+pub const OWNER_HEADER_NAME: int = 2
+pub const OWNER_HEADER_SYMBOL: int = 3
+pub const OWNER_HEADER_SCOPE: int = 4
 
 
 pub def executable_graph_output_marker() -> str:

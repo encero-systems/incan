@@ -1,0 +1,54 @@
+"""Observe the exact pinned compiler child and its controlled dependency receipt."""
+
+from rust::std::process import Command, Stdio
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text, read
+from indexed_link_archive import ArchiveObject
+from observation import file_digest, trace
+from rust_freshness import dependency_inputs
+from rust_link_plan import LinkInvocation, verify_link_reads
+from rust_target import decoded
+from pub::incan_platform.error_text import io_result
+
+
+pub def compile_link_object(invocation: LinkInvocation) -> Result[ArchiveObject, str]:
+    """Run one admitted ordinary C/assembly compiler and require a complete bound output and read set."""
+    if invocation.derived_object.exists() or invocation.dependency_file.exists():
+        return Err(f"{invocation.derived_object.0}: native object request no longer owns fresh outputs")
+    expected = invocation.owner_digests.get(invocation.program.0, "")
+    if expected == "" or "sha256:" + file_digest(invocation.program)? != expected:
+        return Err(f"{invocation.program.0}: selected compiler executable changed before launch")
+    mut command = Command.new(invocation.program.0)
+    command.current_dir(invocation.cwd.0)
+    command.args(invocation.arguments)
+    command.env_clear()
+    command.env("LC_ALL", "C")
+    command.stdin(Stdio.null()).stdout(Stdio.piped()).stderr(Stdio.piped())
+    argv = json_text(JsonValue.array([JsonValue.string(arg) for arg in invocation.arguments]))?
+    trace(f"publisher-native launch owner={invocation.owner} program={invocation.program.0} cwd={invocation.cwd.0} argv={argv}")
+    child = command.spawn().map_err((error) => f"{invocation.program.0}: {error.to_string()}")?
+    pid = child.id()
+    trace(f"publisher-native child={pid} owner={invocation.owner} object={invocation.derived_object.0}")
+    outcome = child.wait_with_output().map_err((error) => f"cannot wait for compiler child {pid}: {error.to_string()}")?
+    status = outcome.status.code().unwrap_or(-1)
+    trace(f"publisher-native child={pid} exit={status} object={invocation.derived_object.0}")
+    if not outcome.status.success():
+        return Err(f"{invocation.derived_object.0}: compiler child {pid} failed:\n{decoded(outcome.stderr)}")
+    if "sha256:" + file_digest(invocation.program)? != expected:
+        return Err(f"{invocation.program.0}: selected compiler executable changed during replay")
+    object = require_output(invocation.derived_object)?
+    dependencies = require_output(invocation.dependency_file)?
+    observed, _variables = dependency_inputs(read(dependencies)?)?
+    verify_link_reads(invocation, observed)?
+    return Ok(ArchiveObject(name=object.name(), path=object, digest="sha256:" + file_digest(object)?))
+
+
+def require_output(path: Path) -> Result[Path, str]:
+    """Use only the actual completed regular file at the assigned physical output path."""
+    if path.is_symlink() or not path.is_file():
+        return Err(f"{path.0}: required native compiler output is not a regular file")
+    resolved = io_result(path.resolve())?
+    if path.0 != resolved.0:
+        return Err(f"{path.0}: native compiler output crossed a symbolic link")
+    return Ok(resolved)

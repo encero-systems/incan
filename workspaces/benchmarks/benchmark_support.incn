@@ -7,12 +7,41 @@ from rust::std::string import String as RustString
 from rust::std::time import Instant
 from std.datetime.civil import DateTime
 from std.encoding.hex import hexlify
-from std.environ import get_or
-from std.fs import Path
-from std.hash import file_digest
-from std.json import JsonValue
+from std.environ import EnvironError, get_or
+from std.fs import IoError, Path
+from std.hash import HashError, file_digest
+from std.json import JsonError, JsonValue
 
-pub const TOOLCHAIN_NAME: str = "0.6.0-dev.10"
+pub const TOOLCHAIN_NAME: str = "0.6.0-dev.11"
+
+
+pub def io_result[T](result: Result[T, IoError]) -> Result[T, str]:
+    """`result` with a filesystem failure as its own message, which names the operation and the path."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def json_result[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """`result` with a JSON failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def environ_result[T](result: Result[T, EnvironError]) -> Result[T, str]:
+    """`result` with an environment failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def hash_result[T](result: Result[T, HashError]) -> Result[T, str]:
+    """`result` with a digest failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
 
 
 pub model BenchmarkToolchain:
@@ -42,12 +71,16 @@ pub def select_toolchain() -> Result[BenchmarkToolchain, str]:
     manifest_path = root.joinpath("toolchain.json")
     if not manifest_path.is_file():
         return Err(f"missing installed toolchain manifest: {manifest_path.0}")
-    manifest = JsonValue.parse(read(manifest_path)?).map_err((error) => error.message())?
-    driver = located(root, required_text(manifest, "driver")?)
-    sysroot = located(root, required_text(manifest, "sysroot")?)
+    manifest = JsonValue
+        .parse(read(manifest_path)?)
+        .map_err((error) => f"invalid installed toolchain manifest {manifest_path.0}: {error.message()}")?
+    driver = located(root, required_text(manifest, manifest_path, "driver")?)
+    sysroot = located(root, required_text(manifest, manifest_path, "sysroot")?)
     rustc = sysroot.joinpath("bin/rustc")
-    if not driver.is_file() or not rustc.is_file():
-        return Err("installed toolchain is incomplete")
+    if not driver.is_file():
+        return Err(f"missing installed driver selected by {manifest_path.0}: {driver.0}")
+    if not rustc.is_file():
+        return Err(f"missing installed rustc selected by {manifest_path.0}: {rustc.0}")
     return Ok(BenchmarkToolchain(incan=incan, home=home, driver=driver, rustc=rustc))
 
 
@@ -95,7 +128,7 @@ pub def identity(root: Path, toolchain: BenchmarkToolchain, evidence: Path) -> R
     commit = require("git", ["rev-parse", "HEAD"], root)?.stdout.strip()
     rust_version = require(toolchain.rustc.0, ["--version"], root)?.stdout.strip()
     python_version = require("python3", ["--version"], root)?.stdout.strip()
-    digest = hexlify(file_digest(toolchain.driver, "sha256").map_err((error) => error.message())?)
+    digest = hexlify(hash_result(file_digest(toolchain.driver, "sha256"))?)
     mut text = f"Measured: {DateTime.utc_now().isoformat()}Z\n\nCommit: `{commit}`\n\n"
     text += f"Toolchain: `{TOOLCHAIN_NAME}`; driver SHA-256: `{digest}`.\n\n"
     text += f"Rust: `{rust_version}`; Python: `{python_version}`; host: `{OS} {ARCH}`.\n\n"
@@ -106,13 +139,14 @@ pub def identity(root: Path, toolchain: BenchmarkToolchain, evidence: Path) -> R
 pub def repository_root() -> Result[Path, str]:
     """Find the repository above the current benchmark executable."""
     binary = current_exe().map_err((error) => error.to_string())?
-    mut directory = Path(binary.to_string_lossy().into_owned()).parent()
+    executable = Path(binary.to_string_lossy().into_owned())
+    mut directory = executable.parent()
     while true:
         if directory.joinpath("AGENTS.md").is_file() and directory.joinpath("workspaces/benchmarks").is_dir():
             return Ok(directory)
         parent = directory.parent()
         if parent.0 in [directory.0, "", "."]:
-            return Err("cannot find the repository above the benchmark program")
+            return Err(f"cannot find the benchmark repository above {executable.0}")
         directory = parent
 
 
@@ -136,6 +170,9 @@ def located(root: Path, value: str) -> Path:
     return root.joinpath(value)
 
 
-def required_text(value: JsonValue, key: str) -> Result[str, str]:
-    """Read one required manifest string field."""
-    return value.require(key).and_then((entry) => entry.expect_str()).map_err((error) => f"{key}: {error.message()}")
+def required_text(value: JsonValue, path: Path, key: str) -> Result[str, str]:
+    """Read one required manifest string field and identify its file if invalid."""
+    return value
+        .require(key)
+        .and_then((entry) => entry.expect_str())
+        .map_err((error) => f"{path.0}, field {key}: {error.message()}")

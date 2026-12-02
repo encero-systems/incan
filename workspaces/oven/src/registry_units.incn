@@ -3,6 +3,7 @@
 from std.fs import Path
 from rust_activation import version_matches
 from semver_req import compare_version_order, parse_version
+from error_text import intake_result
 
 # The two routes a crate the registry does not publish has, appended to its refusal.
 const UNPUBLISHED_HINT: str = "  = hint: declare it as a local Rust facet, `ALIAS = { loaf = \"NAME\", path = \"DIR\" }`, or publish it to the registry"
@@ -45,7 +46,7 @@ pub model RegistryUnit:
         """Require the authored version and every requested feature without treating feature supersets as identity."""
         if self.loaf != selection.loaf:
             return Ok(false)
-        if not version_matches(selection.requirement, self.version, self.loaf).map_err((error) => error.message())?:
+        if not intake_result(version_matches(selection.requirement, self.version, self.loaf))?:
             return Ok(false)
         return Ok(len([feature for feature in selection.features if feature not in self.features]) == 0)
 

@@ -40,6 +40,7 @@ use crate::native_type_identity::{
 };
 use crate::nominal_instances::{NominalInstance, specialize_nominals_with_instances};
 use crate::options::{ClosedCarrierSignatures, intrinsic_declarations};
+use crate::plan_indices::plan_index;
 use crate::plan_modules::PlanAdmissions;
 use crate::program_context::{ProgramContext, extend_program_context};
 use crate::program_entries::{
@@ -265,60 +266,22 @@ fn lowered_plan(
     let sources = inputs.sources;
     let files = inputs.files;
     // 1. Validate the checked inputs and prepare their shared layouts.
-    let source_files = source_file_index(modules, files)?;
-    let entry = checked_entry(modules, inputs.entry)?;
-    let empty_templates = index_constructors(&[], &source_files, inputs.package_versions);
-    let contexts = plan_contexts(
-        modules,
-        sources,
-        files,
-        inputs.entry,
-        trace,
-        &source_files,
-        inputs.package_versions,
-        &modules[entry],
-        &empty_templates,
-    )?;
-    let PlanContexts {
+    let PreparedLowering {
+        source_files,
+        entry,
         source_context,
         template_constructors,
         owners,
         context,
         nominal_instances,
         template_references,
-    } = contexts;
-    let shared_source_context = Arc::new(source_context);
-    let context = Arc::new(context);
-    let mut closed_carrier_signatures = ClosedCarrierSignatures::default();
-    let (constructor_table, body_indices, unions, initial_intrinsics) = layout_tables(
-        &context,
-        &files[entry],
-        &source_files,
-        inputs.package_versions,
-        Vec::new(),
-        Some(&mut closed_carrier_signatures),
-    )?;
-    let constructors = Arc::new(with_generic_constructor_arities(
-        constructor_table,
-        &template_constructors,
-    ));
-    let mut intrinsics = initial_intrinsics;
-    let mut inventories = Inventories::default();
-    let mut program = initial_plan_roots(
-        constructors.clone(),
-        body_indices,
-        &context,
-        &files[entry],
-        &mut intrinsics,
-        &nominal_instances,
-        inputs.kind,
-        &unions,
-        inputs.overflow_checks,
-        trace,
-        &mut inventories,
-    )?;
-    program.recorded = Arc::clone(inputs.recorded_layouts);
-    program.member_owners = Arc::clone(inputs.member_owners);
+        closed_carrier_signatures,
+        constructors,
+        unions,
+        mut intrinsics,
+        mut inventories,
+        mut program,
+    } = prepared_lowering(modules, inputs, trace)?;
     let mut emitted_frames = no_emitted_frames();
     // 2. Lower ordinary frames and static initializers exactly once.
     let instance_products = instance_transport(
@@ -330,7 +293,7 @@ fn lowered_plan(
     );
     lower_ordinary_bodies(
         &context,
-        &shared_source_context,
+        &source_context,
         &source_files,
         inputs.package_versions,
         &mut program,
@@ -363,62 +326,33 @@ fn lowered_plan(
         0,
     )?;
     let requirements = selected_runtime_requirements(&context, &inventories.externals, &inventories.functions)?;
+    let finishing = Finishing {
+        template_constructors: Arc::new(template_constructors),
+        constructors,
+        source_context,
+        template_references,
+        context,
+        program,
+        entry_owner: owners[entry].clone(),
+        entry_file: files[entry].clone(),
+        owners,
+        sources: sources.to_vec(),
+        files: files.to_vec(),
+        intrinsics,
+        closed_carrier_signatures,
+        inventories,
+        emitted_frames,
+        statics,
+        unions,
+        retained_nominals: nominal_instances,
+        products: instance_products,
+    };
     if !requirements.is_empty() {
-        return Ok(UnitPlanning::NeedsRuntime(
-            UnitContinuation {
-                source_context: shared_source_context,
-                template_constructors: Arc::new(template_constructors),
-                entry_owner: owners[entry].clone(),
-                entry_file: files[entry].clone(),
-                owners,
-                sources: sources.to_vec(),
-                files: files.to_vec(),
-                context,
-                template_references,
-                constructors,
-                program,
-                unions,
-                nominal_instances,
-                intrinsic_layouts: intrinsics,
-                closed_carrier_signatures,
-                layout_inputs_grew: false,
-                models: inventories.models,
-                enums: inventories.enums,
-                functions: inventories.functions,
-                externals: inventories.externals,
-                instances: inventories.instances,
-                emitted_frames,
-                statics,
-                instance_products,
-            },
-            requirements,
-        ));
+        return Ok(UnitPlanning::NeedsRuntime(finishing.into_continuation(), requirements));
     }
     // 3. Complete instances and publish the plan when no declaration resolution is needed.
-    let entry_owner = owners[entry].clone();
-    let entry_file = files[entry].clone();
     finish_unit_plan(
-        Finishing {
-            template_constructors: Arc::new(template_constructors),
-            constructors,
-            source_context: shared_source_context,
-            template_references,
-            context,
-            program,
-            owners,
-            sources: sources.to_vec(),
-            files: files.to_vec(),
-            entry_owner,
-            entry_file,
-            intrinsics,
-            closed_carrier_signatures,
-            inventories,
-            emitted_frames,
-            statics,
-            unions,
-            retained_nominals: nominal_instances,
-            products: instance_products,
-        },
+        finishing,
         inputs.kind,
         inputs.tests,
         inputs.linked_static_exports,
@@ -427,12 +361,137 @@ fn lowered_plan(
     )
 }
 
+/// A unit's checked inputs prepared for lowering: its contexts, layout tables, inventories and plan roots.
+struct PreparedLowering {
+    source_files: BTreeMap<String, String>,
+    entry: usize,
+    source_context: Arc<BodyIrModule>,
+    template_constructors: ConstructorIndex,
+    owners: Vec<String>,
+    context: Arc<BodyIrModule>,
+    nominal_instances: Vec<NominalInstance>,
+    template_references: Vec<String>,
+    closed_carrier_signatures: ClosedCarrierSignatures,
+    constructors: Arc<ConstructorIndex>,
+    unions: Vec<IncanType>,
+    intrinsics: Vec<EnumDeclaration>,
+    inventories: Inventories,
+    program: ProgramContext,
+}
+
+/// Validate the checked inputs, then prepare their shared contexts, layout tables and plan roots.
+fn prepared_lowering(
+    modules: &[BodyIrModule],
+    inputs: &UnitInputs<'_>,
+    trace: bool,
+) -> Result<PreparedLowering, String> {
+    let source_files = source_file_index(modules, inputs.files)?;
+    let entry = checked_entry(modules, inputs.entry)?;
+    let empty_templates = index_constructors(&[], &source_files, inputs.package_versions);
+    let PlanContexts {
+        source_context,
+        template_constructors,
+        owners,
+        context,
+        nominal_instances,
+        template_references,
+    } = plan_contexts(
+        modules,
+        inputs.sources,
+        inputs.files,
+        inputs.entry,
+        trace,
+        &source_files,
+        inputs.package_versions,
+        &modules[entry],
+        &empty_templates,
+    )?;
+    let context = Arc::new(context);
+    let mut closed_carrier_signatures = ClosedCarrierSignatures::default();
+    let (constructor_table, body_indices, unions, mut intrinsics) = layout_tables(
+        &context,
+        &inputs.files[entry],
+        &source_files,
+        inputs.package_versions,
+        Vec::new(),
+        Some(&mut closed_carrier_signatures),
+    )?;
+    let constructors = Arc::new(with_generic_constructor_arities(
+        constructor_table,
+        &template_constructors,
+    ));
+    let mut inventories = Inventories::default();
+    let mut program = initial_plan_roots(
+        constructors.clone(),
+        body_indices,
+        &context,
+        &inputs.files[entry],
+        &mut intrinsics,
+        &nominal_instances,
+        inputs.kind,
+        &unions,
+        inputs.overflow_checks,
+        trace,
+        &mut inventories,
+    )?;
+    program.recorded = Arc::clone(inputs.recorded_layouts);
+    program.member_owners = Arc::clone(inputs.member_owners);
+    Ok(PreparedLowering {
+        source_files,
+        entry,
+        source_context: Arc::new(source_context),
+        template_constructors,
+        owners,
+        context,
+        nominal_instances,
+        template_references,
+        closed_carrier_signatures,
+        constructors,
+        unions,
+        intrinsics,
+        inventories,
+        program,
+    })
+}
+
+impl Finishing {
+    /// The preserved lowering state that resumes once its runtime declarations are resolved.
+    fn into_continuation(self) -> UnitContinuation {
+        UnitContinuation {
+            source_context: self.source_context,
+            template_constructors: self.template_constructors,
+            entry_owner: self.entry_owner,
+            entry_file: self.entry_file,
+            owners: self.owners,
+            sources: self.sources,
+            files: self.files,
+            context: self.context,
+            template_references: self.template_references,
+            constructors: self.constructors,
+            program: self.program,
+            unions: self.unions,
+            nominal_instances: self.retained_nominals,
+            intrinsic_layouts: self.intrinsics,
+            closed_carrier_signatures: self.closed_carrier_signatures,
+            layout_inputs_grew: false,
+            models: self.inventories.models,
+            enums: self.inventories.enums,
+            functions: self.inventories.functions,
+            externals: self.inventories.externals,
+            instances: self.inventories.instances,
+            emitted_frames: self.emitted_frames,
+            statics: self.statics,
+            instance_products: self.products,
+        }
+    }
+}
+
 /// The entry position, refused before any table is indexed by it.
 fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> {
-    if modules.is_empty() || entry < 0 || entry as usize >= modules.len() {
-        return Err("invalid Body IR project entry".into());
+    match usize::try_from(entry) {
+        Ok(position) if position < modules.len() => Ok(position),
+        _ => Err("invalid Body IR project entry".into()),
     }
-    Ok(entry as usize)
 }
 
 include!("runtime_continuation.rs");
@@ -482,16 +541,19 @@ fn finish_unit_plan(
     published: &mut Vec<NativeUnionDeclaration>,
     trace: bool,
 ) -> Result<UnitPlanning, String> {
+    let original_nominal_count = finishing.context.nominal_declarations.len();
+    trace_lowering(trace, "generic instances");
+    let (finishing, instance_cells) = match finishing.lower_generic_instances(original_nominal_count)? {
+        Ok(lowered) => lowered,
+        Err((retry, requests)) => return Ok(UnitPlanning::NeedsRuntime(retry, requests)),
+    };
     let Finishing {
         template_constructors,
         constructors,
         source_context,
         template_references,
         mut context,
-        program,
-        owners,
-        sources,
-        files,
+        program: retained_program,
         entry_owner,
         entry_file,
         mut intrinsics,
@@ -499,90 +561,15 @@ fn finish_unit_plan(
         mut inventories,
         emitted_frames,
         mut statics,
-        unions,
-        mut retained_nominals,
-        products,
+        retained_nominals,
+        ..
     } = finishing;
-    let mut retained_program = program;
-    let original_nominal_count = context.nominal_declarations.len();
-    trace_lowering(trace, "generic instances");
-    let retry_intrinsic_layouts = intrinsics.clone();
-    let original_functions = inventories.functions.len();
-    // Prior to runtime closure, lowering only appends frames and binds deferred future callees. Preserve that small
-    // mutable surface; the native blocks of existing functions are rewritten only on success.
-    let future_callees: Vec<(usize, Callee)> = inventories.functions[..original_functions]
-        .iter()
-        .enumerate()
-        .filter_map(|(index, function)| function.future_callee.clone().map(|callee| (index, callee)))
-        .collect();
-    let retry_externals = inventories.externals.clone();
-    let retry_instances = inventories.instances.clone();
-    let mut instance_cells: Vec<StaticCell> = Vec::new();
-    let mut instances = std::mem::take(&mut inventories.instances);
-    let retention = lower_instances(
-        &template_constructors,
-        Arc::make_mut(&mut context),
-        &source_context,
-        &mut retained_program,
-        &mut instances,
-        &unions,
-        &sources,
-        &files,
-        &owners,
-        &mut inventories,
-        &mut intrinsics,
-        &mut retained_nominals,
-        &mut instance_cells,
-        products.as_ref(),
-    )?;
-    inventories.instances = instances;
-    match retention {
-        RuntimeRetention::NeedsRuntime(requests) => {
-            inventories.functions.truncate(original_functions);
-            for (index, callee) in future_callees {
-                inventories.functions[index].make_mut().future_callee = Some(callee);
-            }
-            let retry = UnitContinuation {
-                layout_inputs_grew: context.nominal_declarations.len() != original_nominal_count,
-                source_context,
-                template_constructors,
-                owners,
-                sources,
-                files,
-                entry_owner,
-                entry_file,
-                context,
-                template_references,
-                constructors,
-                program: retained_program,
-                unions,
-                nominal_instances: retained_nominals,
-                intrinsic_layouts: retry_intrinsic_layouts,
-                closed_carrier_signatures,
-                models: inventories.models,
-                enums: inventories.enums,
-                functions: inventories.functions,
-                externals: retry_externals,
-                instances: retry_instances,
-                emitted_frames,
-                statics,
-                instance_products: products,
-            };
-            return Ok(UnitPlanning::NeedsRuntime(retry, requests));
-        }
-        RuntimeRetention::Complete => {
-            // A completed attempt releases the retry-only snapshot before it assembles the published plan.
-            drop(retry_intrinsic_layouts);
-            drop(retry_externals);
-            drop(retry_instances);
-            drop(closed_carrier_signatures);
-            statics.extend(instance_cells);
-        }
-    }
+    // The completed attempt needs no carrier signatures to assemble the published plan.
+    drop(closed_carrier_signatures);
+    statics.extend(instance_cells);
     let retained_constructors = retained_program.constructors.clone();
-    let mut completed_models = std::mem::take(&mut inventories.models);
     if context.nominal_declarations.len() != original_nominal_count {
-        completed_models = lower_model_declarations(
+        inventories.models = lower_model_declarations(
             &retained_constructors,
             &context,
             &entry_file,
@@ -592,7 +579,6 @@ fn finish_unit_plan(
             0,
         )?;
     }
-    inventories.models = completed_models;
     let zip_carriers = finish_instance_layouts(
         &constructors,
         &retained_constructors,
@@ -603,41 +589,24 @@ fn finish_unit_plan(
         kind,
     )?;
     // ---- Completed publication ----
-    let mut exports: Vec<PlanExport> = Vec::new();
-    let mut templates: Vec<GenericModelDeclaration> = Vec::new();
-    let mut enum_templates: Vec<GenericEnumDeclaration> = Vec::new();
-    if kind == "library" {
-        templates = generic_models(
-            &template_constructors,
-            &source_context,
-            &template_references,
-            &retained_nominals,
-            &entry_file,
-        )?;
-        enum_templates = generic_enums(
-            &template_constructors,
-            &source_context,
-            &context,
-            &mut inventories.enums,
-            &intrinsics,
-            &entry_file,
-        )?;
-        exports = loaf_exports(
-            &context,
-            &emitted_frames.body_positions,
-            &source_context,
-            &templates,
-            &enum_templates,
-        );
-        publish_static_accessors(
-            &retained_program,
+    let (exports, templates, enum_templates) = if kind == "library" {
+        LibraryPublication {
+            template_constructors: &template_constructors,
+            constructors: &constructors,
+            source_context: &source_context,
+            context: &context,
+            template_references: &template_references,
+            retained_nominals: &retained_nominals,
+            retained_program: &retained_program,
+            emitted_frames: &emitted_frames,
+            intrinsics: &intrinsics,
+            entry_file: &entry_file,
             linked_static_exports,
-            &entry_file,
-            &mut inventories,
-            &mut exports,
-        )?;
-        publish_unions(&constructors, &context, &intrinsics, published)?;
-    }
+        }
+        .publish(&mut inventories, published)?
+    } else {
+        (Vec::new(), Vec::new(), Vec::new())
+    };
     let sources_count = inventories.enums.len() - intrinsics.len();
     let planned = completed_plan(
         &context,
@@ -654,6 +623,152 @@ fn finish_unit_plan(
         sources_count,
     )?;
     Ok(UnitPlanning::Complete(planned))
+}
+
+impl Finishing {
+    /// Lower the generic instances the preserved ordinary frames demand. When they need runtime declarations, return
+    /// the attempt as a continuation with its state from before them restored.
+    fn lower_generic_instances(
+        mut self,
+        original_nominal_count: usize,
+    ) -> Result<Result<(Self, Vec<StaticCell>), (UnitContinuation, Vec<RuntimeRequirement>)>, String> {
+        let snapshot = RetrySnapshot::take(&self.inventories, &self.intrinsics);
+        let mut instance_cells: Vec<StaticCell> = Vec::new();
+        let mut instances = std::mem::take(&mut self.inventories.instances);
+        let retention = lower_instances(
+            &self.template_constructors,
+            Arc::make_mut(&mut self.context),
+            &self.source_context,
+            &mut self.program,
+            &mut instances,
+            &self.unions,
+            &self.sources,
+            &self.files,
+            &self.owners,
+            &mut self.inventories,
+            &mut self.intrinsics,
+            &mut self.retained_nominals,
+            &mut instance_cells,
+            self.products.as_ref(),
+        )?;
+        self.inventories.instances = instances;
+        let RuntimeRetention::NeedsRuntime(requests) = retention else {
+            // A completed attempt releases the retry-only snapshot before it assembles the published plan.
+            return Ok(Ok((self, instance_cells)));
+        };
+        let layout_inputs_grew = self.context.nominal_declarations.len() != original_nominal_count;
+        let (inventories, intrinsic_layouts) = snapshot.restore(std::mem::take(&mut self.inventories));
+        self.inventories = inventories;
+        self.intrinsics = intrinsic_layouts;
+        let mut retry = self.into_continuation();
+        retry.layout_inputs_grew = layout_inputs_grew;
+        Ok(Err((retry, requests)))
+    }
+}
+
+/// What a library unit's completed plan reads to publish its generic templates, exports and native unions.
+struct LibraryPublication<'a> {
+    template_constructors: &'a ConstructorIndex,
+    constructors: &'a ConstructorIndex,
+    source_context: &'a BodyIrModule,
+    context: &'a BodyIrModule,
+    template_references: &'a [String],
+    retained_nominals: &'a [NominalInstance],
+    retained_program: &'a ProgramContext,
+    emitted_frames: &'a EmittedFrames,
+    intrinsics: &'a [EnumDeclaration],
+    entry_file: &'a str,
+    linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
+}
+
+impl LibraryPublication<'_> {
+    /// The library's exports with its static accessors, and its generic model and enum templates; its native
+    /// unions go to `published`.
+    fn publish(
+        self,
+        inventories: &mut Inventories,
+        published: &mut Vec<NativeUnionDeclaration>,
+    ) -> Result<
+        (
+            Vec<PlanExport>,
+            Vec<GenericModelDeclaration>,
+            Vec<GenericEnumDeclaration>,
+        ),
+        String,
+    > {
+        let templates = generic_models(
+            self.template_constructors,
+            self.source_context,
+            self.template_references,
+            self.retained_nominals,
+            self.entry_file,
+        )?;
+        let enum_templates = generic_enums(
+            self.template_constructors,
+            self.source_context,
+            self.context,
+            &mut inventories.enums,
+            self.intrinsics,
+            self.entry_file,
+        )?;
+        let mut exports = loaf_exports(
+            self.context,
+            &self.emitted_frames.body_positions,
+            self.source_context,
+            &templates,
+            &enum_templates,
+        );
+        publish_static_accessors(
+            self.retained_program,
+            self.linked_static_exports,
+            self.entry_file,
+            inventories,
+            &mut exports,
+        )?;
+        publish_unions(self.constructors, self.context, self.intrinsics, published)?;
+        Ok((exports, templates, enum_templates))
+    }
+}
+
+/// What a lowering attempt restores when its instances need runtime declarations: the intrinsic layouts, externals
+/// and instances from before them, and the deferred future callees of the frames it had already lowered.
+struct RetrySnapshot {
+    intrinsic_layouts: Vec<EnumDeclaration>,
+    functions: usize,
+    future_callees: Vec<(usize, Callee)>,
+    externals: Vec<ExternalFunction>,
+    instances: Vec<Instance>,
+}
+
+impl RetrySnapshot {
+    /// Prior to runtime closure, lowering only appends frames and binds deferred future callees. Preserve that small
+    /// mutable surface; the native blocks of existing functions are rewritten only on success.
+    fn take(inventories: &Inventories, intrinsics: &[EnumDeclaration]) -> Self {
+        let functions = inventories.functions.len();
+        Self {
+            intrinsic_layouts: intrinsics.to_vec(),
+            functions,
+            future_callees: inventories.functions[..functions]
+                .iter()
+                .enumerate()
+                .filter_map(|(index, function)| function.future_callee.clone().map(|callee| (index, callee)))
+                .collect(),
+            externals: inventories.externals.clone(),
+            instances: inventories.instances.clone(),
+        }
+    }
+
+    /// The attempt's inventories without the frames it appended, with the deferred callees, externals and instances
+    /// from before it, and the intrinsic layouts from before it.
+    fn restore(self, mut inventories: Inventories) -> (Inventories, Vec<EnumDeclaration>) {
+        inventories.functions.truncate(self.functions);
+        for (index, callee) in self.future_callees {
+            inventories.functions[index].make_mut().future_callee = Some(callee);
+        }
+        inventories.externals = self.externals;
+        inventories.instances = self.instances;
+        (inventories, self.intrinsic_layouts)
+    }
 }
 
 /// Fill empty planning inventories with generated functions and declaration roots for either entry point.
@@ -861,7 +976,7 @@ fn completed_plan(
         generic_enums: enum_templates,
     };
     // The inventories were folded when the last carrier was appended; storage and templates are folded here.
-    Ok(Some(fold_carrier_positions(planned, sources as i64)?))
+    Ok(Some(fold_carrier_positions(planned, plan_index(sources))?))
 }
 
 /// Retain closed storage, restore the source inventory, then finalize with its paired index.
@@ -904,7 +1019,7 @@ fn finalize_plan_layouts(
         &mut inventories.models,
         &mut inventories.enums,
         &mut inventories.externals,
-        sources as i64,
+        plan_index(sources),
     )?;
     if publish {
         publish_local_layouts(&mut inventories.models, &mut inventories.enums);
@@ -938,10 +1053,10 @@ pub fn plan_contexts(
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate modules");
-    validate_plan_inputs(modules, sources, files, entry, validation_context)?;
+    let entry = validate_plan_inputs(modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated modules");
     trace_lowering(trace, "project context");
-    let (mut context, owners) = project_context(modules, entry as usize)?;
+    let (mut context, owners) = project_context(modules, entry)?;
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -975,10 +1090,10 @@ fn plan_contexts_parallel(
 ) -> Result<PlanContexts, String> {
     let footprint_trace = traced("INCAN_TRACE_LOWERING_FOOTPRINT");
     trace_lowering(trace, "validate resumed modules");
-    validate_plan_inputs(&modules, sources, files, entry, validation_context)?;
+    let entry = validate_plan_inputs(&modules, sources, files, entry, validation_context)?;
     trace_lowering_footprint(footprint_trace, "validated resumed modules");
     trace_lowering(trace, "parallel resumed project context");
-    let (mut context, owners) = project_context_parallel(modules, entry as usize)?;
+    let (mut context, owners) = project_context_parallel(modules, entry)?;
     let (source_context, template_constructors, nominal_instances, template_references) = specialize_plan_context(
         &mut context,
         source_files,
@@ -1066,14 +1181,15 @@ fn trace_lowering_footprint(enabled: bool, boundary: &str) {
     }
 }
 
-/// Validate source provenance and checked authority, including retained continuation facts, before indexing.
+/// Validate source provenance and checked authority, including retained continuation facts, before indexing, and answer
+/// the checked entry position.
 pub fn validate_plan_inputs(
     modules: &[BodyIrModule],
     sources: &[String],
     files: &[String],
     entry: i64,
     retained: &BodyIrModule,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let entry = checked_entry(modules, entry)?;
     if sources.len() != modules.len() || files.len() != modules.len() {
         return Err("invalid Body IR project source provenance".into());
@@ -1083,7 +1199,7 @@ pub fn validate_plan_inputs(
     for module in modules {
         validate_project_module(module, modules, retained)?;
     }
-    Ok(())
+    Ok(entry)
 }
 
 /// Separate the checked program entry from an ordinary declaration merely spelled main.

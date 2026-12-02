@@ -4,8 +4,8 @@ from rust::std::fs import File
 from rust::std::io import Read, Seek, SeekFrom
 from rust::std::string import String as RustString
 from std.fs import Path
-from std.json import JsonValue, parse
-from files import json_text, read
+from std.json import JsonValue
+from files import json_text, parse_json, read
 from graph_cache import Author, AuthorKind, GraphUnit, cache_file
 from graph_identity import keyed
 from graph_queries import display, nested, text
@@ -14,8 +14,36 @@ from observation import trace
 from publication import publish
 from unit_freshness import artifact_identity, fingerprint
 from toolchain import Toolchain
+from error_text import json_result
 
 const INDEX_DOMAIN: str = "incan.context.index/6"
+# Where each column sits in a prepared index row. Every row starts with its record kind and identifier, or with
+# `header` and the package header; a node or link row follows with the record's range in the data file.
+const RECORD_COLUMN: int = 0
+const ID_COLUMN: int = 1
+const HEADER_COLUMN: int = 1
+const OFFSET_COLUMN: int = 2
+const LENGTH_COLUMN: int = 3
+# The columns a link row adds after the record's range.
+const LINK_SOURCE_COLUMN: int = 4
+const LINK_TARGET_COLUMN: int = 5
+const LINK_RELATIONSHIP_COLUMN: int = 6
+# The columns a node row adds after the record's range, including the node's own link.
+const NODE_KIND_COLUMN: int = 4
+const NODE_KEY_COLUMN: int = 5
+const NODE_LOGICAL_COLUMN: int = 6
+const NODE_LABEL_COLUMN: int = 7
+const NODE_NAME_COLUMN: int = 8
+const NODE_BONUS_COLUMN: int = 9
+const NODE_TARGET_COLUMN: int = 10
+const NODE_DECLARATION_COLUMN: int = 11
+const NODE_MEANING_COLUMN: int = 12
+const NODE_LINK_SOURCE_COLUMN: int = 13
+const NODE_LINK_TARGET_COLUMN: int = 14
+const NODE_LINK_RELATIONSHIP_COLUMN: int = 15
+const NODE_COMPACT_MINIMUM_COLUMN: int = 16
+const NODE_STRUCTURED_MINIMUM_COLUMN: int = 17
+const NODE_ORIGINAL_IDENTITY_COLUMN: int = 18
 
 
 pub model RecordRange:
@@ -78,22 +106,28 @@ pub class ContextIndex:
             if line == "":
                 continue
             row = [unescape(field) for field in line.split("\t")]
-            if row[0] == "header":
-                self.headers.append(decode(row[1])?)
+            if row[RECORD_COLUMN] == "header":
+                self.headers.append(decode(row[HEADER_COLUMN])?)
                 continue
-            identifier = row[1]
+            identifier = row[ID_COLUMN]
             if identifier != "" and identifier in self.seen:
                 continue
             self.seen[identifier] = true
-            if row[0] == "node":
+            if row[RECORD_COLUMN] == "node":
                 self.nodes[identifier] = context_node(row, data)
-                self.add_link(row[13], row[14], row[15], RecordRange(path=data, offset=row[2], length=row[3]))
+                self.add_link(
+                    row[NODE_LINK_SOURCE_COLUMN], row[NODE_LINK_TARGET_COLUMN], row[NODE_LINK_RELATIONSHIP_COLUMN],
+                    record_range(row, data),
+                )
                 continue
-            if row[0] not in ["call", "reference", "containment", "export"]:
+            if row[RECORD_COLUMN] not in ["call", "reference", "containment", "export"]:
                 continue
-            if row[0] == "call" and row[5] == "":
+            if row[RECORD_COLUMN] == "call" and row[LINK_TARGET_COLUMN] == "":
                 self.unresolved += 1
-            self.add_link(row[4], row[5], row[6], RecordRange(path=data, offset=row[2], length=row[3]))
+            self.add_link(
+                row[LINK_SOURCE_COLUMN], row[LINK_TARGET_COLUMN], row[LINK_RELATIONSHIP_COLUMN],
+                record_range(row, data),
+            )
         return Ok(None)
 
     def add_link(mut self, source: str, target: str, kind: str, position: RecordRange) -> None:
@@ -241,7 +275,7 @@ pub class ContextIndex:
             return Ok(self.extra[identifier])
         row = self.nodes[identifier]
         record = self.payload(row.position)?
-        mut fields = record.expect_object().map_err((error) => error.message())?
+        mut fields = json_result(record.expect_object())?
         if row.key != "":
             fields["stable_key"] = JsonValue.string(row.key)
         return Ok(JsonValue.object(fields))
@@ -299,14 +333,15 @@ pub class ContextIndex:
             Err(error) => return Err(str(error))
         self.parsed += 1
         self.read_bytes += size
-        match RustString.from_utf8(buffer):
-            Ok(value) => return self.authored(decode(str(value))?, position.path)
-            Err(_) => return Err("context index record is not UTF-8")
+        value = RustString
+            .from_utf8(buffer)
+            .map_err((error) => f"context index record in {position.path} is not UTF-8: {error}")?
+        return self.authored(decode(str(value))?, position.path)
 
 
 pub def with_author(record: JsonValue, author: JsonValue) -> Result[JsonValue, str]:
     """One record with the author of the text it carries."""
-    mut fields = record.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(record.expect_object())?
     fields["author"] = author
     return Ok(JsonValue.object(fields))
 
@@ -367,22 +402,27 @@ def prepare(unit: GraphUnit, toolchain: Toolchain, owner: Path) -> Result[Path, 
     return Ok(path)
 
 
+def record_range(row: list[str], data: str) -> RecordRange:
+    """The range a node or link row names in the payload file `data`."""
+    return RecordRange(path=data, offset=row[OFFSET_COLUMN], length=row[LENGTH_COLUMN])
+
+
 def context_node(row: list[str], data: str) -> ContextNode:
     """Decode the private row layout once; ranking uses named fields rather than storage column positions."""
     return ContextNode(
-        position=RecordRange(path=data, offset=row[2], length=row[3]),
-        kind=row[4],
-        key=row[5],
-        logical=row[6],
-        label=row[7],
-        name=row[8],
-        bonus=row[9],
-        target=row[10],
-        declaration=row[11],
-        meaning=row[12],
-        compact_minimum=row[16],
-        structured_minimum=row[17],
-        original_identity=row[18],
+        position=record_range(row, data),
+        kind=row[NODE_KIND_COLUMN],
+        key=row[NODE_KEY_COLUMN],
+        logical=row[NODE_LOGICAL_COLUMN],
+        label=row[NODE_LABEL_COLUMN],
+        name=row[NODE_NAME_COLUMN],
+        bonus=row[NODE_BONUS_COLUMN],
+        target=row[NODE_TARGET_COLUMN],
+        declaration=row[NODE_DECLARATION_COLUMN],
+        meaning=row[NODE_MEANING_COLUMN],
+        compact_minimum=row[NODE_COMPACT_MINIMUM_COLUMN],
+        structured_minimum=row[NODE_STRUCTURED_MINIMUM_COLUMN],
+        original_identity=row[NODE_ORIGINAL_IDENTITY_COLUMN],
     )
 
 
@@ -409,7 +449,7 @@ pub def context_fields() -> Result[str, str]:
     mut projection: Dict[str, JsonValue] = {}
     for kind in ["call", "reference", "containment", "export"]:
         projection[kind] = JsonValue.array([JsonValue.string(key) for key in kept])
-    return JsonValue.object(projection).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(projection))
 
 
 def index_row(record: JsonValue, offset: int, length: int, root: str) -> Result[str, str]:
@@ -508,12 +548,12 @@ def unescape(value: str) -> str:
 
 def decode(document: str) -> Result[JsonValue, str]:
     """Decode a prepared record through the same JSON contract as ordinary graph inspection."""
-    return parse(document).map_err((error) => error.message())
+    return parse_json(document)
 
 
 def number(value: str) -> Result[int, str]:
     """Require a whole number in a private index byte range or score."""
-    return decode(value)?.expect_int().map_err((error) => error.message())
+    return json_result(decode(value)?.expect_int())
 
 
 def zeros(count: int) -> bytes:

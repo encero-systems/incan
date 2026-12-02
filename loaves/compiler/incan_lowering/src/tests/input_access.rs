@@ -57,20 +57,21 @@ fn callable_symbols_distinguish_input_access() {
 
 /// Removing source-only binding metadata must retain shared, exclusive and owned access facts.
 #[test]
-fn native_callable_normalization_preserves_input_access() {
+fn native_callable_normalization_preserves_input_access() -> Result<(), String> {
     let declarations: Vec<NominalDeclaration> = Vec::new();
     let constructors = constructor_index(&declarations);
     for mode in MODES {
         let normalized = representation_arguments(&declarations, &constructors, &[callable_with_access(mode)]);
         assert_eq!(normalized.len(), 1);
         let IncanType::Function { params, .. } = &normalized[0] else {
-            panic!("a callable stays a callable");
+            return Err("a callable stays a callable".to_string());
         };
         assert_eq!(params.len(), 1);
         assert!(params[0].input_access == mode);
         assert!(!params[0].is_mut);
         assert!(!params[0].native_owned);
     }
+    Ok(())
 }
 
 /// A missing spelling needs a checked carrier, and a direct checked alias wins.

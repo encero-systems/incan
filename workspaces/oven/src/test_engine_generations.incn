@@ -11,6 +11,7 @@ from engine_messages import Message, Stop
 from engine_state import Identity
 from engine_wire import zero_id
 from scratch import scratch_directory
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_engines_of_two_compiler_generations_coexist_over_one_store() -> Result[None, str]:
@@ -20,7 +21,7 @@ pub def test_engines_of_two_compiler_generations_coexist_over_one_store() -> Res
     """
     scratch = scratch_directory()?
     store = scratch.path().joinpath("store")
-    store.mkdir(true, true).map_err((error) => error.message())?
+    io_result(store.mkdir(true, true))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     mut first = service_identity(store)?
     first.service_generation = service_generation(binary)?

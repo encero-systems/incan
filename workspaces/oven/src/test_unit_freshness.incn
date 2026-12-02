@@ -5,7 +5,7 @@ from rust::std::os::unix::fs import PermissionsExt
 from rust::std::process import Child, Command, Output, Stdio
 from std.environ import get_or
 from std.fs import Path
-from files import json_text, read, remove
+from files import json_text, read, read_bytes, remove
 from retained_readings import recall
 from store_path_conversion import readmit_payload
 from bakery import fact_file, find, forget_verified, seal, staging
@@ -29,6 +29,8 @@ from unit_transport import read_unit_document
 from unit_publication import admit_payload, published_identity, record_path, record_payload
 from unit_freshness import Key, artifact_files, reusable, record, description_digest, staleness
 from freshness_fixtures import Fixture, fixture, make_executable, reconcile, unit_key, write
+from error_text import json_result
+from pub::incan_platform.error_text import io_result, store_result
 
 # The description digest of `ordinary_unit()` before units could declare rustc-internal access.
 const ORDINARY_DIGEST: str = "11e94de6d5495e1294faa8119ce1552b76aca18fb52cc3d2c42b2726bc9be470"
@@ -199,6 +201,7 @@ def ordinary_unit() -> UnitDescription:
 
 
 pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_reports() -> Result[None, str]:
+    """Keep separate witness and report paths for both formats and recover a damaged typed descriptor."""
     scratch = scratch_directory()?
     mut unit = ordinary_unit()
     unit.project_root = scratch.path().0
@@ -206,19 +209,23 @@ pub def test_prepared_descriptor_generations_keep_their_own_witnesses_and_report
     legacy = write_unit(unit, "app", None, described_by(key), false, typed=false)?
     typed = write_unit(unit, "app", None, described_by(key), false, typed=true)?
     assert legacy.name() == "descriptor.unit.json" and typed.name() == "descriptor.unit.crumb"
-    assert read_unit_document(legacy)?.dumps().map_err((error) => error.message())? == read_unit_document(typed)?.dumps().map_err((error) => error.message())?
+    assert json_result(
+        read_unit_document(legacy)?.dumps(),
+    )? == json_result(
+        read_unit_document(typed)?.dumps(),
+    )?
     assert Path(typed.0 + ".oven-description").is_file() and Path(legacy.0 + ".oven-description").is_file()
     assert graph_body_output_path(unit, key, true).0 == typed.0 + ".published.scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
     assert graph_body_output_path(unit, key, true, true).0 == typed.0 + ".executable-crumb.published.scope.contracts.placement.methods.ranked.cmpns5.graph-body-output"
     assert graph_body_output_path(unit, key, false).0 == legacy.0 + ".graph-body-output"
     assert plan_record_report_path(unit, key, true).0 == typed.0 + ".graph-plan-report"
     assert plan_record_report_path(unit, key, false).0 == legacy.0 + ".graph-plan-report"
-    original = typed.read_bytes().map_err((error) => error.message())?
+    original = read_bytes(typed)?
     assert original[:4] == b"CRMB"
-    typed.write_bytes(b"CRMBtruncated").map_err((error) => error.message())?
+    io_result(typed.write_bytes(b"CRMBtruncated"))?
     assert read_unit_document(typed).is_err()
     refreshed = write_unit(unit, "app", None, described_by(key), false, typed=true)?
-    assert refreshed.read_bytes().map_err((error) => error.message())? == original
+    assert read_bytes(refreshed)? == original
     return Ok(None)
 
 
@@ -455,19 +462,19 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     key = unit_key(setup.unit, setup.toolchain)?
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, key, "test")? == 1
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, key, "test")? == 1
-    retained = retained_refusal(cache, key)?.read_bytes().map_err((error) => error.message())?
+    retained = read_bytes(retained_refusal(cache, key)?)?
     expected = b"\xffoutnamed refusal\x00tail"
     assert retained[len(retained) - len(expected):] == expected
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "x"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
     mut capturing = setup.toolchain
     capturing.console = scratch.joinpath("console").0
     assert compile_or_replay(setup.unit, capturing, invocation, options, cache, key, "test")? == 1
     assert compile_or_replay(setup.unit, capturing, invocation, options, cache, key, "test")? == 1
-    output = Path(f"{capturing.console}.out").read_bytes().map_err((error) => error.message())?
-    error = Path(f"{capturing.console}.err").read_bytes().map_err((error) => error.message())?
+    output = read_bytes(Path(f"{capturing.console}.out"))?
+    error = read_bytes(Path(f"{capturing.console}.err"))?
     assert output == b"\xffout\xffout"
     assert error == b"named refusal\x00tailnamed refusal\x00tail"
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "x"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "x"
     # 2. The declaration is part of the key, so the refusal kept for the undeclared unit is never replayed for it.
     mut declared = setup.unit
     declared.toolchain_access = driver_access()
@@ -475,16 +482,16 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
     assert granted.digest != key.digest
     granting = ["--unit", write_unit(declared, "app")?.0, "app", "app.rlib", setup.toolchain.sysroot]
     assert compile_or_replay(declared, setup.toolchain, granting, options, cache, granted, "test")? == 0
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "xx"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "xx"
     # 3. Recompile edited sources and malformed records.
     write(source, "refuse edited")?
     edited = unit_key(setup.unit, setup.toolchain)?
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, edited, "test")? == 1
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "xxx"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "xxx"
     # A damaged retained refusal is an error until its exact bytes are explicitly re-admitted.
     retained_path = retained_refusal(cache, edited)?
     replacement = scratch.joinpath("verified-refusal")
-    retained_path.copy(replacement, true, true).map_err((error) => error.message())?
+    io_result(retained_path.copy(replacement, true, true))?
     damage(retained_path, "incomplete document")?
     forget_verified()
     match compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, edited, "test"):
@@ -492,28 +499,28 @@ def verify_refusal_replay(scratch: Path) -> Result[None, str]:
             assert false, "a damaged refusal was treated as absence"
         Err(error) =>
             assert "integrity" in error, error
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "xxx"
-    readmit_payload(cache, replacement, retained_path.name()).map_err((error) => error.message())?
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "xxx"
+    store_result(readmit_payload(cache, replacement, retained_path.name()))?
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, edited, "test")? == 1
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == "xxx"
+    assert io_result(attempts.read_text("utf-8", "strict"))? == "xxx"
     # 4. Retry crashes, signals, I/O failures and success without artifacts.
     for mode in ["crash", "signal", "io", "missing"]:
         write(source, mode)?
         changed = unit_key(setup.unit, setup.toolchain)?
-        before = attempts.read_text("utf-8", "strict").map_err((error) => error.message())?
+        before = io_result(attempts.read_text("utf-8", "strict"))?
         first_status = compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, changed, "test")?
         second_status = compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, changed, "test")?
         assert first_status == second_status
-        after = attempts.read_text("utf-8", "strict").map_err((error) => error.message())?
+        after = io_result(attempts.read_text("utf-8", "strict"))?
         assert after == before + "xx", mode
     write(source, "refuse with missing artifact")?
     linked = artifact_files(Path(setup.unit.loaves[0].dir), "dep")?
-    linked[0].unlink().map_err((error) => error.message())?
+    io_result(linked[0].unlink())?
     incomplete = unit_key(setup.unit, setup.toolchain)?
-    before_missing = attempts.read_text("utf-8", "strict").map_err((error) => error.message())?
+    before_missing = io_result(attempts.read_text("utf-8", "strict"))?
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, incomplete, "test")? == 1
     assert compile_or_replay(setup.unit, setup.toolchain, invocation, options, cache, incomplete, "test")? == 1
-    after_missing = attempts.read_text("utf-8", "strict").map_err((error) => error.message())?
+    after_missing = io_result(attempts.read_text("utf-8", "strict"))?
     assert after_missing == before_missing + "xx"
     return Ok(None)
 
@@ -613,26 +620,26 @@ def verify_check_replay(scratch: Path) -> Result[None, str]:
     assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, refused)? == 1
     assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, refused)? == 1
     mut expected = "xx"
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == expected
+    assert io_result(attempts.read_text("utf-8", "strict"))? == expected
     mut capturing = setup.toolchain
     capturing.console = scratch.joinpath("console").0
     assert check_or_replay(setup.unit, capturing, description, "text", record, refused)? == 1
-    assert Path(f"{capturing.console}.out").read_bytes().map_err((error) => error.message())? == b"\xffreport"
-    assert Path(f"{capturing.console}.err").read_bytes().map_err((error) => error.message())? == b"warning\x00tail"
+    assert read_bytes(Path(f"{capturing.console}.out"))? == b"\xffreport"
+    assert read_bytes(Path(f"{capturing.console}.err"))? == b"warning\x00tail"
     # 2. Check again once the unit declares access, for another report format, and after an edit.
     mut declared = setup.unit
     declared.toolchain_access = driver_access()
     declared_key = unit_key(declared, setup.toolchain)?
     assert check_or_replay(declared, setup.toolchain, description, "text", record, declared_key)? == 1
     expected += "x"
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == expected
+    assert io_result(attempts.read_text("utf-8", "strict"))? == expected
     assert check_or_replay(setup.unit, setup.toolchain, description, "json", record, refused)? == 1
     write(source, "refuse edited")?
     edited = unit_key(setup.unit, setup.toolchain)?
     assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, edited)? == 1
     assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, edited)? == 1
     expected += "xx"
-    assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == expected
+    assert io_result(attempts.read_text("utf-8", "strict"))? == expected
     # 3. Check again after crashes, signals, uncertified failures and statuses no report has.
     for mode in ["crash", "signal", "io", "status"]:
         write(source, mode)?
@@ -640,7 +647,7 @@ def verify_check_replay(scratch: Path) -> Result[None, str]:
         first_status = check_or_replay(setup.unit, setup.toolchain, description, "text", record, changed)?
         assert check_or_replay(setup.unit, setup.toolchain, description, "text", record, changed)? == first_status
         expected += "xx"
-        assert attempts.read_text("utf-8", "strict").map_err((error) => error.message())? == expected, mode
+        assert io_result(attempts.read_text("utf-8", "strict"))? == expected, mode
     return Ok(None)
 
 
@@ -755,7 +762,7 @@ pub def test_stored_executable_is_never_half_written() -> Result[None, str]:
     _ = library_key(setup.root, native, dependencies, arguments, environment, [], setup.toolchain)?
     write(Path(setup.toolchain.externs[0].path), "changed while compiling")?
     assert not inputs_unchanged(dependencies, stable, Some(setup.root), arguments)?
-    Path(setup.toolchain.externs[0].path).unlink().map_err((error) => error.message())?
+    io_result(Path(setup.toolchain.externs[0].path).unlink())?
     match compilation_observations(setup.root, dependencies, arguments, [], setup.toolchain):
         Err(_) => pass
         Ok(_) =>
@@ -772,16 +779,16 @@ def verify_stale_executable_receipt(view: Path) -> Result[None, str]:
     remember_file_digest(view, before.stamp(), digest)?
     assert observed_file_digest(view, before.stamp())? == Some(digest)
     receipt = Path(f"{view.0}.oven-view")
-    original = receipt.read_bytes().map_err((error) => error.message())?
+    original = read_bytes(receipt)?
     replacement = view.parent().joinpath("replacement")
     write(replacement, "other build")?
-    _ = replacement.replace(view).map_err((error) => error.message())?
+    _ = io_result(replacement.replace(view))?
     after = match file_metadata(view)?:
         Some(metadata) => metadata
         None => return Err("the replacement executable view is missing")
     assert before.size == after.size and before.stamp() != after.stamp()
     assert file_digest(view)? != digest
-    assert receipt.read_bytes().map_err((error) => error.message())? == original
+    assert read_bytes(receipt)? == original
     assert observed_file_digest(view, after.stamp())? == None
     return Ok(None)
 
@@ -811,7 +818,7 @@ def verify_relative_dependency_evidence(
 def damage(path: Path, text: str) -> Result[None, str]:
     """Overwrite a sealed payload file, as a stray tool would, past its read-only permissions."""
     set_permissions(path.0, Permissions.from_mode(420)).map_err((error) => str(error))?
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(text, "utf-8", "strict", None))
 
 
 pub def test_each_test_source_keeps_its_own_executable() -> Result[None, str]:

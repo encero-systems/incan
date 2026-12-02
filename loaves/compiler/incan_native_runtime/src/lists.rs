@@ -8,6 +8,7 @@ use incan_std_primitives::collections::{
     list_slice, normalize_list_index,
 };
 
+use crate::integer_helpers::int_length;
 use crate::strings::optional_index;
 
 /// Compare elements without cloning either list.
@@ -32,7 +33,7 @@ pub fn append_list<T>(values: &mut Vec<T>, value: T) {
 
 /// The list's length.
 pub fn length_list<T>(values: &Vec<T>) -> i64 {
-    values.len() as i64
+    int_length(values.len())
 }
 
 /// Read a copy of an element with signed indices and report a bounds failure at the authored read.

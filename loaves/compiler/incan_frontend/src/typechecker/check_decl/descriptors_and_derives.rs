@@ -1,6 +1,9 @@
 //! Descriptor derive validation, registry descriptor types, and native and JSON derive selection.
 
-use super::*;
+use super::{
+    CollectionTypeId, CompileError, Decorator, DecoratorArg, DecoratorId, DeriveId, Expr, HashSet, ModelDecl,
+    ResolvedType, Spanned, TypeChecker, TypeInfo, collection_type_id, derives,
+};
 
 impl TypeChecker {
     /// Keep `@derive(Descriptor)` scoped to structural models; classes, enums, and newtypes have incompatible

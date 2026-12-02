@@ -4,6 +4,7 @@ from rust::std::string import String as RustString
 from std.fs import MappedView
 from std.io import BytesIO, Endian, _BytesIO
 from registry_units import RegistryUnit
+from pub::incan_platform.error_text import io_result
 
 
 pub model Catalog:
@@ -146,7 +147,7 @@ def put_text(buffer: _BytesIO, value: str) -> Result[None, str]:
     """Write an exact byte length before the UTF-8 contents."""
     data = value.encode("utf-8")
     put_number(buffer, len(data))?
-    buffer.write_bytes(data).map_err((error) => error.message())?
+    io_result(buffer.write_bytes(data))?
     return Ok(None)
 
 
@@ -156,5 +157,5 @@ def put_number(buffer: _BytesIO, value: int) -> Result[None, str]:
     match maybe:
         None => return Err("registry page length is outside the supported range")
         Some(number) =>
-            buffer.write(number, Endian.Little).map_err((error) => error.message())?
+            io_result(buffer.write(number, Endian.Little))?
             return Ok(None)

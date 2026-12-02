@@ -1,6 +1,10 @@
 //! Argument boundary matching and the parameter shapes recorded for Rust method and function calls.
 
-use super::*;
+use super::{
+    CallArg, CallableParam, CollectionTypeId, Expr, HashMap, IntLiteral, Literal, NewtypeInfo, NumericTypeId,
+    ResolvedType, RustAssociatedTypeBinding, RustFunctionSig, RustParam, RustTraitBound, Span, Spanned, Symbol,
+    SymbolKind, TypeChecker, TypeInfo, VariableInfo, collections, numerics,
+};
 
 /// A `List[str]` argument structurally matches a `Vec<String>` boundary.
 #[test]

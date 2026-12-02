@@ -38,6 +38,7 @@ use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
 use crate::models::{field_path, field_step_type, model_type};
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::statements::is_nominal_type;
 use crate::static_guards::{
@@ -128,7 +129,7 @@ pub fn lower_computed_statics(
                 }
                 let (initializer, runtime) = lower_literal_static(module, program, slot, unions, intrinsics, file)?;
                 cells.push(StaticCell {
-                    slot: slot as i64,
+                    slot: plan_index(slot),
                     ty: initializer.return_type.clone(),
                     initializer: initializer.name.clone(),
                     span: initializer.span.clone(),
@@ -201,11 +202,11 @@ fn computed_static_cell(
     }
     let key = module_static_key(&program.statics, &owner);
     let cell = StaticCell {
-        slot: lowered.slot as i64,
+        slot: plan_index(lowered.slot),
         ty,
         initializer: initializer.name.clone(),
         span: initializer.span.clone(),
-        module_completion: lowered.slot as i64 == key,
+        module_completion: plan_index(lowered.slot) == key,
     };
     if !keys.contains(&key) {
         keys.push(key);
@@ -343,7 +344,11 @@ pub fn read_static(
             read_cell,
             vec![PlanType::U64, PlanType::Int, ty.clone()],
             ty.clone(),
-            vec![unit_operand(span), literal(Constant::Int(slot as i64), span), initial],
+            vec![
+                unit_operand(span),
+                literal(Constant::Int(plan_index(slot)), span),
+                initial,
+            ],
             target.clone(),
             span,
         );
@@ -626,7 +631,7 @@ fn load_computed_static(builder: &mut Builder, slot: usize, ty: &PlanType, span:
     } else {
         terminate_call(
             builder,
-            CalleeKind::StaticLoad(slot as i64),
+            CalleeKind::StaticLoad(plan_index(slot)),
             Vec::new(),
             snapshot.clone(),
             span,
@@ -1025,7 +1030,7 @@ pub fn persist_static_value(
         PlanType::Unit,
         vec![
             unit_operand(span),
-            literal(Constant::Int(slot as i64), span),
+            literal(Constant::Int(plan_index(slot)), span),
             read_place(target, moved, span),
         ],
         output,
@@ -1058,7 +1063,7 @@ fn store_computed_static(
     }
     terminate_call(
         builder,
-        CalleeKind::StaticStore(slot as i64),
+        CalleeKind::StaticStore(plan_index(slot)),
         vec![read_place(target, moved, span)],
         output,
         span,

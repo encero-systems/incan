@@ -1,0 +1,128 @@
+"""Registry fixtures for `oven compile-closure` cases: canonical source archives, an index with its root, and a run."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.hash import sha256
+from std.encoding.hex import hexlify
+from std.json import JsonValue
+from files import make_directory, read_bytes, write
+from lock_format import LockDependency, LockFeatures, LockLoaf
+from source_archive_codec import TarEntry, write_archive
+from pub::incan_platform.error_text import io_result
+
+# The registry identity of loaves.pub: the digest of its public root.
+pub const LOAVES_PUB: str = "sha256:b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90"
+# The registry public root of loaves.pub, which the installed archive writer entry was issued under.
+const LOAVES_PUB_ROOT: str = """{
+  "registry": "b1600ee0af2f427a4f5dbebbe58ddf3b7dfd4e469462820ac2b415e3cfb87e90",
+  "root": "ed25519:MCowBQYDK2VwAyEAqwuM7MDDDRLukcT6NjF4ThylFbz6+Z5oWZhWbcD33Yo=",
+  "schema": "loaves.pub/root/1"
+}
+"""
+
+
+pub def archived(directory: Path, sources: Path) -> Result[str, str]:
+    """Archive every file below `directory` as RFC 125 encodes a source Loaf, and return its `sha256:` digest."""
+    data = write_archive(tree_entries(directory, "")?)?
+    digest = hexlify(sha256.digest(data))
+    blobs = sources.joinpath("blobs/sha256")
+    make_directory(blobs)?
+    io_result(blobs.joinpath(f"{digest}.tar").write_bytes(data))?
+    return Ok(f"sha256:{digest}")
+
+
+def tree_entries(directory: Path, prefix: str) -> Result[list[TarEntry], str]:
+    """The regular files below `directory`, named relative to the archive root."""
+    mut entries: list[TarEntry] = []
+    for child in io_result(directory.iterdir())?:
+        mut relative = child.name()
+        if prefix != "":
+            relative = f"{prefix}/{child.name()}"
+        if child.is_dir():
+            entries = entries + tree_entries(child, relative)?
+        else:
+            data = read_bytes(child)?
+            entries.append(TarEntry(path=relative, executable=false, data=data))
+    return Ok(entries)
+
+
+pub def rooted(index: Path) -> Result[None, str]:
+    """Give the fixture index the public root of the registry the installed toolchain admits."""
+    keys = index.joinpath("keys")
+    make_directory(keys)?
+    return write(keys.joinpath("root.json"), LOAVES_PUB_ROOT)
+
+
+pub def indexed(index: Path, name: str, version: str, manifest: str, checksum: str) -> Result[None, str]:
+    """Publish one Loaf version's index line and manifest at revision 1."""
+    published = index.joinpath(f"crates-io/{name}/{version}/loaf.toml")
+    make_directory(published.parent())?
+    write(published, manifest)?
+    line = "{\"adopted\": {\"revision\": 1}, \"cksum\": \"" + checksum + "\", \"vers\": \"" + version + "\"}\n"
+    lines = index.joinpath(f"index/crates-io/{name}")
+    make_directory(lines.parent())?
+    return write(lines, line)
+
+
+pub def registry_entry(
+    name: str,
+    checksum: str,
+    target: str,
+    enabled: list[str],
+    dependencies: list[LockDependency],
+    revision: int = 1,
+) -> LockLoaf:
+    """A lock entry for one fixture Loaf at version 1.0.0, issued by loaves.pub."""
+    return LockLoaf(
+        name=f"crates-io/{name}",
+        version="1.0.0",
+        origin="registry",
+        registry=LOAVES_PUB,
+        revision=revision,
+        checksum=checksum,
+        entry=f"sha256:{name}",
+        dependencies=dependencies,
+        features=[LockFeatures(target=target, domain="target", requested=enabled, enabled=enabled)],
+    )
+
+
+pub def installed_oven() -> Result[Path, str]:
+    """The installed `oven` entry point, which is the launcher under test."""
+    selected = Path(get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan"))
+    oven = selected.parent().joinpath("oven")
+    assert io_result(oven.resolve())?.0 == selected.0
+    return Ok(oven)
+
+
+pub def produce_closure(
+    root: Path,
+    locks: list[Path],
+    sources: Path,
+    index: Path,
+    out: Path,
+    owners: str = "",
+) -> Result[tuple[i32, str, str], str]:
+    """Run the installed Oven producer with its ordinary command arguments and the operator's link owners."""
+    mut arguments = ["compile-closure"]
+    for lock in locks:
+        arguments.append(lock.0)
+    for argument in ["--profile", "release", "--sources", sources.0, "--index", index.0, "--out", out.0]:
+        arguments.append(argument)
+    mut command = Command.new(installed_oven()?.0)
+    command.args(arguments).current_dir(root.0).env("INCAN_OVEN_LINK_OWNERS", owners).env("OVEN_OWNER", "off")
+    result = command.output().map_err((error) => str(error))?
+    stdout = from_utf8(result.stdout).map_err((error) => str(error))?
+    stderr = from_utf8(result.stderr).map_err((error) => str(error))?
+    return Ok((result.status.code().unwrap_or(-1), str(stdout), str(stderr)))
+
+
+pub def text(value: JsonValue, key: str) -> Result[str, str]:
+    """One required JSON string."""
+    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => f"{key}: {error.message()}")
+
+
+pub def items(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
+    """One required JSON array."""
+    return value.require(key).and_then((field) => field.expect_array()).map_err((error) => f"{key}: {error.message()}")

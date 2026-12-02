@@ -1,6 +1,10 @@
 //! Expression formatting by expression kind.
 
-use super::*;
+use super::{
+    CallArg, ComprehensionClause, DictComp, DictEntry, Expr, FStringFormat, FStringPart, Formatter, GeneratorExpr,
+    ListComp, LoopExpr, MatchArm, MethodChainSegment, PartialExpr, RaceForBody, RaceForExpr, SliceExpr, Spanned,
+    SurfaceExpr, SurfaceExprPayload, SurfaceFeatureKey, Type, escape_fstring_literal, keywords,
+};
 
 impl Formatter {
     /// Format one expression node, preserving call/collection entry structure and surface-expression payload syntax.

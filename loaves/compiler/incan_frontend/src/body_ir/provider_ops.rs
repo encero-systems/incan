@@ -19,9 +19,9 @@
 
 use std::collections::BTreeMap;
 
-use super::args::*;
-use super::refusals::*;
-use super::*;
+use super::args::{DirectCallDeclaration, fixed_elements, plan_declared_args};
+use super::refusals::unsupported_provider_operation;
+use super::{AbiV0RuntimeRequirement, BodyBuilder, CanonicalSymbolId, ast, bir, hir_span};
 use crate::loaf_index::LoafIndex;
 
 /// One checked provider operation the compiler will admit for execution, keyed elsewhere by canonical identity.
@@ -37,6 +37,36 @@ pub(super) struct ProviderOperationRecord {
     pub required_capability: CanonicalSymbolId,
     /// Runtime requirements executing the operation imposes.
     pub runtime_requirements: Vec<AbiV0RuntimeRequirement>,
+}
+
+/// Why the Loaves of a compilation do not publish a consistent provider operation catalog.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProviderCatalogError {
+    /// An operation descriptor has no module declaration identity.
+    #[error("Loaf `{provider}` publishes an operation without a module declaration identity")]
+    MissingModule {
+        /// The stable key of the publishing Loaf.
+        provider: String,
+    },
+    /// An operation descriptor names declaration kinds a provider operation cannot have.
+    #[error("Loaf `{provider}` publishes an operation descriptor with unsupported declaration kinds")]
+    UnsupportedKinds {
+        /// The stable key of the publishing Loaf.
+        provider: String,
+    },
+    /// Two descriptors publish the same canonical operation identity.
+    #[error("duplicate provider operation identity `{operation}`")]
+    DuplicateOperation {
+        /// The declaration name of the repeated operation.
+        operation: String,
+    },
+}
+
+impl From<ProviderCatalogError> for String {
+    /// Render a catalog refusal as the message a String-reporting driver stage carries.
+    fn from(error: ProviderCatalogError) -> Self {
+        error.to_string()
+    }
 }
 
 /// The provider operations this compilation knows about, keyed by the operation's canonical identity.
@@ -60,20 +90,16 @@ impl ProviderOperationCatalog {
     ///
     /// Loaf manifests are the only producer of these entries, and every indexed Loaf is active: the index holds only
     /// the Loaves this compilation links.
-    pub fn from_loaves(loaves: &LoafIndex) -> Result<Self, String> {
+    pub fn from_loaves(loaves: &LoafIndex) -> Result<Self, ProviderCatalogError> {
         let mut catalog = Self::new();
         for entry in loaves.provider_operation_entries() {
             let provider_key = entry.artifact.identity.stable_key();
             for descriptor in &entry.artifact.manifest.contract_metadata.provider.operation_descriptors {
                 let Some(module_path) = descriptor.operation.module_path() else {
-                    return Err(format!(
-                        "Loaf `{provider_key}` publishes an operation without a module declaration identity"
-                    ));
+                    return Err(ProviderCatalogError::MissingModule { provider: provider_key });
                 };
                 if !descriptor.has_expected_kinds() {
-                    return Err(format!(
-                        "Loaf `{provider_key}` publishes an operation descriptor with unsupported declaration kinds"
-                    ));
+                    return Err(ProviderCatalogError::UnsupportedKinds { provider: provider_key });
                 }
                 catalog.try_insert(
                     descriptor.operation.clone(),
@@ -97,12 +123,15 @@ impl ProviderOperationCatalog {
     /// A duplicate cannot be resolved by choosing whichever provider happened to be visited last. That would turn a
     /// checked provider plan into a mutable, order-dependent authority source, so callers receive an error before
     /// any Body IR is built.
-    fn try_insert(&mut self, operation: CanonicalSymbolId, record: ProviderOperationRecord) -> Result<(), String> {
+    fn try_insert(
+        &mut self,
+        operation: CanonicalSymbolId,
+        record: ProviderOperationRecord,
+    ) -> Result<(), ProviderCatalogError> {
         if self.operations.contains_key(&operation) {
-            return Err(format!(
-                "duplicate provider operation identity `{}`",
-                operation.declaration_name
-            ));
+            return Err(ProviderCatalogError::DuplicateOperation {
+                operation: operation.declaration_name,
+            });
         }
         self.operations.insert(operation, record);
         Ok(())

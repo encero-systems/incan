@@ -40,7 +40,9 @@ use crate::lists::{is_owned_list, list_element, list_shape, require_list_shape};
 use crate::model_lists::model_list_read;
 use crate::models::field_steps;
 use crate::numerics::numeric_carrier;
-use crate::options::replace_owned_destination;
+use crate::options::{clone_tuple_operand, replace_owned_destination};
+use crate::plan_indices::table_position;
+use crate::slice_inputs::{slice_element_place, slice_snapshot, slice_view, snapshot_slice_place};
 use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::strings::emit_text_helper;
@@ -88,7 +90,7 @@ pub fn list_borrow(builder: &mut Builder, place: Place, mutable: bool, span: &So
 ///
 /// An exclusive borrow also takes a value the caller last uses (a list literal, a temporary) in place, since nothing
 /// reads it again. A copied loop variable stays refused for an exclusive borrow, because a change to it could never
-/// reach the iterated list.
+/// reach the iterated list. A lent slice input has no vector to lend, so a vector loan of it borrows a copy.
 pub fn checked_list_argument(
     builder: &mut Builder,
     value: &SourceOperand,
@@ -125,6 +127,14 @@ pub fn checked_list_argument(
         return list_borrow(builder, stored, true, span);
     }
     let root = list_root_place(builder, &read.place, span)?;
+    // A vector loan of a lent slice reads a copy of its elements: no vector of the caller's exists to lend.
+    if let Some((view, element)) = slice_view(builder, &root, span) {
+        if mutable {
+            return Err("unsupported Body IR mutable access through shared list parameter".into());
+        }
+        let copied = slice_snapshot(builder, view, &element, span)?;
+        return list_borrow(builder, copied, false, span);
+    }
     if place_type(&builder.locals, &root) == PlanType::Generator(ListLeaf::Int, 0) {
         if read.fact != OwnershipFact::Move && !read.last_use {
             return Err("unsupported Body IR list argument without an owned range".into());
@@ -145,8 +155,11 @@ pub fn has_slice_projection(source: &SourcePlace) -> bool {
         .any(|projection| matches!(projection, PlaceElem::Slice { .. }))
 }
 
-/// Copy a list into a new owned temporary, which drops when its scope ends.
+/// Copy a list, or the elements of a lent slice, into a new owned temporary, which drops when its scope ends.
 pub fn cloned_list(builder: &mut Builder, source: Place, span: &SourceSpan) -> Result<Place, String> {
+    if let Some((view, element)) = slice_view(builder, &source, span) {
+        return slice_snapshot(builder, view, &element, span);
+    }
     let (leaf, depth) = require_list_shape(
         &place_type(&builder.locals, &source),
         "unsupported Body IR non-list borrow",
@@ -190,7 +203,7 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
         return Ok(item);
     }
     let base = list_base_place(builder, &read.place, span)?;
-    if is_collection(&builder.locals[base.local as usize].ty) {
+    if is_collection(&builder.locals[table_position(base.local)].ty) {
         return collection_value(builder, read, span);
     }
     let place = scalar_place(builder, &read.place, span)?;
@@ -206,6 +219,16 @@ pub fn value_operand(builder: &mut Builder, value: &SourceOperand, span: &Source
             return clone_zip(builder, place, span);
         }
         return Err("unsupported Body IR zip value ownership".into());
+    }
+    if slice_view(builder, &place, span).is_some() {
+        if !matches!(
+            read.fact,
+            OwnershipFact::Move | OwnershipFact::Clone | OwnershipFact::Borrow
+        ) {
+            return Err("unsupported Body IR shared list value ownership".into());
+        }
+        // A lent slice's owned value is a copy of its elements, the value a by-value list input would carry.
+        return Ok(read_place(cloned_list(builder, place, span)?, true, span));
     }
     if let Some((leaf, depth)) = list_shape(&ty) {
         if read.fact == OwnershipFact::Move && ty == PlanType::List(leaf.clone(), depth) {
@@ -254,7 +277,7 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
             let owned = element_field_is_owned(builder, &selected);
             return Ok(Some(read_place(selected, owned, span)));
         }
-        let root = plan_place(local.index() as i64 + 1 + builder.local_offset, span);
+        let root = plan_place(builder.plan_local(local), span);
         let projected = !source.projection.is_empty();
         match place_type(&builder.locals, &root) {
             PlanType::String | PlanType::FrozenStr | PlanType::FrozenBytes if projected => {
@@ -281,7 +304,7 @@ pub fn element_read(builder: &mut Builder, source: &SourcePlace, span: &SourceSp
         return Ok(None);
     }
     let base = list_base_place(builder, source, span)?;
-    if is_collection(&builder.locals[base.local as usize].ty) {
+    if is_collection(&builder.locals[table_position(base.local)].ty) {
         return Ok(Some(dictionary_index_read(builder, source, span)?));
     }
     Ok(Some(indexed_read(builder, source, span)?))
@@ -374,6 +397,11 @@ fn read_indexed_element(
             return read_list_element(builder, snapshot, argument, span);
         }
         _ => {}
+    }
+    if let Some((view, element)) = slice_view(builder, &place, span) {
+        let index = list_index_operand(builder, source, slot, span)?;
+        let shared = slice_element_place(builder, view, &element, index, span)?;
+        return owned_slice_element(builder, shared, span);
     }
     if is_collection(&ty) {
         return read_dictionary_element(builder, place, source, slot, span);
@@ -524,6 +552,8 @@ fn read_list_slice(
     projection: &PlaceElem,
     span: &SourceSpan,
 ) -> Result<Place, String> {
+    // A lent slice is sliced from a copy of its elements, the vector the runtime's slice helper reads.
+    let place = snapshot_slice_place(builder, place, span)?;
     let (leaf, depth) = require_list_shape(
         &place_type(&builder.locals, &place),
         "unsupported Body IR slicing non-list",
@@ -567,6 +597,19 @@ fn read_element_field(
         field = appended_field(&field, step, span)?;
     }
     materialize_element_field(builder, field, span)
+}
+
+/// Copy the element a slice view lends, as a list element read copies it: scalars by value, owned elements and
+/// tuples through their clone. `shared` names the element behind the reference `slice_element_place` returned.
+pub fn owned_slice_element(builder: &mut Builder, shared: Place, span: &SourceSpan) -> Result<Place, String> {
+    if !is_tuple_type(&place_type(&builder.locals, &shared)) {
+        return materialize_element_field(builder, shared, span);
+    }
+    let reference = plan_place(shared.local, span);
+    match clone_tuple_operand(builder, reference, span)?.kind {
+        OperandKind::Move(cloned) => Ok(cloned),
+        _ => Err("invalid Body IR cloned slice tuple element".into()),
+    }
 }
 
 /// Copy a selected scalar or clone only the selected owned field, leaving its intermediate owners untouched.
@@ -666,7 +709,7 @@ pub fn list_base_place(builder: &mut Builder, source: &SourcePlace, span: &Sourc
     }
     match source.local_id() {
         Some(local) => {
-            let place = plan_place(local.index() as i64 + 1 + builder.local_offset, span);
+            let place = plan_place(builder.plan_local(local), span);
             collection_read_storage(builder, place, span)
         }
         None => Err("unsupported Body IR global list place".into()),
@@ -704,7 +747,7 @@ pub fn list_assignment(
     span: &SourceSpan,
 ) -> Result<(), String> {
     if destination.projection == Projection::Whole
-        && let PlanType::ListMutRef(leaf, depth) = &builder.locals[destination.local as usize].ty
+        && let PlanType::ListMutRef(leaf, depth) = &builder.locals[table_position(destination.local)].ty
     {
         // A whole exclusive list input writes through its borrow: the caller's old list drops, then the new value takes
         // its place.
@@ -722,7 +765,7 @@ pub fn list_assignment(
         );
         return Ok(());
     }
-    let declared = builder.locals[destination.local as usize].ty.clone();
+    let declared = builder.locals[table_position(destination.local)].ty.clone();
     let (leaf, depth) = require_list_shape(&declared, "unsupported Body IR non-list assignment")?;
     let ty = PlanType::List(leaf.clone(), depth);
     if declared != ty {

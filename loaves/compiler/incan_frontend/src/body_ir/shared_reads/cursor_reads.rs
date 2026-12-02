@@ -1,6 +1,9 @@
 //! Shared views of native owners: a field binding or traversal cursor that every use only reads.
 
-use super::*;
+use super::{
+    Candidate, CanonicalSymbolId, FieldTypes, HashSet, IncanType, ReadContext, Signatures, bir, readonly, walk,
+    walk_mut, whole_type,
+};
 use crate::body_ir::SemanticSourceTargetKind;
 use incan_semantics_core::SymbolOrigin;
 

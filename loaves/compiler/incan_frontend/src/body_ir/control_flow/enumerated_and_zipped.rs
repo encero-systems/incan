@@ -1,6 +1,9 @@
 //! Lowering of `enumerate` and `zip` iteration sources.
 
-use super::*;
+use super::{
+    BodyBuilder, CollectionTypeId, HirSourceSpan, IncanPrimitiveType, IncanType, RangeLoopSource, ZipLoopSource, ast,
+    bir, borrow_iterable_exclusively, index_read, tuple_element_types,
+};
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// Select a canonical direct enumeration of a source list or an iterable with checked native hooks; a stored

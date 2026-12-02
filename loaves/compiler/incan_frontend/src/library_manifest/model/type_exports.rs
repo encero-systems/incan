@@ -1,6 +1,6 @@
 //! Type parameter, bound, nominal origin, native union, type reference, field, property and receiver exports.
 
-use super::*;
+use super::{BTreeMap, CanonicalIdentityExport, Deserialize, ParamDefaultExport, Serialize};
 
 /// One exported generic type parameter and its bounds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -338,6 +338,7 @@ impl FieldExport {
         }
         match hex::decode(&self.record_identity) {
             Ok(identity) => identity,
+            // Validation admits only the hexadecimal spelling of the expected identity, so this yields the same bytes.
             Err(_) => self.expected_record_identity(),
         }
     }

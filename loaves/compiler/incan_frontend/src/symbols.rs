@@ -34,10 +34,22 @@ mod table_setup;
 mod type_infos;
 mod type_resolution;
 
-pub use resolved_types::*;
-pub use symbol_kinds::*;
-pub use type_infos::*;
-pub use type_resolution::*;
+use resolved_types::canonical_incan_type_name;
+pub(crate) use resolved_types::resolved_type_contains_rust_path;
+pub use resolved_types::{ResolvedType, union_ty};
+pub use symbol_kinds::{
+    CallableParam, FunctionInfo, FunctionOverloadInfo, RustImportBindingKind, RustItemInfo, ScopeKind, StaticInfo,
+    Symbol, SymbolKind, TypeInfo, VariableInfo,
+};
+pub use type_infos::{
+    CapabilityInfo, CapabilityRequirement, ClassInfo, EnumInfo, FieldInfo, ImplementationTraitBoundInfo,
+    ImplementationTraitBoundOriginInfo, ImplementationTypeParamInfo, MadePrivateInfo, MethodInfo, MethodScope,
+    ModelInfo, ModuleInfo, NewtypeInfo, NewtypePrimitiveConstraint, PropertyInfo, TraitInfo, TypeBoundInfo,
+    ValueEnumBacking, ValueEnumInfo, ValueEnumValue, VariantInfo, field_default_is_empty, field_is_type_private,
+    field_record_canonical, field_record_identity, field_renamed_from, field_renamed_from_lifecycle,
+    field_surface_type_name, made_private_from_decorators, members_are_type_private,
+};
+pub use type_resolution::{render_resolved_type_as_rust_arg, resolve_type, resolve_type_with_rust_arg_renderer};
 
 /// Unique identifier for symbols
 pub type SymbolId = usize;

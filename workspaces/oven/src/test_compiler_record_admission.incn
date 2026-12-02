@@ -12,6 +12,9 @@ from pub::incan_platform.store import begin, commit, stage_put
 from sealed_set import Record, SetSpec, export_set, verify
 from store_path_conversion import snapshot
 from pub::incan_worker_host.record_directory import directory_member_key, read_directory
+from error_text import hash_result
+from files import json_text
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub def test_shipped_compiler_records_are_admitted_without_running_a_compiler() -> Result[None, str]:
@@ -68,7 +71,7 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     missing = CompilerRecordPin(root="missing-transport", digest=sealed.digest, directory=sealed.directory)
     match installed_records(driver.0, installed, Some(missing)):
         Ok(_) => return Err("a pinned incomplete compiler directory was re-created")
-        Err(reason) => assert reason == "missing sealed manifest for the shipped compiler directory"
+        Err(reason) => assert reason == "missing sealed manifest for the shipped compiler directory " + sealed.directory
     assert read_directory(installed.0, "malformed.page", sealed.digest, "", 1).is_err()
     legacy = installed_records(driver.0, installed, Some(CompilerRecordPin(root=sealed.root, digest=sealed.digest)))?
     assert legacy.directory == "", "earlier pins without an index still admit their exact sealed transport"
@@ -78,10 +81,10 @@ pub def test_a_shipped_sealed_set_installs_without_converting_or_copying() -> Re
     bad = CompilerRecordPin(root=sealed.root, digest=sealed.digest, directory=wrong_root)
     assert installed_records(driver.0, installed, Some(bad)).is_err(), "a changed root digest cannot authenticate the page"
     index = installed.joinpath(sealed.root).joinpath("selection")
-    mut changed = begin(snapshot(index).map_err((error) => error.message())?)
+    mut changed = begin(store_result(snapshot(index))?)
     other = hexlify(sha256.digest(b"extra member"))
     stage_put(changed, sealed.digest + "\tloaf/debug/probe/metadata/" + other + "/00000001/" + other, b"")
-    extra = commit(changed).map_err((error) => error.message())?
+    extra = store_result(commit(changed))?
     swapped = CompilerRecordPin(root=sealed.root, digest=sealed.digest, directory=extra.index)
     assert installed_records(driver.0, installed, Some(swapped)).is_err(), "even a valid root must have the complete sealed membership"
     return Ok(None)
@@ -92,16 +95,16 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
     scratch = scratch_directory()?
     installation = scratch.path().joinpath("installed")
     driver = ship_one_record(installation)?
-    expected_producer = hexlify(file_digest(driver, "sha256").map_err((error) => error.message())?)
+    expected_producer = hexlify(hash_result(file_digest(driver, "sha256"))?)
     value = b"actual bytes"
     actual = hexlify(sha256.digest(value))
     other = hexlify(sha256.digest(b"wrong identity"))
     key = "loaf/debug/probe/metadata/00000000/" + actual
-    mut staged = begin(snapshot(scratch.path().joinpath("source")).map_err((error) => error.message())?)
+    mut staged = begin(store_result(snapshot(scratch.path().joinpath("source")))?)
     stage_put(staged, key, value)
-    source = commit(staged).map_err((error) => error.message())?
+    source = store_result(commit(staged))?
     store = installation.joinpath("compiler-record-store")
-    before = snapshot(store).map_err((error) => error.message())?.generation
+    before = store_result(snapshot(store))?.generation
     for field in ["origin", "producer", "revision"]:
         mut origin = "installed-toolchain"
         mut producer = expected_producer
@@ -120,17 +123,17 @@ pub def test_paged_compiler_admission_checks_origin_producer_and_content_revisio
             records=[Record(key=key, revision=revision, payloads=[], references=[])], namespaces=[], dependencies=[],
         )
         transport = installation.joinpath(field)
-        seal = export_set(source, spec, transport).map_err((error) => error.message())?
-        _ = verify(transport, seal, spec.profile).map_err((error) => error.message())?
-        mut index = begin(snapshot(transport.joinpath("selection")).map_err((error) => error.message())?)
+        seal = store_result(export_set(source, spec, transport))?
+        _ = store_result(verify(transport, seal, spec.profile))?
+        mut index = begin(store_result(snapshot(transport.joinpath("selection")))?)
         stage_put(index, "@" + seal, b"")
         stage_put(index, directory_member_key(seal, key, revision)?, b"")
-        top = commit(index).map_err((error) => error.message())?.index
+        top = store_result(commit(index))?.index
         selected = CompilerRecordPin(root=field, digest=seal, directory=top)
         match installed_records(driver.0, installation, Some(selected)):
             Ok(_) => return Err("admitted a compiler transport with a different " + field)
             Err(detail) => assert reason in detail, detail
-        assert snapshot(store).map_err((error) => error.message())?.generation == before
+        assert store_result(snapshot(store))?.generation == before
     return Ok(None)
 
 
@@ -139,7 +142,7 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
     scratch = scratch_directory()?
     directory = scratch.path().joinpath("directory")
     seal = hexlify(sha256.digest(directory.0.encode("utf-8")))
-    mut staged = begin(snapshot(directory).map_err((error) => error.message())?)
+    mut staged = begin(store_result(snapshot(directory))?)
     stage_put(staged, "@" + seal, b"")
     group = "loaf/debug/probe/metadata/"
     mut chosen = ""
@@ -149,7 +152,7 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
         stage_put(staged, directory_member_key(seal, key, digest)?, b"")
         if ordinal == 100:
             chosen = digest
-    root = commit(staged).map_err((error) => error.message())?.index
+    root = store_result(commit(staged))?.index
     one = read_directory(directory.0, root, seal, group + chosen + "/", 1)?
     assert len(one.members) == 1 and one.members[0].revision == chosen
     assert one.checked_bytes > 0, "a fresh root must authenticate the pages on its first selection"
@@ -160,6 +163,7 @@ pub def test_one_directory_proof_checks_only_the_pages_selected_by_the_facet() -
 
 
 pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membership() -> Result[None, str]:
+    """Require equivalent indexes to seal the same membership and a damaged typed index to fail admission."""
     scratch = scratch_directory()?
     before = scratch.path().joinpath("legacy")
     current = scratch.path().joinpath("current")
@@ -174,9 +178,9 @@ pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membershi
     bad = CompilerExportMember(key="key", revision="not sha256")
     assert encode_compiler_export([bad]).is_err(), "bad revision accepted"
     index = current.joinpath(SHIPPED_RECORDS).joinpath("index.crumb")
-    index.write_bytes(frame[:16]).map_err((error) => error.message())?
+    io_result(index.write_bytes(frame[:16]))?
     assert convert(driver.0, current, current, true).is_err(), "corrupt typed index fell back to legacy"
-    index.write_bytes(frame).map_err((error) => error.message())?
+    io_result(index.write_bytes(frame))?
     pin = convert(driver.0, current, current, true)?
     assert old_pin.digest == pin.digest, f"sealed roots differ: {old_pin.digest} and {pin.digest}"
     directory = current.joinpath(pin.root).joinpath("selection").0
@@ -188,21 +192,21 @@ pub def test_typed_and_predecessor_compiler_indexes_seal_the_identical_membershi
 def ship_one_record(installed: Path) -> Result[Path, str]:
     """Ship one content-named record object and its export index, and a driver file that is not executable."""
     export = installed.joinpath(SHIPPED_RECORDS)
-    export.joinpath("objects").mkdir(true, true).map_err((error) => error.message())?
+    io_result(export.joinpath("objects").mkdir(true, true))?
     value = b"shipped record"
     revision = hexlify(sha256.digest(value))
     object = f"objects/{revision}"
-    export.joinpath(object).write_bytes(value).map_err((error) => error.message())?
+    io_result(export.joinpath(object).write_bytes(value))?
     key = JsonValue.string(f"loaf/debug/probe/metadata/00000000/{revision}")
     record = JsonValue.object({"key": key, "revision": JsonValue.string(revision), "object": JsonValue.string(object)})
     schema = JsonValue.string("incan.compiler-record-export/2")
     index = JsonValue.object({"schema": schema, "records": JsonValue.array([record])})
-    text = index.to_json().map_err((error) => error.message())?
-    export.joinpath("index.json").write_bytes(text.encode("utf-8")).map_err((error) => error.message())?
+    text = json_text(index)?
+    io_result(export.joinpath("index.json").write_bytes(text.encode("utf-8")))?
     # The driver exists, so its digest can name the producer, but running it would fail.
     driver = installed.joinpath("bin").joinpath("incan-rustc-driver")
-    driver.parent().mkdir(true, true).map_err((error) => error.message())?
-    driver.write_bytes(b"not a program").map_err((error) => error.message())?
+    io_result(driver.parent().mkdir(true, true))?
+    io_result(driver.write_bytes(b"not a program"))?
     return Ok(driver)
 
 
@@ -220,12 +224,12 @@ def inventory(directory: Path, prefix: str) -> Result[list[str], str]:
     if not directory.is_dir():
         return Ok([])
     mut entries: list[str] = []
-    for entry in directory.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(directory.iterdir())?:
         name = prefix + entry.name()
         if entry.is_dir():
             entries.extend(inventory(entry, name + "/")?)
         else:
-            digest = hexlify(file_digest(entry, "sha256").map_err((error) => error.message())?)
+            digest = hexlify(hash_result(file_digest(entry, "sha256"))?)
             entries.append(f"{name} {digest}")
     return Ok(sorted(entries))
 

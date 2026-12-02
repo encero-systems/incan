@@ -1,0 +1,156 @@
+"""Activate staged publisher inputs through the ordinary native facet graph and exact locked source edges."""
+
+from std.fs import Path
+from closure_compile import ActivatedUnit, Binding, LockedUnit, SelectedEdge, publisher_roots
+from closure_installed import InstalledClosureEdge
+from closure_sources import ClosureLock, coordinates
+from intake import ManifestReader, read_project
+from loaf_local_graph import (
+    IssuedSourceCandidate, IssuedSourceResolver, IssuedSourceSelection, LocalDemand, LocalFacet, local_facets,
+)
+from rust_activation import DependencyDomain, TargetConfiguration
+from rust_fact_selection import recorded_facts
+from rust_source import RustDependencyDeclaration, crate_identifier
+from toml_fields import optional_flag, read_manifest
+from error_text import intake_result
+
+
+pub def activate_locked_units(
+    input: ClosureLock, expected: list[LockedUnit], configuration: TargetConfiguration,
+) -> Result[list[ActivatedUnit], str]:
+    """Select actual features and active source edges at the exact unit demands recorded by one lock."""
+    if len(expected) == 0:
+        return Ok([])
+    indexed = locked_facets(expected)?
+    selector = locked_resolver(expected, indexed)?
+    roots = publisher_roots(input, configuration.triple)?
+    mut manifests: Dict[str, str] = {}
+    for unit in expected:
+        manifests[unit.source.root.joinpath("loaf.toml").0] = unit.source.manifest_digest
+    reader = ManifestReader.for_issued(manifests)
+    mut demands: list[LocalDemand] = []
+    for item in expected:
+        if item.binding.key() in roots:
+            demands.append(locked_demand(item, configuration, reader)?)
+    if len(demands) == 0:
+        return Err(f"{input.path}: the resolved dependency graph has no issued root demand")
+    facets = local_facets(demands[0], configuration, reader=reader, additional_roots=demands[1:], issued=Some(selector))?
+    mut selected: list[ActivatedUnit] = []
+    for facet in facets:
+        selected.append(observed_unit(facet, configuration.triple, indexed, reader)?)
+    return Ok(selected)
+
+
+def locked_facets(expected: list[LockedUnit]) -> Result[Dict[str, LockedUnit], str]:
+    """Index one admitted staged source per physical native facet in this lock."""
+    mut indexed: Dict[str, LockedUnit] = {}
+    for unit in expected:
+        key = coordinates([unit.source.root.0, unit.binding.domain])
+        if key in indexed:
+            return Err(f"{unit.source.root.0}: the resolved dependency graph repeats a physical source facet")
+        indexed[key] = unit
+    return Ok(indexed)
+
+
+def locked_resolver(
+    expected: list[LockedUnit], indexed: Dict[str, LockedUnit],
+) -> Result[IssuedSourceResolver, str]:
+    """Bind each allowed physical parent and actual active alias to one exact lock-selected native source."""
+    mut paths: Dict[str, Path] = {}
+    for unit in indexed.values():
+        paths[unit.binding.key()] = unit.source.root
+    mut edges: Dict[str, Path] = {}
+    for unit in expected:
+        for edge in unit.edges:
+            key = coordinates([unit.source.root.0, unit.binding.domain, edge.alias])
+            child = edge.binding.key()
+            if key in edges or child not in paths:
+                return Err(f"{unit.source.root.0}: the resolved dependency graph repeats or loses `{edge.alias}`")
+            edges[key] = paths[child]
+    candidates = [
+        IssuedSourceCandidate(loaf=unit.source.source.loaf, version=unit.source.source.version, root=unit.source.root)
+        for unit in expected
+    ]
+    mut installed_target_edges: Dict[str, list[str]] = {}
+    for unit in expected:
+        if len(unit.installed_edges) > 0:
+            installed_target_edges[unit.source.root.0] = [edge.alias for edge in unit.installed_edges]
+    state = IssuedSourceSelection(
+        project="", mode="", candidates=candidates, edges=edges, installed_target_edges=installed_target_edges,
+    )
+    return Ok(IssuedSourceResolver(selection=state, select=select_locked_source))
+
+
+def select_locked_source(
+    selection: IssuedSourceSelection, parent: LocalDemand, edge: RustDependencyDeclaration, _features: list[str], _defaults: bool,
+) -> Result[Path, str]:
+    """Resolve a manifest-active alias through its selected edge. Shared child validation checks name and version."""
+    key = coordinates([parent.project, parent.domain.value(), crate_identifier(edge.alias)])
+    if key not in selection.edges:
+        for candidate in selection.candidates:
+            if candidate.root.0 == parent.project:
+                return Err(f"{candidate.loaf} {candidate.version}: the resolved dependency graph has no locked source for `{edge.alias}`")
+        return Err(f"{parent.project}: the resolved dependency graph has no locked source for `{edge.alias}`")
+    return Ok(selection.edges[key])
+
+
+def locked_demand(unit: LockedUnit, configuration: TargetConfiguration, reader: ManifestReader) -> Result[LocalDemand, str]:
+    """Seed recorded or independently admitted legacy boundary requests. Actual edges drive transitive features."""
+    root = unit.source.root
+    intent = intake_result(read_project(root, reader))?.intent
+    if unit.binding.target != configuration.triple or unit.binding.domain not in ["target", "host"]:
+        return Err(f"{root.0}: the resolved dependency graph names another compiler target or domain")
+    mut domain = DependencyDomain.Target
+    if unit.binding.domain == "host":
+        domain = DependencyDomain.Host
+    if intent.rust_type == "proc-macro" and domain != DependencyDomain.Host:
+        return Err(f"{root.0}: the resolved dependency graph names a procedural macro outside the host domain")
+    return Ok(LocalDemand(project=root.0, domain=domain, features=unit.requested, defaults=false))
+
+
+def observed_unit(
+    facet: LocalFacet, target: str, indexed: Dict[str, LockedUnit], reader: ManifestReader,
+) -> Result[ActivatedUnit, str]:
+    """Project actual selected facets, aliases and facts from the same parsed staged manifest generation."""
+    binding = observed_binding(facet, target, indexed)?
+    root = Path(facet.project)
+    selected = indexed[coordinates([facet.project, facet.domain.value()])]
+    installed_edges = observed_installed_edges(facet, selected.installed_edges)?
+    mut edges: list[SelectedEdge] = []
+    for edge in facet.local:
+        key = coordinates([edge.project, edge.domain.value()])
+        if key not in indexed:
+            return Err(f"{facet.project}: the resolved dependency graph selected an untracked child `{edge.alias}`")
+        child = indexed[key]
+        edges.append(SelectedEdge(alias=crate_identifier(edge.alias), binding=child.binding))
+    manifest = read_manifest(root, reader)?
+    return Ok(
+        ActivatedUnit(
+            binding=binding, source_root=root, edges=edges, installed_edges=installed_edges, facet=facet,
+            source=selected.source, reader=reader,
+            build_script=optional_flag(manifest, "rust.build-script", false)?, facts=recorded_facts(manifest)?,
+        ),
+    )
+
+
+def observed_installed_edges(facet: LocalFacet, expected: list[InstalledClosureEdge]) -> Result[list[InstalledClosureEdge], str]:
+    """Compare actual activated registry aliases. The native callback independently resolves their published entry."""
+    if len(facet.registry) != len(expected) or facet.registry_aliases != [edge.alias for edge in expected]:
+        return Err(f"{facet.project}: the resolved dependency graph retains an unselected compiled dependency")
+    return Ok(expected)
+
+
+def observed_binding(facet: LocalFacet, target: str, indexed: Dict[str, LockedUnit]) -> Result[Binding, str]:
+    """Name the actual staged source and selected feature set independently of the lock's expected features."""
+    key = coordinates([facet.project, facet.domain.value()])
+    if key not in indexed:
+        return Err(f"{facet.project}: the resolved dependency graph selected an unexpected native facet")
+    locked = indexed[key]
+    source = locked.source.source
+    if facet.package != source.loaf or facet.version != source.version:
+        return Err(f"{facet.project}: the admitted manifest has another source identity")
+    return Ok(
+        Binding(
+            source=source, entry=locked.binding.entry, target=target, domain=facet.domain.value(), features=facet.features,
+        ),
+    )

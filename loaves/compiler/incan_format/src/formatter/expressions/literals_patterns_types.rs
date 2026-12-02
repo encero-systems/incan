@@ -1,6 +1,9 @@
 //! Literals, operators, closure parameters, `if` and `match` forms, patterns and types.
 
-use super::*;
+use super::{
+    BinaryOp, CallArg, Formatter, IfExpr, Literal, MatchArm, MatchBody, Param, Pattern, PatternArg, Spanned, Statement,
+    Type, UnaryOp, escape_string,
+};
 
 impl Formatter {
     // ---- Literals ----
@@ -146,7 +149,7 @@ impl Formatter {
 
     /// Format one match arm.
     pub(super) fn format_match_arm(&mut self, arm: &Spanned<MatchArm>) {
-        self.writer.blank_lines(arm.leading_blank_lines as usize);
+        self.writer.blank_lines(usize::from(arm.leading_blank_lines));
         let arm = &arm.node;
 
         self.format_spanned_pattern(&arm.pattern);

@@ -1,0 +1,10 @@
+[project]
+name = "incan_namespace_projection"
+version = "0.6.0-dev.9"
+description = "Regenerate the native checked-namespace declaration projection"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+internal_models = { path = "../../loaves/compiler/internal_models" }

@@ -36,7 +36,9 @@ use crate::operators::enum_comparison_tag;
 use crate::option_tests::{is_option_carrier, option_isinstance};
 use crate::options::{assign_carrier, clone_tuple_operand, variant_condition};
 use crate::patterns::{carrier_pattern_slot, carrier_payload_types, pattern_binds};
+use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::{frozen_operand, typed_carrier_operand};
+use crate::slice_inputs::vector_input_item;
 use crate::static_storage::snapshot_owns;
 use crate::text_plan::{clone_text_reference, owned_slice_text};
 use crate::tuples::{tuple_fields, tuple_has_owners};
@@ -142,6 +144,8 @@ pub fn boundary_plan_operand(
     match target {
         PlanType::Closure(signature) => return owned_callable_value(builder, value, signature, span),
         PlanType::FunctionPointer(_) => {
+            // An item whose frame lends slices reaches a vector-lending pointer through its forwarder.
+            let value = vector_input_item(builder, value, target, span)?;
             let source = value_type(builder, &value)?;
             let context = format!("value boundary in {}", builder.name);
             let (ty, operation) = function_assignment(target, &source, value, true, &context)?;
@@ -191,10 +195,10 @@ fn frozen_text_union_member(builder: &Builder, target: &PlanType) -> Result<bool
     let PlanType::Enum(owner, _) = target else {
         return Ok(false);
     };
-    if *owner < builder.enums().len() as i64 {
+    if *owner < plan_index(builder.enums().len()) {
         return Ok(false);
     }
-    let declaration = &builder.intrinsics[carrier_position(*owner) as usize];
+    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     if declaration.carrier != Carrier::Declared {
         return Ok(false);
     }
@@ -225,11 +229,11 @@ fn owned_union_member(
     let PlanType::Enum(owner, _) = target else {
         return Ok(value);
     };
-    let index = carrier_position(*owner);
-    if index < 0
-        || index as usize >= builder.intrinsics.len()
-        || builder.intrinsics[index as usize].carrier != Carrier::Declared
-    {
+    let declared = builder
+        .intrinsics
+        .get(table_position(carrier_position(*owner)))
+        .is_some_and(|declaration| declaration.carrier == Carrier::Declared);
+    if !declared {
         return Ok(value);
     }
     match value_type(builder, &value)? {
@@ -270,12 +274,12 @@ fn converted_carrier(builder: &Builder, source: &PlanType, target: &PlanType) ->
     let (PlanType::Enum(source_owner, _), PlanType::Enum(target_owner, _)) = (source, target) else {
         return false;
     };
-    let enums = builder.enums().len() as i64;
+    let enums = plan_index(builder.enums().len());
     if *source_owner < enums || *target_owner < enums {
         return false;
     }
-    let before = &builder.intrinsics[carrier_position(*source_owner) as usize];
-    let after = &builder.intrinsics[carrier_position(*target_owner) as usize];
+    let before = &builder.intrinsics[table_position(carrier_position(*source_owner))];
+    let after = &builder.intrinsics[table_position(carrier_position(*target_owner))];
     if before.carrier == Carrier::Declared || before.carrier != after.carrier {
         return false;
     }
@@ -295,8 +299,8 @@ fn converted_carrier_operand(
     let (PlanType::Enum(source_owner, _), PlanType::Enum(target_owner, _)) = (source_type, target) else {
         return Err("invalid Body IR carrier conversion".into());
     };
-    let before = builder.intrinsics[carrier_position(*source_owner) as usize].clone();
-    let after = builder.intrinsics[carrier_position(*target_owner) as usize].clone();
+    let before = builder.intrinsics[table_position(carrier_position(*source_owner))].clone();
+    let after = builder.intrinsics[table_position(carrier_position(*target_owner))].clone();
     let OperandKind::Move(source) = value.kind else {
         return Err("unsupported Body IR carrier conversion without an owned value".into());
     };
@@ -318,7 +322,8 @@ fn converted_carrier_operand(
         let mut fields = Vec::with_capacity(from.len());
         for (index, payload_type) in from.iter().enumerate() {
             // A carrier held in another carrier's payload is read through that payload, never as the outer carrier.
-            let payload = variant_payload_place(&source, slot as i64, index as i64, payload_type.clone(), span)?;
+            let payload =
+                variant_payload_place(&source, plan_index(slot), plan_index(index), payload_type.clone(), span)?;
             fields.push(boundary_plan_operand(
                 builder,
                 read_place(payload, true, span),
@@ -326,7 +331,7 @@ fn converted_carrier_operand(
                 span,
             )?);
         }
-        assign_carrier(builder, output.clone(), *target_owner, slot as i64, fields, span);
+        assign_carrier(builder, output.clone(), *target_owner, plan_index(slot), fields, span);
         builder.finish(TerminatorKind::Goto(joined), span);
     }
     builder.select(joined);
@@ -403,10 +408,10 @@ fn option_payload_operand(
     let PlanType::Enum(owner, _) = target else {
         return Ok(value);
     };
-    if *owner < builder.enums().len() as i64 {
+    if *owner < plan_index(builder.enums().len()) {
         return Ok(value);
     }
-    let declaration = &builder.intrinsics[carrier_position(*owner) as usize];
+    let declaration = &builder.intrinsics[table_position(carrier_position(*owner))];
     if declaration.carrier != Carrier::Option {
         return Ok(value);
     }
@@ -434,7 +439,7 @@ fn bind_shared_enum_payload(
     fact: OwnershipFact,
     span: &SourceSpan,
 ) -> Result<bool, String> {
-    let target = builder.locals[local as usize].ty.clone();
+    let target = builder.locals[table_position(local)].ty.clone();
     if !builder.reference_values.contains(&local) || is_exclusive_borrow(&target) {
         return Ok(false);
     }
@@ -488,9 +493,9 @@ pub fn bind_enum_fields(
             }
             continue;
         };
-        let local = binding.local.index() as i64 + 1 + builder.local_offset;
-        let ty = builder.locals[local as usize].ty.clone();
-        let mut projection = FieldProjection::new(slot as i64, payload_types[slot].clone());
+        let local = builder.plan_local(binding.local);
+        let ty = builder.locals[table_position(local)].ty.clone();
+        let mut projection = FieldProjection::new(plan_index(slot), payload_types[slot].clone());
         projection.variant = variant;
         let projected = appended_field(source, projection, span)?;
         if ty != payload_types[slot] {
@@ -549,14 +554,14 @@ fn moved_native_enum_payload(
     if fact != OwnershipFact::Move {
         return enum_payload_read(builder, payload, fact, span);
     }
-    let source_enum = owner < builder.enums().len() as i64;
+    let source_enum = owner < plan_index(builder.enums().len());
     if source_enum {
-        if library_enum_item(&builder.enums()[owner as usize]).is_empty()
+        if library_enum_item(&builder.enums()[table_position(owner)]).is_empty()
             && (fields.len() != 1 || source.projection != Projection::Whole || !builder.owned.contains(&source.local))
         {
             return enum_payload_read(builder, payload, fact, span);
         }
-    } else if builder.intrinsics[carrier_position(owner) as usize].carrier == Carrier::Declared {
+    } else if builder.intrinsics[table_position(carrier_position(owner))].carrier == Carrier::Declared {
         return enum_payload_read(builder, payload, fact, span);
     }
     if fields.len() != 1 || source.projection != Projection::Whole {
@@ -582,7 +587,7 @@ fn bind_nested_payload(
         return Err("invalid Body IR nested payload carrier".into());
     };
     let types = carrier_payload_types(builder, owner, variant)?;
-    let mut projection = FieldProjection::new(slot as i64, types[slot].clone());
+    let mut projection = FieldProjection::new(plan_index(slot), types[slot].clone());
     projection.variant = variant;
     let payload = appended_field(source, projection, span)?;
     match place_type(&builder.locals, &payload) {
@@ -616,7 +621,7 @@ pub fn bind_payload_in_place(
             PlanType::ScalarMutRef(vec![payload_type])
         }
     };
-    builder.locals[local as usize].ty = reference;
+    builder.locals[table_position(local)].ty = reference;
     builder.emit(plan_assign(
         plan_place(local, span),
         RvalueKind::MutBorrow(payload),

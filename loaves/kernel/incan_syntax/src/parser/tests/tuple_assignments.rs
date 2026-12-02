@@ -2,7 +2,10 @@
 //! builds the same tuple as the parenthesized spelling, for plain names, index targets and field targets, except in an
 //! item of a braced vocab body, where a comma separates items (#1789).
 
-use super::*;
+use super::{
+    BindingKind, CompileError, Expr, Literal, ParseCase, Spanned, Statement, require_class_decl, require_function_decl,
+    require_source_span, run_parse_cases,
+};
 
 /// Return the value side of a tuple unpacking or tuple assignment statement.
 fn tuple_value<'s>(stmt: &'s Spanned<Statement>, what: &str) -> Result<&'s Spanned<Expr>, Vec<CompileError>> {

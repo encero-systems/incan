@@ -30,7 +30,8 @@ pub(super) fn read(path: &Path) -> Result<(Arc<LibraryManifest>, String), String
     tracing::debug!(target: "incan::invocation", cached = false, "decoded Loaf facts");
     let (content, digest) =
         manifest_input::read(path).map_err(|error| format!("cannot read Loaf manifest {}: {error}", path.display()))?;
-    let manifest = LibraryManifest::from_json_str(&content).map_err(|error| error.to_string())?;
+    let manifest = LibraryManifest::from_json_str(&content)
+        .map_err(|error| format!("cannot decode Loaf manifest {}: {error}", path.display()))?;
     if let (Some(state), Some(compiler), Some(cache)) = (state, compiler, cache.as_deref())
         && fs::metadata(path).ok().and_then(|metadata| generation(&metadata)) == Some(state)
     {
@@ -101,4 +102,26 @@ fn store(
         digest,
         payload,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read;
+
+    /// A manifest that is not JSON is refused with the file it came from, since the parse error alone names no path.
+    #[test]
+    fn an_undecodable_manifest_names_its_file() -> Result<(), String> {
+        let directory = std::env::temp_dir().join(format!("incan-decoded-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(&directory)
+            .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
+        let path = directory.join("loaf.json");
+        std::fs::write(&path, "not a manifest").map_err(|error| format!("cannot write {}: {error}", path.display()))?;
+        let refusal = read(&path).err().ok_or("an undecodable manifest was admitted")?;
+        std::fs::remove_dir_all(&directory)
+            .map_err(|error| format!("cannot remove {}: {error}", directory.display()))?;
+        if !refusal.starts_with("cannot decode Loaf manifest ") || !refusal.contains("loaf.json") {
+            return Err(format!("the refusal does not name the manifest file: {refusal}"));
+        }
+        Ok(())
+    }
 }

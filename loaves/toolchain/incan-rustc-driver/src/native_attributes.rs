@@ -274,7 +274,7 @@ mod tests {
     /// An attribute macro reads every attribute of the item it decorates through the attribute's tokens, so the doc
     /// attribute carrying a definition's tracked input has the tokens of `#[doc = "..."]` as well as its value.
     #[test]
-    fn a_doc_attribute_carries_the_tokens_an_attribute_macro_reads() {
+    fn a_doc_attribute_carries_the_tokens_an_attribute_macro_reads() -> Result<(), String> {
         rustc_span::create_default_session_globals_then(|| {
             let generator = rustc_ast::attr::AttrIdGenerator::new();
             let text = "incan-native-input:0a1b \"quoted\"";
@@ -287,20 +287,21 @@ mod tests {
             assert_eq!(trees.len(), 2, "{trees:?}");
             assert!(matches!(&trees[0], TokenTree::Token(token, _) if token.kind == TokenKind::Pound));
             let TokenTree::Delimited(_, _, Delimiter::Bracket, inside) = &trees[1] else {
-                panic!("the attribute's body is not bracketed: {trees:?}");
+                return Err(format!("the attribute's body is not bracketed: {trees:?}"));
             };
             let inside: Vec<&TokenTree> = inside.iter().collect();
             assert_eq!(inside.len(), 3, "{inside:?}");
             assert!(matches!(inside[0], TokenTree::Token(token, _) if token.is_ident_named(rustc_span::sym::doc)));
             assert!(matches!(inside[1], TokenTree::Token(token, _) if token.kind == TokenKind::Eq));
             let TokenTree::Token(token, _) = inside[2] else {
-                panic!("the attribute's value is not one literal: {inside:?}");
+                return Err(format!("the attribute's value is not one literal: {inside:?}"));
             };
             let TokenKind::Literal(literal) = token.kind else {
-                panic!("the attribute's value is not a literal: {token:?}");
+                return Err(format!("the attribute's value is not a literal: {token:?}"));
             };
             assert_eq!(literal.kind, LitKind::Str);
             assert_eq!(literal.symbol.as_str(), "incan-native-input:0a1b \\\"quoted\\\"");
-        });
+            Ok(())
+        })
     }
 }

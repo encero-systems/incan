@@ -2,6 +2,7 @@
 # Sieve of Eratosthenes up to N = 50,000,000
 
 def sieve(limit: int) -> int:
+    """Count primes through an inclusive limit of at least two."""
     # Create boolean array, True = prime candidate
     mut is_prime = [True for x in range(limit + 1)]
     is_prime[0] = False
@@ -21,6 +22,7 @@ def sieve(limit: int) -> int:
     return sum(is_prime)
 
 def main() -> None:
+    """Print how many primes lie at or below the benchmark limit."""
     limit = 50_000_000
     count = sieve(limit)
     println(f"Primes up to {limit}: {count}")

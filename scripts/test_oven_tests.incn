@@ -7,7 +7,7 @@ from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
-from check_support import read, repository_root
+from check_support import io_result, json_result, make_directory, read, repository_root, required_int, required_text
 from check_test_support import write
 from pub::incan_platform.probes import process_table
 from release_support import ReleaseTrace
@@ -150,7 +150,7 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
         "6",
         "900",
     ]
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     # A later phase can start after the shared script output has been replaced by a sibling script.
     run = temporary.path()
     shared_output = run.joinpath("incan_release_scripts")
@@ -158,12 +158,12 @@ def test_verification_phases_reserve_their_complete_parallel_work() -> Result[No
     write(run, "incan_release_scripts", "verifier")?
     pinned = pin_phase_verifier(shared_output, run)?
     write(run, "new-script", "oven tests")?
-    _ = replacement.replace(shared_output).map_err((error) => error.message())?
-    assert pinned.read_text("utf-8", "strict").map_err((error) => error.message())? == "verifier"
-    assert shared_output.read_text("utf-8", "strict").map_err((error) => error.message())? == "oven tests"
+    _ = io_result(replacement.replace(shared_output))?
+    assert read(pinned)? == "verifier"
+    assert read(shared_output)? == "oven tests"
     assert selected_builder_bakery("", "") == ""
     assert selected_builder_bakery("", temporary.path().0) == ""
-    temporary.path().joinpath("bakery").mkdir(true, true).map_err((error) => error.message())?
+    make_directory(temporary.path().joinpath("bakery"))?
     assert selected_builder_bakery("", temporary.path().0) == temporary.path().joinpath("bakery").0
     return Ok(None)
 
@@ -173,7 +173,7 @@ def test_every_release_test_asks_the_builder_bakery_which_admits_units_by_identi
     Oven sources and Loaf tests alike ask the selected Bakery, which admits existing units by full identity. Outside
     a release every invocation keeps the installation's own bakery.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
     evidence = root.joinpath("evidence")
@@ -191,7 +191,7 @@ def test_every_release_test_asks_the_builder_bakery_which_admits_units_by_identi
 
 def test_only_the_installed_oven_step_prepares_the_settled_protocol() -> Result[None, str]:
     """The installed scope lists the protocol source once, then keeps its standalone execution."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
     evidence = root.joinpath("evidence")
@@ -284,7 +284,7 @@ def test_log_names_sort_in_invocation_order() -> Result[None, str]:
 
 def test_invocations_follow_the_declared_order_and_package_ownership() -> Result[None, str]:
     """Private Oven projects run first, then every Loaf test from its owner, with compiler-scale reservations."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
     evidence = root.joinpath("evidence")
@@ -344,7 +344,7 @@ def test_invocations_follow_the_declared_order_and_package_ownership() -> Result
 
 def test_a_settled_source_compiles_beside_the_others() -> Result[None, str]:
     """A source that needs a settled installation is compiled ahead in the pool; only its run waits for the others."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
     evidence = root.joinpath("evidence")
@@ -368,7 +368,7 @@ def test_loaf_tests_run_while_the_first_oven_source_builds_the_shared_project_li
 
     Keep the per-root file order and let the first regular Oven source lead when there is no compile-ahead.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     fixture(root)?
     write(root, "loaves/compiler/internal_models/tests/test_another_record.incn", "")?
@@ -398,10 +398,10 @@ def test_the_planned_invocations_alone_decide_the_outcome() -> Result[None, str]
     The settled invocation passes only after both the pooled invocation and its own compile-ahead ran, and the
     compile-ahead itself fails, which the outcome ignores; a failing settled run still fails the step.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     pooled = "touch pooled"
     settled = "if [ \"$1\" = --list ]; then touch ahead; exit 1; fi; [ -e pooled ] && [ -e ahead ] && touch settled"
     settled_run = Invocation(
@@ -415,7 +415,7 @@ def test_the_planned_invocations_alone_decide_the_outcome() -> Result[None, str]
     assert run_planned("/bin/sh", [first, settled_run], 2, 0)?
     assert root.joinpath("settled").is_file()
     assert logs.joinpath("001-b-compile.log").is_file()
-    root.joinpath("pooled").unlink().map_err((error) => error.message())?
+    io_result(root.joinpath("pooled").unlink())?
     idle = Invocation(arguments=["-c", "exit 0"], directory=root.0, reservation=GIB, log=logs.joinpath("000-a.log"))
     assert not run_planned("/bin/sh", [idle, settled_run], 2, 0)?
     return Ok(None)
@@ -428,13 +428,13 @@ def test_pooled_invocations_never_wait_behind_a_busy_worker() -> Result[None, st
     The first invocation waits until the last one has run, so a fixed assignment that queued the last one behind it in
     the same worker would fail it. A second invocation in an occupied worker fails at `mkdir busy`.
     """
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     workers = [root.joinpath("w0").0, root.joinpath("w1").0]
     for worker in workers:
-        Path(worker).mkdir(true, true).map_err((error) => error.message())?
+        make_directory(Path(worker))?
     done = root.joinpath("done").0
     waits = "i=0; while [ ! -e \"$1\" ]; do i=$((i+1)); if [ $i -gt 200 ]; then exit 1; fi; sleep 0.05; done"
     mut planned: list[Invocation] = []
@@ -457,7 +457,7 @@ def test_pooled_invocations_never_wait_behind_a_busy_worker() -> Result[None, st
 
 def test_missing_oven_sources_fail_the_step() -> Result[None, str]:
     """The step refuses a checkout without Oven test sources."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     write(root, "workspaces/oven/src/main.incn", "")?
     evidence = root.joinpath("evidence")
@@ -467,10 +467,10 @@ def test_missing_oven_sources_fail_the_step() -> Result[None, str]:
 
 def test_joined_log_keeps_invocation_order_whatever_the_schedule() -> Result[None, str]:
     """Logs written at once join in invocation order, and one failure fails the run."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     mut planned: list[Invocation] = []
     for index in range(7):
         log = logs.joinpath(log_name(index, Path(f"/r/test_{index}.incn")))
@@ -489,7 +489,7 @@ def test_joined_log_keeps_invocation_order_whatever_the_schedule() -> Result[Non
         environment={"OVEN_TEST_PROBE": "visible"},
     )
     assert run_all("/usr/bin/printenv", [environment], 1, 0)?
-    assert environment_log.read_text("utf-8", "strict").map_err((error) => error.message())? == "visible\n"
+    assert read(environment_log)? == "visible\n"
     return Ok(None)
 
 
@@ -500,7 +500,7 @@ def test_concurrent_invocations_have_distinct_compiler_worker_scopes() -> Result
         if get_or("INCAN_OVEN_SCHEDULER_SCENARIO", "") == "terminal":
             return check_terminal_invocations(Path(fixture_root))
         return check_opening_invocations(Path(fixture_root))
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     run_scheduler_trace_fixture(root, "opening")?
     assert root.joinpath("029-test_engine_protocol-compile.log").is_file(), "the selected scheduler test did not run"
@@ -550,9 +550,9 @@ def check_opening_invocations(root: Path) -> Result[None, str]:
 def read_scheduler_trace(directory: Path) -> Result[list[JsonValue], str]:
     """Read the records for one traced scheduler scenario."""
     mut records: list[JsonValue] = []
-    for stream in directory.glob("*.jsonl").map_err((error) => error.message())?:
+    for stream in io_result(directory.glob("*.jsonl"))?:
         for line in file_lines(read(stream)?):
-            records.append(JsonValue.parse(line).map_err((error) => error.message())?)
+            records.append(json_result(JsonValue.parse(line))?)
     return Ok(records)
 
 
@@ -564,11 +564,11 @@ def check_opening_trace(directory: Path, expected: list[Path]) -> Result[None, s
     mut invocations: list[str] = []
     mut first_wait = 0
     for start in starts:
-        fields = start.require("fields").map_err((error) => error.message())?
-        invocation = fields.require("invocation").and_then((value) => value.expect_str()).map_err((error) => error.message())?
-        pid = fields.require("child_pid").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        fields = json_result(start.require("fields"))?
+        invocation = required_text(fields, "invocation")?
+        pid = required_int(fields, "child_pid")?
         assert pid > 0
-        waited = fields.require("admission_wait_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        waited = required_int(fields, "admission_wait_ns")?
         if len(invocations) == 0:
             first_wait = waited
         if invocation == expected[len(expected) - 1].0:
@@ -577,10 +577,12 @@ def check_opening_trace(directory: Path, expected: list[Path]) -> Result[None, s
         identifier = trace_text(start, "id")
         ends = [record for record in records if trace_text(record, "id") == identifier and trace_text(record, "kind") == "end"]
         assert len(ends) == 1, f"opening Oven invocation {invocation} must have one terminal"
-        exit_code = ends[0].require("fields").and_then((value) => value.require("exit_code")).and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        exit_code = json_result(
+            ends[0].require("fields").and_then((value) => value.require("exit_code")).and_then((value) => value.expect_int()),
+        )?
         assert exit_code == 0
-        began = start.require("time_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
-        ended = ends[0].require("time_ns").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+        began = required_int(start, "time_ns")?
+        ended = required_int(ends[0], "time_ns")?
         assert ended > began
         invocations.append(invocation)
     assert sorted(invocations) == sorted([log.0 for log in expected])
@@ -603,17 +605,17 @@ def check_terminal_invocations(root: Path) -> Result[None, str]:
     assert len(starts) == 2, "both terminal controls must open a span"
     mut observed: list[str] = []
     for start in starts:
-        fields = start.require("fields").map_err((error) => error.message())?
+        fields = json_result(start.require("fields"))?
         invocation = trace_text(fields, "invocation")
         identifier = trace_text(start, "id")
         ends = [record for record in records if trace_text(record, "id") == identifier and trace_text(record, "kind") == "end"]
         assert len(ends) == 1, f"terminal Oven invocation {invocation} must have one terminal"
-        terminal = ends[0].require("fields").map_err((error) => error.message())?
-        code = terminal.require("exit_code").map_err((error) => error.message())?
+        terminal = json_result(ends[0].require("fields"))?
+        code = json_result(terminal.require("exit_code"))?
         disposition = trace_text(terminal, "disposition")
         if invocation == exited.0:
             assert disposition == "exited"
-            assert code.expect_int().map_err((error) => error.message())? == 128
+            assert json_result(code.expect_int())? == 128
         else:
             assert invocation == signaled.0
             assert disposition == "signaled" and code.is_null(), "a signal must have a distinct disposition and null exit code"
@@ -643,10 +645,10 @@ def test_a_running_invocation_is_probed_for_its_process_tree_at_most_once_a_seco
 
 def test_first_failure_stops_later_admission_and_cancels_a_running_child_tree() -> Result[None, str]:
     """One real failure prevents queued work and stops a concurrently running shell plus its child."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     failure = Invocation(
         arguments=["-c", "while [ ! -e ready ]; do sleep 0.01; done; exit 1"],
         directory=root.0,
@@ -668,7 +670,7 @@ def test_first_failure_stops_later_admission_and_cancels_a_running_child_tree() 
     assert run_all_failures("/bin/sh", [failure, running, queued], 2, 0)? == [0]
     assert not root.joinpath("queued").exists()
     # Evidence directories can be reused. A queued invocation's older file must never enter this run's report.
-    queued.log.write_text("stale output", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(queued.log.write_text("stale output", "utf-8", "strict", None))?
     first = Invocation(arguments=["-c", "echo failure-message; exit 1"], directory=root.0, reservation=GIB, log=failure.log)
     outcome = planned_outcome("/bin/sh", [first, queued], 1, 0)?
     assert not outcome.succeeded
@@ -683,10 +685,10 @@ def test_keep_going_runs_every_planned_invocation_after_a_failure() -> Result[No
     """With `--keep-going` a failure stops nothing: later pooled and settled invocations still run and are reported."""
     assert parse_options(["oven", "evidence", "--keep-going"], "", 2, 4 * GIB)?.keep_going
     assert not parse_options(["oven", "evidence"], "", 2, 4 * GIB)?.keep_going
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     failure = Invocation(
         arguments=["-c", "echo failure-message; exit 1"],
         directory=root.0,
@@ -717,10 +719,10 @@ def test_keep_going_runs_every_planned_invocation_after_a_failure() -> Result[No
 
 def test_an_ignored_prefix_covering_every_position_stops_no_invocation() -> Result[None, str]:
     """Independent release gates ignore every position, so each gate runs and each failure is named."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     first = Invocation(arguments=["-c", "exit 1"], directory=root.0, reservation=GIB, log=logs.joinpath("000-first.log"))
     second = Invocation(
         arguments=["-c", "touch second; exit 1"],
@@ -741,10 +743,10 @@ def test_an_ignored_prefix_covering_every_position_stops_no_invocation() -> Resu
 
 def test_completed_slot_is_settled_before_queued_admission() -> Result[None, str]:
     """A failure raised during another child's cleanup is observed before its freed slot admits queued work."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     failure = Invocation(
         arguments=["-c", "while [ ! -e gate ]; do sleep 0.01; done; exit 1"],
         directory=root.0,
@@ -770,10 +772,10 @@ def test_completed_slot_is_settled_before_queued_admission() -> Result[None, str
 
 def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
     """A later admission error stops both active shells and both of their children before returning the error."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     mut planned: list[Invocation] = []
     for index in range(2):
         planned.append(
@@ -819,10 +821,10 @@ def test_start_error_drains_every_owned_process_tree() -> Result[None, str]:
 
 def test_timeout_stops_the_complete_child_tree_and_later_admission() -> Result[None, str]:
     """One invocation deadline stops its shell and child before any queued invocation starts."""
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
     logs = root.joinpath("logs")
-    logs.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(logs)?
     timed = Invocation(
         arguments=["-c", "echo $$ > root.pid; sleep 60 & echo $! > child.pid; wait"],
         directory=root.0,
@@ -845,7 +847,7 @@ def test_timeout_stops_the_complete_child_tree_and_later_admission() -> Result[N
 
 def read_pid(path: Path) -> Result[int, str]:
     """Read one decimal process identity written by a shell fixture."""
-    text = path.read_text("utf-8", "strict").map_err((error) => error.message())?.strip()
+    text = read(path)?.strip()
     return Ok(int(text))
 
 

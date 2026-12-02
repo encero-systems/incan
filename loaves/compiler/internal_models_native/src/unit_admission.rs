@@ -46,7 +46,7 @@ fn description() -> Description {
 
 /// Bind the proof to the location at which its generation was observed.
 pub fn encode_unit_admission(location: &str, proof: &PayloadAdmission) -> Result<Vec<u8>, String> {
-    let text = |value: &String| Value::Text(value.clone());
+    let text = |value: &str| Value::Text(value.to_owned());
     encode_graph_row(
         ADMISSION,
         &description(),
@@ -54,7 +54,10 @@ pub fn encode_unit_admission(location: &str, proof: &PayloadAdmission) -> Result
             required_value(b"facts_", text(&proof.facts)),
             required_value(b"locati", Value::Text(location.to_owned())),
             required_value(b"observ", text(&proof.observation)),
-            required_value(b"origin", Value::List(proof.provenance.iter().map(text).collect())),
+            required_value(
+                b"origin",
+                Value::List(proof.provenance.iter().map(|value| text(value)).collect()),
+            ),
             required_value(b"payloa", text(&proof.payload)),
             required_value(b"refuse", text(&proof.refusal)),
             required_value(b"unit__", text(&proof.identity)),

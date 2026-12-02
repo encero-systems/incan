@@ -7,19 +7,25 @@ Demonstrates public visibility on models and functions.
 """
 
 pub model Point:
+    """Expose coordinates while keeping the secret field behind a method."""
+
     pub x: int
     pub y: int
     secret: int = 0
 
     pub def secret_value(self) -> int:
+        """Read the private field through the public method."""
         return self.secret
 
 pub def origin() -> Point:
+    """Construct the point with both coordinates set to zero."""
     return Point(x=0, y=0)
 
 def length_squared(p: Point) -> int:
+    """Calculate the squared distance from the origin within this module."""
     return p.x * p.x + p.y * p.y
 
 pub def demo() -> int:
+    """Combine the private helper with the public method on the origin point."""
     p = origin()
     return length_squared(p) + p.secret_value()

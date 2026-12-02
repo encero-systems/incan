@@ -8,6 +8,7 @@ use incan_semantics_core::body_ir::{Body, BodyIrModule, CallableParam, Ownership
 
 use crate::frame::{Builder, dereferenced_place, place_type, read_place, temporary};
 use crate::numerics::numeric_carrier;
+use crate::plan_indices::table_position;
 
 /// The access of a body's direct returned view; a carried view returns an owned carrier and has none.
 pub fn direct_view_access(body: &Body) -> Option<IncanInputAccess> {
@@ -129,7 +130,7 @@ pub fn explicit_input_operation(
     access: IncanInputAccess,
     span: &SourceSpan,
 ) -> Result<RvalueKind, String> {
-    if source.local < 0 || source.local as usize >= locals.len() {
+    if table_position(source.local) >= locals.len() {
         return Err("invalid Body IR explicit argument local".into());
     }
     let actual = place_type(locals, &source);
@@ -175,7 +176,7 @@ pub fn explicit_input_operation(
 
 /// Check each dereferenced layer, including a shared reference stored inside an otherwise writable model.
 fn require_writable_path(locals: &[Local], source: &Place) -> Result<(), String> {
-    let mut current = locals[source.local as usize].ty.clone();
+    let mut current = locals[table_position(source.local)].ty.clone();
     let fields = match &source.projection {
         Projection::Deref(_) | Projection::DerefField(..) => {
             writable_referent(&current)?;

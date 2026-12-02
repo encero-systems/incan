@@ -36,16 +36,9 @@ from pub::internal_models import (
     encode_compiled_body_rows,
 )
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
-from compiler_namespace_products import (
-    contract_key,
-    stage_call_contracts,
-    interface_key,
-    member_key,
-    member_plan_inputs,
-    prepare_namespace_products,
-)
+from compiler_namespace_products import contract_key, interface_key, member_key
 from compiler_graph_records import reusable_evaluation
-from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs
 from compiler_body_keys import namespace_header_key, namespace_key, project_declaration_slot
 from compiler_owner_records import read_eligibility
 from compiler_body_values import (
@@ -83,6 +76,7 @@ from rust::incan_semantics_core import (
     SemanticSourceTargetKind as RustDeclarationKind,
     encode_incan_symbol_identity,
 )
+from pub::incan_platform.error_text import io_result, store_result
 
 
 def check_positioned_namespace_products() -> Result[None, str]:
@@ -117,13 +111,13 @@ def staged_namespace_values(row: CompiledNamespaceValue, stable: str) -> Result[
     """Select just the semantic interface and member products from an independently committed graph."""
     mut namespace = row
     namespace.member_witnesses.append(["sibling native event", "method:fixture::Counter::reset", "separate sibling meaning"])
-    fresh = store_snapshot(memory_root()).map_err((error) => error.message())?
+    fresh = store_result(store_snapshot(memory_root()))?
     mut transaction = begin(fresh)
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     rank = ProducerRank(namespace=0, stage=ProducerStage.Signature, dependency=0)
-    prepare_namespace_products(transaction, source, scope, namespace, "fixture", [], rank, "fixture namespace")?
-    committed = commit(transaction).map_err((error) => error.message())?
+    source.prepare_namespace_products(transaction, scope, namespace, "fixture", [], rank, "fixture namespace")?
+    committed = store_result(commit(transaction))?
     mut products: list[bytes] = []
     measure_frame_reads(true)
     for key in [interface_key("fixture", row.module), member_key("fixture", stable)]:
@@ -146,21 +140,19 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     scratch = scratch_directory()?
     root = scratch.path().joinpath("project")
     source = root.joinpath("src").joinpath("main.incn")
-    source.parent().mkdir(true, true).map_err((error) => error.message())?
+    io_result(source.parent().mkdir(true, true))?
     source_text = "from pub::provider import value\n\ndef main() -> int:\n    return value()\n\ndef other() -> None:\n    pass\n"
-    source.write_text(source_text, "utf-8", "strict", None).map_err((error) => error.message())?
-    root
-        .joinpath("src")
-        .joinpath("helper.incn")
-        .write_text("pub def value() -> int:\n    return 1\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    io_result(source.write_text(source_text, "utf-8", "strict", None))?
+    io_result(
+        root
+            .joinpath("src")
+            .joinpath("helper.incn")
+            .write_text("pub def value() -> int:\n    return 1\n", "utf-8", "strict", None),
+    )?
     provider_root = scratch.path().joinpath("provider").joinpath("src")
-    provider_root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(provider_root.mkdir(true, true))?
     provider_source = ("pub def value() -> int:\n    return 1\n\n" + "pub enum CodecFault:\n    Invalid\n\n" + "pub model ProgramOutcome:\n    transaction: Option[int] = None\n\n" + "pub model NativeSelection:\n    transaction: Option[int] = None\n")
-    provider_root
-        .joinpath("lib.incn")
-        .write_text(provider_source, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    io_result(provider_root.joinpath("lib.incn").write_text(provider_source, "utf-8", "strict", None))?
     mut unit = UnitDescription(
         source=source.0,
         project_root=root.0,
@@ -192,7 +184,7 @@ pub def test_successful_compile_outputs_publish_reusable_body_pairs() -> Result[
     helper_signature = helper_symbol + "|incan.source-signature/2:sha256:2d80b426dc13f3912758ac2c52ad2a1235531fa8b4afe5446164ac2275fee1ea"
     output = scratch.path().joinpath("compiled-body-output")
     publish_test_body_pair(output, identity, fallback_identity, declaration, local, final, helper_symbol, helper_signature)?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     provider = publish_source_projection(empty, project_source("provider", "lib", provider_source)?)?
     before = provider.snapshot
     published = publish_compiled_bodies(before, unit, output)?
@@ -394,11 +386,12 @@ def check_fallback_lowering(
         ),
     )?
     report = scratch.joinpath("fallback-plan-report")
-    report.mkdir(true, true).map_err((error) => error.message())?
-    report
-        .joinpath("other.event")
-        .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_identity, key="plan", function="other", product=b"native", reused=false))?)
-        .map_err((error) => error.message())?
+    io_result(report.mkdir(true, true))?
+    io_result(
+        report
+            .joinpath("other.event")
+            .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_identity, key="plan", function="other", product=b"native", reused=false))?),
+    )?
     match prepare_compiled_bodies(begin(graph), unit, fallback_output, Some(report)):
         Ok(_) =>
             assert false, "a checker-record fallback authenticated a lowering record"
@@ -420,7 +413,7 @@ def check_fallback_lowering(
         ),
     )?
     canonical_report = scratch.joinpath("canonical-fallback-plan-report")
-    canonical_report.mkdir(true, true).map_err((error) => error.message())?
+    io_result(canonical_report.mkdir(true, true))?
     fallback_symbol = encode_incan_symbol_identity(
         RustCanonicalSymbolId.module_declaration(
             ["main"],
@@ -429,14 +422,16 @@ def check_fallback_lowering(
             RustHirSourceSpan.new(0, 10),
         ),
     )
-    canonical_report
-        .joinpath("other.event")
-        .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_symbol, key="plan", function="other", product=b"native", reused=false))?)
-        .map_err((error) => error.message())?
-    canonical_report
-        .joinpath("other.refusal")
-        .write_bytes(encode_lowering_refusal(LoweringRefusal(identity=fallback_symbol, function="other", refusal="full-source fallback"))?)
-        .map_err((error) => error.message())?
+    io_result(
+        canonical_report
+            .joinpath("other.event")
+            .write_bytes(encode_lowering_event(LoweringEvent(identity=fallback_symbol, key="plan", function="other", product=b"native", reused=false))?),
+    )?
+    io_result(
+        canonical_report
+            .joinpath("other.refusal")
+            .write_bytes(encode_lowering_refusal(LoweringRefusal(identity=fallback_symbol, function="other", refusal="full-source fallback"))?),
+    )?
     skipped = prepare_compiled_bodies(begin(graph), unit, canonical_fallback_output, Some(canonical_report))?
     assert skipped.bodies == 0 and skipped.fallbacks == 1
     # A fallback owner's plan is witnessed by its module's namespace record, as a member's is: the record carries the
@@ -497,24 +492,24 @@ def check_retained_body_pair(
     project_slot = project_declaration_slot("app", "helper", "value", helper_signature)
     for supplier in [helper_symbol, helper_signature]:
         address = encode_record_key(project_declaration_slot("app", "helper", "value", supplier))?
-        stored = get(graph, address).map_err((error) => error.message())?
+        stored = store_result(get(graph, address))?
         match stored:
             Some(value) => assert read_binding(address, value)? == supplier
             None => return Err("published declaration slot is absent")
     helper_body = project_source("app", "src/helper.incn", "pub def value() -> int:\n    return 2\n")?
     helper_body_edit = publish_source_projection(graph, helper_body)?
     assert invalid_body_owners(helper_body_edit.snapshot, [helper_body.owners[0].key], CHECKER_PROFILE)? == []
-    changed_signature = commit(
-        put(
-            begin(graph),
-            encode_record_key(project_slot)?,
-            b"app|module:helper|value|function|module|0|() -> str",
+    changed_signature = store_result(
+        commit(
+            put(
+                begin(graph),
+                encode_record_key(project_slot)?,
+                b"app|module:helper|value|function|module|0|() -> str",
+            ),
         ),
-    ).map_err((error) => error.message())?
-    assert invalid_body_owners(changed_signature, [project_slot], CHECKER_PROFILE)? == [identity]
-    removed = commit(delete(begin(graph), encode_record_key(project_slot)?)).map_err(
-        (error) => error.message(),
     )?
+    assert invalid_body_owners(changed_signature, [project_slot], CHECKER_PROFILE)? == [identity]
+    removed = store_result(commit(delete(begin(graph), encode_record_key(project_slot)?)))?
     assert invalid_body_owners(removed, [project_slot], CHECKER_PROFILE)? == [identity]
 
     edited = project_source("app", "src/main.incn", source_text.replace("pass", "println(\"edited\")"))?
@@ -525,7 +520,8 @@ def check_retained_body_pair(
 
 
 pub def test_executable_reads_require_the_current_callee_contract() -> Result[None, str]:
-    graph = store_snapshot(memory_root()).map_err((error) => error.message())?
+    """A call read links its owner to the callee's staged contract; a stale digest or missing contract is refused."""
+    graph = store_result(store_snapshot(memory_root()))?
     mut tx = begin(graph)
     mut source = PreparedBodyRecordSource.open(ReadScope(snapshot=graph.digest, profile=CHECKER_PROFILE))
     before = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -534,17 +530,17 @@ pub def test_executable_reads_require_the_current_callee_contract() -> Result[No
     target = SettledCallContract(target="provider", digest=after, reader="", owner="")
     mut module = CompiledNamespaceValue(module="file.incn", interface=b"i", body_ir=b"b", dependencies=[],
         call_contracts=Some([owner, target]), call_reads=[SettledCallRead(reader="call#1", target="provider", digest=after)])
-    links = stage_call_contracts(tx, source, "main", [module])?
+    links = source.stage_call_contracts(tx, "main", [module])?
     supplier = contract_key("main", "provider")
     assert links.owners["checked/caller"] == [supplier]
     assert links.modules["file.incn"] == [supplier]
-    committed = commit(tx).map_err((error) => error.message())?
-    assert get(committed, encode_record_key(supplier)?).map_err((error) => error.message())?.is_some()
+    committed = store_result(commit(tx))?
+    assert store_result(get(committed, encode_record_key(supplier)?))?.is_some()
     mut mismatch = begin(committed)
     module.call_reads = [SettledCallRead(reader="call#1", target="provider", digest=before)]
-    assert stage_call_contracts(mismatch, source, "main", [module]).is_err()
+    assert source.stage_call_contracts(mismatch, "main", [module]).is_err()
     module.call_contracts = Some([owner])
-    assert stage_call_contracts(mismatch, source, "main", [module]).is_err()
+    assert source.stage_call_contracts(mismatch, "main", [module]).is_err()
     return Ok(None)
 
 
@@ -552,20 +548,20 @@ pub def test_a_rechecked_namespace_reads_imports_whose_bodies_were_retained() ->
     """An edit that rechecks only the importing module still authenticates each import's declaration index."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("program")
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
-    source
-        .write_text(
-            "from helper import value\n\ndef main() -> None:\n    println(\"edited\")\n",
-            "utf-8",
-            "strict",
-            None,
-        )
-        .map_err((error) => error.message())?
-    root
-        .joinpath("helper.incn")
-        .write_text("pub def value() -> int:\n    return 1\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    io_result(
+        source
+            .write_text(
+                "from helper import value\n\ndef main() -> None:\n    println(\"edited\")\n",
+                "utf-8",
+                "strict",
+                None,
+            ),
+    )?
+    io_result(
+        root.joinpath("helper.incn").write_text("pub def value() -> int:\n    return 1\n", "utf-8", "strict", None),
+    )?
     unit = UnitDescription(
         source=source.0,
         project_root=root.0,
@@ -590,7 +586,7 @@ pub def test_a_rechecked_namespace_reads_imports_whose_bodies_were_retained() ->
     )
     output = scratch.path().joinpath("compiled-body-output")
     publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     assert published.bodies == 0 and published.fallbacks == 0
     full = namespace_key("main", "main.incn")
@@ -613,15 +609,17 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
     """
     scratch = scratch_directory()?
     root = scratch.path().joinpath("program")
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
-    source
-        .write_text("from helper import cast\n\ndef main() -> None:\n    println(cast(1) + cast(\"2\"))\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    root
-        .joinpath("helper.incn")
-        .write_text("pub def cast(value: int) -> str:\n    return str(value)\n\npub def cast(value: str) -> str:\n    return value\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    io_result(
+        source
+            .write_text("from helper import cast\n\ndef main() -> None:\n    println(cast(1) + cast(\"2\"))\n", "utf-8", "strict", None),
+    )?
+    io_result(
+        root
+            .joinpath("helper.incn")
+            .write_text("pub def cast(value: int) -> str:\n    return str(value)\n\npub def cast(value: str) -> str:\n    return value\n", "utf-8", "strict", None),
+    )?
     unit = UnitDescription(
         source=source.0,
         project_root=root.0,
@@ -656,7 +654,7 @@ pub def test_overloads_of_one_spelling_share_one_declaration_slot() -> Result[No
     )
     output = scratch.path().joinpath("compiled-body-output")
     publish_compiled_output(output, CompiledBodyOutputs(values=[value], fallbacks=[]))?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     assert published.bodies == 1
     slot = encode_record_key(project_declaration_slot("main", "helper", "cast", first))?
@@ -672,19 +670,19 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     module captured with the bytes its selected projection was made from is carried, never projected again.
     """
     project = root.joinpath("linked-project")
-    project.symlink_to(Path(unit.project_root)).map_err((error) => error.message())?
+    io_result(project.symlink_to(Path(unit.project_root)))?
     provider = root.joinpath("linked-provider")
-    provider.symlink_to(root.joinpath("provider/src")).map_err((error) => error.message())?
+    io_result(provider.symlink_to(root.joinpath("provider/src")))?
     unit.project_root = project.0
     unit.loaves[0].source_root = Some(provider.0)
     shadow = root.joinpath("linked-provider-shadow")
-    shadow.symlink_to(root.joinpath("provider/src")).map_err((error) => error.message())?
+    io_result(shadow.symlink_to(root.joinpath("provider/src")))?
     unit.loaves.append(
         UnitLoaf(key="shadow", name="shadow", dir=unit.loaves[0].dir, standard=false, source_root=Some(shadow.0)),
     )
     paths = [project.joinpath("src/main.incn"), provider.joinpath("lib.incn")]
     inputs = captured(paths)?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     clock = begin_work()
     prepared = prepare_captured_source_inputs(empty, begin(empty), unit, inputs)?
     if clock is not None:
@@ -695,9 +693,9 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(declarations) == 2, "symlinked roots dropped captured declaration witnesses"
     assert declarations[0].origin == "app" and declarations[0].identity == "src/main.incn"
     assert declarations[1].origin == "provider" and declarations[1].identity == "lib"
-    first = commit(prepared.transaction).map_err((error) => error.message())?
+    first = store_result(commit(prepared.transaction))?
     path = paths[0]
-    original = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    original = io_result(path.read_text("utf-8", "strict"))?
     # The capture vouches for the bytes: a module captured as before is not read, even if its file no longer decodes.
     publish_binary(path, b"\xff\xfe not utf-8")?
     before = read_counts()
@@ -709,7 +707,7 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     assert len(carried.keys) == 0, "an unchanged capture reported changed source records"
     assert len(carried.positioned) == 2, "an unchanged capture dropped a positioned record"
     for slot in carried.positioned.keys():
-        assert Some(carried.positioned[slot]) == get(first, slot).map_err((error) => error.message())?
+        assert Some(carried.positioned[slot]) == store_result(get(first, slot))?
     capture_keys = [
         encode_record_key(captured_source_key("app", "src/main.incn"))?,
         encode_record_key(captured_source_key("provider", "lib"))?,
@@ -723,16 +721,16 @@ def verify_linked_capture(mut unit: UnitDescription, root: Path) -> Result[None,
     expected = sum([frame.value_bytes * frame.reads for frame in owned_frames])
     assert decoded == expected, f"warm capture copied {decoded - expected} marker bytes out of the store"
     extra = "\n\ndef additional(value: int) -> int:\n    return value\n"
-    path.write_text(original + extra, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(original + extra, "utf-8", "strict", None))?
     added = publish_captured_source_inputs(first, unit, captured(paths)?)?
     added_memberships = [key for key in added.keys if key.family == "owner-census"]
     assert len(added_memberships) == 1 and added_memberships[0].origin == "app"
     signature = extra.replace("value: int", "number: int").replace("return value", "return number")
-    path.write_text(original + signature, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(original + signature, "utf-8", "strict", None))?
     renamed = publish_captured_source_inputs(added.snapshot, unit, captured(paths)?)?
     assert len([key for key in renamed.keys if key.family == "declaration-signature"]) == 1
     assert len([key for key in renamed.keys if key.family == "owner-census"]) == 0
-    path.write_text(original, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(path.write_text(original, "utf-8", "strict", None))?
     removed = publish_captured_source_inputs(renamed.snapshot, unit, captured(paths)?)?
     assert [key for key in removed.keys if key.family == "owner-census"] == added_memberships
     return verify_project_member_capture(unit, project)
@@ -757,7 +755,7 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
     mut members = captured([helper, entry])?
     members[0].role = InputRole.ProjectMember
     members[1].role = InputRole.ProjectMember
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     selected = prepare_captured_source_inputs(empty, begin(empty), unit, members)?
     declarations = [key for key in selected.keys if key.family == "declaration-index"]
     assert len(declarations) == 2
@@ -775,7 +773,7 @@ def verify_project_member_capture(mut unit: UnitDescription, project: Path) -> R
 def verify_durable_source_values(root: Path) -> Result[None, str]:
     """Change raw source and comments while preserving the persisted checked code and documentation."""
     path = root.joinpath("src").joinpath("main.incn")
-    path.parent().mkdir(true, true).map_err((error) => error.message())?
+    io_result(path.parent().mkdir(true, true))?
     mut unit = UnitDescription(
         source=path.0,
         project_root=root.0,
@@ -799,14 +797,14 @@ def verify_durable_source_values(root: Path) -> Result[None, str]:
     changed = source.replace("# first note", "# later note")
     assert source != changed and len(source.encode("utf-8")) == len(changed.encode("utf-8"))
     store = disk_root(root.joinpath("source-value-store").0)
-    empty = store_snapshot(store).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(store))?
     publish_binary(path, source.encode("utf-8"))?
     first = publish_captured_source_inputs(empty, unit, captured([path])?)?
-    before = store_snapshot(store).map_err((error) => error.message())?
+    before = store_result(store_snapshot(store))?
     assert before.digest == first.snapshot.digest
     publish_binary(path, changed.encode("utf-8"))?
     second = publish_captured_source_inputs(before, unit, captured([path])?)?
-    after = store_snapshot(store).map_err((error) => error.message())?
+    after = store_result(store_snapshot(store))?
     assert after.digest == second.snapshot.digest and after.generation > before.generation
 
     module = "src/main.incn"
@@ -844,10 +842,10 @@ def verify_raw_and_comment_values(
     )
     raw_slot = encode_record_key(raw_key)?
     comments_slot = encode_record_key(comments_key)?
-    raw_before = get(before, raw_slot).map_err((error) => error.message())?
-    raw_after = get(after, raw_slot).map_err((error) => error.message())?
-    comments_before = get(before, comments_slot).map_err((error) => error.message())?
-    comments_after = get(after, comments_slot).map_err((error) => error.message())?
+    raw_before = store_result(get(before, raw_slot))?
+    raw_after = store_result(get(after, raw_slot))?
+    comments_before = store_result(get(before, comments_slot))?
+    comments_after = store_result(get(after, comments_slot))?
     selected = [raw_before, raw_after, comments_before, comments_after]
     retained = len([value for value in selected if value.is_some()])
     assert retained == 4, f"expected 4 durable raw/comment values across two generations, found {retained}"
@@ -865,7 +863,7 @@ def verify_crlf_source_record(
     witnesses: tuple[RecordKey, RecordKey], semantic_slots: tuple[str, str], lf_snapshot: Snapshot,
 ) -> Result[None, str]:
     """Retain exact CRLF and comment text through the two existing acquisition routes."""
-    physical = path.resolve().map_err((error) => error.message())?
+    physical = io_result(path.resolve())?
     note = "# later note 🧭  "
     source = lf_source.replace("# later note", note).replace("\n", "\r\n")
     expected = source.encode("utf-8")
@@ -910,9 +908,9 @@ def verify_crlf_values(
 ) -> Result[Snapshot, str]:
     """Reopen the disk snapshot and decode its typed witnesses under their independent keys."""
     store = disk_root(store_path.0)
-    empty = store_snapshot(store).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(store))?
     published = publish_captured_source_inputs(empty, unit, [input])?
-    reopened = store_snapshot(store).map_err((error) => error.message())?
+    reopened = store_result(store_snapshot(store))?
     assert reopened.digest == published.snapshot.digest and reopened.generation > empty.generation
     for key, expected in [(witnesses[0], raw), (witnesses[1], comments)]:
         encoded = required(reopened, encode_record_key(key)?)?
@@ -943,7 +941,7 @@ def captured(paths: list[Path]) -> Result[list[CapturedInput], str]:
 
 def publish_compiled_output(output: Path, outputs: CompiledBodyOutputs) -> Result[None, str]:
     """Write one independently bounded Crumb row per sidecar page, as the native compiler does."""
-    output.mkdir(true, true).map_err((error) => error.message())?
+    io_result(output.mkdir(true, true))?
     rows = encode_compiled_body_rows(outputs).map_err((error) => f"{error:?}")?
     for index in range(len(rows)):
         publish_binary(output.joinpath(str(index) + ".crumb"), rows[index])?
@@ -955,9 +953,9 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     same reads: it is reusable exactly while the namespace is, and carries the module but not its payloads."""
     scratch = scratch_directory()?
     root = scratch.path().joinpath("program")
-    root.mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.mkdir(true, true))?
     source = root.joinpath("main.incn")
-    source.write_text("def main() -> None:\n    println(\"edited\")\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(source.write_text("def main() -> None:\n    println(\"edited\")\n", "utf-8", "strict", None))?
     unit = UnitDescription(
         source=source.0, project_root=root.0, source_root=root.0, package="main", version="0.1.0", profile="debug",
         declared_features=[], active_features=[], loaves=[], rust_crates=[], contract_models=[], c_headers=[],
@@ -972,7 +970,7 @@ pub def test_a_published_namespace_has_a_header_beside_its_frame() -> Result[Non
     )
     output = scratch.path().joinpath("compiled-body-output")
     publish_compiled_output(output, CompiledBodyOutputs(namespaces=[namespace], values=[], fallbacks=[]))?
-    empty = store_snapshot(memory_root()).map_err((error) => error.message())?
+    empty = store_result(store_snapshot(memory_root()))?
     published = publish_compiled_bodies(empty, unit, output)?
     header = match reusable_evaluation(published.snapshot, namespace_header_key("main", "main.incn"), CHECKER_PROFILE)?:
         Some(found) => decode_namespace_header(found.value).map_err((error) => error)?

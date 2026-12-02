@@ -49,9 +49,7 @@ pub from compiler_captured_sources import (
 )
 from compiler_prepared_records import PreparedBodyRecordSource
 pub from compiler_prepared_records import prepared_product_request
-from compiler_namespace_products import (
-    ExecutableCallInputs, prepare_namespace_products, stage_call_contracts,
-)
+from compiler_namespace_products import ExecutableCallInputs
 from compiler_lowering_order import LoweringOrders
 from compiler_lowering_sources import LoweringBody, add_fresh_lowering_witnesses, body_value, lowering_event_source
 from compiler_plan_modules import (
@@ -104,6 +102,8 @@ from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from unit import UnitDescription, dependency_source_roots
 from unit_compiler import CompletedPlanEvents, take_completed_plan_events
+from files import read_bytes
+from pub::incan_platform.error_text import io_result, store_result
 
 
 pub model PublishedCompiledBodies:
@@ -157,7 +157,7 @@ pub def publish_compiled_bodies(
 ) -> Result[PublishedCompiledBodies, str]:
     """Publish one successful compiler sidecar in a standalone atomic transaction."""
     prepared = prepare_compiled_bodies(begin(selected), unit, output, compiler=compiler)?
-    published = commit(prepared.transaction).map_err((error) => error.message())?
+    published = store_result(commit(prepared.transaction))?
     return Ok(
         PublishedCompiledBodies(
             snapshot=published,
@@ -304,7 +304,7 @@ def stage_compiled_scope_and_namespaces(
             staged_certificates.add(position.evidence)
     if let Some(prior) = selected:
         retire_missing_functions(prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs)?
-    executable = stage_call_contracts(staged.transaction, staged.source, origin, authenticated.outputs.namespaces)?
+    executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     dependencies = namespace_dependency_reads(
         staged.projections, authenticated.outputs.values, retained, authenticated.restored_owners, selected,
@@ -481,7 +481,7 @@ def stage_compiled_namespaces(
         if order.contains_key(namespace.module):
             position = order[namespace.module]
         rank = ProducerRank(namespace=position.rank, stage=ProducerStage.Signature, dependency=0)
-        prepare_namespace_products(prepared, source, scope, namespace, origin, reads, rank, position.evidence)?
+        source.prepare_namespace_products(prepared, scope, namespace, origin, reads, rank, position.evidence)?
         # Restoring the complete record also restores positioned spans and editor documentation.
         reads.append(prepared_product_request(projection.positioned.key))
         if namespace.module in dependency_reads:
@@ -912,7 +912,7 @@ def lowering_witnesses(
                         "owner-span",
                     ]:
                         encoded = encode_record_key(input)?
-                        value = match get(prior, encoded).map_err((error) => error.message())?:
+                        value = match store_result(get(prior, encoded))?:
                             None => return Err("retained lowering signature input is absent")
                             Some(value) => value
 
@@ -964,7 +964,7 @@ def retained_sources_current(
             return Err(reason)
 
     for binding in [projection.header, owner] + projection.feature_inputs:
-        previous = match get(prior, encode_record_key(binding.key)?).map_err((error) => error.message())?:
+        previous = match store_result(get(prior, encode_record_key(binding.key)?))?:
             Some(value) => value
             None => return Err("retained Body IR is missing a current source input")
 
@@ -978,12 +978,12 @@ def lowering_events(report: Path) -> Result[list[LoweringEvent], str]:
     if not report.is_dir():
         return Err("successful records compile did not publish lowering outputs")
     mut events: list[LoweringEvent] = []
-    for path in sorted([path.0 for path in report.iterdir().map_err((error) => error.message())?]):
+    for path in sorted([path.0 for path in io_result(report.iterdir())?]):
         entry = Path(path)
         if not entry.is_file() or not path.endswith(".event"):
             continue
         reading = begin_work()
-        bytes = entry.read_bytes().map_err((error) => error.message())?
+        bytes = read_bytes(entry)?
         record_work(Operation.FileRead, entry.0, reading, len(bytes))
         event = decode_lowering_event(bytes)?
         events.append(event)
@@ -1194,9 +1194,9 @@ def require_plan_refusal(report: Path, decoded: Option[PlanRefusalReport]) -> Re
             if observed.present:
                 return Ok(None)
         None =>
-            for entry in report.iterdir().map_err((error) => error.message())?:
+            for entry in io_result(report.iterdir())?:
                 if entry.is_file() and entry.name().endswith(".refusal"):
-                    _ = decode_lowering_refusal(entry.read_bytes().map_err((error) => error.message())?)?
+                    _ = decode_lowering_refusal(read_bytes(entry)?)?
                     return Ok(None)
     return Err("successful records compile omitted its native interface without a lowering refusal")
 
@@ -1213,7 +1213,7 @@ def check_reused_output(
             Some(value) => value
             None => return Err("a reused lowering record has no selected graph snapshot")
 
-        if get(prior, encode_record_key(key)?).map_err((error) => error.message())? != Some(value):
+        if store_result(get(prior, encode_record_key(key)?))? != Some(value):
             return Err("a reused lowering record differs from its selected graph authority")
     return Ok(None)
 
@@ -1235,7 +1235,7 @@ def prepare_native_interface(
 ) -> Result[None, str]:
     """Witness the complete loss-checked native plan against its exact function members and current source positions."""
     path = report.joinpath(INTERFACE_REPORT)
-    encoded = path.read_bytes().map_err((error) => error.message())?
+    encoded = read_bytes(path)?
     _ = decode_native_interface(encoded)?
     key = body_key("native-interface", origin, origin, unit.profile, unit.checked_context.unwrap_or(""))
     mut reads = [prepared_product_request(plan) for plan in plans]

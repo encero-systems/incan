@@ -32,6 +32,7 @@ pub def work(category: str, input: str, clock: Option[Instant], bytes: int = 0) 
                 },
             )
             match fields.to_json():
+                # Timing rows are observations only, so a row that cannot be written changes no result.
                 Err(_) => return
                 Ok(text) => append_work(text)
 
@@ -42,6 +43,7 @@ def append_work(text: str) -> None:
     if directory == "":
         return
     match Path(directory).joinpath(f"engine-contracts-{id()}.jsonl").open("a"):
+        # Observation storage that cannot be opened changes no result, as `work` promises.
         Err(_) => pass
         Ok(opened) =>
             mut sink = opened

@@ -4,17 +4,16 @@ from rust::std::thread import sleep
 from rust::std::time import Duration
 from scratch import scratch_directory
 from source_security import source_reads_of, validate_native_project
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_native_source_security_refuses_controls_before_rust_or_c_compilation() -> Result[None, str]:
     """Rust and C-family inputs report stable code, position, name and visible replacement without compiling."""
     scratch = scratch_directory()?
     root = scratch.path()
-    root.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.joinpath("src").mkdir(true, true))?
     rust_source = root.joinpath("src").joinpath("lib.rs")
-    rust_source.write_bytes(b"pub \xe2\x80\xae").map_err(
-        (error) => error.message(),
-    )?
+    io_result(rust_source.write_bytes(b"pub \xe2\x80\xae"))?
     match validate_native_project(root.0):
         Ok(_) => return Err("raw Rust control was admitted")
         Err(error) =>
@@ -22,9 +21,9 @@ pub def test_native_source_security_refuses_controls_before_rust_or_c_compilatio
             assert "RIGHT-TO-LEFT OVERRIDE" in error, error
             assert "lib.rs:1:5" in error, error
             assert "\\u{202e}" in error, error
-    rust_source.unlink().map_err((error) => error.message())?
+    io_result(rust_source.unlink())?
     c = root.joinpath("src").joinpath("bridge.c")
-    c.write_bytes(b"//\xc3\xa9\xd8\x9c").map_err((error) => error.message())?
+    io_result(c.write_bytes(b"//\xc3\xa9\xd8\x9c"))?
     match validate_native_project(root.0):
         Ok(_) => return Err("raw C control was admitted")
         Err(error) =>
@@ -37,17 +36,17 @@ pub def test_native_source_security_accepts_visible_escapes_and_skips_outputs() 
     """Visible source escapes are ordinary ASCII, while generated output is outside authored-source admission."""
     scratch = scratch_directory()?
     root = scratch.path()
-    root.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    root.joinpath("src").joinpath("lib.rs").write_text(
-        "const MARK: &str = \"\\\\u{202e}\";\n",
-        "utf-8",
-        "strict",
-        None,
-    ).map_err((error) => error.message())?
-    root.joinpath("target").mkdir(true, true).map_err((error) => error.message())?
-    root.joinpath("target").joinpath("generated.rs").write_bytes(b"\xe2\x80\xae").map_err(
-        (error) => error.message(),
+    io_result(root.joinpath("src").mkdir(true, true))?
+    io_result(
+        root.joinpath("src").joinpath("lib.rs").write_text(
+            "const MARK: &str = \"\\\\u{202e}\";\n",
+            "utf-8",
+            "strict",
+            None,
+        ),
     )?
+    io_result(root.joinpath("target").mkdir(true, true))?
+    io_result(root.joinpath("target").joinpath("generated.rs").write_bytes(b"\xe2\x80\xae"))?
     validate_native_project(root.0)?
     return Ok(None)
 
@@ -56,15 +55,15 @@ pub def test_a_settled_clean_source_is_scanned_once_per_process() -> Result[None
     """A resident engine scans an unchanged, settled native source once; a source that changed is scanned again."""
     scratch = scratch_directory()?
     root = scratch.path()
-    root.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.joinpath("src").mkdir(true, true))?
     source = root.joinpath("src").joinpath("lib.rs")
-    source.write_text("pub fn clean() {}\n", "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(source.write_text("pub fn clean() {}\n", "utf-8", "strict", None))?
     # A scan is remembered only for metadata older than the settle window.
     sleep(Duration.from_secs(3))
     validate_native_project(root.0)?
     validate_native_project(root.0)?
     assert source_reads_of(source.0) == 1, f"a settled clean source was read {source_reads_of(source.0)} times"
-    source.write_bytes(b"pub \xe2\x80\xae").map_err((error) => error.message())?
+    io_result(source.write_bytes(b"pub \xe2\x80\xae"))?
     match validate_native_project(root.0):
         Ok(_) => return Err("a changed source was admitted without a scan")
         Err(error) => assert "lib.rs:1:5" in error, error

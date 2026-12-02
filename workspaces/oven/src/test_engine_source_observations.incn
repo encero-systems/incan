@@ -4,12 +4,15 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from std.json import JsonValue, parse
+from std.json import JsonValue
 from pub::incan_platform.store import begin, commit, keys, put
-from files import make_directory, read, write
+from files import make_directory, parse_json, read, read_bytes, write
 from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
 from store_path_conversion import snapshot
+from error_text import json_result
+from json_fields import required_text
+from pub::incan_platform.error_text import io_result, store_result
 
 
 const OUTCOME_HEADER: str = "incan.oven.outcome/2\n"
@@ -24,7 +27,7 @@ pub def test_an_edit_reads_and_hashes_its_source_once() -> Result[None, str]:
     3. Launch unchanged and require no new executable or loader-payload hashes.
     """
     scratch = scratch_directory()?
-    root = scratch.path().resolve().map_err((error) => error.message())?
+    root = io_result(scratch.path().resolve())?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     project = root.joinpath("project")
     trace = root.joinpath("trace")
@@ -68,21 +71,21 @@ def check_warning_publication(binary: str, root: Path) -> Result[None, str]:
         "model Page:\n    title: str\n\ndef main() -> None:\n"
         + "    page = Page(title=\"old\")\n    mut title = page.title\n    title = \"hello\"\n    println(title)\n",
     )?
-    empty = snapshot(store).map_err((error) => error.message())?
-    previous = commit(put(begin(empty), "warning-test-anchor", b"anchor")).map_err((error) => error.message())?
+    empty = store_result(snapshot(store))?
+    previous = store_result(commit(put(begin(empty), "warning-test-anchor", b"anchor")))?
     mut interrupted = source_command(binary, project, store, trace)
     interrupted.env("INCAN_STORE_CRASH_AFTER", "pin-acquired")
     refused = interrupted.output().map_err((error) => str(error))?
     stop_example_engine(binary, store)?
     assert not refused.status.success(), "the injected publication fault did not refuse the request"
-    selected = snapshot(store).map_err((error) => error.message())?
-    for key in keys(selected).map_err((error) => error.message())?:
+    selected = store_result(snapshot(store))?
+    for key in store_result(keys(selected))?:
         assert not key.endswith("\tchecked warnings"), "a refused native publication left a warning receipt"
     assert selected.digest == previous.digest, "the refused publication changed the selected generation"
     cold = source_command(binary, project, store, trace).output().map_err((error) => str(error))?
-    first = snapshot(store).map_err((error) => error.message())?
+    first = store_result(snapshot(store))?
     warm = source_command(binary, project, store, trace).output().map_err((error) => str(error))?
-    second = snapshot(store).map_err((error) => error.message())?
+    second = store_result(snapshot(store))?
     stop_example_engine(binary, store)?
     assert cold.status.success() and warm.status.success()
     assert cold.stdout == b"hello\n" and warm.stdout == cold.stdout
@@ -122,13 +125,13 @@ model Counts:
 def observation_counts(trace: Path, source: Path, store: Path) -> Result[Counts, str]:
     """Sum the flushed process traces and identify retained warning outcomes by their wire header."""
     mut found = Counts()
-    for file in trace.iterdir().map_err((error) => error.message())?:
+    for file in io_result(trace.iterdir())?:
         if not file.name().endswith(".jsonl"):
             continue
         for line in read(file)?.split("\n"):
             if line == "":
                 continue
-            event = parse(line).map_err((error) => error.message())?
+            event = parse_json(line)?
             kind = trace_text(event, "kind")?
             if kind == "begin":
                 reader = trace_text(event, "function")?
@@ -136,7 +139,7 @@ def observation_counts(trace: Path, source: Path, store: Path) -> Result[Counts,
                     "incan_driver::read_authored_source", "incan_rustc_driver::load_source_file",
                     "incan_driver::read_captured_source",
                 ]:
-                    fields = event.require("fields").map_err((error) => error.message())?
+                    fields = json_result(event.require("fields"))?
                     if trace_text(fields, "input")? == source.0:
                         if reader == "incan_driver::read_captured_source":
                             found.captured_reads += 1
@@ -147,8 +150,8 @@ def observation_counts(trace: Path, source: Path, store: Path) -> Result[Counts,
                 continue
             operation = trace_text(event, "operation")?
             if operation in ["file_read", "file_hash"]:
-                amount = event.require("calls").map_err((error) => error.message())?
-                calls = amount.expect_int().map_err((error) => error.message())?
+                amount = json_result(event.require("calls"))?
+                calls = json_result(amount.expect_int())?
                 key = trace_text(event, "key")?
                 selected = key == source.0
                 if operation == "file_read" and selected:
@@ -167,11 +170,11 @@ def outcome_payload(key: str, store: Path) -> Result[bool, str]:
     """A launch can verify its checked warnings receipt alongside the existing binary."""
     if not key.startswith(f"{store.0}/payloads/"):
         return Ok(false)
-    content = Path(key).read_bytes().map_err((error) => error.message())?
+    content = read_bytes(Path(key))?
     header = OUTCOME_HEADER.encode("utf-8")
     return Ok(content[:len(header)] == header)
 
 
 def trace_text(row: JsonValue, key: str) -> Result[str, str]:
     """Read a required trace field as text without coercing bad evidence."""
-    return row.require(key).map_err((error) => error.message())?.expect_str().map_err((error) => error.message())
+    return required_text(row, key)

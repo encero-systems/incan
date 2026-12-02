@@ -1,5 +1,6 @@
 //! Runtime layouts of checked source-local declarations; erased aliases have no storage.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::{BTreeMap, BTreeSet};
 
 use incan_lang::lang::types::ownership::{OwnershipMode, from_str as ownership_mode};
@@ -22,6 +23,7 @@ use crate::native_arguments::native_argument_names;
 use crate::native_traits::native_trait_adoptions;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
+use crate::plan_indices::plan_index;
 use crate::reflection_carriers::is_field_metadata_carrier;
 use crate::stored_types::stored_type;
 use crate::string_conversion_contracts::{conversion_name, conversion_trait};
@@ -138,15 +140,7 @@ fn lower_model_declaration(
             string_conversion_trait = conversion_trait(module)?;
         }
     }
-    let mut derives: Vec<String> = declaration
-        .derives
-        .iter()
-        .filter(|derive| {
-            !matches!(derive.as_str(), "Default" | "Validate")
-                && !(!comparisons.is_empty() && matches!(derive.as_str(), "PartialEq" | "Eq" | "PartialOrd" | "Ord"))
-        })
-        .cloned()
-        .collect();
+    let mut derives = retained_derives(declaration, comparisons);
     let mut fields = Vec::new();
     let mut unavailable_fields = Vec::new();
     let mut serde_names = Vec::new();
@@ -156,8 +150,8 @@ fn lower_model_declaration(
         (fields, unavailable_fields) = library_fields(constructors, module, declaration, file, unions, intrinsics);
         // Native Copy is a checked capability, verified again against rustc rather than derived on this alias.
         derives = Vec::new();
-        if declaration.derives.iter().any(|derive| derive == "Copy") {
-            derives.push("Copy".into());
+        if has_derive(&declaration.derives, DeriveId::Copy) {
+            derives.push(derives::as_str(DeriveId::Copy).into());
         }
     } else {
         // Only a plain newtype takes a propagated serde derive; another reached nominal keeps its own derives.
@@ -219,8 +213,27 @@ fn lower_model_declaration(
     model.string_conversion_root = string_conversion_root;
     model.string_conversion_trait = string_conversion_trait;
     model.native_trait_adoptions = native_trait_adoptions(module, owner)?;
-    model.unavailable_native_fields = unavailable_fields.iter().map(|slot| *slot as i64).collect();
+    model.unavailable_native_fields = unavailable_fields.iter().map(|slot| plan_index(*slot)).collect();
     Ok(model)
+}
+
+/// The source derives a model's native layout keeps: never `Default` or `Validate`, which Lowering implements itself,
+/// and the comparison derives only when the model has no comparison methods of its own.
+fn retained_derives(declaration: &NominalDeclaration, comparisons: &[String]) -> Vec<String> {
+    declaration
+        .derives
+        .iter()
+        .filter(|derive| {
+            let id = derives::from_str(derive);
+            !matches!(id, Some(DeriveId::Default | DeriveId::Validate))
+                && !(!comparisons.is_empty()
+                    && matches!(
+                        id,
+                        Some(DeriveId::PartialEq | DeriveId::Eq | DeriveId::PartialOrd | DeriveId::Ord)
+                    ))
+        })
+        .cloned()
+        .collect()
 }
 
 /// One measured layout and whether no declaration cycle truncated it.
@@ -540,7 +553,7 @@ fn planned_field_metadata(
                 record_canonical: field.record_canonical,
                 renamed_from: field.renamed_from.clone(),
                 renamed_from_lifecycle: planned_lifecycle(&field.renamed_from_lifecycle),
-                position: field.position as i64,
+                position: plan_index(field.position),
                 default_is_empty: field.default_is_empty,
                 stored_type: declaration
                     .field_types
@@ -685,6 +698,12 @@ fn library_fields(
         });
     }
     (fields, unavailable)
+}
+
+/// Whether a spelled derive list names `id`, compared with the registry's canonical spelling.
+pub fn has_derive(derives: &[String], id: DeriveId) -> bool {
+    let spelling = derives::as_str(id);
+    derives.iter().any(|derive| derive == spelling)
 }
 
 /// The compiled item that owns a layout a linked Loaf declares, or nothing for a layout declared here.

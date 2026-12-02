@@ -5,7 +5,7 @@ from rust::std::process import Command
 from std.fs import Path
 from std.json import JsonValue, parse
 from protocol_peer import Peer, decode, start
-from files import optional_text, parse_json, read, required, required_text, write
+from files import io_result, json_result, json_text, optional_text, parse_json, read, required, required_text, write
 from run import invoke
 
 
@@ -147,7 +147,7 @@ def observe_editor(
             )},
         ),
     )?
-    if "callHierarchyProvider" not in initialized.to_json().map_err((error) => error.message())?:
+    if "callHierarchyProvider" not in json_text(initialized)?:
         return Err("LSP did not advertise graph call hierarchy")
     peer.notify("initialized", JsonValue.object({}))?
     peer.notify(
@@ -166,31 +166,31 @@ def observe_editor(
     check_standard_completions(peer, uri, source)?
     at_helper = cursor(uri, source, "println(helper())", "helper")?
     definition = peer.request(2, "textDocument/definition", at_helper)?
-    if "/src/provider.incn" not in definition.to_json().map_err((error) => error.message())?:
+    if "/src/provider.incn" not in json_text(definition)?:
         return Err("LSP definition did not use the graph's provider declaration")
-    mut references = at_helper.expect_object().map_err((error) => error.message())?
+    mut references = json_result(at_helper.expect_object())?
     references["context"] = JsonValue.object({"includeDeclaration": JsonValue.bool(true)})
     found = peer.request(3, "textDocument/references", JsonValue.object(references))?
-    if len(found.expect_array().map_err((error) => error.message())?) < 2:
+    if len(json_result(found.expect_array())?) < 2:
         return Err("LSP graph references omitted the definition or call site")
     helper_hierarchy = peer.request(4, "textDocument/prepareCallHierarchy", at_helper)?
-    prepared = helper_hierarchy.expect_array().map_err((error) => error.message())?
+    prepared = json_result(helper_hierarchy.expect_array())?
     if len(prepared) != 1:
         return Err("LSP could not prepare the graph's helper declaration")
     incoming = peer.request(5, "callHierarchy/incomingCalls", JsonValue.object({"item": prepared[0]}))?
-    if "main" not in incoming.to_json().map_err((error) => error.message())?:
+    if "main" not in json_text(incoming)?:
         return Err("LSP incoming calls omitted the recorded main caller")
     at_main = cursor(uri, source, "def main()", "main")?
     main_hierarchy = peer.request(6, "textDocument/prepareCallHierarchy", at_main)?
-    main = main_hierarchy.expect_array().map_err((error) => error.message())?
+    main = json_result(main_hierarchy.expect_array())?
     if len(main) != 1:
         return Err("LSP could not prepare the main declaration")
     outgoing = peer.request(7, "callHierarchy/outgoingCalls", JsonValue.object({"item": main[0]}))?
-    if "helper" not in outgoing.to_json().map_err((error) => error.message())?:
+    if "helper" not in json_text(outgoing)?:
         return Err("LSP outgoing calls omitted the recorded helper target")
     # A dependency declaration still navigates through its manifest after another open buffer stales this graph.
     provider_path = project.joinpath("src").joinpath("provider.incn")
-    provider_source = provider_path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    provider_source = io_result(provider_path.read_text("utf-8", "strict"))?
     provider_uri = file_uri(provider_path)
     peer.notify(
         "textDocument/didOpen",
@@ -205,7 +205,7 @@ def observe_editor(
     peer.diagnostics(provider_uri, 1)?
     at_dependency = cursor(uri, source, "println(checked_helper())", "checked_helper")?
     dependency_definition = peer.request(10, "textDocument/definition", at_dependency)?
-    if "/deps/checked/src/lib.incn" not in dependency_definition.to_json().map_err((error) => error.message())?:
+    if "/deps/checked/src/lib.incn" not in json_text(dependency_definition)?:
         return Err("LSP lost a checked dependency definition while its graph was stale")
     # 3. An edited buffer invalidates the old hierarchy item.
     revised = f"\n{source}"
@@ -236,12 +236,12 @@ def check_typed_hover(mut peer: Peer, uri: str, source: str) -> Result[None, str
     """A private declaration keeps its checked signature and canonical identity."""
     position = cursor(uri, source, "def read_item(item:", "read_item")?
     hover = peer.request(13, "textDocument/hover", position)?
-    response = hover.to_json().map_err((error) => error.message())?
+    response = json_text(hover)?
     if "def read_item(item: Item) -> int" not in response or "Canonical declaration:" not in response:
         return Err(f"LSP lost the private checked declaration signature or its identity: {response}")
     expected = required(position, "position")?
-    line = required(expected, "line")?.expect_int().map_err((error) => error.message())?
-    first = required(expected, "character")?.expect_int().map_err((error) => error.message())?
+    line = json_result(required(expected, "line")?.expect_int())?
+    first = json_result(required(expected, "character")?.expect_int())?
     if not editor_range_matches(required(hover, "range")?, line, first, first + len("read_item"))?:
         return Err("LSP changed the private declaration's name range")
     return Ok(None)
@@ -272,7 +272,7 @@ def check_open_provider(
     if not provider_failed:
         return Err("the open provider's syntax error was lost")
     peer.change_document(uri, 6, main)?
-    original_path = provider_path.resolve().map_err((error) => error.message())?
+    original_path = io_result(provider_path.resolve())?
     mut summarized = false
     for diagnostic in peer.diagnostic_items(uri, Some(6))?:
         message = required_text(diagnostic, "message")?
@@ -357,7 +357,7 @@ def check_related_iterator(items: list[JsonValue], uri: str, source: str) -> Res
 
 def check_iterator_locations(item: JsonValue, uri: str) -> Result[None, str]:
     """Associate each exact related message with its distinct authored range."""
-    related = required(item, "relatedInformation")?.expect_array().map_err((error) => error.message())?
+    related = json_result(required(item, "relatedInformation")?.expect_array())?
     mut observed: list[int] = []
     for entry in related:
         label = required_text(entry, "message")?
@@ -435,9 +435,10 @@ def selected_editor_root(incan: str, project: Path) -> Result[Path, str]:
     if status.code != Some(0):
         return Err(f"cannot read the selected Bakery: {status.stderr}")
     report = parse_json(status.stdout)?
-    if required_text(report, "schema")? != "incan.oven.store-status/1":
-        return Err("cannot identify the selected Bakery status")
-    bakery = Path(required_text(report, "store")?).resolve().map_err((error) => error.message())?
+    schema = required_text(report, "schema")?
+    if schema != "incan.oven.store-status/1":
+        return Err(f"cannot identify the selected Bakery status schema {schema}")
+    bakery = io_result(Path(required_text(report, "store")?).resolve())?
     return Ok(bakery.parent().joinpath("editor"))
 
 
@@ -448,7 +449,7 @@ def editor_views(root: Path) -> Result[list[str], str]:
     if not root.exists():
         return Ok([])
     mut views: list[str] = []
-    for entry in root.iterdir().map_err((error) => error.message())?:
+    for entry in io_result(root.iterdir())?:
         if entry.name().startswith("editor-") and entry.is_dir() and not entry.is_symlink():
             views.append(entry.0)
     return Ok(views)
@@ -461,7 +462,7 @@ def matching_mirrors(root: Path, previous: list[str], relative: str, source: str
         if view in previous:
             continue
         candidate = Path(view).joinpath(relative)
-        if candidate.is_file() and candidate.resolve().map_err((error) => error.message())?.0 == candidate.0:
+        if candidate.is_file() and io_result(candidate.resolve())?.0 == candidate.0:
             if read(candidate)? == source:
                 matches.append(view)
     return Ok(matches)
@@ -471,7 +472,7 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
     """An authored vocabulary keyword must not navigate to the identity of its generated expression."""
     prepare(incan, project)?
     path = project.joinpath("src").joinpath("main.incn")
-    source = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    source = io_result(path.read_text("utf-8", "strict"))?
     uri = file_uri(path)
     mut peer = start(binary, project)?
     peer.request(
@@ -497,7 +498,7 @@ def check_vocabulary(incan: str, binary: str, project: Path) -> Result[None, str
     peer.diagnostics(uri, 1)?
     position = cursor(uri, source, "value = query:", "query")?
     hover = peer.request(2, "textDocument/hover", position)?
-    if "helper" in hover.to_json().map_err((error) => error.message())?:
+    if "helper" in json_text(hover)?:
         return Err("LSP attributed a generated helper identity to the authored vocabulary keyword")
     peer.request(3, "shutdown", JsonValue.null())?
     peer.notify("exit", JsonValue.null())?
@@ -542,7 +543,7 @@ def check_standard_completions(mut peer: Peer, uri: str, source: str) -> Result[
     for identifier, fragment, label in [(11, "primitives", "primitives"), (12, "hexlify", "hexlify")]:
         position = cursor(uri, source, "from std.primitives import hexlify", fragment)?
         response = peer.request(identifier, "textDocument/completion", position)?
-        items = response.expect_array().map_err((error) => error.message())?
+        items = json_result(response.expect_array())?
         mut found = false
         for item in items:
             if required_text(item, "label")? == label:

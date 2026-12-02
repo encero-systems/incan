@@ -9,7 +9,10 @@ from benchmark_support import (
     BenchmarkToolchain,
     Captured,
     capture,
+    environ_result,
     identity,
+    io_result,
+    json_result,
     repository_root,
     require,
     select_toolchain,
@@ -47,8 +50,8 @@ pub model BuildRow:
 
 def main() -> None:
     """Parse selected workload names, run them, and replace the two benchmark result tables."""
-    arguments = args().unwrap_or([])
-    match run(arguments[1:]):
+    result = environ_result(args()).and_then((arguments) => run(arguments[1:]))
+    match result:
         Ok(_) => exit(0)
         Err(message) =>
             println(f"benchmarks: {message}")
@@ -70,11 +73,11 @@ pub def run(selected: list[str]) -> Result[None, str]:
     if runs < 10:
         return Err("RUNS must be at least 10")
     results = Path(get_or("RESULTS_DIR", directory.joinpath("results").0))
-    results.mkdir(true, true).map_err((error) => error.message())?
+    io_result(results.mkdir(true, true))?
     scratch = Path(get_or("BENCH_SCRATCH", directory.joinpath("target").0))
-    scratch.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory.try_new_with("run.", "", Some(scratch)).map_err((error) => error.message())?
-    evidence = temporary.persist().map_err((error) => error.message())?
+    io_result(scratch.mkdir(true, true))?
+    temporary = io_result(TemporaryDirectory.try_new_with("run.", "", Some(scratch)))?
+    evidence = io_result(temporary.persist())?
 
     # 1. The identity is shared by both result files and names the retained raw evidence.
     report_identity = identity(root, toolchain, evidence)?
@@ -191,13 +194,10 @@ def measure(
 
 def prepare_project(source: Path, project: Path, name: str) -> Result[None, str]:
     """Create one fresh project with the benchmark's Incan source as its main program."""
-    project.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
-    _ = source
-        .joinpath(f"{name}.incn")
-        .copy(project.joinpath("src/main.incn"), true, true)
-        .map_err((error) => error.message())?
+    io_result(project.joinpath("src").mkdir(true, true))?
+    _ = io_result(source.joinpath(f"{name}.incn").copy(project.joinpath("src/main.incn"), true, true))?
     manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[project.scripts]\n{name} = \"src/main.incn\"\n"
-    project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None).map_err((error) => error.message())?
+    io_result(project.joinpath("loaf.toml").write_text(manifest, "utf-8", "strict", None))?
     return Ok(None)
 
 
@@ -219,16 +219,13 @@ def hyperfine(root: Path, project: Path, commands: list[str], runs: int) -> Resu
     mut arguments = ["--shell=none", "--warmup", "2", "--runs", str(runs), "--export-json", output.0]
     arguments += commands
     measured = require("hyperfine", arguments, root)?
-    project
-        .joinpath("hyperfine.log")
-        .write_text(measured.stdout + measured.stderr, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
-    return JsonValue.parse(read(output)?).map_err((error) => error.message())
+    io_result(project.joinpath("hyperfine.log").write_text(measured.stdout + measured.stderr, "utf-8", "strict", None))?
+    return json_result(JsonValue.parse(read(output)?))
 
 
 def mean_ms(times: JsonValue, index: int) -> Result[str, str]:
     """Return one hyperfine mean in milliseconds rounded to two decimal places."""
-    mean_value = times.require_pointer(f"/results/{index}/mean").map_err((error) => error.message())?
+    mean_value = json_result(times.require_pointer(f"/results/{index}/mean"))?
     return Ok(hundredths(json_float(mean_value)? * 1000.0))
 
 
@@ -265,7 +262,7 @@ def write_execution_report(path: Path, report_identity: str, rows: list[Executio
         lines.append(
             f"| {row.name} | {row.incan_ms} | {row.august_ms} | {row.rust_ms} | {row.python_ms} | {row.status} | {row.flags} |",
         )
-    return path.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text("\n".join(lines) + "\n", "utf-8", "strict", None))
 
 
 def write_build_report(path: Path, report_identity: str, rows: list[BuildRow]) -> Result[None, str]:
@@ -282,23 +279,21 @@ def write_build_report(path: Path, report_identity: str, rows: list[BuildRow]) -
     ]
     for row in rows:
         lines.append(f"| {row.name} | {row.cold_ms} | {row.warm_ms} | {row.status} |")
-    return path.write_text("\n".join(lines) + "\n", "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text("\n".join(lines) + "\n", "utf-8", "strict", None))
 
 
 def retain(prefix: Path, result: Captured) -> Result[None, str]:
     """Retain one child's streams and status beside the measured workload."""
-    prefix.parent().mkdir(true, true).map_err((error) => error.message())?
-    Path(prefix.0 + ".stdout").write_text(result.stdout, "utf-8", "strict", None).map_err((error) => error.message())?
-    Path(prefix.0 + ".stderr").write_text(result.stderr, "utf-8", "strict", None).map_err((error) => error.message())?
-    return Path(prefix.0 + ".status")
-        .write_text(f"{result.code}\n", "utf-8", "strict", None)
-        .map_err((error) => error.message())
+    io_result(prefix.parent().mkdir(true, true))?
+    io_result(Path(prefix.0 + ".stdout").write_text(result.stdout, "utf-8", "strict", None))?
+    io_result(Path(prefix.0 + ".stderr").write_text(result.stderr, "utf-8", "strict", None))?
+    return io_result(Path(prefix.0 + ".status").write_text(f"{result.code}\n", "utf-8", "strict", None))
 
 
 def retain_load(root: Path, path: Path) -> Result[None, str]:
     """Retain the host uptime/load line used to interpret a measurement."""
     observed = require("uptime", [], root)?
-    return path.write_text(observed.stdout, "utf-8", "strict", None).map_err((error) => error.message())
+    return io_result(path.write_text(observed.stdout, "utf-8", "strict", None))
 
 
 def hundredths(value: float) -> str:
@@ -325,12 +320,12 @@ def positive(value: str, name: str) -> Result[int, str]:
 
 def json_float(value: JsonValue) -> Result[float, str]:
     """Decode one JSON number for a benchmark statistic."""
-    return value.expect_float().map_err((error) => error.message())
+    return json_result(value.expect_float())
 
 
 def read(path: Path) -> Result[str, str]:
     """Read one strict UTF-8 benchmark artifact."""
-    return path.read_text("utf-8", "strict").map_err((error) => error.message())
+    return io_result(path.read_text("utf-8", "strict"))
 
 
 def benchmarks() -> list[Benchmark]:

@@ -13,6 +13,7 @@ from std.encoding._shared import (
     _ascii_bytes,
     _ascii_text,
     _encoding_error,
+    _is_ascii_whitespace,
     _read_source_bytes,
     _read_source_text,
     _read_stream_bytes,
@@ -454,13 +455,6 @@ def _write_bytes(out: _BytesIO, data: bytes, codec: str) -> Result[None, Encodin
     match out.write_bytes(data):
         Ok(_) => return Ok(None)
         Err(err) => return Err(_error(codec, "io", err.message(), -1))
-
-
-def _is_ascii_whitespace(ch: str) -> bool:
-    """
-    Return whether `ch` is ASCII whitespace accepted by lenient mode.
-    """
-    return ch == " " or ch == "\n" or ch == "\r" or ch == "\t"
 
 
 def _error(codec: str, kind: str, detail: str, position: int) -> EncodingError:

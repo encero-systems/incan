@@ -1,6 +1,6 @@
 //! Member visibility at a use site: the type-private rule fields and methods share, and method calls (#884, #2570).
 
-use super::*;
+use super::{CanonicalSymbolId, MethodInfo, MethodScope, ResolvedType, Span, TypeChecker, errors};
 
 impl TypeChecker {
     /// Whether a member private to the type named `owner` is out of reach here.

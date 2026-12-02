@@ -5,6 +5,7 @@ use std::sync::Arc;
 use incan_semantics_core::body_ir::{BodyIrModule, EnumDeclaration, LoafCallable, NominalDeclaration};
 
 use crate::parallel_ranges::{WORKER_LIMIT, balanced_module_ranges};
+use crate::plan_indices::plan_index;
 use crate::traits::append_specialized_project_trait_bodies;
 
 /// One joined planning context and the source-provenance order of its owning modules.
@@ -24,7 +25,10 @@ pub fn project_context_parallel(
     entry: usize,
 ) -> Result<(BodyIrModule, Vec<String>), String> {
     let mut context = selected_context(&modules, entry);
-    let weights: Vec<i64> = modules.iter().map(|module| module.bodies.len().max(1) as i64).collect();
+    let weights: Vec<i64> = modules
+        .iter()
+        .map(|module| plan_index(module.bodies.len().max(1)))
+        .collect();
     let ranges = balanced_module_ranges(&weights, WORKER_LIMIT);
     let results: Vec<Result<Vec<BodyIrModule>, String>> = std::thread::scope(|scope| {
         let workers: Vec<_> = ranges

@@ -1,0 +1,56 @@
+"""Materialize one digest-checked RFC 125 source Loaf using the registry's canonical codec."""
+
+from std.fs import Path
+from files import make_directory
+from source_archive_codec import TarEntry, read_archive, write_archive
+from pub::incan_platform.error_text import io_result
+
+
+pub def extract_source_archive(
+    archive: bytes, root: Path, set_mode: (Path, bool) -> Result[None, str],
+) -> Result[None, str]:
+    """Accept the producer's exact wire, then place only its decoded regular files in an empty physical stage."""
+    physical = io_result(root.resolve())?
+    if physical.0 != root.0 or root.is_symlink() or not root.is_dir():
+        return Err(f"{root.0}: source archive needs a physical private directory")
+    if len(io_result(root.iterdir())?) != 0:
+        return Err(f"{root.0}: source archive stage is not empty")
+    entries = read_archive(archive)?
+    if write_archive(entries)? != archive:
+        return Err("the issued source archive does not use the canonical RFC 125 encoding")
+    verify_tree(entries)?
+    for entry in entries:
+        target = root.joinpath(entry.path)
+        make_directory(target.parent())?
+        if target.exists() or target.is_symlink():
+            return Err(f"{entry.path}: source archive member already exists in its private stage")
+        target.write_bytes(entry.data).map_err((error) => f"{entry.path}: {error.message()}")?
+        set_mode(target, entry.executable)?
+    return Ok(None)
+
+
+model ArchivePrefix:
+    """A path prefix the archive's entries spell, and whether an entry ends there."""
+
+    spelling: str
+    leaf: bool
+
+
+def verify_tree(entries: list[TarEntry]) -> Result[None, str]:
+    """Check implied directory aliases and file-prefix collisions before writing the first member."""
+    mut seen: Dict[str, ArchivePrefix] = {}
+    for entry in entries:
+        parts = entry.path.split("/")
+        mut prefix = ""
+        for position in range(len(parts)):
+            prefix += parts[position]
+            leaf = position == len(parts) - 1
+            key = prefix.lower()
+            if key in seen:
+                previous = seen[key]
+                if leaf or previous.leaf or previous.spelling != prefix:
+                    return Err(f"{entry.path}: source archive path conflicts with {previous.spelling}")
+            else:
+                seen[key] = ArchivePrefix(spelling=prefix, leaf=leaf)
+            prefix += "/"
+    return Ok(None)

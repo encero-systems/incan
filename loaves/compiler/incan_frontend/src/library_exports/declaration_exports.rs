@@ -1,6 +1,15 @@
 //! Checked function, type alias, model, class, trait, enum, newtype, const and static exports, and bounds.
 
-use super::*;
+use super::{
+    CheckedClassExport, CheckedConstExport, CheckedEnumExport, CheckedEnumVariant, CheckedEnumVariantAlias,
+    CheckedFunctionExport, CheckedModelExport, CheckedNewtypeExport, CheckedStaticExport, CheckedTraitExport,
+    CheckedTypeAliasExport, CheckedTypeBound, CheckedTypeParam, ClassDecl, ClassInfo, DefaultPathContext, EnumDecl,
+    FunctionDecl, FunctionInfo, ModelDecl, ModelInfo, NewtypeDecl, NewtypeInfo, ResolvedType, SemanticSourceTargetKind,
+    Span, Spanned, SymbolKind, TraitBound, TraitDecl, TraitInfo, TypeAliasDecl, TypeBoundInfo, TypeChecker, TypeInfo,
+    TypeParam, VariableInfo, canonicalize_library_declaration_module_path, checked_param_default, map_fields,
+    map_method_overloads_with_defaults, map_methods_with_defaults, map_public_properties, resolve_type, sorted_vec,
+    substitute_resolved_type, type_param_subst_map,
+};
 
 /// Build checked export metadata for a function or callable-valued decorated function binding.
 ///

@@ -1,0 +1,12 @@
+"""Member reads with their kind checks, and renderings nested inside other renderings."""
+
+from std.json import JsonValue
+
+
+def describe(document: JsonValue, output: Buffer, budget: Budget) -> Result[str, str]:
+    """A document's name and version, framed."""
+    name = document.require("name").map_err((error) => error.message())?.expect_str().map_err((error) => error.message())?
+    version = document.require("version").and_then((value) => value.expect_str()).map_err((error) => error.message())?
+    count = document.require("count").and_then((value) => value.expect_int()).map_err((error) => error.message())?
+    output.append(frame(name, budget).map_err((error) => error.message())?, budget).map_err((error) => error.message())?
+    return Ok(f"{name} {version} {count}")

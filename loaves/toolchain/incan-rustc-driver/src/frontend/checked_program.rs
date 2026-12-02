@@ -1,9 +1,18 @@
 //! Checked program assembly: runtime declarations, checked modules, entrypoints, dependency contexts and retained
 //! native layouts.
 
-use super::*;
+use super::{
+    BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
+    CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
+    PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
+    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_library_modules_detailed_with_session,
+    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
+    required_loaf_identities, validate_module_declarations,
+};
 
+mod attempt;
 mod resident_layouts;
+use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
 
 /// Recover the declaration that supplies each generated member reachable from the program.
@@ -348,18 +357,18 @@ pub(super) fn checked_modules(
     collect_codegraph: bool,
     inspection: bool,
 ) -> Result<CheckedProgram, String> {
+    let request = AttemptRequest {
+        unit,
+        rust,
+        resident,
+        receipt,
+        graph_body_output,
+        collect_codegraph,
+        inspection,
+    };
     let mut prior_body_evaluations = 0usize;
     loop {
-        match checked_attempt(
-            unit,
-            rust,
-            resident,
-            receipt,
-            &graph_body_records,
-            graph_body_output.clone(),
-            collect_codegraph,
-            inspection,
-        )? {
+        match checked_attempt(&request, &graph_body_records)? {
             CheckedAttempt::Complete(mut program) => {
                 program.body_evaluations = program.body_evaluations.saturating_add(prior_body_evaluations);
                 return Ok(program);
@@ -371,378 +380,6 @@ pub(super) fn checked_modules(
             }
         }
     }
-}
-
-enum CheckedAttempt {
-    Complete(CheckedProgram),
-    Reopen(
-        BTreeMap<String, BTreeSet<String>>,
-        Vec<incan_frontend::checker_records::GraphBodyRecord>,
-        usize,
-    ),
-}
-
-/// Check the selected program and collect the current imports, physical owners and Body IR for this attempt.
-fn checked_attempt(
-    unit: &UnitDescription,
-    rust: &RustFactsSetup,
-    resident: bool,
-    receipt: &RefusalReceipt,
-    graph_body_records: &incan_frontend::checker_records::GraphBodyRecords,
-    graph_body_output: Option<PathBuf>,
-    collect_codegraph: bool,
-    inspection: bool,
-) -> Result<CheckedAttempt, String> {
-    let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::checked_modules", input = %unit.source.display()).entered();
-    let path = unit
-        .source
-        .canonicalize()
-        .map_err(|error| format!("cannot resolve source {}: {error}", unit.source.display()))?;
-    // The resident process already keeps immutable readings. Its full canonical index needs no on-disk lookup
-    // footprint, whose directory census would otherwise be repeated before and after every source edit.
-    let session = if resident {
-        CompilationSession::new(unit)
-    } else {
-        CompilationSession::for_native_program(unit)
-    };
-    let mut session = session
-        .and_then(|session| session.with_rust_facts(rust))
-        .map_err(|error| error.to_string())?;
-    session.set_graph_body_records(graph_body_records.clone());
-    let library = unit.kind == UnitKind::Library;
-    let mut modules = if library {
-        collect_library_modules_detailed_with_session(path.clone(), &session)
-    } else {
-        collect_modules_detailed_with_session(path.clone(), &session)
-    }
-    .map_err(|failure| receipt.diagnostic(failure))?;
-    session
-        .resolve_rust_facts(&modules)
-        .map_err(|error| error.to_string())?;
-    let collected = crate::test_unit::collect(unit, &session)?;
-    // A test file whose tests take fixtures or parameters is checked with its generated case entries, and rustc reads
-    // their spans from the same text; so is every module and hosting conftest of a test batch.
-    crate::spans::retain_checked_sources(&collected.sources)?;
-    if collected.sources.iter().any(|(file, _)| *file == path) {
-        modules = collect_test_entries(&path, collected.sources, collected.frame.as_deref(), &session)
-            .map_err(|failure| receipt.diagnostic(failure))?;
-        session
-            .resolve_rust_facts(&modules)
-            .map_err(|error| error.to_string())?;
-    }
-    let tests = collected.tests;
-    let package_identity = unit.package.as_str();
-    let mut callable_products = callable_products::CallableProducts::prepare(unit, &mut session);
-    let observes_graph = graph_body_output.is_some();
-    let mut graph_body_output =
-        graph_body_output::GraphBodyOutput::prepare(graph_body_output, unit.project_root.clone(), library)?;
-    let mut publication = library.then(|| PublicationFacts::new(package_identity).for_inspection(inspection));
-    let imports = {
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_source_module_imports")
-                .entered();
-        std::sync::Arc::new(incan_driver::modules::SourceModuleImports::new(
-            &modules,
-            session.own_standard_package(),
-        ))
-    };
-    let namespace_indexes = graph_body_output.enabled().then(|| {
-        modules
-            .iter()
-            .enumerate()
-            .map(|(index, module)| (module.file_path.clone(), index))
-            .collect::<BTreeMap<_, _>>()
-    });
-    let project_dependencies = |index: usize| {
-        let mut dependencies = imports
-            .dependencies(index)
-            .iter()
-            .filter_map(|&dependency| {
-                modules[dependency]
-                    .file_path
-                    .strip_prefix(&unit.project_root)
-                    .ok()
-                    .map(|path| path.to_string_lossy().into_owned())
-            })
-            .collect::<Vec<_>>();
-        dependencies.sort();
-        dependencies.dedup();
-        dependencies
-    };
-    let contextual_rank = graph_body_records.has_contextual_rank();
-    let mut body_evaluations = 0usize;
-    let mut analysis = {
-        let _invocation = tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::analyze_modules", modules = modules.len()).entered();
-        session
-            .analyze_unit_with_imports(
-                &modules,
-                library.then_some(package_identity),
-                std::sync::Arc::clone(&imports),
-                library && collect_codegraph,
-                &mut |module, checker, provider| {
-                    let checked_bodies = checker.check_work().body_local_checks;
-                    body_evaluations = body_evaluations.saturating_add(checked_bodies);
-                    if contextual_rank {
-                        graph_body_records.count_contextual_statements(checked_bodies);
-                    }
-                    callable_products.observe(module, checker);
-                    if let Some(indexes) = &namespace_indexes
-                        && let Some(&index) = indexes.get(module.file_path.as_path())
-                    {
-                        let dependencies = project_dependencies(index);
-                        // Package-owned library declarations cannot enter the module namespace interface.
-                        let namespace_provider = provider.filter(|_| !library);
-                        graph_body_output.observe(module, checker, namespace_provider, &dependencies, package_identity);
-                    }
-                    if let Some(publication) = publication.as_mut() {
-                        publication.visit(module, checker, module.file_path == path);
-                    }
-                },
-            )
-            .map_err(|failure| receipt.diagnostic(failure))?
-    };
-    if let Some(indexes) = &namespace_indexes {
-        graph_body_output.include_restored_imports(&path, indexes, project_dependencies)?;
-    }
-    let entry = modules
-        .iter()
-        .position(|module| module.file_path == path)
-        .ok_or("entry module is missing")?;
-    validate_module_declarations(&modules, &analysis).inspect_err(|_| receipt.deterministic())?;
-    let body_ir_inputs_invocation = tracing::trace_span!(
-        target: "incan::invocation",
-        "incan_rustc_driver::prepare_body_ir_inputs"
-    )
-    .entered();
-    let manifest = match publication {
-        Some(publication) => {
-            let manifest = publication
-                .library_manifest(&modules, &modules[entry], unit, &session.contract_model_bundles)
-                .map_err(|error| error.to_string())?;
-            Some(manifest)
-        }
-        None => None,
-    };
-    let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
-    let checked_local = checked_local_identities(manifest.as_ref());
-    let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &Default::default())?;
-    drop(body_ir_inputs_invocation);
-
-    // ---- Declarations the program reaches in its Loaves ----
-    let mut package_versions = resolved.package_versions;
-    let mut layout_admissions = resolved.layout_admissions;
-    package_versions.insert(unit.package.clone(), unit.version.clone());
-    let mut reached_loaves = resolved.entries;
-    let mut bodies = resolved.modules;
-    // Loaf declarations retain canonical spans but carry no source text. Do not attribute those spans to the entry.
-    let mut files = bodies
-        .iter()
-        .map(|module| module.module_id.path().to_owned())
-        .collect::<Vec<_>>();
-    let mut sources = vec![String::new(); bodies.len()];
-    let mut loaf_modules = bodies.len();
-    let mut entry = entry + loaf_modules;
-
-    // ---- The program's own modules ----
-    let restored = modules
-        .iter()
-        .filter(|m| analysis.namespace_body_for_path(&m.file_path).is_some())
-        .filter_map(|m| m.file_path.strip_prefix(&unit.project_root).ok())
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect::<BTreeSet<_>>();
-    let rebound = lower_authored_modules(&modules, &mut analysis, &session, &mut bodies, &mut files)?;
-    let retained_calls =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::recover_retained_call_requirements")
-            .entered();
-    let retained_generated_member_owners =
-        retained_generated_member_owners(&modules, &analysis, &bodies[..loaf_modules])?;
-    let retained_requirements = retained_body_call_requirements(
-        &bodies[loaf_modules..],
-        package_identity,
-        &retained_generated_member_owners,
-    );
-    drop(retained_calls);
-    if !retained_requirements
-        .iter()
-        .all(|identity| requested.contains(identity))
-    {
-        requested.extend(retained_requirements);
-        let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &layout_admissions)?;
-        layout_admissions.extend(resolved.layout_admissions);
-        package_versions.extend(resolved.package_versions);
-        reached_loaves = resolved.entries;
-        let mut authored = bodies.split_off(loaf_modules);
-        let authored_files = files.split_off(loaf_modules);
-        entry = entry - loaf_modules + resolved.modules.len();
-        bodies = resolved.modules;
-        loaf_modules = bodies.len();
-        files = bodies
-            .iter()
-            .map(|module| module.module_id.path().to_owned())
-            .chain(authored_files)
-            .collect();
-        sources = vec![String::new(); loaf_modules];
-        bodies.append(&mut authored);
-    }
-    let string_conversion_contract = incan_frontend::body_ir::compilation_string_conversion_contract(
-        modules.iter().map(|module| &module.ast),
-        session.loaves(),
-        &requested,
-    )
-    .ok_or("unsupported Body IR string conversion contract identity")?;
-    let mut reads_by_module = BTreeMap::new();
-    let mut settled_inputs = None;
-    if observes_graph || !graph_body_records.is_empty() {
-        let _invocation =
-            tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::settle_checked_call_inputs")
-                .entered();
-        let access = incan_frontend::body_ir::SettledCallInputs::from_modules(&bodies[loaf_modules..])?;
-        let mut changed: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (module, lowered) in modules.iter().zip(&mut bodies[loaf_modules..]) {
-            let Ok(relative) = module.file_path.strip_prefix(&unit.project_root) else {
-                continue;
-            };
-            let source = relative.to_string_lossy().into_owned();
-            let reads = if restored.contains(&source) {
-                let reads = graph_body_records.settled_call_reads(&source)?;
-                for read in &reads {
-                    if !access.matches(read) {
-                        changed.entry(source.clone()).or_default().insert(read.reader.clone());
-                    }
-                }
-                reads
-            } else {
-                for read in graph_body_records.selected_call_reads(&source)? {
-                    if !access.matches(&read) {
-                        changed.entry(source.clone()).or_default().insert(read.reader);
-                    }
-                }
-                access.reads(lowered)
-            };
-            reads_by_module.insert(source, reads);
-        }
-        if !changed.is_empty() {
-            let current =
-                graph_body_output.completed_owners(&modules, &mut bodies[loaf_modules..], &reads_by_module)?;
-            return Ok(CheckedAttempt::Reopen(changed, current, body_evaluations));
-        }
-        if graph_body_output.requests_contracts() {
-            settled_inputs = Some(access);
-        }
-    }
-    let lowering_witnesses =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::prepare_lowering_input_witnesses")
-            .entered();
-    let mut cacheable_bodies = callable_products.publish(&modules, &bodies[loaf_modules..]);
-    let mut witnessed = cacheable_bodies
-        .iter()
-        .chain(analysis.namespace_lowering_inputs())
-        .map(|(identity, _)| identity)
-        .collect::<std::collections::HashSet<_>>();
-    let mut additional = Vec::new();
-    for body in bodies[loaf_modules..].iter().flat_map(|module| &module.bodies) {
-        if witnessed.insert(&body.direct_call_id) {
-            let mut unwitnessed = body.clone();
-            let witness = incan_semantics_core::semantic_digest::body_semantic_digest(&mut unwitnessed)
-                .map_err(|error| format!("cannot witness namespace Body IR for lowering: {error}"))?;
-            additional.push((body.direct_call_id.clone(), format!("namespace-body:{witness}")));
-        }
-    }
-    cacheable_bodies.extend(additional);
-    let settled = settle_lowering_witnesses(&mut cacheable_bodies, reads_by_module.values().flatten())?;
-    let carried = cacheable_bodies.len();
-    cacheable_bodies.extend(analysis.namespace_lowering_inputs().cloned());
-    tracing::trace!(target: "incan::invocation", fresh_settled = settled, namespace_witnesses = cacheable_bodies.len() - carried,
-        "prepared lowering inputs");
-    let cacheable_bodies = canonical_lowering_inputs(cacheable_bodies)?;
-    drop(lowering_witnesses);
-    graph_body_output.attach_body_ir(
-        &modules,
-        &mut bodies[loaf_modules..],
-        &cacheable_bodies,
-        &reads_by_module,
-        settled_inputs.as_ref(),
-    )?;
-    let member_owners =
-        graph_body_output.selected_generic_members(&modules, &bodies[loaf_modules..], &analysis, &cacheable_bodies)?;
-    graph_body_output.publish(graph_body_records)?;
-    let graph = if library && collect_codegraph {
-        let records = incan_driver::inspect::codegraph::collect_checked_unit_codegraph(
-            unit,
-            &session,
-            &modules,
-            &analysis,
-            &mut bodies[loaf_modules..],
-        );
-        session.loaves().validate_demands().map_err(|error| error.to_string())?;
-        Some(incan_codegraph::artifact::encode_graph(&records, &unit.project_root).map_err(|error| error.to_string())?)
-    } else {
-        None
-    };
-    let retained_namespaces = if resident && unit.kind == UnitKind::Program && !inspection {
-        retained_namespace_bodies(
-            &modules,
-            &bodies[loaf_modules..],
-            &restored,
-            &rebound,
-            graph_body_records,
-            &unit.project_root,
-            entry - loaf_modules,
-        )
-    } else {
-        Vec::new()
-    };
-    sources.extend(modules.into_iter().map(|module| module.source));
-    let program_entrypoints = program_entrypoints(unit, &bodies, &files)?;
-    let entry_module = bodies.get_mut(entry).ok_or("selected Body IR entry is missing")?;
-    entry_module.program_entrypoints = program_entrypoints;
-    entry_module.string_conversion_contract = string_conversion_contract;
-    entry_module.runtime_callable_bindings = runtime_callable_bindings;
-    entry_module.runtime_binding_scopes = runtime_binding_scopes;
-    let dependency_context =
-        tracing::trace_span!(target: "incan::invocation", "incan_rustc_driver::complete_checked_dependency_context")
-            .entered();
-    let program = complete_dependency_context(
-        CheckedProgram {
-            body_evaluations,
-            cacheable_bodies,
-            member_owners,
-            retained_namespaces,
-            authored_callable_start: None,
-            dependencies: RuntimeDependencyContext {
-                loaves: std::sync::Arc::clone(session.loaves()),
-                requested: requested.clone(),
-                origins: requested
-                    .iter()
-                    .map(|identity| (identity.clone(), RootOrigin::Source))
-                    .collect(),
-                checked_local: checked_local.clone(),
-                package_versions,
-                layout_admissions,
-                package: package_identity.to_owned(),
-                layout_modules: Vec::new(),
-            },
-            modules: bodies,
-            sources,
-            files,
-            captured_source_paths: session.take_captured_source_paths().map_err(|error| error.message)?,
-            entry,
-            own: loaf_modules,
-            dependency_modules: loaf_modules,
-            reached_loaves,
-            manifest,
-            graph,
-            tests,
-        },
-        session.loaves(),
-        requested,
-        package_identity,
-        &checked_local,
-    )?;
-    drop(dependency_context);
-    session.loaves().validate_demands().map_err(|error| error.to_string())?;
-    Ok(CheckedAttempt::Complete(program))
 }
 
 /// Move the texts that the checker read from this capture after lowering has finished with source diagnostics.
@@ -1085,7 +722,7 @@ pub(super) fn rust_value_modules(
 
 #[cfg(test)]
 mod shared_identity_tests {
-    use super::*;
+    use super::{BTreeMap, CanonicalSymbolId, SemanticSourceTargetKind, extend_shared_identities};
     use incan_semantics_core::HirSourceSpan;
     use incan_semantics_core::body_ir::SharedIdentities;
     use std::sync::Arc;

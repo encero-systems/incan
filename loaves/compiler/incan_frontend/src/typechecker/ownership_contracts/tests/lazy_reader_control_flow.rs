@@ -1,6 +1,6 @@
 //! Lazy-reader conflicts and last-use acceptance across source control flow.
 
-use super::*;
+use super::checked;
 
 /// Check one matrix cell and require either no ownership error or one precise lazy-reader diagnostic.
 fn check_cell(label: &str, source: &str, conflict: bool) -> Result<(), Box<dyn std::error::Error>> {

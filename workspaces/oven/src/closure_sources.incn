@@ -1,0 +1,367 @@
+"""Admit one lock-selected source tuple before giving a publisher any native build input."""
+
+from rust::std::fs import copy as copy_file
+from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
+from files import parse_json, read
+from lock_format import LockLoaf, OvenLock, read_lock_text
+from observation import file_digest
+from source_archive_stage import extract_source_archive
+from error_text import json_result
+from json_fields import required_flag, required_int
+
+
+@derive(Clone, Eq)
+pub model LockedSource:
+    """The one issued source archive and revision allowed for a Loaf version in this invocation."""
+
+    pub loaf: str
+    pub version: str
+    pub issuer: str
+    pub revision: int
+    pub checksum: str
+
+    pub def key(self) -> str:
+        """The Loaf and version this source is issued for."""
+        return f"{self.loaf}@{self.version}"
+
+
+pub model ClosureLock:
+    """The checked lock and digest of the exact bytes from which it was decoded."""
+
+    pub path: str
+    pub digest: str
+    pub lock: OvenLock
+
+
+pub model SourceIndex:
+    """The immutable issuer index already selected by this publisher's operator."""
+
+    pub issuer: str
+    pub root: Path
+    pub allow_legacy: bool = false
+
+    pub def permits(self, authority: str) -> bool:
+        """Allow the historical alias only for the admitted canonical registry."""
+        return authority == self.issuer or (self.allow_legacy and authority == "loaves.pub")
+
+
+pub model IssuedManifest:
+    """An index-verified adopted source's manifest staged for resolution before source archive acquisition."""
+
+    pub source: LockedSource
+    pub root: Path
+    pub manifest_digest: str
+
+
+pub model StagedSource:
+    """An issued tuple unpacked below private scratch with its selected index manifest."""
+
+    pub source: LockedSource
+    pub root: Path
+    pub manifest_digest: str
+    pub committed_out: Path
+    pub out_manifest_prefix: str
+    pub generated: Dict[str, str]
+
+
+pub def coordinates(parts: list[str]) -> str:
+    """Key arbitrary coordinates without a delimiter collision."""
+    return "".join([f"{len(part.encode("utf-8"))}:{part}" for part in parts])
+
+
+pub def source_entry(entry: LockLoaf) -> bool:
+    """Support the issued Loaves in both current registry and existing registry bake locks."""
+    return entry.origin in ["registry", "toolchain"]
+
+
+pub def lock_inputs(paths: list[str]) -> Result[list[ClosureLock], str]:
+    """Read once through the normal format-1 decoder, including the lock's independent graph check."""
+    mut inputs: list[ClosureLock] = []
+    for path in paths:
+        raw = Path(path).read_bytes().map_err((error) => f"{path}: {error.message()}")?
+        digest = hexlify(sha256.digest(raw))
+        source = from_utf8(raw).map_err((error) => f"{path}: {error.to_string()}")?
+        inputs.append(ClosureLock(path=path, digest="sha256:" + digest, lock=read_lock_text(str(source), path)?))
+    return Ok(inputs)
+
+
+pub def locked_source(entry: LockLoaf) -> Result[LockedSource, str]:
+    """Admit the exact source coordinate without treating a scoped name as issuer authority."""
+    label = f"{entry.name} {entry.version}"
+    parts = entry.name.split("/")
+    if len(parts) != 2 or not safe_component(parts[0]) or not safe_component(parts[1]):
+        return Err(f"{label}: unsafe index Loaf path")
+    if not safe_component(entry.version):
+        return Err(f"{label}: unsafe index version path")
+    if entry.registry == "" or entry.revision < 1 or not archive_digest(entry.checksum):
+        return Err(f"{label}: source replay requires a recorded registry, adopted revision and issued archive checksum")
+    return Ok(
+        LockedSource(
+            loaf=entry.name, version=entry.version, issuer=entry.registry, revision=entry.revision, checksum=entry.checksum,
+        ),
+    )
+
+
+pub def installed_lock_entry(entry: LockLoaf, installed: Option[LockLoaf]) -> bool:
+    """Compare the complete pre-admitted bootstrap lock row without reclassifying other toolchain inputs."""
+    if let Some(selected) = installed:
+        return selected == entry
+    return false
+
+
+pub def locked_sources(
+    locks: list[ClosureLock], index: SourceIndex, installed: Option[LockLoaf] = None,
+) -> Result[Dict[str, LockedSource], str]:
+    """Refuse conflicting source authority across all locks before creating scratch or writing a result."""
+    mut selected: Dict[str, LockedSource] = {}
+    for input in locks:
+        for entry in input.lock.loaves:
+            if entry.origin in ["root", "path"] or installed_lock_entry(entry, installed):
+                continue
+            if not source_entry(entry):
+                return Err(f"{input.path}: compile-closure cannot reproduce {entry.origin} Loaf {entry.name}")
+            source = locked_source(entry)?
+            key = source.key()
+            if key in selected and selected[key] != source:
+                return Err(f"{entry.name} {entry.version}: conflicting lock source authority in {input.path}")
+            if not index.permits(source.issuer) or (source.issuer == "loaves.pub" and entry.origin != "toolchain"):
+                return Err(
+                    f"{entry.name} {entry.version}: lock registry {source.issuer} differs from index issuer {index.issuer}",
+                )
+            selected[key] = source
+    return Ok(selected)
+
+
+pub def stage_sources(
+    selected: Dict[str, LockedSource], sources: Path, index: SourceIndex, scratch: Path,
+    set_mode: (Path, bool) -> Result[None, str],
+) -> Result[Dict[str, StagedSource], str]:
+    """Stage each selected source once. The extractor receives already verified source bytes."""
+    mut staged: Dict[str, StagedSource] = {}
+    keys = sorted([key for key in selected.keys()])
+    for position in range(len(keys)):
+        key = keys[position]
+        staged[key] = stage_source(selected[key], sources, index, scratch.joinpath(str(position)), set_mode)?
+    return Ok(staged)
+
+
+pub def stage_issued_manifests(
+    selected: list[LockedSource], index: SourceIndex, scratch: Path,
+) -> Result[Dict[str, IssuedManifest], str]:
+    """Prepare ordinary manifest activation from the verified index without opening any source archive."""
+    mut staged: Dict[str, IssuedManifest] = {}
+    mut versions: set[str] = set()
+    for position in range(len(selected)):
+        source = selected[position]
+        if source.key() in versions:
+            return Err(f"{source.loaf} {source.version}: the bootstrap binds more than one source revision")
+        versions.add(source.key())
+        manifest = selected_manifest(index, source, fresh=true)?
+        raw = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
+        root = scratch.joinpath(str(position))
+        root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
+        write_manifest(root, raw)?
+        staged[root.0] = IssuedManifest(source=source, root=root, manifest_digest=hexlify(sha256.digest(raw)))
+    return Ok(staged)
+
+
+def stage_source(
+    source: LockedSource, sources: Path, index: SourceIndex, scratch: Path,
+    set_mode: (Path, bool) -> Result[None, str],
+) -> Result[StagedSource, str]:
+    """Use one admitted archive reading and replace authority from the exact selected index revision."""
+    manifest = selected_manifest(index, source)?
+    manifest_bytes = manifest.read_bytes().map_err((error) => f"{manifest.0}: {error.message()}")?
+    manifest_digest = hexlify(sha256.digest(manifest_bytes))
+    original = archive_input(sources, source)?
+    archive = original.read_bytes().map_err((error) => f"{original.0}: {error.message()}")?
+    actual = "sha256:" + hexlify(sha256.digest(archive))
+    if actual != source.checksum:
+        return Err(f"{source.loaf} {source.version}: archive has digest {actual}; the lock records {source.checksum}")
+    scratch.mkdir(false, false).map_err((error) => f"{scratch.0}: {error.message()}")?
+    root = scratch.joinpath("loaf")
+    root.mkdir(false, false).map_err((error) => f"{root.0}: {error.message()}")?
+    extract_source_archive(archive, root, set_mode)?
+    generated_root = root.joinpath(".oven-issued-out")
+    if generated_root.exists() or generated_root.is_symlink():
+        return Err(f"{source.loaf} {source.version}: source archive occupies its reserved issued OUT_DIR")
+    staged_manifest = root.joinpath("loaf.toml")
+    if not staged_manifest.is_file() or staged_manifest.is_symlink():
+        return Err(f"{source.loaf} {source.version}: source archive has no regular root loaf.toml")
+    write_manifest(root, manifest_bytes)?
+    version = input_directory(index.root, source.loaf.split("/") + [source.version])?
+    prefix = fact_output_prefix(version, manifest, source)?
+    committed = scratch.joinpath("committed-out")
+    generated = stage_generated(version.joinpath("out"), committed)?
+    return Ok(
+        StagedSource(
+            source=source, root=root, manifest_digest=manifest_digest, committed_out=committed,
+            out_manifest_prefix=prefix, generated=generated,
+        ),
+    )
+
+
+def write_manifest(root: Path, raw: bytes) -> Result[None, str]:
+    """Write the exact selected manifest bytes under the ordinary project name."""
+    path = root.joinpath("loaf.toml")
+    return path.write_bytes(raw).map_err((error) => f"{path.0}: {error.message()}")
+
+
+def fact_output_prefix(version: Path, manifest: Path, source: LockedSource) -> Result[str, str]:
+    """Join the registry's known current and rN manifests to their version-root out storage."""
+    directory = manifest.parent()
+    if directory.0 == version.0:
+        return Ok("out/")
+    if directory.0 == version.joinpath(f"r{source.revision}").0:
+        return Ok("../out/")
+    return Err(f"{source.loaf} {source.version}: index manifest has no supported generated output location")
+
+
+def archive_input(sources: Path, source: LockedSource) -> Result[Path, str]:
+    """Find the one physical source archive at the path defined by the checked lock's checksum."""
+    directory = input_directory(sources, ["blobs", "sha256"])?
+    archive = directory.joinpath(f"{source.checksum[7:]}.tar")
+    if not archive.is_file() or archive.is_symlink():
+        return Err(f"{source.loaf} {source.version}: no source archive {archive.0}")
+    return Ok(archive)
+
+
+def selected_manifest(index: SourceIndex, source: LockedSource, fresh: bool = false) -> Result[Path, str]:
+    """Select the exact sparse version and adopted revision before reading its confined manifest."""
+    if not index.permits(source.issuer):
+        return Err(f"{source.loaf} {source.version}: source registry differs from selected index issuer")
+    names = source.loaf.split("/")
+    lines = input_file(index.root, ["index"] + names)?
+    mut found: list[JsonValue] = []
+    mut version_rows = 0
+    for row in read(lines)?.split("\n"):
+        if row.strip() == "":
+            continue
+        value = parse_json(row)?
+        if text(value, "vers")? != source.version:
+            continue
+        version_rows += 1
+        adopted = json_result(value.require("adopted"))?
+        revision = required_int(adopted, "revision")?
+        if revision == source.revision:
+            found.append(value)
+    if len(found) != 1:
+        return Err(f"{source.loaf} {source.version}: expected one sparse index row at revision {source.revision}, found {len(found)}")
+    line = found[0]
+    if fresh:
+        yanked = required_flag(line, "yanked")?
+        if yanked:
+            return Err(f"{source.loaf} {source.version}: a new bootstrap lock cannot select a yanked source")
+    checksum = text(line, "cksum")?
+    if checksum != source.checksum:
+        return Err(f"{source.loaf} {source.version}: selected index archive differs from the lock")
+    directory = names + [source.version]
+    if line.get("manifest") is None:
+        # The original bake fixture names one immutable current revision with a conventional manifest.
+        if version_rows != 1 or line.get("name") is not None:
+            return Err(f"{source.loaf} {source.version}: selected revision has no manifest locator")
+        return input_file(index.root, directory + ["loaf.toml"])
+    if text(line, "name")? != source.loaf:
+        return Err(f"{source.loaf} {source.version}: selected index row names a different Loaf")
+    parts = text(line, "manifest")?.split("/")
+    if len(parts) <= len(directory) or parts[:len(directory)] != directory or parts[-1] != "loaf.toml":
+        return Err(f"{source.loaf} {source.version}: manifest locator leaves the selected Loaf version")
+    for part in parts:
+        if not safe_component(part):
+            return Err(f"{source.loaf} {source.version}: invalid manifest locator component")
+    return input_file(index.root, parts)
+
+
+def stage_generated(source: Path, destination: Path) -> Result[Dict[str, str], str]:
+    """Use the selected revision's complete generated tree, never merge archived and index generated bytes."""
+    if source.is_symlink():
+        return Err(f"{source.0}: expected a physical generated source directory")
+    if not source.exists():
+        return Ok({})
+    if not source.is_dir():
+        return Err(f"{source.0}: expected a generated source directory")
+    if destination.exists() or destination.is_symlink():
+        return Err(f"{destination.0}: generated sources conflict with a source archive member")
+    mut pins: Dict[str, str] = {}
+    copy_generated(source, destination, "", pins)?
+    return Ok(pins)
+
+
+def copy_generated(source: Path, destination: Path, prefix: str, mut pins: Dict[str, str]) -> Result[None, str]:
+    """Copy a physical generated tree and record each destination digest against the immutable index bytes."""
+    destination.mkdir(false, false).map_err((error) => f"{destination.0}: {error.message()}")?
+    for child in source.iterdir().map_err((error) => f"{source.0}: {error.message()}")?:
+        name = child.name()
+        target = destination.joinpath(name)
+        relative = prefix + name
+        if child.is_symlink():
+            return Err(f"{child.0}: generated source cannot be a link")
+        if child.is_dir():
+            copy_generated(child, target, relative + "/", pins)?
+        elif child.is_file():
+            if target.exists() or target.is_symlink():
+                return Err(f"{child.0}: generated source conflicts with an existing staged member")
+            digest = file_digest(child)?
+            copy_bytes(child, target)?
+            if file_digest(target)? != digest:
+                return Err(f"{child.0}: generated source changed while staging")
+            pins[relative] = digest
+        else:
+            return Err(f"{child.0}: generated source is not a regular file or directory")
+    return Ok(None)
+
+
+def input_directory(root: Path, parts: list[str]) -> Result[Path, str]:
+    """Refuse links at each relative path from the admitted physical root."""
+    mut current = root
+    if not current.is_dir() or current.is_symlink():
+        return Err(f"{current.0}: expected a physical input directory")
+    for part in parts:
+        current = current.joinpath(part)
+        if not current.is_dir() or current.is_symlink():
+            return Err(f"{current.0}: expected a physical input directory")
+    return Ok(current)
+
+
+def input_file(root: Path, parts: list[str]) -> Result[Path, str]:
+    """Resolve one file reached without following a link from its admitted root."""
+    file = input_directory(root, parts[:len(parts) - 1])?.joinpath(parts[-1])
+    if not file.is_file() or file.is_symlink():
+        return Err(f"{file.0}: expected a regular input file")
+    return Ok(file)
+
+
+def copy_bytes(source: Path, destination: Path) -> Result[None, str]:
+    """Copy one staged file, naming its source when the copy fails."""
+    _ = copy_file(source.0, destination.0).map_err((error) => f"cannot stage {source.0}: {error.to_string()}")?
+    return Ok(None)
+
+
+def safe_component(value: str) -> bool:
+    """Whether a value is one portable path component of letters, digits, `-`, `_`, `.` and `+`."""
+    if names_no_entry(value):
+        return false
+    for character in value:
+        if character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.+":
+            return false
+    return true
+
+
+pub def archive_digest(value: str) -> bool:
+    """Recognize the canonical external spelling of a SHA-256 address."""
+    if not value.startswith("sha256:") or len(value) != 71:
+        return false
+    for character in value[7:]:
+        if character not in "0123456789abcdef":
+            return false
+    return true
+
+
+def text(value: JsonValue, key: str) -> Result[str, str]:
+    """Read a required string field, naming the field in its diagnostic."""
+    return value.require(key).and_then((field) => field.expect_str()).map_err((error) => f"{key}: {error.message()}")

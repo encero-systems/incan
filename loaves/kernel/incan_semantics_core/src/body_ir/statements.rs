@@ -1,6 +1,10 @@
 //! Helper operations, blocks, unsafe acknowledgments, statements and their rendering.
 
-use super::*;
+use super::{
+    ArgumentElement, Callee, CompilerNodeId, Deserialize, ErrorKind, HirSourceSpan, IncanType, LocalId, Operand,
+    Pattern, Place, RaceArm, Rvalue, ScopeId, Serialize, StringMethodId, errors,
+};
+use std::fmt::Write as _;
 
 /// Compiler-owned runtime/helper operation: a source operator whose meaning is a call into the runtime rather than
 /// a machine instruction. Represented here as an explicit Body IR operation rather than inferred later from

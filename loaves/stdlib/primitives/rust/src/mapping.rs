@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use memmap2::Mmap;
 
+use crate::positions::int_length;
+
 /// Immutable bytes retained by a mapped file or an owned in-memory object.
 #[derive(Debug)]
 enum ViewBacking {
@@ -47,7 +49,7 @@ impl MappedFile {
         // documented contract of every caller; the bakery store meets it because its objects are content-named and
         // never rewritten in place.
         let mapping = unsafe { Mmap::map(&file) }.map_err(|error| error.to_string())?;
-        if mapping.len() > i64::MAX as usize {
+        if i64::try_from(mapping.len()).is_err() {
             return Err("mapping length exceeds the supported signed offset range".into());
         }
         Ok(Self {
@@ -57,7 +59,7 @@ impl MappedFile {
 
     /// Anchor owned immutable bytes behind the same bounded-view contract as a file mapping.
     pub fn owned(bytes: Vec<u8>) -> Result<Self, String> {
-        if bytes.len() > i64::MAX as usize {
+        if i64::try_from(bytes.len()).is_err() {
             return Err("owned view length exceeds the supported signed offset range".into());
         }
         Ok(Self {
@@ -72,7 +74,7 @@ impl MappedFile {
 
     /// The mapped byte length, representable by Incan's signed `int`.
     pub fn len(&self) -> i64 {
-        self.as_bytes().len() as i64
+        int_length(self.as_bytes().len())
     }
 
     /// Whether the mapping has no bytes.
@@ -100,7 +102,7 @@ pub struct MappedView {
 impl MappedView {
     /// The view's length, not the size of its backing mapping.
     pub fn len(&self) -> i64 {
-        self.range.len() as i64
+        int_length(self.range.len())
     }
 
     /// Whether this bounded view contains no bytes.
@@ -137,12 +139,12 @@ impl MappedView {
 
     /// Read a signed byte at a view-relative offset.
     pub fn read_i8(&self, offset: i64) -> Option<i8> {
-        Some(self.read_u8(offset)? as i8)
+        Some(self.read_u8(offset)?.cast_signed())
     }
 
     /// Obtain a scalar's fixed-width bytes on the stack, without alignment assumptions or heap allocation.
     fn scalar<const N: usize>(&self, offset: i64) -> Option<[u8; N]> {
-        let range = checked_range(self.range.len(), offset, N as i64)?;
+        let range = checked_range(self.range.len(), offset, i64::try_from(N).ok()?)?;
         self.as_bytes().get(range)?.try_into().ok()
     }
 }
@@ -189,7 +191,7 @@ fn checked_range(total: usize, offset: i64, length: i64) -> Option<Range<usize>>
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Arc, MappedFile};
     use std::io::Write;
 
     /// Build one mapping over an immutable temporary file retained by the test.

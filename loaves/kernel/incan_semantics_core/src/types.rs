@@ -593,9 +593,7 @@ pub enum AbiV0RuntimeRequirement {
     PanicStrategy,
     /// An async task runtime, required by a body containing `await` or `race for` (#1164).
     ///
-    /// Mirrors the surface-level [`crate::RuntimeRequirement::AsyncRuntime`] fact so a consumer reads the
-    /// requirement off the body it applies to, instead of re-deriving it by scanning the program's imports and
-    /// declaration modifiers.
+    /// A consumer reads the requirement off the body it applies to.
     AsyncRuntime,
 }
 
@@ -630,7 +628,10 @@ pub struct AbiV0ReservedFacts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, IncanCallableParam, IncanCallableParamKind,
+        IncanInputAccess, IncanPrimitiveType, IncanType,
+    };
 
     #[test]
     fn semantic_types_render_canonical_incan_spelling() {

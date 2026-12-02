@@ -4,7 +4,10 @@
 //! docstrings, value enums, module docstrings before `const` / `static`, rich newtypes, `rusttype` associated types,
 //! computed properties and partial declarations.
 
-use super::*;
+use super::{
+    Check, Declaration, FormatCase, FormatConfig, FormatError, Program, assert_format_round_trip_lex_parse,
+    format_source, format_source_with_config, program_from_source, run_format_cases,
+};
 
 fn assert_decl_block_docstring_markers(doc: Option<&str>, context: &str) -> Result<(), FormatError> {
     let Some(doc) = doc else {

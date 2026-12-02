@@ -3,8 +3,8 @@
 from std.encoding.base64 import b64decode, b64encode
 from std.encoding.hex import unhexlify
 from std.fs import Path
-from std.json import JsonValue, parse
-from files import read, write
+from std.json import JsonValue
+from files import json_text, parse_json, read, write
 from json_fields import required_items, required_text
 from lock_format import LockDependency, LockLoaf, LockToolchain, OvenLock, graph_identity, read_lock, write_lock
 from registry_advisory import audit_advisories
@@ -15,6 +15,8 @@ from registry_observation import retain_audit, retained_audit
 from registry_trust import Key, KeyKind, Root, pin
 from scratch import scratch_directory
 from trust_policy import PUBLISHER, read_policy
+from error_text import encoding_result, json_result
+from pub::incan_platform.error_text import io_result
 
 const REGISTRY: str = "8822a599af5b58bc7b2e535cfe9ef02ba5389c510ffb4c736f550c20857454cd"
 const ROOT: str = "89c8c566218f4277ad6cb5751e29676bacaab7027f724bbf725a6a17740f2d3d"
@@ -55,7 +57,7 @@ pub def test_incomplete_reordered_and_tampered_signed_logs_are_refused() -> Resu
     """
     root = fixture_root()?
     document = fixture("published")?
-    events = required_items(parse(document).map_err((error) => error.message())?, "events")?
+    events = required_items(parse_json(document)?, "events")?
 
     # 1. Omitting or reordering entries leaves the original signed checkpoint intact.
     refused(verify_audit_document(root, event_list(document, [events[0]])?, None, FIXTURE_NOW), "log length")?
@@ -63,7 +65,7 @@ pub def test_incomplete_reordered_and_tampered_signed_logs_are_refused() -> Resu
 
     # 2. An exact commitment is insufficient when the signing authority is missing.
     encoded = required_text(events[1], "payload")?
-    payload = b64decode(encoded).map_err((error) => error.message())?
+    payload = encoding_result(b64decode(encoded))?
     text = payload.decode("utf-8", "strict").map_err((_) => "the fixture payload is not UTF-8")?
     changed = text.replace("fixture vulnerability", "different vulnerability")
     tampered = document.replace(encoded, b64encode(changed.encode("utf-8")))
@@ -105,9 +107,7 @@ pub def test_an_advancing_signed_fork_and_a_stale_online_head_are_refused() -> R
 
 def fixture(name: str) -> Result[str, str]:
     """Read the exact public signed HTTP document as UTF-8."""
-    return Path("tests/fixtures/registry-audit").joinpath(name + ".json").read_text("utf-8", "strict").map_err(
-        (error) => error.message(),
-    )
+    return io_result(Path("tests/fixtures/registry-audit").joinpath(name + ".json").read_text("utf-8", "strict"))
 
 
 def fixture_root() -> Result[Root, str]:
@@ -117,15 +117,15 @@ def fixture_root() -> Result[Root, str]:
 
 def root_for(identity: str, material: str) -> Result[Root, str]:
     """Pin a fixture's digest and raw Ed25519 key independently of response bytes."""
-    raw = unhexlify(material).map_err((error) => error.message())?
+    raw = encoding_result(unhexlify(material))?
     return pin(identity, Key(kind=KeyKind.Ed25519, material=raw))
 
 
 def event_list(text: str, values: list[JsonValue]) -> Result[str, str]:
     """Change the returned event list without changing its signed checkpoint."""
-    mut fields = parse(text).map_err((error) => error.message())?.expect_object().map_err((error) => error.message())?
+    mut fields = json_result(parse_json(text)?.expect_object())?
     fields["events"] = JsonValue.array(values)
-    return JsonValue.object(fields).to_json().map_err((error) => error.message())
+    return json_text(JsonValue.object(fields))
 
 
 def refused(result: Result[VerifiedAudit, str], expected: str) -> Result[None, str]:
@@ -146,7 +146,7 @@ pub def test_root_configuration_uses_the_operator_boundary_and_pinned_digest() -
     user = directory.joinpath("user.toml")
     organization = directory.joinpath("organization.toml")
     project = directory.joinpath("receiver")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     config = read(Path("tests/fixtures/registry-audit/config.toml"))?
 
     # 1. The organization decides freshness and the user can supply a second transport for the same pin.
@@ -272,7 +272,7 @@ def producer_root(directory: Path) -> Result[Root, str]:
     registration = read(Path("tests/fixtures/registry-audit/loaves-pub/registration.toml"))?
     user = directory.joinpath("user.toml")
     project = directory.joinpath("receiver")
-    project.mkdir(true, true).map_err((error) => error.message())?
+    io_result(project.mkdir(true, true))?
     # The signed responses arrive as local bytes. The operator parser still requires an HTTPS endpoint.
     write(user, registration + f"\nendpoints = [\"{BASE}\"]\n")?
     registries = read_registries(user, None, project)?
@@ -315,10 +315,10 @@ pub def test_package_audit_output_names_all_uncovered_origin_providers() -> Resu
     """Name the unsupported template, mix and asset origins even when a package audit has no findings."""
     report = LockedRegistryAudit(coverage=[], advisories=[])
     text = audit_text(report)
-    document = parse(audit_json(report)?).map_err((error) => error.message())?
+    document = parse_json(audit_json(report)?)?
     for origin in ["template", "mix", "asset"]:
         assert f"{origin} origins: not covered" in text
-    coverage = document.require("origin_coverage").map_err((error) => error.message())?
+    coverage = json_result(document.require("origin_coverage"))?
     for origin in ["template", "mix", "asset"]:
         assert required_text(coverage, origin)? == "not covered"
     return Ok(None)

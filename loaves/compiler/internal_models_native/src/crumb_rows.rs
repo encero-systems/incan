@@ -1,5 +1,6 @@
 //! Bounded public-Crumb row setup shared by the compiler's record models.
 use crate::encoded_descriptions::encoded_descriptions;
+use crate::record_lengths::record_length;
 use internal_models_bindings::{
     AbsentPolicy, Budget, Description, DescriptionMode, KindRegistry, MappedView, Metadata, MetadataEntry, RowRecord,
     RowSet, Value, ValueField, binary_message, complete_view, create_budget, crumb_message, empty_registry,
@@ -118,7 +119,7 @@ pub fn encode_rows_within(
     let descriptions = encoded_descriptions(std::slice::from_ref(description))?;
     let encoded =
         write_encoded_rows(&descriptions, &records, &registry, false, budget).map_err(|error| crumb_message(&error))?;
-    if encoded.len() as i64 > maximum {
+    if record_length(encoded.len()) > maximum {
         return Err(format!(
             "encoded Crumb rows need {} bytes, limit {maximum}",
             encoded.len()
@@ -160,7 +161,7 @@ pub fn admit_rows(
     maximum: i64,
     budget: &mut Budget,
 ) -> Result<RowSet, String> {
-    if encoded.len() as i64 > maximum {
+    if record_length(encoded.len()) > maximum {
         return Err("encoded Crumb rows exceed their byte boundary".into());
     }
     #[cfg(test)]

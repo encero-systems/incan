@@ -15,7 +15,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import bakery, claim
 from files import read_json
-from json_fields import field, required_items, required_text, strings
+from json_fields import array_value, field, required_items, required_text, string_value, strings
 from intake import ManifestReader, resolved_lock_text
 from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
@@ -34,6 +34,7 @@ from unit_freshness import record
 from unit_publication import import_payload
 from registry_units import sole_library as registry_artifact
 from frozen_inputs import REGISTRY_COMPLETION
+from error_text import json_result
 
 # The schema of the registry closure a toolchain ships.
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -143,6 +144,7 @@ def selected_project_lock(path: Path, reader: ManifestReader) -> Result[Option[O
             match resolved_lock_text(reader, lock_path(root).0):
                 Some(text) => return Ok(Some(read_lock_text(text, path.0)?))
                 None => pass
+        # A root that does not resolve was never reconciled in memory; its lock file, if any, is read below.
         Err(_) => pass
     if not path.is_file():
         return Ok(None)
@@ -208,9 +210,9 @@ def registry_record(units: list[RegistryUnit], path: Path) -> Result[list[Tuple[
 
 def entries_directory(document: JsonValue, path: Path) -> Result[str, str]:
     """The directory of the store's entries, three levels above the artifact of the first extern of a closure."""
-    externs = document.require("externs").map_err((error) => error.message())?
+    externs = json_result(document.require("externs"))?
     for name in externs.keys():
-        extern = externs.require(name).map_err((error) => error.message())?
+        extern = json_result(externs.require(name))?
         artifact = required_text(extern, "path")?
         # An extern's path is absolute, or relative to the closure document (a packed toolchain's registry).
         return Ok(Path(located(path.parent(), artifact)).parent().parent().parent().0)
@@ -251,7 +253,7 @@ def registry_artifact_path(item: JsonValue, closure_directory: Path) -> Result[s
         Some(value) =>
             if value.is_null():
                 return Ok("")
-            return Ok(located(closure_directory, value.expect_str().map_err((error) => error.message())?))
+            return Ok(located(closure_directory, string_value(value)?))
 
 
 def registry_source_path(item: JsonValue, closure_directory: Path) -> Result[str, str]:
@@ -266,7 +268,7 @@ def registry_text(item: JsonValue, key: str) -> Result[str, str]:
     """Allow a missing legacy field, while refusing a present field of the wrong type."""
     match item.get(key):
         None => return Ok("")
-        Some(value) => return value.expect_str().map_err((error) => error.message())
+        Some(value) => return string_value(value)
 
 
 def registry_dependencies(item: JsonValue) -> Result[list[str], str]:
@@ -274,7 +276,7 @@ def registry_dependencies(item: JsonValue) -> Result[list[str], str]:
     match item.get("dependencies"):
         None => return Ok([])
         Some(value) =>
-            records = value.expect_array().map_err((error) => error.message())?
+            records = array_value(value)?
             return Ok([required_text(record, "entry")? for record in records])
 
 

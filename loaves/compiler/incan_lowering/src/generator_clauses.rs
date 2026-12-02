@@ -132,7 +132,7 @@ pub fn whole_local(place: &SourcePlace) -> i64 {
         return -1;
     }
     match place.local_id() {
-        Some(local) => local.index() as i64,
+        Some(local) => i64::from(local.0),
         None => -1,
     }
 }

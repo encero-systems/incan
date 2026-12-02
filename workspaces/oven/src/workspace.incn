@@ -18,10 +18,12 @@ from cli_help import render
 from files import read
 from intake import read_project, source_root_of
 from lock_format import LOCK_NAME, read_lock
+from manifest_tables import validate_workspace
 from workspace_shared import member_tables, shared_tables, unused_shared
 from rust::std::env import current_exe
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Command
+from error_text import intake_result, json_result, toml_result
 
 pub const INSPECT_USAGE: str = "oven workspace inspect [--format text|json] [--workspace] [--member NAME_OR_PATH]... [--exclude NAME_OR_PATH]..."
 # 0.5.1's workspace capability report: capabilities still apply per member.
@@ -170,7 +172,9 @@ pub model Workspace:
         """The versioned JSON form of `oven workspace inspect`."""
         mut declared: list[JsonValue] = []
         for member in self.members:
-            # Each member's effective dependencies and workspace environment fragments, in 0.5.1's shape.
+            # Each member's effective dependencies and workspace environment fragments, in 0.5.1's shape, read from a
+            # manifest intake admits, as every project command admits it.
+            read_project(member.root).map_err((refusal) => f"workspace member {member.name}: {refusal.message()}")?
             mut entry = member_tables(self.root, member.root)?
             entry["name"] = JsonValue.string(member.name)
             entry["path"] = JsonValue.string(member.relative)
@@ -204,7 +208,7 @@ pub model Workspace:
         shared = shared_tables(self.root, self.manifest)?
         for key in sorted([key for key in shared.keys()]):
             fields[key] = shared[key]
-        return JsonValue.object(fields).to_pretty_json().map_err((error) => error.message())
+        return json_result(JsonValue.object(fields).to_pretty_json())
 
 
 pub def selected(selection: Selection) -> bool:
@@ -258,12 +262,17 @@ pub def find_workspace(start: Path) -> Result[Workspace, str]:
 
 
 def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Workspace, str]:
-    """A workspace root's members: the root project when it has one, then each declared member directory."""
-    listed = strings(document, "workspace.members", manifest)
+    """
+    A workspace root's members: the root project when it has one, then each declared member directory. The
+    `[workspace]` table is validated as intake validates it.
+    """
+    root_table = document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
+    validate_workspace(root_table, manifest.0).map_err((refusal) => f"invalid workspace: {refusal.message()}")?
+    listed = strings(document, "workspace.members", manifest)?
     mut members: list[Member] = []
-    if let Some(name) = document.get_optional[str]("project.name").map_err((error) => error.message())?:
+    if let Some(name) = toml_result(document.get_optional[str]("project.name"))?:
         members.append(Member(name=name, relative=".", root=root, is_root_member=true))
-    excluded = [normalized(item) for item in strings(document, "workspace.exclude", manifest)]
+    excluded = [normalized(item) for item in strings(document, "workspace.exclude", manifest)?]
     mut directories: list[str] = []
     mut unmatched: list[str] = []
     for item in listed:
@@ -286,13 +295,13 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
             .parse(read(member_manifest)?)
             .map_err((error) => f"{member_manifest.0}: {error.message()}")?
         mut name = ""
-        match member_document.get_optional[str]("project.name").map_err((error) => error.message())?:
+        match toml_result(member_document.get_optional[str]("project.name"))?:
             Some(declared) => name = declared
             None => return Err(f"{member_manifest.0}: a workspace member needs [project] name")
         members.append(Member(name=name, relative=relative, root=root.joinpath(relative)))
     if len(members) == 0:
         return Err(f"{manifest.0}: a virtual workspace must declare at least one member")
-    defaults = [normalized(item) for item in strings(document, "workspace.default-members", manifest)]
+    defaults = [normalized(item) for item in strings(document, "workspace.default-members", manifest)?]
     return Ok(
         Workspace(
             root=root,
@@ -305,12 +314,11 @@ def read_workspace(root: Path, manifest: Path, document: TomlValue) -> Result[Wo
     )
 
 
-def strings(document: TomlValue, key: str, manifest: Path) -> list[str]:
-    """A list of strings at `key`, empty when absent or malformed (intake reports a malformed one)."""
-    match document.get_optional[list[str]](key):
-        Ok(Some(values)) => return values
-        Ok(None) => return []
-        Err(_) => return []
+def strings(document: TomlValue, key: str, manifest: Path) -> Result[list[str], str]:
+    """A list of strings at `key`, empty when absent; one that is not a list of strings is refused by its key."""
+    match document.get_optional[list[str]](key).map_err((error) => f"{manifest.0}: `{key}`: {error.message()}")?:
+        Some(values) => return Ok(values)
+        None => return Ok([])
 
 
 def has_glob(pattern: str) -> bool:
@@ -409,7 +417,7 @@ def root_origin() -> Result[Option[ScopeOrigin], str]:
     match toml.parse(read(manifest)?):
         Err(_) => return Ok(None)
         Ok(document) =>
-            if "workspace" not in document.as_table().map_err((error) => error.message())?:
+            if "workspace" not in toml_result(document.as_table())?:
                 return Ok(None)
             origin, _members = read_workspace(working, manifest, document)?.implicit_scope()?
             return Ok(Some(origin))
@@ -530,7 +538,7 @@ def member_operand(command: str, member: Member) -> Result[str, str]:
     """The PATH a command takes for a member: its program or checked entry source, else its directory."""
     if command not in ["run", "check"]:
         return Ok(member.root.0)
-    project = read_project(member.root).map_err((error) => error.message())?
+    project = intake_result(read_project(member.root))?
     source_root = Path(source_root_of(project))
     program = source_root.joinpath("main.incn")
     if program.is_file():

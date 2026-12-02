@@ -1,7 +1,10 @@
 //! Type syntax: module-qualified trait bounds, decimal type arguments, constrained primitives, type aliases, RFC 035
 //! `Callable[...]` desugaring and RFC 029 union pipe normalization.
 
-use super::*;
+use super::{
+    Declaration, ParseCase, RefusalCase, Type, TypeConstraintKey, Visibility, parse_str, require_function_decl,
+    require_newtype_decl, run_parse_cases, run_refusal_cases, test_failure,
+};
 
 // ---- Type alias tests ----
 
@@ -47,7 +50,7 @@ def encode[T with json.Serialize](value: T) -> str:
 "#,
         check: |_source, program| {
             let Declaration::Function(func) = &program.declarations[0].node else {
-                panic!("Expected function declaration");
+                return Err(test_failure("Expected function declaration"));
             };
             assert_eq!(func.type_params.len(), 1);
             assert_eq!(func.type_params[0].bounds.len(), 1);
@@ -62,13 +65,13 @@ const PRICE: decimal[10, 2] = 19.99d
 "#,
         check: |_source, program| {
             let Declaration::Const(c) = &program.declarations[0].node else {
-                panic!("Expected const");
+                return Err(test_failure("Expected const"));
             };
             let Some(ty) = &c.ty else {
-                panic!("Expected const type annotation");
+                return Err(test_failure("Expected const type annotation"));
             };
             let Type::Generic(name, args) = &ty.node else {
-                panic!("Expected generic decimal type");
+                return Err(test_failure("Expected generic decimal type"));
             };
             assert_eq!(name, "decimal");
             assert_eq!(args.len(), 2);
@@ -83,10 +86,10 @@ const PRICE: decimal[10, 2] = 19.99d
         check: |_source, program| {
             let newtype = require_newtype_decl(&program.declarations[0])?;
             let Type::ConstrainedPrimitive(name, constraints) = &newtype.underlying.node else {
-                panic!(
+                return Err(test_failure(format!(
                     "Expected constrained primitive type, got: {:?}",
                     newtype.underlying.node
-                );
+                )));
             };
             assert_eq!(name, "int");
             assert_eq!(constraints.len(), 1);
@@ -102,10 +105,10 @@ const PRICE: decimal[10, 2] = 19.99d
         check: |_source, program| {
             let newtype = require_newtype_decl(&program.declarations[0])?;
             let Type::ConstrainedPrimitive(name, constraints) = &newtype.underlying.node else {
-                panic!(
+                return Err(test_failure(format!(
                     "Expected constrained primitive type, got: {:?}",
                     newtype.underlying.node
-                );
+                )));
             };
             assert_eq!(name, "int");
             assert_eq!(constraints.len(), 2);
@@ -123,10 +126,10 @@ const PRICE: decimal[10, 2] = 19.99d
         check: |_source, program| {
             let newtype = require_newtype_decl(&program.declarations[0])?;
             let Type::ConstrainedPrimitive(name, constraints) = &newtype.underlying.node else {
-                panic!(
+                return Err(test_failure(format!(
                     "Expected constrained primitive type, got: {:?}",
                     newtype.underlying.node
-                );
+                )));
             };
             assert_eq!(name, "float");
             assert_eq!(constraints.len(), 2);
@@ -154,7 +157,10 @@ const PRICE: decimal[10, 2] = 19.99d
         check: |_source, prog| {
             assert_eq!(prog.declarations.len(), 1);
             let Declaration::TypeAlias(alias) = &prog.declarations[0].node else {
-                panic!("Expected TypeAlias, got: {:?}", prog.declarations[0].node);
+                return Err(test_failure(format!(
+                    "Expected TypeAlias, got: {:?}",
+                    prog.declarations[0].node
+                )));
             };
             assert_eq!(alias.name, "Query");
             assert!(matches!(alias.visibility, Visibility::Public));
@@ -172,7 +178,7 @@ def apply(f: Callable[int, int], x: int) -> int:
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(function) => function,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let first_param = &function.params[0].node;
             match &first_param.ty.node {
@@ -185,7 +191,11 @@ def apply(f: Callable[int, int], x: int) -> int:
                     assert!(matches!(params[0].node, Type::Simple(ref name) if name == "int"));
                     assert!(matches!(ret.node, Type::Simple(ref name) if name == "int"));
                 }
-                other => panic!("Expected desugared function type, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected desugared function type, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -199,7 +209,7 @@ def invoke(f: Callable[(), int]) -> int:
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(function) => function,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let first_param = &function.params[0].node;
             match &first_param.ty.node {
@@ -210,7 +220,11 @@ def invoke(f: Callable[(), int]) -> int:
                     );
                     assert!(matches!(ret.node, Type::Simple(ref name) if name == "int"));
                 }
-                other => panic!("Expected desugared function type, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected desugared function type, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -224,7 +238,7 @@ def check(f: Callable[(int, str), bool]) -> None:
         check: |_source, program| {
             let function = match &program.declarations[0].node {
                 Declaration::Function(function) => function,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let first_param = &function.params[0].node;
             match &first_param.ty.node {
@@ -238,7 +252,11 @@ def check(f: Callable[(int, str), bool]) -> None:
                     assert!(matches!(params[1].node, Type::Simple(ref name) if name == "str"));
                     assert!(matches!(ret.node, Type::Simple(ref name) if name == "bool"));
                 }
-                other => panic!("Expected desugared function type, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected desugared function type, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -255,7 +273,7 @@ def decorate(f: (&Box, &mut Box) -> int) -> (&Box) -> int:
         check: |_source, program| {
             let function = match &program.declarations[1].node {
                 Declaration::Function(function) => function,
-                _ => panic!("Expected function declaration"),
+                _ => return Err(test_failure("Expected function declaration")),
             };
             let first_param = &function.params[0].node;
             match &first_param.ty.node {
@@ -263,7 +281,7 @@ def decorate(f: (&Box, &mut Box) -> int) -> (&Box) -> int:
                     assert!(matches!(params[0].node, Type::Ref(_)));
                     assert!(matches!(params[1].node, Type::RefMut(_)));
                 }
-                other => panic!("Expected function type, got: {other:?}"),
+                other => return Err(test_failure(format!("Expected function type, got: {other:?}"))),
             }
             Ok(())
         },
@@ -310,7 +328,11 @@ def parse_value(raw: str) -> int | str:
                     assert!(matches!(args[0].node, Type::Simple(ref name) if name == "int"));
                     assert!(matches!(args[1].node, Type::Simple(ref name) if name == "str"));
                 }
-                other => panic!("Expected canonical Union generic, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected canonical Union generic, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -334,10 +356,14 @@ def load_values() -> List[int | str]:
                             assert!(matches!(members[0].node, Type::Simple(ref name) if name == "int"));
                             assert!(matches!(members[1].node, Type::Simple(ref name) if name == "str"));
                         }
-                        other => panic!("Expected nested canonical Union generic, got: {other:?}"),
+                        other => {
+                            return Err(test_failure(format!(
+                                "Expected nested canonical Union generic, got: {other:?}"
+                            )));
+                        }
                     }
                 }
-                other => panic!("Expected List generic, got: {other:?}"),
+                other => return Err(test_failure(format!("Expected List generic, got: {other:?}"))),
             }
             Ok(())
         },
@@ -357,7 +383,11 @@ def maybe_name() -> str | None:
                     assert!(matches!(args[0].node, Type::Simple(ref name) if name == "str"));
                     assert!(matches!(args[1].node, Type::Simple(ref name) if name == "None"));
                 }
-                other => panic!("Expected canonical Union generic containing None, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected canonical Union generic containing None, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },
@@ -376,13 +406,17 @@ def parse_value() -> int | Union[str, int] | None | str:
                     let names: Vec<_> = args
                         .iter()
                         .map(|arg| match &arg.node {
-                            Type::Simple(name) => name.as_str(),
-                            other => panic!("Expected simple union member, got: {other:?}"),
+                            Type::Simple(name) => Ok(name.as_str()),
+                            other => Err(test_failure(format!("Expected simple union member, got: {other:?}"))),
                         })
-                        .collect();
+                        .collect::<Result<_, _>>()?;
                     assert_eq!(names, vec!["int", "str", "int", "None", "str"]);
                 }
-                other => panic!("Expected flattened canonical Union generic, got: {other:?}"),
+                other => {
+                    return Err(test_failure(format!(
+                        "Expected flattened canonical Union generic, got: {other:?}"
+                    )));
+                }
             }
             Ok(())
         },

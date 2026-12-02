@@ -10,11 +10,28 @@ from pub::internal_models.graph_crumb_fields import (
 )
 from pub::internal_models import ProducerRank, stage_name
 from pub::internal_models.records import RecordKey, RecordRequest
+from error_text import crumb_result
 
 const EVALUATION: bytes = b"evalua\x00"
 const INCOMING: bytes = b"edginc\x00"
 const OUTGOING: bytes = b"edgout\x00"
 const POINTER: bytes = b"outptr\x00"
+# Where each field of a decoded evaluation row sits that a reader selects: Crumb orders a record's fields by identity.
+const EVALUATION_DIGEST_FIELD: int = 2
+const EVALUATION_NAMESPACE_FIELD: int = 3
+const EVALUATION_OUTPUT_FIELD: int = 4
+const EVALUATION_PROFILE_FIELD: int = 5
+const EVALUATION_RECEIPT_FIELD: int = 6
+# Where each field of a decoded incoming edge sits.
+const INCOMING_PROFILE_FIELD: int = 0
+const INCOMING_READER_FIELD: int = 1
+const INCOMING_TARGET_FIELD: int = 2
+# Where each field of a decoded outgoing edge sits.
+const OUTGOING_EVIDENCE_FIELD: int = 0
+const OUTGOING_KIND_FIELD: int = 1
+const OUTGOING_PROFILE_FIELD: int = 2
+const OUTGOING_READER_FIELD: int = 3
+const OUTGOING_REQUEST_FIELD: int = 4
 
 
 pub model Evaluation:
@@ -73,11 +90,16 @@ pub def encode_evaluation(profile: str, output: str, claim: str, value_digest: s
 pub def read_evaluation(encoded: bytes) -> Result[Evaluation, str]:
     """Admit the complete evaluation record before dereferencing its two content roots."""
     fields = decode_graph_row(encoded, EVALUATION, evaluation_description(), 8)?
-    namespace = number(fields[3].value)?
+    namespace = number(fields[EVALUATION_NAMESPACE_FIELD].value)?
     if namespace < 0:
         return Err("compiler evaluation has a negative namespace rank")
-    return Ok(Evaluation(namespace=namespace, output=text(fields[4].value)?, profile=text(fields[5].value)?,
-        receipt_root=digest_text(fields[6].value)?, value_digest=digest_text(fields[2].value)?))
+    return Ok(Evaluation(
+        namespace=namespace,
+        output=text(fields[EVALUATION_OUTPUT_FIELD].value)?,
+        profile=text(fields[EVALUATION_PROFILE_FIELD].value)?,
+        receipt_root=digest_text(fields[EVALUATION_RECEIPT_FIELD].value)?,
+        value_digest=digest_text(fields[EVALUATION_DIGEST_FIELD].value)?,
+    ))
 
 
 pub def evaluation_value_digest(encoded: bytes) -> Result[str, str]:
@@ -117,7 +139,11 @@ pub def encode_incoming(edge: IncomingEdge) -> Result[bytes, str]:
 pub def read_incoming(encoded: bytes) -> Result[IncomingEdge, str]:
     """Verify a reverse-index entry before selecting its reader."""
     fields = decode_graph_row(encoded, INCOMING, incoming_description(), 3)?
-    return Ok(IncomingEdge(profile=text(fields[0].value)?, reader=text(fields[1].value)?, target=text(fields[2].value)?))
+    return Ok(IncomingEdge(
+        profile=text(fields[INCOMING_PROFILE_FIELD].value)?,
+        reader=text(fields[INCOMING_READER_FIELD].value)?,
+        target=text(fields[INCOMING_TARGET_FIELD].value)?,
+    ))
 
 
 def outgoing_description() -> Description:
@@ -145,8 +171,13 @@ pub def encode_outgoing(edge: OutgoingEdge) -> Result[bytes, str]:
 pub def read_outgoing(encoded: bytes) -> Result[OutgoingEdge, str]:
     """Read a persisted outgoing edge to retire its reverse entry."""
     fields = decode_graph_row(encoded, OUTGOING, outgoing_description(), 5)?
-    return Ok(OutgoingEdge(evidence=text(fields[0].value)?, kind=text(fields[1].value)?, profile=text(fields[2].value)?,
-        reader=text(fields[3].value)?, request=read_request(fields[4].value.clone())?))
+    return Ok(OutgoingEdge(
+        evidence=text(fields[OUTGOING_EVIDENCE_FIELD].value)?,
+        kind=text(fields[OUTGOING_KIND_FIELD].value)?,
+        profile=text(fields[OUTGOING_PROFILE_FIELD].value)?,
+        reader=text(fields[OUTGOING_READER_FIELD].value)?,
+        request=read_request(fields[OUTGOING_REQUEST_FIELD].value.clone())?,
+    ))
 
 
 pub def read_identity(reader_slot: str, edge: OutgoingEdge) -> Result[str, str]:
@@ -157,7 +188,7 @@ pub def read_identity(reader_slot: str, edge: OutgoingEdge) -> Result[str, str]:
     stable_request = RecordRequest(key=stable_key, selection=edge.request.selection, byte_limit=edge.request.byte_limit)
     value = Value.Tuple([Value.Text(reader_slot), Value.Text(edge.profile), request_value(stable_request)])
     mut budget = operation_budget(0)?
-    logical = value_hash(value, Projection.Canonical, budget).map_err((error) => error.message())?
+    logical = crumb_result(value_hash(value, Projection.Canonical, budget))?
     return Ok(hexlify(logical.digest))
 
 

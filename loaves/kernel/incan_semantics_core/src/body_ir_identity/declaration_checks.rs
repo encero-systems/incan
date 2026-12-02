@@ -1,7 +1,12 @@
 //! Well-formedness of static, decorated, native enum and trait implementation declarations, and canonical call
 //! identities.
 
-use super::*;
+use super::{
+    BTreeSet, Body, BodyIrModule, CanonicalSymbolId, CompilerNodeId, CompilerNodeKind, IncanType, LocalOrigin,
+    SemanticSourceTargetKind, StaticInitializer, SymbolNamespace, canonical_module_identity, declares_member,
+    decorated_parameter_matches, is_closed_type, is_getter_frame, is_owner_bound_type, nominal_receiver_type,
+    static_initializer_matches_parts,
+};
 
 impl BodyIrModule {
     /// Prove a static belongs to this module and its initializer matches its exact retained carrier. A computed

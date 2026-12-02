@@ -1,6 +1,14 @@
 //! Manifest export lookup, symbol kinds for manifest and API targets, and public import symbols.
 
-use super::*;
+use super::{
+    AliasExport, ApiDeclaration, Arc, CanonicalSymbolId, CheckedApiMetadataPackage, HashMap, HashSet, LibraryManifest,
+    ManifestExportRef, NominalTypeOriginExport, RustImportBindingKind, RustItemInfo, SemanticSourceTargetKind, Span,
+    StaticInfo, Symbol, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, VariableInfo, VariantInfo,
+    canonical_public_library_type_name, class_export_from_api, enum_export_from_api, export_public_name,
+    function_export_from_api, function_export_from_api_projected, model_export_from_api, newtype_export_from_api,
+    partial_export_from_api, partial_export_with_target_defaults, resolved_type_from_manifest_type_ref,
+    trait_export_from_api,
+};
 use incan_lang::interop::RustItemMetadata;
 
 impl TypeChecker {

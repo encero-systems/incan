@@ -8,6 +8,7 @@ from std.hash import sha256
 from std.encoding.hex import hexlify
 from std.json import JsonValue
 from json_fields import required_text
+from pub::incan_platform.error_text import io_result
 
 
 pub model Surface:
@@ -31,9 +32,9 @@ pub model BodyDemand:
 pub def indexed_surface(row: JsonValue, directory: Path) -> Result[Surface, str]:
     """Bind the inspected surface to the prepared unit, verify its digest and independently parse its header."""
     path = Path(required_text(row, "path")?)
-    if path.parent().resolve().map_err((error) => error.message())?.0 != directory.resolve().map_err((error) => error.message())?.0:
+    if io_result(path.parent().resolve())?.0 != io_result(directory.resolve())?.0:
         return Err(f"body artifact outside its prepared Loaf directory: {path.0}")
-    mapped = path.map_read().map_err((error) => error.message())?
+    mapped = io_result(path.map_read())?
     view = match mapped.view(0, mapped.len()):
         Some(value) => value
         None => return Err(f"body mapping has no range: {path.0}")
@@ -64,10 +65,10 @@ pub def indexed_surface(row: JsonValue, directory: Path) -> Result[Surface, str]
         return Err(f"sidecar differs from the legacy package: {path.0}")
     encoded = match header.slice(version + 8, length):
         Some(part) => part.to_bytes()
-        None => return Err("invalid executable index range")
+        None => return Err(f"invalid executable index range: {path.0}")
     payload = match view.slice(prefix, view.len() - prefix):
         Some(part) => part
-        None => return Err("invalid executable payload offset")
+        None => return Err(f"invalid executable payload offset: {path.0}")
     size: u64 = payload.len().wrapping_resize()
     index = SurfaceIndex.decode(encoded, size).map_err((error) => str(error))?
     if index.library != required_text(row, "loaf")?:

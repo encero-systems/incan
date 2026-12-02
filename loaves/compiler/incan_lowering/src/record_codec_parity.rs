@@ -38,7 +38,7 @@ fn product_event() -> native::LoweringEvent {
 
 /// Check a lowering event, with and without an entry role and demand, against every field it was encoded with.
 #[test]
-fn lowering_events_read_back_unchanged() {
+fn lowering_events_read_back_unchanged() -> Result<(), String> {
     for event in [
         product_event(),
         native::LoweringEvent {
@@ -47,8 +47,8 @@ fn lowering_events_read_back_unchanged() {
             ..product_event()
         },
     ] {
-        let encoded = native::encode_lowering_event(&event).expect("event");
-        let read = native::decode_lowering_event(&encoded).expect("the event reads back");
+        let encoded = native::encode_lowering_event(&event).map_err(|error| format!("event: {error}"))?;
+        let read = native::decode_lowering_event(&encoded).map_err(|error| format!("the event reads back: {error}"))?;
         assert_eq!(
             (
                 read.identity,
@@ -90,25 +90,30 @@ fn lowering_events_read_back_unchanged() {
         let positions: Vec<(i64, i64)> = read.positions.iter().map(|at| (at.line, at.column)).collect();
         let expected: Vec<(i64, i64)> = event.positions.iter().map(|at| (at.line, at.column)).collect();
         assert_eq!(positions, expected);
-        assert_eq!(native::decode_lowering_event(&encoded).expect("round trip"), event);
+        assert_eq!(
+            native::decode_lowering_event(&encoded).map_err(|error| format!("round trip: {error}"))?,
+            event
+        );
     }
+    Ok(())
 }
 
 /// Check a native interface and a list of admitted definitions against the records they were encoded from.
 #[test]
-fn interfaces_and_definitions_read_back_unchanged() {
+fn interfaces_and_definitions_read_back_unchanged() -> Result<(), String> {
     let interface = native::NativeInterface {
         entry: "main".into(),
         plan: vec![9, 8, 7],
     };
-    let encoded = native::encode_native_interface(&interface).expect("interface");
-    let read = native::decode_native_interface(&encoded).expect("the interface reads back");
+    let encoded = native::encode_native_interface(&interface).map_err(|error| format!("interface: {error}"))?;
+    let read =
+        native::decode_native_interface(&encoded).map_err(|error| format!("the interface reads back: {error}"))?;
     assert_eq!(
         (read.entry, read.plan),
         (interface.entry.clone(), interface.plan.clone())
     );
     assert_eq!(
-        native::decode_native_interface(&encoded).expect("round trip"),
+        native::decode_native_interface(&encoded).map_err(|error| format!("round trip: {error}"))?,
         interface
     );
     let definitions: Vec<native::AdmittedDefinition> = ["a", "b"]
@@ -120,8 +125,9 @@ fn interfaces_and_definitions_read_back_unchanged() {
             digest: format!("sha256:{}", "cd".repeat(32)),
         })
         .collect();
-    let encoded = native::encode_admitted_definitions(&definitions).expect("definitions");
-    let read = native::decode_admitted_definitions(&encoded).expect("the definitions read back");
+    let encoded = native::encode_admitted_definitions(&definitions).map_err(|error| format!("definitions: {error}"))?;
+    let read =
+        native::decode_admitted_definitions(&encoded).map_err(|error| format!("the definitions read back: {error}"))?;
     let read: Vec<(String, String, String, String)> = read
         .into_iter()
         .map(|value| (value.function, value.identity, value.key, value.digest))
@@ -138,30 +144,35 @@ fn interfaces_and_definitions_read_back_unchanged() {
         })
         .collect();
     assert_eq!(read, expected);
+    Ok(())
 }
 
 /// Check refusal variants, notes and pages against their original typed records.
 #[test]
-fn refusals_notes_and_pages_read_back_unchanged() {
+fn refusals_notes_and_pages_read_back_unchanged() -> Result<(), String> {
     let refusal = native::LoweringRefusal {
         identity: "pub::demo::main".into(),
         function: "main".into(),
         refusal: "checker supplied no complete scalar body witness".into(),
     };
-    let encoded = native::encode_lowering_refusal(&refusal).expect("refusal");
+    let encoded = native::encode_lowering_refusal(&refusal).map_err(|error| format!("refusal: {error}"))?;
     assert_eq!(
-        native::lowering_refusal_evidence(&encoded).expect("legacy evidence"),
+        native::lowering_refusal_evidence(&encoded).map_err(|error| format!("legacy evidence: {error}"))?,
         (refusal.clone(), None)
     );
-    assert_eq!(native::decode_lowering_refusal(&encoded).expect("round trip"), refusal);
-    let key = "a".repeat(64);
-    let evaluated = native::encode_evaluated_lowering_refusal(&refusal, &key).expect("evaluated refusal");
     assert_eq!(
-        native::lowering_refusal_evidence(&evaluated).expect("evaluated evidence"),
+        native::decode_lowering_refusal(&encoded).map_err(|error| format!("round trip: {error}"))?,
+        refusal
+    );
+    let key = "a".repeat(64);
+    let evaluated = native::encode_evaluated_lowering_refusal(&refusal, &key)
+        .map_err(|error| format!("evaluated refusal: {error}"))?;
+    assert_eq!(
+        native::lowering_refusal_evidence(&evaluated).map_err(|error| format!("evaluated evidence: {error}"))?,
         (refusal.clone(), Some(key))
     );
     assert_eq!(
-        native::decode_lowering_refusal(&evaluated).expect("interface refusal"),
+        native::decode_lowering_refusal(&evaluated).map_err(|error| format!("interface refusal: {error}"))?,
         refusal
     );
     assert!(native::encode_evaluated_lowering_refusal(&refusal, "unkeyed").is_err());
@@ -180,8 +191,11 @@ fn refusals_notes_and_pages_read_back_unchanged() {
         }],
         inspected: false,
     };
-    let encoded = native::encode_module_note(&note).expect("note");
-    assert_eq!(native::decode_module_note(&encoded).expect("round trip"), note);
+    let encoded = native::encode_module_note(&note).map_err(|error| format!("note: {error}"))?;
+    assert_eq!(
+        native::decode_module_note(&encoded).map_err(|error| format!("round trip: {error}"))?,
+        note
+    );
     let function = |name: &str| native::PlanModuleFunction {
         identity: format!("pub::demo::{name}"),
         symbol: format!("pub::demo::{name}"),
@@ -193,11 +207,15 @@ fn refusals_notes_and_pages_read_back_unchanged() {
         module: "demo::main".into(),
         functions: vec![function("a"), function("b")],
     };
-    let encoded = native::encode_plan_module(&page).expect("page");
-    assert_eq!(native::decode_plan_module(&encoded).expect("round trip"), page);
+    let encoded = native::encode_plan_module(&page).map_err(|error| format!("page: {error}"))?;
+    assert_eq!(
+        native::decode_plan_module(&encoded).map_err(|error| format!("round trip: {error}"))?,
+        page
+    );
     let unordered = native::PlanModuleValue {
         functions: vec![function("b"), function("a")],
         ..page
     };
     assert!(native::encode_plan_module(&unordered).is_err());
+    Ok(())
 }

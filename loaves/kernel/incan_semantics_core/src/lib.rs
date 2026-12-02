@@ -180,15 +180,6 @@ pub enum SurfaceModifierTypeCheck {
     AsyncCallable,
 }
 
-/// Runtime requirement implied by a surface feature.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum RuntimeRequirement {
-    /// No special runtime needed.
-    None,
-    /// Async runtime (e.g., Tokio) is required.
-    AsyncRuntime,
-}
-
 /// Semantics-pack contract.
 ///
 /// Packs are intentionally pure and stateless; callers can construct a registry over enabled packs.
@@ -202,7 +193,6 @@ pub enum RuntimeRequirement {
 /// | Parser       | `statement_payload_*`, `expression_payload_*`, `modifier_payload_*` |
 /// | Typechecker  | `typecheck_surface_stmt_action`, `typecheck_surface_expr_action`    |
 /// | Lowering     | `lower_surface_stmt_action`, `lower_surface_expr_action`            |
-/// | Scanning     | `modifier_runtime_requirement`, `import_runtime_requirement`        |
 /// | Call targets | `assert_call_target`                                                |
 pub trait SurfaceSemanticsPack {
     // ---- Parser routing ----
@@ -261,20 +251,6 @@ pub trait SurfaceSemanticsPack {
     /// Return the canonical call target for an assert-shaped condition, or `None` if not handled.
     fn assert_call_target(&self, _shape: AssertShape) -> Option<SurfaceCallTarget> {
         None
-    }
-
-    // ---- Runtime requirement scanning ----
-
-    /// Runtime requirement implied by a declaration-level surface modifier.
-    fn modifier_runtime_requirement(&self, _key: &SurfaceFeatureKey) -> RuntimeRequirement {
-        RuntimeRequirement::None
-    }
-
-    /// Runtime requirement implied by importing a stdlib module (e.g., `"async"`).
-    ///
-    /// `module` is the second segment of a `std.<module>` import path.
-    fn import_runtime_requirement(&self, _module: &str) -> RuntimeRequirement {
-        RuntimeRequirement::None
     }
 }
 
@@ -359,28 +335,6 @@ impl<'a> SurfaceSemanticsRegistry<'a> {
 
     pub fn assert_call_target(&self, shape: AssertShape) -> Option<SurfaceCallTarget> {
         self.packs.iter().find_map(|pack| pack.assert_call_target(shape))
-    }
-
-    // ---- Runtime requirement scanning ----
-
-    pub fn modifier_runtime_requirement(&self, key: &SurfaceFeatureKey) -> RuntimeRequirement {
-        for pack in &self.packs {
-            let req = pack.modifier_runtime_requirement(key);
-            if req != RuntimeRequirement::None {
-                return req;
-            }
-        }
-        RuntimeRequirement::None
-    }
-
-    pub fn import_runtime_requirement(&self, module: &str) -> RuntimeRequirement {
-        for pack in &self.packs {
-            let req = pack.import_runtime_requirement(module);
-            if req != RuntimeRequirement::None {
-                return req;
-            }
-        }
-        RuntimeRequirement::None
     }
 }
 

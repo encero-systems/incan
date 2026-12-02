@@ -1,5 +1,7 @@
 //! Scalar operators, comparisons and the checked rvalues an ordinary assignment stores.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{
     BinaryOp, CalleeKind, Carrier, Constant, ExternalFunction, ListLeaf, Operand, OperandKind, Place, PlanType,
     RvalueKind, SourceSpan, UnaryOp, assign as plan_assign, carrier_position,
@@ -34,8 +36,10 @@ use crate::numerics::{integer_carrier, is_float_constant};
 use crate::operand_borrows::borrow_text_operand;
 use crate::optional_text_equality::optional_text_equality;
 use crate::options::carrier_layout;
+use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
+use crate::slice_inputs::{slice_equality, slice_view};
 use crate::statements::is_text_or_nominal;
 use crate::strings::emit_text_helper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -186,11 +190,11 @@ pub fn scalar_rvalue(
         Rvalue::Dict(_) => Err("unsupported Body IR Dict".into()),
         Rvalue::ValueEnumVariant(target) => {
             let (owner, variant) = value_variant(builder.enums(), builder.value_enums(), target)?;
-            Ok(RvalueKind::Enum(owner as i64, variant as i64, Vec::new()))
+            Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), Vec::new()))
         }
         Rvalue::FieldlessEnumVariant(target) => {
             let (owner, variant) = unit_variant(builder.enums(), target)?;
-            Ok(RvalueKind::Enum(owner as i64, variant as i64, Vec::new()))
+            Ok(RvalueKind::Enum(plan_index(owner), plan_index(variant), Vec::new()))
         }
         Rvalue::ResultVariant(_) => Err("unsupported Body IR ResultVariant".into()),
         Rvalue::Format(_) => Err("unsupported Body IR Format".into()),
@@ -365,7 +369,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         return Err("invalid Body IR enum comparison owner".into());
     }
     let equality = operator == BinOp::Eq || operator == BinOp::Ne;
-    let Some(declaration) = builder.enums().get(owner as usize) else {
+    let Some(declaration) = builder.enums().get(table_position(owner)) else {
         let index = carrier_position(owner);
         let Some(intrinsic) = usize::try_from(index)
             .ok()
@@ -385,7 +389,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         return Ok(None);
     }
     if equality {
-        if !declaration.derives.iter().any(|derive| derive == "PartialEq") {
+        if !has_derive(&declaration.derives, DeriveId::PartialEq) {
             return Err("payload enum comparison requires a checked PartialEq implementation".into());
         }
         return Ok(Some(false));
@@ -394,7 +398,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         if !declaration
             .derives
             .iter()
-            .any(|derive| derive == "PartialOrd" || derive == "Ord")
+            .any(|derive| matches!(derives::from_str(derive), Some(DeriveId::PartialOrd | DeriveId::Ord)))
         {
             return Err("payload enum ordering requires a checked PartialOrd implementation".into());
         }
@@ -644,6 +648,10 @@ fn collection_equality(
     }
     let left_place = comparison_collection_place(builder, left, span)?;
     let right_place = comparison_collection_place(builder, right, span)?;
+    // A lent slice compares its elements in place, and a vector beside it compares through its slice view.
+    if slice_view(builder, &left_place, span).is_some() || slice_view(builder, &right_place, span).is_some() {
+        return Ok(Some(slice_equality(builder, left_place, right_place, unequal, span)?));
+    }
     let references = vec![
         list_borrow(builder, left_place, false, span)?,
         list_borrow(builder, right_place, false, span)?,
@@ -747,7 +755,7 @@ fn newtype_equality(
     if declaration.canonical.kind != SemanticSourceTargetKind::Newtype {
         return Ok(None);
     }
-    if !declaration.derives.iter().any(|derive| derive == "PartialEq") {
+    if !has_derive(&declaration.derives, DeriveId::PartialEq) {
         return Err("unsupported Body IR newtype equality without retained PartialEq".into());
     }
     if source_operand_type(builder, right, span)? != ty {

@@ -41,7 +41,7 @@ from bakery import bakery
 from compiler_refusals import PreparedWarnings, check_for_warnings, compile_or_replay, replay_checked_warnings
 from compiler_worker import compile_resident, served_resident
 from engine_lowering_evidence import EvaluatedLoweringRefusal, PlanRefusalReport
-from files import discard_file, json_text, open_stream, read
+from files import discard_file, json_text, open_stream, read, read_bytes
 from observation import trace, trace_boundary
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -59,6 +59,9 @@ from unit import UnitDescription, dependency_source_roots
 from unit_freshness import Key, artifact_identity, unit_key
 from compiler_body_values import SelectedBodyPage
 from compiler_plan_values import canonical_digest
+from error_text import json_result
+from json_fields import required_int, required_text
+from pub::incan_platform.error_text import io_result
 
 
 pub model PlanRecordCounts:
@@ -141,7 +144,7 @@ pub def compile_prepared_unit_completion(
     if let Some(path) = library_checked_output:
         if unit.kind != "library" or graph_body_records is not None:
             return Err("library checked output requires an ordinary library compiler request")
-        if not toolchain.supports_library_checked_local or unit.library_publication == "":
+        if not toolchain.supports_library_checked_local or unit.publication_profile() is None:
             return Err("library checked output requires the selected library publication profile")
         if path.exists() or checker_record_report_path(path).exists():
             return Err("library checked output requires a fresh request-owned path")
@@ -340,7 +343,7 @@ pub def check_executable_records(
     """
     # 1. The selected pages and the checked output share one request-owned lease.
     if page_count <= 0 or page_count > len(records):
-        return Err("invalidated owners have no bounded checker page selection")
+        return Err(f"invalidated owners have no bounded checker page selection: {page_count} pages for {len(records)} records")
     path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
     name = graph_body_output_path(unit, key, toolchain.unit_descriptor_crumb, toolchain.graph_executable_crumb).name()
     output = directory.parent().joinpath(name)
@@ -429,21 +432,21 @@ pub def checked_body_counts(report: Path) -> Result[CheckedBodyCounts, str]:
     if not report.is_file():
         return Ok(CheckedBodyCounts())
     if report.0.endswith(".crumb"):
-        counts = decode_checked_body_counts(report.read_bytes().map_err((error) => error.message())?)?
+        counts = decode_checked_body_counts(read_bytes(report)?)?
         discard_file(report)
         return Ok(counts)
-    value = parse(report.read_text("utf-8", "strict").map_err((error) => error.message())?).map_err(
+    value = parse(io_result(report.read_text("utf-8", "strict"))?).map_err(
         (error) => f"cannot decode checked bodies report {report.0}: {error.message()}",
     )?
-    schema = value.require("schema").and_then((field) => field.expect_str()).map_err((error) => error.message())?
+    schema = required_text(value, "schema")?
     if schema != CHECKED_BODIES_SCHEMA:
         return Err(f"unsupported checked bodies report {schema}")
-    checked = value.require("checked").and_then((field) => field.expect_int()).map_err((error) => error.message())?
-    reused = value.require("reused").and_then((field) => field.expect_int()).map_err((error) => error.message())?
+    checked = required_int(value, "checked")?
+    reused = required_int(value, "reused")?
     # A compiler that reports no decode count decoded every page it restored.
     mut decoded = reused
     if let Some(field) = value.get("decoded"):
-        decoded = field.expect_int().map_err((error) => error.message())?
+        decoded = json_result(field.expect_int())?
     discard_file(report)
     return Ok(CheckedBodyCounts(checked=checked, reused=reused, decoded=decoded))
 
@@ -465,7 +468,7 @@ pub def checker_record_counts(output: Path) -> Result[CheckerRecordCounts, str]:
     report = checker_record_report_path(output)
     if not report.is_file():
         return Ok(CheckerRecordCounts())
-    counts = decode_checker_counts(report.read_bytes().map_err((error) => error.message())?)?
+    counts = decode_checker_counts(read_bytes(report)?)?
     if get_or("INCAN_ENGINE_TRACE", "") != "":
         observed = json_text(JsonValue.object({
             "report": JsonValue.string(report.0),
@@ -519,7 +522,7 @@ pub def plan_record_counts(
             if entry.is_symlink():
                 return Err("lowering refusal is not an ordinary request report file")
             reading = begin_work()
-            bytes = entry.read_bytes().map_err((error) => error.message())?
+            bytes = read_bytes(entry)?
             record_work(Operation.FileRead, entry.0, reading, len(bytes))
             observed, key = lowering_refusal_evidence(bytes)?
             refusals.present = true
@@ -533,7 +536,7 @@ pub def plan_record_counts(
         if not name.endswith(".event"):
             continue
         reading = begin_work()
-        bytes = entry.read_bytes().map_err((error) => error.message())?
+        bytes = read_bytes(entry)?
         record_work(Operation.FileRead, entry.0, reading, len(bytes))
         event = decode_lowering_event(bytes)?
         if read_refusals and name != event.key + ".event":
@@ -546,7 +549,7 @@ pub def plan_record_counts(
             slots[positions[entry.0]] = Some(event)
     interface = report.joinpath(INTERFACE_REPORT)
     if interface.is_file():
-        _ = decode_native_interface(interface.read_bytes().map_err((error) => error.message())?)?
+        _ = decode_native_interface(read_bytes(interface)?)?
         counts.native_interface_evaluations = 1
     if not retain:
         return Ok((counts, None))

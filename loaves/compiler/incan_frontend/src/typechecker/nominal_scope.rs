@@ -1,6 +1,10 @@
 //! Checked Rust owner facts and the published nominal scope.
 
-use super::*;
+use super::{
+    Arc, BuiltinFnId, CanonicalSymbolId, HashMap, HashSet, NominalScopeInputs, ResolvedType, RustItemKind,
+    RustItemMetadata, SemanticSourceTargetKind, SurfaceTypeId, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo,
+    builtins, errors, stdlib, surface_types,
+};
 
 impl TypeChecker {
     /// Retain checked native default templates at the checker boundary. Only successfully demanded type metadata

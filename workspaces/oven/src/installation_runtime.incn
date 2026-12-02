@@ -11,11 +11,13 @@ from pub::incan_platform.directory_retention import (
 )
 from std.fs import Path
 from std.json import JsonValue
+from pub::incan_platform.path_components import names_no_entry
 from frozen_inputs import Document
 from home_paths import home
 from json_fields import required_text
 from observation import observe
 from toolchain_types import InstalledCompiler, InstalledRuntime
+from pub::incan_platform.error_text import io_result
 
 
 const LOCAL_CACHE: str = "cache/installed-rust"
@@ -50,7 +52,7 @@ pub def retain_install_runtime(source: Path, directory: Path) -> Result[Retained
 def copy_runtime(stage: str, layout: Borrowed[RuntimeLayout]) -> Result[None, str]:
     """Prepare the verified distribution under the ordinary retained member name."""
     destination = Path(stage).joinpath(LOCAL_MEMBER)
-    _ = layout.source.copy(destination, true, true).map_err((error) => error.message())?
+    _ = io_result(layout.source.copy(destination, true, true))?
     return Ok(None)
 
 
@@ -73,11 +75,11 @@ pub def rebind_install_runtime(directory: Path, alias: Path) -> Result[Option[Re
     """Authenticate a retained layout again when the owner explicitly adopts the installation at this location."""
     if not alias.is_symlink():
         return Ok(None)
-    root = alias.resolve().map_err((error) => error.message())?
+    root = io_result(alias.resolve())?
     parent = root.parent()
     local = home()?.joinpath(LOCAL_CACHE)
     if root.name() == LOCAL_MEMBER and local.is_dir():
-        physical_local = local.resolve().map_err((error) => error.message())?
+        physical_local = io_result(local.resolve())?
         if parent.parent().0 == physical_local.0:
             return bind_existing(parent, LOCAL_MEMBER, directory)
     generation = parent.parent()
@@ -95,11 +97,11 @@ def bind_existing(generation: Path, member: str, directory: Path) -> Result[Opti
 
 pub def runtime_document(directory: Path, alias: Path, runtime: RetainedRuntimeReceipt) -> Result[Document, str]:
     """Bind a verified placement to the final installed alias and its observed metadata."""
-    root = alias.resolve().map_err((error) => error.message())?
+    root = io_result(alias.resolve())?
     if runtime.install_scope != directory.0 or root.0 != runtime.root() or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime differs from the verified selection")
     stamp = observe(alias)?.stamp
-    if alias.resolve().map_err((error) => error.message())?.0 != root.0 or root_stamp(root.0)? != runtime.root_stamp:
+    if io_result(alias.resolve())?.0 != root.0 or root_stamp(root.0)? != runtime.root_stamp:
         return Err(f"{alias.0}: the installed Rust runtime changed during observation")
     value = JsonValue.object(
         {
@@ -143,7 +145,7 @@ def decode_runtime(toolchain: InstalledCompiler, document: Document, schema: str
         if character not in "0123456789abcdef":
             return Err(f"{document.path}: invalid retained Rust runtime digest")
     for part in member.split("/"):
-        if part in ["", ".", ".."]:
+        if names_no_entry(part):
             return Err(f"{document.path}: invalid retained Rust runtime member")
     if not root.endswith(f"/{digest}/{member}"):
         return Err(f"{document.path}: retained Rust runtime root differs from its generation and member")

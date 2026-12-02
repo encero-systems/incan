@@ -2,6 +2,7 @@
 
 
 pub def report_value() -> int:
+    """Expose the example's base report value to any consumer."""
     return 11
 
 
@@ -9,4 +10,5 @@ when feature("json"):
     from pub::json_support import encode_report
 
     pub def report_json(name: str) -> str:
+        """Format the base report under a name when the JSON feature is enabled."""
         return encode_report(name, report_value())

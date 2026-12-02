@@ -2,6 +2,7 @@
 # Calculate escape iterations for Mandelbrot set
 
 def mandelbrot_escape(cr: float, ci: float, max_iter: int) -> int:
+    """Count iterations until escape or return the supplied iteration limit."""
     mut zr = 0.0
     mut zi = 0.0
     
@@ -18,6 +19,7 @@ def mandelbrot_escape(cr: float, ci: float, max_iter: int) -> int:
     return max_iter
 
 def main() -> None:
+    """Print the total escape iterations over the benchmark grid."""
     size = 2000
     max_iter = 50
     mut total_iter = 0

@@ -6,7 +6,7 @@ from std.fs import Path
 from features import FeatureRequest
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
-from files import make_directory, read, remove
+from files import make_directory, read, read_bytes, remove
 from graph_cache import content_facts, interface_inputs, is_unchecked, publish_unchecked
 from graph_exports import claim_export, exported, pending_export, publish_export as admit_export
 from publication import publish, publish_binary
@@ -191,7 +191,7 @@ pub def publish_prepared_graph(
         return Ok(true)
     if unit_key(ready, toolchain)?.replayed() != key.replayed():
         return Err(f"{ready.package}: inputs changed while exporting its graph; retry the build")
-    publish_binary(graph, cached.read_bytes().map_err((error) => error.message())?)?
+    publish_binary(graph, read_bytes(cached)?)?
     record(stamp, exported, [graph])?
     return Ok(true)
 
@@ -263,7 +263,10 @@ def export_digest(ready: UnitDescription, project: Path, toolchain: Toolchain) -
 
 
 def portable_description(ready: UnitDescription, project: Path) -> bool:
-    """Retain only inputs whose source bindings can be transported under the requesting project's root."""
+    """
+    Retain only inputs whose source bindings can be transported under the requesting project's root. An input that
+    does not resolve cannot be shown to lie under it, so the export is made fresh instead of taken from the cache.
+    """
     mut paths = [ready.source, ready.source_root] + ready.program_entries + ready.test_batch + ready.contract_models + ready.c_headers
     if let Some(entry) = ready.vocab_entry:
         paths.append(entry)

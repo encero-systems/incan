@@ -7,6 +7,7 @@ from rust::std::process import Command
 from rust::std::string import String as RustString
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
+from check_support import filesystem_error
 
 const HEADER: str = """# behavior: independent graph commands retain their own status and report
 # graph-commands:
@@ -43,10 +44,10 @@ def main() -> Result[None, str]:
     if len(arguments) != 2:
         return Err("usage: check_graph_scheduling.incn CONTRACT_RUNNER")
     # 1. Each case runs the same observable refusal, in an independent scratch project.
-    temporary = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    temporary = TemporaryDirectory.try_new().map_err(filesystem_error)?
     root = temporary.path()
     fixtures = root.joinpath("fixtures").joinpath("graph").joinpath("cli")
-    fixtures.mkdir(true, true).map_err((error) => error.message())?
+    fixtures.mkdir(true, true).map_err(filesystem_error)?
     for name in ["first", "second", "third"]:
         write(fixtures.joinpath(f"{name}.incn"), HEADER)?
     probe = root.joinpath("oven-probe")
@@ -55,12 +56,12 @@ def main() -> Result[None, str]:
     # 2. The same runner must respect one job, use two jobs, and preserve one aggregate area report.
     check_run(arguments[1], root, probe, "serial", ["--jobs", "1", "graph"], 3, false)?
     check_run(arguments[1], root, probe, "parallel", ["--jobs", "2", "graph"], 3, true)?
-    # 3. A partial selector cannot schedule its siblings, and the serial comparison option remains serial.
+    # 3. A partial selector cannot schedule its siblings. Ordering families still allows independent cases to overlap.
     check_run(arguments[1], root, probe, "selected", ["--jobs", "2", "graph/cli/second"], 1, false)?
-    check_run(arguments[1], root, probe, "comparison", ["--jobs", "2", "--serial-families", "graph"], 3, false)?
+    check_run(arguments[1], root, probe, "serial-families", ["--jobs", "2", "--serial-families", "graph"], 3, true)?
     write(fixtures.joinpath("second.incn"), HEADER.replace("expect-exit: 2", "expect-exit: 7"))?
     check_failure(arguments[1], root, probe)?
-    println("graph scheduling: serial, parallel, selected and serial comparison passed")
+    println("graph scheduling: serial, parallel, selected, serial families and failure aggregation passed")
     return Ok(None)
 
 
@@ -75,7 +76,7 @@ def check_run(
 ) -> Result[None, str]:
     """Require fresh case verdicts, one area summary and the requested observable overlap without timing thresholds."""
     evidence = root.joinpath(name)
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    evidence.mkdir(true, true).map_err(filesystem_error)?
     mut command = Command.new(runner)
     command.arg(probe.0).arg(root.joinpath("fixtures").0).arg("--scratch").arg(evidence.joinpath("scratch").0)
     command.env("GRAPH_PROBE_ROOT", evidence.0)
@@ -107,7 +108,7 @@ def check_run(
 def check_failure(runner: str, root: Path, probe: Path) -> Result[None, str]:
     """A failed case remains a failed aggregate, without losing either successful sibling's verdict."""
     evidence = root.joinpath("failure")
-    evidence.mkdir(true, true).map_err((error) => error.message())?
+    evidence.mkdir(true, true).map_err(filesystem_error)?
     mut command = Command.new(runner)
     command.arg(probe.0).arg(root.joinpath("fixtures").0).arg("--jobs").arg("2").arg("graph")
     command.env("GRAPH_PROBE_ROOT", evidence.0)
@@ -123,5 +124,5 @@ def check_failure(runner: str, root: Path, probe: Path) -> Result[None, str]:
 
 def write(path: Path, text: str) -> Result[None, str]:
     """Write one owned probe input as strict UTF-8."""
-    path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())?
+    path.write_text(text, "utf-8", "strict", None).map_err(filesystem_error)?
     return Ok(None)

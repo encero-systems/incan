@@ -2,8 +2,17 @@
 
 from rust::std::process import exit
 from std.fs import Path
-from std.regex import Regex
-from docs_check_support import site_root, read, require, matches, captures, distinct, quoted_list
+from docs_check_support import (
+    site_root,
+    read,
+    require,
+    matches,
+    captures,
+    distinct,
+    quoted_list,
+    compile_pattern,
+    io_result,
+)
 
 const ROUTES: FrozenList[str] = ["evaluate", "try", "learn", "build", "bridge", "reference"]
 const TUTORIALS: FrozenList[str] = [
@@ -105,7 +114,7 @@ def check_bridges(docs: Path, mut errors: list[str]) -> Result[None, str]:
 def check_setup_references(docs: Path, mut errors: list[str]) -> Result[None, str]:
     """Keep setup snippets referenced only from their declared canonical tutorial and how-to pages."""
     mut references: list[list[str]] = [[], [], []]
-    for path in docs.rglob("*.md").map_err((error) => error.message())?:
+    for path in io_result(docs.rglob("*.md"))?:
         page = read(path)?
         relative = path.0[len(docs.0) + 1:]
         for index in range(len(SNIPPETS)):
@@ -165,7 +174,7 @@ def check_tutorial(page: str, relative: str, version: str, mut errors: list[str]
 def repository_version(site: Path) -> Result[str, str]:
     """Read the current command's version from Oven's project manifest rather than a retired release envelope."""
     manifest = read(site.parent().joinpath("oven/loaf.toml"))?
-    pattern = Regex("(?m)^version\\s*=\\s*\"([^\"]+)\"").map_err((error) => error.message())?
+    pattern = compile_pattern("(?m)^version\\s*=\\s*\"([^\"]+)\"")?
     if let Some(capture) = pattern.captures(manifest):
         return Ok(capture.group(1).unwrap_or(""))
     return Err("Oven's project manifest does not declare a version")

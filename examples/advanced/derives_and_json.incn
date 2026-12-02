@@ -11,6 +11,8 @@ from std.serde import json
 
 @derive(Debug, Clone, Eq, Hash, Default)
 model User:
+    """Model a user with defaults and derived equality over its fields."""
+
     name: str = ""
     age: int = 0
     active: bool = true
@@ -18,17 +20,22 @@ model User:
 
 @derive(Debug, Clone, json)
 model ApiResponse:
+    """Represent a response whose status and message can be serialized to JSON."""
+
     status: int
     message: str
 
 
 @derive(Debug, Clone, Eq, Ord)
 model Score:
+    """Pair a score with its player and derive comparisons for the record."""
+
     value: int
     player: str
 
 
 def main() -> None:
+    """Compare user records and scores and serialize a response to JSON."""
     println("=== Derives Demo ===")
     println("")
     user1 = User(name="Alice", age=30, active=true)

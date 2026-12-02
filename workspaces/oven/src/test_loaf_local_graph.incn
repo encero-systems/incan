@@ -8,11 +8,13 @@ from rust_activation import ActivationPurpose, CfgSnapshot, DependencyDomain, Ta
 from rust_build import ordered
 from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, RegistryUnits
 from toolchain_native import retain_support_facet
+from error_text import intake_result, json_result
+from pub::incan_platform.error_text import io_result
 
 
 def root(defaults: bool) -> Result[LocalDemand, str]:
     """Select the authored fixture root with an optional leaf and a host macro."""
-    path = Path("tests/fixtures/local-test-graph/root").resolve().map_err((error) => error.message())?
+    path = io_result(Path("tests/fixtures/local-test-graph/root").resolve())?
     return Ok(LocalDemand(project=path.0, domain=DependencyDomain.Target, features=[], defaults=defaults))
 
 
@@ -29,7 +31,7 @@ pub def test_local_graph_builds_a_root_macro_and_its_links_for_the_host() -> Res
     A procedural macro runs in the compiler, so as the root it is a host unit, as it is as a dependency; its test
     harness root stays a target executable.
     """
-    path = Path("tests/fixtures/local-test-graph/macro").resolve().map_err((error) => error.message())?
+    path = io_result(Path("tests/fixtures/local-test-graph/macro").resolve())?
     demand = LocalDemand(project=path.0, domain=DependencyDomain.Target, features=[], defaults=true)
     facets = local_facets(demand, configuration())?
     assert len(facets) == 2
@@ -55,8 +57,8 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
         if facet.project.endswith("/leaf"):
             assert facet.features == ["extra"]
             assert len(facet.registry) == 1
-            defaults = facet.registry[0].require("default-features").map_err((error) => error.message())?
-            assert not defaults.expect_bool().map_err((error) => error.message())?
+            defaults = json_result(facet.registry[0].require("default-features"))?
+            assert not json_result(defaults.expect_bool())?
     registry_closure_controls()?
     return Ok(None)
 
@@ -239,8 +241,8 @@ pub def test_local_graph_normal_selection_excludes_test_environment() -> Result[
 
 pub def test_local_graph_catalog_projects_admitted_intent() -> Result[None, str]:
     """Activation consumes intake's normalized production and environment dependency models without reparsing TOML."""
-    path = Path("tests/fixtures/local-test-graph/root").resolve().map_err((error) => error.message())?
-    project = read_project(path, ManifestReader()).map_err((error) => error.message())?
+    path = io_result(Path("tests/fixtures/local-test-graph/root").resolve())?
+    project = intake_result(read_project(path, ManifestReader()))?
     intent = project.intent
     normal = catalog(intent.clone())?
     testing = catalog(intent, "test")?
@@ -263,7 +265,7 @@ pub def test_local_graph_does_not_visit_inactive_targets() -> Result[None, str]:
 
 pub def test_fixture_links_production_package_under_test() -> Result[None, str]:
     """The fixture reaches the production library; only the harness selects that fixture."""
-    path = Path("tests/fixtures/test-production-backedge/subject").resolve().map_err((error) => error.message())?
+    path = io_result(Path("tests/fixtures/test-production-backedge/subject").resolve())?
     harness = LocalDemand(
         project=path.0, domain=DependencyDomain.Target, features=[], defaults=true, purpose=ActivationPurpose.Test,
     )

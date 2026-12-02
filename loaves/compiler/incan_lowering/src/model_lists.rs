@@ -6,6 +6,7 @@ use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
 use crate::frame::Builder;
 use crate::list_values::projected_element_read;
 use crate::models::{field_step_type, model_prefix};
+use crate::plan_indices::table_position;
 use crate::tuples::is_tuple_type;
 
 /// Read an index or slice after a retained nominal field or tuple element prefix, cloning its result instead of moving
@@ -38,7 +39,7 @@ pub fn structural_prefix(builder: &Builder, source: &SourcePlace) -> Result<Opti
     let Some(local) = source.local_id() else {
         return Ok(None);
     };
-    let root = &builder.locals[(local.index() as i64 + 1 + builder.local_offset) as usize].ty;
+    let root = &builder.locals[table_position(builder.plan_local(local))].ty;
     let mut ty = match root {
         PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) => root.clone(),
         PlanType::TupleMutRef(elements) | PlanType::TupleRef(elements) => PlanType::Tuple(elements.clone()),

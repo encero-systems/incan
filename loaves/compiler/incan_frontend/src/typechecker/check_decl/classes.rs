@@ -1,6 +1,10 @@
 //! Class declaration checking and native class trait adoption.
 
-use super::*;
+use super::{
+    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, FieldInfo, Program,
+    ResolvedTraitAdoption, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind, SemanticSourceTargetKind, Span,
+    Spanned, Symbol, SymbolKind, TraitBound, TypeChecker, TypeInfo, Visibility, derives, errors,
+};
 
 impl TypeChecker {
     /// Validate a class declaration and field defaults without entering any member statement producer.

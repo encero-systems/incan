@@ -1,6 +1,7 @@
 //! Locals, scopes, places, place projections and operands.
 
-use super::*;
+use super::{CanonicalSymbolId, Constant, Deserialize, HirSourceSpan, IncanType, OwnershipFact, Serialize};
+use std::fmt::Write as _;
 
 // ============================================================================
 // Locals, scopes, places
@@ -12,8 +13,12 @@ pub struct LocalId(pub u32);
 
 impl LocalId {
     /// Look up this local's index for direct `locals[..]` access.
-    pub const fn index(self) -> usize {
-        self.0 as usize
+    ///
+    /// A `u32` id fits a `usize` on every 32-bit and 64-bit target. On a narrower target an id past its range maps to
+    /// `usize::MAX`, a position no `locals` vector holds, so indexing reports it out of range instead of truncating
+    /// onto another local.
+    pub fn index(self) -> usize {
+        usize::try_from(self.0).unwrap_or(usize::MAX)
     }
 }
 

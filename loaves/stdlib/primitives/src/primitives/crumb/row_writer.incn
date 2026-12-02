@@ -48,17 +48,17 @@ pub def write_encoded_rows(
     Write rows as `write_rows` does, with each description's D already encoded and paired with its inline (true) or
     reference (false) mode. A writer that keeps one description set encodes it once instead of on every row.
     """
-    mut request = RowWriteRequest.new(sealed)
+    mut writer = RowValueWriter(native=RowWriteRequest.new(sealed))
     for description in descriptions:
-        request.description(description[0], description[1])
+        writer.native.description(description[0], description[1])
     for registration in registry.registered():
-        request.register(registration.kind, registration.shape == NominalKind.Record)
+        writer.native.register(registration.kind, registration.shape == NominalKind.Record)
     for record in records:
-        request.record(record.key)
-        append_value(request, record.value)
+        writer.native.record(record.key)
+        writer.append_value(record.value)
     bytes_left, elements_left = budget.codec_allowance()
-    request.allow(bytes_left, elements_left, budget.depth_allowance())
-    result = request.write()
+    writer.native.allow(bytes_left, elements_left, budget.depth_allowance())
+    result = writer.native.write()
     budget.charge_bytes(result.bytes_charged)?
     budget.charge_elements(result.elements_charged)?
     if result.category == "":
@@ -122,111 +122,114 @@ pub def write_twin_rows(
     return Ok(layout.data)
 
 
-def append_value(mut request: RowWriteRequest, value: Value) -> None:
-    """Append one complete logical value to the native request in pre-order."""
-    match value:
-        Value.NoneValue => node(request, 0)
-        Value.Some(items) =>
-            node(request, 1, count=len(items))
-            append_values(request, items)
-        Value.Boolean(flag) => node(request, 2, flag=flag)
-        Value.Integer(IntegerValue.Signed(number)) => node(request, 3, signed=number)
-        Value.Integer(IntegerValue.Unsigned(number)) => node(request, 4, unsigned=number)
-        Value.Float(width, bits) => node(request, 5, number=width, data=bits)
-        Value.Decimal(coefficient, scale) => node(request, 6, signed=coefficient, number=scale)
-        Value.Text(text) => node(request, 7, text=text)
-        Value.Binary(data) => node(request, 8, data=data)
-        Value.Withheld => node(request, 9)
-        Value.List(items) =>
-            node(request, 10, count=len(items))
-            append_values(request, items)
-        Value.Tuple(items) =>
-            node(request, 11, count=len(items))
-            append_values(request, items)
-        Value.Set(items) =>
-            node(request, 12, count=len(items))
-            append_values(request, items)
-        Value.Map(entries) =>
-            node(request, 13, count=len(entries))
-            append_entries(request, entries)
-        Value.Record(fields) =>
-            node(request, 14, count=len(fields))
-            append_fields(request, fields)
-        Value.Enum(identity, fields) =>
-            node(request, 15, count=len(fields), data=identity)
-            append_fields(request, fields)
-        Value.Union(selector, items) =>
-            node(request, 16, count=len(items))
-            append_selector(request, selector)
-            append_values(request, items)
-        Value.Reference(target, identity) => node(request, 17, data=target, other=identity)
+class RowValueWriter:
+    """The native row request, which receives each record's logical value as pre-order transport nodes."""
 
+    pub native: RowWriteRequest
 
-def append_values(mut request: RowWriteRequest, values: list[Value]) -> None:
-    for value in values:
-        append_value(request, value)
+    pub def append_value(mut self, value: Value) -> None:
+        """Append one complete logical value to the native request in pre-order."""
+        match value:
+            Value.NoneValue => self.node(0)
+            Value.Some(items) =>
+                self.node(1, count=len(items))
+                self.append_values(items)
+            Value.Boolean(flag) => self.node(2, flag=flag)
+            Value.Integer(IntegerValue.Signed(number)) => self.node(3, signed=number)
+            Value.Integer(IntegerValue.Unsigned(number)) => self.node(4, unsigned=number)
+            Value.Float(width, bits) => self.node(5, number=width, data=bits)
+            Value.Decimal(coefficient, scale) => self.node(6, signed=coefficient, number=scale)
+            Value.Text(text) => self.node(7, text=text)
+            Value.Binary(data) => self.node(8, data=data)
+            Value.Withheld => self.node(9)
+            Value.List(items) =>
+                self.node(10, count=len(items))
+                self.append_values(items)
+            Value.Tuple(items) =>
+                self.node(11, count=len(items))
+                self.append_values(items)
+            Value.Set(items) =>
+                self.node(12, count=len(items))
+                self.append_values(items)
+            Value.Map(entries) =>
+                self.node(13, count=len(entries))
+                self.append_entries(entries)
+            Value.Record(fields) =>
+                self.node(14, count=len(fields))
+                self.append_fields(fields)
+            Value.Enum(identity, fields) =>
+                self.node(15, count=len(fields), data=identity)
+                self.append_fields(fields)
+            Value.Union(selector, items) =>
+                self.node(16, count=len(items))
+                self.append_selector(selector)
+                self.append_values(items)
+            Value.Reference(target, identity) => self.node(17, data=target, other=identity)
 
+    def append_values(mut self, values: list[Value]) -> None:
+        """Append each value in order, as the items of the container node before them."""
+        for value in values:
+            self.append_value(value)
 
-def append_entries(mut request: RowWriteRequest, entries: list[MapEntry]) -> None:
-    for entry in entries:
-        append_value(request, entry.key)
-        append_value(request, entry.value)
+    def append_entries(mut self, entries: list[MapEntry]) -> None:
+        """Append each map entry as its key's value followed by its value's."""
+        for entry in entries:
+            self.append_value(entry.key)
+            self.append_value(entry.value)
 
+    def append_fields(mut self, fields: list[ValueField]) -> None:
+        """Append each field as one field node carrying its stored contract, followed by its value."""
+        for field in fields:
+            self.node(18, flag=field.canonical, data=field.identity, text=field.absent.value())
+            self.append_value(field.value)
 
-def append_fields(mut request: RowWriteRequest, fields: list[ValueField]) -> None:
-    for field in fields:
-        node(request, 18, flag=field.canonical, data=field.identity, text=field.absent.value())
-        append_value(request, field.value)
+    def append_selector(mut self, selector: TypeNode) -> None:
+        """Append the finite closed selector subset the row value ABI admits."""
+        match selector:
+            TypeNode.Scalar(kind) => self.node(19, text=kind.value())
+            TypeNode.Decimal(precision, scale) => self.node(20, number=precision, second=scale)
+            TypeNode.Container(kind, arguments) =>
+                self.node(21, count=len(arguments), text=kind.value())
+                self.append_selectors(arguments)
+            TypeNode.Nominal(kind, _, identity, arguments) =>
+                mut raw: bytes = b""
+                if let Some(known) = identity:
+                    raw = known
+                self.node(22, count=len(arguments), data=raw, text=kind.value())
+                self.append_selectors(arguments)
+            TypeNode.Reference(arguments) =>
+                self.node(23, count=len(arguments))
+                self.append_selectors(arguments)
+            _ => self.node(-1)
 
+    def append_selectors(mut self, selectors: list[TypeNode]) -> None:
+        """Append each selector in order, as the arguments of the selector node before them."""
+        for selector in selectors:
+            self.append_selector(selector)
 
-def append_selector(mut request: RowWriteRequest, selector: TypeNode) -> None:
-    """Append the finite closed selector subset the row value ABI admits."""
-    match selector:
-        TypeNode.Scalar(kind) => node(request, 19, text=kind.value())
-        TypeNode.Decimal(precision, scale) => node(request, 20, number=precision, second=scale)
-        TypeNode.Container(kind, arguments) =>
-            node(request, 21, count=len(arguments), text=kind.value())
-            append_selectors(request, arguments)
-        TypeNode.Nominal(kind, _, identity, arguments) =>
-            mut raw: bytes = b""
-            if let Some(known) = identity:
-                raw = known
-            node(request, 22, count=len(arguments), data=raw, text=kind.value())
-            append_selectors(request, arguments)
-        TypeNode.Reference(arguments) =>
-            node(request, 23, count=len(arguments))
-            append_selectors(request, arguments)
-        _ => node(request, -1)
-
-
-def append_selectors(mut request: RowWriteRequest, selectors: list[TypeNode]) -> None:
-    for selector in selectors:
-        append_selector(request, selector)
-
-
-def node(
-    mut request: RowWriteRequest,
-    code: int,
-    count: int = 0,
-    flag: bool = false,
-    signed: i128 = 0i128,
-    unsigned: u128 = 0u128,
-    number: int = 0,
-    second: int = 0,
-    data: bytes = b"",
-    other: bytes = b"",
-    text: str = "",
-) -> None:
-    """Append one transport node without interpreting it as admission proof."""
-    request.node(
-        code.saturating_resize[i64](),
-        count.saturating_resize[i64](),
-        flag,
-        signed,
-        unsigned,
-        number.saturating_resize[i64](),
-        second.saturating_resize[i64](),
-        data,
-        other,
-        text,
-    )
+    def node(
+        mut self,
+        code: int,
+        count: int = 0,
+        flag: bool = false,
+        signed: i128 = 0i128,
+        unsigned: u128 = 0u128,
+        number: int = 0,
+        second: int = 0,
+        data: bytes = b"",
+        other: bytes = b"",
+        text: str = "",
+    ) -> None:
+        """Append one transport node without interpreting it as admission proof."""
+        self.native.node(
+            code.saturating_resize[i64](),
+            count.saturating_resize[i64](),
+            flag,
+            signed,
+            unsigned,
+            number.saturating_resize[i64](),
+            second.saturating_resize[i64](),
+            data,
+            other,
+            text,
+        )

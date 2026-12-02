@@ -567,7 +567,7 @@ impl IntLiteral {
 
     /// Returns `true` when the literal fit in the default signed integer representation at lex time.
     pub fn fits_i64(&self) -> bool {
-        self.magnitude <= i64::MAX as u128
+        i64::try_from(self.magnitude).is_ok()
     }
 }
 

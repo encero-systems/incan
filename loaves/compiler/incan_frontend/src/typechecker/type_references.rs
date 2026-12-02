@@ -1,6 +1,10 @@
 //! Standard-library type usage, type reference identities, and qualified type annotations.
 
-use super::*;
+use super::{
+    CanonicalSymbolId, Declaration, HashSet, HirSourceSpan, ImportPath, Program, QualifiedTypeReferenceInfo,
+    ResolvedType, RustImportBindingKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, SymbolNamespace,
+    SymbolOrigin, Type, TypeChecker, TypeInfo, canonical_public_library_type_name, errors, surface_types,
+};
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {

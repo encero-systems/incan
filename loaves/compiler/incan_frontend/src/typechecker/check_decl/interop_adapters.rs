@@ -1,6 +1,9 @@
 //! Rust newtype interop adapter candidates and signature validation.
 
-use super::*;
+use super::{
+    Expr, InteropAdapterKind, InteropAdapterSig, InteropDirection, InteropEdgeDecl, NewtypeDecl, NewtypeInfo, Receiver,
+    ResolvedType, RustItemKind, Spanned, TypeChecker, TypeInfo, errors,
+};
 
 impl TypeChecker {
     /// Build the resolved surface type that represents `nt` in interop signature validation.

@@ -22,7 +22,7 @@ def matches(requirement: str, selected: str) -> Result[bool, str]:
 
 
 pub def test_precedence() -> Result[None, str]:
-    """The SemVer specification's complete pre-release ordering ignores build metadata."""
+    """Check precedence, then the resolver tie order for versions with identical precedence."""
     ordered = ["1.0.0-alpha", "1.0.0-alpha.1", "1.0.0-alpha.beta", "1.0.0-beta", "1.0.0-beta.2", "1.0.0-beta.11", "1.0.0-rc.1", "1.0.0", "1.0.1", "1.1.0", "2.0.0"]
     for index in range(len(ordered) - 1):
         assert compare_versions(version(ordered[index])?, version(ordered[index + 1])?) == -1
@@ -30,11 +30,21 @@ pub def test_precedence() -> Result[None, str]:
     assert compare_versions(version("1.2.3+001")?, version("1.2.3+other")?) == 0
     assert compare_versions(version("18446744073709551615.0.0")?, version("9.0.0")?) == 1
     assert compare_versions(version("1.0.0-9999999999999999999999")?, version("1.0.0-10000000000000000000000")?) == -1
+    check_resolver_build_tie_order().map_err((error) => f"resolver build tie order: {error}")?
+    return Ok(None)
+
+
+def check_resolver_build_tie_order() -> Result[None, str]:
+    """Resolver ties preserve the replaced crate's total order independently of SemVer precedence."""
+    ordered = ["1.0.0", "1.0.0+0", "1.0.0+00", "1.0.0+1", "1.0.0+01", "1.0.0+001", "1.0.0+2", "1.0.0+10", "1.0.0+a", "1.0.0+a.1", "1.0.0+b"]
+    for index in range(len(ordered) - 1):
+        assert compare_versions(version(ordered[index])?, version(ordered[index + 1])?) == 0
+        assert compare_version_order(version(ordered[index])?, version(ordered[index + 1])?) == -1
     return Ok(None)
 
 
 pub def test_comparators_and_partials() -> Result[None, str]:
-    """Each operator includes its lower boundary and excludes the appropriate breaking boundary."""
+    """Check range matching, wildcard and pre-release bounds, and parser refusals."""
     for requirement in ["1.2.3", "^1.2.3", "^1.2", "^1", "1"]:
         assert matches(requirement, "1.2.3")?
         assert matches(requirement, "1.9.0")?
@@ -60,10 +70,16 @@ pub def test_comparators_and_partials() -> Result[None, str]:
     assert matches(" >= 1.2 , < 2 ", "1.9.0")?
     assert not matches(">=1.2, <2", "2.0.0")?
     assert matches("=1.2.3+ignored", "1.2.3+different")?
+    check_zero_major_and_wildcards().map_err((error) => f"zero-major and wildcard bounds: {error}")?
+    check_prerelease_eligibility().map_err((error) => f"pre-release eligibility: {error}")?
+    check_refusals().map_err((error) => f"malformed version and requirement refusals: {error}")?
+    check_partial_prerelease_conjunctions_and_parser_limits().map_err(
+        (error) => f"partial pre-release conjunctions and parser limits: {error}",
+    )?
     return Ok(None)
 
 
-pub def test_zero_major_and_wildcards() -> Result[None, str]:
+def check_zero_major_and_wildcards() -> Result[None, str]:
     """Zero-major caret ranges stop at the first authored nonzero component."""
     assert matches("^0.2.3", "0.2.9")?
     assert not matches("^0.2.3", "0.3.0")?
@@ -83,7 +99,7 @@ pub def test_zero_major_and_wildcards() -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_prerelease_eligibility() -> Result[None, str]:
+def check_prerelease_eligibility() -> Result[None, str]:
     """One same-core explicit pre-release comparator admits a pre-release only if every bound holds."""
     for requirement in ["*", "1.*", "^1", ">=1.0.0", "<2"]:
         assert not matches(requirement, "1.2.3-alpha")?
@@ -96,7 +112,7 @@ pub def test_prerelease_eligibility() -> Result[None, str]:
     return Ok(None)
 
 
-pub def test_refusals() -> Result[None, str]:
+def check_refusals() -> Result[None, str]:
     """Malformed core, suffix, wildcard and conjunction forms fail at the public boundary."""
     for source in ["", "1", "1.2", "v1.2.3", " 1.2.3", "1.2.3 ", "01.2.3", "1.02.3", "1.2.03", "1.2.3.4", "1.2.3-", "1.2.3+", "1.2.3-alpha..1", "1.2.3-01", "1.2.3+a+b", "1.2.3-☃", "18446744073709551616.0.0"]:
         match parse_version(source):
@@ -108,10 +124,16 @@ pub def test_refusals() -> Result[None, str]:
             Err(_) => pass
             Ok(_) =>
                 assert false
+    match parse_requirement("1.2.3;"):
+        Err(error) => assert "comparator 1.2.3;" in error, f"the comparator is named: {error}"
+        Ok(_) => return Err("a comparator with a stray character was accepted")
+    match parse_requirement("1-a.*"):
+        Err(error) => assert "wildcard comparator 1-a.*" in error, f"the comparator is named: {error}"
+        Ok(_) => return Err("a pre-release before a wildcard was accepted")
     return Ok(None)
 
 
-pub def test_partial_prerelease_conjunctions_and_parser_limits() -> Result[None, str]:
+def check_partial_prerelease_conjunctions_and_parser_limits() -> Result[None, str]:
     """Partial equality and tilde still exclude pre-releases even when another comparator admits their core."""
     for requirement in ["=1, >=1.2.3-alpha", "1.*, >=1.2.3-alpha", ">=1, >=1.2.3-alpha", "<=1, >=1.2.3-alpha", "~1, >=1.2.3-alpha", "~1.2, >=1.2.3-alpha"]:
         assert not matches(requirement, "1.2.3-beta")?
@@ -130,13 +152,4 @@ pub def test_partial_prerelease_conjunctions_and_parser_limits() -> Result[None,
         Err(_) => pass
         Ok(_) =>
             assert false
-    return Ok(None)
-
-
-pub def test_resolver_build_tie_order() -> Result[None, str]:
-    """Resolver ties preserve the replaced crate's total order independently of SemVer precedence."""
-    ordered = ["1.0.0", "1.0.0+0", "1.0.0+00", "1.0.0+1", "1.0.0+01", "1.0.0+001", "1.0.0+2", "1.0.0+10", "1.0.0+a", "1.0.0+a.1", "1.0.0+b"]
-    for index in range(len(ordered) - 1):
-        assert compare_versions(version(ordered[index])?, version(ordered[index + 1])?) == 0
-        assert compare_version_order(version(ordered[index])?, version(ordered[index + 1])?) == -1
     return Ok(None)

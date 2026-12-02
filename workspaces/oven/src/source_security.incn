@@ -150,7 +150,10 @@ def hex_digit(value: int) -> str:
 
 
 def settled_stamp(path: Path) -> str:
-    """A file's metadata as one text when its last change is settled, else empty, so its scan is not remembered."""
+    """
+    A file's metadata as one text when its last change is settled, else empty, so its scan is not remembered. A file
+    whose metadata cannot be read is not remembered either: its next scan reads it again and reports a lasting cause.
+    """
     match metadata(path.0):
         Ok(info) =>
             observed = described(info)

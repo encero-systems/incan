@@ -30,9 +30,17 @@ mod rustc_queries;
 pub(crate) mod stable_link;
 
 pub(crate) use active_plan::PlanReader;
-use library_verification::*;
+use library_verification::{
+    add_source_backed_declarations, has_opaque_return_abi, instantiate_generic_externals, native_bridge_items,
+    native_static_items, verify_library_argument_profiles, verify_library_enum, verify_library_layouts,
+    verify_planned_clone_bounds,
+};
 pub(crate) use native_object_products::PREDECESSOR_LOCATOR;
-pub(crate) use rustc_queries::*;
+pub(crate) use rustc_queries::{active_plan, recover};
+use rustc_queries::{
+    ensure_no_active_plan, install_active_plan, mir_built, native_alias_type, native_function_signature,
+    native_type_or_refuse, refuse, replace_active_plan,
+};
 
 /// Serialize native compiles and the typed failure and extern-binding state they share.
 static COMPILATION: Mutex<()> = Mutex::new(());
@@ -855,9 +863,7 @@ pub def owned(limit: int) -> bool:
                     return None;
                 }
                 match &arguments.get(slot)?.kind {
-                    OperandKind::Copy(view) => {
-                        Some((view.local, environment.local, *continued as usize, *cleanup as usize))
-                    }
+                    OperandKind::Copy(view) => Some((view.local, environment.local, *continued, *cleanup)),
                     _ => None,
                 }
             })
@@ -874,10 +880,11 @@ pub def owned(limit: int) -> bool:
                 _ => None,
             })
             .ok_or("missing whole callable owner for mixed environment")?;
-        assert!(
-            matches!(frame.locals[owner as usize].ty, PlanType::Closure(_)),
-            "{name}"
-        );
+        let owner_local = usize::try_from(owner)
+            .ok()
+            .and_then(|owner| frame.locals.get(owner))
+            .ok_or("missing callable owner local for mixed environment")?;
+        assert!(matches!(owner_local.ty, PlanType::Closure(_)), "{name}");
         assert_mixed_callable_drops(frame, environment, owner, continued, cleanup)
     }
 
@@ -887,8 +894,8 @@ pub def owned(limit: int) -> bool:
         frame: &crate::plan::Function,
         environment: i64,
         owner: i64,
-        continued: usize,
-        cleanup: usize,
+        continued: i64,
+        cleanup: i64,
     ) -> Result<(), Box<dyn std::error::Error>> {
         use crate::plan::{CalleeKind, OperandKind, Projection, RvalueKind, StatementKind, TerminatorKind, Unwind};
 
@@ -903,7 +910,10 @@ pub def owned(limit: int) -> bool:
             if !visited.insert((index, environment_live, owner_live, marked)) {
                 continue;
             }
-            let block = frame.blocks.get(index).ok_or("missing mixed closure block")?;
+            let block = usize::try_from(index)
+                .ok()
+                .and_then(|index| frame.blocks.get(index))
+                .ok_or("missing mixed closure block")?;
             // The checked expression first initializes a temporary, then moves its environment to its binding.
             for statement in &block.statements {
                 if let StatementKind::Assign(destination, value) = &statement.kind
@@ -917,15 +927,15 @@ pub def owned(limit: int) -> bool:
                 }
             }
             match &block.terminator.kind {
-                TerminatorKind::Goto(target) => pending.push((*target as usize, environment_live, owner_live, marked)),
+                TerminatorKind::Goto(target) => pending.push((*target, environment_live, owner_live, marked)),
                 TerminatorKind::SwitchBool(_, no, yes) => {
-                    pending.push((*no as usize, environment_live, owner_live, marked));
-                    pending.push((*yes as usize, environment_live, owner_live, marked));
+                    pending.push((*no, environment_live, owner_live, marked));
+                    pending.push((*yes, environment_live, owner_live, marked));
                 }
                 TerminatorKind::AssertOverflow(_, _, _, _, target, unwind) => {
-                    pending.push((*target as usize, environment_live, owner_live, marked));
+                    pending.push((*target, environment_live, owner_live, marked));
                     if let Unwind::Cleanup(target) = unwind {
-                        pending.push((*target as usize, environment_live, owner_live, marked));
+                        pending.push((*target, environment_live, owner_live, marked));
                     }
                 }
                 TerminatorKind::Call(callee, _, _, target, unwind) => {
@@ -953,9 +963,9 @@ pub def owned(limit: int) -> bool:
                             frame.name
                         );
                     }
-                    pending.push((*target as usize, environment_live, owner_live, marked));
+                    pending.push((*target, environment_live, owner_live, marked));
                     if let Unwind::Cleanup(target) = unwind {
-                        pending.push((*target as usize, environment_live, owner_live, marked));
+                        pending.push((*target, environment_live, owner_live, marked));
                     }
                 }
                 TerminatorKind::Drop(place, target, _) => {
@@ -971,7 +981,7 @@ pub def owned(limit: int) -> bool:
                         );
                         owner_live = false;
                     }
-                    pending.push((*target as usize, environment_live, owner_live, marked));
+                    pending.push((*target, environment_live, owner_live, marked));
                 }
                 TerminatorKind::Return => {
                     assert!(

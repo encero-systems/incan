@@ -3,7 +3,7 @@
 //! Runtime `bytes` values expose the text return trip here; byte-level helpers stay on the `FrozenBytes` and
 //! builtin surfaces.
 
-use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability};
+use crate::lang::registry::{LangItemInfo, RFC, RfcId, Since, Stability, same_spelling};
 
 /// Stable identifier for a runtime `bytes` method.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -48,11 +48,28 @@ pub fn as_str(id: BytesMethodId) -> &'static str {
 
 /// Return the full metadata entry for a `bytes` method.
 ///
-/// ## Panics
-/// - If the registry is missing an entry for `id` (this indicates a programming error).
-pub fn info_for(id: BytesMethodId) -> &'static BytesMethodInfo {
-    super::info_for_impl(BYTES_METHODS, id, "bytes method info missing")
+/// The match is exhaustive over the closed enum and each arm reads its entry at a constant position that the
+/// compiler checks against the length of [`BYTES_METHODS`], so the lookup cannot miss. The check after this function
+/// proves at compile time that every entry is the one its own id reads.
+pub const fn info_for(id: BytesMethodId) -> &'static BytesMethodInfo {
+    match id {
+        BytesMethodId::Decode => const { &BYTES_METHODS[0] },
+        BytesMethodId::AsSlice => const { &BYTES_METHODS[1] },
+    }
 }
+
+/// Every entry of [`BYTES_METHODS`] is the one [`info_for`] returns for its id, so no arm reads another method's entry.
+const _: () = {
+    let mut index = 0;
+    while index < BYTES_METHODS.len() {
+        let entry = &BYTES_METHODS[index];
+        assert!(
+            same_spelling(info_for(entry.id).canonical, entry.canonical),
+            "a bytes method lookup arm reads another method's entry"
+        );
+        index += 1;
+    }
+};
 
 /// Build one stable `bytes` method registry entry; every entry is `Stable` and carries no examples yet.
 const fn info(

@@ -1,0 +1,294 @@
+"""
+The Rust source shape that naming glob imports needs: glob sites, brace regions, module declarations and module trees.
+
+A glob site is one line that the RS4 search of `.agents/anti-patterns.md` finds, `use path::*;`. The tool rewrites each
+site in place, on the same single line, so the line numbers the compiler reports stay valid from one build to the
+next. A scan of a file finds its brace regions and its `mod` declarations without parsing Rust: comments, strings,
+raw strings, character literals and lifetimes are skipped, so a brace inside them never opens a region.
+"""
+
+from check_support import compile_pattern
+
+# The RS4 search, with the indentation, the visibility, the path and the rest of the line captured.
+const GLOB_LINE: str = "^(\\s*)((?:pub(?:\\([^)]*\\))? )?)use ([^;]*)::\\*;(.*)$"
+# A name the tool adds to an empty site so that a build proves whether the site is compiled at all.
+pub const PROBE: str = "__glob_probe__"
+# The attribute that compiles an import only into test builds.
+const TEST_ATTRIBUTE: str = "#[cfg(test)] "
+# The visibilities a rewritten group can carry, widest first; a private import is the empty visibility.
+const VISIBILITY_ORDER: FrozenList[str] = ["pub ", "pub(crate) "]
+
+
+@derive(Clone)
+pub model ImportGroup:
+    """
+    Names one rewritten site imports under one visibility, optionally only in test builds; a direct group holds
+    whole paths instead, each imported on its own rather than through the site's path.
+    """
+
+    pub visibility: str
+    pub test: bool
+    pub names: list[str] = []
+    pub direct: bool = false
+
+
+@derive(Clone)
+pub class GlobSite:
+    """One glob import line, what it reads from, and the explicit groups it is rewritten to."""
+
+    pub file: str
+    pub line: int
+    pub indent: str
+    pub visibility: str
+    pub path: str
+    pub tail: str
+    pub crate_name: str = ""
+    pub module: str = ""
+    pub source: str = ""
+    pub region: int = -1
+    pub test_only: bool = false
+    pub observed: bool = false
+    pub probing: bool = false
+    pub groups: list[ImportGroup] = []
+    pub rejected: list[str] = []
+
+    pub def original(self) -> str:
+        """The site's line as the search found it."""
+        return f"{self.indent}{self.visibility}use {self.path}::*;{self.tail}"
+
+    pub def key(self) -> str:
+        """The file and line that identify the site."""
+        return f"{self.file}:{self.line}"
+
+    pub def names(self) -> list[str]:
+        """Every name the site imports in any group."""
+        mut all: list[str] = []
+        for group in self.groups:
+            for name in group.names:
+                if name not in all:
+                    all.append(name)
+        return all
+
+    pub def has(self, name: str) -> bool:
+        """Whether some group of the site already imports `name`."""
+        return name in self.names()
+
+    pub def only_in_tests(self, name: str) -> bool:
+        """Whether the site imports `name` only into test builds: behind `#[cfg(test)]`, or at a test-only site."""
+        if self.test_only:
+            return self.has(name)
+        for group in self.groups:
+            if not group.test and name in group.names:
+                return false
+        return self.has(name)
+
+    pub def add(mut self, name: str, test: bool) -> bool:
+        """
+        Import `name` through the site, only in test builds when `test`; report whether anything changed.
+
+        A name a non-test build needs leaves the test-only groups, since an always-compiled group now carries it.
+        """
+        if name in self.rejected:
+            return false
+        mut moved = false
+        if not test:
+            for index in range(len(self.groups)):
+                if self.groups[index].test and name in self.groups[index].names:
+                    self.groups[index].names = [kept for kept in self.groups[index].names if kept != name]
+                    moved = true
+        if self.has(name):
+            return moved
+        self.insert(name, self.visibility, test)
+        return true
+
+    pub def insert(mut self, name: str, visibility: str, test: bool) -> None:
+        """Put `name` into the group of `visibility` and `test`, creating that group when it is missing."""
+        for index in range(len(self.groups)):
+            if self.groups[index].direct:
+                continue
+            if self.groups[index].visibility == visibility and self.groups[index].test == test:
+                self.groups[index].names.append(name)
+                return
+        self.groups.append(ImportGroup(visibility=visibility, test=test, names=[name]))
+
+    pub def reject(mut self, name: str) -> bool:
+        """Stop importing `name` through this site, because the compiler found no such name in its source."""
+        if name in self.rejected:
+            return false
+        self.rejected.append(name)
+        self.drop(name)
+        return true
+
+    pub def drop_always(mut self, name: str) -> bool:
+        """Stop importing `name` in the groups every build compiles, the ones without `#[cfg(test)]`."""
+        mut dropped = false
+        for index in range(len(self.groups)):
+            if not self.groups[index].test and name in self.groups[index].names:
+                self.groups[index].names = [kept for kept in self.groups[index].names if kept != name]
+                dropped = true
+        return dropped
+
+    pub def gate(mut self, name: str) -> bool:
+        """
+        Import `name` only in test builds: move it from each group every build compiles to that group's
+        `#[cfg(test)]` counterpart, under the same visibility. A test-only site needs no attribute.
+        """
+        if self.test_only:
+            return false
+        mut moved = false
+        for index in range(len(self.groups)):
+            if self.groups[index].test or self.groups[index].direct or name not in self.groups[index].names:
+                continue
+            visibility = self.groups[index].visibility.clone()
+            self.groups[index].names = [kept for kept in self.groups[index].names if kept != name]
+            gated = [group for group in self.groups if group.test and group.visibility == visibility]
+            if len([group for group in gated if name in group.names]) == 0:
+                self.insert(name, visibility, true)
+            moved = true
+        return moved
+
+    pub def drop(mut self, name: str) -> None:
+        """Remove `name` from every group of the site."""
+        for index in range(len(self.groups)):
+            self.groups[index].names = [kept for kept in self.groups[index].names if kept != name]
+
+    pub def import_trait(mut self, name: str, path: str, test: bool) -> bool:
+        """
+        Import a trait by its own path as `_` instead of by name through the site, because the site's module holds
+        it only as an `_` import, which a glob passes on and an explicit import cannot name.
+        """
+        _ = self.reject(name)
+        item = f"{path} as _"
+        for index in range(len(self.groups)):
+            if self.groups[index].direct and self.groups[index].test == test:
+                if item in self.groups[index].names:
+                    return false
+                self.groups[index].names.append(item)
+                return true
+        self.groups.append(ImportGroup(visibility="", test=test, names=[item], direct=true))
+        return true
+
+    pub def import_module_only(mut self, name: str) -> bool:
+        """
+        Import only the module named `name` through the site, as `name::{self}`, in the group that imported the name:
+        the source also holds another item of that name, which the importing module defines itself.
+        """
+        for index in range(len(self.groups)):
+            if name in self.groups[index].names:
+                visibility = self.groups[index].visibility.clone()
+                test = self.groups[index].test
+                _ = self.reject(name)
+                self.insert(f"{name}::{{self}}", visibility, test)
+                return true
+        return false
+
+    pub def narrow(mut self, name: str) -> bool:
+        """
+        Re-export `name` one visibility step narrower, because the compiler refused to re-export it as widely.
+
+        The steps run `pub`, `pub(crate)`, then `pub(in M)` for each module `M` around the site from the outermost in,
+        and last a private import, visible in the site's module and its descendants: the widest the compiler accepts
+        is the visibility the item itself has, which the glob's binding had too.
+        """
+        mut found = -1
+        for index in range(len(self.groups)):
+            if found < 0 and name in self.groups[index].names and self.groups[index].visibility != "":
+                found = index
+        if found < 0:
+            return false
+        test = self.groups[found].test
+        narrower = narrower_visibility(self.groups[found].visibility, self.module)
+        self.groups[found].names = [kept for kept in self.groups[found].names if kept != name]
+        self.insert(name, narrower, test)
+        return true
+
+    pub def render(self, finished: bool) -> Option[str]:
+        """
+        The site's replacement line, or `None` when the finished rewrite removes it.
+
+        Every group is one `use` item on the same line, so line numbers never move; rustfmt splits them afterwards.
+        Groups render in a fixed order (always-compiled before test-only, wider visibility first) with sorted names.
+        A site that imports nothing keeps an empty list while builds run, or a probe name while it is unobserved;
+        the finished rewrite drops an observed empty site and restores an unobserved one, which no build compiled.
+        """
+        items = [self.item(group) for group in ordered_groups(self.groups) if len(group.names) > 0]
+        if len(items) > 0:
+            return Some(f"{self.indent}{" ".join(items)}{self.tail}")
+        if finished and self.observed:
+            return None
+        if finished:
+            return Some(self.original())
+        if self.probing:
+            return Some(f"{self.indent}{self.visibility}use {self.path}::{{{PROBE}}};{self.tail}")
+        return Some(f"{self.indent}{self.visibility}use {self.path}::{{}};{self.tail}")
+
+    def item(self, group: ImportGroup) -> str:
+        """The `use` items of one group: one through the site's path, or one per path of a direct group."""
+        mut prefix = ""
+        if group.test:
+            prefix = TEST_ATTRIBUTE
+        if group.direct:
+            return " ".join([f"{prefix}use {path};" for path in sorted(group.names)])
+        names = ", ".join(sorted(group.names))
+        return f"{prefix}{group.visibility}use {self.path}::{{{names}}};"
+
+
+pub def narrower_visibility(visibility: str, module: str) -> str:
+    """The next narrower visibility after `visibility` that a re-export in `module` can fall back to."""
+    levels = visibility_levels(module)
+    for index in range(len(levels) - 1):
+        if levels[index] == visibility:
+            return levels[index + 1]
+    return ""
+
+
+pub def visibility_levels(module: str) -> list[str]:
+    """
+    The visibilities an import in `module` can carry, widest first: `pub`, `pub(crate)`, `pub(in M)` for each
+    proper ancestor `M` of `module` below the crate root, and the private import.
+    """
+    mut levels: list[str] = ["pub ", "pub(crate) "]
+    segments = module.split("::")
+    for count in range(2, len(segments)):
+        levels.append(f"pub(in {"::".join(segments[:count])}) ")
+    levels.append("")
+    return levels
+
+
+pub def ordered_groups(groups: list[ImportGroup]) -> list[ImportGroup]:
+    """Always-compiled groups before test-only ones; within each, wider visibility first and direct paths last."""
+    mut ordered: list[ImportGroup] = []
+    for test in [false, true]:
+        for visibility in VISIBILITY_ORDER:
+            for group in groups:
+                if group.test == test and group.visibility == visibility and not group.direct:
+                    ordered.append(group.clone())
+        for group in groups:
+            if group.test == test and group.visibility not in VISIBILITY_ORDER and not group.direct:
+                ordered.append(group.clone())
+        for group in groups:
+            if group.test == test and group.direct:
+                ordered.append(group.clone())
+    return ordered
+
+
+pub def glob_sites(file: str, lines: list[str]) -> Result[list[GlobSite], str]:
+    """Every RS4 glob line of one file, in line order, before any rewrite."""
+    pattern = compile_pattern(GLOB_LINE)?
+    mut sites: list[GlobSite] = []
+    for index in range(len(lines)):
+        match pattern.captures(lines[index]):
+            Some(found) =>
+                sites.append(
+                    GlobSite(
+                        file=file,
+                        line=index + 1,
+                        indent=found.group(1).unwrap_or(""),
+                        visibility=found.group(2).unwrap_or(""),
+                        path=found.group(3).unwrap_or(""),
+                        tail=found.group(4).unwrap_or(""),
+                        test_only=index > 0 and lines[index - 1].strip() == "#[cfg(test)]",
+                    ),
+                )
+            None => pass
+    return Ok(sites)

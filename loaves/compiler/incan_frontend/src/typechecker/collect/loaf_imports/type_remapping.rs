@@ -1,7 +1,11 @@
 //! Public library type remapping, type origins, artifact layouts, and nominal identities.
 
 use super::deferred_layouts::DeclaringScopes;
-use super::*;
+use super::{
+    Arc, BTreeMap, CanonicalSymbolId, HashMap, HashSet, LibraryManifest, ManifestExportRef, NominalTypeOriginExport,
+    ProviderFactKind, PublicLibraryTypeIdentity, Span, SymbolKind, TypeChecker, TypeInfo,
+    canonical_public_library_type_name, collect_nominal_type_origins, export_public_name,
+};
 use crate::library_manifest::TypeRef;
 use crate::library_manifest::install_record::{
     InstallExportKind, InstallNestedLayoutKind, LoafInstallRecord, is_nominal_export,

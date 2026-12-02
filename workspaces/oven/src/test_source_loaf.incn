@@ -4,9 +4,11 @@ from std.fs import Path
 from std.tempfile import TemporaryDirectory
 from compile_time_trust import DirectCoverage, MISSING_TRUST_CODE, decide_registry_from_coverage
 from files import write
+from home_paths import TOOLCHAIN
 from lock_format import LockDependency, LockFeatures, LockLoaf, LockToolchain, OvenLock, graph_identity, lock_text
 from registry_units import RegistryUnit, RegistryUnits
 from source_loaf import create_source_loaf, read_source_loaf
+from pub::incan_platform.error_text import io_result
 
 
 pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_none() -> Result[None, str]:
@@ -14,7 +16,7 @@ pub def test_source_loaf_carries_only_its_resolved_lock_and_adoption_carries_non
     A workspace member carries only its reachable lock entries inside its archive digest, while an adopted Loaf
     carries no lock. The checked reader rejects a digest mismatch before exposing either manifest or lock bytes.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     workspace = scratch.path().joinpath("workspace")
     member = workspace.joinpath("members/widgets")
     write_project(member)?
@@ -62,7 +64,7 @@ pub def test_only_directly_covered_source_loaves_extend_trust_through_exact_lock
     A publisher entry extends through its Loaf's checked lock only for the exact selected version and source digest.
     A project entry does not extend, and a Loaf covered through that lock cannot extend again through its own lock.
     """
-    scratch = TemporaryDirectory.try_new().map_err((error) => error.message())?
+    scratch = io_result(TemporaryDirectory.try_new())?
     publisher = source_fixture(
         scratch.path().joinpath("publisher"),
         "acme/widgets",
@@ -139,7 +141,7 @@ pub def test_only_directly_covered_source_loaves_extend_trust_through_exact_lock
 
 def write_project(root: Path) -> Result[None, str]:
     """Write the source files selected for the synthetic workspace member's source Loaf."""
-    root.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.joinpath("src").mkdir(true, true))?
     write(
         root.joinpath("loaf.toml"),
         "[project]\nname = \"acme/widgets\"\nversion = \"1.0.0\"\n",
@@ -191,7 +193,7 @@ def fixture_lock(macro_digest: str) -> Result[OvenLock, str]:
         format=1,
         mode="lowest",
         graph="",
-        toolchain=LockToolchain(version="0.6.0-dev.10", identity="sha256:compiler"),
+        toolchain=LockToolchain(version=TOOLCHAIN, identity="sha256:compiler"),
         loaves=[root, member, sibling, macro],
     )
     lock.graph = graph_identity(lock)?
@@ -228,7 +230,7 @@ def source_fixture(
         format=1,
         mode="lowest",
         graph="",
-        toolchain=LockToolchain(version="0.6.0-dev.10", identity="sha256:compiler"),
+        toolchain=LockToolchain(version=TOOLCHAIN, identity="sha256:compiler"),
         loaves=[own, selected],
     )
     lock.graph = graph_identity(lock)?
@@ -241,7 +243,7 @@ def source_fixture(
 
 def write_project_named(root: Path, name: str, version: str) -> Result[None, str]:
     """Write one named project for a source archive fixture."""
-    root.joinpath("src").mkdir(true, true).map_err((error) => error.message())?
+    io_result(root.joinpath("src").mkdir(true, true))?
     write(root.joinpath("loaf.toml"), f"[project]\nname = \"{name}\"\nversion = \"{version}\"\n")?
     write(root.joinpath("src/lib.incn"), "pub def value() -> int:\n    return 1\n")?
     return Ok(None)

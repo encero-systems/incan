@@ -15,6 +15,7 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::{NominalInstance, retain_frame_nominals};
 use crate::options::retain_body_carriers;
+use crate::plan_indices::plan_index;
 use crate::program_context::{ProgramContext, retain_nominal_tables};
 use crate::runtime_arguments::{RuntimeTypes, runtime_argument};
 use crate::runtime_frames::runtime_frame_adapter;
@@ -35,7 +36,7 @@ pub struct RuntimeRedirect {
 /// Settled runtime signatures, indexed without repeatedly walking already-built function plans.
 #[derive(Default)]
 pub struct RuntimeRedirects {
-    pub entries: BTreeMap<String, Vec<i64>>,
+    pub entries: BTreeMap<String, Vec<usize>>,
     pub bindings: Vec<RuntimeRedirect>,
     pub native: BTreeMap<String, bool>,
     pub deferred: BTreeMap<String, bool>,
@@ -514,7 +515,7 @@ pub fn runtime_owned_slots(body: &Body, external: &ExternalFunction) -> Result<V
                     if parameter.mutable {
                         return Err("unsupported governed runtime mutable captured callable parameter".into());
                     }
-                    owned.push(slot as i64);
+                    owned.push(plan_index(slot));
                 }
                 _ => return Err("invalid governed runtime captured callable outside a generic value slot".into()),
             }
@@ -693,7 +694,7 @@ fn retain_runtime_redirect(
         }
         return Ok(());
     }
-    let index = redirects.bindings.len() as i64;
+    let index = redirects.bindings.len();
     redirects.entries.entry(external.path.clone()).or_default().push(index);
     redirects.bindings.push(RuntimeRedirect {
         selected,
@@ -738,6 +739,6 @@ fn runtime_redirect(redirects: &RuntimeRedirects, selected: &CalleeKind) -> Opti
     let indices = redirects.entries.get(path)?;
     indices
         .iter()
-        .map(|index| *index as usize)
+        .copied()
         .find(|position| redirects.bindings[*position].selected == *selected)
 }

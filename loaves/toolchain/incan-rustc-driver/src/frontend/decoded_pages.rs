@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use incan_frontend::checker_records::GraphBodyRecord;
 
+use crate::byte_lengths::recorded_length;
 use crate::native_search::FileGeneration;
 
 /// Distinct decoded values and file observations retained by this worker.
@@ -84,7 +85,7 @@ pub(super) fn remember(
         pages.bytes = 0;
     }
     if pages.pages.insert((digest, typed), record.clone()).is_none() {
-        pages.bytes += bytes as u64;
+        pages.bytes += recorded_length(bytes);
     }
     remember_generation(pages, generation, digest, typed);
 }

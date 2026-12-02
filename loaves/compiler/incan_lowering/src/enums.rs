@@ -1,5 +1,6 @@
 //! Canonical normal-enum layouts and identity-checked native construction and pattern admission.
 
+use incan_lang::lang::derives::{self, DeriveId};
 use incan_mir_plan_native::{EnumDeclaration as PlanEnumDeclaration, EnumVariant, PlanType, source_span};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
@@ -7,9 +8,10 @@ use incan_semantics_core::body_ir::{
     FieldlessEnumVariantTarget, OwnershipFact, Pattern, ValueEnumBacking,
 };
 
-use crate::decls::{ViewLifetimeLayout, library_enum_item, serde_propagation, with_serde_derives};
+use crate::decls::{ViewLifetimeLayout, has_derive, library_enum_item, serde_propagation, with_serde_derives};
 use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
+use crate::plan_indices::plan_index;
 
 use crate::nominal_instances::nominal_symbol;
 use crate::symbols::model_symbol;
@@ -24,7 +26,7 @@ pub fn enum_type(declarations: &[SourceEnumDeclaration], ty: &IncanType) -> Opti
     declarations
         .iter()
         .position(|declaration| declaration.carrier_name() == name)
-        .map(|index| PlanType::Enum(index as i64, model_symbol(&name)))
+        .map(|index| PlanType::Enum(plan_index(index), model_symbol(&name)))
 }
 
 /// Copy checked source-order variants and derives into the native declaration plan.
@@ -82,9 +84,12 @@ pub fn lower_enum_declarations(
         let selected = with_serde_derives(declaration.derives.clone(), &declaration.name, &reached);
         let mut derives: Vec<String> = Vec::new();
         if item.is_empty() {
-            derives = selected.into_iter().filter(|derive| derive != "Display").collect();
-        } else if declaration.derives.iter().any(|derive| derive == "Copy") {
-            derives.push("Copy".into());
+            derives = selected
+                .into_iter()
+                .filter(|derive| derives::from_str(derive) != Some(DeriveId::Display))
+                .collect();
+        } else if has_derive(&declaration.derives, DeriveId::Copy) {
+            derives.push(derives::as_str(DeriveId::Copy).into());
         }
         let (raw_kind, raw_values) = value_enum_raw_values(module, declaration)?;
         let mut view_lifetime_count = 0;
@@ -153,7 +158,7 @@ pub fn variant_index(
     for (owner, declaration) in declarations.iter().enumerate() {
         match expected {
             PlanType::Enum(selected, _) => {
-                if owner as i64 != *selected {
+                if plan_index(owner) != *selected {
                     continue;
                 }
             }
@@ -238,7 +243,7 @@ pub fn pattern_variant(declaration: &SourceEnumDeclaration, pattern: &Pattern) -
                         return Err("invalid Body IR enum pattern layout".into());
                     }
                     validate_payload_patterns(fields)?;
-                    return Ok(slot as i64);
+                    return Ok(plan_index(slot));
                 }
             }
         }
@@ -253,7 +258,7 @@ pub fn pattern_variant(declaration: &SourceEnumDeclaration, pattern: &Pattern) -
                     && target.variant_declaration_id == variant.direct_declaration_id
                     && variant.fields.is_empty()
                 {
-                    return Ok(slot as i64);
+                    return Ok(plan_index(slot));
                 }
             }
         }
@@ -315,7 +320,7 @@ pub fn validate_unit_comparison(
     let Some(declaration) = usize::try_from(*owner).ok().and_then(|index| declarations.get(index)) else {
         return Err("unsupported Body IR non-source enum comparison".into());
     };
-    if !declaration.derives.iter().any(|derive| derive == "PartialEq") {
+    if !has_derive(&declaration.derives, DeriveId::PartialEq) {
         return Err("unsupported Body IR enum comparison without retained equality".into());
     }
     if declaration.variants.iter().any(|variant| !variant.fields.is_empty()) {
@@ -338,7 +343,7 @@ pub fn validate_unit_ordering(declarations: &[SourceEnumDeclaration], ty: &PlanT
     if !declaration
         .derives
         .iter()
-        .any(|derive| derive == "PartialOrd" || derive == "Ord")
+        .any(|derive| matches!(derives::from_str(derive), Some(DeriveId::PartialOrd | DeriveId::Ord)))
     {
         return Err("unsupported Body IR enum ordering without a derived order".into());
     }

@@ -1,5 +1,7 @@
 //! Scalar, collection, and nominal layout admission from canonical frontend records.
 
+use crate::decls::has_derive;
+use incan_lang::lang::derives::DeriveId;
 use incan_mir_plan_native::{
     Carrier, EnumDeclaration, FieldProjection, ListLeaf, Local, Place, PlanType, Projection, SourceSpan,
     carrier_position, is_carrier_index, tuple_element_type,
@@ -17,6 +19,7 @@ use crate::generators::generator_type;
 use crate::layout_types::{native_source_type as retained_type, stored_field_type};
 use crate::native_type_identity::{ConstructorIndex, native_owner, representation_arguments};
 use crate::nominal_instances::nominal_symbol;
+use crate::plan_indices::{plan_index, table_position};
 use crate::ranges::range_field;
 use crate::symbols::model_symbol;
 use crate::tuples::{generic_tuple_type, tuple_slot, type_name};
@@ -110,7 +113,10 @@ fn named_model_type(declarations: &[NominalDeclaration], retained_name: &str) ->
         None
     };
     if let Some(owner) = owner {
-        return Ok(PlanType::Model(owner as i64, model_symbol(&declarations[owner].name)));
+        return Ok(PlanType::Model(
+            plan_index(owner),
+            model_symbol(&declarations[owner].name),
+        ));
     }
     let source_name = rejected_nominal_name(declarations, retained_name);
     Err(format!("unsupported Body IR nominal type {source_name}"))
@@ -139,7 +145,10 @@ fn retained_nominal_type(
         }
         retained.push(declaration.name.clone());
         if declaration.name == name {
-            return Ok(Some(PlanType::Model(index as i64, model_symbol(&declaration.name))));
+            return Ok(Some(PlanType::Model(
+                plan_index(index),
+                model_symbol(&declaration.name),
+            )));
         }
     }
     Err(format!(
@@ -185,9 +194,9 @@ pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Re
         for (index, declaration) in declarations.iter().enumerate() {
             if declaration.name == *name
                 && model_equality(declaration)
-                && declaration.derives.iter().any(|derive| derive == "Hash")
+                && has_derive(&declaration.derives, DeriveId::Hash)
             {
-                return Ok(ListLeaf::Model(index as i64, name.clone()));
+                return Ok(ListLeaf::Model(plan_index(index), name.clone()));
             }
         }
     }
@@ -196,7 +205,7 @@ pub fn hashed_element(declarations: &[NominalDeclaration], ty: &IncanType) -> Re
 
 /// Require a checked derive or the explicit canonical source equality witness before hashed carrier admission.
 fn model_equality(declaration: &NominalDeclaration) -> bool {
-    declaration.derives.iter().any(|derive| derive == "Eq") || declaration.comparison_equality.is_some()
+    has_derive(&declaration.derives, DeriveId::Eq) || declaration.comparison_equality.is_some()
 }
 
 /// The declaration tables a checked place projects through.
@@ -237,7 +246,7 @@ pub fn model_prefix(
     let Some(local) = value.local_id() else {
         return Err("unsupported Body IR global place".into());
     };
-    let index = local.index() as i64 + 1;
+    let index = i64::from(local.0) + 1;
     let place = |projection: Projection| {
         Ok(Place {
             local: index,
@@ -245,7 +254,7 @@ pub fn model_prefix(
             span: span.clone(),
         })
     };
-    let slot_type = &locals[(index + offset) as usize].ty;
+    let slot_type = &locals[table_position(index + offset)].ty;
     // RFC 164: a projection of what a reference-valued local borrows (`(*x).field`) is a projection of the local,
     // which reaches its referent's fields itself.
     if count > 1 && matches!(value.projection.first(), Some(PlaceElem::Deref)) {
@@ -262,7 +271,7 @@ pub fn model_prefix(
         if count == 0 {
             return place(Projection::Deref(PlanType::Model(owner, name)));
         }
-        let root = PlanType::Model(owner, tables.declarations[owner as usize].name.clone());
+        let root = PlanType::Model(owner, tables.declarations[table_position(owner)].name.clone());
         let fields = field_path(tables, root, &value.projection, count)?;
         if fields.len() == 1 {
             return place(Projection::DerefField(fields[0].slot, fields[0].ty.clone()));
@@ -395,10 +404,10 @@ fn field_projection(
             let PlanType::Enum(owner, _) = root else {
                 return Err("invalid Body IR optional projection carrier".into());
             };
-            if !is_carrier_index(*owner) || carrier_position(*owner) as usize >= tables.intrinsics.len() {
+            if !is_carrier_index(*owner) || table_position(carrier_position(*owner)) >= tables.intrinsics.len() {
                 return Err("invalid Body IR optional projection carrier".into());
             }
-            let carrier = &tables.intrinsics[carrier_position(*owner) as usize];
+            let carrier = &tables.intrinsics[table_position(carrier_position(*owner))];
             let ty = resolve(payload_type)?;
             if carrier.carrier != Carrier::Option
                 || carrier.variants.len() != 2
@@ -426,7 +435,7 @@ fn field_projection(
     match root {
         PlanType::Model(owner, _) => {
             // Borrow the layout: each field step of every place reaches here, so a copied declaration dominates.
-            let declaration = &tables.declarations[*owner as usize];
+            let declaration = &tables.declarations[table_position(*owner)];
             let slot = field_slot(projection, declaration)?;
             let ty = stored_field_type(
                 tables.constructors,
@@ -437,11 +446,14 @@ fn field_projection(
                 slot,
                 tables.intrinsics,
             )?;
-            Ok(FieldProjection::new(slot as i64, ty))
+            Ok(FieldProjection::new(plan_index(slot), ty))
         }
         PlanType::Tuple(elements) => {
-            let slot = tuple_slot(projection, elements.len() as i64)?;
-            Ok(FieldProjection::new(slot, tuple_element_type(&elements[slot as usize])))
+            let slot = tuple_slot(projection, plan_index(elements.len()))?;
+            Ok(FieldProjection::new(
+                slot,
+                tuple_element_type(&elements[table_position(slot)]),
+            ))
         }
         PlanType::RangeValue => range_field(projection),
         _ => Err(format!(
@@ -548,7 +560,7 @@ pub fn constructor_index(
     for (index, declaration) in declarations.iter().enumerate() {
         match expected {
             PlanType::Model(owner, _) => {
-                if index as i64 != *owner {
+                if plan_index(index) != *owner {
                     continue;
                 }
             }

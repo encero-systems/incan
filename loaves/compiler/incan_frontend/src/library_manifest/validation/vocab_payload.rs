@@ -1,6 +1,6 @@
 //! Vocab payload, scoped symbol and scoped surface descriptor, and soft keyword validation.
 
-use super::*;
+use super::{HashSet, LibraryManifestError, sha256_digest, validate_relative_artifact_path};
 
 /// Validate the optional vocab payload and its desugarer artifact metadata.
 ///

@@ -183,8 +183,8 @@ fn imported_owner(plan: &Plan, signature: &[PlanType]) -> Result<Option<String>,
                 if held != signature {
                     continue;
                 }
-                if selected.as_ref().is_some_and(|owner: &String| {
-                    owner != alias && owner.split("::").next() != alias.split("::").next()
+                if selected.as_deref().is_some_and(|owner: &str| {
+                    owner != alias.as_str() && owner.split("::").next() != alias.split("::").next()
                 }) {
                     return Err(PlanError::Unsupported {
                         function: declaration.name.clone(),

@@ -3,7 +3,7 @@
 
 use super::input_flow::{self, Reader};
 use super::types::{parameter_fields, read_parameters, read_type, type_fields};
-use super::{BodyLocal, Fields, NodeBindingError, Positions, span_of};
+use super::{BodyLocal, Fields, NodeBindingError, Positions, Span, span_of};
 use crate::ast::Receiver;
 use crate::typechecker::ownership_contracts::{InputCall, InputCallKind, InputFlow, LocalMode, Unavailable, flow};
 use incan_lang::lang::types::ownership;
@@ -140,150 +140,186 @@ pub(super) fn restore(positions: &Positions, local: &mut BodyLocal, row: &[Strin
     };
     let mut reader = Reader::new(positions, &row[4..]);
     match (row[0].as_str(), row[2].as_str()) {
-        ("input-copy", "types") => {
-            if schema != 2 {
-                return Err(NodeBindingError::Unsupported("input-copy record schema"));
-            }
-            let owner = reader.identity()?;
-            if span_of(&owner) != anchor || local.protocols.explicit_input_copy.contains_key(&owner) {
-                return Err(NodeBindingError::WrongOwner);
-            }
-            let mut decisions = HashMap::new();
-            let mut previous = String::new();
-            for _ in 0..reader.count()? {
-                let before = reader.values.as_slice();
-                let ty = read_type(&mut reader.values)?;
-                let mut canonical = Vec::new();
-                type_fields(&ty, &mut canonical)?;
-                let consumed = before.len() - reader.values.len();
-                if canonical.as_slice() != &before[..consumed] {
-                    return Err(NodeBindingError::InvalidField("noncanonical checked Copy type".into()));
-                }
-                input_flow::ordered_key(&mut previous, before, reader.values.len())?;
-                let supported = reader.boolean()?;
-                if decisions.insert(ty, supported).is_some() {
-                    return Err(NodeBindingError::InvalidField("duplicate checked Copy type".into()));
-                }
-            }
-            reader.finish()?;
-            local.protocols.explicit_input_copy.insert(owner, decisions);
-        }
-        ("input-call", "contract") => {
-            if schema != 1 {
-                return Err(NodeBindingError::Unsupported("input-call record schema"));
-            }
-            let kind = match reader.token()? {
-                "explicit" => InputCallKind::Explicit,
-                "ordinary" => InputCallKind::Ordinary,
-                "indirect" => InputCallKind::Indirect,
-                _ => return Err(NodeBindingError::MissingNode),
-            };
-            let owner = match reader.token()? {
-                "none" => None,
-                "some" => Some(reader.identity()?),
-                _ => return Err(NodeBindingError::MissingNode),
-            };
-            let callee = reader.identity()?;
-            let receiver = match reader.token()? {
-                "none" => None,
-                "shared" => Some(Receiver::Immutable),
-                "exclusive" => Some(Receiver::Mutable),
-                _ => return Err(NodeBindingError::MissingNode),
-            };
-            let parameters = read_parameters(&mut reader.values)?;
-            if local
-                .protocols
-                .explicit_input_calls
-                .insert(
-                    anchor,
-                    InputCall {
-                        site: anchor,
-                        kind,
-                        owner,
-                        callee,
-                        receiver,
-                        parameters,
-                    },
-                )
-                .is_some()
-            {
-                return Err(NodeBindingError::MissingNode);
-            }
-        }
-        ("input-local", "mode") => {
-            if schema != 1 {
-                return Err(NodeBindingError::Unsupported("input-local record schema"));
-            }
-            let binding = reader.identity()?;
-            if span_of(&binding) != anchor {
-                return Err(NodeBindingError::WrongOwner);
-            }
-            let owner = reader.identity()?;
-            let name = reader.token()?;
-            let mode = ownership::from_str(name)
-                .filter(|mode| mode.as_str() == name)
-                .ok_or(NodeBindingError::MissingNode)?;
-            let writable = reader.boolean()?;
-            let annotation = reader.span()?;
-            let value_type = read_type(&mut reader.values)?;
-            if local
-                .protocols
-                .explicit_local_modes
-                .insert(
-                    binding,
-                    LocalMode {
-                        owner,
-                        mode,
-                        value_type,
-                        writable,
-                        annotation,
-                    },
-                )
-                .is_some()
-            {
-                return Err(NodeBindingError::MissingNode);
-            }
-        }
-        ("input-flow", "graph") => {
-            if !matches!(schema, 5 | 6) {
-                return Err(NodeBindingError::Unsupported("input-flow record schema"));
-            }
-            let (owner, flow) = match reader.token()? {
-                "unavailable" => {
-                    let owner = reader.identity()?;
-                    let span = reader.span()?;
-                    let reason = reader.token()?.to_owned();
-                    if reason.is_empty() {
-                        return Err(NodeBindingError::MissingNode);
-                    }
-                    (owner, InputFlow::Unavailable(Unavailable { span, reason }))
-                }
-                state @ ("checked" | "invalid") => {
-                    let checked = state == "checked";
-                    let graph = reader.graph(schema)?;
-                    let owner = graph.owner.clone();
-                    let analysis = flow::analyze(&graph);
-                    let flow = if checked {
-                        InputFlow::Checked {
-                            graph,
-                            analysis: analysis.map_err(|fault| NodeBindingError::InvalidField(fault.0.into()))?,
-                        }
-                    } else {
-                        let fault = analysis.err().ok_or(NodeBindingError::MissingNode)?;
-                        if reader.token()? != fault.0 {
-                            return Err(NodeBindingError::MissingNode);
-                        }
-                        InputFlow::Invalid { graph, fault }
-                    };
-                    (owner, flow)
-                }
-                _ => return Err(NodeBindingError::MissingNode),
-            };
-            if span_of(&owner) != anchor || local.protocols.explicit_input_flow.insert(owner, flow).is_some() {
-                return Err(NodeBindingError::WrongOwner);
-            }
-        }
+        ("input-copy", "types") => restore_input_copy(&mut reader, local, anchor, schema)?,
+        ("input-call", "contract") => restore_input_call(&mut reader, local, anchor, schema)?,
+        ("input-local", "mode") => restore_input_local(&mut reader, local, anchor, schema)?,
+        ("input-flow", "graph") => restore_input_flow(&mut reader, local, anchor, schema)?,
         _ => return Err(NodeBindingError::MissingNode),
     }
     reader.finish()
+}
+
+/// An explicit input Copy decision per checked type, in canonical type order.
+fn restore_input_copy(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+    schema: usize,
+) -> Result<(), NodeBindingError> {
+    if schema != 2 {
+        return Err(NodeBindingError::Unsupported("input-copy record schema"));
+    }
+    let owner = reader.identity()?;
+    if span_of(&owner) != anchor || local.protocols.explicit_input_copy.contains_key(&owner) {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    let mut decisions = HashMap::new();
+    let mut previous = String::new();
+    for _ in 0..reader.count()? {
+        let before = reader.values.as_slice();
+        let ty = read_type(&mut reader.values)?;
+        let mut canonical = Vec::new();
+        type_fields(&ty, &mut canonical)?;
+        let consumed = before.len() - reader.values.len();
+        if canonical.as_slice() != &before[..consumed] {
+            return Err(NodeBindingError::InvalidField("noncanonical checked Copy type".into()));
+        }
+        input_flow::ordered_key(&mut previous, before, reader.values.len())?;
+        let supported = reader.boolean()?;
+        if decisions.insert(ty, supported).is_some() {
+            return Err(NodeBindingError::InvalidField("duplicate checked Copy type".into()));
+        }
+    }
+    reader.finish()?;
+    local.protocols.explicit_input_copy.insert(owner, decisions);
+    Ok(())
+}
+
+/// An explicit input call contract at its site.
+fn restore_input_call(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+    schema: usize,
+) -> Result<(), NodeBindingError> {
+    if schema != 1 {
+        return Err(NodeBindingError::Unsupported("input-call record schema"));
+    }
+    let kind = match reader.token()? {
+        "explicit" => InputCallKind::Explicit,
+        "ordinary" => InputCallKind::Ordinary,
+        "indirect" => InputCallKind::Indirect,
+        _ => return Err(NodeBindingError::MissingNode),
+    };
+    let owner = match reader.token()? {
+        "none" => None,
+        "some" => Some(reader.identity()?),
+        _ => return Err(NodeBindingError::MissingNode),
+    };
+    let callee = reader.identity()?;
+    let receiver = match reader.token()? {
+        "none" => None,
+        "shared" => Some(Receiver::Immutable),
+        "exclusive" => Some(Receiver::Mutable),
+        _ => return Err(NodeBindingError::MissingNode),
+    };
+    let parameters = read_parameters(&mut reader.values)?;
+    if local
+        .protocols
+        .explicit_input_calls
+        .insert(
+            anchor,
+            InputCall {
+                site: anchor,
+                kind,
+                owner,
+                callee,
+                receiver,
+                parameters,
+            },
+        )
+        .is_some()
+    {
+        return Err(NodeBindingError::MissingNode);
+    }
+    Ok(())
+}
+
+/// An explicit local ownership mode for its binding.
+fn restore_input_local(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+    schema: usize,
+) -> Result<(), NodeBindingError> {
+    if schema != 1 {
+        return Err(NodeBindingError::Unsupported("input-local record schema"));
+    }
+    let binding = reader.identity()?;
+    if span_of(&binding) != anchor {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    let owner = reader.identity()?;
+    let name = reader.token()?;
+    let mode = ownership::from_str(name)
+        .filter(|mode| mode.as_str() == name)
+        .ok_or(NodeBindingError::MissingNode)?;
+    let writable = reader.boolean()?;
+    let annotation = reader.span()?;
+    let value_type = read_type(&mut reader.values)?;
+    if local
+        .protocols
+        .explicit_local_modes
+        .insert(
+            binding,
+            LocalMode {
+                owner,
+                mode,
+                value_type,
+                writable,
+                annotation,
+            },
+        )
+        .is_some()
+    {
+        return Err(NodeBindingError::MissingNode);
+    }
+    Ok(())
+}
+
+/// An owner's input flow: checked or invalid with its graph, or unavailable with its reason.
+fn restore_input_flow(
+    reader: &mut Reader<'_>,
+    local: &mut BodyLocal,
+    anchor: Span,
+    schema: usize,
+) -> Result<(), NodeBindingError> {
+    if !matches!(schema, 5 | 6) {
+        return Err(NodeBindingError::Unsupported("input-flow record schema"));
+    }
+    let (owner, flow) = match reader.token()? {
+        "unavailable" => {
+            let owner = reader.identity()?;
+            let span = reader.span()?;
+            let reason = reader.token()?.to_owned();
+            if reason.is_empty() {
+                return Err(NodeBindingError::MissingNode);
+            }
+            (owner, InputFlow::Unavailable(Unavailable { span, reason }))
+        }
+        state @ ("checked" | "invalid") => {
+            let checked = state == "checked";
+            let graph = reader.graph(schema)?;
+            let owner = graph.owner.clone();
+            let analysis = flow::analyze(&graph);
+            let flow = if checked {
+                InputFlow::Checked {
+                    graph,
+                    analysis: analysis.map_err(|fault| NodeBindingError::InvalidField(fault.0.into()))?,
+                }
+            } else {
+                let fault = analysis.err().ok_or(NodeBindingError::MissingNode)?;
+                if reader.token()? != fault.0 {
+                    return Err(NodeBindingError::MissingNode);
+                }
+                InputFlow::Invalid { graph, fault }
+            };
+            (owner, flow)
+        }
+        _ => return Err(NodeBindingError::MissingNode),
+    };
+    if span_of(&owner) != anchor || local.protocols.explicit_input_flow.insert(owner, flow).is_some() {
+        return Err(NodeBindingError::WrongOwner);
+    }
+    Ok(())
 }

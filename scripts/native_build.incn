@@ -23,6 +23,7 @@ from release_support import (
     run_step,
     start_background_step,
 )
+from check_support import io_result, json_result, make_directory, read, write
 
 const GIB: int = 1073741824
 pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
@@ -194,11 +195,11 @@ pub def build_standard_packages(
 ) -> Result[None, str]:
     """Build each profile in dependency-ready waves while compiling independent standard packages concurrently."""
     standards = context.evidence.joinpath(f"{phase_prefix}standards")
-    standards.mkdir(true, true).map_err((error) => error.message())?
+    make_directory(standards)?
     for selected in profiles:
         profile = standard_profile_name(selected)
         admitted = standards.joinpath(f"{profile}-admitted.txt")
-        admitted.write_text("", "utf-8", "strict", None).map_err((error) => error.message())?
+        write(admitted, "")?
         build_standard_package(context, helper, STANDARD_PACKAGES[0], profile, admitted, phase_prefix)?
         for wave in standard_build_waves():
             build_standard_wave(context, helper, wave, profile, admitted, phase_prefix)?
@@ -413,9 +414,9 @@ pub def share_seed_generations(seed: Path, destination: Path, name: str) -> Resu
     if not source.exists():
         return Ok(None)
     owned = destination.joinpath(name)
-    owned.mkdir(true, true).map_err((error) => error.message())?
-    for generation in source.iterdir().map_err((error) => error.message())?:
-        owned.joinpath(generation.name()).symlink_to(generation).map_err((error) => error.message())?
+    make_directory(owned)?
+    for generation in io_result(source.iterdir())?:
+        io_result(owned.joinpath(generation.name()).symlink_to(generation))?
     return Ok(None)
 
 
@@ -464,8 +465,8 @@ def prepare_standard_package(
     sysroot = absolute(manifest_text(manifest, "sysroot")?, toolchain)
     requested_graph = codegraph_on_request(manifest)?
     parent = toolchain.joinpath(f"loaves/{name}")
-    parent.mkdir(true, true).map_err((error) => error.message())?
-    temporary = TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)).map_err((error) => error.message())?
+    make_directory(parent)?
+    temporary = io_result(TemporaryDirectory.try_new_with(f".{profile}.", "", Some(parent)))?
     staged = temporary.path()
     unit = staged.joinpath(f"{name}.unit.json")
     phase = f"{phase_prefix}std-{package}-{profile}"
@@ -573,7 +574,7 @@ def compile_library_step(
 ) -> Result[Step, str]:
     """Describe one native library compiler child that retains its graph from the same checked activation."""
     arguments_file = Path(f"{unit.0}.arguments")
-    flags = lines(arguments_file.read_text("utf-8", "strict").map_err((error) => error.message())?)
+    flags = lines(read(arguments_file)?)
     arguments = ["--unit", unit.0, name, output.joinpath(f"lib{name}.rlib").0, sysroot.0, "--library"] + flags
     return Ok(
         Step(
@@ -680,10 +681,7 @@ def helper_json(
     output = command.output().map_err((error) => f"cannot run {phase}: {error}")?
     stdout = RustString.from_utf8_lossy(output.stdout).into_owned()
     stderr = RustString.from_utf8_lossy(output.stderr).into_owned()
-    context.evidence
-        .joinpath(f"{phase}.log")
-        .write_text(stdout + stderr, "utf-8", "strict", None)
-        .map_err((error) => error.message())?
+    write(context.evidence.joinpath(f"{phase}.log"), stdout + stderr)?
     append_timing(context.timings, phase, started.elapsed().as_secs_f64())?
     finish_native_trace(context.trace, span)?
     if not output.status.success():
@@ -692,7 +690,7 @@ def helper_json(
     return JsonValue.parse(stdout).map_err((error) => f"{phase}: {error.message()}")
 
 
-def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:
+pub def require_native_step(context: NativeContext, child: Step) -> Result[None, str]:
     """Run one native phase, append its wall duration, and preserve the failing phase's exact log."""
     name = str(child.name)
     log = child.log.clone()
@@ -708,7 +706,7 @@ def require_native_step(context: NativeContext, child: Step) -> Result[None, str
     return Ok(None)
 
 
-def common_environment(context: NativeContext) -> Dict[str, str]:
+pub def common_environment(context: NativeContext) -> Dict[str, str]:
     """Pair the selected builder and its Rust workers with the same release home."""
     return {
         "INCAN_HOME": context.home.0,
@@ -726,7 +724,7 @@ def common_environment(context: NativeContext) -> Dict[str, str]:
     }
 
 
-def step(
+pub def step(
     context: NativeContext,
     name: str,
     executable: str,
@@ -769,7 +767,7 @@ pub def tool_build_plan(context: NativeContext, name: str, rebuild: bool, phase:
     if rebuild:
         stamp = Path(f"{output.0}.oven-inputs")
         if stamp.is_file():
-            stamp.unlink().map_err((error) => error.message())?
+            io_result(stamp.unlink())?
     mut environment = common_environment(context)
     environment["OVEN_TRACE"] = "-"
     child = tool_build_step(context, project, environment, phase)
@@ -853,15 +851,9 @@ def prepare_support_project(context: NativeContext) -> Result[Path, str]:
     """Copy Oven sources into a release-owned root while sharing only immutable Loaf source inputs."""
     root = context.lane.joinpath("support-build")
     project = root.joinpath("workspaces/oven")
-    project.mkdir(true, true).map_err((error) => error.message())?
-    _ = context.repo
-        .joinpath("workspaces/oven/loaf.toml")
-        .copy(project.joinpath("loaf.toml"), true, false)
-        .map_err((error) => error.message())?
-    _ = context.repo
-        .joinpath("workspaces/oven/src")
-        .copy(project.joinpath("src"), true, false)
-        .map_err((error) => error.message())?
+    make_directory(project)?
+    _ = io_result(context.repo.joinpath("workspaces/oven/loaf.toml").copy(project.joinpath("loaf.toml"), true, false))?
+    _ = io_result(context.repo.joinpath("workspaces/oven/src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?
     return Ok(project)
@@ -890,7 +882,7 @@ def complete_build_plan(plan: NativeBuildPlan) -> Result[Path, str]:
     """Atomically copy one successful native build to its stable lane destination."""
     if not plan.output.is_file():
         return Err(f"{plan.name} build produced no executable: {plan.output.0}")
-    plan.destination.parent().mkdir(true, true).map_err((error) => error.message())?
+    make_directory(plan.destination.parent())?
     replace_copy(plan.output, plan.destination)?
     if plan.name == "lsp":
         replace_symlink(Path("../oven-bin/incan"), plan.destination.parent().joinpath("incan"))?
@@ -915,7 +907,7 @@ def tool_paths(context: NativeContext, name: str) -> Result[tuple[Path, Path, Pa
 
 def project_name(manifest: Path) -> Result[str, str]:
     """Read the first project `name` declaration from a Loaf manifest."""
-    text = manifest.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = read(manifest)?
     for line in text.split("\n"):
         stripped = line.strip()
         if stripped.startswith("name = \"") and stripped.endswith("\""):
@@ -927,16 +919,16 @@ def replace_directory(temporary: TemporaryDirectory, output: Path) -> Result[Non
     """Replace one profile only after its complete staged directory exists."""
     previous = Path(f"{output.0}.previous")
     if previous.exists():
-        previous.remove_tree().map_err((error) => error.message())?
+        io_result(previous.remove_tree())?
     if output.exists() or output.is_symlink():
-        _ = output.move(previous).map_err((error) => error.message())?
-    persisted = temporary.persist().map_err((error) => error.message())?
-    _ = persisted.move(output).map_err((error) => error.message())?
+        _ = io_result(output.move(previous))?
+    persisted = io_result(temporary.persist())?
+    _ = io_result(persisted.move(output))?
     if previous.exists() or previous.is_symlink():
         if previous.is_dir() and not previous.is_symlink():
-            previous.remove_tree().map_err((error) => error.message())?
+            io_result(previous.remove_tree())?
         else:
-            previous.unlink().map_err((error) => error.message())?
+            io_result(previous.unlink())?
     return Ok(None)
 
 
@@ -944,11 +936,11 @@ def replace_copy(source: Path, destination: Path) -> Result[None, str]:
     """Copy a complete executable beside its destination, then replace the directory entry."""
     staged = Path(f"{destination.0}.next")
     if staged.exists() or staged.is_symlink():
-        staged.unlink().map_err((error) => error.message())?
-    _ = source.copy(staged, true, true).map_err((error) => error.message())?
+        io_result(staged.unlink())?
+    _ = io_result(source.copy(staged, true, true))?
     if destination.exists() or destination.is_symlink():
-        destination.unlink().map_err((error) => error.message())?
-    _ = staged.move(destination).map_err((error) => error.message())?
+        io_result(destination.unlink())?
+    _ = io_result(staged.move(destination))?
     return Ok(None)
 
 
@@ -957,24 +949,24 @@ def replace_symlink(source: Path, destination: Path) -> Result[None, str]:
     staged = Path(f"{destination.0}.next")
     if staged.exists() or staged.is_symlink():
         if staged.is_dir() and not staged.is_symlink():
-            staged.remove_tree().map_err((error) => error.message())?
+            io_result(staged.remove_tree())?
         else:
-            staged.unlink().map_err((error) => error.message())?
-    staged.symlink_to(source).map_err((error) => error.message())?
+            io_result(staged.unlink())?
+    io_result(staged.symlink_to(source))?
     if destination.exists() or destination.is_symlink():
         if destination.is_dir() and not destination.is_symlink():
-            destination.remove_tree().map_err((error) => error.message())?
+            io_result(destination.remove_tree())?
         else:
-            destination.unlink().map_err((error) => error.message())?
-    _ = staged.move(destination).map_err((error) => error.message())?
+            io_result(destination.unlink())?
+    _ = io_result(staged.move(destination))?
     return Ok(None)
 
 
 def append_standard_packages(path: Path, packages: list[str]) -> Result[None, str]:
     """Extend the build's dependency roster with the newly admitted packages in publication order."""
-    text = path.read_text("utf-8", "strict").map_err((error) => error.message())?
+    text = read(path)?
     added = "\n".join(packages) + "\n"
-    return path.write_text(text + added, "utf-8", "strict", None).map_err((error) => error.message())
+    return write(path, text + added)
 
 
 def lines(text: str) -> list[str]:
@@ -990,8 +982,8 @@ def read_json(path: Path) -> Result[JsonValue, str]:
 
 def write_json(path: Path, value: JsonValue) -> Result[None, str]:
     """Write one pretty JSON document with a trailing newline."""
-    text = value.to_pretty_json().map_err((error) => error.message())? + "\n"
-    return path.write_text(text, "utf-8", "strict", None).map_err((error) => error.message())
+    text = json_result(value.to_pretty_json())? + "\n"
+    return write(path, text)
 
 
 def replace_json(path: Path, value: JsonValue) -> Result[None, str]:
@@ -999,17 +991,17 @@ def replace_json(path: Path, value: JsonValue) -> Result[None, str]:
     staged = Path(f"{path.0}.next")
     write_json(staged, value)?
     if path.exists() or path.is_symlink():
-        path.unlink().map_err((error) => error.message())?
-    _ = staged.move(path).map_err((error) => error.message())?
+        io_result(path.unlink())?
+    _ = io_result(staged.move(path))?
     return Ok(None)
 
 
 def entries(value: JsonValue, key: str) -> Result[list[JsonValue], str]:
     """Read an array field, or a root array when `key` is empty."""
     if key == "":
-        return value.expect_array().map_err((error) => error.message())
+        return json_result(value.expect_array())
     match value.get(key):
-        Some(found) => return found.expect_array().map_err((error) => error.message())
+        Some(found) => return json_result(found.expect_array())
         None => return Ok([])
 
 

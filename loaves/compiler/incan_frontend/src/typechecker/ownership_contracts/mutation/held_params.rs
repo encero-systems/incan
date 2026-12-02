@@ -1,6 +1,11 @@
 //! Changes through `mut` parameters and refusals of parameters held, passed or rebound.
 
-use super::*;
+use super::{
+    CallArg, CollectionTypeId, DictEntry, Expr, ListEntry, MatchBody, MutParameterCopy, ReceiverChange, ResolvedType,
+    Span, Spanned, SymbolKind, TypeChecker, TypeInfo, ViewAccess, ViewSource, bare_name, collection_type_id,
+    constructors, errors, pattern_binds_whole_value, place_root_name, trailing_value, value_is_bound_by_clauses,
+    value_is_rebound_by_pattern, value_is_rebound_in,
+};
 
 impl TypeChecker {
     /// Record that the current body changes the place `place` names, when it is rooted at a view or a caller-visible

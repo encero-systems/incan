@@ -10,6 +10,8 @@ use incan_mir_plan_native::{
     PlacedRecord, PositionChange, WirePositions, place_product_record, transform_product_positions,
 };
 
+use crate::plan_indices::plan_index;
+
 /// Translate every typed function, frame and runtime span together.
 pub fn relocate_product(encoded: &[u8], file: &str, line: i64) -> Result<Vec<u8>, String> {
     let change = PositionChange::Relocate(String::new(), 0, file.to_owned(), line);
@@ -32,7 +34,7 @@ pub fn indexed_product(encoded: &[u8], positions: &[(i64, i64)], file: &str, lin
 fn node_ordinals(positions: &[(i64, i64)]) -> HashMap<String, i64> {
     let mut ordinals = HashMap::new();
     for (index, (line, column)) in positions.iter().enumerate() {
-        ordinals.entry(format!("{line}:{column}")).or_insert(index as i64);
+        ordinals.entry(format!("{line}:{column}")).or_insert(plan_index(index));
     }
     ordinals
 }
