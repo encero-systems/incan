@@ -71,6 +71,7 @@ pub(super) fn lower_getter_body(
         decl_id: CompilerNodeId::declaration(facts.module_identity, &format!("{owner}::{}", property.node.name)),
         direct_call_id: CompilerNodeId::declaration_at(facts.module_identity, property.span),
         canonical: binding.and_then(|binding| binding.callable.identity.clone()),
+        implements: Vec::new(),
         name: property.node.name.clone(),
         span,
         type_parameters: Vec::new(),

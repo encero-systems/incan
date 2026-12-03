@@ -186,6 +186,11 @@ pub(super) fn project_compiled_frame(
         }
         locals.push(local);
     }
+    // The implemented traits name the frame; a private trait does not keep its implementer's frame unpublished.
+    let mut implements = source.implements.clone();
+    for implemented in &mut implements {
+        audit.rebase(&mut implemented.trait_identity);
+    }
     let frame = Body {
         nominal_instantiation: source.nominal_instantiation.clone(),
         trait_default_instantiation: source.trait_default_instantiation.clone(),
@@ -193,6 +198,7 @@ pub(super) fn project_compiled_frame(
         decl_id: identity.clone(),
         direct_call_id: identity,
         canonical: Some(canonical),
+        implements,
         name: source.name.clone(),
         span: source.span,
         return_type: source.return_type.clone(),

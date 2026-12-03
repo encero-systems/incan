@@ -82,6 +82,378 @@ pub def test_a_retained_record_whose_input_is_gone_is_compiled_fresh_after_one_r
     return owner_stop(binary(), home, store)
 
 
+pub def test_an_edit_above_a_method_leaves_its_unchanged_callers_calling_it() -> Result[None, str]:
+    """
+    A function of the program's own module calls an enum's methods there, and the program calls a static method of
+    another module. Three edits move them while the text of their callers stays as it was: a longer module docstring,
+    a default method the enum's trait gains above them, and a longer docstring of the other module. The callers' plans
+    are kept and still name the frames they call, so the program prints what a clean build of the same sources prints.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/reader.incn"), reader("A reader."))?
+    imports = ["reader import Reader"]
+    values = ["retreat(Direction.North)", "Reader.holding(7).value"]
+    write(app.joinpath("src/main.incn"), main_program("Headings.", imports, headings(""), values))?
+    assert run(app, home, store)?.value == "south\n7", "the first build"
+    summary = "Headings, each with the heading back."
+    write(app.joinpath("src/main.incn"), main_program(summary, imports, headings(""), values))?
+    mut printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-docstring"))?
+    assert printed == "south\n7", "a longer module docstring above the enum's methods"
+    write(app.joinpath("src/main.incn"), main_program(summary, imports, headings(whisper()), values))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-default"))?
+    assert printed == "south\n7", "a default method above the enum's methods"
+    write(app.joinpath("src/reader.incn"), reader("A reader holding the value it was built with."))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-static"))?
+    assert printed == "south\n7", "a longer docstring above a static method another module calls"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_overloads_leaves_each_caller_calling_its_own() -> Result[None, str]:
+    """
+    The program's own module declares two methods of one name that differ in their parameter, and two free functions
+    that do, each pair called by a function of that module and by the program. A longer docstring above them moves all
+    four while their callers' text stays as it was: each call still reaches the overload it named, and the program
+    prints what a clean build of the same sources prints.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    declarations = growing("Size") + "\n\n" + picking()
+    values = ["grown_size()", "Size.Large.grow(\"abc\")", "Size.Small.grow(2)", "picked()", "pick(2)"]
+    expected = "14\n13\n3\nnumber 1, word a\nnumber 2"
+    write(app.joinpath("src/main.incn"), main_program("Sizes.", [], declarations, values))?
+    assert run(app, home, store)?.value == expected, "the first build"
+    summary = "Sizes that grow by a number or by the length of a word."
+    write(app.joinpath("src/main.incn"), main_program(summary, [], declarations, values))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == expected, "a longer docstring above the program's own overloads"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_a_default_method_added_to_a_trait_two_enums_adopt_runs_for_each() -> Result[None, str]:
+    """
+    Two enums of the program's own module adopt a trait, and a function of that module calls each one's method. The
+    trait gains a default method above them while that function's text stays as it was, so the program prints the same;
+    then the program calls the default method on each enum, and each call runs that enum's own copy of it. Each warm
+    build prints what a clean build of the same sources prints.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    labeled = ["both()", "Tint.Pale.label()"]
+    write(app.joinpath("src/main.incn"), main_program("Labels.", [], labels(""), labeled))?
+    assert run(app, home, store)?.value == "large deep\npale", "the first build"
+    write(app.joinpath("src/main.incn"), main_program("Labels.", [], labels(whisper()), labeled))?
+    mut printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-default"))?
+    assert printed == "large deep\npale", "a default method above methods an unchanged function calls"
+    values = ["both()", "Tint.Pale.label()", "Size.Small.whisper()", "Tint.Deep.whisper()"]
+    write(app.joinpath("src/main.incn"), main_program("Labels.", [], labels(whisper()), values))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-calls"))?
+    assert printed == "large deep\npale\nsmall\ndeep", "the default method called on each enum"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_a_trait_overriding_a_default_keeps_each_trait_s_method() -> Result[None, str]:
+    """
+    A type adopts a trait that overrides a default method of the trait it extends, so a method of one name and
+    signature comes to it from two traits, and a function of the program's own module calls the method on that type
+    and on a type adopting only the extended trait. A longer docstring above the traits moves both methods while that
+    function's text stays as it was: each call still runs its own trait's method, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/main.incn"), main_program("Tags.", [], tiers(), ["tags()"]))?
+    assert run(app, home, store)?.value == "ranked named", "the first build"
+    write(app.joinpath("src/main.incn"), main_program("Tags, each from its own trait.", [], tiers(), ["tags()"]))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "ranked named", "a longer docstring above two traits' methods of one name"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_a_derived_model_leaves_its_callers_calling_its_methods() -> Result[None, str]:
+    """
+    A model of another module derives its JSON methods, and a function of the program calls the static method that
+    reads a model from JSON and the instance method that writes it. A longer docstring above the model moves the
+    derived methods while that function's text stays as it was: it still reaches them, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/points.incn"), points("Points."))?
+    write(app.joinpath("src/main.incn"), main_program("Shows.", ["points import Point"], showing(), ["show()"]))?
+    assert run(app, home, store)?.value == "{\"x\":1,\"y\":2}", "the first build"
+    write(app.joinpath("src/points.incn"), points("Points, each read from JSON and written back."))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "{\"x\":1,\"y\":2}", "a longer docstring above a model deriving its JSON methods"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_a_partial_leaves_its_callers_calling_it() -> Result[None, str]:
+    """
+    A partial presets an argument of a function of its module. One in another module and one in the program's own are
+    called by a function of the program. A longer docstring above each moves it while that function's text stays as it
+    was: it still calls both, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/requests.incn"), presets("Requests."))?
+    write(app.joinpath("src/main.incn"), main_program("Calls.", ["requests import get"], asking(), ["calls()"]))?
+    assert run(app, home, store)?.value == "GET /a, PING /b", "the first build"
+    write(app.joinpath("src/requests.incn"), presets("Requests, each with a method of its own."))?
+    mut printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-other"))?
+    assert printed == "GET /a, PING /b", "a longer docstring above a partial another module calls"
+    write(app.joinpath("src/main.incn"), main_program("Calls, two.", ["requests import get"], asking(), ["calls()"]))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-own"))?
+    assert printed == "GET /a, PING /b", "a longer docstring above a partial of the program's own module"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_a_decorated_function_leaves_its_callers_calling_it() -> Result[None, str]:
+    """
+    A function of another module is wrapped by a decorator, and a function of the program calls it. A longer docstring
+    above it moves the function and its decorator's frame while the caller's text stays as it was: it still calls the
+    decorated function, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/decorated.incn"), decorated("Decorated."))?
+    write(app.joinpath("src/main.incn"), main_program("Doubles.", ["decorated import doubled"], twice(), ["twice()"]))?
+    assert run(app, home, store)?.value == "8", "the first build"
+    write(app.joinpath("src/decorated.incn"), decorated("Decorated, each handed back by its decorator."))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "8", "a longer docstring above a decorated function another module calls"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_a_model_with_field_defaults_leaves_its_callers_building_it() -> Result[None, str]:
+    """
+    A model of another module gives each of its fields a default, and a function of the program builds it with none
+    given. A longer docstring above the model moves its constructor while the caller's text stays as it was: it still
+    builds the model with its defaults, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/boxes.incn"), boxes("Boxes."))?
+    write(app.joinpath("src/main.incn"), main_program("Opens.", ["boxes import Crate"], opening(), ["opened()"]))?
+    assert run(app, home, store)?.value == "plain 3", "the first build"
+    write(app.joinpath("src/boxes.incn"), boxes("Boxes, each built with its defaults."))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "plain 3", "a longer docstring above a model built with its field defaults"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_two_methods_of_one_signature_for_two_instantiations_of_one_trait_build_and_run() -> Result[None, str]:
+    """
+    A model implements one generic trait for two type arguments with two methods of one name and signature, which the
+    program never calls. It builds and runs, and again after a longer docstring above both methods, as a clean build
+    does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/main.incn"), main_program("Tags.", [], tagging("A box."), ["Boxed().n"]))?
+    assert run(app, home, store)?.value == "3", "the first build"
+    longer = tagging("A box, tagged two ways.")
+    write(app.joinpath("src/main.incn"), main_program("Tags.", [], longer, ["Boxed().n"]))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "3", "a longer docstring above both methods"
+    return owner_stop(binary(), home, store)
+
+
+def warm_like_clean(app: Path, home: Path, store: Path, clean: Path) -> Result[str, str]:
+    """
+    What the program prints when built from `store`. The build must keep some plan it made before, so an edit is not
+    answered by planning everything again, and a build of the same sources into the empty store `clean` must print the
+    same.
+    """
+    warm = run(app, home, store)?
+    assert required_int(warm.report, "plan_function_reuses")? > 0, "the warm build planned every function again"
+    fresh = run(app, home, clean)?
+    owner_stop(binary(), home, clean)?
+    assert fresh.value == warm.value, f"a clean build printed {fresh.value} where the warm build printed {warm.value}"
+    return Ok(warm.value)
+
+
+def tagging(summary: str) -> str:
+    """
+    A trait `Tag[T]` and a model `Boxed`, documented by `summary`, that implements it for `int` and for `str` with two
+    methods `label` of one signature.
+    """
+    mut source = "pub trait Tag[T]:\n    \"\"\"Anything tagged.\"\"\"\n\n    def label(self) -> str: ...\n\n\n"
+    source = source + "pub model Boxed with (Tag[int], Tag[str]):\n    \"\"\"" + summary + "\"\"\"\n\n"
+    source = source + "    pub n: int = 3\n\n    def label(self) -> str:\n        \"\"\"The number tag.\"\"\"\n"
+    source = source + "        return \"int\"\n\n    def label(self) -> str:\n        \"\"\"The word tag.\"\"\"\n"
+    return source + "        return \"str\"\n"
+
+
+def whisper() -> str:
+    """A default method of the trait `Labeled`, returning the label of whatever adopts it."""
+    return "    def whisper(self) -> str:\n        \"\"\"The label, quietly.\"\"\"\n        return self.label()\n"
+
+
+def main_program(summary: str, imports: list[str], declarations: str, values: list[str]) -> str:
+    """
+    A program documented by `summary` that imports each of `imports`, declares `declarations`, and prints each of
+    `values` on its own line.
+    """
+    head = "\"\"\"" + summary + "\"\"\"\n\n" + "".join([f"from {line}\n" for line in imports])
+    tail = "\n\ndef main() -> None:\n    \"\"\"Print each value.\"\"\"\n"
+    return head + "\n\n" + declarations + tail + "".join([f"    println({value})\n" for value in values])
+
+
+def growing(name: str) -> str:
+    """An enum `name` with two overloads of `grow`, one taking a number and one a word, and a function calling both."""
+    mut source = "pub enum " + name + ":\n    \"\"\"A size.\"\"\"\n\n    Small\n    Large\n\n"
+    source = source + "    pub def grow(self, by: int) -> int:\n        \"\"\"The size grown by a number.\"\"\"\n"
+    source = source + "        match self:\n            " + name + ".Small => return 1 + by\n"
+    source = source + "            " + name + ".Large => return 10 + by\n\n"
+    source = source + "    pub def grow(self, by: str) -> int:\n"
+    source = source + "        \"\"\"The size grown by the length of a word.\"\"\"\n        return self.grow(len(by))\n"
+    source = source + "\n\npub def grown_" + name.lower() + "() -> int:\n    \"\"\"Both sizes grown.\"\"\"\n"
+    return source + "    return " + name + ".Large.grow(1) + " + name + ".Small.grow(\"ab\")\n"
+
+
+def picking() -> str:
+    """Two free functions `pick`, one taking a number and one a word, and a function calling both."""
+    mut source = "pub def pick(value: int) -> str:\n    \"\"\"A number picked.\"\"\"\n"
+    source = source + "    return \"number \" + str(value)\n"
+    source = source + "\n\npub def pick(value: str) -> str:\n    \"\"\"A word picked.\"\"\"\n"
+    source = source + "    return \"word \" + value\n"
+    source = source + "\n\npub def picked() -> str:\n    \"\"\"One of each.\"\"\"\n"
+    return source + "    return pick(1) + \", \" + pick(\"a\")\n"
+
+
+def labels(default: str) -> str:
+    """A trait with `default` after its one method, two enums adopting it, and a function calling each one's method."""
+    mut source = "pub trait Labeled:\n    \"\"\"Anything that can name itself.\"\"\"\n\n"
+    source = source + "    def label(self) -> str: ...\n"
+    if default != "":
+        source = source + "\n" + default
+    source = source + adopter("Size", "Small", "Large") + adopter("Tint", "Pale", "Deep")
+    source = source + "\n\npub def both() -> str:\n    \"\"\"Both labels.\"\"\"\n"
+    return source + "    return Size.Large.label() + \" \" + Tint.Deep.label()\n"
+
+
+def adopter(name: str, first: str, second: str) -> str:
+    """An enum `name` adopting `Labeled`, its variants `first` and `second` labeled by their names in lowercase."""
+    mut source = "\n\npub enum " + name + " with Labeled:\n    \"\"\"Two kinds.\"\"\"\n\n"
+    source = source + "    " + first + "\n    " + second + "\n\n"
+    source = source + "    def label(self) -> str:\n        \"\"\"The kind named.\"\"\"\n        match self:\n"
+    source = source + "            " + name + "." + first + " => return \"" + first.lower() + "\"\n"
+    return source + "            " + name + "." + second + " => return \"" + second.lower() + "\"\n"
+
+
+def tiers() -> str:
+    """
+    A trait with a default method `tag`, a trait extending it that overrides `tag`, a model adopting each, and a
+    function calling `tag` on both models.
+    """
+    mut source = "pub trait Named:\n    \"\"\"Anything with a tag.\"\"\"\n\n    def tag(self) -> str:\n"
+    source = source + "        \"\"\"The plain tag.\"\"\"\n        return \"named\"\n"
+    source = source + "\n\npub trait Ranked with Named:\n    \"\"\"Anything with a ranked tag.\"\"\"\n\n"
+    source = source + "    def tag(self) -> str:\n        \"\"\"The ranked tag.\"\"\"\n        return \"ranked\"\n"
+    source = source + "\n\npub model Card with Ranked:\n    \"\"\"A card.\"\"\"\n\n    pub n: int = 0\n"
+    source = source + "\n\npub model Note with Named:\n    \"\"\"A note.\"\"\"\n\n    pub n: int = 0\n"
+    source = source + "\n\npub def tags() -> str:\n    \"\"\"Both tags.\"\"\"\n"
+    return source + "    return Card().tag() + \" \" + Note().tag()\n"
+
+
+def presets(summary: str) -> str:
+    """A module documented by `summary` with a function `request` and a partial `get` presetting its method."""
+    mut source = "\"\"\"" + summary + "\"\"\"\n\n\npub def request(path: str, method: str = \"POST\") -> str:\n"
+    source = source + "    \"\"\"One call.\"\"\"\n    return method + \" \" + path\n"
+    return source + "\n\npub get = partial request(method=\"GET\")\n"
+
+
+def asking() -> str:
+    """A function `ask`, a partial `ping` presetting its method, and a function calling `get` and `ping`."""
+    mut source = "pub def ask(path: str, method: str = \"POST\") -> str:\n    \"\"\"One local call.\"\"\"\n"
+    source = source + "    return method + \" \" + path\n\n\npub ping = partial ask(method=\"PING\")\n"
+    source = source + "\n\npub def calls() -> str:\n    \"\"\"A call through each partial.\"\"\"\n"
+    return source + "    return get(\"/a\") + \", \" + ping(\"/b\")\n"
+
+
+def points(summary: str) -> str:
+    """A module documented by `summary` whose model `Point` derives its JSON methods."""
+    mut source = "\"\"\"" + summary + "\"\"\"\n\nfrom std.serde import json\n\n\n@derive(json)\n"
+    return source + "pub model Point:\n    \"\"\"A point.\"\"\"\n\n    pub x: int\n    pub y: int\n"
+
+
+def showing() -> str:
+    """A function reading a `Point` from JSON and writing it back."""
+    mut source = "def show() -> str:\n    \"\"\"The point read back from JSON and written again.\"\"\"\n"
+    source = source + "    match Point.from_json(\"{\\\"x\\\": 1, \\\"y\\\": 2}\"):\n"
+    return source + "        Ok(point) => return point.to_json()\n        Err(error) => return error\n"
+
+
+def headings(default: str) -> str:
+    """A trait with `default` after its one method, an enum adopting it, and a function calling the enum's methods."""
+    mut source = "pub trait Labeled:\n    \"\"\"Anything that can name itself.\"\"\"\n\n"
+    source = source + "    def label(self) -> str: ...\n"
+    if default != "":
+        source = source + "\n" + default
+    source = source + "\n\npub enum Direction with Labeled:\n    \"\"\"A compass heading.\"\"\"\n\n"
+    source = source + "    North\n    South\n\n"
+    source = source + "    pub def opposite(self) -> Direction:\n        \"\"\"The heading back.\"\"\"\n"
+    source = source + "        match self:\n"
+    source = source + "            Direction.North => return Direction.South\n"
+    source = source + "            Direction.South => return Direction.North\n\n"
+    source = source + "    def label(self) -> str:\n        \"\"\"The heading's name.\"\"\"\n        match self:\n"
+    source = source + "            Direction.North => return \"north\"\n"
+    source = source + "            Direction.South => return \"south\"\n"
+    source = source + "\n\npub def retreat(heading: Direction) -> str:\n    \"\"\"The name of the heading back.\"\"\"\n"
+    return source + "    return heading.opposite().label()\n"
+
+
+def reader(summary: str) -> str:
+    """A module documented by `summary` whose model `Reader` is built by a static method."""
+    mut source = "\"\"\"" + summary + "\"\"\"\n\n\npub model Reader:\n    \"\"\"A reader holding a value.\"\"\"\n\n"
+    source = source + "    pub value: int = 0\n\n    @staticmethod\n    pub def holding(value: int) -> Reader:\n"
+    source = source + "        \"\"\"A reader holding `value`.\"\"\"\n        mut reader = Reader()\n"
+    return source + "        reader.value = value\n        return reader\n"
+
+
+def decorated(summary: str) -> str:
+    """A module documented by `summary` whose function `doubled` is wrapped by a decorator handing it back."""
+    mut source = "\"\"\"" + summary + "\"\"\"\n\n\ndef capture[F](func: F) -> F:\n"
+    source = source + "    \"\"\"Hand the function back.\"\"\"\n    return func\n"
+    source = source + "\n\ndef keep[F]() -> ((F) -> F):\n    \"\"\"The decorator.\"\"\"\n"
+    source = source + "    return (func) => capture[F](func)\n\n\n@keep()\npub def doubled(value: int) -> int:\n"
+    return source + "    \"\"\"Twice the value.\"\"\"\n    return value * 2\n"
+
+
+def twice() -> str:
+    """A function calling `doubled`."""
+    return "def twice() -> int:\n    \"\"\"Four doubled.\"\"\"\n    return doubled(4)\n"
+
+
+def boxes(summary: str) -> str:
+    """A module documented by `summary` whose model `Crate` gives each of its fields a default."""
+    mut source = "\"\"\"" + summary + "\"\"\"\n\n\npub model Crate:\n    \"\"\"A crate.\"\"\"\n\n"
+    return source + "    pub size: int = 3\n    pub label: str = \"plain\"\n"
+
+
+def opening() -> str:
+    """A function building a `Crate` with its defaults."""
+    mut source = "def opened() -> str:\n    \"\"\"A crate built with its defaults.\"\"\"\n    held = Crate()\n"
+    return source + "    return held.label + \" \" + str(held.size)\n"
+
+
 def project(app: Path) -> Result[Path, str]:
     """The project `history`: a ledger module with a model, and a program that prints from it."""
     make_directory(app.joinpath("src"))?

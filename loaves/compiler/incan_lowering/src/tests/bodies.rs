@@ -15,6 +15,7 @@ pub fn empty_body(name: &str) -> Body {
         decl_id: CompilerNodeId::declaration("app", name),
         direct_call_id: CompilerNodeId::declaration_span("app", 0, 10),
         canonical: None,
+        implements: Vec::new(),
         name: name.into(),
         span: HirSourceSpan::new(0, 10),
         return_type: IncanType::Primitive(IncanPrimitiveType::Unit),
