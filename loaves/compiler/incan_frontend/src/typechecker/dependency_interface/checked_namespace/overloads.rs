@@ -2,9 +2,11 @@
 //! its own canonical identity, so a consumer checked against the published namespace resolves and refuses each call
 //! exactly as a consumer checked against the provider's source does.
 
+use std::collections::BTreeMap;
+
 use super::{
     Arc, CanonicalSymbolId, CheckedNamespaceInterface, CompileError, FunctionOverloadInfo, ModuleDependencyInterface,
-    Program, Symbol, SymbolKind, TypeChecker,
+    Program, Symbol, SymbolKind, TypeChecker, TypeInfo,
 };
 
 /// A provider with two overload sets: `convert` selects by its argument type, and any call of `pick` with one
@@ -196,5 +198,166 @@ fn a_reexported_overload_set_publishes_its_facade() -> Result<(), String> {
     cold.register_dependency_module_path_segments("facade", path("facade"));
     cold.check_with_imports(&consumer, &[("conversions", &provider_source), ("facade", &facade)])
         .map_err(|errors| format!("cold: {errors:?}"))?;
+    Ok(())
+}
+
+/// A provider whose enum declares two overloads of one method, told apart by their parameter type.
+const PACES: &str = concat!(
+    "pub enum Pace:\n    Slow\n    Fast\n\n",
+    "    pub def grow(self, by: int) -> int:\n        return 1 + by\n\n",
+    "    pub def grow(self, by: str) -> int:\n        return len(by)\n",
+);
+
+/// Each overload of a method publishes the key its module's own check gave it, apart from the other's, and a consumer
+/// checked against the published namespace holds both keys and resolves each call to its own overload.
+#[test]
+fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
+    let source = program(PACES)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(path("paces")));
+    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    let retained = CheckedNamespaceInterface::from_checked("paces", &path("paces"), &source, &checker)?
+        .ok_or("an enum with overloads published no checked namespace")?;
+    let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
+    let own = checker
+        .own_method_keys()
+        .map(|(method, key)| (method.clone(), key))
+        .collect::<BTreeMap<_, _>>();
+    let mut declared = own
+        .keys()
+        .filter(|method| method.declaration_name == "grow")
+        .cloned()
+        .collect::<Vec<_>>();
+    declared.sort_by_key(|method| method.declaration_span);
+    assert_eq!(declared.len(), 2, "each overload of `grow` has a key");
+    assert_ne!(
+        own[&declared[0]], own[&declared[1]],
+        "the overloads of `grow` share a key"
+    );
+    assert_eq!(
+        *installed.member_keys, own,
+        "the published keys differ from the provider's own"
+    );
+    let consumer = program(concat!(
+        "from paces import Pace\n\ndef main() -> None:\n",
+        "    println(Pace.Slow.grow(2))\n    println(Pace.Fast.grow(\"abc\"))\n",
+    ))?;
+    let mut warm = TypeChecker::new();
+    warm.set_current_module_path(Some(path("main")));
+    warm.register_dependency_module_path_segments("paces", path("paces"));
+    warm.select_dependency_interfaces(vec![Arc::clone(&installed)]);
+    let empty = program("")?;
+    warm.check_with_imports(&consumer, &[("paces", &empty)])
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(warm.dependency_member_keys, own, "the consumer holds other keys");
+    let mut selected = warm
+        .type_info()
+        .references
+        .resolved_identities
+        .iter()
+        .filter(|(_, identity)| own.contains_key(identity))
+        .map(|(span, identity)| (span.start, identity.clone()))
+        .collect::<Vec<_>>();
+    selected.sort();
+    let selected = selected.into_iter().map(|(_, identity)| identity).collect::<Vec<_>>();
+    assert_eq!(
+        selected, declared,
+        "a call through the published namespace reached another overload"
+    );
+    Ok(())
+}
+
+/// A provider whose model adopts one trait for two type arguments with two methods of one name and one signature.
+const TAGS: &str = concat!(
+    "pub trait Tag[T]:\n    def label(self) -> str: ...\n\n",
+    "pub model Boxed with (Tag[int], Tag[str]):\n    pub n: int = 0\n\n",
+    "    def label(self) -> str:\n        return \"int\"\n\n",
+    "    def label(self) -> str:\n        return \"str\"\n",
+);
+
+/// The provider `source` checked as the module `tags`.
+fn checked_tags(source: &Program) -> Result<TypeChecker, String> {
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(path("tags")));
+    checker.check_program(source).map_err(|errors| format!("{errors:?}"))?;
+    Ok(checker)
+}
+
+/// The keys of the methods named `name` that the model `model` declares, in declaration order.
+fn model_method_keys(
+    checker: &TypeChecker,
+    model: &str,
+    name: &str,
+) -> Result<Vec<(CanonicalSymbolId, String)>, String> {
+    let Some(Symbol {
+        kind: SymbolKind::Type(TypeInfo::Model(info)),
+        ..
+    }) = checker
+        .symbols
+        .lookup(model)
+        .and_then(|symbol| checker.symbols.get(symbol))
+    else {
+        return Err(format!("`{model}` is not a model"));
+    };
+    let declared = info
+        .method_overloads
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter_map(|method| method.identity.clone())
+        .collect::<Vec<_>>();
+    let mut keys = checker
+        .own_method_keys()
+        .filter(|(method, _)| declared.contains(method))
+        .map(|(method, key)| (method.clone(), key))
+        .collect::<Vec<_>>();
+    keys.sort_by_key(|(method, _)| method.declaration_span);
+    Ok(keys)
+}
+
+/// Two methods of one signature that implement two instantiations of one trait publish two keys, and a consumer holds
+/// both as the provider's own check gave them.
+#[test]
+fn methods_implementing_two_instantiations_of_one_trait_publish_two_keys() -> Result<(), String> {
+    let source = program(TAGS)?;
+    let checker = checked_tags(&source)?;
+    let keys = model_method_keys(&checker, "Boxed", "label")?;
+    assert_eq!(keys.len(), 2, "each method `label` has a key");
+    assert_ne!(keys[0].1, keys[1].1, "the two methods `label` share a key");
+    let retained = CheckedNamespaceInterface::from_checked("tags", &path("tags"), &source, &checker)?
+        .ok_or("a model with two trait instantiations published no checked namespace")?;
+    let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
+    for (method, key) in &keys {
+        assert_eq!(installed.member_keys.get(method), Some(key), "a published key differs");
+    }
+    Ok(())
+}
+
+/// Two methods whose keys are really equal still stop publication with the internal error that names both.
+#[test]
+fn two_methods_of_one_key_stop_publication() -> Result<(), String> {
+    let source = program(PACES)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(path("paces")));
+    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    let identities = &mut checker.type_info.declarations.source_identities;
+    let mut grows = identities
+        .keys()
+        .filter(|method| method.declaration_name == "grow")
+        .cloned()
+        .collect::<Vec<_>>();
+    grows.sort_by_key(|method| method.declaration_span);
+    let [first, second] = grows.as_slice() else {
+        return Err(format!("expected two methods `grow`, found {}", grows.len()));
+    };
+    let shared = identities[first].clone();
+    identities.insert(second.clone(), shared);
+    let Err(error) = CheckedNamespaceInterface::from_checked("paces", &path("paces"), &source, &checker) else {
+        return Err("two methods of one key were published".into());
+    };
+    assert!(
+        error.to_string().contains("two methods have the key"),
+        "another error stopped publication: {error}"
+    );
     Ok(())
 }
