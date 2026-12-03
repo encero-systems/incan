@@ -3,7 +3,7 @@ name: CI
 # Full CI runs on main, on release branches and on the development line's pull request into main. Stacked PRs get
 # stack_checks.yml instead.
 
-# Steps that run `incan` install the host bundle pinned in build-toolchain.json with Rust 1.98.0 and rustc-dev.
+# Steps that run `incan` install the host bundle pinned in build-toolchain.comic with Rust 1.98.0 and rustc-dev.
 
 on:
   push:

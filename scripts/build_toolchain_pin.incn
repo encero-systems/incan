@@ -1,0 +1,156 @@
+"""
+The checked-in build-toolchain pin, `build-toolchain.comic`: the toolchain version and, for each host, the reference of
+its published bundle by manifest digest, as one typed COMIC record read and printed only by `std.primitives.crumb`.
+
+The install action reads its host's reference before any Incan exists on the machine. It matches the one canonical
+line the printer writes for that host's field, `    <field>="<reference>",`, so a pin is accepted here only in its
+canonical text, and `test_build_toolchain_pin.incn` keeps the printer and that match in step.
+"""
+
+from std.primitives.crumb import Budget, TextContext, TextDescription, TextDocument, TextRootValue, print_comic
+from std.primitives.crumb import read_comic_text
+from std.primitives.crumb.identity import member_identity
+from std.primitives.crumb.types import AbsentPolicy, FieldShape, NominalKind, ScalarKind, TypeNode
+from std.primitives.crumb.values import Metadata, Value, ValueField
+
+pub const PIN_FILE: str = "build-toolchain.comic"
+pub const PIN_TYPE: str = "incan.BuildToolchain"
+# Every host a pin names, in the record's field order after the version.
+pub const PIN_TARGETS: FrozenList[str] = ["aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]
+const VERSION_FIELD: str = "version"
+# Limits for one small document: three strings well under a kilobyte each.
+const BUDGET_BYTES: int = 1048576
+const BUDGET_ELEMENTS: int = 65536
+const BUDGET_DEPTH: int = 16
+
+
+pub model BuildToolchainPin:
+    """The pinned toolchain version and one bundle reference per host, keyed by target triple."""
+
+    pub version: str
+    pub references: dict[str, str]
+
+    pub def reference(self, target: str) -> Result[str, str]:
+        """This host's pinned reference; a host the pin does not name is refused by name."""
+        if target not in self.references:
+            return Err(f"{PIN_FILE} has no pin for {target}")
+        return Ok(self.references[target])
+
+
+pub def target_field(target: str) -> str:
+    """The record field that holds a host's reference: its target triple with `_` in place of `-`."""
+    return target.replace("-", "_")
+
+
+def budget() -> Result[Budget, str]:
+    """A fresh budget for one read or print of the pin."""
+    return Budget
+        .create(bytes=BUDGET_BYTES, elements=BUDGET_ELEMENTS, depth=BUDGET_DEPTH)
+        .map_err((error) => error.message())
+
+
+def field_names() -> list[str]:
+    """The record's fields in declaration order: the version, then one per host."""
+    mut names: list[str] = [str(VERSION_FIELD)]
+    for target in PIN_TARGETS:
+        names.append(target_field(target))
+    return names
+
+
+def pin_description(mut work: Budget) -> Result[TextDescription, str]:
+    """The core record that describes a pin: every field a required string."""
+    mut fields: list[FieldShape] = []
+    for name in field_names():
+        identity = member_identity(name, work).map_err((error) => error.message())?
+        fields.append(
+            FieldShape(
+                identity=identity,
+                storage_type=TypeNode.Scalar(ScalarKind.String),
+                canonical=true,
+                absent=AbsentPolicy.Required,
+                name=name,
+                renamed_from=[],
+            ),
+        )
+    return Ok(
+        TextDescription(
+            path=str(PIN_TYPE),
+            kind="Record",
+            shape=NominalKind.Record,
+            identity=None,
+            properties=Metadata.Map([]),
+            fields=fields,
+            variants=[],
+        ),
+    )
+
+
+pub def pin_text(pin: BuildToolchainPin) -> Result[str, str]:
+    """Print a pin as its one canonical COMIC document."""
+    mut work = budget()?
+    description = pin_description(work)?
+    mut values: list[ValueField] = []
+    for field in description.fields:
+        mut text = pin.version
+        for target in PIN_TARGETS:
+            if field.name == target_field(target):
+                text = pin.reference(target)?
+        values.append(
+            ValueField(identity=field.identity, canonical=true, absent=AbsentPolicy.Required, value=Value.Text(text)),
+        )
+    root = TextRootValue(
+        storage_type=TypeNode.Nominal(NominalKind.Record, str(PIN_TYPE), None, []),
+        value=Value.Record(values),
+    )
+    document = TextDocument(descriptions=[description], values=[root])
+    context = TextContext.core(work).map_err((error) => error.message())?
+    printed = print_comic(document, context, work).map_err((error) => f"cannot print {PIN_FILE}: {error.message()}")?
+    return printed.decode("utf-8").map_err((error) => str(error))
+
+
+pub def read_pin(text: str) -> Result[BuildToolchainPin, str]:
+    """
+    Read a pin from its COMIC text.
+
+    1. The standard library reads the document; it must hold the one pin record and nothing else.
+    2. Every field is a string the record declares; the version and every host are required.
+    3. The text must be the pin's canonical form, so the install action's line match reads the same reference.
+    """
+    # 1. One description, one value.
+    mut work = budget()?
+    context = TextContext.core(work).map_err((error) => error.message())?
+    document = read_comic_text(text, context, work).map_err((error) => f"cannot read {PIN_FILE}: {error.message()}")?
+    if len(document.descriptions) != 1 or document.descriptions[0].path != PIN_TYPE or len(document.values) != 1:
+        return Err(f"{PIN_FILE} must hold exactly one {PIN_TYPE} description and one value")
+    description = document.descriptions[0]
+
+    # 2. Fields by identity, named through the document's own description.
+    mut version = ""
+    mut references: dict[str, str] = {}
+    match document.values[0].value:
+        Value.Record(fields) =>
+            for field in fields:
+                name = field_name(description, field.identity)?
+                match field.value:
+                    Value.Text(value) =>
+                        if name == VERSION_FIELD:
+                            version = value
+                        for target in PIN_TARGETS:
+                            if name == target_field(target):
+                                references[target] = value
+                    _ => return Err(f"{PIN_FILE}: field {name} must be a string")
+        _ => return Err(f"{PIN_FILE} must hold a {PIN_TYPE} record")
+    pin = BuildToolchainPin(version=version, references=references)
+
+    # 3. Canonical text only.
+    if pin_text(pin)? != text:
+        return Err(f"{PIN_FILE} is not the canonical text of its pin; scripts/publish_build_toolchain.incn prints it")
+    return Ok(pin)
+
+
+def field_name(description: TextDescription, identity: bytes) -> Result[str, str]:
+    """The declared name of one stored field, found by its identity."""
+    for field in description.fields:
+        if field.identity == identity:
+            return Ok(field.name)
+    return Err(f"{PIN_FILE} holds a field its description does not declare")

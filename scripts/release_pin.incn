@@ -1,5 +1,5 @@
 """
-The bundle `build-toolchain.json` pins for this host, verified on a clean machine in place of a build from source.
+The bundle `build-toolchain.comic` pins for this host, verified on a clean machine in place of a build from source.
 
 A line's boundary builds its toolchain from source on every host, qualifies it, publishes the bundle and pins it by
 manifest digest. Until the toolchain source changes, that bundle stands in for a build: the release installs it and
@@ -9,6 +9,7 @@ differs from that commit is refused instead of being verified with a bundle buil
 
 from std.fs import Path
 from std.json import JsonValue
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin, read_pin
 from check_support import json_result, read, required_items, required_text
 from publish_build_toolchain import valid_digest
 from registry_checksums import REGISTRY_CHECKSUMS
@@ -17,7 +18,6 @@ from release_helpers import command_text, require_commit
 from release_signer import SIGNED_ASSETS
 from release_support import digest, full_sha, write_json
 
-pub const PIN_FILE: str = "build-toolchain.json"
 # The pin, the commit it was built from and the checked-out commit, kept beside the release evidence.
 pub const PIN_RECORD: str = "pinned-bundle.json"
 const TOOLCHAIN_ARTIFACT: str = "application/vnd.incan.toolchain.v1"
@@ -57,12 +57,9 @@ pub def toolchain_source(path: str) -> bool:
     return false
 
 
-pub def pinned_reference(pins: JsonValue, target: str) -> Result[str, str]:
-    """This host's reference in a `build-toolchain.json` document, which must name its manifest by digest."""
-    reference = match pins.get(target):
-        Some(entry) => json_result(entry.expect_str())?
-        None => return Err(f"{PIN_FILE} has no pin for {target}")
-
+pub def pinned_reference(pin: BuildToolchainPin, target: str) -> Result[str, str]:
+    """This host's reference in the checked-in pin, which must name its manifest by digest."""
+    reference = pin.reference(target)?
     parts = reference.split("@")
     if len(parts) != 2 or not valid_digest(parts[1]):
         return Err(f"{PIN_FILE} must pin {target} by its manifest digest: {reference}")
@@ -157,7 +154,7 @@ pub def require_pinned_source(
     3. Refuse when a toolchain source path differs between that commit and the checkout.
     """
     # 1. The pin is reviewed with the checkout, and its digest fixes the manifest and so the manifest's annotations.
-    reference = pinned_reference(json_result(JsonValue.parse(read(source.joinpath(PIN_FILE))?))?, target)?
+    reference = pinned_reference(read_pin(read(source.joinpath(PIN_FILE))?)?, target)?
     manifest = json_result(JsonValue.parse(command_text("oras", ["manifest", "fetch", manifest_name(reference)])?))?
 
     # 2. The bundle the workflow pulled must be the one the pin names, whatever directory it was given in.

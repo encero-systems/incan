@@ -1,4 +1,4 @@
-# Installs the immutable release bundle pinned in build-toolchain.json and exports its commands, and the checkout's
+# Installs the immutable release bundle pinned in build-toolchain.comic and exports its commands, and the checkout's
 # standard library, for later steps.
 name: Install the build toolchain
 description: Pulls and installs the checked-in host pin with Rust 1.98.0, then optionally runs Incan verification.
@@ -22,19 +22,27 @@ runs:
   steps:
     - name: Read the checked-in immutable pin
       id: pin
-      uses: actions/github-script@v8
+      shell: bash
       env:
         BUILD_TARGET: ${{ inputs.target }}
-      with:
-        script: |
-          const fs = require('fs');
-          const pins = JSON.parse(fs.readFileSync('build-toolchain.json', 'utf8'));
-          const reference = pins[process.env.BUILD_TARGET];
-          if (!reference) {
-            core.setFailed(`build-toolchain.json has no pin for ${process.env.BUILD_TARGET}`);
-            return;
-          }
-          core.setOutput('reference', reference);
+      run: |
+        # No Incan exists on the machine yet, so this step does not parse COMIC: it matches the one canonical line the
+        # standard library's printer writes for this host's field. The Incan reader accepts the pin only in that
+        # canonical text, and scripts/test_build_toolchain_pin.incn checks this pattern against the printer.
+        field="${BUILD_TARGET//-/_}"
+        if ! [[ "$field" =~ ^[a-z0-9_]+$ ]]; then
+          echo "::error::the build toolchain target must be a Rust target triple, got: $BUILD_TARGET"
+          exit 1
+        fi
+        pattern="^    ${field}=\"([a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64})\",\$"
+        if [ "$(grep -c -E "$pattern" build-toolchain.comic || true)" != 1 ]; then
+          echo "::error::build-toolchain.comic has no single canonical line for $BUILD_TARGET: '    $field=\"<ref>\",'"
+          exit 1
+        fi
+        line="$(grep -E "$pattern" build-toolchain.comic)"
+        reference="${line#    $field=\"}"
+        reference="${reference%\",}"
+        printf 'reference=%s\n' "$reference" >> "$GITHUB_OUTPUT"
     - name: Install oras
       uses: oras-project/setup-oras@v1
       with:

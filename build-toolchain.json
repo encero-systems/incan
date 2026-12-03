@@ -1,5 +1,0 @@
-{
-  "aarch64-apple-darwin": "ghcr.io/encero-systems/loaves.pub/toolchain/incan:c6321260d575e1c965a7b5f0d224d421ba9b7a86-aarch64-apple-darwin@sha256:e1abcf57ed68ae6c2ba3a088e3967d6124cfa2b55f8d1ff6eeb0f08a0273b4fe",
-  "version": "0.6.0-dev.12",
-  "x86_64-unknown-linux-gnu": "ghcr.io/encero-systems/loaves.pub/toolchain/incan:c6321260d575e1c965a7b5f0d224d421ba9b7a86-x86_64-unknown-linux-gnu@sha256:459c756657c72e3062662e65118330149b7637bf8c2b22e5663fcd06d19724ea"
-}

@@ -170,7 +170,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
-    it signed. `--verify-pinned BUNDLE` runs the same phases on the unsigned bundle `build-toolchain.json` pins, once
+    it signed. `--verify-pinned BUNDLE` runs the same phases on the unsigned bundle `build-toolchain.comic` pins, once
     phase 1 has found no toolchain source changed since the commit it was built from. A local qualification runs all
     seven, unstamped.
     """

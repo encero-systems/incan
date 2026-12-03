@@ -3,10 +3,10 @@
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin
 from check_support import io_result, json_result, make_directory, repository_root, write
 from release_helpers import command_text
 from release_pin import (
-    PIN_FILE,
     bundle_inputs,
     changed_toolchain_sources,
     manifest_name,
@@ -109,7 +109,7 @@ def test_toolchain_source_is_what_the_release_builds_or_packs_into_a_bundle() ->
 def test_a_pin_names_its_manifest_by_digest_and_is_fetched_by_it() -> Result[None, str]:
     """A host's pin must carry its manifest digest; the manifest is then fetched by repository and digest alone."""
     tagged = f"{REPOSITORY}:{REVISION}-{TARGET}@{DIGEST}"
-    pins = json_result(JsonValue.parse("{\"" + TARGET + "\": \"" + tagged + "\", \"version\": \"0.6.0-dev.12\"}"))?
+    pins = BuildToolchainPin(version="0.6.0-dev.12", references={str(TARGET): tagged})
     assert pinned_reference(pins, TARGET)? == tagged
     assert manifest_name(tagged) == f"{REPOSITORY}@{DIGEST}"
     assert manifest_name(f"localhost:5000/incan@{DIGEST}") == f"localhost:5000/incan@{DIGEST}"
@@ -117,7 +117,7 @@ def test_a_pin_names_its_manifest_by_digest_and_is_fetched_by_it() -> Result[Non
         Ok(_) => return Err("a host without a pin was given one")
         Err(reason) =>
             assert reason == f"{PIN_FILE} has no pin for aarch64-apple-darwin", reason
-    by_tag = json_result(JsonValue.parse("{\"" + TARGET + "\": \"" + REPOSITORY + ":latest\"}"))?
+    by_tag = BuildToolchainPin(version="0.6.0-dev.12", references={str(TARGET): f"{REPOSITORY}:latest"})
     match pinned_reference(by_tag, TARGET):
         Ok(_) => return Err("a pin by tag alone was taken")
         Err(reason) =>
