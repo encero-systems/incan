@@ -2,6 +2,8 @@
 //! its own canonical identity, so a consumer checked against the published namespace resolves and refuses each call
 //! exactly as a consumer checked against the provider's source does.
 
+use std::collections::BTreeMap;
+
 use super::{
     Arc, CanonicalSymbolId, CheckedNamespaceInterface, CompileError, FunctionOverloadInfo, ModuleDependencyInterface,
     Program, Symbol, SymbolKind, TypeChecker,
@@ -196,5 +198,71 @@ fn a_reexported_overload_set_publishes_its_facade() -> Result<(), String> {
     cold.register_dependency_module_path_segments("facade", path("facade"));
     cold.check_with_imports(&consumer, &[("conversions", &provider_source), ("facade", &facade)])
         .map_err(|errors| format!("cold: {errors:?}"))?;
+    Ok(())
+}
+
+/// A provider whose enum declares two overloads of one method, told apart by their parameter type.
+const PACES: &str = concat!(
+    "pub enum Pace:\n    Slow\n    Fast\n\n",
+    "    pub def grow(self, by: int) -> int:\n        return 1 + by\n\n",
+    "    pub def grow(self, by: str) -> int:\n        return len(by)\n",
+);
+
+/// Each overload of a method publishes the key its module's own check gave it, apart from the other's, and a consumer
+/// checked against the published namespace holds both keys and resolves each call to its own overload.
+#[test]
+fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
+    let source = program(PACES)?;
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path(Some(path("paces")));
+    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    let retained = CheckedNamespaceInterface::from_checked("paces", &path("paces"), &source, &checker)?
+        .ok_or("an enum with overloads published no checked namespace")?;
+    let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
+    let own = checker
+        .own_method_keys()
+        .map(|(method, key)| (method.clone(), key))
+        .collect::<BTreeMap<_, _>>();
+    let mut declared = own
+        .keys()
+        .filter(|method| method.declaration_name == "grow")
+        .cloned()
+        .collect::<Vec<_>>();
+    declared.sort_by_key(|method| method.declaration_span);
+    assert_eq!(declared.len(), 2, "each overload of `grow` has a key");
+    assert_ne!(
+        own[&declared[0]], own[&declared[1]],
+        "the overloads of `grow` share a key"
+    );
+    assert_eq!(
+        *installed.member_keys, own,
+        "the published keys differ from the provider's own"
+    );
+    let consumer = program(concat!(
+        "from paces import Pace\n\ndef main() -> None:\n",
+        "    println(Pace.Slow.grow(2))\n    println(Pace.Fast.grow(\"abc\"))\n",
+    ))?;
+    let mut warm = TypeChecker::new();
+    warm.set_current_module_path(Some(path("main")));
+    warm.register_dependency_module_path_segments("paces", path("paces"));
+    warm.select_dependency_interfaces(vec![Arc::clone(&installed)]);
+    let empty = program("")?;
+    warm.check_with_imports(&consumer, &[("paces", &empty)])
+        .map_err(|errors| format!("{errors:?}"))?;
+    assert_eq!(warm.dependency_member_keys, own, "the consumer holds other keys");
+    let mut selected = warm
+        .type_info()
+        .references
+        .resolved_identities
+        .iter()
+        .filter(|(_, identity)| own.contains_key(identity))
+        .map(|(span, identity)| (span.start, identity.clone()))
+        .collect::<Vec<_>>();
+    selected.sort();
+    let selected = selected.into_iter().map(|(_, identity)| identity).collect::<Vec<_>>();
+    assert_eq!(
+        selected, declared,
+        "a call through the published namespace reached another overload"
+    );
     Ok(())
 }

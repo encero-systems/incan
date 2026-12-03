@@ -58,6 +58,17 @@ impl TypeChecker {
         }
     }
 
+    /// The key this module's own check gave each of its methods: its stable identity, owner, name and signature, as a
+    /// body record spells it. Overloads of one name differ in their signature, so each has a key of its own.
+    pub(crate) fn own_method_keys(&self) -> impl Iterator<Item = (&CanonicalSymbolId, String)> {
+        self.type_info
+            .declarations
+            .source_identities
+            .iter()
+            .filter(|(member, _)| member.kind == incan_semantics_core::SemanticSourceTargetKind::Method)
+            .map(|(member, identity)| (member, identity.render_compact()))
+    }
+
     /// Freeze source identities using settled collected signatures, before defaults, bodies or decorator rebinding.
     pub(super) fn record_source_declaration_identities(&mut self, program: &Program) {
         let nominals = self.checked_nominal_type_identities();
