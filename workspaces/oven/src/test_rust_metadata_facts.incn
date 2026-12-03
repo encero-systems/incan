@@ -1,0 +1,131 @@
+"""
+Checked metadata reads the Rust facts a build of the project admitted for a local crate, and starts no native work to
+get them: before a build, and after the crate's sources change, an import of the crate's item is refused with what to
+do; after a build it is checked from the admitted facts.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from files import make_directory, write
+from scratch import scratch_directory
+from test_whole_unit_records import metadata_native_starts
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_metadata_reads_the_facts_a_build_admitted_and_names_what_is_missing_before() -> Result[None, str]:
+    """
+    Before any build, metadata refuses the imported item: it names the item and crate, says no build admitted facts,
+    and gives the cure. After one build of the same project, metadata checks the item from the admitted facts with no
+    native work. Neither run leaves a Rust build view of its own or anything in its temporary directory.
+    """
+    scratch = scratch_directory()?
+    app = workspace(scratch.path().joinpath("workspace"))?
+    store = scratch.path().joinpath("bakery")
+    refused = metadata(app, store, scratch.path().joinpath("before"))?
+    assert not refused.succeeded, "metadata checked an item no build admitted facts for"
+    assert "Rust item `value` of crate `leafy` has no admitted facts" in refused.errors, refused.errors
+    assert "no build admitted facts for crate `leafy`" in refused.errors, refused.errors
+    assert "Build the project once" in refused.errors, refused.errors
+    assert len(refused.native) == 0, f"the refused metadata prepared native code: {refused.native}"
+    assert not app.joinpath("target/incan/rust").exists(), "metadata created a Rust build view"
+    build(app, store)?
+    checked = metadata(app, store, scratch.path().joinpath("after"))?
+    assert checked.succeeded, f"metadata refused after a build: {checked.errors}"
+    assert "pub def marker() -> int" in checked.output, checked.output
+    assert len(checked.native) == 0, f"metadata prepared native code after a build: {checked.native}"
+    return Ok(None)
+
+
+pub def test_metadata_names_the_inputs_that_changed_since_the_crate_was_built() -> Result[None, str]:
+    """After the crate's sources change, metadata refuses its item and names the sources, without rebuilding it."""
+    scratch = scratch_directory()?
+    app = workspace(scratch.path().joinpath("workspace"))?
+    store = scratch.path().joinpath("bakery")
+    build(app, store)?
+    write(app.parent().joinpath("leafy/src/lib.rs"), "/// Returns 8.\npub fn value() -> i64 {\n    8\n}\n")?
+    stale = metadata(app, store, scratch.path().joinpath("stale"))?
+    assert not stale.succeeded, "metadata checked an item whose crate changed since it was built"
+    assert "the crate's sources changed since crate `leafy` was built" in stale.errors, stale.errors
+    assert len(stale.native) == 0, f"metadata prepared native code for a stale crate: {stale.native}"
+    return Ok(None)
+
+
+def workspace(root: Path) -> Result[Path, str]:
+    """A workspace whose member `app` imports an item of the member Rust crate `leafy`; the path of `app`."""
+    make_directory(root.joinpath("leafy/src"))?
+    make_directory(root.joinpath("app/src"))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leafy\"]\n")?
+    mut provider = "[project]\nname = \"crates-io/leafy\"\nversion = \"1.0.0\"\n\n"
+    provider = provider + "[rust]\nname = \"leafy\"\ntype = \"lib\"\nbuild-script = false\n"
+    write(root.joinpath("leafy/loaf.toml"), provider)?
+    write(root.joinpath("leafy/src/lib.rs"), "/// Returns 7.\npub fn value() -> i64 {\n    7\n}\n")?
+    mut manifest = "[project]\nname = \"rust_metadata_app\"\nversion = \"0.1.0\"\n\n"
+    manifest = manifest + "[project.scripts]\nmain = \"src/main.incn\"\n\n"
+    manifest = manifest + "[dependencies]\nleafy = { loaf = \"crates-io/leafy\", path = \"../leafy\" }\n"
+    write(root.joinpath("app/loaf.toml"), manifest)?
+    mut source = "from rust::leafy import value\n\n\npub def marker() -> int:\n    \"\"\"The provider's value.\"\"\"\n"
+    source = source + "    return value()\n\n\ndef main() -> None:\n    \"\"\"Print it.\"\"\"\n    println(marker())\n"
+    write(root.joinpath("app/src/main.incn"), source)?
+    return Ok(root.joinpath("app"))
+
+
+model Metadata:
+    """One checked metadata run: whether it succeeded, what it printed and refused, and the native work it started."""
+
+    pub succeeded: bool
+    pub output: str
+    pub errors: str
+    pub native: list[str]
+
+
+def metadata(app: Path, store: Path, run: Path) -> Result[Metadata, str]:
+    """
+    Ask for the app's checked API in markdown with the run's own trace and temporary directory, and require that the
+    temporary directory is empty once the command returns.
+    """
+    trace = run.joinpath("trace")
+    temporary = run.joinpath("tmp")
+    make_directory(trace)?
+    make_directory(temporary)?
+    outcome = Command
+        .new(binary())
+        .current_dir(app.0)
+        .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .env("TMPDIR", temporary.0)
+        .output()
+        .map_err((error) => str(error))?
+    left = [entry.name() for entry in io_result(temporary.iterdir())?]
+    assert len(left) == 0, f"metadata left {left} in its temporary directory"
+    native = metadata_native_starts(trace, app.joinpath("src/main.incn"), require_source_check=false)?
+    return Ok(
+        Metadata(
+            succeeded=outcome.status.success(),
+            output=str(from_utf8(outcome.stdout).map_err((error) => str(error))?),
+            errors=str(from_utf8(outcome.stderr).map_err((error) => str(error))?),
+            native=native,
+        ),
+    )
+
+
+def build(app: Path, store: Path) -> Result[None, str]:
+    """Build the app once, as a user would."""
+    outcome = Command
+        .new(binary())
+        .current_dir(app.0)
+        .args(["build", "src/main.incn"])
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"the build failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok(None)
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")

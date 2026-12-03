@@ -20,6 +20,7 @@ from observation import SourceReading
 from rust_activation import ActivationPurpose
 from toolchain import NativeCrate, Toolchain
 from toolchain_access import ToolchainAccess
+from unadmitted_rust import UnadmittedRust
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.path_components import names_current_directory
 from jec import begin, record
@@ -120,6 +121,8 @@ pub model UnitDescription:
     pub covered_by: Dict[str, str] = {}
     # Selected dependencies that unattended preparation could not make ready without running untrusted code.
     pub not_prepared_loaves: list[str] = []
+    # Local Rust crates whose facts checked metadata may not read, each with why; only a metadata unit names any.
+    pub unadmitted_rust: list[UnadmittedRust] = []
     # The stable missing-trust stop printed by an unattended description; empty when preparation is complete.
     pub trust_stop: str = ""
     # Whether preparation was requested by an unasked tool. This controls Oven only and is never a compiler input.
@@ -185,6 +188,8 @@ pub model UnitDescription:
             fields["cloves"] = JsonValue.array([clove.to_json() for clove in self.cloves])
         if let Some(target) = self.c_abi_target:
             fields["c_abi_target"] = target.to_json()
+        if len(self.unadmitted_rust) > 0:
+            fields["unadmitted_rust"] = JsonValue.array([item.to_json() for item in self.unadmitted_rust])
         if len(self.test_batch) > 0:
             fields["test_batch"] = texts(self.test_batch)
         if let Some(library) = self.project_library:

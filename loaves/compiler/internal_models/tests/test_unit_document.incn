@@ -1,12 +1,16 @@
 """Check the compiler unit's closed field layout, nested C/Loaf inputs and strict option decoding."""
 
 from std.json import JsonValue, parse
-from unit_document import decode_unit_document, encode_unit_document
+from unit_document import decode_unit_document, encode_unit_document, unit_schema_fields
 from error_text import json_result
 
 
 pub def test_unit_document() -> Result[None, str]:
-    """Verify the compiler unit's typed round trip and reject truncated, untyped or unexpected fields."""
+    """
+    Verify the compiler unit's typed round trip and reject truncated, untyped or unexpected fields. The document names
+    every field of the unit schema, so its Crumb round trip equals the JSON description an older compiler reads field
+    for field, and the two cannot drift while that bootstrap path remains.
+    """
     document = json_result(
         parse("""{
         "active_features": [],
@@ -40,6 +44,7 @@ pub def test_unit_document() -> Result[None, str]:
         "test_batch": ["src/case.incn"],
         "toolchain_access": {"sysroot_dependencies": ["core"], "toolchain_components": ["rustc"], "unstable_features": ["f"]},
         "trust_stop": "",
+        "unadmitted_rust": [{"changed": ["sources"], "crate": "leafy", "reason": "stale"}],
         "version": "",
         "vocab": null,
         "vocab_admissions": [],
@@ -49,6 +54,8 @@ pub def test_unit_document() -> Result[None, str]:
         "vocabulary": false
     }"""),
     )?
+    names = sorted([name for name in json_result(document.expect_object())?.keys()])
+    assert names == sorted(unit_schema_fields()), f"the fixture must name every unit field: {names}"
     encoded = encode_unit_document(document)?
     assert encoded[:4] == b"CRMB"
     decoded = decode_unit_document(encoded)?

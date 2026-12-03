@@ -3,4 +3,6 @@
 pub from rust::internal_models_native import (
     encode_unit_document,
     decode_unit_document,
+    unit_schema,
+    unit_schema_fields,
 )

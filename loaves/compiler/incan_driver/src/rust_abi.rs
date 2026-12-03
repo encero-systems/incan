@@ -170,6 +170,15 @@ fn stored_cache(bytes: Vec<u8>) -> Option<RustAbiCache> {
     RustAbiCache::decode_owned(bytes).ok()
 }
 
+/// The extraction a build admitted for `paths`, read from the unit's facts index under the identity the same request
+/// would have, or `None`. Nothing is extracted, staged or recorded, so checked metadata starts no native work.
+pub fn admitted_path_facts(unit: &UnitDescription, paths: &BTreeSet<String>) -> Option<RustAbiCache> {
+    let directory = unit.rust_facts.as_ref()?;
+    let identity = path_identity(unit, paths).ok()?;
+    let payload = indexed_extraction(&directory.join("index"), &identity)?;
+    stored_cache(fs::read(payload).ok()?)
+}
+
 /// The installed artifact a path's root crate is, when the toolchain holds it: `None` for a unit's own crate, and the
 /// sysroot (`Some(None)`) for `std`, `core` and `alloc`.
 fn installed_artifact(unit: &UnitDescription, directory: &Path, path: &str) -> Option<Option<PathBuf>> {

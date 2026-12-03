@@ -1,6 +1,7 @@
 """The installed compiler and native closure contract, shared by admission and command preparation."""
 
 from std.json import JsonValue
+from pub::internal_models.unit_document import unit_schema
 from native_closure_input import NativeClosureInput
 from compiler_record_admission import CompilerRecordPin
 
@@ -72,6 +73,8 @@ pub model Toolchain:
     pub checked_body_counts_crumb: bool = false
     pub worker_protocol_crumb: bool = false
     pub unit_descriptor_crumb: bool = false
+    # The unit schema the compiler reads, named by its newest field; one from before schemas were named names none.
+    pub unit_descriptor_schema: str = ""
     pub graph_executable_crumb: bool = false
     pub compiler_record_export_crumb: bool = false
     pub namespace_references: bool = false
@@ -84,6 +87,14 @@ pub model Toolchain:
     pub supports_plan_module_selection_digest: bool = false
     pub supports_library_checked_local: bool = false
     pub supports_provider_body_count: bool = false
+
+    pub def typed_unit_descriptions(self) -> bool:
+        """
+        Whether Oven writes this compiler's unit descriptions in Crumb: only for a compiler that names Oven's own unit
+        schema. An older compiler, which names an earlier schema or none, reads the JSON description; that is the
+        bootstrap path a release's first Oven takes to drive its seed's compiler, and nothing else.
+        """
+        return self.unit_descriptor_crumb and self.unit_descriptor_schema == unit_schema()
 
     pub def installed(self) -> InstalledCompiler:
         """Project frozen compiler facts without retaining any request-local readers or console selection."""
@@ -101,6 +112,7 @@ pub model Toolchain:
             checked_body_counts_crumb=self.checked_body_counts_crumb,
             worker_protocol_crumb=self.worker_protocol_crumb,
             unit_descriptor_crumb=self.unit_descriptor_crumb,
+            unit_descriptor_schema=self.unit_descriptor_schema,
             graph_executable_crumb=self.graph_executable_crumb,
             compiler_record_export_crumb=self.compiler_record_export_crumb,
             namespace_references=self.namespace_references,
@@ -138,6 +150,8 @@ pub model InstalledCompiler:
     pub checked_body_counts_crumb: bool = false
     pub worker_protocol_crumb: bool = false
     pub unit_descriptor_crumb: bool = false
+    # The unit schema the compiler reads, named by its newest field; one from before schemas were named names none.
+    pub unit_descriptor_schema: str = ""
     pub graph_executable_crumb: bool = false
     pub compiler_record_export_crumb: bool = false
     pub namespace_references: bool = false
@@ -179,6 +193,7 @@ pub model InstalledCompiler:
             checked_body_counts_crumb=self.checked_body_counts_crumb,
             worker_protocol_crumb=self.worker_protocol_crumb,
             unit_descriptor_crumb=self.unit_descriptor_crumb,
+            unit_descriptor_schema=self.unit_descriptor_schema,
             graph_executable_crumb=self.graph_executable_crumb,
             compiler_record_export_crumb=self.compiler_record_export_crumb,
             namespace_references=self.namespace_references,

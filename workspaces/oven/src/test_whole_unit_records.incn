@@ -402,7 +402,7 @@ def verify_checked_vocabulary_report_binding(provider: Path, sandbox: Path) -> R
     unit.kind = "library"
     toolchain = toolchain_for(unit)?
     mut ready = prepare_metadata_inputs(unit, toolchain)?
-    description = write_unit(ready, crate_name(ready), Some(sandbox), typed=toolchain.unit_descriptor_crumb)?
+    description = write_unit(ready, crate_name(ready), Some(sandbox), typed=toolchain.typed_unit_descriptions())?
     first = sandbox.joinpath("first")
     second = sandbox.joinpath("second")
     first_claim = fingerprint(["checked-report-first"])?
@@ -411,7 +411,7 @@ def verify_checked_vocabulary_report_binding(provider: Path, sandbox: Path) -> R
     second_payload = checked_vocabulary_report_payload(toolchain, description, second, second_claim)?
     ready.profile = "release"
     other_owner = sandbox.joinpath("other-unit")
-    other_unit = write_unit(ready, crate_name(ready), Some(other_owner), typed=toolchain.unit_descriptor_crumb)?
+    other_unit = write_unit(ready, crate_name(ready), Some(other_owner), typed=toolchain.typed_unit_descriptions())?
     original_unit_bytes = io_result(description.read_bytes())?
     assert io_result(other_unit.read_bytes())? != original_unit_bytes
 
@@ -565,7 +565,7 @@ def seed_vocabulary(binary: str, project: Path, package: str, store: Path, parke
     return Ok(None)
 
 
-def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
+pub def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
     """Name native work for one ordinary metadata command, including one that restores its checked result."""
     physical = io_result(source.resolve())?
     mut tools = false
