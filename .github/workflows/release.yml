@@ -34,17 +34,25 @@ jobs:
       - name: Report the runner's disk, processors and memory
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            df -h / /System/Volumes/Data
-            echo "processors: $(sysctl -n hw.ncpu)"
-            echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
-          else
-            paths=(/ "$RUNNER_TEMP" /tmp)
-            if [ -d /mnt ]; then paths+=(/mnt); fi
-            df -h "${paths[@]}"
-            echo "processors: $(nproc)"
-            free -h
-          fi
+          report="$RUNNER_TEMP/runner-report.txt"
+          {
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              df -h / /System/Volumes/Data
+              echo "processors: $(sysctl -n hw.ncpu)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+            else
+              paths=(/ "$RUNNER_TEMP" /tmp)
+              if [ -d /mnt ]; then paths+=(/mnt); fi
+              df -h "${paths[@]}"
+              echo "processors: $(nproc)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              free -h
+            fi
+          } > "$report"
+          cat "$report"
+          # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
+          { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -65,9 +73,20 @@ jobs:
       # signed, so a tag's run packs here and leaves installed verification to the verify job. Every other run is
       # unstamped and runs every phase here.
       - name: Build, verify and reproduce the checkout release
-        run: >-
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point
-          --jobs 6 --timeout 3600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+        run: |
+          # The line is qualified under 65536 open files; macOS starts a job at 256, and `incan toolchain pack` holds
+          # about 18,000 at its peak (#3759).
+          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
+          # 3-processor runner carried through the builds.
+          jobs=6
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(sysctl -n kern.maxfilesperproc)"
+          else
+            jobs="$(nproc)"
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point \
+            --jobs "$jobs" --timeout 3600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
@@ -157,17 +176,25 @@ jobs:
       - name: Report the runner's disk, processors and memory
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            df -h / /System/Volumes/Data
-            echo "processors: $(sysctl -n hw.ncpu)"
-            echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
-          else
-            paths=(/ "$RUNNER_TEMP" /tmp)
-            if [ -d /mnt ]; then paths+=(/mnt); fi
-            df -h "${paths[@]}"
-            echo "processors: $(nproc)"
-            free -h
-          fi
+          report="$RUNNER_TEMP/runner-report.txt"
+          {
+            if [ "$RUNNER_OS" = "macOS" ]; then
+              df -h / /System/Volumes/Data
+              echo "processors: $(sysctl -n hw.ncpu)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              echo "memory: $(( $(sysctl -n hw.memsize) / 1048576 )) MiB"
+            else
+              paths=(/ "$RUNNER_TEMP" /tmp)
+              if [ -d /mnt ]; then paths+=(/mnt); fi
+              df -h "${paths[@]}"
+              echo "processors: $(nproc)"
+              echo "open files: $(ulimit -Sn) soft, $(ulimit -Hn) hard"
+              free -h
+            fi
+          } > "$report"
+          cat "$report"
+          # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
+          { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -193,9 +220,19 @@ jobs:
       - name: Make the signed programs executable
         run: chmod +x "$RUNNER_TEMP/signed/incan" "$RUNNER_TEMP/signed/incan-lsp"
       - name: Install the signed bundle with its stamped incan and verify the installation
-        run: >-
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release"
-          --verify-installed "$RUNNER_TEMP/signed" --jobs 6 --timeout 3600
+        run: |
+          # The line is qualified under 65536 open files; macOS starts a job at 256 (#3759).
+          # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
+          # 3-processor runner carried through the builds.
+          jobs=6
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(sysctl -n kern.maxfilesperproc)"
+          else
+            jobs="$(nproc)"
+            ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
+            --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
       - name: Retain verification evidence
         if: always()
         uses: actions/upload-artifact@v4
