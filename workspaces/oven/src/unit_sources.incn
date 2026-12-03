@@ -295,8 +295,8 @@ def surfaces_kept(
 def published_description(unit: UnitDescription, toolchain: Toolchain, location: Path) -> Result[Path, str]:
     """The unit description the compiler collects a recorded graph's files under, published beside that record."""
     make_directory(location.parent())?
-    description = descriptor_path(location.parent(), location.name(), toolchain.unit_descriptor_crumb)
-    publish_unit_document(description, unit, toolchain.unit_descriptor_crumb)?
+    description = descriptor_path(location.parent(), location.name(), toolchain.typed_unit_descriptions())
+    publish_unit_document(description, unit, toolchain.typed_unit_descriptions())?
     return Ok(description)
 
 

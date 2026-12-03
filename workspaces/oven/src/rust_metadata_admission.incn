@@ -1,0 +1,184 @@
+"""
+The local Rust libraries, and their facts, that a checked metadata request reads. Checked metadata starts no native
+work, so a library is admitted only as the ordinary build would reuse it: its project's build view selects the baked
+result of its current inputs, and the metadata unit binds the same store-owned artifact the ordinary unit binds. The
+compiler then reads the facts that build admitted under the identity it computes for the same request. Every other
+local Rust crate is named to the compiler as missing or stale, and the compiler refuses its imported items.
+"""
+
+from std.fs import Path
+from bakery import find, library_directory
+from bakery_views import read_view
+from files import read, write
+from intake import library_source
+from loaf_local_graph import LocalFacet, root_purpose
+from home_paths import bakery
+from rust_build import BuiltUnit, RustBuild, artifact_context, facet_search, facet_slot, prepared_build, rust_output
+from rust_facts import refresh as refresh_rust_facts
+from rust_manifest import RustFacet, package_environment, rust_facet
+from rust_units import library_artifact, library_compile_arguments, rust_library_graph_key, rust_library_producer_key
+from unadmitted_rust import RustInputKind, UnadmittedReason, UnadmittedRust, input_kind
+from json_fields import required_items, required_text
+from unit_transport import read_unit_document
+from rust_build import selected_toolchain
+
+
+pub model RustAdmissions:
+    """The admitted local Rust libraries a metadata unit binds, by facet key, and the local crates it may not read."""
+
+    pub built: Dict[str, BuiltUnit] = {}
+    pub unadmitted: list[UnadmittedRust] = []
+
+
+model RustAdmission:
+    """One local Rust library: admitted as the ordinary build would reuse it, or why not."""
+
+    unit: Option[BuiltUnit] = None
+    unadmitted: Option[UnadmittedRust] = None
+
+
+pub def admitted_rust_libraries(request: RustBuild, facets: list[LocalFacet]) -> Result[RustAdmissions, str]:
+    """
+    Admit each local Rust library of `facets`, in their dependency order, as the ordinary build would reuse it. Nothing
+    native starts: a library is read from its project's build view and the bakery, never compiled.
+    """
+    prepared = prepared_build(request)?
+    root = Path(request.project).resolve().map_err((error) => f"cannot {error.message()}")?
+    output = rust_output(root, request.profile)
+    mut built: Dict[str, BuiltUnit] = {}
+    mut unadmitted: list[UnadmittedRust] = []
+    mut search: list[str] = []
+    purpose = root_purpose(facets, request.project)
+    for facet in facets:
+        own = facet.is_root(request.project, purpose)
+        declared = rust_facet(facet.project, not own, request.manifests)?
+        if declared.kind == "" or not native_rust(facet, declared, prepared, own, root)?:
+            continue
+        admission = admitted_library(facet, declared, output, prepared, built, search)?
+        if let Some(unit) = admission.unit:
+            built[facet.key()] = unit
+            search = search + [unit.directory] + unit.search
+        if let Some(crate_facts) = admission.unadmitted:
+            unadmitted.append(crate_facts)
+    return Ok(RustAdmissions(built=built, unadmitted=unadmitted))
+
+
+def native_rust(facet: LocalFacet, declared: RustFacet, request: RustBuild, own: bool, root: Path) -> Result[bool, str]:
+    """Whether the ordinary build compiles this facet as a Rust library, not as an Incan provider's facade."""
+    if request.rust_facet_dependencies and declared.library.endswith(".rs"):
+        return Ok(true)
+    if library_source(Path(facet.project), request.manifests)?.is_file():
+        return Ok(own and facet.project == root.0)
+    return Ok(true)
+
+
+def admitted_library(
+    facet: LocalFacet,
+    declared: RustFacet,
+    output: Path,
+    request: RustBuild,
+    built: Dict[str, BuiltUnit],
+    search: list[str],
+) -> Result[RustAdmission, str]:
+    """
+    The library the ordinary build would reuse for `facet`, read without compiling or viewing anything: its build view
+    must select the baked identity of its current inputs. Without a build view or dependency evidence it is missing;
+    otherwise it is stale, naming each kind of input that changed since it was built.
+    """
+    name = declared.crate_name
+    directory = output.joinpath(f"{name}-{facet_slot(facet, request.profile)}")
+    if not directory.is_dir():
+        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+    arguments = library_compile_arguments(facet, declared, directory, request, built, search)?
+    environment = package_environment(facet.project, declared, name)
+    toolchain = selected_toolchain(request)?
+    current = rust_library_producer_key(facet, directory, arguments, environment, request, toolchain)?
+    if current.refusal != "":
+        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+    identity = rust_library_graph_key(current, toolchain.driver)?.digest
+    store = bakery()?
+    if let Some(view) = read_view(directory)?:
+        if view.identity == identity and find(store, identity)? is not None:
+            context = artifact_context(facet, declared, request.profile)?
+            if let Some(artifact) = library_artifact(directory, name, context, declared.kind)?:
+                bound = library_directory(store, directory)?
+                unit = BuiltUnit(
+                    crate_name=name,
+                    artifact=bound.joinpath(artifact.name()).0,
+                    directory=bound.0,
+                    reused=true,
+                    search=facet_search(facet, built)?,
+                )
+                return Ok(RustAdmission(unit=Some(unit)))
+    changed = changed_inputs(directory, current.parts)?
+    if len(changed) == 0:
+        return Ok(RustAdmission(unadmitted=Some(UnadmittedRust(crate_name=name, reason=UnadmittedReason.Missing))))
+    stale = UnadmittedRust(crate_name=name, reason=UnadmittedReason.Stale, changed=changed)
+    return Ok(RustAdmission(unadmitted=Some(stale)))
+
+
+def changed_inputs(directory: Path, parts: list[str]) -> Result[list[RustInputKind], str]:
+    """Each kind of input whose part of the current key differs from the one the library's build recorded."""
+    mut recorded: list[str] = []
+    for stamp in ["library.oven-inputs", "library.portable-inputs"]:
+        path = directory.joinpath(stamp)
+        if path.is_file():
+            recorded = read(path)?.split("\n")[1:]
+            break
+    if len(recorded) == 0:
+        return Ok([])
+    mut changed: list[RustInputKind] = []
+    for part in parts:
+        if part not in recorded:
+            if let Some(kind) = input_kind(part.split(" ")[0]):
+                changed.append(kind)
+    return Ok(changed)
+
+
+pub def place_admitted_facts(
+    project_root: str, admitted: list[BuiltUnit], facts: Path,
+) -> Result[None, str]:
+    """
+    Write the facts index a metadata description reads beside it, in the request's own private directory, which goes
+    when the request does: the extractions every build of the project admitted for units that bind each admitted
+    library, after baking what their last run staged, as their next run would. Payloads are named, never copied.
+    """
+    mut lines: list[str] = []
+    units = Path(project_root).joinpath("target/incan/units")
+    if units.is_dir():
+        paths = [library.artifact for library in admitted]
+        for entry in units.iterdir().map_err((error) => f"cannot {error.message()}")?:
+            if entry.0.endswith(".unit.crumb") or entry.0.endswith(".unit.json"):
+                lines.extend(unit_facts(entry, paths, project_root)?)
+    facts.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    return write(facts.joinpath("index"), "".join([f"{line}\n" for line in lines]))
+
+
+def unit_facts(description: Path, admitted: list[str], project_root: str) -> Result[list[str], str]:
+    """The index lines of one ordinary unit's facts, when its description binds every admitted library."""
+    stem = description.name().split(".unit.")[0]
+    directory = description.parent().joinpath(f"{stem}.rust-facts")
+    if not directory.is_dir():
+        return Ok([])
+    bound = set(described_externs(description))
+    for path in admitted:
+        if path not in bound:
+            return Ok([])
+    refresh_rust_facts(bakery()?, directory, project_root)?
+    index = directory.joinpath("index")
+    if not index.is_file():
+        return Ok([])
+    return Ok([line for line in read(index)?.split("\n") if line != ""])
+
+
+def described_externs(description: Path) -> list[str]:
+    """
+    The native library paths a unit description binds. A description an earlier Oven wrote, in a form this one does not
+    read, binds nothing admitted here.
+    """
+    match read_unit_document(description):
+        Err(_) => return []
+        Ok(document) =>
+            match required_items(document, "externs"):
+                Err(_) => return []
+                Ok(found) => return [required_text(native, "path").unwrap_or("") for native in found]

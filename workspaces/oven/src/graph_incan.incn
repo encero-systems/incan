@@ -153,7 +153,7 @@ pub def inspect_prepared(
         export_metadata(ready, toolchain, pending_entry, interface, digest)?
     else:
         # 3. The compiler writes its output beside the entry's name, so a failed export leaves nothing at the entry.
-        description = write_unit(ready, crate_name(ready), Some(cache_root), typed=toolchain.unit_descriptor_crumb)?
+        description = write_unit(ready, crate_name(ready), Some(cache_root), typed=toolchain.typed_unit_descriptions())?
         output = Path(f"{pending_entry.0}.{id()}.analysis")
         pending = Path(f"{interface.0}.{id()}.analysis")
         mut arguments = ["--codegraph", description.0, toolchain.sysroot, output.0]
@@ -191,7 +191,7 @@ def export_metadata(
     # 1. A vocabulary report is private to this description and export claim.
     temporary = io_result(TemporaryDirectory.try_new())?
     directory = temporary.path()
-    description = write_unit(ready, crate_name(ready), Some(directory), typed=toolchain.unit_descriptor_crumb)?
+    description = write_unit(ready, crate_name(ready), Some(directory), typed=toolchain.typed_unit_descriptions())?
     arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
     has_vocabulary = ready.vocab_entry is not None
     mut check = arguments + ["--checked-metadata"]

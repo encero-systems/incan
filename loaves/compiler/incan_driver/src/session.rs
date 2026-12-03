@@ -249,10 +249,15 @@ impl CompilationSession {
 
     /// Open the shared source checker with admitted Rust ABI caches and opaque worker-owned syntax.
     ///
-    /// Source metadata keeps checked C declarations without probing their native headers and layouts.
+    /// Source metadata keeps checked C declarations without probing their native headers and layouts. Local Rust crates
+    /// Oven found no admitted facts for are marked, so the checker refuses their imported items.
     pub fn for_checked_metadata(unit: &UnitDescription, caches: Vec<PathBuf>) -> CliResult<Self> {
         let mut session = Self::new(unit)?.with_rust_facts(&RustFactsSetup { caches, source: None })?;
         session.checked_metadata = true;
+        let loaves = Arc::make_mut(&mut session.loaves);
+        for unadmitted in &unit.unadmitted_rust {
+            loaves.mark_unadmitted_rust(unadmitted.clone());
+        }
         Ok(session)
     }
 
@@ -337,9 +342,23 @@ impl CompilationSession {
             "incan_driver::resolve_rust_facts"
         )
         .entered();
+        if self.checked_metadata && self.unit.rust_facts.is_some() {
+            return self.resolve_admitted_rust_facts(paths);
+        }
         let Some(source) = self.rust_facts_source.clone() else {
             return Ok(());
         };
+        let uncovered = self.uncovered_rust_paths(paths)?;
+        if uncovered.is_empty() {
+            return Ok(());
+        }
+        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
+        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        Ok(())
+    }
+
+    /// The paths of `paths`, and of stale shipped caches, that no Loaf or ABI cache holds, once every cache read held.
+    fn uncovered_rust_paths(&self, paths: &BTreeSet<String>) -> CliResult<BTreeSet<String>> {
         let uncovered = paths
             .iter()
             .cloned()
@@ -349,11 +368,27 @@ impl CompilationSession {
         self.loaves
             .validate_demands()
             .map_err(|error| CliError::failure(error.to_string()))?;
+        Ok(uncovered)
+    }
+
+    /// Checked metadata starts no native work: the paths no cache holds take the extraction a build of the project
+    /// admitted for the same request, from the facts index Oven placed beside the description. Without one, each crate
+    /// of those paths is marked as having no admitted facts, and the checker refuses its imported items.
+    fn resolve_admitted_rust_facts(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
+        let uncovered = self.uncovered_rust_paths(paths)?;
         if uncovered.is_empty() {
             return Ok(());
         }
-        let cache = source.facts(&uncovered).map_err(CliError::failure)?;
-        Arc::make_mut(&mut self.loaves).add_rust_fact_cache(&uncovered, Arc::new(cache));
+        let loaves = Arc::make_mut(&mut self.loaves);
+        match crate::rust_abi::admitted_path_facts(&self.unit, &uncovered) {
+            Some(cache) => loaves.add_rust_fact_cache(&uncovered, Arc::new(cache)),
+            None => {
+                for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
+                    let missing = incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(crate_name);
+                    loaves.mark_unadmitted_rust(missing);
+                }
+            }
+        }
         Ok(())
     }
 

@@ -185,7 +185,7 @@ pub use source_value_records::{
 pub use store_record_source::{StoreRecordSource, encode_record_key, selected_record_bytes};
 pub use toolchain_search::{decode_search_paths, encode_search_paths};
 pub use unit_admission::{PayloadAdmission, decode_unit_admission, encode_unit_admission};
-pub use unit_document::{decode_unit_document, encode_unit_document};
+pub use unit_document::{decode_unit_document, encode_unit_document, unit_schema, unit_schema_fields};
 
 #[cfg(test)]
 mod namespace_header_tests;
