@@ -1,6 +1,6 @@
 """Verify release argument, baseline, receipt, and byte-comparison contracts without native production."""
 
-from rust::std::fs import Permissions, set_permissions
+from rust::std::fs import Permissions, metadata, set_permissions
 from rust::std::os::unix::fs import PermissionsExt
 from rust::std::os::unix::process import CommandExt
 from rust::std::process import Child, Command, Stdio
@@ -68,6 +68,7 @@ from release_support import (
     verification_program,
 )
 from reference_cache import census_inputs
+from release_helpers import install_program
 from release_verification_fixture import assert_installed_verification_retention
 from release_verifier_teardown import finish_installed_verifier
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
@@ -554,6 +555,27 @@ def test_release_arguments_refuse_ambiguous_or_unbounded_invocations() -> Result
     assert refused_release(["deadbeef", "out"]) == "SHA must be a full lowercase source commit"
     assert refused_release([SHA, "out", "--fast"]) == "unknown option `--fast`"
     assert refused_release([SHA, "out", "--jobs", "0"]) == "--jobs needs a positive integer"
+    return Ok(None)
+
+
+def test_a_placed_program_is_executable_whatever_mode_its_bundle_carried() -> Result[None, str]:
+    """
+    A pulled bundle's program carries no execute bit; the release places it executable, also over an earlier copy.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    pulled = scratch.path().joinpath("pulled/incan")
+    make_directory(pulled.parent())?
+    write(pulled, "first\n")?
+    set_permissions(pulled.0, Permissions.from_mode(420)).map_err((error) => str(error))?
+    placed = scratch.path().joinpath("home/bin/incan")
+    make_directory(placed.parent())?
+    for content in ["first\n", "second\n"]:
+        write(pulled, content)?
+        install_program(pulled, placed)?
+        assert read(placed)? == content
+        mode = int(metadata(placed.0).map_err((error) => str(error))?.permissions().mode()) % 512
+        assert mode == 493, f"placed mode {mode}"
+    assert int(metadata(pulled.0).map_err((error) => str(error))?.permissions().mode()) % 512 == 420
     return Ok(None)
 
 

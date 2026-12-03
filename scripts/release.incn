@@ -79,6 +79,7 @@ from release_helpers import (
     SEED_GENERATION_SOURCES,
     command_text,
     host_target,
+    install_program,
     manifest_string,
     optional_string,
     read_json,
@@ -876,8 +877,8 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
     home = run.paths.output.joinpath("verification-home")
     make_directory(home.joinpath("bin"))?
-    _ = io_result(candidate.oven.copy(home.joinpath("bin/incan"), true, true))?
-    _ = io_result(candidate.lsp.copy(home.joinpath("bin/incan-lsp"), true, true))?
+    install_program(candidate.oven, home.joinpath("bin/incan"))?
+    install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
