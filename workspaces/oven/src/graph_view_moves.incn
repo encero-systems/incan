@@ -130,7 +130,7 @@ def holds(current: Snapshot, evaluation: Borrowed[FreshEvaluation], written: Bor
     used without that evaluation being asked again.
     """
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
-    if not witnesses_validate(current, evaluation.root, evaluation.receipt, verified, Some(written.clone()))?:
+    if not witnesses_validate(current, evaluation.root, evaluation.receipt, verified, written)?:
         return Ok(false)
     for witness in evaluation.receipt.witnesses:
         if let ReadWitness.Found(_, _) = witness:
