@@ -85,13 +85,21 @@ jobs:
       # unstamped and runs every phase here.
       - name: Build, verify and reproduce the checkout release
         run: |
-          # The line is qualified under 65536 open files; macOS starts a job at 256, and `incan toolchain pack` holds
-          # about 18,000 at its peak (#3759).
+          # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
+          # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
+          # 65536, so the step raises the ceilings first and fails at once when the soft limit stays under 32768.
           # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
           # 3-processor runner carried through the builds.
           jobs=6
           if [ "$RUNNER_OS" = "macOS" ]; then
-            ulimit -n 65536 2>/dev/null || ulimit -n "$(sysctl -n kern.maxfilesperproc)"
+            sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
+            ulimit -n 65536 || true
+            limit="$(ulimit -Sn)"
+            echo "open files for the release: $limit"
+            if [ "$limit" != "unlimited" ] && [ "$limit" -lt 32768 ]; then
+              echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
+              exit 1
+            fi
           else
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
@@ -255,12 +263,21 @@ jobs:
         run: chmod +x "$RUNNER_TEMP/signed/incan" "$RUNNER_TEMP/signed/incan-lsp"
       - name: Install the signed bundle with its stamped incan and verify the installation
         run: |
-          # The line is qualified under 65536 open files; macOS starts a job at 256 (#3759).
+          # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its
+          # kernel ceilings keep the soft limit below 65536, so the step raises the ceilings first and fails at once
+          # when the soft limit stays under 32768.
           # Linux runs one job per processor: 6 can starve a 4-processor, 16 GB runner. macOS keeps 6, which its
           # 3-processor runner carried through the builds.
           jobs=6
           if [ "$RUNNER_OS" = "macOS" ]; then
-            ulimit -n 65536 2>/dev/null || ulimit -n "$(sysctl -n kern.maxfilesperproc)"
+            sudo sysctl -w kern.maxfiles=524288 kern.maxfilesperproc=262144
+            ulimit -n 65536 || true
+            limit="$(ulimit -Sn)"
+            echo "open files for the release: $limit"
+            if [ "$limit" != "unlimited" ] && [ "$limit" -lt 32768 ]; then
+              echo "::error::the release needs at least 32768 open files; the soft limit is $limit"
+              exit 1
+            fi
           else
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
