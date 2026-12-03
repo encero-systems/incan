@@ -46,6 +46,17 @@ crate::incan_debug::incan_debug!(TraitDefaultInstantiation {
     arguments
 });
 
+/// One trait instantiation a method implements, as the checker paired the method with the trait's method.
+#[derive(Clone)]
+pub struct ImplementedTrait {
+    pub trait_identity: CanonicalSymbolId,
+    pub arguments: Vec<CheckedType>,
+}
+crate::incan_debug::incan_debug!(ImplementedTrait {
+    trait_identity,
+    arguments
+});
+
 /// One required trait field and the exact adopter field that checking selected.
 #[derive(Clone)]
 pub struct TraitFieldWitness {
@@ -90,7 +101,7 @@ crate::incan_debug::incan_debug!(CompilerValidatedConstructor {
     required_fields
 });
 
-/// A complete selected Body contract with all 24 live fields and explicit dispositions for the three skipped facts.
+/// A complete selected Body contract with all 25 live fields and explicit dispositions for the three skipped facts.
 /// The retired facade field is retained only for validation: a record with a nonempty tombstone is refused and no
 /// consumer may interpret it. Shared identities are copied as entries rather than sharing the native Arc map.
 #[derive(Clone)]
@@ -101,6 +112,7 @@ pub struct CompilerBody {
     pub declaration_id: CompilerNodeId,
     pub direct_call_id: CompilerNodeId,
     pub canonical: Option<CanonicalSymbolId>,
+    pub implements: Vec<ImplementedTrait>,
     pub name: String,
     pub span: HirSourceSpan,
     pub return_type: CheckedType,
@@ -127,6 +139,7 @@ crate::incan_debug::incan_debug!(CompilerBody {
     declaration_id,
     direct_call_id,
     canonical,
+    implements,
     name,
     span,
     return_type,

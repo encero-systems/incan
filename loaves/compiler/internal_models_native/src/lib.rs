@@ -71,8 +71,8 @@ pub use activation_envelopes::{
 pub use body_ir_declarations::{
     BODY_IR_ADAPTER_GENERATION, BODY_IR_ADAPTER_PROFILE, BODY_IR_ADAPTER_REMOVAL_GATE, BODY_IR_ADAPTER_SOURCE,
     CompilerBody, CompilerBodyCoverage, CompilerBodyIrModule, CompilerDeclarationSet, CompilerLoafCallable,
-    CompilerNominalDeclaration, CompilerTraitAdoption, CompilerValidatedConstructor, NamedTypeIdentity,
-    TraitDefaultInstantiation, TraitFieldWitness, TraitTypeArgument, covered_body_count,
+    CompilerNominalDeclaration, CompilerTraitAdoption, CompilerValidatedConstructor, ImplementedTrait,
+    NamedTypeIdentity, TraitDefaultInstantiation, TraitFieldWitness, TraitTypeArgument, covered_body_count,
     invalidate_owned_callable_fields, valid_compiler_body, valid_invocation_view, valid_loaf_callable,
     valid_nominal_declaration, valid_optional_body, valid_published_expanded_body,
 };

@@ -19,8 +19,8 @@ use crate::checked_values::{indexed_location, line_starts, location};
 use crate::classes::{body_module_identity, function_name, is_program_entry};
 use crate::decorator_caches::DecoratorFrame;
 use crate::frame_instances::{
-    ExternalIndex, FunctionNames, append_synthesized, external_index, function_names, merge_externals, merge_indexed,
-    named_functions,
+    ExternalIndex, FunctionNames, append_synthesized, external_index, frame_name_collision, function_names,
+    merge_externals, merge_indexed, named_functions,
 };
 use crate::function_frames::{LoweredFrame, lower_function};
 use crate::generators::append_generator_constructor;
@@ -241,8 +241,8 @@ fn lower_ordinary_module_frames(
             );
         }
         merge_instance_requests(&mut inventories.instances, &pending);
-        if !named_functions(names, &inventories.functions, &function.name).is_empty() {
-            return Err(format!("unsupported Body IR overloaded function {}", body.name));
+        if let Some(&existing) = named_functions(names, &inventories.functions, &function.name).first() {
+            return Err(frame_name_collision(&inventories.functions[existing], &function));
         }
         let function_position = inventories.functions.len();
         inventories.functions.push(function);

@@ -20,7 +20,7 @@ from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
 
-pub const LOWERING_PROFILE: str = "incan.lowering-records/12"
+pub const LOWERING_PROFILE: str = "incan.lowering-records/13"
 # Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
 const KEPT_INDEXED_PART: int = 0
 const KEPT_SLOT_PART: int = 1
