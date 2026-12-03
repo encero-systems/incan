@@ -103,7 +103,9 @@ use crate::body_ir::{
 /// signature built under version 56 may pass by value what this one lends.
 /// Version 58 lends an immutable list parameter of a synchronous frame as a slice of the caller's list, so a published
 /// signature built under version 57 takes a reference to a vector where this one takes a slice.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 58;
+/// Version 59 records on each method body the trait instantiations it implements. A body built under version 58
+/// records none, so two methods of one signature that implement two instantiations of one trait could not differ.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 59;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned

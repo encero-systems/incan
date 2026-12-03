@@ -166,6 +166,7 @@ fn body(name: &str, ordinal: usize) -> Body {
             identity.declaration_span.end,
         ),
         canonical: Some(identity.clone()),
+        implements: Vec::new(),
         name: name.into(),
         span: identity.declaration_span,
         return_type: IncanType::Primitive(IncanPrimitiveType::Unit),

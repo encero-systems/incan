@@ -32,6 +32,18 @@ pub struct TraitImplementation {
     pub type_arguments: Vec<TraitTypeArgument>,
 }
 
+/// One trait instantiation a method implements: the trait and the type arguments its adopter gives it.
+///
+/// The checker pairs a type's methods with the methods of the traits it adopts by RFC 025's rule. Two methods of one
+/// name and signature can implement two instantiations of one generic trait, and only this tells them apart.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImplementedTrait {
+    /// Canonical checked trait declaration, a supertrait of an adopted trait included.
+    pub trait_identity: CanonicalSymbolId,
+    /// Checked arguments in the trait's parameter order; empty for a trait without type parameters.
+    pub arguments: Vec<IncanType>,
+}
+
 /// One trait type parameter bound to the type argument the checker recorded for an adoption.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TraitTypeArgument {
