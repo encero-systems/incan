@@ -380,6 +380,7 @@ pub(super) fn lower_source_partial(
         decl_id: direct_call_id.clone(),
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: Vec::new(),
         name: partial.name.clone(),
         type_parameters: Vec::new(),
         span,

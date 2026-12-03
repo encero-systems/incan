@@ -55,6 +55,7 @@ fn empty_body(name: &str) -> CompilerBody {
         declaration_id: CompilerNodeId::declaration("app", name),
         direct_call_id: CompilerNodeId::declaration_span("app", 0, 10),
         canonical: Some(identity(name, DeclarationKind::Function)),
+        implements: Vec::new(),
         name: name.into(),
         span: span(),
         return_type: unit(),

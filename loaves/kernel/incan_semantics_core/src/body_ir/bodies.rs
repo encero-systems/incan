@@ -2,9 +2,9 @@
 
 use super::{
     AbiV0RuntimeRequirement, Block, CallableParam, CallableParamDefault, CallableRepresentation, CanonicalSymbolId,
-    CollectionTypeId, CompilerNodeId, Deserialize, HirSourceSpan, IncanType, LocalDecl, LocalId, LocalOrigin,
-    PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind, TraitTypeArgument,
-    render_block, shared_identities,
+    CollectionTypeId, CompilerNodeId, Deserialize, HirSourceSpan, ImplementedTrait, IncanType, LocalDecl, LocalId,
+    LocalOrigin, PanicFact, Rvalue, ScopeInfo, Serialize, SharedIdentities, Statement, StatementKind,
+    TraitTypeArgument, render_block, shared_identities,
 };
 use std::fmt::Write as _;
 
@@ -34,6 +34,10 @@ pub struct Body {
     /// Consumers must fail closed when this is absent or disagrees with the physical declaration. In particular,
     /// [`Self::name`] is diagnostic source spelling and is never sufficient to select an entrypoint or child frame.
     pub canonical: Option<CanonicalSymbolId>,
+    /// The trait instantiations this method implements, as the checker paired them; empty for any other callable.
+    /// Two methods of one name and signature that implement two instantiations of one trait differ only here.
+    #[serde(default)]
+    pub implements: Vec<ImplementedTrait>,
     /// Source-level function/method name.
     pub name: String,
     /// Full source span of the declaration this body was lowered from.

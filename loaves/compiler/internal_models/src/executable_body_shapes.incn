@@ -55,6 +55,7 @@ pub def descriptions() -> list[Description]:
         describe_global_place(),
         describe_global_write_policy(),
         describe_helper_op(),
+        describe_implemented_trait(),
         describe_integer_helper_family(),
         describe_integer_helper_operation(),
         describe_is_instance_rvalue(),
@@ -202,6 +203,7 @@ def describe_body() -> Description:
         ModelField(identity=b"\xf4\xd2\x7f\xac\xff\x97", name="decl_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x7e\x8f\x06\xe5\x05\xb0", name="direct_call_id", storage="record@18421a55ad93", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="option<record@28cdd429f7ec>", canonical=true),
+        ModelField(identity=b"\x60\xc1\xaf\x14\xcb\x84", name="implements", storage="list<record@25078962bc66>", canonical=true),
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
         ModelField(identity=b"\x37\xa0\x02\x5a\xa1\xf2", name="span", storage="record@74a6fa8e9339", canonical=true),
         ModelField(identity=b"\x40\x7d\xdf\x95\xec\x74", name="return_type", storage="enum@b0e0f36c4c22", canonical=true),
@@ -660,6 +662,13 @@ def describe_helper_op() -> Description:
         variant_schema(b"\x24\x92\x03\x94\x9f\x1f", "TextCodecErrorsValid", []),
         variant_schema(b"\xce\x3f\x1b\x1f\x2d\x41", "InstallPanicHook", []),
         variant_schema(b"\xf9\x67\x0d\xff\xc3\xc6", "RangeListFill", []),
+    ])
+
+def describe_implemented_trait() -> Description:
+    """Name a trait instantiation a method implements: the trait and its checked type arguments."""
+    return model_description(b"\x25\x07\x89\x62\xbc\x66\x00", "incan.graph.executable/1/ImplementedTrait", [
+        ModelField(identity=b"\x24\xc0\x71\x5f\x72\x4c", name="trait_identity", storage="record@28cdd429f7ec", canonical=true),
+        ModelField(identity=b"\xb1\x92\x01\x7d\xa4\x7f", name="arguments", storage="list<enum@b0e0f36c4c22>", canonical=true),
     ])
 
 def describe_integer_helper_family() -> Description:

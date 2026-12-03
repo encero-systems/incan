@@ -590,23 +590,16 @@ impl TypeChecker {
                     .flatten()
                     .filter(|(_, method)| surface.accepts_method(method))
                     .collect::<Vec<_>>();
-                let mut matched_obligations = vec![false; obligations.len()];
-                let mut overload_matches: Vec<Option<usize>> = vec![None; surface_overloads.len()];
-                for (idx, (_, overload)) in surface_overloads.iter().enumerate() {
-                    let matched_index = obligations
+                let overload_matches = self.pair_trait_overloads(
+                    &surface_overloads
                         .iter()
-                        .enumerate()
-                        .find(|(obligation_idx, (origin_trait, expected))| {
-                            !matched_obligations[*obligation_idx]
-                                && Self::method_trait_target_matches(overload, origin_trait)
-                                && self.method_sigs_compatible(expected, overload)
-                        })
-                        .map(|(obligation_idx, _)| obligation_idx);
-                    if let Some(obligation_idx) = matched_index {
-                        matched_obligations[obligation_idx] = true;
-                        overload_matches[idx] = Some(obligation_idx);
-                    }
-                }
+                        .map(|(_, overload)| *overload)
+                        .collect::<Vec<_>>(),
+                    &obligations
+                        .iter()
+                        .map(|(origin_trait, expected)| (origin_trait.as_str(), expected))
+                        .collect::<Vec<_>>(),
+                );
                 for later_idx in 1..surface_overloads.len() {
                     let Some((earlier_idx, (earlier_source_idx, _))) = surface_overloads
                         .iter()

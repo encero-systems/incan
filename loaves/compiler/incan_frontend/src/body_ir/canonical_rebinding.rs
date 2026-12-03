@@ -241,6 +241,7 @@ mod tests {
             decl_id: CompilerNodeId::declaration_span("fixture", span.start, span.end),
             direct_call_id: CompilerNodeId::declaration_span("fixture", span.start, span.end),
             canonical: Some(canonical.clone()),
+            implements: Vec::new(),
             name: canonical.declaration_name,
             span,
             return_type: IncanType::Primitive(IncanPrimitiveType::Unit),

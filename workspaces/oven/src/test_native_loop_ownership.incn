@@ -18,6 +18,7 @@ def frame(name: str, is_async: bool, identities: Borrowed[Identities]) -> Body:
         decl_id=identity.clone(),
         direct_call_id=identity,
         canonical=None,
+        implements=[],
         name=name,
         span=HirSourceSpan.new(0, 0),
         return_type=IncanType.Primitive(IncanPrimitiveType.Unit),

@@ -60,6 +60,7 @@ mod declaration_dispatch;
 mod decorator_application;
 mod descriptors_and_derives;
 mod enums;
+mod implemented_traits;
 mod interop_adapters;
 mod member_preparation;
 mod method_visibility;
