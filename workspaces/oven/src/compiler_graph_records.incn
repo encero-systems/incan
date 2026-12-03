@@ -312,9 +312,8 @@ pub def matching_plan_evaluation(
         _ => return Err("selected compiler evaluation is incomplete")
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
     # Outside a transaction, no read is left to another writer.
-    written: set[str] = set()
     if cutoff.revalidates(evaluation.output) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, verified, written,
+        selected, evaluation.receipt_root, receipt, verified, set(),
     )?:
         return Ok(None)
     if mapped.len() != len(expected) or not mapped.0.as_bytes().starts_with(expected):
@@ -392,9 +391,8 @@ def select_evaluation(
         note_graph_demand("evaluation-value", selected, value_key)
         value = required_value(selected, value_key)?
     # Outside a transaction, no read is left to another writer.
-    written: set[str] = set()
     if cutoff.revalidates(value_key) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, selected_witnesses, written,
+        selected, evaluation.receipt_root, receipt, selected_witnesses, set(),
     )?:
         return Ok(None)
     # A checked row is already authenticated by this snapshot and the evaluation digest. Its complete
