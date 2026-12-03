@@ -1,15 +1,39 @@
 //! Members of imported nominals that a body record may name.
 
+use std::collections::{BTreeMap, HashMap};
+
 use super::{
     CanonicalSymbolId, Fields, NodeBindingError, Positions, SemanticSourceTargetKind, TypeChecker,
     stable_member_identity,
 };
-use crate::symbols::{SymbolKind, TraitInfo, TypeInfo};
+use crate::symbols::{MethodInfo, SymbolKind, TraitInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
+
+/// Bind each method's key, and each member of a module or package nominal, to the declaration it names now. Return
+/// the keys by method: a body record names a method by the key its module's own check gave it, this module's or one
+/// a dependency's interface published, so overloads of one name stay apart.
+pub(super) fn bind(
+    checker: &TypeChecker,
+    identities: &mut BTreeMap<String, CanonicalSymbolId>,
+) -> HashMap<CanonicalSymbolId, String> {
+    let keys = checker
+        .own_method_keys()
+        .map(|(method, key)| (method.clone(), key))
+        .chain(
+            checker
+                .dependency_member_keys
+                .iter()
+                .map(|(method, key)| (method.clone(), key.clone())),
+        )
+        .collect::<HashMap<_, _>>();
+    identities.extend(keys.iter().map(|(method, key)| (key.clone(), method.clone())));
+    identities.extend(members(checker, &keys));
+    keys
+}
 
 /// Resolve recorded member references to the current declaration anchors carried by their imported nominal.
 /// Package methods and variants have their own executable anchors, distinct from the enclosing nominal.
-pub(super) fn identities(checker: &TypeChecker) -> Vec<(String, CanonicalSymbolId)> {
+fn members(checker: &TypeChecker, keys: &HashMap<CanonicalSymbolId, String>) -> Vec<(String, CanonicalSymbolId)> {
     let mut identities = Vec::new();
     for (index, symbol) in checker.symbols.all_symbols().iter().enumerate() {
         let Some(owner) = checker.symbols.identity_of(index) else {
@@ -23,7 +47,7 @@ pub(super) fn identities(checker: &TypeChecker) -> Vec<(String, CanonicalSymbolI
             SymbolKind::Trait(info) => Nominal::Trait(info),
             _ => continue,
         };
-        collect(owner, nominal, &mut identities);
+        collect(owner, nominal, keys, &mut identities);
     }
     identities
 }
@@ -51,7 +75,7 @@ pub(super) fn bind_transitive(
         return Ok(());
     }
     let mut members = Vec::new();
-    bind_sibling_members(checker, &requested, &mut members);
+    bind_sibling_members(checker, &requested, &positions.member_keys, &mut members);
     for (binding, export) in checker.public_library_type_identities.iter() {
         let Some(owner) = export.canonical.as_ref().filter(|owner| requested.contains(owner)) else {
             continue;
@@ -63,7 +87,7 @@ pub(super) fn bind_transitive(
         }
         if let Some(types) = checker.transitive_pub_types.get(binding) {
             for info in types.iter().filter_map(|layout| layout.get(checker)) {
-                collect(owner, Nominal::Type(info), &mut members);
+                collect(owner, Nominal::Type(info), &positions.member_keys, &mut members);
             }
         }
     }
@@ -85,6 +109,7 @@ pub(super) fn bind_transitive(
 fn bind_sibling_members(
     checker: &TypeChecker,
     requested: &std::collections::BTreeSet<CanonicalSymbolId>,
+    keys: &HashMap<CanonicalSymbolId, String>,
     members: &mut Vec<(String, CanonicalSymbolId)>,
 ) {
     let siblings = requested
@@ -99,7 +124,7 @@ fn bind_sibling_members(
         for owner in siblings.iter().filter(|owner| owner.declaration_name == leaf) {
             for info in layouts.iter().filter_map(|layout| layout.get(checker)) {
                 if declares_members_of(info, owner) {
-                    collect(owner, Nominal::Type(info), members);
+                    collect(owner, Nominal::Type(info), keys, members);
                 }
             }
         }
@@ -145,8 +170,14 @@ fn declares_members_of(info: &TypeInfo, owner: &CanonicalSymbolId) -> bool {
 }
 
 /// Append the stable identity of each field, property, method and variant `nominal` declares for `owner`, skipping a
-/// member whose identity kind does not match its slot or whose identity cannot be formed.
-fn collect(owner: &CanonicalSymbolId, nominal: Nominal<'_>, identities: &mut Vec<(String, CanonicalSymbolId)>) {
+/// member whose identity kind does not match its slot or whose identity cannot be formed. A method is bound under its
+/// key in `keys`; a method without one is bound under its name within `owner` only while no other method shares it.
+fn collect(
+    owner: &CanonicalSymbolId,
+    nominal: Nominal<'_>,
+    keys: &HashMap<CanonicalSymbolId, String>,
+    identities: &mut Vec<(String, CanonicalSymbolId)>,
+) {
     let mut record = |member: &CanonicalSymbolId, kind: SemanticSourceTargetKind| {
         if member.kind == kind
             && let Ok(identity) = stable_member_identity(member, owner, 0)
@@ -154,16 +185,26 @@ fn collect(owner: &CanonicalSymbolId, nominal: Nominal<'_>, identities: &mut Vec
             identities.push((identity, member.clone()));
         }
     };
-    let (fields, properties, methods) = match nominal {
-        Nominal::Type(TypeInfo::Model(info)) => (Some(&info.fields), Some(&info.properties), &info.methods),
-        Nominal::Type(TypeInfo::Class(info)) => (Some(&info.fields), Some(&info.properties), &info.methods),
-        Nominal::Type(TypeInfo::Newtype(info)) => (None, None, &info.methods),
-        Nominal::Trait(info) => (None, Some(&info.properties), &info.methods),
+    let (fields, properties, methods, overloads) = match nominal {
+        Nominal::Type(TypeInfo::Model(info)) => (
+            Some(&info.fields),
+            Some(&info.properties),
+            &info.methods,
+            Some(&info.method_overloads),
+        ),
+        Nominal::Type(TypeInfo::Class(info)) => (
+            Some(&info.fields),
+            Some(&info.properties),
+            &info.methods,
+            Some(&info.method_overloads),
+        ),
+        Nominal::Type(TypeInfo::Newtype(info)) => (None, None, &info.methods, Some(&info.method_overloads)),
+        Nominal::Trait(info) => (None, Some(&info.properties), &info.methods, None),
         Nominal::Type(TypeInfo::Enum(info)) => {
             for variant in info.variant_identities.values() {
                 record(variant, SemanticSourceTargetKind::Variant);
             }
-            (None, None, &info.methods)
+            (None, None, &info.methods, Some(&info.method_overloads))
         }
         _ => return,
     };
@@ -181,7 +222,42 @@ fn collect(owner: &CanonicalSymbolId, nominal: Nominal<'_>, identities: &mut Vec
     {
         record(property, SemanticSourceTargetKind::Property);
     }
-    for method in methods.values().filter_map(|method| method.identity.as_ref()) {
-        record(method, SemanticSourceTargetKind::Method);
+    identities.extend(method_keys(owner, methods, overloads, keys));
+}
+
+/// Each method of a nominal by the key a body record names it by. A name two methods share without a key of their
+/// own binds neither, so a record naming it is checked afresh rather than bound to one of them.
+fn method_keys(
+    owner: &CanonicalSymbolId,
+    methods: &HashMap<String, MethodInfo>,
+    overloads: Option<&HashMap<String, Vec<MethodInfo>>>,
+    keys: &HashMap<CanonicalSymbolId, String>,
+) -> Vec<(String, CanonicalSymbolId)> {
+    let mut named = BTreeMap::<String, Option<&CanonicalSymbolId>>::new();
+    for method in methods
+        .values()
+        .chain(overloads.into_iter().flat_map(|groups| groups.values().flatten()))
+        .filter_map(|method| method.identity.as_ref())
+        .filter(|method| method.kind == SemanticSourceTargetKind::Method)
+    {
+        let key = match keys.get(method) {
+            Some(key) => key.clone(),
+            None => match stable_member_identity(method, owner, 0) {
+                Ok(key) => key,
+                Err(_) => continue,
+            },
+        };
+        named
+            .entry(key)
+            .and_modify(|bound| {
+                if *bound != Some(method) {
+                    *bound = None;
+                }
+            })
+            .or_insert(Some(method));
     }
+    named
+        .into_iter()
+        .filter_map(|(key, method)| Some((key, method?.clone())))
+        .collect()
 }

@@ -391,7 +391,7 @@ fn signed_template(body: &Body) -> Option<StableDeclarationId> {
         nominals: body.named_type_identities.as_ref(),
         binders: &body.type_parameters,
     };
-    let value = signature.callable(&parameters, &body.return_type, body.is_async)?;
+    let value = signature.method(&parameters, &body.return_type, body.is_async, &body.implements)?;
     StableDeclarationId::from_canonical(canonical, Some(value), None)
 }
 
