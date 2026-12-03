@@ -15,6 +15,7 @@ from release_pin import (
     pinned_source_refusal,
     toolchain_source,
 )
+from release_programs import bundle_programs
 from release_signer import SIGNED_ASSETS
 from release_support import digest
 
@@ -82,23 +83,27 @@ def commit(repository: Path, files: list[str], message: str) -> Result[str, str]
 
 def test_toolchain_source_is_what_the_release_builds_or_packs_into_a_bundle() -> Result[None, str]:
     """
-    The Loaves, the Oven workspace and the committed files the release reads into a toolchain are toolchain source;
-    the release program, the contracts and the other workspaces, CI, docs and every other path are not.
+    The Loaves, the release's Incan program projects and its committed bundle inputs count as toolchain source.
+    The release program, the contracts, CI and docs are outside that source comparison.
 
-    1. Each committed input the release reads from outside the two roots exists, so a rename cannot drop it unnoticed.
+    1. Each committed input exists, so a rename cannot drop it unnoticed.
     """
-    for path in ["loaves/stdlib/system/src/lib.incn", "workspaces/oven/src/main.incn", "workspaces/oven/loaf.toml"]:
-        assert toolchain_source(path), path
+    programs = bundle_programs().all()
+    mut packed = ["loaves/stdlib/system/src/lib.incn"]
+    for program in programs:
+        packed.extend([program.source_path(), f"{program.project}/loaf.toml", f"{program.project}/oven.lock"])
+    for path in packed:
+        assert toolchain_source(path, programs), path
     for path in bundle_inputs():
-        assert toolchain_source(path), path
+        assert toolchain_source(path, programs), path
     for path in ["scripts/release.incn", "scripts/native_build.incn", "scripts/check_us_english.incn", PIN_FILE]:
-        assert not toolchain_source(path), path
+        assert not toolchain_source(path, programs), path
     for path in ["workspaces/contracts/x.txt", "workspaces/docs-site/docs/a.md", "workspaces/ide/a", "workspaces/oven"]:
-        assert not toolchain_source(path), path
+        assert not toolchain_source(path, programs), path
     for path in [".github/workflows/release.yml", "docs/index.md", "examples/a.incn", "specs/a.md", "tools/a"]:
-        assert not toolchain_source(path), path
+        assert not toolchain_source(path, programs), path
     for path in ["workbench/a", ".agents/skills/a.md", "Makefile", "README.md", "loaves", "loaves-old/a.incn"]:
-        assert not toolchain_source(path), path
+        assert not toolchain_source(path, programs), path
     # 1. The inputs are files of this checkout.
     root = repository_root()?
     for path in bundle_inputs():
@@ -169,32 +174,49 @@ def test_only_toolchain_source_changed_since_the_pinned_commit_refuses_the_pin()
     that changed toolchain source.
 
     1. Changes to the release program, CI, docs, the pin and the contracts leave no toolchain source changed.
-    2. A change to a Loaf, the Oven workspace or a committed bundle input is named, with renamed files on both sides.
+    2. Changes to program projects, Loaves and committed bundle inputs are named, including both sides of renames.
     3. A pinned commit the repository does not have is refused by name.
     """
     scratch = io_result(TemporaryDirectory.try_new())?
     repository = scratch.path().joinpath("repository")
     make_directory(repository)?
     _ = git(repository, ["init", "--quiet"])?
-    pinned = commit(repository, ["loaves/stdlib/a.incn", "workspaces/oven/old.incn", "scripts/release.incn"], "pinned")?
+    release = bundle_programs()
+    programs = release.all()
+    shipped = release.shipped
+    archive = release.archive_unpack
+    old = f"{shipped.project}/old.incn"
+    renamed = f"{shipped.project}/new.incn"
+    pinned = commit(repository, ["loaves/stdlib/a.incn", old, "scripts/release.incn"], "pinned")?
     # 1. What the pinned bundle was not built from, including a new contract, which runs against the pinned bundle.
     mut outside = ["scripts/release.incn", ".github/workflows/release.yml", "docs/a.md", "examples/a.incn", PIN_FILE]
     outside.extend(["workspaces/contracts/fixtures/new_case.incn", "workspaces/docs-site/docs/a.md"])
     ci = commit(repository, outside, "ci")?
-    assert len(changed_toolchain_sources(repository, pinned, ci)?) == 0
-    oven = commit(repository, ["workspaces/oven/src/main.incn"], "oven")?
-    assert changed_toolchain_sources(repository, ci, oven)? == ["workspaces/oven/src/main.incn"]
-    # 2. A Loaf, a renamed Oven file and a bundle input.
-    _ = git(repository, ["mv", "workspaces/oven/old.incn", "workspaces/oven/new.incn"])?
+    unaffected = changed_toolchain_sources(repository, pinned, ci, programs)?
+    assert len(unaffected) == 0, str(unaffected)
+    # 2. Both built projects, a Loaf, both sides of a rename and a committed bundle input.
+    archive_test = f"{archive.project}/src/test_é.incn"
+    built = commit(repository, [shipped.source_path(), archive.source_path(), archive_test], "programs")?
+    program_changes = changed_toolchain_sources(repository, ci, built, programs)?
+    assert program_changes == sorted([shipped.source_path(), archive.source_path(), archive_test]), str(program_changes)
+    _ = git(repository, ["mv", old, renamed])?
     source = commit(repository, ["loaves/stdlib/a.incn", bundle_inputs()[0]], "source")?
-    changed = changed_toolchain_sources(repository, pinned, source)?
-    mut expected = ["loaves/stdlib/a.incn", "scripts/registry-checksums.json", "workspaces/oven/new.incn"]
-    expected.extend(["workspaces/oven/old.incn", "workspaces/oven/src/main.incn"])
-    assert bundle_inputs()[0] == "scripts/registry-checksums.json"
+    changed = changed_toolchain_sources(repository, pinned, source, programs)?
+    expected = sorted(
+        [
+            "loaves/stdlib/a.incn",
+            bundle_inputs()[0],
+            renamed,
+            old,
+            shipped.source_path(),
+            archive.source_path(),
+            archive_test,
+        ],
+    )
     assert changed == expected, ", ".join(changed)
     # 3. Unknown commits.
     unknown = "0123456789abcdef0123456789abcdef01234567"
-    match changed_toolchain_sources(repository, unknown, source):
+    match changed_toolchain_sources(repository, unknown, source, programs):
         Ok(_) => return Err("an unknown pinned commit was compared")
         Err(reason) =>
             assert reason == f"the pinned bundle's source does not identify a commit in this repository: {unknown}"

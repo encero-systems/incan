@@ -31,6 +31,7 @@ from check_support import (
     write_stderr,
 )
 from oven_tests import LOWERING_RESERVATION_BYTES
+from release_programs import bundle_programs
 
 pub const MIB: int = 1048576
 pub const DEFAULT_BUDGET_MIB: int = 2048
@@ -163,7 +164,10 @@ pub def commands(reuse_oven: bool = false) -> list[MeasurementCommand]:
     """The cold builds still needed after an optional observed candidate Oven, in stable report order."""
     mut planned: list[MeasurementCommand] = []
     if not reuse_oven:
-        planned.append(MeasurementCommand(name="oven", arguments=["build", "workspaces/oven", "--profile", "release"]))
+        program = bundle_programs().shipped
+        planned.append(
+            MeasurementCommand(name=program.name, arguments=program.build_arguments("build", Path(program.project))),
+        )
     planned += [
         MeasurementCommand(
             name="stdlib-primitives",
@@ -216,7 +220,7 @@ pub def observe_oven(arguments: list[str]) -> Result[str, str]:
     log = File.create(log_path.0).map_err((error) => f"{log_path.0}: {error}")?
     errors = log.try_clone().map_err((error) => str(error))?
     mut command = Command.new(oven.0)
-    command.args(["build", project.0, "--profile", "release"])
+    command.args(bundle_programs().shipped.build_arguments("build", project))
     command.current_dir(directory.0)
     command.stdin(Stdio.null()).stdout(log).stderr(errors)
     started = Instant.now()
