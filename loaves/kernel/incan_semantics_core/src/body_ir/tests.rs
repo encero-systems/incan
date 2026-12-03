@@ -33,6 +33,7 @@ fn sample_body() -> Body {
         decl_id: decl_id.clone(),
         direct_call_id,
         canonical: None,
+        implements: Vec::new(),
         name: "add".to_string(),
         span: HirSourceSpan::new(0, 30),
         return_type: IncanType::Primitive(IncanPrimitiveType::Int),

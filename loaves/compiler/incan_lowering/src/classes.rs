@@ -2,10 +2,11 @@
 
 use incan_mir_plan_native::{EnumDeclaration, PlanType};
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, EnumDeclaration as SourceEnumDeclaration, LocalDecl, LocalOrigin, NominalDeclaration,
+    Body, BodyIrModule, EnumDeclaration as SourceEnumDeclaration, ImplementedTrait, LocalDecl, LocalOrigin,
+    NominalDeclaration,
 };
 use incan_semantics_core::{
-    CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, canonical_module_identity,
+    CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin, canonical_module_identity,
 };
 
 use crate::layout_types::native_source_type;
@@ -60,44 +61,194 @@ pub fn frame_type(
     }
 }
 
-/// Keep entry symbols and encode dependency module identities so equal spellings and spans remain distinct.
+/// A frame's native name. Plans and machine code carry it past the compilation, so a declared callable is named by its
+/// declaration, never by its place in the file: a plan kept because its caller's text is unchanged still names the
+/// frame after an edit moves it. A frame the compiler generated, or one without a checked declaration, keeps its
+/// host's naming.
 pub fn function_name(module: &BodyIrModule, body: &Body) -> String {
-    if let Some(identity) = &body.canonical {
-        if let Some(owner) = canonical_module_identity(identity)
-            && owner != module.module_id.path()
-        {
-            return module_function_symbol(module, &owner, body);
-        }
-        if identity.kind == SemanticSourceTargetKind::Function {
-            // Overloads share their source name, so each takes its own declaration span as well.
-            if has_overloaded_name(module, body, identity) {
-                return format!(
-                    "__incan_overload_{}{}",
-                    body_span_symbol(body),
-                    symbol_component(&body.name)
-                );
+    match declared_frame_name(module, body) {
+        Some(name) => name,
+        None => host_frame_name(module, body),
+    }
+}
+
+/// Name a declared function, partial, method or property by the unit's view of its module, its kind, its declaring
+/// owner with that owner's type arguments, the adopter it runs for, its source name, its parameter types and its own
+/// type arguments. Parameter types are spelled for a single definition too, so adding or removing an overload renames
+/// no other frame. In its own module a function that shares its name with no other function keeps its source name, by
+/// which entries and tests are called; a partial is called as the function it presets.
+fn declared_frame_name(module: &BodyIrModule, body: &Body) -> Option<String> {
+    let identity = body.canonical.as_ref()?;
+    if body.span.is_generated() {
+        return None;
+    }
+    let owner = canonical_module_identity(identity)?;
+    let local = owner == module.module_id.path();
+    let prefix = if local {
+        "__incan_body".to_owned()
+    } else {
+        module_prefix(&owner)
+    };
+    match &identity.kind {
+        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial if local => {
+            if !has_overloaded_name(module, identity) {
+                return Some(body.name.clone());
             }
-            return body.name.clone();
+            Some(format!("{prefix}_overload{}", signature(body, identity)))
+        }
+        // A function scoped inside another is called only from its host's plan.
+        SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Partial => {
+            (identity.namespace == SymbolNamespace::OrdinaryLexical && identity.scope_discriminant.is_none())
+                .then(|| format!("{prefix}_named{}", signature(body, identity)))
+        }
+        SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property => {
+            Some(method_frame_name(prefix, body, identity))
+        }
+        _ => None,
+    }
+}
+
+/// Name a method or property frame by its kind, its declaring owner, the adopter it runs for, the trait instantiations
+/// it implements and its signature. A trait default runs once per adopter, and two traits a type adopts can each
+/// declare a method of one name and signature, so both the trait and the adopter are spelled. Two methods of one name
+/// and signature can implement two instantiations of one generic trait, so the implemented instantiations are spelled.
+fn method_frame_name(prefix: String, body: &Body, identity: &CanonicalSymbolId) -> String {
+    let receiver = body
+        .locals
+        .first()
+        .filter(|first| receiver_mode(&first.origin).is_some())
+        .map(|first| &first.ty);
+    let kind = match (&identity.kind, receiver) {
+        (SemanticSourceTargetKind::Property, _) => "_property",
+        (_, Some(_)) => "_receiver",
+        (_, None) => "_static",
+    };
+    let mut name = format!("{prefix}{kind}{}", declaring_owner(body, identity));
+    let default = body.trait_default_instantiation.as_ref();
+    for binding in default.map(|default| default.arguments.as_slice()).unwrap_or_default() {
+        name.push_str(&type_component(&binding.argument));
+    }
+    for binding in &body.nominal_instantiation {
+        name.push_str(&type_component(&binding.argument));
+    }
+    if let Some(adopter) = receiver.or(default.map(|default| &default.receiver_type)) {
+        name.push_str("_adopter");
+        name.push_str(&type_component(adopter));
+    }
+    for implemented in &body.implements {
+        name.push_str(&implemented_component(implemented));
+    }
+    name.push_str("_method");
+    name.push_str(&signature(body, identity));
+    name
+}
+
+/// The type or trait declaring a method, as its declaration identity spells it: the owner's name and the method's,
+/// joined under the module. Should that spelling not hold, every such method is named unowned, and two of one name and
+/// signature meet as a frame name collision rather than being told apart by place.
+fn declaring_owner(body: &Body, identity: &CanonicalSymbolId) -> String {
+    let owner = body
+        .decl_id
+        .path()
+        .strip_suffix(identity.declaration_name.as_str())
+        .and_then(|qualified| qualified.strip_suffix("::"))
+        .and_then(|qualified| qualified.rsplit("::").next())
+        .filter(|owner| !owner.is_empty());
+    match owner {
+        Some(owner) => symbol_component(owner),
+        None => "_unowned".to_owned(),
+    }
+}
+
+/// One trait instantiation a method implements: the trait's module path and name, then its type arguments. The path
+/// reads the same whether the trait is spelled by its own module or by the package that published it.
+fn implemented_component(implemented: &ImplementedTrait) -> String {
+    let identity = &implemented.trait_identity;
+    let path = match &identity.origin {
+        SymbolOrigin::Module(path)
+        | SymbolOrigin::Package { module_path: path, .. }
+        | SymbolOrigin::RustCrate(path) => path.as_slice(),
+        SymbolOrigin::Builtin => &[],
+    };
+    let mut name = "_implements".to_owned();
+    for segment in path {
+        name.push_str(&symbol_component(segment));
+    }
+    name.push_str(&symbol_component(&identity.declaration_name));
+    name.push_str(&format!("_args_{}", implemented.arguments.len()));
+    for argument in &implemented.arguments {
+        name.push_str(&type_component(argument));
+    }
+    name
+}
+
+/// A callable's source name, its parameter types, its return type and its own type arguments, which tell one
+/// declaration of a name from another, except two methods that differ only in the trait instantiation they implement:
+/// a method frame spells that apart. Types use the generic-instance encoding; an instance's name already extends the
+/// source name with its type arguments in that encoding.
+fn signature(body: &Body, identity: &CanonicalSymbolId) -> String {
+    let source = identity.declaration_name.as_str();
+    let mut name = format!("{}_params_{}", symbol_component(source), body.params.len());
+    for param in &body.params {
+        name.push_str(&type_component(&param.ty));
+    }
+    name.push_str("_returns");
+    name.push_str(&type_component(&body.return_type));
+    match body.name.strip_prefix(source) {
+        Some(arguments) => name.push_str(arguments),
+        None => {
+            name.push_str("_as");
+            name.push_str(&symbol_component(&body.name));
         }
     }
-    if let Some(first) = body.locals.first()
-        && receiver_mode(&first.origin).is_some()
-    {
-        let mut symbol = format!("__incan_body_{}{}", body_span_symbol(body), type_component(&first.ty));
-        if !body.type_parameters.is_empty() {
-            symbol.push_str(&symbol_component(&body.name));
+    name
+}
+
+/// A dependency module's prefix: its identity, one identifier-safe component per segment.
+fn module_prefix(owner: &str) -> String {
+    let mut prefix = "__incan_module".to_owned();
+    for segment in owner.split("::") {
+        prefix.push_str(&symbol_component(segment));
+    }
+    prefix
+}
+
+/// Name a frame that only its host's plan calls, and that is lowered with it: a compiler-generated frame, a frame
+/// without a checked declaration, and a function scoped inside another.
+fn host_frame_name(module: &BodyIrModule, body: &Body) -> String {
+    let receiver = body
+        .locals
+        .first()
+        .filter(|first| receiver_mode(&first.origin).is_some())
+        .map(|first| type_component(&first.ty))
+        .unwrap_or_default();
+    // Instances of one generic frame share its span; the instantiated name tells them apart.
+    let instance = if body.type_parameters.is_empty() {
+        String::new()
+    } else {
+        symbol_component(&body.name)
+    };
+    let foreign = body
+        .canonical
+        .as_ref()
+        .and_then(canonical_module_identity)
+        .filter(|owner| owner.as_str() != module.module_id.path());
+    match foreign {
+        Some(owner) => {
+            let receiver = if receiver.is_empty() {
+                receiver
+            } else {
+                format!("_receiver{receiver}")
+            };
+            format!(
+                "{}{receiver}{instance}_{}_{}",
+                module_prefix(&owner),
+                body_span_symbol(body),
+                body.span.end
+            )
         }
-        return symbol;
+        None => format!("__incan_body_{}{receiver}{instance}", body_span_symbol(body)),
     }
-    // Instances of one associated method share its span; the instantiated name tells their frames apart.
-    if !body.type_parameters.is_empty() {
-        return format!(
-            "__incan_body_{}{}",
-            body_span_symbol(body),
-            symbol_component(&body.name)
-        );
-    }
-    format!("__incan_body_{}", body_span_symbol(body))
 }
 
 /// Retain authored symbols while distinguishing generated frames by their complete checked declaration identity.
@@ -123,21 +274,20 @@ pub fn is_program_entry(module: &BodyIrModule, body: &Body) -> bool {
     }
 }
 
-/// Whether another function of the same module declares this body's source name, as overloads do.
-fn has_overloaded_name(module: &BodyIrModule, body: &Body, identity: &CanonicalSymbolId) -> bool {
+/// Whether another function declared in this module shares the declaration's source name, as overloads do. A module's
+/// own unit holds every function it declares, so the answer does not depend on which instances a build requested.
+fn has_overloaded_name(module: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
     let owner = canonical_module_identity(identity);
-    module.bodies.iter().any(|other| {
-        if other.name != body.name || other.span == body.span {
-            return false;
-        }
-        match &other.canonical {
-            Some(other_identity) => {
-                other_identity.kind == SemanticSourceTargetKind::Function
-                    && canonical_module_identity(other_identity) == owner
-            }
-            None => false,
-        }
-    })
+    module
+        .bodies
+        .iter()
+        .filter_map(|other| other.canonical.as_ref())
+        .any(|other| {
+            other.kind == SemanticSourceTargetKind::Function
+                && other.declaration_name == identity.declaration_name
+                && other.declaration_span != identity.declaration_span
+                && canonical_module_identity(other) == owner
+        })
 }
 
 /// The validated body's declaring module, independently of the project entry module.
@@ -214,95 +364,6 @@ pub fn body_type_bindings(
         }
     }
     Ok((names, arguments.to_vec()))
-}
-
-/// Name a dependency module's frame by its owner module and declaration, using identifier-safe bytes.
-fn module_function_symbol(module: &BodyIrModule, owner: &str, body: &Body) -> String {
-    let mut symbol = "__incan_module".to_owned();
-    for segment in owner.split("::") {
-        symbol.push_str(&symbol_component(segment));
-    }
-    if declaration_named_frame(module, body) {
-        return format!(
-            "{symbol}_named{}{}",
-            symbol_component(&body.name),
-            instance_parameters(body)
-        );
-    }
-    // A trait default can have the same canonical declaration and span in several concrete receiver frames.
-    if let Some(first) = body.locals.first()
-        && receiver_mode(&first.origin).is_some()
-    {
-        symbol.push_str("_receiver");
-        symbol.push_str(&type_component(&first.ty));
-        if receiver_named_frame(module, body, &first.ty) {
-            return format!(
-                "{symbol}_method{}{}",
-                symbol_component(&body.name),
-                instance_parameters(body)
-            );
-        }
-    }
-    if !body.type_parameters.is_empty() {
-        symbol.push_str(&symbol_component(&body.name));
-    }
-    format!("{symbol}_{}_{}", body_span_symbol(body), body.span.end)
-}
-
-/// Whether a frame's owner module and source name identify it among the unit's frames. A generic instance's name
-/// carries its type arguments, so it is named by that name and its parameter types, and a caller's plan reused after an
-/// edit moves the declaration still names it (#3581).
-fn declaration_named_frame(module: &BodyIrModule, body: &Body) -> bool {
-    if body.span.is_generated() {
-        return false;
-    }
-    if let Some(first) = body.locals.first()
-        && receiver_mode(&first.origin).is_some()
-    {
-        return false;
-    }
-    let Some(identity) = &body.canonical else {
-        return false;
-    };
-    if identity.namespace != SymbolNamespace::OrdinaryLexical || identity.scope_discriminant.is_some() {
-        return false;
-    }
-    if identity.kind != SemanticSourceTargetKind::Function {
-        return false;
-    }
-    !has_overloaded_name(module, body, identity)
-}
-
-/// The parameter types of an instance of a generic declaration, which keep its overloads apart without their spans.
-/// An instance frame is lowered when a call requests it, so an overload instantiated with the same type arguments need
-/// not be among the unit's frames when the other is named, as `std.system.environ`'s two `get_as` are not. Other
-/// frames add nothing.
-fn instance_parameters(body: &Body) -> String {
-    if body.type_parameters.is_empty() && body.nominal_instantiation.is_empty() {
-        return String::new();
-    }
-    let mut symbol = "_params".to_owned();
-    for param in &body.params {
-        symbol.push_str(&type_component(&param.ty));
-    }
-    symbol
-}
-
-/// Whether a method frame's receiver type and source name alone identify it among the unit's frames. Such a frame is
-/// named by them rather than by its declaration span, so the plan of a caller in another module, reused after an edit
-/// moves the method, still names it (#3581).
-fn receiver_named_frame(module: &BodyIrModule, body: &Body, receiver: &IncanType) -> bool {
-    if body.span.is_generated() || body.canonical.is_none() {
-        return false;
-    }
-    !module.bodies.iter().any(|other| {
-        other.name == body.name
-            && other.span != body.span
-            && other
-                .locals
-                .first()
-                .is_some_and(|first| receiver_mode(&first.origin).is_some() && first.ty == *receiver)
-    })
 }
 
 /// Read receiver origins through the typed enum boundary.

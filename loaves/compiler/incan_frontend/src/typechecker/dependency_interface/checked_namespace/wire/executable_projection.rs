@@ -71,6 +71,7 @@ model_with_omissions! { Body {
     decl_id: 0xf4d27facff97,
     direct_call_id: 0x7e8f06e505b0,
     canonical: 0x0deeb8fa1dbb,
+    implements: 0x60c1af14cb84,
     name: 0x82a3537ff0db,
     span: 0x37a0025aa1f2,
     return_type: 0x407ddf95ec74,
@@ -1063,6 +1064,11 @@ sum! { StringMethodId {
     IsEmpty = 0x93230514d1ce,
     Encode = 0x23389a1f5476,
     Slice = 0x87bd78650264,
+} }
+
+model! { ImplementedTrait {
+    trait_identity: 0x24c0715f724c,
+    arguments: 0xb192017da47f,
 } }
 
 model! { TraitAdoption {

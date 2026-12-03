@@ -233,6 +233,7 @@ pub(super) fn finish_static_initializer_body(
         decl_id: direct_call_id.clone(),
         direct_call_id,
         canonical: Some(canonical.clone()),
+        implements: Vec::new(),
         name: canonical.declaration_name.clone(),
         span,
         return_type: ty.clone(),
@@ -340,6 +341,7 @@ pub(super) fn lower_function_body(
         decl_id,
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: Vec::new(),
         name: function.name.clone(),
         span: hir_span(decl_span),
         return_type: owner_return_type,
@@ -476,6 +478,7 @@ pub(super) fn lower_method_body(
         decl_id,
         direct_call_id,
         canonical: binding.and_then(|binding| binding.identity.clone()),
+        implements: implemented_traits(binding, lowering_facts),
         name: method.name.clone(),
         span: hir_span(decl_span),
         return_type: owner_return_type,
@@ -554,6 +557,18 @@ fn shared_method_chain(lowering_facts: &BodyIrLoweringFacts<'_, '_>, decl_span: 
         .method_decorator_receiver_slots
         .get(&decl_span)
         .is_some_and(|slot| !slot.mutable)
+}
+
+/// The trait instantiations checking paired the method with; none for a method that implements no trait method.
+fn implemented_traits(
+    binding: Option<&FunctionBindingInfo>,
+    lowering_facts: &BodyIrLoweringFacts<'_, '_>,
+) -> Vec<bir::ImplementedTrait> {
+    binding
+        .and_then(|binding| binding.identity.as_ref())
+        .and_then(|identity| lowering_facts.type_info.declarations.implemented_traits.get(identity))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Whether a decorator rebinds `owner_name.method` in a shape the direct method lowering does not support.

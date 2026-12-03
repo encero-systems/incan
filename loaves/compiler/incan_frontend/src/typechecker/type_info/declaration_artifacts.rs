@@ -15,6 +15,9 @@ pub struct DeclarationArtifacts {
     pub ownership_contracts: BTreeMap<CanonicalSymbolId, crate::ownership_metadata::CheckedOwnershipContract>,
     /// Checked source-signature identities published before body checks or native representation selection.
     pub source_identities: BTreeMap<CanonicalSymbolId, incan_semantics_core::stable_identity::StableDeclarationId>,
+    /// The trait instantiations each source method implements, as checking paired it with the methods of the traits
+    /// its type adopts by RFC 025's rule. Recorded with the source identities, before any body is checked.
+    pub implemented_traits: BTreeMap<CanonicalSymbolId, Vec<incan_semantics_core::body_ir::ImplementedTrait>>,
     /// Body IR-only canonical trait adoptions, retaining marker protocols and ordered checked arguments.
     /// Legacy conformance, derive selection, and method tables never consume this snapshot.
     pub body_ir_trait_adoptions: HashMap<String, Vec<BodyIrCheckedTraitAdoption>>,
