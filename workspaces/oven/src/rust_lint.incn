@@ -27,6 +27,18 @@ from error_text import intake_result
 const CLIPPY_INSTALL: str = "rustup component add --toolchain 1.98.0 clippy"
 
 
+pub def missing_clippy(clippy: Path) -> str:
+    """
+    The refusal when the pinned Rust toolchain the installation uses has no clippy. An installation takes its own copy
+    of that Rust toolchain when it is installed, so adding clippy to rustup is not enough: the toolchain is installed
+    again afterwards, and the new copy has it.
+    """
+    missing = f"no clippy in the pinned Rust toolchain: {clippy.0} does not exist"
+    note = "  = note: an installed toolchain uses the copy of the pinned Rust toolchain it took when it was installed"
+    hint = f"  = hint: run `{CLIPPY_INSTALL}`, then install the toolchain again with `incan toolchain install ARCHIVE`"
+    return f"{missing}\n{note}\n{hint}"
+
+
 pub model LintReport:
     """What clippy reported for one Rust library: its findings, and how many of them were errors."""
 
@@ -60,9 +72,7 @@ pub def lint_rust(request: RustBuild) -> Result[i32, str]:
     output = rust_output(root, prepared.profile)
     clippy = Path(prepared.rustc).parent().joinpath("clippy-driver")
     if not clippy.is_file():
-        return Err(
-            f"no clippy in the pinned Rust toolchain: {clippy.0} does not exist\n  = hint: run `{CLIPPY_INSTALL}`",
-        )
+        return Err(missing_clippy(clippy))
     # 2. The same order and the same libraries the build linked, keyed by facet as linking reads them.
     facets, built, search = built_facets(prepared, root, output)?
     mut failed: list[str] = []
