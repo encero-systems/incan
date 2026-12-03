@@ -13,6 +13,10 @@ inputs:
     description: Run installed verification after the bootstrap installation.
     required: false
     default: 'false'
+outputs:
+  bundle:
+    description: Directory of the pulled bundle the pin names, with its toolchain.tar.zst, incan and incan-lsp.
+    value: ${{ steps.pull.outputs.bundle }}
 runs:
   using: composite
   steps:
@@ -47,10 +51,13 @@ runs:
       # first: rustc-dev for the compiler driver, clippy for `incan lint`.
       run: rustup toolchain install 1.98.0 --profile minimal --component rustc-dev --component clippy
     - name: Pull the pinned bundle
+      id: pull
       shell: bash
       env:
         TOOLCHAIN_REF: ${{ steps.pin.outputs.reference }}
-      run: oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
+      run: |
+        oras pull "$TOOLCHAIN_REF" --output "$RUNNER_TEMP/build-toolchain-bundle"
+        printf 'bundle=%s\n' "$RUNNER_TEMP/build-toolchain-bundle" >> "$GITHUB_OUTPUT"
     - name: Install the build toolchain
       shell: bash
       run: |

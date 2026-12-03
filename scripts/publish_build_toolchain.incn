@@ -144,7 +144,7 @@ def push_arguments(reference: str, commit: str, target: str) -> list[str]:
     ]
 
 
-def valid_digest(value: str) -> bool:
+pub def valid_digest(value: str) -> bool:
     """Return whether an OCI digest is exactly `sha256:` plus 64 lowercase hexadecimal digits."""
     if not value.startswith("sha256:") or len(value) != 71:
         return false

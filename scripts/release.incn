@@ -101,6 +101,7 @@ from release_run import (
     require_release_step_at,
     timed_release_step_at,
 )
+from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, require_pinned_source
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from relink_driver import DriverBuild, Relink, release_seed_manifest, run as relink
@@ -169,15 +170,22 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
 
     The release workflow signs between phases 4 and 6, in a job that runs nothing built here, so it invokes this twice:
     `--stamp-signer` stamps and leaves out phase 6; `--verify-installed BUNDLE` runs phases 1, 5 and 6 on the bundle
-    it signed. A local qualification runs all seven, unstamped.
+    it signed. `--verify-pinned BUNDLE` runs the same phases on the unsigned bundle `build-toolchain.json` pins, once
+    phase 1 has found no toolchain source changed since the commit it was built from. A local qualification runs all
+    seven, unstamped.
     """
     mut run = prepare_release(options)?
-    signed = run.options.signed_bundle != ""
+    adopted = run.options.verified_bundle != ""
 
     # 1. A release builds a full committed tree while its orchestration remains this compiled Incan program.
     phase(run, "checkout")?
     materialize_source(run)?
-    if not signed:
+    if run.options.pinned:
+        bundle = Path(run.options.verified_bundle)
+        _ = require_pinned_source(
+            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output,
+        )?
+    if not adopted:
         phase(run, "seed-home")?
         prepare_candidate_home(run)?
 
@@ -188,7 +196,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
             phase(run, "reference-verification")?
             return Err(message)
 
-    # 3. The candidate is built here, or is the bundle the workflow signed; a refusal stops the overlapping census.
+    # 3. The candidate is built here, or is the signed or pinned bundle; a refusal stops the overlapping census.
     candidate = match produce_candidate(run):
         Ok(built) => built
         Err(message) => refuse_candidate_after_cancellation(reference, message)?
@@ -205,10 +213,10 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
         installed_toolchain = Some(prepared.home.joinpath(TOOLCHAIN_DIRECTORY))
         installation = Some(prepared)
     evidence = driver_receipts(candidate.driver_evidence, candidate.driver_pair, installed_toolchain)?
-    if not run.options.prove_fixed_point and not signed:
+    if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "build-lane", [run.paths.lane])?
     reclaim(run, "reference-scratch", [run.paths.output.joinpath("reference-contracts-scratch")])?
-    if not run.options.prove_fixed_point and not signed:
+    if not run.options.prove_fixed_point and not adopted:
         reclaim(run, "source-targets", generated_source_targets(run))?
     mut counts: Option[Counts] = None
     mut verification_receipt = JsonValue.null()
@@ -226,7 +234,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
                 reclaim(run, "verified-checkout", [prepared.verification])?
 
     # 7. Fixed-point work is an explicit release gate because it intentionally doubles native production.
-    if signed:
+    if adopted:
         reclaim(run, "verified-source", [run.paths.source])?
     elif run.options.prove_fixed_point:
         phase(run, "fixed-point")?
@@ -258,10 +266,13 @@ def refuse_candidate_after_cancellation(reference: BackgroundStep, message: str)
 
 
 def produce_candidate(run: ReleaseRun) -> Result[Candidate, str]:
-    """Phases 2 to 4: build and pack the candidate, or take the bundle the workflow signed without building anything."""
-    if run.options.signed_bundle != "":
+    """Phases 2 to 4: build and pack the candidate, or take the signed or pinned bundle without building anything."""
+    if run.options.verified_bundle != "":
         phase(run, "bundle")?
-        _ = adopt_signed_bundle(Path(run.options.signed_bundle), run.paths.bundle)?
+        if run.options.pinned:
+            _ = adopt_pinned_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
+        else:
+            _ = adopt_signed_bundle(Path(run.options.verified_bundle), run.paths.bundle)?
         oven = run.paths.bundle.joinpath("incan")
         lsp = run.paths.bundle.joinpath("incan-lsp")
         return Ok(Candidate(context=native_context(run, oven, run.paths.home), oven=oven, lsp=lsp))
@@ -487,7 +498,7 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
 
 def apply_release_trust(source: Path, toolchain: Path) -> Result[None, str]:
     """Carry the release-configured ordinary publisher defaults in the installed toolchain description."""
-    policy = read_json(source.joinpath("scripts/release-trust.json"))?
+    policy = read_json(source.joinpath(RELEASE_TRUST))?
     publishers = required_items(policy, "default_publishers")?
     path = toolchain.joinpath("toolchain.json")
     mut fields = json_result(read_json(path)?.expect_object())?
@@ -1106,7 +1117,7 @@ def relocate_rust(run: ReleaseRun) -> Result[RelocatedRust, str]:
 
 def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
     """Pull the pinned Linux Clang artifact with oras and unpack its sole gzip-compressed tar layer in Incan."""
-    pins = read_json(run.paths.source.joinpath("scripts/c-toolchain.json"))?
+    pins = read_json(run.paths.source.joinpath(C_TOOLCHAIN_PINS))?
     registry = manifest_string(pins, "registry")?
     clang = json_result(pins.require("clang").and_then((value) => value.require(run.target)))?
     repository = manifest_string(clang, "repository")?

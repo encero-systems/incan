@@ -1,7 +1,11 @@
 name: Release qualification
 
-# Every full qualification builds and verifies this checkout's compiler from the checked-in released seed, then runs
-# the byte-for-byte fixed-point rebuild. Stacked PRs use stack_checks.yml.
+# A tag builds this checkout's toolchain from the checked-in released seed, verifies it, runs the byte-for-byte
+# fixed-point rebuild, signs the bundle and verifies the signed bundle. Pull requests and pushes to main and release/**
+# build nothing: a line's boundary builds its toolchain from source and qualifies it on both hosts before the bundle is
+# published and pinned in build-toolchain.json, so these runs check that the pinned bundle installs and passes on clean
+# hosted machines, and refuse when toolchain source changed since the commit it was built from. A run started by hand
+# builds from source as a tag does, unsigned. Stacked PRs use stack_checks.yml.
 on:
   push:
     branches: [main, release/**]
@@ -76,14 +80,21 @@ jobs:
           key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-${{ github.sha }}
           restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-
       - name: Install the released build seed
+        id: seed
         uses: ./.github/actions/install-build-toolchain
         with:
           target: ${{ matrix.target }}
           token: ${{ secrets.GITHUB_TOKEN }}
       # A tag's release is stamped with scripts/release-signer.json, and a stamped incan installs only what the sign job
-      # signed, so a tag's run packs here and leaves installed verification to the verify job. Every other run is
-      # unstamped and runs every phase here.
-      - name: Build, verify and reproduce the checkout release
+      # signed, so a tag's run packs here and leaves installed verification to the verify job. A run started by hand
+      # builds unstamped and runs every phase here. Pull requests and pushes run phases 1, 5 and 6 on the pinned bundle
+      # the seed step pulled: the release refuses it when a toolchain source path differs from the commit the pinned
+      # manifest names, then installs it into a fresh home and verifies it against the seed census.
+      - name: Verify the pinned release, or build and reproduce a tag's release
+        env:
+          FROM_SOURCE: ${{ startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch' }}
+          STAMP: ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+          PINNED_BUNDLE: ${{ steps.seed.outputs.bundle }}
         run: |
           # The line is qualified under 65536 open files; `incan toolchain pack` holds about 18,000 at its peak until
           # #3759 bounds it. The macOS runner starts a job at 10240, and its kernel ceilings keep the soft limit below
@@ -116,8 +127,13 @@ jobs:
             sampler=$!
             trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
-          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point \
-            --jobs "$jobs" --timeout 3600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
+          if [ "$FROM_SOURCE" = "true" ]; then
+            mode=(--prove-fixed-point $STAMP)
+          else
+            mode=(--verify-pinned "$PINNED_BUNDLE")
+          fi
+          incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" "${mode[@]}" \
+            --jobs "$jobs" --timeout 3600
       - name: Retain the bundle a tag signs
         if: startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
