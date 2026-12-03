@@ -8,7 +8,7 @@ from std.toml import TomlValue
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from git_store import GitStore
-from graph_cache import GraphUnit, cache_file, is_unchecked, tree_inputs
+from graph_cache import GraphUnit, cache_file, graph_view_stamp, is_unchecked, tree_inputs
 from graph_incan import (
     inspect_incan,
     inspect_incan_with_unit,
@@ -17,7 +17,10 @@ from graph_incan import (
     publish_prepared_graph,
 )
 from graph_queries import nested, text
-from bakery import bakery, find, reached, restore_recorded_view, viewed_fact
+from bakery import bakery, bind_selected_library, find, reached
+from view_directory import restore_recorded_view, viewed_fact
+from bakery_views import read_view
+from view_lock import write_project_view_lock
 from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
 from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
@@ -476,6 +479,15 @@ pub def unit_loaves(
     return Ok(loaves)
 
 
+model CompiledDirectory:
+    """The verified native directory and graph generation observed during the same hold."""
+
+    directory: Path
+    interface: Path
+    graph: Option[Path] = None
+    view_stamp: Option[str] = None
+
+
 def compiled_directory(
     project: str,
     package: str,
@@ -484,7 +496,7 @@ def compiled_directory(
     key: str,
     features: list[str],
     version: str,
-) -> Result[Option[Path], str]:
+) -> Result[Option[CompiledDirectory], str]:
     """
     Admit an Incan dependency's native publication independently of its optional inspection graph.
 
@@ -499,21 +511,46 @@ def compiled_directory(
         dependency_artifact_dir(request.project, package, request.profile),
         dependency_artifact_dir(project, package, request.profile),
     ]
-    mut selected: Option[Path] = None
+    mut selected: Option[CompiledDirectory] = None
     for candidate in candidates:
-        mut directory = candidate
-        if let Some(fact) = viewed_fact(candidate)?:
-            directory = fact
-        graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
-        if graph.is_file():
-            _ = restore_recorded_view(graph)?
-        if (directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file() and graph.is_file()):
-            verify_compiled_loaf(directory, package, version, features)?
-            return Ok(Some(directory))
-        if directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file():
-            verify_compiled_loaf(directory, package, version, features)?
-            selected = Some(directory)
+        if let Some(found) = compiled_candidate(candidate, package, version, features)?:
+            if found.graph is not None:
+                return Ok(Some(found))
+            selected = Some(found)
     return Ok(selected)
+
+
+def compiled_candidate(
+    candidate: Path,
+    package: str,
+    version: str,
+    features: list[str],
+) -> Result[Option[CompiledDirectory], str]:
+    """Repair and select a candidate during one hold, retaining the generation for later graph reads."""
+    held = write_project_view_lock(candidate)?
+    mut directory = candidate
+    if let Some(fact) = viewed_fact(candidate)?:
+        directory = fact
+    if not directory.joinpath(f"{artifact_stem(package)}.incnlib").is_file():
+        return Ok(None)
+    verify_compiled_loaf(directory, package, version, features)?
+    mut interface = directory
+    if let Some(marker) = read_view(directory)?:
+        interface, _ = bind_selected_library(bakery()?, marker)?
+    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
+    if not graph.is_file():
+        return Ok(Some(CompiledDirectory(directory=directory, interface=interface)))
+    _ = restore_recorded_view(graph)?
+    return Ok(
+        Some(
+            CompiledDirectory(
+                directory=directory,
+                interface=interface,
+                graph=Some(graph),
+                view_stamp=graph_view_stamp(graph)?,
+            ),
+        ),
+    )
 
 
 def verify_compiled_loaf(directory: Path, package: str, version: str, features: list[str]) -> Result[None, str]:
@@ -595,13 +632,20 @@ def checked_units(
                 declared.version,
             )?
             match published:
-                Some(directory) =>
-                    interfaces[package] = directory
-                    native_directory = Some(directory)
-                    graph = directory.joinpath(f"{artifact_stem(package)}.incngraph")
-                    if graph.is_file():
+                Some(selected) =>
+                    interfaces[package] = selected.interface
+                    native_directory = Some(selected.directory)
+                    if let Some(graph) = selected.graph:
                         root = Path(GitStore.authored_path(facet.project)?)
-                        paths.append(GraphUnit(path=graph, root=root, package=package, version=declared.version))
+                        paths.append(
+                            GraphUnit(
+                                path=graph,
+                                root=root,
+                                package=package,
+                                version=declared.version,
+                                view_stamp=selected.view_stamp,
+                            ),
+                        )
                         continue
                 None => pass
         # 2. Any other facet with an Incan library is checked from source, against the interfaces checked before it.
@@ -635,10 +679,12 @@ def checked_units(
         )?
         trace(f"graph checked {package}: {started.elapsed().as_millis()} ms")
         mut selected_path = path
+        mut view_stamp: Option[str] = None
         match native_directory:
             Some(directory) =>
-                if publish_prepared_graph(ready, toolchain, directory, path)?:
+                if let Some(stamp) = publish_prepared_graph(ready, toolchain, directory, path)?:
                     selected_path = directory.joinpath(f"{artifact_stem(package)}.incngraph")
+                    view_stamp = Some(stamp)
             None =>
                 if not is_unchecked(path):
                     interfaces[package] = interface_directory(path)
@@ -649,6 +695,7 @@ def checked_units(
                 package=package,
                 version=declared.version,
                 source_root=facet.project,
+                view_stamp=view_stamp,
             ),
         )
     return Ok((paths, interfaces))

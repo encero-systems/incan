@@ -122,11 +122,13 @@ pub def record_verified_payload(
     observation: str,
     provenance: list[str] = [],
     refusal: str = "",
+    published_at: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Publish a digest already verified under the caller's producer lock, without reading the payload again.
 
     The caller must supply the exact file observation held across verification; a replacement refuses publication.
+    When a containing directory is staged, name its final path while observing the file in staging.
     """
     if observe(path)?.stamp != observation:
         return Err(f"{path.0}: verified payload changed before publication")
@@ -135,7 +137,16 @@ pub def record_verified_payload(
         previous = read_json(record_path(path))?
         if required_text(previous, "unit")? == identity and required_text(previous, "payload")? == payload:
             origins = source_provenance(previous)?
-    return publish_record(record_path(path), path, identity, payload, observation, origins, refusal)
+    return publish_record(
+        record_path(path),
+        path,
+        identity,
+        payload,
+        observation,
+        origins,
+        refusal,
+        published_at=published_at,
+    )
 
 
 pub def source_origins(path: Path) -> Result[list[str], str]:
@@ -356,16 +367,18 @@ def publish_record(
     provenance: list[str] = [],
     refusal: str = "",
     retained_facts: str = "",
+    published_at: Option[Path] = None,
 ) -> Result[None, str]:
     """
     Publish the same three-way identity record for a local producer or an admitted imported payload.
 
     A library manifest's record also carries the semantic facts its compiler published for exactly these bytes.
     """
+    location = published_at.unwrap_or(path)
     mut document = JsonValue.object(
         {"schema": JsonValue.string(PUBLICATION_SCHEMA), "unit": JsonValue.string(identity), "payload": JsonValue.string(
             payload,
-        ), "provenance": JsonValue.string(path.0), "observation": JsonValue.string(observation), "source_provenance": JsonValue.array(
+        ), "provenance": JsonValue.string(location.0), "observation": JsonValue.string(observation), "source_provenance": JsonValue.array(
             [JsonValue.string(origin) for origin in provenance],
         ), "refusal": JsonValue.string(refusal)},
     )
