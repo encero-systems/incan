@@ -2,11 +2,12 @@
 //! behind safe functions.
 //!
 //! RFC 005 refuses unsafe Rust calls from Incan. This facet contains only the OS calls needed to expose host-aligned
-//! nanoseconds and process resource readings, the storage barrier a store publication orders its graph with, and the
-//! call that returns freed heap pages to the system, beside the safe registry that reaps the children a long-lived
-//! process starts and does not wait on; observation, process-tree policy, publication, release policy and encoding stay
-//! in Incan. Neither supported clock advances during suspend or follows wall-clock adjustments. Values
-//! compare across processes on the same host boot.
+//! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
+//! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
+//! group, beside the safe registry that reaps the children a long-lived process starts and does not wait on;
+//! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
+//! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
+//! same host boot.
 
 #[cfg(target_os = "macos")]
 use std::ffi::CStr;
@@ -69,6 +70,17 @@ pub fn release_free_heap() {}
 /// OS failures, invalid timebases and nanosecond overflow are errors, never fabricated timestamps.
 #[cfg(target_os = "macos")]
 pub fn raw_uptime_ns() -> io::Result<u64> {
+    // SAFETY: This argument-free OS read has no pointer or caller-state preconditions.
+    let ticks = unsafe { libc::mach_absolute_time() };
+    mach_ticks_ns(ticks)
+}
+
+/// Scale mach absolute-time ticks to nanoseconds with the host's timebase, read once per process.
+///
+/// The clock and the kernel's per-process CPU times (`ri_user_time`, `ri_system_time`) count in these ticks; Intel
+/// Macs have a one-to-one timebase and Apple silicon does not. An unreadable timebase or an overflow is an error.
+#[cfg(target_os = "macos")]
+fn mach_ticks_ns(ticks: u64) -> io::Result<u64> {
     static TIMEBASE: OnceLock<Result<(u32, u32), i32>> = OnceLock::new();
     let &(numer, denom) = TIMEBASE
         .get_or_init(|| {
@@ -82,10 +94,8 @@ pub fn raw_uptime_ns() -> io::Result<u64> {
         })
         .as_ref()
         .map_err(|status| io::Error::other(format!("mach timebase unavailable ({status})")))?;
-    // SAFETY: This argument-free OS read has no pointer or caller-state preconditions.
-    let ticks = unsafe { libc::mach_absolute_time() };
     let nanos = u128::from(ticks) * u128::from(numer) / u128::from(denom);
-    u64::try_from(nanos).map_err(|_| io::Error::other("host clock exceeds u64 nanoseconds"))
+    u64::try_from(nanos).map_err(|_| io::Error::other("mach ticks exceed u64 nanoseconds"))
 }
 
 /// Read this process's current physical footprint in bytes.
@@ -302,6 +312,242 @@ pub fn process_table_text() -> io::Result<String> {
     ))
 }
 
+/// The most processes one process-tree reading visits, so a child that forks without bound cannot make a reading
+/// unbounded.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+const TREE_PROCESS_LIMIT: usize = 4096;
+
+/// Return one tab-separated row for the macOS process `root` and one for each of its live descendants.
+///
+/// Each row is `pid`, current physical footprint, lifetime maximum physical footprint and CPU time (user plus system)
+/// in nanoseconds; the root's row comes first. A descendant that exits between being listed and being read is
+/// omitted. A root that cannot be read, such as one that has exited, and a tree over the process limit are errors.
+#[cfg(target_os = "macos")]
+pub fn process_tree_text(root: i64) -> io::Result<String> {
+    let root = libc::pid_t::try_from(root).map_err(io::Error::other)?;
+    let mut table = String::new();
+    let (footprint, peak, cpu) = darwin_process_usage(root)?;
+    writeln!(table, "{root}\t{footprint}\t{peak}\t{cpu}").map_err(io::Error::other)?;
+    let mut pending = darwin_child_pids(root)?;
+    let mut visited = 1;
+    while let Some(pid) = pending.pop() {
+        if visited == TREE_PROCESS_LIMIT {
+            return Err(io::Error::other(format!(
+                "process tree of {root} exceeds {TREE_PROCESS_LIMIT} processes"
+            )));
+        }
+        visited += 1;
+        // A descendant that exited after its parent listed it is no longer part of the tree.
+        let Ok((footprint, peak, cpu)) = darwin_process_usage(pid) else {
+            continue;
+        };
+        writeln!(table, "{pid}\t{footprint}\t{peak}\t{cpu}").map_err(io::Error::other)?;
+        // Likewise its children, when it exits before they are listed.
+        pending.extend(darwin_child_pids(pid).unwrap_or_default());
+    }
+    Ok(table)
+}
+
+/// Return one tab-separated row for the Linux process `root` and one for each of its live descendants, in the macOS
+/// adapter's columns.
+///
+/// Linux reports no physical footprint, so the current footprint is `VmRSS` and the lifetime maximum `VmHWM`, as
+/// [`process_table_text`] reads them; CPU time is user plus system time from `/proc/<pid>/stat`. Descendants are found
+/// by their parent in `/proc`. A descendant that exits while the tree is read is omitted. A root that cannot be read,
+/// such as one that has exited, and a tree over the process limit are errors.
+#[cfg(target_os = "linux")]
+pub fn process_tree_text(root: i64) -> io::Result<String> {
+    let root = u32::try_from(root).map_err(io::Error::other)?;
+    // SAFETY: `sysconf` reads a configuration value and has no preconditions.
+    let ticks = u64::try_from(unsafe { libc::sysconf(libc::_SC_CLK_TCK) }).map_err(io::Error::other)?;
+    let read = |pid: u32| {
+        let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        linux_tree_row(pid, &status, &stat, ticks)
+    };
+    let mut table =
+        read(root).ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("process {root} has ended")))?;
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for entry in std::fs::read_dir("/proc")? {
+        let Ok(entry) = entry else { continue };
+        let Some(pid) = entry.file_name().to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let Ok(status) = std::fs::read_to_string(entry.path().join("status")) else {
+            continue;
+        };
+        if let Some(parent) = linux_parent(&status) {
+            children.entry(parent).or_default().push(pid);
+        }
+    }
+    let mut pending = children.remove(&root).unwrap_or_default();
+    let mut visited = 1;
+    while let Some(pid) = pending.pop() {
+        if visited == TREE_PROCESS_LIMIT {
+            return Err(io::Error::other(format!(
+                "process tree of {root} exceeds {TREE_PROCESS_LIMIT} processes"
+            )));
+        }
+        visited += 1;
+        // A descendant that exited after the parents were read is no longer part of the tree.
+        let Some(row) = read(pid) else { continue };
+        table.push_str(&row);
+        pending.extend(children.remove(&pid).unwrap_or_default());
+    }
+    Ok(table)
+}
+
+/// The parent pid in a `/proc/<pid>/status` record.
+#[cfg(any(target_os = "linux", test))]
+fn linux_parent(status: &str) -> Option<u32> {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("PPid:"))
+        .and_then(|value| value.trim().parse().ok())
+}
+
+/// One process-tree row from a process's `/proc/<pid>/status` and `/proc/<pid>/stat` records, its CPU time converted
+/// from `ticks` clock ticks per second to nanoseconds. A process that has exited becomes none: a zombie holds no memory
+/// and runs no more.
+#[cfg(any(target_os = "linux", test))]
+fn linux_tree_row(pid: u32, status: &str, stat: &str, ticks: u64) -> Option<String> {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(':').map(str::trim))
+    };
+    if ticks == 0 || field("State").is_some_and(|state| state.starts_with('Z') || state.starts_with('X')) {
+        return None;
+    }
+    let bytes = |name: &str| {
+        field(name)
+            .and_then(|value| value.split_whitespace().next()?.parse::<u64>().ok())
+            .unwrap_or(0)
+            .saturating_mul(1024)
+    };
+    // The command name in parentheses may hold spaces. The fields after it start with the state, so user and system
+    // time are its twelfth and thirteenth.
+    let mut after = stat.rsplit_once(')')?.1.split_whitespace();
+    let user: u64 = after.nth(11)?.parse().ok()?;
+    let system: u64 = after.next()?.parse().ok()?;
+    let cpu = u128::from(user.saturating_add(system)) * 1_000_000_000 / u128::from(ticks);
+    Some(format!("{pid}\t{}\t{}\t{cpu}\n", bytes("VmRSS"), bytes("VmHWM")))
+}
+
+/// Refuse process-tree observation where the platform has no per-process resource implementation.
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+pub fn process_tree_text(root: i64) -> io::Result<String> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("process tree resources of {root} unavailable"),
+    ))
+}
+
+/// Read one macOS process's current and lifetime maximum physical footprint and its CPU time in nanoseconds.
+#[cfg(target_os = "macos")]
+fn darwin_process_usage(pid: libc::pid_t) -> io::Result<(u64, u64, u64)> {
+    // SAFETY: `rusage_info_v4` holds only integers, so the zeroed value is valid.
+    let mut usage: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: the buffer addresses a writable `rusage_info_v4`, the record the V4 flavor fills.
+    if unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, (&raw mut usage).cast()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let ticks = usage
+        .ri_user_time
+        .checked_add(usage.ri_system_time)
+        .ok_or_else(|| io::Error::other(format!("CPU time of process {pid} exceeds u64")))?;
+    Ok((
+        usage.ri_phys_footprint,
+        usage.ri_lifetime_max_phys_footprint,
+        mach_ticks_ns(ticks)?,
+    ))
+}
+
+/// The most children of one process a process-tree reading lists.
+#[cfg(target_os = "macos")]
+const CHILD_LIST_LIMIT: usize = 1024;
+
+/// List the live children of the macOS process `parent`; more than the listing limit is an error.
+#[cfg(target_os = "macos")]
+fn darwin_child_pids(parent: libc::pid_t) -> io::Result<Vec<libc::pid_t>> {
+    let mut pids: Vec<libc::pid_t> = vec![0; CHILD_LIST_LIMIT];
+    let capacity = libc::c_int::try_from(pids.len() * std::mem::size_of::<libc::pid_t>()).map_err(io::Error::other)?;
+    // SAFETY: `pids` is writable for `capacity` bytes.
+    let listed = unsafe { libc::proc_listchildpids(parent, pids.as_mut_ptr().cast(), capacity) };
+    if listed < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let count = usize::try_from(listed).map_err(io::Error::other)?;
+    if count >= CHILD_LIST_LIMIT {
+        return Err(io::Error::other(format!(
+            "process {parent} has at least {CHILD_LIST_LIMIT} children"
+        )));
+    }
+    pids.truncate(count);
+    pids.retain(|pid| *pid > 0);
+    Ok(pids)
+}
+
+/// Read one numeric Darwin `sysctl` by name, such as `hw.memsize_usable`: a 4- or 8-byte unsigned integer.
+#[cfg(target_os = "macos")]
+pub fn darwin_sysctl_number(name: &str) -> io::Result<u64> {
+    let key = std::ffi::CString::new(name).map_err(io::Error::other)?;
+    let mut value = [0_u8; 8];
+    let mut size: libc::size_t = value.len();
+    // SAFETY: `key` is NUL-terminated, `value` is writable for `size` bytes and `size` is an exclusive in-out length;
+    // a null new value reads without writing.
+    let status = unsafe {
+        libc::sysctlbyname(
+            key.as_ptr(),
+            value.as_mut_ptr().cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::other(format!("{name}: {}", io::Error::last_os_error())));
+    }
+    match size {
+        4 => Ok(u64::from(u32::from_ne_bytes([value[0], value[1], value[2], value[3]]))),
+        8 => Ok(u64::from_ne_bytes(value)),
+        other => Err(io::Error::other(format!(
+            "{name}: a {other}-byte value is not a 4- or 8-byte integer"
+        ))),
+    }
+}
+
+/// Refuse a Darwin `sysctl` reading on another kernel.
+#[cfg(not(target_os = "macos"))]
+pub fn darwin_sysctl_number(name: &str) -> io::Result<u64> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!("{name}: not a Darwin kernel"),
+    ))
+}
+
+/// Send `SIGKILL` to every process of the process group `group`, which a child its owner started leads.
+///
+/// A group with no process left is not an error: its owner kills it to end it, and it has ended. Group 0 and 1 are
+/// refused, since they name the caller's own group and every process.
+pub fn kill_process_group(group: i64) -> io::Result<()> {
+    let group = libc::pid_t::try_from(group).map_err(io::Error::other)?;
+    if group <= 1 {
+        return Err(io::Error::other(format!(
+            "process group {group} is not one a started child leads"
+        )));
+    }
+    // SAFETY: `killpg` takes plain integers and signals only the processes of `group`.
+    if unsafe { libc::killpg(group, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(io::Error::other(format!("process group {group}: {error}")))
+}
+
 /// Read Linux's shared raw monotonic clock; invalid output and nanosecond overflow are errors.
 #[cfg(target_os = "linux")]
 pub fn raw_uptime_ns() -> io::Result<u64> {
@@ -393,7 +639,8 @@ pub fn retained_children() -> io::Result<usize> {
 
 #[cfg(test)]
 mod tests {
-    use super::{linux_process_row, reap_retained_children, retain_child, retained_children};
+    use super::{kill_process_group, linux_process_row, reap_retained_children, retain_child, retained_children};
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
     /// exited one that no parent has reaped become none.
@@ -413,6 +660,70 @@ mod tests {
         );
         let zombie = "Name:\tincan\nState:\tZ (zombie)\nPPid:\t1\nUid:\t501\t501\t501\t501\n";
         assert_eq!(linux_process_row(9, zombie, 501), None);
+    }
+
+    /// A Linux process's status and stat records become one process-tree row: resident and peak bytes, and user plus
+    /// system time in nanoseconds; its parent is read from the status record, and an exited process becomes no row.
+    #[test]
+    fn a_linux_process_record_becomes_one_tree_row() {
+        let status = "Name:\tincan\nState:\tS (sleeping)\nPPid:\t41\nVmHWM:\t    2048 kB\nVmRSS:\t    1024 kB\n";
+        let stat = "42 (incan worker) S 41 42 42 0 -1 4194304 10 0 0 0 150 50 0 0 20 0 1 0 100 0 0";
+        assert_eq!(
+            super::linux_tree_row(42, status, stat, 100).as_deref(),
+            Some("42\t1048576\t2097152\t2000000000\n")
+        );
+        assert_eq!(super::linux_parent(status), Some(41));
+        let zombie = "Name:\tincan\nState:\tZ (zombie)\nPPid:\t1\n";
+        assert_eq!(super::linux_tree_row(9, zombie, stat, 100), None);
+    }
+
+    /// A started child that leads its own process group ends at its owner's group kill, with that signal as its status.
+    #[test]
+    fn a_group_kill_ends_the_child_that_leads_it() -> Result<(), Box<dyn std::error::Error>> {
+        let mut child = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .process_group(0)
+            .spawn()?;
+        kill_process_group(i64::from(child.id()))?;
+        let status = child.wait()?;
+        assert_eq!(
+            status.signal(),
+            Some(libc::SIGKILL),
+            "the group kill did not end its leader"
+        );
+        // The group has ended; ending it again is not an error.
+        kill_process_group(i64::from(child.id()))?;
+        assert!(kill_process_group(0).is_err(), "group 0 names the caller's own group");
+        Ok(())
+    }
+
+    /// A live child's process-tree reading has its own row first; an ended child's reading is an error.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn a_process_tree_reading_starts_at_its_root() -> Result<(), Box<dyn std::error::Error>> {
+        let mut child = std::process::Command::new("/bin/sleep").arg("30").spawn()?;
+        let root = i64::from(child.id());
+        let text = super::process_tree_text(root)?;
+        let first = text.lines().next().ok_or("an empty process-tree reading")?;
+        let fields: Vec<&str> = first.split('\t').collect();
+        assert_eq!(fields.len(), 4, "a process-tree row has four fields: {first}");
+        assert_eq!(fields[0], root.to_string());
+        assert!(fields[1].parse::<u64>()? > 0, "a live process has a physical footprint");
+        child.kill()?;
+        child.wait()?;
+        assert!(super::process_tree_text(root).is_err(), "an ended root was read");
+        Ok(())
+    }
+
+    /// The Darwin readings the coordinator's budget starts from are present: usable memory and a known pressure flag.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_darwin_host_readings_are_present() -> Result<(), Box<dyn std::error::Error>> {
+        assert!(super::darwin_sysctl_number("hw.memsize_usable")? > 0);
+        let pressure = super::darwin_sysctl_number("kern.memorystatus_vm_pressure_level")?;
+        assert!([1, 2, 4].contains(&pressure), "unknown pressure flag {pressure}");
+        assert!(super::darwin_sysctl_number("hw.no_such_key").is_err());
+        Ok(())
     }
 
     /// A child this process retains instead of waiting on is reaped once it exits, so no zombie outlives it.

@@ -465,6 +465,7 @@ impl TypeChecker {
         self.dependency_member_type_aliases.clear();
         self.dependency_registry_definitions.clear();
         self.dependency_registry_consts.clear();
+        self.dependency_const_witnesses.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();
@@ -575,6 +576,7 @@ impl TypeChecker {
         self.dependency_member_type_aliases.clear();
         self.dependency_registry_definitions.clear();
         self.dependency_registry_consts.clear();
+        self.dependency_const_witnesses.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();

@@ -637,18 +637,11 @@ impl TypeChecker {
 
     /// Whether a Rust signature parameter is the implicit receiver (`self`/`&self`/`&mut self`).
     pub fn rust_param_is_receiver(param: &RustParam) -> bool {
-        if param.name.as_deref() == Some("self") {
-            return true;
-        }
-        let normalized = param.type_display.replace(' ', "");
-        matches!(
-            normalized.as_str(),
-            "self" | "&self" | "&mutself" | "Self" | "&Self" | "&mutSelf"
-        )
+        incan_syntax::rust_receivers::is_receiver(param)
     }
 
     /// Whether a Rust function signature starts with an implicit receiver parameter.
     pub fn rust_signature_has_receiver(sig: &RustFunctionSig) -> bool {
-        sig.params.first().is_some_and(Self::rust_param_is_receiver)
+        incan_syntax::rust_receivers::has_receiver(sig)
     }
 }

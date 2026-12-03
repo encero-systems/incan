@@ -1,7 +1,210 @@
-"""Children a long-lived process starts and does not wait on: retained so each is reaped once it exits."""
+"""
+Children a process starts: retained children are reaped once they exit, and owned children run under a grant their
+owner enforces and end in one typed terminal.
+"""
 
-from rust::std::process import Child
-from rust::incan_platform_clock import reap_retained_children as native_reap, retain_child as native_retain
+from rust::std::cell import RefCell
+from rust::std::os::unix::process import CommandExt, ExitStatusExt
+from rust::std::process import Child, Command, ExitStatus
+from rust::std::rc import Rc
+from rust::std::time import Instant
+from rust::incan_platform_clock import (
+    kill_process_group,
+    reap_retained_children as native_reap,
+    retain_child as native_retain,
+)
+from crate.probes import TreeUsage, process_tree_usage
+
+# The signal an owner's kill sends, as a killed child's status reports it.
+const KILL_SIGNAL: int = 9
+
+
+@derive(Eq)
+pub enum GrantLimit(str):
+    """Why an owner ended a child under its grant: the resource it exceeded, or that its use could not be read."""
+
+    Memory = "memory"
+    CpuTime = "cpu-time"
+    Unobserved = "unobserved"
+
+
+pub enum ChildTerminal:
+    """
+    How one started child ended, settled once by its owner.
+
+    A child that ended on its own is `Exited` with its status code, or `Signaled` with the signal that ended it. A child
+    its owner ended is `Cancelled`, or `Limited` with the reason its grant gave. When a child exits on its own as its
+    owner ends it, its own exit wins: the owner's reason is its terminal only when the owner's kill ended it.
+    """
+
+    Exited(int)
+    Signaled(int)
+    Cancelled
+    Limited(GrantLimit)
+
+    pub def describe(self) -> str:
+        """The terminal as one short phrase for reports, such as `exited 0` or `limit memory`."""
+        match self:
+            ChildTerminal.Exited(code) => return f"exited {code}"
+            ChildTerminal.Signaled(signal) => return f"signal {signal}"
+            ChildTerminal.Cancelled => return "cancelled"
+            ChildTerminal.Limited(limit) => return f"limit {limit.value()}"
+
+
+pub model ChildUsage:
+    """What one child's process tree used while its owner read it."""
+
+    # The highest summed footprint read, or the child's own lifetime maximum when that is higher.
+    pub peak_bytes: int = 0
+    # The summed CPU time at the latest reading, in nanoseconds.
+    pub cpu_ns: int = 0
+    pub readings: int = 0
+    # How long the child ran, in milliseconds, once it has ended.
+    pub wall_ms: int = 0
+    # Why the latest reading failed; empty after a successful one.
+    pub unread: str = ""
+
+    pub def record(mut self, reading: TreeUsage) -> None:
+        """Keep the highest footprint and the latest CPU time of one successful reading."""
+        self.readings += 1
+        self.cpu_ns = reading.cpu_ns
+        self.unread = ""
+        if reading.footprint > self.peak_bytes:
+            self.peak_bytes = reading.footprint
+        if reading.root_peak > self.peak_bytes:
+            self.peak_bytes = reading.root_peak
+
+
+pub model ChildGrant:
+    """
+    What one child and every process it starts may use together: physical footprint bytes and CPU time.
+
+    Zero leaves that resource unlimited. The owner enforces the grant each time it polls the child: the first reading
+    over a limit ends the child's process group.
+    """
+
+    pub memory_bytes: int = 0
+    pub cpu_ns: int = 0
+
+    pub def limits(self) -> bool:
+        """Whether the grant limits any resource, so its child's use must be read at each poll."""
+        return self.memory_bytes > 0 or self.cpu_ns > 0
+
+    pub def exceeded(self, usage: ChildUsage) -> Option[GrantLimit]:
+        """The first limit `usage` is over, memory before CPU time."""
+        if self.memory_bytes > 0 and usage.peak_bytes > self.memory_bytes:
+            return Some(GrantLimit.Memory)
+        if self.cpu_ns > 0 and usage.cpu_ns > self.cpu_ns:
+            return Some(GrantLimit.CpuTime)
+        return None
+
+
+pub class OwnedChild:
+    """
+    One started child its owner waits on: the grant it runs under, what it used, and its one terminal.
+
+    Copies share the native handle, so the child is reaped once; a settled terminal never changes. The owner kills a
+    child only after checking that it has not ended, so a reaped child's reused process number is never signaled.
+    """
+
+    child: Rc[RefCell[Child]]
+    pub pid: int
+    pub grant: ChildGrant = ChildGrant()
+    pub usage: ChildUsage = ChildUsage()
+    pub terminal: Option[ChildTerminal] = None
+    started: Instant
+    # Whether the child leads its own process group, which its owner then ends whole.
+    group: bool = false
+
+    @staticmethod
+    pub def start(mut command: Command, grant: ChildGrant) -> Result[OwnedChild, str]:
+        """Start `command` under `grant` as the leader of its own process group, so ending it ends what it started."""
+        command.process_group(0)
+        child = command.spawn().map_err((error) => f"cannot start a granted child: {error}")?
+        mut owned = OwnedChild.adopt(child)
+        owned.grant = grant
+        owned.group = true
+        return Ok(owned)
+
+    @staticmethod
+    pub def adopt(child: Child) -> OwnedChild:
+        """Own a child its caller started, with no grant; ending it ends that child alone."""
+        pid = int(child.id())
+        return OwnedChild(child=Rc.new(RefCell.new(child)), pid=pid, started=Instant.now())
+
+    pub def poll(mut self) -> Result[Option[ChildTerminal], str]:
+        """
+        Settle the child if it has ended, and enforce its grant while it runs; None means it is still running.
+
+        1. A settled terminal is final.
+        2. A child that ended is reaped and settled.
+        3. A running child under a grant is read, and ended at the first reading over a limit or that fails.
+        """
+        # 1. Polling a settled child changes nothing.
+        if let Some(terminal) = self.terminal:
+            return Ok(Some(terminal))
+        # 2. Its own end comes first.
+        if let Some(status) = self.reaped()?:
+            return Ok(Some(self.settle(status, None)))
+        # 3. A grant the owner cannot read is not enforced, so the child does not keep running under it.
+        if self.grant.limits():
+            self.observe()
+            mut limit = self.grant.exceeded(self.usage)
+            if self.usage.unread != "":
+                limit = Some(GrantLimit.Unobserved)
+            if let Some(exceeded) = limit:
+                return Ok(Some(self.end(ChildTerminal.Limited(exceeded))?))
+        return Ok(None)
+
+    pub def observe(mut self) -> None:
+        """Read the child's process tree once; a failed reading is kept as the reason in `usage.unread`."""
+        match process_tree_usage(self.pid):
+            Ok(reading) => self.usage.record(reading)
+            Err(reason) => self.usage.unread = reason
+
+    pub def cancel(mut self) -> Result[ChildTerminal, str]:
+        """End the child unless it has already ended; a child that ended on its own keeps its own terminal."""
+        if let Some(terminal) = self.terminal:
+            return Ok(terminal)
+        return self.end(ChildTerminal.Cancelled)
+
+    pub def wait(mut self) -> Result[ChildTerminal, str]:
+        """Wait until the child ends on its own, then settle it."""
+        if let Some(terminal) = self.terminal:
+            return Ok(terminal)
+        status = self.child.borrow_mut().wait().map_err((error) => f"child {self.pid}: {error}")?
+        return Ok(self.settle(status, None))
+
+    def reaped(mut self) -> Result[Option[ExitStatus], str]:
+        """The child's status when it has ended, reaping it; None while it runs."""
+        return self.child.borrow_mut().try_wait().map_err((error) => f"child {self.pid}: {error}")
+
+    def end(mut self, reason: ChildTerminal) -> Result[ChildTerminal, str]:
+        """
+        End the child for `reason` and settle what actually ended it.
+
+        1. A child that has already ended is settled by its own status and is not signaled.
+        2. Kill it, with its whole process group when it leads one.
+        3. Reap it; its status says whether the kill or its own exit ended it.
+        """
+        # 1. Until it is reaped, its process number cannot name another process.
+        if let Some(status) = self.reaped()?:
+            return Ok(self.settle(status, None))
+        # 2. A group leader's descendants end with it.
+        if self.group:
+            kill_process_group(self.pid).map_err((error) => f"child {self.pid}: {error}")?
+        else:
+            self.child.borrow_mut().kill().map_err((error) => f"child {self.pid}: {error}")?
+        # 3. The kill lands at most once; a child that exited first reports its exit.
+        status = self.child.borrow_mut().wait().map_err((error) => f"child {self.pid}: {error}")?
+        return Ok(self.settle(status, Some(reason)))
+
+    def settle(mut self, status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:
+        """Record the child's one terminal from its status and the owner's reason for any kill it sent."""
+        self.usage.wall_ms = int(self.started.elapsed().as_millis())
+        terminal = terminal_of(status, reason)
+        self.terminal = Some(terminal)
+        return terminal
 
 
 pub def retain_child(child: Child) -> Result[None, str]:
@@ -13,3 +216,20 @@ pub def reap_retained_children() -> Result[int, str]:
     """Reap every retained child that has exited and return how many; a running child stays retained."""
     reaped = native_reap().map_err((error) => f"cannot reap retained children: {error}")?
     return Ok(int(reaped))
+
+
+def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:
+    """
+    The terminal a child's status and its owner's reason for a kill make: an exit status code is the child's own end,
+    and the owner's kill signal is the owner's reason; any other signal ended the child before the owner did.
+    """
+    if let Some(code) = status.code():
+        return ChildTerminal.Exited(int(code))
+    match status.signal():
+        Some(signal) =>
+            if int(signal) == KILL_SIGNAL:
+                if let Some(owner) = reason:
+                    return owner
+            return ChildTerminal.Signaled(int(signal))
+        # An ended Unix child has a code or a signal; any other status is reported by its raw wait status.
+        None => return ChildTerminal.Exited(int(status.into_raw()))

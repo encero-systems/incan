@@ -1,0 +1,550 @@
+"""
+The records coordinator's resource budget: limits derived from the host when it starts, a reservation charged to each
+activation and returned once when that activation ends, and what each reservation used and waited for.
+"""
+
+from std.environ import get_or
+from pub::incan_platform.children import ChildTerminal
+from pub::incan_platform.probes import (
+    DeploymentMemory,
+    MemoryPressure,
+    allowed_cpus as allowed_cpu_count,
+    deployment_memory,
+    memory_pressure,
+    process_tree_usage,
+    usable_physical_memory,
+)
+from decimal_text import digits_only
+from observation import trace
+
+const GIB: int = 1073741824
+# One activation drives one compiler worker, whose footprint ceiling the worker pool already sizes itself by.
+pub const ACTIVATION_BYTES: int = 4 * GIB
+# How often the host's memory pressure is read again, and how often an active reservation's processes are read, in
+# milliseconds.
+pub const PRESSURE_REFRESH_MS: int = 250
+pub const USAGE_SAMPLE_MS: int = 50
+# The settled reservations kept for reports; the oldest is dropped first.
+const SETTLED_KEPT: int = 64
+const JOBS_VARIABLE: str = "INCAN_JOBS"
+const MEMORY_VARIABLE: str = "INCAN_WORKING_MEMORY_BYTES"
+# The longest decimal setting that still fits an `int`.
+const SETTING_DIGITS: int = 18
+const NS_PER_MS: int = 1000000
+
+
+@derive(Eq)
+pub enum WaitReason(str):
+    """Why admitted work is not running yet."""
+
+    # An earlier request for the same package, publication view or caller is still running.
+    Ordering = "ordering"
+    # The caller has not read the replies it already holds.
+    CallerBacklog = "caller-backlog"
+    # Every settlement process is busy.
+    SettlementSlots = "settlement-slots"
+    # Every CPU token is reserved.
+    CpuTokens = "cpu-tokens"
+    # The working-memory budget is reserved.
+    Memory = "memory"
+    # The host reports memory pressure, or its pressure cannot be read.
+    MemoryPressure = "memory-pressure"
+
+
+@derive(Eq)
+pub enum Purpose(str):
+    """What a reservation is drawn for."""
+
+    Activation = "activation"
+    # Rebuilding untrusted frames before they are admitted.
+    Reconstruction = "reconstruction"
+
+
+pub model Demand:
+    """CPU tokens and working-memory bytes one holder reserves."""
+
+    pub cpu_tokens: int
+    pub memory_bytes: int
+
+
+pub enum ReservationEnd:
+    """How the work a reservation was charged for ended."""
+
+    # The activation delivered its terminal reply.
+    Completed
+    # The activation was refused before or after it started.
+    Refused
+    # The holder returned a draw it no longer needs.
+    Returned
+    # The process holding the charge ended; its terminal is the charge's end.
+    ChildEnded(ChildTerminal)
+    # The process holding the charge could not be waited on, for the reason given.
+    Lost(str)
+
+    pub def describe(self) -> str:
+        """The end as one short phrase for reports."""
+        match self:
+            ReservationEnd.Completed => return "completed"
+            ReservationEnd.Refused => return "refused"
+            ReservationEnd.Returned => return "returned"
+            ReservationEnd.ChildEnded(terminal) => return f"child {terminal.describe()}"
+            ReservationEnd.Lost(reason) => return f"lost ({reason})"
+
+
+pub model HostReading:
+    """What the host reports when a coordinator starts: allowed CPUs, usable memory, deployment limit and pressure."""
+
+    pub allowed_cpus: Result[int, str]
+    pub usable_memory: Result[int, str]
+    pub deployment: DeploymentMemory
+    pub pressure: Result[MemoryPressure, str]
+
+    @staticmethod
+    pub def observe() -> HostReading:
+        """Read the host through the Platform's probes, keeping each failed reading's reason."""
+        return HostReading(
+            allowed_cpus=allowed_cpu_count(),
+            usable_memory=usable_physical_memory(),
+            deployment=deployment_memory(),
+            pressure=memory_pressure(),
+        )
+
+
+pub model BudgetSettings:
+    """The operator's explicit limits: a jobs count and a working-memory cap in bytes, each absent unless set."""
+
+    pub jobs: Option[int] = None
+    pub working_memory: Option[int] = None
+
+    @staticmethod
+    pub def from_environment() -> Result[BudgetSettings, str]:
+        """
+        Read `INCAN_JOBS` and `INCAN_WORKING_MEMORY_BYTES` from the environment the coordinator's starter gave it.
+
+        A jobs value other than a positive integer selects the default, as everywhere `INCAN_JOBS` is read. A
+        working-memory value other than a positive integer number of bytes is an error, so a mistyped cap is never
+        ignored.
+        """
+        mut settings = BudgetSettings()
+        jobs = get_or(JOBS_VARIABLE, "")
+        if positive_setting(jobs):
+            settings.jobs = Some(int(jobs))
+        memory = get_or(MEMORY_VARIABLE, "")
+        if memory != "":
+            if not positive_setting(memory):
+                return Err(f"{MEMORY_VARIABLE} must be a positive integer number of bytes, not `{memory}`")
+            settings.working_memory = Some(int(memory))
+        return Ok(settings)
+
+
+pub model ResourceLimits:
+    """The budget one coordinator reserves from, and the input that selected each limit."""
+
+    pub cpu_tokens: int
+    pub memory_bytes: int
+    pub cpu_source: str
+    pub memory_source: str
+    # Why the deployment memory limit could not be read; empty when it was read.
+    pub deployment_unavailable: str = ""
+
+    @staticmethod
+    pub def select(host: HostReading, settings: BudgetSettings) -> Result[ResourceLimits, str]:
+        """
+        Select the CPU tokens and working-memory bytes a coordinator reserves from.
+
+        1. CPU tokens are the CPUs the system allows this process, lowered by the jobs setting.
+        2. Effective memory is the host's usable memory, lowered by the deployment's limit when it has one. An
+           unavailable deployment limit is kept with its reason and never replaced by an invented one.
+        3. The working budget is three quarters of effective memory, lowered by the working-memory setting. Without
+           effective memory the setting is the budget; without either, the coordinator has no budget.
+        """
+        # 1. A host that does not report its CPUs needs an explicit jobs setting.
+        mut tokens = 0
+        mut cpu_source = "allowed CPUs"
+        match host.allowed_cpus:
+            Ok(count) => tokens = count
+            Err(reason) =>
+                match settings.jobs:
+                    Some(_) => pass
+                    None => return Err(f"the host does not report its CPUs ({reason}); set {JOBS_VARIABLE}")
+        if let Some(jobs) = settings.jobs:
+            if tokens == 0 or jobs < tokens:
+                tokens = jobs
+                cpu_source = JOBS_VARIABLE
+        if tokens <= 0:
+            return Err("the host reports no CPU this process may use")
+        # 2. The deployment's limit applies when it is lower than the host's memory.
+        mut effective: Option[int] = None
+        mut memory_source = "usable memory"
+        mut unknown = ""
+        match host.usable_memory:
+            Ok(bytes) => effective = Some(bytes)
+            Err(reason) => unknown = reason
+        mut unavailable = ""
+        match host.deployment:
+            DeploymentMemory.Limited(limit) =>
+                if limit_applies(effective, limit):
+                    effective = Some(limit)
+                    memory_source = "deployment limit"
+            DeploymentMemory.Unrestricted => pass
+            DeploymentMemory.Unavailable(reason) => unavailable = reason
+        # 3. Three quarters of what the host can hold, unless the operator set less.
+        mut budget = 0
+        match effective:
+            Some(bytes) => budget = three_quarters(bytes)
+            None =>
+                match settings.working_memory:
+                    Some(_) => pass
+                    None => return Err(f"the host's memory is unknown ({unknown}); set {MEMORY_VARIABLE}")
+        if let Some(cap) = settings.working_memory:
+            if budget == 0 or cap < budget:
+                budget = cap
+                memory_source = MEMORY_VARIABLE
+        if budget <= 0:
+            return Err("the host leaves no working memory to reserve")
+        return Ok(
+            ResourceLimits(
+                cpu_tokens=tokens,
+                memory_bytes=budget,
+                cpu_source=cpu_source,
+                memory_source=memory_source,
+                deployment_unavailable=unavailable,
+            ),
+        )
+
+    pub def activation(self) -> Demand:
+        """
+        What one activation reserves: one CPU token, and the compiler worker's footprint ceiling or the whole working
+        budget when that is smaller, so an activation always fits on its own.
+        """
+        return Demand(cpu_tokens=1, memory_bytes=min([ACTIVATION_BYTES, self.memory_bytes]))
+
+    pub def describe(self) -> str:
+        """The limits and their sources as one report line."""
+        cpu = f"cpu_tokens={self.cpu_tokens} ({self.cpu_source})"
+        mut line = f"{cpu} memory_bytes={self.memory_bytes} ({self.memory_source})"
+        if self.deployment_unavailable != "":
+            line = f"{line} deployment_limit=unavailable ({self.deployment_unavailable})"
+        return line
+
+
+pub model Reservation:
+    """One live charge against the budget, and what its holder used and waited for so far."""
+
+    pub holder: str
+    pub purpose: Purpose
+    pub demand: Demand
+    pub granted: int
+    pub waits: list[WaitReason] = []
+    pub waited_ms: int = 0
+    # The process whose tree the holder's work runs in; 0 while none is watched.
+    pub process: int = 0
+    pub peak_bytes: int = 0
+    pub cpu_ns: int = 0
+    # The tree's CPU time and its root's lifetime peak when watching began, so earlier work is not counted.
+    baseline_cpu_ns: int = 0
+    baseline_root_peak: int = 0
+    sampled: int = 0
+    readings: int = 0
+    # Why no reading of the process tree succeeded; empty once one has, so the reading after the work's processes
+    # have ended does not hide what earlier readings found.
+    pub unread: str = ""
+    # Whether every caller of the work detached while it ran.
+    pub cancelled: bool = false
+
+    pub def watch(mut self, process: int, now: int) -> None:
+        """Read `process` and its descendants from now on, counting none of their earlier use."""
+        self.process = process
+        self.sampled = now
+        match process_tree_usage(process):
+            Err(reason) => self.unread = reason
+            Ok(reading) =>
+                self.readings += 1
+                self.unread = ""
+                self.baseline_cpu_ns = reading.cpu_ns
+                self.baseline_root_peak = reading.root_peak
+                self.peak_bytes = reading.footprint
+
+    pub def due(self, now: int) -> bool:
+        """Whether a watched process tree's sampling interval has passed."""
+        return self.process > 0 and now - self.sampled >= USAGE_SAMPLE_MS
+
+    pub def sample(mut self, now: int) -> None:
+        """
+        Read the watched process tree once: its summed footprint, and its root's lifetime peak once this work raised
+        it, bound the peak; CPU time is what the tree used since watching began.
+        """
+        self.sampled = now
+        match process_tree_usage(self.process):
+            Err(reason) =>
+                if self.readings == 0:
+                    self.unread = reason
+            Ok(reading) =>
+                self.readings += 1
+                self.unread = ""
+                if reading.footprint > self.peak_bytes:
+                    self.peak_bytes = reading.footprint
+                if reading.root_peak > self.baseline_root_peak and reading.root_peak > self.peak_bytes:
+                    self.peak_bytes = reading.root_peak
+                if reading.cpu_ns - self.baseline_cpu_ns > self.cpu_ns:
+                    self.cpu_ns = reading.cpu_ns - self.baseline_cpu_ns
+
+
+pub model UsageReport:
+    """A settled reservation: what was reserved against what was used, and what its holder waited for."""
+
+    pub holder: str
+    pub purpose: Purpose
+    pub reserved: Demand
+    pub peak_bytes: int
+    pub cpu_ns: int
+    pub wall_ms: int
+    pub waits: list[WaitReason]
+    pub waited_ms: int
+    pub end: ReservationEnd
+    pub cancelled: bool
+    pub unread: str
+
+    pub def cpu_token_use(self) -> int:
+        """CPU time used as a percentage of the reserved tokens over the time they were held; 0 without either."""
+        if self.reserved.cpu_tokens <= 0 or self.wall_ms <= 0:
+            return 0
+        return (self.cpu_ns // NS_PER_MS) * 100 // (self.reserved.cpu_tokens * self.wall_ms)
+
+    pub def line(self) -> str:
+        """The report as one trace line."""
+        waits = ",".join([reason.value() for reason in self.waits])
+        mut fields = [
+            f"holder={self.holder}",
+            f"purpose={self.purpose.value()}",
+            f"reserved_cpu_tokens={self.reserved.cpu_tokens}",
+            f"reserved_bytes={self.reserved.memory_bytes}",
+            f"peak_bytes={self.peak_bytes}",
+            f"cpu_ms={self.cpu_ns // NS_PER_MS}",
+            f"wall_ms={self.wall_ms}",
+            f"cpu_token_use={self.cpu_token_use()}%",
+            f"waited_ms={self.waited_ms}",
+            f"waits={waits}",
+            f"end={self.end.describe()}",
+            f"cancelled={self.cancelled}",
+        ]
+        if self.unread != "":
+            fields.append(f"unread={self.unread}")
+        return "engine resources settled: " + " ".join(fields)
+
+
+pub enum Admission:
+    """A reservation granted to its holder, or the reason its holder waits."""
+
+    Granted
+    Waiting(WaitReason)
+
+
+pub class CoordinatorResources:
+    """
+    One coordinator's budget, its live reservations, and the reports of settled ones.
+
+    Each holder is charged at most once at a time and settled exactly once: a second settlement of the same charge,
+    such as a cancellation's after the work's own end, finds nothing to return.
+    """
+
+    pub limits: ResourceLimits
+    # Why the coordinator has no budget; every reservation is refused with it. Empty when the budget was selected.
+    pub refusal: str = ""
+    pub active: list[Reservation] = []
+    pub settled: list[UsageReport] = []
+    # Every settlement since the coordinator started, including reports no longer kept.
+    pub settlements: int = 0
+    # Whether the host reported its pressure at startup; a host that never does is budgeted by memory alone.
+    pressure_reported: bool = false
+    pub pressure: Result[MemoryPressure, str] = Err("memory pressure not read")
+    pressure_read: int = 0
+
+    @staticmethod
+    pub def start(host: HostReading, settings: Result[BudgetSettings, str], now: int) -> CoordinatorResources:
+        """
+        Select the budget from one host reading and the operator's settings, and report it. A coordinator without a
+        budget still serves its callers, refusing each activation with the reason.
+        """
+        mut resources = CoordinatorResources(
+            limits=ResourceLimits(cpu_tokens=0, memory_bytes=0, cpu_source="", memory_source=""),
+            pressure_reported=host.pressure.is_ok(),
+            pressure=host.pressure,
+            pressure_read=now,
+        )
+        match settings.and_then((selected) => ResourceLimits.select(host, selected)):
+            Ok(limits) =>
+                resources.limits = limits
+                trace(f"engine resources: {limits.describe()} pressure={resources.pressure_text()}")
+            Err(reason) =>
+                resources.refusal = f"the engine has no resource budget: {reason}"
+                trace(f"engine resources: {resources.refusal}")
+        return resources
+
+    pub def reserve(
+        mut self,
+        holder: str,
+        purpose: Purpose,
+        demand: Demand,
+        now: int,
+        waits: list[WaitReason] = [],
+        waited_ms: int = 0,
+    ) -> Result[Admission, str]:
+        """
+        Charge `demand` to `holder` when it fits beside the live reservations, or say what it waits for.
+
+        1. A demand the whole budget cannot hold, or a holder already charged, is refused.
+        2. CPU tokens must be free.
+        3. Memory must fit what the host's pressure leaves of the budget: all of it at normal pressure, half at a
+           warning, and nothing beside live reservations at critical pressure or while pressure cannot be read.
+           Work is always admitted when nothing else is live, so it proceeds one at a time even under pressure.
+        """
+        # 1. A charge never exceeds the budget, and one holder holds one charge.
+        if self.refusal != "":
+            return Err(self.refusal)
+        if demand.cpu_tokens < 0 or demand.memory_bytes <= 0:
+            return Err(f"{purpose.value()} {holder} must reserve memory and nonnegative CPU tokens")
+        if demand.cpu_tokens > self.limits.cpu_tokens or demand.memory_bytes > self.limits.memory_bytes:
+            return Err(
+                f"{purpose.value()} {holder} needs {demand.cpu_tokens} CPU tokens and {demand.memory_bytes} bytes, "
+                + f"above the budget of {self.limits.cpu_tokens} and {self.limits.memory_bytes}",
+            )
+        if self.holds(holder):
+            return Err(f"{purpose.value()} {holder} already holds a reservation")
+        if len(self.active) > 0:
+            held = self.held()
+            # 2. Tokens are counted before memory, so the reason names the first resource that is short.
+            if held.cpu_tokens + demand.cpu_tokens > self.limits.cpu_tokens:
+                return Ok(Admission.Waiting(WaitReason.CpuTokens))
+            # 3. Pressure lowers what new work may take, never what live work holds.
+            usable = self.pressure_budget()
+            if held.memory_bytes + demand.memory_bytes > usable:
+                if usable < self.limits.memory_bytes:
+                    return Ok(Admission.Waiting(WaitReason.MemoryPressure))
+                return Ok(Admission.Waiting(WaitReason.Memory))
+        self.active.append(
+            Reservation(holder=holder, purpose=purpose, demand=demand, granted=now, waits=waits, waited_ms=waited_ms),
+        )
+        return Ok(Admission.Granted)
+
+    pub def watch(mut self, holder: str, process: int, now: int) -> None:
+        """Read `process` and its descendants for `holder`'s use from now on, counting none of their earlier use."""
+        for index in range(len(self.active)):
+            if self.active[index].holder == holder:
+                mut reservation = self.active[index]
+                reservation.watch(process, now)
+                self.active[index] = reservation
+
+    pub def observe(mut self, now: int) -> None:
+        """Read each watched reservation's process tree once its sampling interval has passed."""
+        for index in range(len(self.active)):
+            if self.active[index].due(now):
+                mut reservation = self.active[index]
+                reservation.sample(now)
+                self.active[index] = reservation
+
+    pub def detached(mut self, holder: str) -> None:
+        """Record that every caller of `holder`'s work detached; its charge stays until the work itself ends."""
+        for index in range(len(self.active)):
+            if self.active[index].holder == holder:
+                mut reservation = self.active[index]
+                reservation.cancelled = true
+                self.active[index] = reservation
+
+    pub def settle(mut self, holder: str, end: ReservationEnd, now: int) -> Option[UsageReport]:
+        """
+        Return `holder`'s charge and report what it used; None when it holds none, as after an earlier settlement.
+
+        A watched process tree is read once more first, so a short activation still reports its use.
+        """
+        for index in range(len(self.active)):
+            if self.active[index].holder == holder:
+                mut reservation = self.active[index]
+                if reservation.process > 0:
+                    reservation.sample(now)
+                self.active = [held for held in self.active if held.holder != holder]
+                report = UsageReport(
+                    holder=holder,
+                    purpose=reservation.purpose,
+                    reserved=reservation.demand,
+                    peak_bytes=reservation.peak_bytes,
+                    cpu_ns=reservation.cpu_ns,
+                    wall_ms=now - reservation.granted,
+                    waits=reservation.waits,
+                    waited_ms=reservation.waited_ms,
+                    end=end,
+                    cancelled=reservation.cancelled,
+                    unread=reservation.unread,
+                )
+                self.settlements += 1
+                self.settled.append(report)
+                if len(self.settled) > SETTLED_KEPT:
+                    self.settled = self.settled[1:]
+                trace(report.line())
+                return Some(report)
+        return None
+
+    pub def holds(self, holder: str) -> bool:
+        """Whether `holder` holds a live reservation."""
+        for reservation in self.active:
+            if reservation.holder == holder:
+                return true
+        return false
+
+    pub def held(self) -> Demand:
+        """The CPU tokens and bytes the live reservations hold together."""
+        mut held = Demand(cpu_tokens=0, memory_bytes=0)
+        for reservation in self.active:
+            held.cpu_tokens += reservation.demand.cpu_tokens
+            held.memory_bytes += reservation.demand.memory_bytes
+        return held
+
+    pub def pressure_due(self, now: int) -> bool:
+        """Whether the host's pressure should be read again: it reports pressure and the last reading has aged."""
+        return self.pressure_reported and now - self.pressure_read >= PRESSURE_REFRESH_MS
+
+    pub def record_pressure(mut self, reading: Result[MemoryPressure, str], now: int) -> None:
+        """Keep the latest pressure reading, reporting each change of level."""
+        before = self.pressure_text()
+        self.pressure = reading
+        self.pressure_read = now
+        after = self.pressure_text()
+        if after != before:
+            trace(f"engine resources: pressure={after}")
+
+    def pressure_budget(self) -> int:
+        """
+        The bytes new work may bring the live reservations to under the latest pressure reading. A host that reported
+        its pressure and no longer can is treated as under critical pressure.
+        """
+        if not self.pressure_reported:
+            return self.limits.memory_bytes
+        if let Ok(level) = self.pressure:
+            if level == MemoryPressure.Normal:
+                return self.limits.memory_bytes
+            if level == MemoryPressure.Warning:
+                return self.limits.memory_bytes // 2
+        return 0
+
+    def pressure_text(self) -> str:
+        """The latest pressure reading as text: its level, or why it is unavailable."""
+        match self.pressure:
+            Ok(level) => return level.value()
+            Err(reason) => return f"unavailable ({reason})"
+
+
+def positive_setting(text: str) -> bool:
+    """Whether a setting is a positive whole number that fits an `int`."""
+    return text != "" and len(text) <= SETTING_DIGITS and digits_only(text) and int(text) > 0
+
+
+def limit_applies(effective: Option[int], limit: int) -> bool:
+    """Whether a deployment limit lowers the effective memory: there is none yet, or the limit is lower."""
+    match effective:
+        Some(bytes) => return limit < bytes
+        None => return true
+
+
+def three_quarters(bytes: int) -> int:
+    """Three quarters of `bytes`, rounded down; it divides first so a large reading cannot overflow."""
+    return (bytes // 4) * 3 + ((bytes % 4) * 3) // 4

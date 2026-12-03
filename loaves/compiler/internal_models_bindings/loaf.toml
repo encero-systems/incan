@@ -1,6 +1,6 @@
 [project]
 name = "internal_models_bindings"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "Public names of the existing Crumb and platform items used by compiler record models"
 private = true
 

@@ -14,7 +14,7 @@ oven lock [--versions lowest|lowest-direct|newest] [--target TRIPLE] [PATH]
 oven add NAME [--version REQUIREMENT] [--key KEY] [--project PATH]
 oven dependency add NAME [--version REQUIREMENT] [--key KEY] [--project PATH] | list [--project PATH] | remove NAME [--project PATH]
 oven update [NAME] [--project PATH]
-oven trust list | add publisher|loaf|project VALUE | remove publisher|loaf|project VALUE
+oven trust list | add|remove publisher|loaf|project|repository VALUE | add|remove commit URL COMMIT
 oven run [PATH] [UNIT OPTIONS] [--argv0 TEXT] [--program-entry PATH]... [-- ARGS...]
 oven check [PATH] [--format text|json] [--target TRIPLE] [UNIT OPTIONS]
 oven lint [PATH] [UNIT OPTIONS]
@@ -60,7 +60,7 @@ There is no implicit command. Without `PATH`, `run`, `check`, `lint` and `build`
 
 `oven --help`, `oven -h` and `oven help` print the `oven` synopses above and the CLI reference location, then exit `0`; `incan --help`, `incan -h` and `incan help` do the same for `incan`. `COMMAND --help` or `COMMAND -h` prints that command's usage, options and one example, then exits `0`. Nested commands include the subcommand: `oven owner stop --help`, `oven bakery status --help`, `oven inspect dependencies --help`, `incan inspect codegraph --help`, `incan toolchain pack --help` and `incan toolchain install --help`. Help does not require a project or installed toolchain. Arguments after `--` and option values are not interpreted as help flags.
 
-`oven --version` prints `oven 0.6.0-dev.12` and `incan --version` prints `incan 0.6.0-dev.12`, then exit `0`. `oven version` and `incan version` without arguments print the same. `--version --help` prints its usage and example.
+`oven --version` prints `oven 0.6.0-dev.13` and `incan --version` prints `incan 0.6.0-dev.13`, then exit `0`. `oven version` and `incan version` without arguments print the same. `--version --help` prints its usage and example.
 
 ## Unit options
 
@@ -114,7 +114,7 @@ A target other than the host must be one the installed release lists in its `tar
 
 The project name is `--name`, otherwise `NAME` on `oven new`, otherwise the directory's name, lowercased, with each space written as `_`. A name that is not a valid Loaf name is refused with ``project name `NAME` is not a Loaf name: REASON; choose one with --name``. `--version VERSION`, `0.1.0` by default, must be a SemVer version.
 
-Both write the same starter project: `loaf.toml`, `src/main.incn`, `src/greetings.incn`, `tests/test_main.incn`, `README.md` and a `.gitignore` that ignores `target/`. The manifest's `[project]` table has `name`, `version`, `description`, `authors` (`--author`, as a one-element array) and `license` when given, `readme = "README.md"` and `requires-incan` for the running toolchain's minor line, `>=0.6.0-dev.12, <0.7.0` on this toolchain. `[project.scripts]` maps `main` to `src/main.incn`.
+Both write the same starter project: `loaf.toml`, `src/main.incn`, `src/greetings.incn`, `tests/test_main.incn`, `README.md` and a `.gitignore` that ignores `target/`. The manifest's `[project]` table has `name`, `version`, `description`, `authors` (`--author`, as a one-element array) and `license` when given, `readme = "README.md"` and `requires-incan` for the running toolchain's minor line, `>=0.6.0-dev.13, <0.7.0` on this toolchain. `[project.scripts]` maps `main` to `src/main.incn`.
 
 Without `--force`, `oven new` refuses a directory that exists and is not empty, with `project directory 'DIR' already exists and is not empty (use --force to reuse it)`, and `oven init` refuses a directory that has a `loaf.toml`, with `manifest already exists at 'PATH'`. `oven init` writes the manifest and leaves every other starter file that already exists; with `--force` it overwrites them, except that `--detect` keeps an existing `src/main.incn`. When `src/main.incn` is kept, `src/greetings.incn` and `tests/test_main.incn` are not written. `oven new --force` overwrites the starter files in the existing directory.
 
@@ -214,7 +214,9 @@ Raises registry requirements in the `[dependencies]` table of the root project a
 
 A requirement is raised only when it has exactly one `^`, `~` or `>=` comparator; a bare version is `^`. That comparator's version becomes the newest published version the requirement already admits, so a raise never crosses an incompatible release. The operator stays, and so does the upper bound: a raise that would lower it, such as `~1` to `~1.4.2`, is not made. Only the requirement's quoted value changes. Every other line of `loaf.toml` stays, and the lock keeps every other locked version.
 
-Success prints one `NAME OLD → NEW` line per raised requirement and one `NAME REQUIREMENT: kept, REASON` line per requirement it can't raise, or `nothing to raise`. When `loaf.toml` changed, the lock's report follows. The command then exits `0`. When the lock is refused, `loaf.toml` is restored to its exact text, and the command exits `1` with the lock's reason.
+`oven update` also moves the pins of Git dependencies, which `loaf.toml` does not record. With `NAME` naming a Git dependency of the root project by its key, only that dependency's tag or branch resolves again; without `NAME`, every Git dependency's does. The lock records the commit it names now, and `loaf.toml` is not changed.
+
+Success prints one `NAME OLD → NEW` line per raised requirement, one `NAME REQUIREMENT: kept, REASON` line per requirement it can't raise, or `nothing to raise`, and one `NAME: REPOSITORY KIND REVISION resolved again` line per moved Git pin. When `loaf.toml` changed or a Git pin moved, the lock's report follows. The command then exits `0`. When the lock is refused, `loaf.toml` is restored to its exact text, and the command exits `1` with the lock's reason.
 
 It runs only on a toolchain the project's `requires-incan` admits. This command is available only as `oven update`.
 
@@ -228,7 +230,9 @@ A Loaf whose build fact for the selected binding has `[[rust.facts.link]]` recor
 
 ## `oven trust`
 
-`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf` or `project`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
+`oven trust list` lists the effective compile-time trust entries and each entry's source. `oven trust add KIND VALUE` and `oven trust remove KIND VALUE` update the user's `config.toml` atomically, where `KIND` is `publisher`, `loaf`, `project`, `repository` or `commit`. A publisher value is one package scope; `crates-io` is an adopted scope and accepts only individual Loaf entries. A project value is stored as an absolute project root. A project manifest, workspace or lock file cannot add trust.
+
+A [Git dependency](project_configuration.md#dependencies) has no registry publisher, so publisher, Loaf and project entries do not cover it. `oven trust add repository URL` covers every commit a lock pins from that repository, and `oven trust add commit URL COMMIT` covers that full commit id alone: a lock that moves to another commit leaves the entry behind, and the code is untrusted until an entry covers the new commit. The URL is stored as a Git dependency's lock entry spells it, without a trailing slash. `config.toml` records them under `[trust]` as `repositories = ["URL"]` and `commits = [{ git = "URL", rev = "COMMIT" }]`, and `oven trust list` prints them as `repository URL` and `commit URL COMMIT`. A stop for untrusted compile-time code from a Git dependency offers both entries.
 
 The installed toolchain may carry default publisher entries; a release toolchain carries `incan` and `encero-systems`. They apply only while neither the user's nor the organization's `config.toml` has a `publishers` key in `[trust]`; that key, even an empty array, replaces them. They are listed as `toolchain VERSION` entries and are removable like other entries. A publisher entry in 0.6 matches the scope name; binding it to the registry-recorded publisher identity requires signed scope-claim records.
 
@@ -339,6 +343,19 @@ Formats one or more files or directory trees, or the current directory without `
 ## `oven owner stop`
 
 Stops the resident processes of the selected Incan home: every engine serving its bakery, whatever toolchain generation started it, and its compiler workers. An engine first finishes the request it is serving. The command returns once every engine has exited, and exits `1` when an engine still runs after 600 seconds. The command withdraws each compiler worker's socket; a worker that nothing can reach retires after the requests it already holds. The command prints `stopped N engine(s) and M compiler worker(s)`. An engine also retires on its own once it has served nothing for 600 seconds.
+
+## Engine resources
+
+An engine selects its budget once, when it starts, from the host it runs on and the environment of the command that started it:
+
+| Limit | Default | Lowered by |
+| --- | --- | --- |
+| CPU tokens | The CPUs the operating system allows the engine | `INCAN_JOBS` |
+| Working memory | Three quarters of the host's usable memory, or of the deployment's memory limit when that is lower | `INCAN_WORKING_MEMORY_BYTES` |
+
+Usable memory is `hw.memsize_usable` on macOS and `MemTotal` on Linux. The deployment's memory limit is the `memory.max` of the engine's cgroup v2 group on Linux. macOS publishes no deployment memory limit for a process, so the engine reports that limit as unavailable, with that reason, and assumes none. When the host does not report its CPUs or its memory, the matching variable is required; without it, the engine refuses each build with that reason.
+
+Each build reserves one CPU token and 4 GiB of working memory, or the whole working memory when that is less, and returns both when it completes, is refused, or its engine process ends. A build that does not fit waits; a build is always admitted while no other runs. On macOS the engine also reads the kernel's memory pressure: at a warning, new builds may reserve up to half the working memory, and at a critical level, or once the pressure cannot be read, a new build starts only while no other runs. With [`INCAN_ENGINE_TRACE`](#tracing) set, the engine records its budget and the pressure level, each new reason a build waits (`ordering`, `caller-backlog`, `settlement-slots`, `cpu-tokens`, `memory` or `memory-pressure`), and, for each finished build, its reservation beside the peak memory and the CPU time its processes used.
 
 ## `oven bakery gc`
 
@@ -471,7 +488,7 @@ binding NAME in FILE: header HEADER, link CAPABILITY("LIBRARY")
 
 A generic function's Markdown signature shows its checked type parameters and bounds. Overloads appear in separate sections, as with `pub def convert[T with Int](value: int) -> int` and `pub def convert[T with Float](value: int) -> float`.
 
-`incan tools metadata model PATH MODEL [--format incan|json]` prints one [contract-backed model](contract_metadata.md) by its `logical_type_name` or `stable_model_id`. `PATH` is a project directory or source, whose declared bundles are all read, publishable or not; a bundle JSON file; or a `.incnlib` artifact, which carries only publishable bundles. `incan` (default) prints the formatted model source; `json` prints the canonical bundle. A model that is not there exits `1` with ``model `MODEL` was not found in checked model metadata for PATH (available: ...)``.
+`incan tools metadata model PATH MODEL [--format incan|json]` prints one [contract-backed model](contract_metadata.md) by its `logical_type_name` or `stable_model_id`. `PATH` is a project directory or source, whose declared bundles are all read, publishable or not, in their declared order and validated as one set; a bundle JSON file; or a `.incnlib` artifact, which carries only publishable bundles. `incan` (default) prints the formatted model source; `json` prints the canonical bundle. A model that is not there exits `1` with ``model `MODEL` was not found in checked model metadata for PATH (available: ...)``.
 
 ## `incan tools doctor`
 
@@ -582,7 +599,7 @@ Serves the selected project's graph through newline-delimited JSON-RPC on stdin/
 
 `pack OUT` archives the installed toolchain closure. Supported extensions are `.tar`, `.tar.gz` and `.tar.zst`. Paths in the packed toolchain manifest are relative; the local Rust sysroot is excluded.
 
-`install ARCHIVE` first requires Rust `1.98.0` with `rustc-dev`; without either it fails naming the `rustup` command that installs it. It stages and verifies the archive before publishing it under `INCAN_HOME/toolchains/0.6.0-dev.12/`. A `.tar.zst` archive is decompressed in process beside the stage, so installation needs no `zstd` program; the decompressed copy is removed whatever the outcome. Absolute archive members, parent traversal and any member whose root component is `sysroot` are refused. This protects the machine-local Rust sysroot link while allowing ordinary nested directories such as a bundled C environment's `c/sysroot`. Manifest paths must be portable, the toolchain name must match this Oven, and named artifacts must exist. Installation binds a local Rust sysroot and verifies the driver's compiler identity. A refused archive preserves the existing installation. After publishing, installation copies the running program to `INCAN_HOME/bin/incan` and exposes `INCAN_HOME/bin/oven` as a symbolic link to that installed copy, then prints `entry points: oven and incan in DIR`. A different file with either name is refused and left in place.
+`install ARCHIVE` first requires Rust `1.98.0` with `rustc-dev`; without either it fails naming the `rustup` command that installs it. It stages and verifies the archive before publishing it under `INCAN_HOME/toolchains/0.6.0-dev.13/`. A `.tar.zst` archive is decompressed in process beside the stage, so installation needs no `zstd` program; the decompressed copy is removed whatever the outcome. Absolute archive members, parent traversal and any member whose root component is `sysroot` are refused. This protects the machine-local Rust sysroot link while allowing ordinary nested directories such as a bundled C environment's `c/sysroot`. Manifest paths must be portable, the toolchain name must match this Oven, and named artifacts must exist. Installation binds a local Rust sysroot and verifies the driver's compiler identity. A refused archive preserves the existing installation. After publishing, installation copies the running program to `INCAN_HOME/bin/incan` and exposes `INCAN_HOME/bin/oven` as a symbolic link to that installed copy, then prints `entry points: oven and incan in DIR`. A different file with either name is refused and left in place.
 
 A release build of `incan` carries a release signer, stamped into the program by the release that built it: the workflow that signs releases, its token issuer and the Sigstore trust root. With such a program, in a fresh home as in any other, `install ARCHIVE` first requires the signature bundle `ARCHIVE.sigstore.json` beside the archive and verifies it before unpacking anything: the bundle signs the archive's SHA-256 digest, its certificate chains to a certificate authority in the trust root and names the stamped workflow at a tag and the stamped issuer, and a transparency log in the trust root recorded the signature while the certificate was valid. An archive without a bundle, or whose bundle fails any of these, is refused with the reason and exit status `1`, and the existing installation is preserved. After a verified installation the home records the `release-signer.json` the archive ships, as `INCAN_HOME/release-signer.json`, and later installations and `verify` by a release build in that home verify against that record instead of the stamp, so the signer changes only through a signed release that states the new one. A program built any other way carries no signer: it installs without verifying a signature, prints `installing ARCHIVE unverified: this incan is a local build and carries no release signer`, and records nothing. `pack OUT` includes the installed toolchain's `release-signer.json` in the archive.
 
@@ -595,7 +612,8 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `INCAN_HOME` | Toolchain, bakery and cache home. Default: `.incan` under `HOME`, or `USERPROFILE` when `HOME` is absent. |
 | `INCAN_STDLIB` | Optional directory containing standard-package source directories with `loaf.toml`; otherwise the installed toolchain's `stdlib` directory is selected. Compiled artifacts belong to the installed toolchain and selected profile. Its sources, like those of any standard, runtime or compiler Loaf a build reaches through a path, must be the ones the installed native generation was built from: a build that reaches an installed native crate whose selected sources differ is refused before anything compiles, naming each such crate. |
 | `OVEN_BODY_REFUSALS` | `default` or `list`. With `list`, a records-mode compile checks every compiled body's source projection before publishing and fails with `compiled body projection refusal list (N):` followed by each numbered refusal; `default` stops at the first. Another value fails the command with `OVEN_BODY_REFUSALS must be default or list`. |
-| `INCAN_JOBS` | A positive integer: how many ready Rust units a build compiles at once, and how many compiler workers one compiler generation runs. Default: the CPU count. The worker count never exceeds what physical memory holds at the workers' footprint ceiling. Another value selects the default. |
+| `INCAN_JOBS` | A positive integer: how many ready Rust units a build compiles at once, how many compiler workers one compiler generation runs, and at most how many [CPU tokens](#engine-resources) an engine reserves. Default: the CPU count. The worker count never exceeds what physical memory holds at the workers' footprint ceiling. Another value selects the default. |
+| `INCAN_WORKING_MEMORY_BYTES` | A positive integer number of bytes: at most how much [working memory](#engine-resources) an engine reserves for the builds it runs at once. Required when the host does not report its memory. Another value makes the engine refuse each build, naming the variable. |
 | `INCAN_C_COMPILER` | `host` selects the host C compiler for [`[c]`](project_configuration.md#c) Cloves. A build that compiles a Clove without it is refused. |
 | `INCAN_C_ABI_CLANG` | The Clang executable that verifies checked C bindings, in place of the installed toolchain's own Clang or the platform's; see [`std.interop`](../../language/reference/stdlib/interop.md). |
 | `INCAN_OVEN_LINK_OWNERS` | Colon-separated compiler owner directories that [`compile-closure`](#oven-compile-closure) may use for a Loaf's link facts. The first owner whose inventory and compiler digest match the record is used; with none, the Loaf is refused. |
@@ -622,7 +640,6 @@ A release build of `incan` carries a release signer, stamped into the program by
 | `native_timing` | compiler | Native phase timings, when `INCAN_NATIVE_TIMING` is set. |
 | `vocab_runtime` | compiler | Vocabulary desugarer responses. |
 | `redo` | compiler | Lowering requests repeated within one invocation. |
-| `lsp_graph` | editor server | Editor graph analysis phases. |
 
 These variables select parts of the same records and are read for one release. Each one set gives one notice that names its replacement, written where the variable sends its output:
 
@@ -635,7 +652,7 @@ These variables select parts of the same records and are read for one release. E
 | `INCAN_TRACE_TYPECHECK_MEMORY` | `INCAN_ENGINE_TRACE`, category `typecheck_memory` |
 | `INCAN_TRACE_LOWERING` | `INCAN_ENGINE_TRACE`, category `lowering` |
 | `INCAN_TRACE_LOWERING_FOOTPRINT` | `INCAN_ENGINE_TRACE`, category `lowering_footprint` |
-| `INCAN_TRACE_GRAPH` | `INCAN_ENGINE_TRACE`, category `lsp_graph` |
+| `INCAN_TRACE_GRAPH` | Nothing: the editor checks and navigates through Oven, whose records `INCAN_ENGINE_TRACE` keeps |
 | `INCAN_VERIFY_TRACES` | `INCAN_ENGINE_TRACE` for installation verification, which keeps each phase's channel under the run's `traces/` |
 | `INCAN_RELINK_TRACE` | `INCAN_ENGINE_TRACE`, category `relink`, for the driver relink script |
 

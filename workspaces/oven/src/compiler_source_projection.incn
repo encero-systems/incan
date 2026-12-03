@@ -18,6 +18,86 @@ from pub::incan_platform.trace import Operation
 from pub::internal_models.source_value_records import SOURCE_PROFILE, encode_documentation, encode_source_text
 from pub::incan_platform.error_text import io_result, store_result
 
+
+@derive(Eq)
+pub enum PlanReading:
+    """What a change in one source family does to the plans a graph retains, and so to a native Bakery hit."""
+
+    # The plans were made from it: a capture that changes it refuses the hit and compiles.
+    Read
+    # Byte positions, judged by the module's positioned code rather than by the family's own digest.
+    Positions
+    # The plans read it, and a hit rechecks its readers and republishes what they need (`recheck_provider_callers`).
+    RecheckedOnHit
+    # No plan reads it.
+    Unread
+
+
+@derive(Eq)
+pub enum SourceFamily(str):
+    """
+    Every family a request's captured sources publish, each with what the retained plans make of a change in it
+    (#3581). A native Bakery hit replays an executable and publishes the request's projections without plans of its
+    own, so a change the plans were made from must compile instead, or the graph pairs these projections with plans
+    of another text.
+
+    The plans read the compiler generation, a module's header, declaration index, census, scope names and feature
+    selection, every owner's semantic source and signature, and the spans another unit's checked bodies name. They do
+    not read the raw text, comments, documentation or capture marker. Provider call shapes are read, but a hit whose
+    shapes reach checked callers rechecks them and republishes what those callers need, so it keeps its hit.
+
+    `source-positioned` digests a module's whole text and `owner-placement` an owner's byte offset and raw bytes,
+    comments included, so a comment that moves no code changes both. A plan places each span by line and character
+    column, and those change exactly when the module's positioned code does: its text without comments, every line
+    and column of code kept, the digest the unit key reads for programs and tests (`Ledger.code_digest`). So these two
+    families refuse a hit only when that digest changed.
+    """
+
+    CompilerGeneration = "compiler-generation"
+    Header = "module-header"
+    DeclarationIndex = "declaration-index"
+    Census = "owner-census"
+    ScopeName = "scope-name"
+    FeatureSelection = "module-feature-selection"
+    OwnerSource = "owner-source"
+    DeclarationSignature = "declaration-signature"
+    OwnerSpan = "owner-span"
+    ProviderCallShape = "provider-call-shape"
+    Positioned = "source-positioned"
+    OwnerPlacement = "owner-placement"
+    Raw = "source-raw"
+    Comments = "source-comments"
+    Documentation = "source-documentation"
+    Capture = "source-capture"
+
+    pub def plan_reading(self) -> PlanReading:
+        """What the retained plans make of a change in this family; every family answers here and nowhere else."""
+        match self:
+            SourceFamily.CompilerGeneration => return PlanReading.Read
+            SourceFamily.Header => return PlanReading.Read
+            SourceFamily.DeclarationIndex => return PlanReading.Read
+            SourceFamily.Census => return PlanReading.Read
+            SourceFamily.ScopeName => return PlanReading.Read
+            SourceFamily.FeatureSelection => return PlanReading.Read
+            SourceFamily.OwnerSource => return PlanReading.Read
+            SourceFamily.DeclarationSignature => return PlanReading.Read
+            SourceFamily.OwnerSpan => return PlanReading.Read
+            SourceFamily.ProviderCallShape => return PlanReading.RecheckedOnHit
+            SourceFamily.Positioned => return PlanReading.Positions
+            SourceFamily.OwnerPlacement => return PlanReading.Positions
+            SourceFamily.Raw => return PlanReading.Unread
+            SourceFamily.Comments => return PlanReading.Unread
+            SourceFamily.Documentation => return PlanReading.Unread
+            SourceFamily.Capture => return PlanReading.Unread
+
+
+pub def source_family(key: Borrowed[RecordKey]) -> Result[SourceFamily, str]:
+    """The declared family of a key a capture staged; a family declared nowhere is refused, not guessed."""
+    match SourceFamily.from_value(key.family):
+        Some(family) => return Ok(family)
+        None => return Err(f"captured source family `{key.family}` has no plan reading")
+
+
 pub model SourceProjectionRecord:
     """One exact source slice, its original coordinates and its digest over only the slice bytes."""
 
@@ -53,7 +133,7 @@ pub model SourceProjection:
 
     pub def documentation_key(self) -> RecordKey:
         """The latest documentation inventory replaces the previous one even when an owner was removed."""
-        return RecordKey(family="source-documentation", identity_profile="incan.source-documentation/1",
+        return RecordKey(family=SourceFamily.Documentation.value(), identity_profile="incan.source-documentation/1",
             origin=self.header.key.origin, identity=self.header.key.identity, facet="module", context="")
 
     pub def encoded_documentation(self) -> Result[bytes, str]:
@@ -212,7 +292,7 @@ class SourceProjector:
                     declarations += boundary.owner + "\n" + declaration_surface(semantic) + "\n"
                     owners.append(
                         SourceProjectionRecord(
-                            key=source_key("owner-source", self.origin, self.path, boundary.owner),
+                            key=source_key(SourceFamily.OwnerSource, self.origin, self.path, boundary.owner),
                             text=semantic,
                             start=boundary.start,
                             end=end,
@@ -242,7 +322,7 @@ class SourceProjector:
         if self.guarded and active is not None:
             names = ["declared=" + name for name in sorted(declared)] + ["active=" + name for name in sorted(active.unwrap_or([]))]
             feature_inputs.append(SourceProjectionRecord(
-                key=source_key("module-feature-selection", self.origin, self.path, "module"),
+                key=source_key(SourceFamily.FeatureSelection, self.origin, self.path, "module"),
                 text="\n".join(names), start=0, end=0,
             ))
         return Ok(
@@ -253,19 +333,19 @@ class SourceProjector:
                     text=hexlify(sha256.digest(self.source.encode("utf-8"))), start=0, end=len(self.source),
                 ),
                 header=SourceProjectionRecord(
-                    key=source_key("module-header", self.origin, self.path, "module"),
+                    key=source_key(SourceFamily.Header, self.origin, self.path, "module"),
                     text=header_semantic,
                     start=0,
                     end=len(self.source),
                 ),
                 declarations=SourceProjectionRecord(
-                    key=source_key("declaration-index", self.origin, self.path, "module"),
+                    key=source_key(SourceFamily.DeclarationIndex, self.origin, self.path, "module"),
                     text=declarations,
                     start=0,
                     end=len(self.source),
                 ),
                 census=SourceProjectionRecord(
-                    key=source_key("owner-census", self.origin, self.path, "module"),
+                    key=source_key(SourceFamily.Census, self.origin, self.path, "module"),
                     text="\n".join([owner.key.facet for owner in owners]) + "\n",
                     start=0,
                     end=len(self.source),
@@ -297,12 +377,12 @@ def scope_name(facet: str) -> str:
 
 pub def scope_key(census: Borrowed[SourceProjectionRecord], name: str) -> RecordKey:
     """Address one declared name, including all its same-name owners."""
-    return source_key("scope-name", census.key.origin, census.key.identity, name)
+    return source_key(SourceFamily.ScopeName, census.key.origin, census.key.identity, name)
 
 
 pub def signature_scope_key(signature: Borrowed[RecordKey]) -> RecordKey:
     """Observe presence of the exact name whose signature a caller binds."""
-    return source_key("scope-name", signature.origin, signature.identity, scope_name(signature.facet))
+    return source_key(SourceFamily.ScopeName, signature.origin, signature.identity, scope_name(signature.facet))
 
 
 pub def scope_member(census: Borrowed[SourceProjectionRecord], members: Borrowed[Dict[str, list[str]]], name: str) -> SourceProjectionRecord:
@@ -316,7 +396,7 @@ pub def scope_member(census: Borrowed[SourceProjectionRecord], members: Borrowed
 
 pub def owner_span_key(origin: str, path: str, name: str) -> RecordKey:
     """The span a checked reader in another unit names this source declaration by."""
-    return source_key("owner-span", origin, path, name)
+    return source_key(SourceFamily.OwnerSpan, origin, path, name)
 
 
 pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjectionRecord:
@@ -324,7 +404,8 @@ pub def compiler_generation_record(origin: str, compiler: str) -> SourceProjecti
     The compiler generation every checked record of `origin` is read under. A record another compiler wrote is
     withdrawn the first time a request names a different generation, and the new compiler's records are reused after.
     """
-    return SourceProjectionRecord(key=source_key("compiler-generation", origin, "toolchain", "compiler"), text=compiler, start=0, end=0)
+    key = source_key(SourceFamily.CompilerGeneration, origin, "toolchain", "compiler")
+    return SourceProjectionRecord(key=key, text=compiler, start=0, end=0)
 
 
 pub def project_source(
@@ -357,17 +438,17 @@ pub def project_source_file(
 
 pub def owner_placement_key(origin: str, path: str, name: str) -> RecordKey:
     """The mutable coordinate binding owned by this source declaration."""
-    return source_key("owner-placement", origin, path, name)
+    return source_key(SourceFamily.OwnerPlacement, origin, path, name)
 
 
 pub def owner_source_key(origin: str, path: str, name: str) -> RecordKey:
     """Name one declaration owner's exact source projection for a compiler-witnessed dependency read."""
-    return source_key("owner-source", origin, path, name)
+    return source_key(SourceFamily.OwnerSource, origin, path, name)
 
 
 pub def signature_key(origin: str, path: str, facet: str) -> RecordKey:
     """Name one declaration's header without its implementation, as `signature_record` keys it."""
-    return source_key("declaration-signature", origin, path, facet)
+    return source_key(SourceFamily.DeclarationSignature, origin, path, facet)
 
 
 pub def compiled_owner_source(
@@ -456,7 +537,7 @@ def stable_member_declaration(identity: str) -> str:
 
 pub def declaration_index_key(origin: str, path: str) -> RecordKey:
     """Name the body-independent declaration surface used to invalidate project declaration readers before checking."""
-    return source_key("declaration-index", origin, path, "module")
+    return source_key(SourceFamily.DeclarationIndex, origin, path, "module")
 
 
 pub def import_declaration_indexes(
@@ -481,13 +562,13 @@ pub def import_declaration_indexes(
 
 pub def owner_census_key(origin: str, path: str) -> RecordKey:
     """Name the signature-independent current-owner membership witness for one source module."""
-    return source_key("owner-census", origin, path, "module")
+    return source_key(SourceFamily.Census, origin, path, "module")
 
 
 pub def signature_record(owner: Borrowed[SourceProjectionRecord]) -> SourceProjectionRecord:
     """Project one declaration's header without its implementation, preserving its kind-qualified source owner."""
     mut key = owner.key
-    key.family = "declaration-signature"
+    key.family = SourceFamily.DeclarationSignature.value()
     return SourceProjectionRecord(key=key, text=declaration_surface(owner.text), start=owner.start, end=owner.end)
 
 
@@ -636,7 +717,7 @@ def field_default_records(
             Some((field, relative_start, relative_end)) =>
                 records.append(
                     SourceProjectionRecord(
-                        key=source_key("owner-source", origin, path, "default:" + declaration + ":" + field),
+                        key=source_key(SourceFamily.OwnerSource, origin, path, "default:" + declaration + ":" + field),
                         text=source[start + relative_start:start + relative_end],
                         start=source_start + start + relative_start,
                         end=source_start + start + relative_end,
@@ -666,7 +747,7 @@ def field_records(
             Some(field) =>
                 records.append(
                     SourceProjectionRecord(
-                        key=source_key("owner-source", origin, path, "field:" + declaration + ":" + field),
+                        key=source_key(SourceFamily.OwnerSource, origin, path, "field:" + declaration + ":" + field),
                         text=member,
                         start=source_start + start,
                         end=source_start + end,
@@ -772,10 +853,10 @@ def delimiter_delta(line: str) -> int:
     return delta
 
 
-def source_key(family: str, origin: str, path: str, facet: str) -> RecordKey:
+def source_key(family: SourceFamily, origin: str, path: str, facet: str) -> RecordKey:
     """Name one source projection independently of the file-wide content revision and physical coordinates."""
     return RecordKey(
-        family=family,
+        family=family.value(),
         identity_profile=SOURCE_PROFILE,
         origin=origin,
         identity=path,
@@ -786,19 +867,19 @@ def source_key(family: str, origin: str, path: str, facet: str) -> RecordKey:
 
 pub def captured_source_key(origin: str, file: str) -> RecordKey:
     """What one module's selected projection was made from: its captured bytes, features and projecting engine."""
-    return source_key("source-capture", origin, file, "module")
+    return source_key(SourceFamily.Capture, origin, file, "module")
 
 
 pub def raw_source_key(origin: str, file: str) -> RecordKey:
     """Name the exact authored UTF-8 source selected for this module."""
-    return source_key("source-raw", origin, file, "module")
+    return source_key(SourceFamily.Raw, origin, file, "module")
 
 
 pub def source_comments_key(origin: str, file: str) -> RecordKey:
     """Name the ordered authored comment lexemes selected for this module."""
-    return source_key("source-comments", origin, file, "module")
+    return source_key(SourceFamily.Comments, origin, file, "module")
 
 
 pub def positioned_source_key(origin: str, file: str) -> RecordKey:
     """The positioned source projection recorded when an aggregate binds physical source geometry."""
-    return source_key("source-positioned", origin, file, "module")
+    return source_key(SourceFamily.Positioned, origin, file, "module")

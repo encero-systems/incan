@@ -1,6 +1,6 @@
 [project]
 name = "incan_platform"
-version = "0.6.0-dev.12"
+version = "0.6.0-dev.13"
 description = "The OS-facing layer below std: thin wrappers over OS and Rust facilities"
 
 [rust]

@@ -11,8 +11,9 @@ from compiler_body_keys import body_key, project_declaration_slot
 from compiler_body_values import SelectedBodyRecord
 from compiler_graph_records import EditCutoff
 from compiler_publication_local_receipts import PublicationLocalReceipts
-from selected_provider_call_shapes import PROVIDER_CALL_SHAPE_FAMILY, ProviderCallShapeSelection, dependency_call_shape_key
+from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
 from compiler_source_projection import (
+    SourceFamily,
     SourceProjection,
     SourceProjectionRecord,
     compiled_owner_source,
@@ -315,7 +316,7 @@ pub def namespace_dependency_reads(
                             Some(stored) => prior_values[slot] = stored
                             None => return Err("a retained owner's dependency span is absent")
                         add_namespace_read(modules, module, key)
-                    elif key.family == PROVIDER_CALL_SHAPE_FAMILY and record.identity in restored_owners:
+                    elif key.family == SourceFamily.ProviderCallShape.value() and record.identity in restored_owners:
                         slot = encode_record_key(key)?
                         if slot not in provider_shapes.values:
                             return Err("a retained owner's provider shape is outside the selected request: " + slot)

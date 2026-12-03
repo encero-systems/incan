@@ -6,12 +6,11 @@ from pub::internal_models import CompiledBodyDependencyRead
 from pub::internal_models.records import RecordKey, encode_record_key
 from compiler_body_keys import IDENTITY_PROFILE, body_key
 from compiler_captured_sources import source_origin
+from compiler_source_projection import SourceFamily
 from compiler_graph_records import decode_record_key
 from provider_call_shapes import provider_call_shape_digest, read_provider_call_shapes
 from unit import UnitDescription
 from pub::incan_platform.error_text import store_result
-
-pub const PROVIDER_CALL_SHAPE_FAMILY: str = "provider-call-shape"
 
 
 pub model ProviderCallShape:
@@ -84,7 +83,7 @@ pub def stage_provider_call_shapes(
     origin = source_origin(unit)
     packages = set([loaf.name for loaf in unit.loaves if loaf.is_dependency()])
     captured = set([module for module in modules.values()])
-    prefix = f"{PROVIDER_CALL_SHAPE_FAMILY}\t{IDENTITY_PROFILE}\t{origin}\t"
+    prefix = f"{SourceFamily.ProviderCallShape.value()}\t{IDENTITY_PROFILE}\t{origin}\t"
     mut changed: list[RecordKey] = []
     for previous in store_result(keys_with_prefix(selected, prefix))?:
         if previous in shapes.values:
@@ -132,4 +131,4 @@ pub def dependency_call_shape_key(
 
 pub def provider_call_shape_key(origin: str, package: str, module: str, identity: str) -> RecordKey:
     """Name one provider declaration in the consumer's selected graph without coupling it to the native result."""
-    return body_key(PROVIDER_CALL_SHAPE_FAMILY, origin, identity, package, module)
+    return body_key(SourceFamily.ProviderCallShape.value(), origin, identity, package, module)
