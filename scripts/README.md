@@ -21,15 +21,26 @@ The release writes `receipt.json`, `timings.tsv`, `memory.tsv`, memory timelines
 
 ## Rebuild the installed driver
 
-`relink_driver.incn` rebuilds and optionally installs the native driver through an installed Oven. The installed support closure is release-only, so release qualification uses `--release`:
+`relink_driver.incn` rebuilds a home's native driver through an installed Oven and installs it, with everything a release builds from it, so the home holds what a release install holds. The installed support closure is release-only, so release qualification uses `--release`, and a relink that installs its driver needs `--standard`:
 
 ```sh
-DEV8_LANE=/path/to/workspace SELFBUILD_HOME=/path/to/home SELFBUILD_OVEN=/path/to/home/bin/incan SELFBUILD_STDLIB=/path/to/checkout/loaves/stdlib INCAN_RELINK_LOG=/path/to/relink.log incan run scripts/relink_driver.incn -- --release
+DEV8_LANE=/path/to/workspace SELFBUILD_HOME=/path/to/home SELFBUILD_OVEN=/path/to/home/bin/incan SELFBUILD_STDLIB=/path/to/checkout/loaves/stdlib INCAN_RELINK_LOG=/path/to/relink.log incan run scripts/relink_driver.incn -- --release --standard
 ```
 
-Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
+Set `INCAN_DRIVER_INSTALL=0` for a build-only measurement, which may leave `--standard` out. `INCAN_RELINK_TRACE=1` prints phase durations; `INCAN_RELINK_LOG` selects the retained build log.
 
-Add `--standard` to rebuild the support crates, the runtime and the standard Loaves with the relinked compiler, as a release does from a fresh candidate home, so the home builds programs that use the standard library and an edited standard Loaf's Rust facet reaches every crate that depends on it. The relink first withdraws the installed support, runtime and standard providers from the home's manifest and removes its standard Loaves. The support helper is built first, before the driver changes, by `SELFBUILD_HELPER_HOME` (default `SELFBUILD_HOME`). Set `SELFBUILD_SEED_SOURCE` to the full commit the helper home's toolchain was built from when the lane changes a native crate that toolchain installs (`loaves/kernel/incan_lang`): the helper is then built, as a release's `--seed-source` builds it, from the lane's committed `HEAD` with that crate's sources from the seed commit, and the driver and the standard Loaves still build the lane's own sources. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`. Relink with `--standard` every time: a home relinked without it keeps standard Loaves from another compiler, so it can no longer build the relink script or the driver; relink a fresh copy of the bundle home instead.
+A relink works as a release does from a fresh candidate home, and leaves the home's Oven and compiler of one generation:
+
+1. The support helper is built first, before the driver changes, by `SELFBUILD_HELPER_HOME` (default `SELFBUILD_HOME`), and the home's own Oven builds the driver.
+2. When the driver reads a unit schema the home's manifest does not name in `unit_descriptor_schema`, the home's Oven cannot drive it. Before the driver changes, while they still agree, the home's Oven and compiler then build this tree's Oven, as a release's seed builds its first Oven. A home whose Oven and compiler are of different generations cannot build it, and the relink refuses with the home unchanged; relink a home installed from a release bundle instead.
+3. The relink installs the driver and records the unit schema it reads in the manifest. The Oven from step 2 becomes the home's `bin/incan` at once; a relink that moves no schema keeps the home's Oven.
+4. It withdraws the installed support, runtime and standard providers from the home's manifest, removes its standard Loaves, and builds them all again with the relinked compiler, so an edited standard Loaf's Rust facet reaches every crate that depends on it.
+5. The home's Oven packs the home's toolchain with `incan toolchain pack` and installs that archive into the home with `incan toolchain install`, as a release packs and installs its bundle: the standard Loaves' native closures are relocated into the toolchain, and its standard sources are this tree's.
+6. It builds and runs one program through the home's Oven and compiler. A refusal names both and their generations.
+
+A relink that stops after the driver changed says so. The home's Oven still reads the relinked compiler's unit schema, and relinking the home again finishes it.
+
+Set `SELFBUILD_SEED_SOURCE` to the full commit the helper home's toolchain was built from when the lane changes a native crate that toolchain installs (`loaves/kernel/incan_lang`): the helper and the Oven of step 2 are then built, as a release's `--seed-source` builds them, from the lane's committed `HEAD` with that crate's sources from the seed commit, and the driver and the standard Loaves still build the lane's own sources. The phase logs and timings go to `relink-standard/` beside `INCAN_RELINK_LOG`.
 
 ## Repository checks
 
