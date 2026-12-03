@@ -3,7 +3,7 @@ name: Release qualification
 # A tag builds this checkout's toolchain from the checked-in released seed, verifies it, runs the byte-for-byte
 # fixed-point rebuild, signs the bundle and verifies the signed bundle. Pull requests and pushes to main and release/**
 # build nothing: a line's boundary builds its toolchain from source and qualifies it on both hosts before the bundle is
-# published and pinned in build-toolchain.json, so these runs check that the pinned bundle installs and passes on clean
+# published and pinned in build-toolchain.comic, so these runs check that the pinned bundle installs and passes on clean
 # hosted machines, and refuse when toolchain source changed since the commit it was built from. A run started by hand
 # builds from source as a tag does, unsigned. Stacked PRs use stack_checks.yml.
 on:
@@ -77,8 +77,8 @@ jobs:
           path: |
             ${{ runner.temp }}/incan-build-toolchain/cache/release-reference
             ${{ runner.temp }}/incan-build-toolchain/cache/release-rust
-          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-${{ github.sha }}
-          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-
+          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
+          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
         id: seed
         uses: ./.github/actions/install-build-toolchain
@@ -262,8 +262,8 @@ jobs:
           path: |
             ${{ runner.temp }}/incan-build-toolchain/cache/release-reference
             ${{ runner.temp }}/incan-build-toolchain/cache/release-rust
-          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-${{ github.sha }}
-          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.json') }}-
+          key: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-${{ github.sha }}
+          restore-keys: release-v1-${{ matrix.target }}-${{ hashFiles('build-toolchain.comic') }}-
       - name: Install the released build seed
         uses: ./.github/actions/install-build-toolchain
         with:

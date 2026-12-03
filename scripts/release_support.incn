@@ -77,7 +77,7 @@ pub model ReleaseOptions:
     source used only while that seed builds release tools. `stamp_signer` selects the release workflow's first
     invocation, which stamps the signer into the shipped `incan`, packs, and leaves installed verification to the
     second; `verified_bundle` selects that second invocation, on the bundle the workflow signed in between. With
-    `pinned`, `verified_bundle` is instead the unsigned bundle `build-toolchain.json` pins for this host, which stands
+    `pinned`, `verified_bundle` is instead the unsigned bundle `build-toolchain.comic` pins for this host, which stands
     in for a build only while no toolchain source differs from the commit it was built from. A local qualification
     sets none of them.
     """
