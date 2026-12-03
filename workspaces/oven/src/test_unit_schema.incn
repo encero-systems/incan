@@ -1,0 +1,46 @@
+"""
+Oven writes a compiler's unit descriptions in Crumb only when the compiler names Oven's own unit schema. An older
+compiler reads the JSON description, and one that names a schema this Oven does not know is refused.
+"""
+
+from std.fs import Path
+from pub::internal_models.unit_document import unit_schema, unit_schema_fields
+from toolchain import Toolchain, require_known_unit_schema
+
+
+def test_only_a_compiler_of_this_ovens_unit_schema_reads_crumb() -> Result[None, str]:
+    """
+    A compiler that names this Oven's unit schema gets Crumb descriptions. One that names an earlier schema or none gets
+    the JSON description, the bootstrap path, and so does one whose manifest does not ask for Crumb.
+    """
+    fields = unit_schema_fields()
+    own = unit_schema()
+    assert own == fields[len(fields) - 1], own
+    assert fixture(true, own).typed_unit_descriptions()
+    for older in ["", fields[len(fields) - 2]]:
+        assert not fixture(true, older).typed_unit_descriptions(), older
+    assert not fixture(false, own).typed_unit_descriptions()
+    return Ok(None)
+
+
+def test_a_compiler_of_a_newer_unit_schema_is_refused_with_both_names() -> Result[None, str]:
+    """A compiler that names a unit schema this Oven does not know is refused, naming both schemas, not given JSON."""
+    directory = Path("/toolchains/next")
+    for known in ["", unit_schema(), unit_schema_fields()[0]]:
+        require_known_unit_schema(directory, known)?
+    match require_known_unit_schema(directory, "field_of_a_later_schema"):
+        Ok(_) =>
+            assert false, "a compiler of a newer unit schema was accepted"
+        Err(reason) =>
+            named = [directory.0, "`field_of_a_later_schema`", f"`{unit_schema()}`", "build Oven with this toolchain"]
+            for part in named:
+                assert part in reason, reason
+    return Ok(None)
+
+
+def fixture(crumb: bool, schema: str) -> Toolchain:
+    """A selected compiler that asks for Crumb unit descriptions when `crumb` is set and names `schema`."""
+    mut toolchain = Toolchain(driver="driver", sysroot="sysroot", rust_abi=[], externs=[], search=[], registry_units="")
+    toolchain.unit_descriptor_crumb = crumb
+    toolchain.unit_descriptor_schema = schema
+    return toolchain

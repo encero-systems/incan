@@ -147,6 +147,15 @@ const UNIT_DESCRIPTOR_FIELDS: &[UnitField] = &[
     f("vocab_entry", b"f00035", "text", "option<string>", false, "nullable"),
     f("vocab_policy", b"f00036", "text", "string", false, "required"),
     f("vocabulary", b"f00037", "boolean", "boolean", false, "required"),
+    // Fields added later take the next selector, after the alphabetical ones, so earlier selectors never move.
+    f(
+        "unadmitted_rust",
+        b"f00038",
+        "unit_unadmitted_rust",
+        "option<list<record@756e69747572>>",
+        true,
+        "omitted",
+    ),
 ];
 
 /// The `unit_loaf` record's fields in selector order.
@@ -229,6 +238,13 @@ const UNIT_CAPABILITY_FIELDS: &[UnitField] = &[
     f("version", b"f00001", "text", "string", false, "required"),
 ];
 
+/// The `unit_unadmitted_rust` record's fields in selector order.
+const UNIT_UNADMITTED_RUST_FIELDS: &[UnitField] = &[
+    f("changed", b"f00000", "text", "list<string>", true, "required"),
+    f("crate", b"f00001", "text", "string", false, "required"),
+    f("reason", b"f00002", "text", "string", false, "required"),
+];
+
 /// The `unit_access` record's fields in selector order.
 const UNIT_ACCESS_FIELDS: &[UnitField] = &[
     f(
@@ -261,11 +277,12 @@ fn fields(kind: &str) -> Result<&'static [UnitField], String> {
         "unit_target" => UNIT_TARGET_FIELDS,
         "unit_capability" => UNIT_CAPABILITY_FIELDS,
         "unit_access" => UNIT_ACCESS_FIELDS,
+        "unit_unadmitted_rust" => UNIT_UNADMITTED_RUST_FIELDS,
         _ => return Err("unknown compiler unit record kind".into()),
     })
 }
 
-const KINDS: [(&[u8], &str); 8] = [
+const KINDS: [(&[u8], &str); 9] = [
     (b"unitdf\x00", "unit_descriptor"),
     (b"unitlf\x00", "unit_loaf"),
     (b"unitex\x00", "native_crate"),
@@ -274,6 +291,7 @@ const KINDS: [(&[u8], &str); 8] = [
     (b"unittg\x00", "unit_target"),
     (b"unitcp\x00", "unit_capability"),
     (b"unitac\x00", "unit_access"),
+    (b"unitur\x00", "unit_unadmitted_rust"),
 ];
 
 /// Declare one version 2 record description per unit record kind, in `KINDS` order.
@@ -482,6 +500,37 @@ pub fn encode_unit_document(document: &JsonValue) -> Result<Vec<u8>, String> {
 
 /// Restore the closed field projection for the compiler's existing unit validator.
 pub fn decode_unit_document(encoded: &[u8]) -> Result<JsonValue, String> {
-    let stored = read_wire(encoded, b"unitdf\x00", &descriptions()?)?;
+    let stored = read_wire(encoded, b"unitdf\x00", &descriptions()?).map_err(schema_mismatch)?;
     Ok(json_value(read_object("unit_descriptor", &stored)?))
+}
+
+/// The unit schema this crate writes and reads, named by its newest field. A toolchain manifest names the schema its
+/// compiler reads this way, and Oven writes typed descriptions only for a compiler that names its own.
+pub fn unit_schema() -> String {
+    UNIT_DESCRIPTOR_FIELDS
+        .last()
+        .map_or_else(String::new, |field| field.name.to_owned())
+}
+
+/// Every field of this unit schema in selector order. Fields are only ever appended, so the newest field of each
+/// earlier schema is one of them, and a name that is none of them belongs to a later schema.
+pub fn unit_schema_fields() -> Vec<String> {
+    UNIT_DESCRIPTOR_FIELDS
+        .iter()
+        .map(|field| field.name.to_owned())
+        .collect()
+}
+
+/// Name a description written for another unit schema than this reader's, rather than only the byte its reference
+/// differs at: an Oven and a compiler of different generations wrote and read it.
+fn schema_mismatch(error: String) -> String {
+    if !error.contains("description_mismatch") {
+        return error;
+    }
+    let newest = unit_schema();
+    format!(
+        "{error}: this unit description was written for another unit schema than this reader's, whose newest field is \
+         `{newest}`; an Oven and a compiler of different generations wrote and read it, so build Oven with this \
+         toolchain"
+    )
 }

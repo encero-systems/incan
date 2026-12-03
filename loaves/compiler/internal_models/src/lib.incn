@@ -217,6 +217,8 @@ pub from rust::internal_models_native import (
     decode_manifest_inventory,
     encode_unit_document,
     decode_unit_document,
+    unit_schema,
+    unit_schema_fields,
     CompilerExportMember,
     decode_compiler_export,
     encode_compiler_export,
