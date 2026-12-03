@@ -138,7 +138,8 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
-    driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi)?
+    schema = driver_unit_schema(built.executable)?
+    driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi, schema)?
     println(f"{relink.profile} driver installed: {driver.0}")
     if relink.readmit:
         # The refreshed homes select the new generation. A retained reader can still use the prior pair.
@@ -528,13 +529,20 @@ pub def selected_driver_build(output: str, compiler_home: Path = Path("")) -> Re
 
 
 pub def install_driver(
-    toolchain: Path, built: Path, companion: Path, sysroot: str, extract_abi: (Path, str, Path) -> Result[None, str],
+    toolchain: Path,
+    built: Path,
+    companion: Path,
+    sysroot: str,
+    extract_abi: (Path, str, Path) -> Result[None, str],
+    schema: str = "",
 ) -> Result[Path, str]:
     """
     Materialize one immutable driver generation before selecting it in the toolchain manifest.
 
     A new development linker makes a new generation, including when the driver bytes agree. Select ABI bytes
-    extracted from the current sysroot before changing the manifest. Earlier selected outputs stay reachable.
+    extracted from the current sysroot before changing the manifest. Earlier selected outputs stay reachable. The
+    manifest names the unit schema the driver reads, `schema`, so Oven writes it Crumb unit descriptions only when it
+    writes that schema itself.
     """
     manifest_path = toolchain.joinpath("toolchain.json")
     original = read_text(manifest_path)?
@@ -573,11 +581,13 @@ pub def install_driver(
     fields["namespace_references"] = JsonValue.bool(true)
     fields["retain_checked_modules"] = JsonValue.bool(true)
     fields["editor_document"] = JsonValue.bool(true)
+    if schema != "":
+        fields["unit_descriptor_schema"] = JsonValue.string(schema)
     # The bundle's compiler records describe the Loaves its own compiler built; the relinked compiler keeps no pin to
-    # them, as a release candidate home keeps none.
+    # them, as a release candidate home keeps none. A driver that names no unit schema keeps no earlier one's.
     mut retained: Dict[str, JsonValue] = {}
     for key in fields.keys():
-        if key != "compiler_records":
+        if key != "compiler_records" and (key != "unit_descriptor_schema" or schema != ""):
             retained[key] = fields[key]
     selected = json_result(JsonValue.object(retained).to_pretty_json())?
     if selected != original:
@@ -630,6 +640,18 @@ def publish_standard_abi(
     else:
         io_result(installed.hardlink_to(staged))?
     return Ok(installed)
+
+
+pub def driver_unit_schema(driver: Path) -> Result[str, str]:
+    """The unit schema a built driver reads, named by its newest field, as the driver itself reports it."""
+    mut command = Command.new(driver.0)
+    command.arg("--unit-schema").env_remove("RUSTC_BOOTSTRAP")
+    output = command.output().map_err((error) => f"cannot run {driver.0}: {error.to_string()}")?
+    schema = RustString.from_utf8_lossy(output.stdout).into_owned().strip()
+    if output.status.success() and schema != "":
+        return Ok(schema)
+    detail = RustString.from_utf8_lossy(output.stderr).into_owned()
+    return Err(f"the built driver does not name the unit schema it reads: {driver.0}: {detail}")
 
 
 def standard_abi(driver: Path, sysroot: str, abi: Path) -> Result[None, str]:

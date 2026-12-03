@@ -163,7 +163,7 @@ pub def compile_prepared_unit_completion(
             key = unit_key(unit, toolchain)?
     compiled = crate_name(unit)
     trace_boundary("unit_write_begin")
-    path = write_unit(unit, compiled, None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
+    path = write_unit(unit, compiled, None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
     trace_boundary("unit_written")
     output.parent().mkdir(true, true).map_err((error) => f"{output.parent().0}: {error.message()}")?
     # 2. Native flags match the profile and the caller's explicit linkage request; published closures are anchored.
@@ -195,13 +195,15 @@ pub def compile_prepared_unit_completion(
             if let Err(reason) = trace_staged_namespace_references(path, records_path, records, size):
                 trace(f"namespace reference observation incomplete for {path.0}: {reason}")
         native += ["--plan-record-products", records_path.0]
-        output_path = graph_body_output_path(unit, key, toolchain.unit_descriptor_crumb, toolchain.graph_executable_crumb)
+        output_path = graph_body_output_path(
+            unit, key, toolchain.typed_unit_descriptions(), toolchain.graph_executable_crumb,
+        )
         discard_graph_body_output(output_path)?
         discard_file(checker_record_report_path(output_path))
         native += ["--graph-body-output", output_path.0]
         report = match report_directory:
             Some(current) => current
-            None => plan_record_report_path(unit, key, toolchain.unit_descriptor_crumb)
+            None => plan_record_report_path(unit, key, toolchain.typed_unit_descriptions())
         if report_directory is None:
             if report.exists():
                 remove_dir_all(report.0).map_err((error) => f"cannot replace plan record report {report.0}: {error}")?
@@ -331,7 +333,7 @@ pub def executable_warnings(
     """Replay a selected source check or admit a raw source edit which can reuse the native output."""
     if replay_checked_warnings(store, identity, unit.project_root, toolchain.console)?:
         return Ok(None)
-    path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
+    path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
     return check_for_warnings(unit, toolchain, path, store, key, defer_publication)
 
 
@@ -348,8 +350,9 @@ pub def check_executable_records(
     # 1. The selected pages and the checked output share one request-owned lease.
     if page_count <= 0 or page_count > len(records):
         return Err(f"invalidated owners have no bounded checker page selection: {page_count} pages for {len(records)} records")
-    path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
-    name = graph_body_output_path(unit, key, toolchain.unit_descriptor_crumb, toolchain.graph_executable_crumb).name()
+    path = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
+    typed = toolchain.typed_unit_descriptions()
+    name = graph_body_output_path(unit, key, typed, toolchain.graph_executable_crumb).name()
     output = directory.parent().joinpath(name)
     _ = write_selected_record_pages(directory, unit, records, None, limit=Some(page_count))?
     product_arguments = ["--graph-body-records", directory.0, "--graph-body-output", output.0]

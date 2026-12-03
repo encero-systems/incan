@@ -6,6 +6,8 @@ Compiled libraries publish checked API metadata in the `contract_metadata.api` f
 
 Run `incan tools metadata api PATH` to read the API of a project or source file. The command checks the source and reports ordinary source errors without building native artifacts.
 
+An item imported from a local Rust crate, such as a path dependency with a `[rust]` section, is checked from the facts the last build of the project admitted for that crate. Metadata compiles no Rust and runs no extraction. Before the project is built, or after the crate's sources, compile command, environment or linked libraries change, the import is refused with `INCAN-T0138`, which names the item and the crate and says what changed. Build the project once, then read the metadata again.
+
 With `--format markdown`, a package's checked [vocabulary registration](vocabulary.md#entry-exports) can add a **Vocabulary** section. It lists the declarations, clauses, embedded fragments, and scoped syntax the checker can recover from recognized standard vocabulary builder calls. Within each vocabulary surface, the declarations are followed by embedded fragment keys and lexical modes, then scoped glyphs and leading-dot paths. Each list preserves registration order. Leading-dot paths include their allowed segment counts. This uses the checked call identities and leaves the registration and its desugarer unexecuted.
 
 ## Package and namespaces
