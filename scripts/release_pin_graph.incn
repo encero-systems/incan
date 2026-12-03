@@ -1,0 +1,211 @@
+"""
+Which changed Oven sources a pinned bundle still stands for: the ones the shipped Oven program does not read.
+
+The release builds Oven from `workspaces/oven/src/main.incn` as a graph-keyed program unit. Its build and its key read
+exactly the files the compiler's module collection reads from that entry, plus the absent paths its imports probe. A
+changed `.incn` file under `workspaces/oven/` that is in neither set cannot change the shipped program, so a pin still
+stands for it, as long as the Oven project declares that entry as its only program: a project with a second program
+links each to a shared library of every module beside its tests, which the entry's graph does not show. Every other
+changed toolchain source path still counts: `loaf.toml`, the lock, every file that is not
+`.incn`, and all of `loaves/`, which holds the compiler, the standard library and Oven's own dependencies.
+
+The graph is collected once, on the checkout. When a pin is accepted, no file the collection read and no path it probed
+differs from the pinned commit, and neither does the compiler that collects it, so the collection at the pinned commit
+reads the same files with the same text, probes the same paths and yields the same graph. A file the pinned commit
+had and the checkout removed is a probed absent path; a new import changes its importer, which the collection read.
+
+Anything this cannot place keeps all of `workspaces/oven/` as toolchain source: a collection that fails, a report of a
+shape this reader does not know, a collection the compiler could not complete, or an Oven project with another program.
+"""
+
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.json import JsonValue
+from std.toml import TomlError, TomlValue
+from check_support import json_result, make_directory, read, required_flag, required_items, required_text, write
+from release_support import seed_toolchain_directory
+
+pub const OVEN_ROOT: str = "workspaces/oven/"
+pub const OVEN_ENTRY: str = "workspaces/oven/src/main.incn"
+const OVEN_MANIFEST: str = "workspaces/oven/loaf.toml"
+# The entry as the Oven project declares it, relative to the project.
+const OVEN_PROGRAM: str = "src/main.incn"
+# The collection's inputs and report, kept beside the release evidence.
+pub const GRAPH_EVIDENCE: str = "oven-graph"
+# The profile the release builds the shipped Oven in.
+const OVEN_PROFILE: str = "release"
+# The fields of the compiler's `--source-graph` report; any other field is a shape this reader does not know.
+const REPORT_FIELDS: FrozenList[str] = ["read", "absent", "complete", "imports", "surfaces"]
+
+
+pub model OvenGraph:
+    """The repository paths the shipped Oven program's collection read, and the absent paths its imports probed."""
+
+    pub read: list[str]
+    pub absent: list[str]
+
+    pub def places(self, path: str) -> bool:
+        """Whether a repository path is part of the program: read by its collection, or probed by one of its imports."""
+        return path in self.read or path in self.absent
+
+
+pub model Placement:
+    """The changed toolchain source once the Oven graph has placed its candidates, and the rule that placed them."""
+
+    pub sources: list[str]
+    # Changed `.incn` files under the Oven workspace that the shipped program neither reads nor probes.
+    pub outside_graph: list[str]
+    # How the Oven candidates were placed; empty when no Oven `.incn` file changed and no graph was collected.
+    pub rule: str
+
+
+pub def graph_candidates(changed: list[str]) -> list[str]:
+    """The changed paths only the Oven graph can place: `.incn` files under the Oven workspace."""
+    return [path for path in changed if path.startswith(OVEN_ROOT) and path.endswith(".incn")]
+
+
+pub def read_oven_graph(text: str, root: str) -> Result[OvenGraph, str]:
+    """
+    Read the compiler's `--source-graph` report strictly, with its paths made relative to the checkout at `root`.
+
+    1. The report is one object with only the known fields.
+    2. The collection is complete, and it read the Oven entry.
+    3. The read and absent paths are non-empty strings; a path outside `root` stays absolute and places no change.
+    """
+    # 1. One object of known fields.
+    report = json_result(JsonValue.parse(text.strip()))?
+    fields = json_result(report.expect_object())?
+    for key in fields.keys():
+        if key not in REPORT_FIELDS:
+            return Err(f"the source-graph report has a field this reader does not know: `{key}`")
+
+    # 2. A complete collection of the entry.
+    if not required_flag(report, "complete")?:
+        return Err("the compiler could not complete the Oven program's collection")
+    read = relative_paths(required_items(report, "read")?, root)?
+    if str(OVEN_ENTRY) not in read:
+        return Err(f"the source-graph report does not read {OVEN_ENTRY}")
+
+    # 3. Absent paths in the same form.
+    return Ok(OvenGraph(read=read, absent=relative_paths(required_items(report, "absent")?, root)?))
+
+
+def relative_paths(items: list[JsonValue], root: str) -> Result[list[str], str]:
+    """Each reported path relative to `root` when it lies below it, and unchanged otherwise."""
+    mut end = len(root)
+    if root.endswith("/"):
+        end -= 1
+    prefix = root[:end] + "/"
+    mut paths: list[str] = []
+    for item in items:
+        path = json_result(item.expect_str())?
+        if path == "":
+            return Err("the source-graph report names an empty path")
+        if path.startswith(prefix):
+            paths.append(path[len(prefix):])
+        else:
+            paths.append(path)
+    return Ok(paths)
+
+
+pub def place_changes(changed: list[str], graph: Result[OvenGraph, str]) -> Placement:
+    """
+    Keep a changed Oven `.incn` file as toolchain source only when the shipped program reads or probes it; without a
+    graph, every changed path under the Oven workspace stays toolchain source.
+    """
+    match graph:
+        Err(reason) =>
+            return Placement(sources=changed, outside_graph=[], rule=f"all of {OVEN_ROOT} counted, because {reason}")
+        Ok(found) =>
+            outside = [path for path in graph_candidates(changed) if not found.places(path)]
+            mut noun = "files are"
+            if len(outside) == 1:
+                noun = "file is"
+            return Placement(
+                sources=[path for path in changed if path not in outside],
+                outside_graph=outside,
+                rule=f"{len(outside)} changed Oven {noun} outside the shipped program's source graph",
+            )
+
+
+pub def one_program(manifest: str) -> Result[None, str]:
+    """
+    Require the Oven project to declare its entry as its only program. With a second program, Oven links each one to a
+    shared library of every module of the source root beside its tests, which no single program's graph shows.
+    """
+    scripts = toml_result(toml_result(TomlValue.parse(manifest))?.get_value("project.scripts"))?
+    table = toml_result(scripts.as_table())?
+    mut programs: list[str] = []
+    for name in sorted([key for key in table.keys()]):
+        programs.append(toml_result(table[name].as_str())?)
+    if programs != [str(OVEN_PROGRAM)]:
+        return Err(f"{OVEN_MANIFEST} declares the programs {", ".join(programs)}, not {OVEN_PROGRAM} alone")
+    return Ok(None)
+
+
+def toml_result[T](result: Result[T, TomlError]) -> Result[T, str]:
+    """`result` with a TOML failure as its own message."""
+    match result:
+        Ok(value) => return Ok(value)
+        Err(error) => return Err(error.message())
+
+
+pub def placed_changes(changed: list[str], seed_home: Path, source: Path, evidence: Path) -> Placement:
+    """Place the changed toolchain source, collecting the Oven graph only when an Oven `.incn` file changed."""
+    if len(graph_candidates(changed)) == 0:
+        return Placement(sources=changed, outside_graph=[], rule="")
+    return place_changes(changed, collect_oven_graph(seed_home, source, evidence.joinpath(GRAPH_EVIDENCE)))
+
+
+pub def collect_oven_graph(seed_home: Path, source: Path, evidence: Path) -> Result[OvenGraph, str]:
+    """
+    Collect the shipped Oven program's source graph on the checkout at `source` with the pinned toolchain installed in
+    `seed_home`, as Oven itself asks the compiler for a graph-keyed unit.
+
+    1. The Oven project declares its entry as its only program, so the program's graph is all its build compiles.
+    2. Oven describes the program's unit in the release profile.
+    3. The compiler that toolchain names collects that unit's graph.
+    4. The report is read strictly, relative to the checkout.
+    """
+    # 1. One program, which links no shared project library.
+    one_program(read(source.joinpath(OVEN_MANIFEST))?)?
+
+    # 2. The unit description the release builds the program from; describing a unit is an `oven` command.
+    make_directory(evidence)?
+    description = evidence.joinpath("unit.json")
+    entry = source.joinpath(OVEN_ENTRY)
+    arguments = ["describe-unit", entry.0, "--unattended", "--profile", str(OVEN_PROFILE)]
+    write(description, toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, source)?)?
+
+    # 3. The compiler the pinned toolchain names.
+    toolchain = seed_home.joinpath(seed_toolchain_directory(seed_home)?)
+    manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+    driver = toolchain.joinpath(required_text(manifest, "driver")?)
+    report = toolchain_text(driver, ["--rust-imports", description.0, "--source-graph"], seed_home, source)?
+    write(evidence.joinpath("source-graph.json"), report)?
+
+    # 4. Paths relative to the checkout as the compiler names it.
+    root = source.resolve().map_err((error) => error.message())?
+    return read_oven_graph(report, root.0)
+
+
+def toolchain_text(program: Path, arguments: list[str], seed_home: Path, source: Path) -> Result[str, str]:
+    """
+    What one program of the pinned toolchain prints, run in the checkout with that toolchain's home, the checkout's
+    standard library and no resident owner, as the release runs its builds.
+    """
+    mut command = Command.new(program.0)
+    for argument in arguments:
+        command.arg(argument)
+    command.env("INCAN_HOME", seed_home.0)
+    command.env("INCAN_STDLIB", source.joinpath("loaves/stdlib").0)
+    command.env("INCAN_NO_BANNER", "1")
+    command.env("OVEN_OWNER", "off")
+    command.env_remove("RUSTC_BOOTSTRAP")
+    command.current_dir(source.0)
+    output = command.output().map_err((error) => f"cannot run {program.0}: {error}")?
+    if not output.status.success():
+        detail = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"{program.name()} {arguments[0]} failed: {detail.strip()}")
+    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())

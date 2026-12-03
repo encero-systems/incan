@@ -1,0 +1,167 @@
+"""A pin stands for a changed Oven file only when the shipped Oven program neither reads nor probes it."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, read, repository_root
+from release_pin import pinned_source_refusal
+from release_pin_graph import graph_candidates, one_program, place_changes, placed_changes, read_oven_graph
+
+const ROOT: str = "/work/incan"
+const REVISION: str = "c6321260d575e1c965a7b5f0d224d421ba9b7a86"
+const SHA: str = "1111111111111111111111111111111111111111"
+# A production module whose name starts like a test's, which `main.incn` imports.
+const BATCHES: str = "workspaces/oven/src/test_batches.incn"
+# A test module of the Oven workspace, which no production module imports.
+const CLI_HELP_TEST: str = "workspaces/oven/src/test_cli_help.incn"
+# A path one of the program's imports looks for and does not find.
+const PROBED: str = "workspaces/oven/src/batches/mod.incn"
+
+
+def report(read: list[str], absent: list[str], extra: str = "") -> str:
+    """A complete `--source-graph` report of absolute paths below `ROOT`, as the compiler prints one."""
+    reads = ", ".join([f"\"{ROOT}/{path}\"" for path in read])
+    probes = ", ".join([f"\"{ROOT}/{path}\"" for path in absent])
+    fields = f"\"read\": [{reads}], \"absent\": [{probes}], \"complete\": true, \"imports\": [], \"surfaces\": []"
+    return f"{{{fields}{extra}}}\n"
+
+
+def program_report() -> str:
+    """The shipped program's report: the entry, the production module and a standard Loaf file, with one probe."""
+    return report(["workspaces/oven/src/main.incn", str(BATCHES), "loaves/stdlib/system/src/lib.incn"], [str(PROBED)])
+
+
+def refused(text: str) -> str:
+    """The reason a report gives no graph, for concise assertions."""
+    match read_oven_graph(text, ROOT):
+        Ok(_) => return "read"
+        Err(reason) => return reason
+
+
+def test_the_report_places_paths_relative_to_the_checkout() -> Result[None, str]:
+    """
+    The graph names repository paths: those below the checkout lose its prefix, and others keep theirs.
+
+    1. A trailing slash on the checkout changes nothing.
+    """
+    found = read_oven_graph(program_report(), ROOT)?
+    assert found.read == ["workspaces/oven/src/main.incn", str(BATCHES), "loaves/stdlib/system/src/lib.incn"]
+    assert found.absent == [str(PROBED)]
+    outside = read_oven_graph(report(["workspaces/oven/src/main.incn"], []).replace(f"{ROOT}/loaves", "/x"), ROOT)?
+    assert len(outside.read) == 1
+    # 1. The same report against `ROOT/`.
+    assert read_oven_graph(program_report(), f"{ROOT}/")?.read == found.read
+    return Ok(None)
+
+
+def test_a_changed_oven_file_the_program_does_not_read_is_outside_the_graph() -> Result[None, str]:
+    """
+    A changed Oven test module that the program neither reads nor probes is no longer toolchain source.
+
+    1. The rule counts the files the graph placed outside.
+    """
+    changed = [str(CLI_HELP_TEST), "scripts/registry-checksums.json"]
+    placement = place_changes(changed, read_oven_graph(program_report(), ROOT))
+    assert placement.outside_graph == [str(CLI_HELP_TEST)]
+    assert placement.sources == ["scripts/registry-checksums.json"]
+    # 1. One file, then two.
+    assert placement.rule == "1 changed Oven file is outside the shipped program's source graph", placement.rule
+    tests = [str(CLI_HELP_TEST), "workspaces/oven/src/test_trace.incn"]
+    both = place_changes(tests, read_oven_graph(program_report(), ROOT))
+    assert len(both.sources) == 0
+    assert both.rule == "2 changed Oven files are outside the shipped program's source graph", both.rule
+    return Ok(None)
+
+
+def test_a_changed_oven_file_the_program_reads_or_probes_stays_toolchain_source() -> Result[None, str]:
+    """
+    A module the program reads, whatever its name, and a file at a path its imports probe stay toolchain source.
+
+    1. `test_batches.incn` is read by the program.
+    2. A file the checkout adds or removes at a probed path counts as well.
+    """
+    graph = read_oven_graph(program_report(), ROOT)
+    # 1. Read.
+    batches = place_changes([str(BATCHES), str(CLI_HELP_TEST)], graph)
+    assert batches.sources == [str(BATCHES)]
+    assert batches.outside_graph == [str(CLI_HELP_TEST)]
+    # 2. Probed.
+    probed = place_changes([str(PROBED)], graph)
+    assert probed.sources == [str(PROBED)]
+    assert len(probed.outside_graph) == 0
+    return Ok(None)
+
+
+def test_only_oven_incn_files_are_placed_by_the_graph() -> Result[None, str]:
+    """
+    The manifest, the lock and every other file under the Oven workspace, and all Loaves, stay toolchain source even
+    when the program's collection does not read them.
+    """
+    mut kept = ["workspaces/oven/loaf.toml", "workspaces/oven/loaf.lock", "workspaces/oven/loaf.seed.toml"]
+    kept.extend(["workspaces/oven/README.md", "workspaces/oven/src/facet.rs", "loaves/stdlib/system/src/other.incn"])
+    assert len(graph_candidates(kept)) == 0
+    placement = place_changes(kept + [str(CLI_HELP_TEST)], read_oven_graph(program_report(), ROOT))
+    assert placement.sources == kept
+    assert placement.outside_graph == [str(CLI_HELP_TEST)]
+    fixtures = graph_candidates(["workspaces/oven/tests/fixtures/cycle/a/src/lib.incn", "workspaces/contracts/a.incn"])
+    assert fixtures == ["workspaces/oven/tests/fixtures/cycle/a/src/lib.incn"]
+    return Ok(None)
+
+
+def test_a_report_this_reader_cannot_place_counts_the_whole_oven_workspace() -> Result[None, str]:
+    """
+    A report that is not JSON, has a field this reader does not know, is incomplete, misses the entry or names an empty
+    path gives no graph, and every changed Oven file then stays toolchain source with the reason in the rule.
+    """
+    assert refused("not a report\n") != "read"
+    assert refused("[]") != "read"
+    unknown = refused(report(["workspaces/oven/src/main.incn"], [], ", \"modules\": []"))
+    assert unknown == "the source-graph report has a field this reader does not know: `modules`", unknown
+    incomplete = "{\"read\": [\"/work/incan/workspaces/oven/src/main.incn\"], \"absent\": [], \"complete\": false}"
+    assert refused(incomplete) == "the compiler could not complete the Oven program's collection"
+    no_entry = refused(report([str(BATCHES)], []))
+    assert no_entry == "the source-graph report does not read workspaces/oven/src/main.incn", no_entry
+    empty = refused("{\"read\": [\"\"], \"absent\": [], \"complete\": true}")
+    assert empty == "the source-graph report names an empty path", empty
+    no_reads = refused("{\"absent\": [], \"complete\": true}")
+    assert no_reads != "read"
+    fallback = place_changes([str(CLI_HELP_TEST)], read_oven_graph("[]", ROOT))
+    assert fallback.sources == [str(CLI_HELP_TEST)]
+    assert len(fallback.outside_graph) == 0
+    assert fallback.rule.startswith("all of workspaces/oven/ counted, because "), fallback.rule
+    return Ok(None)
+
+
+def test_the_graph_is_collected_only_for_a_changed_oven_incn_file() -> Result[None, str]:
+    """
+    Without a changed Oven `.incn` file nothing is collected; with one, a collection that cannot run is a fallback, not
+    a failure of the release, and the refusal names its reason.
+    """
+    scratch = io_result(TemporaryDirectory.try_new())?
+    missing = scratch.path().joinpath("no-seed-home")
+    none = placed_changes(["loaves/stdlib/a.incn", "workspaces/oven/loaf.toml"], missing, Path(ROOT), scratch.path())
+    assert none.sources == ["loaves/stdlib/a.incn", "workspaces/oven/loaf.toml"]
+    assert none.rule == ""
+    failed = placed_changes([str(CLI_HELP_TEST)], missing, Path(ROOT), scratch.path())
+    assert failed.sources == [str(CLI_HELP_TEST)]
+    assert failed.rule.startswith("all of workspaces/oven/ counted, because "), failed.rule
+    refusal = pinned_source_refusal(REVISION, SHA, failed.sources, failed.rule)
+    assert f"1 toolchain source path: {CLI_HELP_TEST}; the Oven graph: all of workspaces/oven/ counted" in refusal
+    assert refusal.endswith("; only a build from source at the line's boundary, pinned again, verifies this source")
+    return Ok(None)
+
+
+def test_the_graph_is_the_build_only_while_oven_declares_one_program() -> Result[None, str]:
+    """
+    The Oven project declares `src/main.incn` as its only program; a second program, or another entry, means each
+    program links a shared library of every module beside the tests, so no graph is taken.
+    """
+    _ = one_program(read(repository_root()?.joinpath("workspaces/oven/loaf.toml"))?)?
+    one = "[project]\nname = \"oven\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    assert one_program(one).is_ok()
+    match one_program(one + "bench = \"src/bench.incn\"\n"):
+        Ok(_) => return Err("a second program was taken")
+        Err(reason) =>
+            assert reason.endswith("declares the programs src/bench.incn, src/main.incn, not src/main.incn alone"), reason
+    assert one_program("[project]\nname = \"oven\"\n").is_err()
+    assert one_program("[project.scripts]\nmain = \"src/other.incn\"\n").is_err()
+    return Ok(None)

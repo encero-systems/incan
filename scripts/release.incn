@@ -184,7 +184,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     if run.options.pinned:
         bundle = Path(run.options.verified_bundle)
         _ = require_pinned_source(
-            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output,
+            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
         )?
     if not adopted:
         phase(run, "seed-home")?

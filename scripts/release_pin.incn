@@ -15,6 +15,7 @@ from publish_build_toolchain import valid_digest
 from registry_checksums import REGISTRY_CHECKSUMS
 from release_archive_writer import PROJECT as ARCHIVE_WRITER_PROJECT
 from release_helpers import command_text, require_commit
+from release_pin_graph import placed_changes
 from release_signer import SIGNED_ASSETS
 from release_support import digest, full_sha, write_json
 
@@ -122,8 +123,11 @@ pub def changed_toolchain_sources(repository: Path, revision: str, sha: str) -> 
     return Ok([path for path in changed.split("\n") if path != "" and toolchain_source(path)])
 
 
-pub def pinned_source_refusal(revision: str, sha: str, changed: list[str]) -> str:
-    """Name the first changed toolchain source paths, and count the rest, in a pinned bundle's refusal."""
+pub def pinned_source_refusal(revision: str, sha: str, changed: list[str], rule: str = "") -> str:
+    """
+    Name the first changed toolchain source paths, and count the rest, in a pinned bundle's refusal, with the rule the
+    Oven graph placed the changed Oven files by when it was collected.
+    """
     mut named: list[str] = []
     for path in changed:
         if len(named) < NAMED_CHANGES:
@@ -135,6 +139,8 @@ pub def pinned_source_refusal(revision: str, sha: str, changed: list[str]) -> st
     text += f"source {noun}: {", ".join(named)}"
     if len(changed) > len(named):
         text += f" and {len(changed) - len(named)} more"
+    if rule != "":
+        text += f"; the Oven graph: {rule}"
     return text + "; only a build from source at the line's boundary, pinned again, verifies this source"
 
 
@@ -145,13 +151,15 @@ pub def require_pinned_source(
     target: str,
     bundle: Path,
     output: Path,
+    seed_home: Path,
 ) -> Result[str, str]:
     """
     Refuse a pinned bundle that does not stand for the checked-out toolchain source, and record the one that does.
 
     1. Read this host's pin from the checkout and fetch its manifest by digest.
     2. Require the bundle on disk to be the manifest's layers, and read the commit the manifest names.
-    3. Refuse when a toolchain source path differs between that commit and the checkout.
+    3. Refuse when a toolchain source path differs between that commit and the checkout, unless it is an Oven `.incn`
+       file the shipped Oven program neither reads nor probes, which the seed toolchain collects on the checkout.
     """
     # 1. The pin is reviewed with the checkout, and its digest fixes the manifest and so the manifest's annotations.
     reference = pinned_reference(read_pin(read(source.joinpath(PIN_FILE))?)?, target)?
@@ -160,17 +168,26 @@ pub def require_pinned_source(
     # 2. The bundle the workflow pulled must be the one the pin names, whatever directory it was given in.
     revision = pinned_revision(manifest, target, bundle)?
 
-    # 3. A pin stands in only for the source it was built from.
-    changed = changed_toolchain_sources(repository, revision, sha)?
-    if len(changed) > 0:
-        return Err(pinned_source_refusal(revision, sha, changed))
+    # 3. A pin stands in only for the source it was built from, which includes every file the shipped Oven reads.
+    placement = placed_changes(changed_toolchain_sources(repository, revision, sha)?, seed_home, source, output)
+    if len(placement.sources) > 0:
+        return Err(pinned_source_refusal(revision, sha, placement.sources, placement.rule))
     record = JsonValue.object(
-        {"reference": JsonValue.string(reference), "revision": JsonValue.string(revision), "source_sha": JsonValue.string(
-            sha,
-        ), "target": JsonValue.string(target)},
+        {
+            "reference": JsonValue.string(reference),
+            "revision": JsonValue.string(revision),
+            "source_sha": JsonValue.string(sha),
+            "target": JsonValue.string(target),
+            "oven_graph": JsonValue.string(placement.rule),
+            "outside_oven_graph": JsonValue.array([JsonValue.string(path) for path in placement.outside_graph]),
+        },
     )
     write_json(output.joinpath(PIN_RECORD), record)?
-    println(f"pinned bundle: {reference}, built from {revision}; no toolchain source differs in {sha}")
+    mut other = ""
+    if len(placement.outside_graph) > 0:
+        println(f"pinned bundle: {placement.rule}: {", ".join(placement.outside_graph)}")
+        other = "other "
+    println(f"pinned bundle: {reference}, built from {revision}; no {other}toolchain source differs in {sha}")
     return Ok(revision)
 
 
