@@ -882,6 +882,10 @@ pub struct TypeChecker {
     /// The digest of each dependency source module's const declarations, keyed by each `pub const` it declares. A
     /// program checked with its dependency semantics publishes it in its const facts (#3617).
     pub dependency_const_witnesses: HashMap<CanonicalSymbolId, [u8; 32]>,
+    /// The key each dependency method's declaring module published for it: the stable identity, signature included,
+    /// that module's own check gave the method. A body record names an imported method by this key, so overloads of
+    /// one name stay apart and a restored interface reads the same key a fresh check of its provider published.
+    pub dependency_member_keys: std::collections::BTreeMap<CanonicalSymbolId, String>,
     /// Exact source-module partial projection metadata collected from dependencies, keyed by canonical module name.
     ///
     /// Source imports must preserve the callable projection, not only the callable signature, so const evaluation and

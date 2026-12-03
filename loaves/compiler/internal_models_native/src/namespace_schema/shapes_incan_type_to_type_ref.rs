@@ -233,7 +233,8 @@ fn shape_namespace_compiled_type() -> Description {
 }
 
 /// The `checked_namespace.NamespaceMemberIdentities` record description: the canonical identities of one declaration's
-/// variants, fields, properties and methods, by member name.
+/// variants, fields, properties and methods, by member name, every overload of a method name in declaration order, and
+/// the key its module's own check gave each method.
 fn shape_namespace_member_identities() -> Description {
     model_description(
         b"\x6a\x52\x90\x80\x58\x47\x00",
@@ -253,7 +254,12 @@ fn shape_namespace_member_identities() -> Description {
             ModelField::new(
                 b"\x3f\x38\x67\x31\x3a\x9d",
                 "methods",
-                "map<string,record@28cdd429f7ec>",
+                "map<string,list<record@28cdd429f7ec>>",
+            ),
+            ModelField::new(
+                b"\xaf\x0f\xf7\xa3\xe7\x11",
+                "method_keys",
+                "list<tuple<record@28cdd429f7ec,string>>",
             ),
         ],
     )

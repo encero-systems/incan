@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use serde::Serialize;
 
 use super::{DeclarationSignature, StableDeclarationId};
+use crate::body_ir::ImplementedTrait;
 use crate::facts::CanonicalSymbolId;
 use crate::types::{IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType};
 
@@ -66,17 +67,53 @@ impl SourceSignatureContext<'_> {
         return_type: &IncanType,
         is_async: bool,
     ) -> Option<DeclarationSignature> {
+        self.method(parameters, return_type, is_async, &[])
+    }
+
+    /// Project a method's source signature together with the trait instantiations it implements, so two methods of
+    /// one name and signature that implement two instantiations of one trait have two signatures. A method that
+    /// implements none has its callable signature.
+    pub fn method(
+        &self,
+        parameters: &[IncanCallableParam],
+        return_type: &IncanType,
+        is_async: bool,
+        implements: &[ImplementedTrait],
+    ) -> Option<DeclarationSignature> {
         let parameters = self.parameters(parameters)?;
         let result = self.ty(return_type)?;
-        let digest = crate::semantic_digest::semantic_digest(&(
+        let profile = (
             SOURCE_SIGNATURE_PROFILE,
             self.binders.len(),
             is_async,
             parameters,
             result,
-        ))
+        );
+        let digest = if implements.is_empty() {
+            crate::semantic_digest::semantic_digest(&profile)
+        } else {
+            crate::semantic_digest::semantic_digest(&(profile, self.implemented(implements)?))
+        }
         .ok()?;
         Some(DeclarationSignature(format!("{SOURCE_SIGNATURE_PROFILE}:{digest}")))
+    }
+
+    /// Each implemented instantiation as its trait's edit-stable declaration applied to its checked arguments.
+    fn implemented(&self, implements: &[ImplementedTrait]) -> Option<Vec<SourceType>> {
+        implements
+            .iter()
+            .map(|implemented| {
+                let declaration = StableDeclarationId::from_canonical(&implemented.trait_identity, None, None)?;
+                Some(SourceType::Apply(
+                    Box::new(SourceType::Nominal(declaration)),
+                    implemented
+                        .arguments
+                        .iter()
+                        .map(|argument| self.ty(argument))
+                        .collect::<Option<_>>()?,
+                ))
+            })
+            .collect()
     }
 
     /// Preserve callable parameter kinds and optionality without naming the source bindings.
