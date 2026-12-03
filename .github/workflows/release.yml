@@ -274,9 +274,6 @@ jobs:
         with:
           name: signed-bundle-${{ matrix.target }}
           path: ${{ runner.temp }}/signed
-      # An artifact keeps no file modes; the signatures cover the bytes.
-      - name: Make the signed programs executable
-        run: chmod +x "$RUNNER_TEMP/signed/incan" "$RUNNER_TEMP/signed/incan-lsp"
       - name: Install the signed bundle with its stamped incan and verify the installation
         run: |
           # The line is qualified under 65536 open files (#3759). The macOS runner starts a job at 10240, and its

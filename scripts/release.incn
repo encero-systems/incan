@@ -79,6 +79,7 @@ from release_helpers import (
     SEED_GENERATION_SOURCES,
     command_text,
     host_target,
+    install_program,
     manifest_string,
     optional_string,
     read_json,
@@ -102,6 +103,7 @@ from release_run import (
     timed_release_step_at,
 )
 from release_pin import C_TOOLCHAIN_PINS, RELEASE_TRUST, adopt_pinned_bundle, require_pinned_source
+from release_programs import bundle_programs
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
 from relink_driver import DriverBuild, Relink, release_seed_manifest, run as relink
@@ -183,7 +185,7 @@ pub def release(options: ReleaseOptions) -> Result[Path, str]:
     if run.options.pinned:
         bundle = Path(run.options.verified_bundle)
         _ = require_pinned_source(
-            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output,
+            run.root, run.paths.source, run.options.source_sha, run.target, bundle, run.paths.output, run.seed_home,
         )?
     if not adopted:
         phase(run, "seed-home")?
@@ -876,8 +878,8 @@ def prepare_installation(run: ReleaseRun, candidate: Candidate) -> Result[Prepar
     append_timing(run.paths.output.joinpath("timings.tsv"), "relocated-rust", rust_started.elapsed().as_secs_f64())?
     home = run.paths.output.joinpath("verification-home")
     make_directory(home.joinpath("bin"))?
-    _ = io_result(candidate.oven.copy(home.joinpath("bin/incan"), true, true))?
-    _ = io_result(candidate.lsp.copy(home.joinpath("bin/incan-lsp"), true, true))?
+    install_program(candidate.oven, home.joinpath("bin/incan"))?
+    install_program(candidate.lsp, home.joinpath("bin/incan-lsp"))?
     mut environment = build_environment(run, home, home.joinpath("bin/incan"))
     environment["RUSTUP_HOME"] = runtime.home.0
     environment["INCAN_LSP"] = home.joinpath("bin/incan-lsp").0
@@ -1139,19 +1141,15 @@ def fetch_c_toolchain(run: ReleaseRun) -> Result[Path, str]:
         return Err("pinned Clang artifact must contain one .tar.gz layer")
     unpacked = run.paths.output.joinpath("c-toolchain-unpacked")
     make_directory(unpacked)?
+    program = bundle_programs().archive_unpack
+    arguments = program.build_arguments("run", run.paths.source.joinpath(program.project))
     require_release_step(
         run,
         release_step(
             run,
             "c-toolchain-unpack",
             run.seed_oven.0,
-            [
-                "run",
-                run.paths.source.joinpath("scripts/archive_unpack/src/main.incn").0,
-                "--",
-                archives[0].0,
-                unpacked.0,
-            ],
+            arguments + ["--", archives[0].0, unpacked.0],
             run.paths.source,
             build_environment(run, run.seed_home, run.seed_oven),
         ),
