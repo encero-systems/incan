@@ -53,6 +53,17 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Add swap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The runner has 15 GiB of memory and 3 GiB of swap, while the shipped-tool builds and the seed census run
+          # together; a swap file on the root volume, which has the room, keeps that phase from running out.
+          sudo fallocate -l 16G /swap-release
+          sudo chmod 600 /swap-release
+          sudo mkswap /swap-release
+          sudo swapon /swap-release
+          free -h
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -84,6 +95,18 @@ jobs:
           else
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
+            while true; do
+              memory="$(free -m | awk 'NR == 2 { printf "memory used %s MiB, available %s MiB", $3, $7 }')"
+              swap="$(free -m | awk 'NR == 3 { printf "swap used %s MiB", $3 }')"
+              disk="$(df -h / | awk 'NR == 2 { printf "disk / used %s, free %s", $3, $4 }')"
+              echo "[$(date -u +%H:%M:%SZ)] $memory; $swap; $disk"
+              sleep 30
+            done &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" --prove-fixed-point \
             --jobs "$jobs" --timeout 3600 ${{ startsWith(github.ref, 'refs/tags/v') && '--stamp-signer' || '' }}
@@ -195,6 +218,17 @@ jobs:
           cat "$report"
           # The summary is stored when this step ends, so it outlives a runner that is lost later in the job.
           { echo "### Runner"; echo '```text'; cat "$report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Add swap on Linux
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          # The runner has 15 GiB of memory and 3 GiB of swap, while the shipped-tool builds and the seed census run
+          # together; a swap file on the root volume, which has the room, keeps that phase from running out.
+          sudo fallocate -l 16G /swap-release
+          sudo chmod 600 /swap-release
+          sudo mkswap /swap-release
+          sudo swapon /swap-release
+          free -h
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
@@ -230,6 +264,18 @@ jobs:
           else
             jobs="$(nproc)"
             ulimit -n 65536 2>/dev/null || ulimit -n "$(ulimit -Hn)"
+          fi
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            # Memory and disk every 30 s, so a runner lost in this step still leaves its curve in the log.
+            while true; do
+              memory="$(free -m | awk 'NR == 2 { printf "memory used %s MiB, available %s MiB", $3, $7 }')"
+              swap="$(free -m | awk 'NR == 3 { printf "swap used %s MiB", $3 }')"
+              disk="$(df -h / | awk 'NR == 2 { printf "disk / used %s, free %s", $3, $4 }')"
+              echo "[$(date -u +%H:%M:%SZ)] $memory; $swap; $disk"
+              sleep 30
+            done &
+            sampler=$!
+            trap 'kill "$sampler" 2>/dev/null || true' EXIT
           fi
           incan run scripts/release.incn -- "$GITHUB_SHA" "$RUNNER_TEMP/release" \
             --verify-installed "$RUNNER_TEMP/signed" --jobs "$jobs" --timeout 3600
