@@ -134,6 +134,74 @@ pub def test_an_edit_above_overloads_leaves_each_caller_calling_its_own() -> Res
     return owner_stop(binary(), home, store)
 
 
+pub def test_an_edit_to_a_caller_of_another_module_s_overloads_keeps_each_call_on_its_own() -> Result[None, str]:
+    """
+    Another module's enum declares two methods of one name that differ in their parameter, and the program calls each
+    beside a function of its own that no edit touches. A longer docstring of the program, then a call added to its
+    `main`, leave that module as it was: each call still reaches the overload it named, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/paces.incn"), pacing([by_number(), by_word()]))?
+    imports = ["paces import Pace"]
+    steady = "def steady() -> int:\n    \"\"\"Five, whatever else the program prints.\"\"\"\n    return 5\n"
+    values = ["Pace.Slow.grow(2)", "Pace.Fast.grow(\"abc\")", "steady()"]
+    write(app.joinpath("src/main.incn"), main_program("Two paces.", imports, steady, values))?
+    assert run(app, home, store)?.value == "3\n13\n5", "the first build"
+    write(app.joinpath("src/main.incn"), main_program("Two paces, each grown.", imports, steady, values))?
+    mut printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-docstring"))?
+    assert printed == "3\n13\n5", "a longer docstring of the program calling another module's overloads"
+    more = ["Pace.Slow.grow(2)", "Pace.Fast.grow(\"abc\")", "steady()", "Pace.Slow.grow(0)"]
+    write(app.joinpath("src/main.incn"), main_program("Two paces, each grown.", imports, steady, more))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-call"))?
+    assert printed == "3\n13\n5\n1", "a call added to the function calling another module's overloads"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_overloads_another_module_reorders_or_gains_keep_each_unchanged_call_on_its_own() -> Result[None, str]:
+    """
+    Another module's enum declares two methods of one name that differ in their parameter, and the program calls each.
+    That module swaps the two, then gains a third above them, while the program stays as it was: each call still
+    reaches the overload it named, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/paces.incn"), pacing([by_number(), by_word()]))?
+    values = ["Pace.Slow.grow(2)", "Pace.Fast.grow(\"abc\")"]
+    write(app.joinpath("src/main.incn"), main_program("Two paces.", ["paces import Pace"], "", values))?
+    assert run(app, home, store)?.value == "3\n13", "the first build"
+    write(app.joinpath("src/paces.incn"), pacing([by_word(), by_number()]))?
+    mut printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-swapped"))?
+    assert printed == "3\n13", "the two overloads swapped"
+    write(app.joinpath("src/paces.incn"), pacing([by_items(), by_word(), by_number()]))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean-third"))?
+    assert printed == "3\n13", "a third overload above the two"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_an_edit_above_two_instantiations_of_one_trait_keeps_each_binding_s_method() -> Result[None, str]:
+    """
+    A model implements one generic trait for two type arguments that show only in its methods' return types. A longer
+    docstring above both methods moves them while the function calling each through a typed binding stays as it was:
+    each binding still gets its own method, as a clean build's does.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/main.incn"), main_program("Decodes.", [], decoding("A raw value."), ["decoded()"]))?
+    assert run(app, home, store)?.value == "7 seven", "the first build"
+    longer = decoding("A raw value, read as a number or as a word.")
+    write(app.joinpath("src/main.incn"), main_program("Decodes.", [], longer, ["decoded()"]))?
+    printed = warm_like_clean(app, home, store, scratch.path().joinpath("clean"))?
+    assert printed == "7 seven", "a longer docstring above both methods"
+    return owner_stop(binary(), home, store)
+
+
 pub def test_a_default_method_added_to_a_trait_two_enums_adopt_runs_for_each() -> Result[None, str]:
     """
     Two enums of the program's own module adopt a trait, and a function of that module calls each one's method. The
@@ -452,6 +520,46 @@ def opening() -> str:
     """A function building a `Crate` with its defaults."""
     mut source = "def opened() -> str:\n    \"\"\"A crate built with its defaults.\"\"\"\n    held = Crate()\n"
     return source + "    return held.label + \" \" + str(held.size)\n"
+
+
+def pacing(methods: list[str]) -> str:
+    """A module whose enum `Pace` declares each of `methods`, in that order."""
+    source = "\"\"\"Paces.\"\"\"\n\n\npub enum Pace:\n    \"\"\"A pace.\"\"\"\n\n    Slow\n    Fast\n"
+    return source + "".join([f"\n{method}" for method in methods])
+
+
+def by_number() -> str:
+    """The overload of `grow` taking a number, which every other overload calls."""
+    mut source = "    pub def grow(self, by: int) -> int:\n        \"\"\"The pace grown by a number.\"\"\"\n"
+    source = source + "        match self:\n            Pace.Slow => return 1 + by\n"
+    return source + "            Pace.Fast => return 10 + by\n"
+
+
+def by_word() -> str:
+    """The overload of `grow` taking a word."""
+    mut source = "    pub def grow(self, by: str) -> int:\n"
+    return source + "        \"\"\"The pace grown by the length of a word.\"\"\"\n        return self.grow(len(by))\n"
+
+
+def by_items() -> str:
+    """The overload of `grow` taking a list of numbers."""
+    mut source = "    pub def grow(self, by: list[int]) -> int:\n"
+    return source + "        \"\"\"The pace grown by the count of numbers.\"\"\"\n        return self.grow(len(by))\n"
+
+
+def decoding(summary: str) -> str:
+    """
+    A trait `Decode[T]`, a model documented by `summary` implementing it for `int` and for `str`, and a function
+    calling each implementation through a typed binding.
+    """
+    mut source = "pub trait Decode[T]:\n    \"\"\"Anything that decodes to a T.\"\"\"\n\n"
+    source = source + "    def decode(self) -> T: ...\n\n\npub model Raw with (Decode[int], Decode[str]):\n"
+    source = source + "    \"\"\"" + summary + "\"\"\"\n\n"
+    source = source + "    pub n: int = 0\n\n    def decode(self) -> int:\n        \"\"\"The number.\"\"\"\n"
+    source = source + "        return 7\n\n    def decode(self) -> str:\n        \"\"\"The word.\"\"\"\n"
+    source = source + "        return \"seven\"\n\n\npub def decoded() -> str:\n"
+    source = source + "    \"\"\"One of each, chosen by a typed binding.\"\"\"\n    number: int = Raw().decode()\n"
+    return source + "    word: str = Raw().decode()\n    return str(number) + \" \" + word\n"
 
 
 def project(app: Path) -> Result[Path, str]:
