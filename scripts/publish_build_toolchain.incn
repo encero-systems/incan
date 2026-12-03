@@ -6,6 +6,7 @@ from rust::std::string import String as RustString
 from std.fs import Path
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin, pin_text
 from check_support import io_result, json_result, repository_root, required_text, write, write_stderr
 from release_support import TOOLCHAIN_VERSION, full_sha
 
@@ -47,7 +48,7 @@ def main() -> None:
 
 
 pub def publish(arguments: list[str]) -> Result[Path, str]:
-    """Validate every input before publishing either host, then atomically replace `build-toolchain.json`."""
+    """Validate every input before publishing either host, then atomically replace `build-toolchain.comic`."""
     commit = str(arguments[COMMIT_ARGUMENT])
     if not full_sha(commit):
         return Err("COMMIT must be the full source commit every bundle is built from")
@@ -69,14 +70,10 @@ pub def publish(arguments: list[str]) -> Result[Path, str]:
     temporary = io_result(TemporaryDirectory.try_new_with("publish-toolchain.", "", Some(root)))?
     mac_pin = publish_host(commit, mac, temporary.path())?
     linux_pin = publish_host(commit, linux, temporary.path())?
-    value = JsonValue.object(
-        {"version": JsonValue.string(TOOLCHAIN_VERSION), mac.target: JsonValue.string(mac_pin), linux.target: JsonValue.string(
-            linux_pin,
-        )},
-    )
-    pins = root.joinpath("build-toolchain.json")
-    staged = root.joinpath("build-toolchain.json.next")
-    write(staged, json_result(value.to_pretty_json())? + "\n")?
+    pin = BuildToolchainPin(version=str(TOOLCHAIN_VERSION), references={mac.target: mac_pin, linux.target: linux_pin})
+    pins = root.joinpath(PIN_FILE)
+    staged = root.joinpath(f"{PIN_FILE}.next")
+    write(staged, pin_text(pin)?)?
     if pins.is_file():
         io_result(pins.unlink())?
     _ = io_result(staged.move(pins))?
@@ -144,7 +141,7 @@ def push_arguments(reference: str, commit: str, target: str) -> list[str]:
     ]
 
 
-def valid_digest(value: str) -> bool:
+pub def valid_digest(value: str) -> bool:
     """Return whether an OCI digest is exactly `sha256:` plus 64 lowercase hexadecimal digits."""
     if not value.startswith("sha256:") or len(value) != 71:
         return false
