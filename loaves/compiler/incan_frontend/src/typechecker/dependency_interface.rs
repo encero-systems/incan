@@ -189,6 +189,8 @@ pub struct ModuleDependencyInterface {
     registry_consts: Arc<HashMap<CanonicalSymbolId, Result<incan_semantics_core::SemanticRegistryValue, String>>>,
     /// The digest of the provider's const declarations, keyed by each of its public consts.
     const_witnesses: Arc<HashMap<CanonicalSymbolId, [u8; 32]>>,
+    /// The key the provider's own check gave each of its methods, signature included.
+    member_keys: Arc<std::collections::BTreeMap<CanonicalSymbolId, String>>,
     /// Partial projections after facade re-export refresh.
     member_partial_projections: Arc<HashMap<String, PartialProjectionInfo>>,
     /// Direct provider declarations before facade projection.
@@ -563,6 +565,7 @@ impl TypeChecker {
             registry_definitions: self.dependency_registry_definitions.get(module_name).cloned(),
             registry_consts: Arc::new(selected_entries(&self.dependency_registry_consts, owned_identity)),
             const_witnesses: Arc::new(selected_entries(&self.dependency_const_witnesses, owned_identity)),
+            member_keys: Arc::new(self.provider_member_keys(collection.is_none(), owned_identity)),
             member_partial_projections: cached_entry(self.dependency_member_partial_projections.get(module_name)),
             direct_member_symbols,
             direct_member_type_aliases: cached_entry(self.dependency_direct_member_type_aliases.get(module_name)),
@@ -593,6 +596,24 @@ impl TypeChecker {
             symbol_rows: Arc::from(symbol_rows),
             snapshot: std::sync::OnceLock::new(),
         })
+    }
+
+    /// The keys a provider publishes for its own methods. A provider checked here publishes the keys its check gave
+    /// them; one only collected inside its import cycle has none of its own, so it carries the ones installed for it.
+    fn provider_member_keys(
+        &self,
+        checked: bool,
+        owned: impl Fn(&CanonicalSymbolId) -> bool,
+    ) -> std::collections::BTreeMap<CanonicalSymbolId, String> {
+        let mut keys: std::collections::BTreeMap<_, _> = selected_entries(&self.dependency_member_keys, &owned);
+        if checked {
+            keys.extend(
+                self.own_method_keys()
+                    .filter(|(member, _)| owned(member))
+                    .map(|(member, key)| (member.clone(), key)),
+            );
+        }
+        keys
     }
 
     /// Rebuild the provider's dependency caches when asked and return the module path its interface is sealed under:
@@ -704,6 +725,7 @@ impl TypeChecker {
         self.dependency_registry_definitions.clear();
         self.dependency_registry_consts.clear();
         self.dependency_const_witnesses.clear();
+        self.dependency_member_keys.clear();
         self.dependency_member_partial_projections.clear();
         self.dependency_direct_member_symbols.clear();
         self.dependency_direct_member_type_aliases.clear();
@@ -750,6 +772,12 @@ impl TypeChecker {
                 .const_witnesses
                 .iter()
                 .map(|(key, value)| (key.clone(), *value)),
+        );
+        self.dependency_member_keys.extend(
+            interface
+                .member_keys
+                .iter()
+                .map(|(member, key)| (member.clone(), key.clone())),
         );
         self.dependency_member_partial_projections
             .insert(name.clone(), Arc::clone(&interface.member_partial_projections));

@@ -483,6 +483,7 @@ model! { NamespaceMemberIdentities {
     fields: 0xbfe5d697162d,
     properties: 0x96adb9245286,
     methods: 0x3f3867313a9d,
+    method_keys: 0xaf0ff7a3e711,
 } }
 
 model! { NativeUnionExport {
