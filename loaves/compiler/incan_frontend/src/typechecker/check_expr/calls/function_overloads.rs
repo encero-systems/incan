@@ -196,11 +196,14 @@ impl TypeChecker {
                 };
                 let name = param.name.as_deref().unwrap_or("_");
                 let default = if param.has_default { " = ..." } else { "" };
-                format!("{prefix}{name}: {}{default}", param.ty)
+                format!("{prefix}{name}: {}{default}", self.diagnostic_type(&param.ty))
             })
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{func_name}{type_params}({params}) -> {}", info.return_type)
+        format!(
+            "{func_name}{type_params}({params}) -> {}",
+            self.diagnostic_type(&info.return_type)
+        )
     }
 
     /// Return whether one overload accepts the supplied generic and value-argument counts.

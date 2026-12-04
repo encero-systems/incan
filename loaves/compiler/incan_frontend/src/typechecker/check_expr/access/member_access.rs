@@ -48,7 +48,10 @@ impl TypeChecker {
         if accessible {
             return;
         }
-        let type_name = info.owner.clone().unwrap_or_else(|| receiver_ty.to_string());
+        let type_name = info.owner.as_deref().map_or_else(
+            || self.diagnostic_type(receiver_ty),
+            |owner| self.diagnostic_nominal_name(owner).to_owned(),
+        );
         self.errors.push(match info.scope {
             MethodScope::Module => errors::module_private_method(&type_name, method, span),
             MethodScope::Type | MethodScope::Public => errors::private_method(

@@ -75,7 +75,10 @@ impl TypeChecker {
             }
             if !self.registry_descriptor_type_is_valid(descriptor_type) {
                 self.errors.push(CompileError::type_error(
-                    format!("@describe descriptor type `{descriptor_type}` must be a model with @derive(Descriptor)"),
+                    format!(
+                        "@describe descriptor type `{}` must be a model with @derive(Descriptor)",
+                        self.diagnostic_type(descriptor_type)
+                    ),
                     descriptor.span,
                 ));
                 continue;
@@ -84,8 +87,8 @@ impl TypeChecker {
             let key_actual = self.check_expr_with_expected(key, Some(key_type));
             if !self.types_compatible(&key_actual, key_type) {
                 self.errors.push(errors::type_mismatch(
-                    &key_type.to_string(),
-                    &key_actual.to_string(),
+                    &self.diagnostic_type(key_type),
+                    &self.diagnostic_type(&key_actual),
                     key.span,
                 ));
                 continue;
@@ -93,8 +96,8 @@ impl TypeChecker {
             let descriptor_actual = self.check_expr_with_expected(descriptor, Some(descriptor_type));
             if !self.types_compatible(&descriptor_actual, descriptor_type) {
                 self.errors.push(errors::type_mismatch(
-                    &descriptor_type.to_string(),
-                    &descriptor_actual.to_string(),
+                    &self.diagnostic_type(descriptor_type),
+                    &self.diagnostic_type(&descriptor_actual),
                     descriptor.span,
                 ));
                 continue;

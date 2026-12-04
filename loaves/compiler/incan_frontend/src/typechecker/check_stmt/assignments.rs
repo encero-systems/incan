@@ -231,8 +231,8 @@ impl TypeChecker {
             let value_ty = self.check_expr_with_expected(&assign.value, Some(&static_ty));
             if !self.types_compatible(&value_ty, &static_ty) {
                 self.errors.push(errors::type_mismatch(
-                    &static_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&static_ty),
+                    &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));
             }
@@ -409,7 +409,7 @@ impl TypeChecker {
             let trait_typed_local = self.is_trait_typed_local_annotation(&ann_ty);
             if trait_typed_local {
                 self.errors.push(errors::trait_typed_local_annotation_unsupported(
-                    &ann_ty.to_string(),
+                    &self.diagnostic_type(&ann_ty),
                     ty_ann.span,
                 ));
             } else {
@@ -422,7 +422,7 @@ impl TypeChecker {
                 && self.types_compatible(&value_ty, &ann_ty)
             {
                 self.errors.push(errors::borrowed_value_needs_explicit_clone(
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&value_ty),
                     &format!("The mut binding '{}'", assign.name),
                     assign.value.span,
                 ));
@@ -446,8 +446,8 @@ impl TypeChecker {
             {
                 self.errors.push(errors::assignment_type_mismatch(
                     &assign.name,
-                    &ann_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&ann_ty),
+                    &self.diagnostic_type(&value_ty),
                     assign.value.span,
                 ));
             }
@@ -526,7 +526,7 @@ impl TypeChecker {
         {
             self.errors.push(errors::native_tuple_field_copy_not_retained(
                 &assign.name,
-                &value.to_string(),
+                &self.diagnostic_type(value),
                 assign.value.span,
             ));
         }
@@ -622,8 +622,8 @@ impl TypeChecker {
                 let static_ty = static_info.ty.clone();
                 if !self.types_compatible(&value_ty, &static_ty) {
                     self.errors.push(errors::type_mismatch(
-                        &static_ty.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(&static_ty),
+                        &self.diagnostic_type(&value_ty),
                         value_span,
                     ));
                 }
@@ -669,12 +669,17 @@ impl TypeChecker {
         match declared {
             ResolvedType::Ref(inner) if self.types_compatible(value, inner) => {
                 errors::borrowed_value_needs_explicit_clone(
-                    &declared.to_string(),
+                    &self.diagnostic_type(declared),
                     &format!("The mut binding '{name}'"),
                     span,
                 )
             }
-            _ => errors::assignment_type_mismatch(name, &declared.to_string(), &value.to_string(), span),
+            _ => errors::assignment_type_mismatch(
+                name,
+                &self.diagnostic_type(declared),
+                &self.diagnostic_type(value),
+                span,
+            ),
         }
     }
 

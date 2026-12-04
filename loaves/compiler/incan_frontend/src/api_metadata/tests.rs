@@ -22,7 +22,7 @@ fn metadata_for(source: &str) -> Result<CheckedApiMetadata, Vec<crate::diagnosti
     let tokens = lexer::lex(source)?;
     let program = parser::parse(&tokens)?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.check_program(&program)?;
+    checker.check_test_program(&program)?;
     Ok(collect_checked_api_metadata(
         &program,
         &checker,
@@ -34,7 +34,7 @@ fn metadata_for_src_lib(source: &str) -> Result<CheckedApiMetadata, Vec<crate::d
     let tokens = lexer::lex(source)?;
     let program = parser::parse_with_module_path(&tokens, Some("project/src/lib.incn"))?;
     let mut checker = typechecker::TypeChecker::new();
-    checker.check_program(&program)?;
+    checker.check_test_program(&program)?;
     Ok(collect_checked_api_metadata(
         &program,
         &checker,
@@ -60,7 +60,7 @@ pub pick = alias select
     checker.set_current_package_identity(Some("alias_repro".to_string()));
     checker.set_current_module_path(Some(vec!["entries".to_string()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let metadata = collect_checked_api_metadata(&program, &checker, vec!["entries".to_string()]);
@@ -104,7 +104,7 @@ pub class Buffer:
     checker.set_current_package_identity(Some("incan_stdlib_system".to_string()));
     checker.set_current_module_path(Some(vec!["io".to_string()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let metadata = collect_checked_api_metadata(&program, &checker, vec!["io".to_string()]);
     let method = metadata
@@ -592,7 +592,7 @@ pub class Writer:
     let program = parser::parse(&tokens).map_err(|errs| format!("{errs:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("ordinary method overloads should check: {errors:?}"))?;
     let class = program
         .declarations
@@ -693,7 +693,7 @@ class ConflictingWriter:
     let conflicting_program = parser::parse(&conflicting_tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut conflicting_checker = typechecker::TypeChecker::new();
     let conflicts = conflicting_checker
-        .check_program(&conflicting_program)
+        .check_test_program(&conflicting_program)
         .err()
         .ok_or_else(|| "overlapping method overloads should be refused".to_string())?;
     assert!(
@@ -914,7 +914,7 @@ pub model Customer:
     checker.set_current_package_identity(Some("records".to_string()));
     checker.set_current_module_path(Some(vec!["lib".to_string()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let manifest = crate::library_manifest::LibraryManifest::from_checked_exports("records", "0.1.0", &exports);
@@ -1103,7 +1103,7 @@ pub model Checked:
     checker.set_current_package_identity(Some("incan_stdlib_primitives".into()));
     checker.set_current_module_path(Some(vec!["reflection".into()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let checked = exports
@@ -1166,13 +1166,13 @@ fn standard_validation_fixture()
         checker.set_current_module_path(Some(path.clone()));
         if path.len() == 1 {
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
         } else {
             let dependency_tokens = lexer::lex(VALIDATED_MODEL).map_err(|errors| format!("{errors:?}"))?;
             let dependency = parser::parse(&dependency_tokens).map_err(|errors| format!("{errors:?}"))?;
             checker
-                .check_with_imports(&program, &[("reflection", &dependency)])
+                .check_test_program_with_imports(&program, &[("reflection", &dependency)])
                 .map_err(|errors| format!("{errors:?}"))?;
         }
         checked_exports.push((path.clone(), collect_checked_public_exports(&program, &checker)));
@@ -1237,7 +1237,7 @@ fn standard_validation_constructor_imports_and_raw_refusal() -> Result<(), Box<d
             let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let mut checker = TypeChecker::new();
             checker.set_loaves(loaves.clone());
-            let result = checker.check_program(&program);
+            let result = checker.check_test_program(&program);
             if accepted {
                 result.map_err(|errors| format!("{import}: {errors:?}"))?;
             } else {

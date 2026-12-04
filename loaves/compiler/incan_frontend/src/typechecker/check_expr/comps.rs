@@ -297,8 +297,8 @@ impl TypeChecker {
         self.exit_mut_param_closure();
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
             self.errors.push(errors::type_mismatch(
-                &expected_ret.to_string(),
-                &return_ty.to_string(),
+                &self.diagnostic_type(&expected_ret),
+                &self.diagnostic_type(&return_ty),
                 body.span,
             ));
         }

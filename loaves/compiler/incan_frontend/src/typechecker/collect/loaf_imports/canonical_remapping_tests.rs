@@ -61,14 +61,14 @@ fn check_graph(
     let consumer = parse(CONSUMER)?;
     let mut first = checker("provider", loaves, &cache_for());
     first
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("provider: {errors:?}"))?;
     let exports: Arc<[_]> = crate::module::exported_symbols(&provider).into();
     let interface = first.seal_current_module_dependency_interface("provider", &provider, exports, true);
     let mut second = checker("consumer", loaves, &cache_for());
     second.select_dependency_interfaces(vec![interface]);
     second
-        .check_with_imports(&consumer, &[("provider", &provider)])
+        .check_test_program_with_imports(&consumer, &[("provider", &provider)])
         .map_err(|errors| format!("consumer: {errors:?}"))?;
     Ok([body_ir(&provider, first), body_ir(&consumer, second)])
 }

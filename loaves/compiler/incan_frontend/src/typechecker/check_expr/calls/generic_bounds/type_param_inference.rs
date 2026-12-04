@@ -470,7 +470,7 @@ impl TypeChecker {
                                     type_param,
                                     &self.type_bound_display(bound, bindings),
                                     self.generic_bound_target(&bound.name),
-                                    &actual_ty.to_string(),
+                                    &self.diagnostic_type(actual_ty),
                                     actual_origin,
                                     call_span,
                                 )
@@ -490,7 +490,7 @@ impl TypeChecker {
                                 type_param,
                                 bound,
                                 self.generic_bound_target(bound),
-                                &actual_ty.to_string(),
+                                &self.diagnostic_type(actual_ty),
                                 actual_origin,
                                 call_span,
                             )

@@ -531,7 +531,7 @@ mod ownership_signature_tests {
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let api = collect_checked_api_metadata(&program, &checker, vec!["provider".into()]);
         let mut function = api

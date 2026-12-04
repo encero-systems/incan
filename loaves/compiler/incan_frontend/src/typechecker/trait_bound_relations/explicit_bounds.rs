@@ -15,16 +15,17 @@ impl TypeChecker {
         bound: &TypeBoundInfo,
         bindings: &HashMap<String, ResolvedType>,
     ) -> String {
+        let name = self.diagnostic_nominal_name(&bound.name);
         if bound.type_args.is_empty() {
-            return bound.name.clone();
+            return name.to_owned();
         }
         let args = bound
             .type_args
             .iter()
-            .map(|arg| substitute_resolved_type(arg, bindings).to_string())
+            .map(|arg| self.diagnostic_type(&substitute_resolved_type(arg, bindings)))
             .collect::<Vec<_>>()
             .join(", ");
-        format!("{}[{}]", bound.name, args)
+        format!("{name}[{args}]")
     }
 
     /// Classify what a `with` bound names, for the bound relation and the remedy a violation offers (#1373, #1033).

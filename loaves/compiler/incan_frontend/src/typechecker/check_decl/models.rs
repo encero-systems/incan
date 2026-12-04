@@ -253,8 +253,8 @@ impl TypeChecker {
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &field_ty, default.span)
                 {
                     self.errors.push(errors::type_mismatch(
-                        &field_ty.to_string(),
-                        &default_ty.to_string(),
+                        &self.diagnostic_type(&field_ty),
+                        &self.diagnostic_type(&default_ty),
                         default.span,
                     ));
                 }
@@ -276,7 +276,8 @@ impl TypeChecker {
         if self.type_contains_direct_recursive_model(field_ty, model_name, true, &mut visiting) {
             self.errors.push(CompileError::type_error(
                 format!(
-                    "Model '{model_name}' has a direct recursive field type '{field_ty}'. Use an indirection such as List[...] for recursive payloads."
+                    "Model '{model_name}' has a direct recursive field type '{}'. Use an indirection such as List[...] for recursive payloads.",
+                    self.diagnostic_type(field_ty)
                 ),
                 span,
             ));
@@ -500,8 +501,8 @@ impl TypeChecker {
                     let actual_ty = self.resolve_type_checked(&f.node.ty);
                     if !self.types_compatible(&actual_ty, field_ty) {
                         self.errors.push(errors::type_mismatch(
-                            &field_ty.to_string(),
-                            &actual_ty.to_string(),
+                            &self.diagnostic_type(&field_ty),
+                            &self.diagnostic_type(&actual_ty),
                             f.node.ty.span,
                         ));
                     }

@@ -57,7 +57,7 @@ fn optional_rust_record_field_retains_its_payload_layout() -> Result<(), Box<dyn
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let layouts: Vec<&String> = facts.rust.checked_layouts.keys().collect();
@@ -134,7 +134,7 @@ fn generic_wrapper_payload_keeps_no_layout() -> Result<(), Box<dyn std::error::E
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let layouts: Vec<&String> = facts.rust.checked_layouts.keys().collect();

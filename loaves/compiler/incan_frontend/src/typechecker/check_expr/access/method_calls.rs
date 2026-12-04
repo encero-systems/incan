@@ -31,8 +31,8 @@ impl TypeChecker {
         };
         let ResolvedType::Function(params, ret) = arg_ty else {
             self.errors.push(errors::type_mismatch(
-                &format!("({elem}) -> _"),
-                &arg_ty.to_string(),
+                &format!("({}) -> _", self.diagnostic_type(elem)),
+                &self.diagnostic_type(arg_ty),
                 span,
             ));
             return ResolvedType::Unknown;
@@ -46,8 +46,11 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         };
         if !self.types_compatible(elem, &param.ty) {
-            self.errors
-                .push(errors::type_mismatch(&param.ty.to_string(), &elem.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&param.ty),
+                &self.diagnostic_type(elem),
+                span,
+            ));
         }
         ret.as_ref().clone()
     }
@@ -74,8 +77,8 @@ impl TypeChecker {
         };
         let ResolvedType::Function(params, ret) = arg_ty else {
             self.errors.push(errors::type_mismatch(
-                &format!("({elem}) -> bool"),
-                &arg_ty.to_string(),
+                &format!("({}) -> bool", self.diagnostic_type(elem)),
+                &self.diagnostic_type(arg_ty),
                 span,
             ));
             return;
@@ -89,11 +92,15 @@ impl TypeChecker {
             return;
         };
         if !self.types_compatible(elem, &param.ty) {
-            self.errors
-                .push(errors::type_mismatch(&param.ty.to_string(), &elem.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(&param.ty),
+                &self.diagnostic_type(elem),
+                span,
+            ));
         }
         if !self.types_compatible(ret, &ResolvedType::Bool) {
-            self.errors.push(errors::type_mismatch("bool", &ret.to_string(), span));
+            self.errors
+                .push(errors::type_mismatch("bool", &self.diagnostic_type(ret), span));
         }
     }
 
@@ -111,7 +118,7 @@ impl TypeChecker {
             && !self.types_compatible(arg_ty, &ResolvedType::Int)
         {
             self.errors
-                .push(errors::type_mismatch("int", &arg_ty.to_string(), span));
+                .push(errors::type_mismatch("int", &self.diagnostic_type(arg_ty), span));
         }
     }
 
@@ -360,8 +367,13 @@ impl TypeChecker {
         }
         let arguments = if let Some(arguments) = explicit_arguments {
             if arguments.len() != enum_info.type_params.len() {
-                let written = arguments.iter().map(ToString::to_string).collect::<Vec<_>>();
-                let error = errors::explicit_type_arg_arity(enum_name, &enum_info.type_params, &written, span);
+                let written = arguments.iter().map(|ty| self.diagnostic_type(ty)).collect::<Vec<_>>();
+                let error = errors::explicit_type_arg_arity(
+                    self.diagnostic_nominal_name(enum_name),
+                    &enum_info.type_params,
+                    &written,
+                    span,
+                );
                 self.errors.push(error);
                 return None;
             }

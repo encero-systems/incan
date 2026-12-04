@@ -346,8 +346,8 @@ impl TypeChecker {
                 kind.keyword(),
                 name,
                 member.member,
-                &member.ty.to_string(),
-                &holder.to_string(),
+                &self.diagnostic_type(&member.ty),
+                &self.diagnostic_type(&holder),
                 &missing,
                 member.span,
             ));

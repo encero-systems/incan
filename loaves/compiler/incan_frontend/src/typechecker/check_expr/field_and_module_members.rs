@@ -83,7 +83,7 @@ impl TypeChecker {
             .as_ref()
             .is_none_or(|identity| identity.origin == self.symbols.declaration_origin());
         errors::private_field(
-            field.owner.as_deref().map_or(type_name, |owner| owner),
+            self.diagnostic_nominal_name(field.owner.as_deref().unwrap_or(type_name)),
             name,
             span,
             field.made_private.as_ref().and_then(|facts| facts.message.as_deref()),

@@ -170,7 +170,7 @@ impl TypeChecker {
 
             if provided.contains_key(&canonical_name) {
                 self.errors.push(errors::duplicate_field_in_call(
-                    type_name,
+                    self.diagnostic_nominal_name(type_name),
                     canonical_name.as_str(),
                     expr.span,
                 ));
@@ -200,8 +200,8 @@ impl TypeChecker {
             {
                 self.errors.push(errors::field_type_mismatch(
                     &field_name.node,
-                    &field_value_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&field_value_ty),
+                    &self.diagnostic_type(&value_ty),
                     expr.span,
                 ));
             }
@@ -235,7 +235,7 @@ impl TypeChecker {
     ) -> crate::diagnostics::CompileError {
         if is_class {
             errors::private_class_constructor_field(
-                field_info.owner.as_deref().map_or(display_name, |owner| owner),
+                self.diagnostic_nominal_name(field_info.owner.as_deref().unwrap_or(display_name)),
                 &field_name.node,
                 field_name.span,
             )

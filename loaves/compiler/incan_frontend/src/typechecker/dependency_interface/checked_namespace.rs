@@ -874,7 +874,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module_path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let mut retained = CheckedNamespaceInterface::from_checked("domain", &module_path, &program, &checker)?
             .ok_or("model namespace was not retained")?;
@@ -962,7 +962,7 @@ mod tests {
             .ok_or("the component did not seal its peer interface")?;
         checker.select_dependency_interfaces(vec![Arc::clone(peer_provider)]);
         checker
-            .check_with_imports(&domain, &imports)
+            .check_test_program_with_imports(&domain, &imports)
             .map_err(|errors| format!("{errors:?}"))?;
         let mut retained = CheckedNamespaceInterface::from_checked("domain", &domain_path, &domain, &checker)?
             .ok_or("the checked domain could not publish its namespace")?;
@@ -996,7 +996,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let selected = LoafIdentity {
             name: "compiled".into(),
@@ -1072,7 +1072,7 @@ mod tests {
         let path = vec!["parcels".to_owned()];
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(path.clone()));
-        checker.check_program(&program).map_err(|e| format!("{e:?}"))?;
+        checker.check_test_program(&program).map_err(|e| format!("{e:?}"))?;
         let expected = checker
             .type_info()
             .declarations
@@ -1111,7 +1111,9 @@ mod tests {
             let mut checker = TypeChecker::new();
             checker.set_current_module_path(Some(path.clone()));
             checker.import_module(&record, provider);
-            checker.check_program(&facade).map_err(|errors| format!("{errors:?}"))?;
+            checker
+                .check_test_program(&facade)
+                .map_err(|errors| format!("{errors:?}"))?;
             let retained = CheckedNamespaceInterface::from_checked(&name, &path, &facade, &checker)?
                 .ok_or("missing checked facade")?;
             let identity = retained

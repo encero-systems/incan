@@ -265,8 +265,8 @@ impl TypeChecker {
             && self.type_parameter_without_clone(inner)
         {
             self.errors.push(errors::borrowed_value_without_clone(
-                &value_ty.to_string(),
-                &inner.to_string(),
+                &self.diagnostic_type(&value_ty),
+                &self.diagnostic_type(&inner),
                 span,
             ));
             return true;
@@ -309,8 +309,8 @@ impl TypeChecker {
             return false;
         }
         self.errors.push(errors::borrowed_value_without_clone(
-            &value_ty.to_string(),
-            &inner.to_string(),
+            &self.diagnostic_type(&value_ty),
+            &self.diagnostic_type(&inner),
             span,
         ));
         true

@@ -236,7 +236,7 @@ mod tests {
         let mut checker = crate::typechecker::TypeChecker::new();
         checker.set_current_package_identity(Some("demo_project_library".into()));
         checker.set_current_module_path(Some(vec!["helpers".to_owned()]));
-        let Some(program) = program.filter(|program| checker.check_program(program).is_ok()) else {
+        let Some(program) = program.filter(|program| checker.check_test_program(program).is_ok()) else {
             return Vec::new();
         };
         crate::library_exports::collect_checked_public_exports(&program, &checker)

@@ -79,7 +79,7 @@ fn documented_contract() -> Result<LibraryContractMetadata, Box<dyn std::error::
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = crate::typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let module = collect_checked_api_metadata(&program, &checker, vec!["prices".to_owned()]);
     Ok(LibraryContractMetadata {
@@ -134,7 +134,7 @@ fn surfaced_library_for(name: &str, source: &str) -> Result<LibraryManifest, Box
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = crate::typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
     let mut manifest = LibraryManifest::from_checked_exports(name, "0.1.0", &exports);

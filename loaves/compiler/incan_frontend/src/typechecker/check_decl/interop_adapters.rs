@@ -248,8 +248,8 @@ impl TypeChecker {
                     self.errors.push(errors::interop_adapter_input_mismatch(
                         &nt.name,
                         adapter.name.as_str(),
-                        &expected_input.to_string(),
-                        &found_input.to_string(),
+                        &self.diagnostic_type(&expected_input),
+                        &self.diagnostic_type(&found_input),
                         edge.node.adapter.span,
                     ));
                 }
@@ -262,7 +262,7 @@ impl TypeChecker {
                     self.errors.push(errors::interop_via_adapter_must_be_infallible(
                         &nt.name,
                         adapter.name.as_str(),
-                        &adapter.return_type.to_string(),
+                        &self.diagnostic_type(&adapter.return_type),
                         edge.node.adapter.span,
                     ));
                 }
@@ -285,7 +285,7 @@ impl TypeChecker {
                     self.errors.push(errors::interop_try_adapter_requires_result_or_option(
                         &nt.name,
                         adapter.name.as_str(),
-                        &adapter.return_type.to_string(),
+                        &self.diagnostic_type(&adapter.return_type),
                         edge.node.adapter.span,
                     ));
                     ResolvedType::Unknown
@@ -297,8 +297,8 @@ impl TypeChecker {
             self.errors.push(errors::interop_adapter_output_mismatch(
                 &nt.name,
                 adapter.name.as_str(),
-                &expected_output.to_string(),
-                &adapted_return.to_string(),
+                &self.diagnostic_type(&expected_output),
+                &self.diagnostic_type(&adapted_return),
                 edge.node.adapter.span,
             ));
         }

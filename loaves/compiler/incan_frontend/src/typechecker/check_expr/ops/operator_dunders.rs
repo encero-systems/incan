@@ -84,8 +84,8 @@ impl TypeChecker {
         let ret = self.resolve_operator_dunder(base_ty, method, &args, &arg_types, span, Some(&expected_return_ty))?;
         if !self.types_compatible(&ret, &expected_return_ty) {
             self.errors.push(errors::type_mismatch(
-                &expected_return_ty.to_string(),
-                &ret.to_string(),
+                &self.diagnostic_type(&expected_return_ty),
+                &self.diagnostic_type(&ret),
                 span,
             ));
         }
@@ -332,8 +332,8 @@ impl TypeChecker {
             .then(|| binary_operator_dunder(dunder_op))
             .flatten();
         self.errors.push(errors::operator_not_provided(
-            &ty.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(&ty),
+            &self.diagnostic_type(&holder),
             &op.to_string(),
             derives::as_str(providing_derive),
             dunder,

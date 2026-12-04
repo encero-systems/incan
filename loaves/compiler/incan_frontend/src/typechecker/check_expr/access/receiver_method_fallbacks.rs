@@ -367,8 +367,11 @@ impl TypeChecker {
                     .inherit_same_trait_method_module(call.base.span, call.span);
                 return Some(result);
             }
-            self.errors
-                .push(errors::missing_method(&base_ty.to_string(), call.method, call.span));
+            self.errors.push(errors::missing_method(
+                &self.diagnostic_type(base_ty),
+                call.method,
+                call.span,
+            ));
             return Some(ResolvedType::Unknown);
         }
         self.resolve_unbound_trait_receiver_method(
@@ -495,7 +498,10 @@ impl TypeChecker {
         let method_info = self.trait_method_info_resolved_for_adoption(&adoption, method, span)?;
         if !self.is_clone_type(receiver_ty) {
             self.errors.push(CompileError::type_error(
-                format!("Union type '{receiver_ty}' cannot use '{method}(...)' because not all variants are cloneable"),
+                format!(
+                    "Union type '{}' cannot use '{method}(...)' because not all variants are cloneable",
+                    self.diagnostic_type(receiver_ty)
+                ),
                 span,
             ));
             return Some(ResolvedType::Unknown);

@@ -535,7 +535,7 @@ impl TypeChecker {
         ) {
             self.errors.push(errors::type_mismatch(
                 "value with a length",
-                &arg_ty.to_string(),
+                &self.diagnostic_type(&arg_ty),
                 arg_expr.span,
             ));
         }
@@ -552,8 +552,11 @@ impl TypeChecker {
         let inner = Self::builtin_ordering_list_element(&arg_ty);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors
-                .push(errors::builtin_expects_list(name, &arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_expects_list(
+                name,
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
             return ResolvedType::Unknown;
         }
 
@@ -567,7 +570,7 @@ impl TypeChecker {
             other => {
                 self.errors.push(errors::builtin_list_element_type_not_supported(
                     name,
-                    &other.to_string(),
+                    &self.diagnostic_type(&other),
                     call_span,
                 ));
                 ResolvedType::Unknown
@@ -629,8 +632,10 @@ impl TypeChecker {
         );
 
         if !ok {
-            self.errors
-                .push(errors::builtin_bool_type_not_supported(&arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_bool_type_not_supported(
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
         }
         ResolvedType::Bool
     }
@@ -687,7 +692,7 @@ impl TypeChecker {
             } else {
                 self.errors.push(errors::builtin_zip_argument_not_supported(
                     index + 1,
-                    &arg_type.to_string(),
+                    &self.diagnostic_type(arg_type),
                     Self::call_arg_expr(&args[index]).span,
                 ));
                 item_types.push(ResolvedType::Unknown);
@@ -708,8 +713,11 @@ impl TypeChecker {
         let inner = Self::builtin_ordering_list_element(&arg_ty);
 
         if matches!(inner, ResolvedType::Unknown) {
-            self.errors
-                .push(errors::builtin_expects_list(name, &arg_ty.to_string(), call_span));
+            self.errors.push(errors::builtin_expects_list(
+                name,
+                &self.diagnostic_type(&arg_ty),
+                call_span,
+            ));
             return ResolvedType::Unknown;
         }
 
@@ -728,7 +736,7 @@ impl TypeChecker {
         if self.generic_placeholder_name(&inner).is_some() {
             self.errors.push(errors::builtin_list_element_type_not_supported(
                 name,
-                &inner.to_string(),
+                &self.diagnostic_type(&inner),
                 call_span,
             ));
             return ResolvedType::Unknown;
@@ -739,8 +747,8 @@ impl TypeChecker {
         };
         let holder_is_declared = self.is_user_operator_receiver(&holder);
         self.errors.push(errors::sorted_element_not_ordered(
-            &inner.to_string(),
-            &holder.to_string(),
+            &self.diagnostic_type(&inner),
+            &self.diagnostic_type(&holder),
             holder_is_declared,
             call_span,
         ));
@@ -763,8 +771,8 @@ impl TypeChecker {
         }
         if let Some(holder) = self.value_type_without_serialize_form(&arg_ty) {
             self.errors.push(errors::json_stringify_value_lacks_serialize(
-                &arg_ty.to_string(),
-                &holder,
+                &self.diagnostic_type(&arg_ty),
+                self.diagnostic_nominal_name(&holder),
                 arg_expr.span,
             ));
         }
@@ -871,7 +879,7 @@ impl TypeChecker {
                 other => {
                     self.errors.push(errors::type_mismatch(
                         &format!("{}[K, V]", collections::as_str(cid)),
-                        &other.to_string(),
+                        &self.diagnostic_type(other),
                         arg_expr.span,
                     ));
                     return ResolvedType::Unknown;
@@ -907,8 +915,11 @@ impl TypeChecker {
                 _ => self.list_constructor_item_type(&arg_ty),
             };
             let Some(elem_ty) = item_ty else {
-                self.errors
-                    .push(errors::builtin_expects_iterable(name, &arg_ty.to_string(), call_span));
+                self.errors.push(errors::builtin_expects_iterable(
+                    name,
+                    &self.diagnostic_type(&arg_ty),
+                    call_span,
+                ));
                 return ResolvedType::Unknown;
             };
             elem_ty
@@ -983,7 +994,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let start = source
             .rfind(constructor)

@@ -409,8 +409,9 @@ impl TypeChecker {
             self.errors.push(errors::invalid_newtype_validation_hook(
                 &nt.name,
                 &format!(
-                    "parameter type must be the newtype underlying type '{underlying}', found '{}'",
-                    param.ty
+                    "parameter type must be the newtype underlying type '{}', found '{}'",
+                    self.diagnostic_type(underlying),
+                    self.diagnostic_type(&param.ty)
                 ),
                 method_span,
             ));
@@ -434,7 +435,8 @@ impl TypeChecker {
                 &nt.name,
                 &format!(
                     "return type must be Result[{}, ValidationError], found '{}'",
-                    nt.name, method_info.return_type
+                    nt.name,
+                    self.diagnostic_type(&method_info.return_type)
                 ),
                 method_span,
             ));

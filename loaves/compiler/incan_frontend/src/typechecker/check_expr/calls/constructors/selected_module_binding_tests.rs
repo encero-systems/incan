@@ -19,7 +19,7 @@ fn qualified_generic_constructor_retains_selected_owner_and_field_slots() -> Res
     let mut provider_checker = TypeChecker::new();
     provider_checker.set_current_module_path(Some(vec!["shapes".to_owned()]));
     provider_checker
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
     let declaration = provider_checker
         .lookup_type_info("Holder")
