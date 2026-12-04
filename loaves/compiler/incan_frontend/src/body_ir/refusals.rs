@@ -1,5 +1,10 @@
 //! Labels and shape checks behind every explicit lowering refusal.
 
+use std::collections::BTreeMap;
+
+use crate::symbols::diagnostic_nominal_name;
+use incan_semantics_core::write_rust_type_with_nominal_names;
+
 use super::{
     CanonicalSymbolId, CollectionTypeId, IncanType, ProviderOperationRecord, SemanticSourceTargetKind,
     SurfaceFeatureKey, ast, bir, rust_tuple_arity,
@@ -176,30 +181,37 @@ pub(super) fn surface_expr_label(payload: &ast::SurfaceExprPayload) -> String {
 /// [`rust_tuple_arity`] rule the typechecker uses rather than waved through — must be a tuple of exactly matching
 /// arity before lowering may emit a `.0`/`.1` field projection. Without this, a non-tuple value produced
 /// `__incan_tuple_unpack_*.0` against a fieldless value and surfaced as a raw `rustc` E0610 (#1132).
-pub(super) fn unsupported_tuple_destructure(value_ty: &IncanType, arity: usize) -> Option<String> {
+pub(super) fn unsupported_tuple_destructure(
+    value_ty: &IncanType,
+    arity: usize,
+    identities: &BTreeMap<String, CanonicalSymbolId>,
+) -> Option<String> {
     if matches!(value_ty, IncanType::Unknown | IncanType::Never) {
         return None;
     }
+    let names = |name| diagnostic_nominal_name(name, identities);
     // Interop values go through the same accepted-shape rule the typechecker uses, not an exemption: a readable
     // tuple spelling lowers, and anything opaque refuses. Waving every `RustInteropPath` through would have let a
     // genuine non-tuple Rust value reach a `.0`/`.1` projection, which is the leakage #1132 closes.
     if let IncanType::RustInteropPath(path) = value_ty {
+        let display = std::fmt::from_fn(|f| write_rust_type_with_nominal_names(f, path, &names));
         return match rust_tuple_arity(path) {
             Some(rust_arity) if rust_arity == arity => None,
             Some(rust_arity) => Some(format!(
-                "tuple destructure binds {arity} names but Rust value type `{path}` has {rust_arity} elements"
+                "tuple destructure binds {arity} names but Rust value type `{display}` has {rust_arity} elements"
             )),
             None => Some(format!(
-                "tuple destructure of Rust value type `{path}` whose tuple shape cannot be verified"
+                "tuple destructure of Rust value type `{display}` whose tuple shape cannot be verified"
             )),
         };
     }
+    let display = value_ty.display_with_nominal_names(&names);
     let Some(element_types) = tuple_type_elements(value_ty) else {
-        return Some(format!("tuple destructure of non-tuple value type `{value_ty}`"));
+        return Some(format!("tuple destructure of non-tuple value type `{display}`"));
     };
     if element_types.len() != arity {
         return Some(format!(
-            "tuple destructure binds {arity} names but value type `{value_ty}` has {} elements",
+            "tuple destructure binds {arity} names but value type `{display}` has {} elements",
             element_types.len()
         ));
     }
@@ -284,21 +296,27 @@ pub(super) fn match_pattern_is_supported(pattern: &ast::Pattern) -> bool {
 /// underdetermined rather than merely unknown, and can be instantiated as `int`; Incan has no tuple-shaped bound
 /// that could promise otherwise. This does not affect the common `list[Tuple[K, V]]` shape, whose item type is a
 /// tuple whose *elements* are type variables.
-pub(super) fn unsupported_for_pattern(pattern: &ast::Pattern, item_ty: &IncanType) -> Option<String> {
+pub(super) fn unsupported_for_pattern(
+    pattern: &ast::Pattern,
+    item_ty: &IncanType,
+    identities: &BTreeMap<String, CanonicalSymbolId>,
+) -> Option<String> {
     match pattern {
         ast::Pattern::Binding(_) | ast::Pattern::MutBinding(_) | ast::Pattern::Wildcard => None,
         ast::Pattern::Tuple(items) => {
             if matches!(item_ty, IncanType::Unknown | IncanType::Never) {
                 return items
                     .iter()
-                    .find_map(|item| unsupported_for_pattern(&item.node, &IncanType::Unknown));
+                    .find_map(|item| unsupported_for_pattern(&item.node, &IncanType::Unknown, identities));
             }
+            let names = |name| diagnostic_nominal_name(name, identities);
+            let display = item_ty.display_with_nominal_names(&names);
             let Some(element_types) = tuple_type_elements(item_ty) else {
-                return Some(format!("for-loop tuple pattern over non-tuple item type `{item_ty}`"));
+                return Some(format!("for-loop tuple pattern over non-tuple item type `{display}`"));
             };
             if element_types.len() != items.len() {
                 return Some(format!(
-                    "for-loop tuple pattern binds {} names but item type `{item_ty}` has {} elements",
+                    "for-loop tuple pattern binds {} names but item type `{display}` has {} elements",
                     items.len(),
                     element_types.len()
                 ));
@@ -306,7 +324,7 @@ pub(super) fn unsupported_for_pattern(pattern: &ast::Pattern, item_ty: &IncanTyp
             items
                 .iter()
                 .zip(element_types)
-                .find_map(|(item, element_ty)| unsupported_for_pattern(&item.node, element_ty))
+                .find_map(|(item, element_ty)| unsupported_for_pattern(&item.node, element_ty, identities))
         }
         ast::Pattern::Literal(_) => Some("for-loop pattern shape: literal".to_string()),
         ast::Pattern::Constructor(..) => Some("for-loop pattern shape: constructor".to_string()),

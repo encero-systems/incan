@@ -351,14 +351,42 @@ impl IncanType {
 }
 
 impl fmt::Display for IncanType {
-    /// Render structural native facts alongside source types, preserving exact array lengths in diagnostics.
+    /// Render the retained names and structural native facts, preserving exact array lengths.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_names(f, None)
+    }
+}
+
+impl IncanType {
+    /// Borrow the type for presentation with the caller's spelling of retained nominal names.
+    pub fn display_with_nominal_names<'a>(&'a self, names: &'a impl Fn(&'a str) -> &'a str) -> impl fmt::Display + 'a {
+        fmt::from_fn(move |f| self.fmt_with_names(f, Some(names)))
+    }
+
+    /// Apply the chosen nominal spelling through nested types without cloning the checked shape.
+    fn fmt_with_names<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        names: Option<&dyn Fn(&'a str) -> &'a str>,
+    ) -> fmt::Result {
+        let nested = |ty: &'a Self| fmt::from_fn(move |f| ty.fmt_with_names(f, names));
+        let nominal = |name| names.map_or(name, |spell| spell(name));
         match self {
             Self::Never => write!(f, "!"),
             Self::Primitive(primitive) => write!(f, "{primitive}"),
-            Self::Named(name) | Self::TypeVar(name) => write!(f, "{name}"),
+            Self::Named(name) => f.write_str(nominal(name)),
+            Self::TypeVar(name) => f.write_str(name),
             Self::Trait(identity) => write!(f, "{}", identity.declaration_name),
-            Self::Generic { base, args } => write_joined_type_args(f, base, args),
+            Self::Generic { base, args } => {
+                write!(f, "{}[", nominal(base))?;
+                for (i, arg) in args.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}", nested(arg))?;
+                }
+                write!(f, "]")
+            }
             Self::Decimal { precision, scale } => write!(f, "decimal[{precision}, {scale}]"),
             Self::Function { params, return_type } => {
                 write!(f, "(")?;
@@ -366,26 +394,32 @@ impl fmt::Display for IncanType {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{param}")?;
+                    param.fmt_with_names(f, names)?;
                 }
-                write!(f, ") -> {return_type}")
+                write!(f, ") -> {}", nested(return_type))
             }
-            Self::TypeToken(inner) => write!(f, "Type[{inner}]"),
-            Self::NativeArray { element, length } => write!(f, "[{element}; {length}]"),
+            Self::TypeToken(inner) => write!(f, "Type[{}]", nested(inner)),
+            Self::NativeArray { element, length } => write!(f, "[{}; {length}]", nested(element)),
             Self::Tuple(items) => {
                 write!(f, "(")?;
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{item}")?;
+                    write!(f, "{}", nested(item))?;
                 }
                 write!(f, ")")
             }
             Self::SelfType => write!(f, "Self"),
-            Self::Ref(inner) => write!(f, "&{inner}"),
-            Self::RefMut(inner) => write!(f, "&mut {inner}"),
-            Self::RustInteropPath(path) => write!(f, "rust::{path}"),
+            Self::Ref(inner) => write!(f, "&{}", nested(inner)),
+            Self::RefMut(inner) => write!(f, "&mut {}", nested(inner)),
+            Self::RustInteropPath(path) => {
+                f.write_str("rust::")?;
+                match names {
+                    Some(spell) => write_rust_type_with_nominal_names(f, path, spell),
+                    None => f.write_str(path),
+                }
+            }
             Self::NativeTraitObject { path, send, sync } => write!(
                 f,
                 "dyn {path}{}{}",
@@ -395,8 +429,9 @@ impl fmt::Display for IncanType {
             Self::NativeBuiltin(builtin) => write!(f, "runtime::{}", builtin.binding_name()),
             Self::NativePointer { mutable, pointee } => write!(
                 f,
-                "native {} pointer[{pointee}]",
-                if *mutable { "mutable" } else { "const" }
+                "native {} pointer[{}]",
+                if *mutable { "mutable" } else { "const" },
+                nested(pointee)
             ),
             Self::NativeCChar => write!(f, "c.c_char"),
             Self::Unsupported(description) => write!(f, "unsupported[{description}]"),
@@ -406,16 +441,33 @@ impl fmt::Display for IncanType {
     }
 }
 
-/// Write `base[arg, ...]` type displays without allocating an intermediate string.
-fn write_joined_type_args(f: &mut fmt::Formatter<'_>, base: &str, args: &[IncanType]) -> fmt::Result {
-    write!(f, "{base}[")?;
-    for (i, arg) in args.iter().enumerate() {
-        if i > 0 {
-            write!(f, ", ")?;
-        }
-        write!(f, "{arg}")?;
+/// Display an opaque Rust type with the caller's spelling for whole Incan carrier identifiers.
+/// Ordinary Rust identifiers and punctuation stay as written, even when a lexical Incan alias uses the same name.
+pub fn write_rust_type_with_nominal_names<'a>(
+    f: &mut fmt::Formatter<'_>,
+    path: &'a str,
+    names: &(impl Fn(&'a str) -> &'a str + ?Sized),
+) -> fmt::Result {
+    let prefix = crate::body_ir::NOMINAL_CARRIER_KEY_PREFIX;
+    if !path.contains(prefix) {
+        return f.write_str(path);
     }
-    write!(f, "]")
+    let spell = |name: &'a str| if name.starts_with(prefix) { names(name) } else { name };
+    let mut start = 0;
+    for (index, ch) in path.char_indices() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || !ch.is_ascii() {
+            continue;
+        }
+        if start != index {
+            f.write_str(spell(&path[start..index]))?;
+        }
+        write!(f, "{ch}")?;
+        start = index + ch.len_utf8();
+    }
+    if start != path.len() {
+        f.write_str(spell(&path[start..]))?;
+    }
+    Ok(())
 }
 
 /// Primitive and primitive-like Incan types with compiler-owned semantics.
@@ -521,7 +573,19 @@ pub struct IncanCallableParam {
 }
 
 impl fmt::Display for IncanCallableParam {
+    /// Render the retained type name together with the parameter's source shape.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.fmt_with_names(f, None)
+    }
+}
+
+impl IncanCallableParam {
+    /// Preserve the source parameter shape while spelling nested types like the enclosing callable.
+    fn fmt_with_names<'a>(
+        &'a self,
+        f: &mut fmt::Formatter<'_>,
+        names: Option<&dyn Fn(&'a str) -> &'a str>,
+    ) -> fmt::Result {
         if self.is_mut {
             write!(f, "mut ")?;
         }
@@ -530,9 +594,10 @@ impl fmt::Display for IncanCallableParam {
             IncanCallableParamKind::RestPositional => write!(f, "*")?,
             IncanCallableParamKind::RestKeyword => write!(f, "**")?,
         }
+        let ty = fmt::from_fn(|f| self.ty.fmt_with_names(f, names));
         match self.input_access.source_form() {
-            Some(mode) => write!(f, "{mode}[{}]", self.ty),
-            None => write!(f, "{}", self.ty),
+            Some(mode) => write!(f, "{mode}[{ty}]"),
+            None => write!(f, "{ty}"),
         }
     }
 }

@@ -89,9 +89,9 @@ impl TypeChecker {
             return left_ty.clone();
         }
         self.errors.push(errors::mixed_width_integer_arithmetic(
-            &left_ty.to_string(),
+            &self.diagnostic_type(&left_ty),
             &op.to_string(),
-            &right_ty.to_string(),
+            &self.diagnostic_type(&right_ty),
             span,
         ));
         ResolvedType::Unknown
@@ -133,7 +133,11 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         let (Some(lhs), Some(rhs)) = (numeric_ty_from_resolved(left_ty), numeric_ty_from_resolved(right_ty)) else {
-            let found = format!("{left_ty} {op} {right_ty}");
+            let found = format!(
+                "{} {op} {}",
+                self.diagnostic_type(left_ty),
+                self.diagnostic_type(right_ty)
+            );
             self.errors.push(errors::type_mismatch("numeric", &found, span));
             return ResolvedType::Unknown;
         };
@@ -354,13 +358,18 @@ impl TypeChecker {
                     }
                     if self.is_user_operator_receiver(&left_ty) {
                         self.errors
-                            .push(errors::missing_method(&left_ty.to_string(), method, span));
+                            .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
                         return ResolvedType::Unknown;
                     }
                 }
                 self.errors.push(errors::type_mismatch(
                     "numeric",
-                    &format!("{} {} {}", left_ty, op, right_ty),
+                    &format!(
+                        "{} {} {}",
+                        self.diagnostic_type(&left_ty),
+                        op,
+                        self.diagnostic_type(&right_ty)
+                    ),
                     span,
                 ));
                 ResolvedType::Unknown
@@ -402,7 +411,12 @@ impl TypeChecker {
         }
         self.errors.push(errors::type_mismatch(
             "str",
-            &format!("{} {} {}", left_ty, op, right_ty),
+            &format!(
+                "{} {} {}",
+                self.diagnostic_type(left_ty),
+                op,
+                self.diagnostic_type(right_ty)
+            ),
             span,
         ));
         Some(ResolvedType::Unknown)
@@ -428,7 +442,7 @@ impl TypeChecker {
             && !self.is_clone_type(element)
         {
             self.errors
-                .push(errors::list_concat_requires_clone(&element.to_string(), span));
+                .push(errors::list_concat_requires_clone(&self.diagnostic_type(element), span));
             return Some(ResolvedType::Unknown);
         }
         Some(left_ty.clone())
@@ -529,11 +543,16 @@ impl TypeChecker {
         }
         if self.is_user_operator_receiver(&left_ty) {
             self.errors
-                .push(errors::missing_method(&left_ty.to_string(), method, span));
+                .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
         } else {
             self.errors.push(errors::type_mismatch(
                 &format!("operator receiver with {}", method),
-                &format!("{} {} {}", left_ty, op, right_ty),
+                &format!(
+                    "{} {} {}",
+                    self.diagnostic_type(&left_ty),
+                    op,
+                    self.diagnostic_type(&right_ty)
+                ),
                 span,
             ));
         }
@@ -575,9 +594,9 @@ impl TypeChecker {
                 && incan_lang::numeric_values::common_lossless_integer_type(left_id, right_id).is_none()
             {
                 self.errors.push(errors::incomparable_integer_types(
-                    &left_ty.to_string(),
+                    &self.diagnostic_type(&left_ty),
                     &op.to_string(),
-                    &right_ty.to_string(),
+                    &self.diagnostic_type(&right_ty),
                     span,
                 ));
             }
@@ -614,7 +633,8 @@ impl TypeChecker {
                 self.type_info
                     .record_resolved_operator_call(span, method, ResolvedOperatorKind::Binary);
                 if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                    self.errors.push(errors::type_mismatch("bool", &ret.to_string(), span));
+                    self.errors
+                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
                 }
                 ResolvedType::Bool
             } else if !self.is_generic_placeholder_type(&left_ty)
@@ -622,7 +642,7 @@ impl TypeChecker {
                     || self.type_has_any_operator_method(&left_ty, comparison_dunders(), span))
             {
                 self.errors
-                    .push(errors::missing_method(&left_ty.to_string(), method, span));
+                    .push(errors::missing_method(&self.diagnostic_type(&left_ty), method, span));
                 ResolvedType::Unknown
             } else if self.refuse_comparison_without_derive(&left_ty, op, span) {
                 ResolvedType::Unknown
@@ -630,8 +650,8 @@ impl TypeChecker {
                 ResolvedType::Bool
             } else {
                 self.errors.push(errors::type_mismatch(
-                    &format!("comparable to {}", left_ty),
-                    &right_ty.to_string(),
+                    &format!("comparable to {}", self.diagnostic_type(&left_ty)),
+                    &self.diagnostic_type(&right_ty),
                     span,
                 ));
                 ResolvedType::Bool
@@ -645,8 +665,8 @@ impl TypeChecker {
         } else {
             // Different non-numeric types
             self.errors.push(errors::type_mismatch(
-                &format!("comparable to {}", left_ty),
-                &right_ty.to_string(),
+                &format!("comparable to {}", self.diagnostic_type(&left_ty)),
+                &self.diagnostic_type(&right_ty),
                 span,
             ));
             ResolvedType::Bool
@@ -684,8 +704,8 @@ impl TypeChecker {
                 self.record_read_destination_if_compatible(left.span, &left_ty, member_ty);
             } else if !text_probe_for_text_member && !matches!(left_ty, ResolvedType::Unknown) {
                 self.errors.push(errors::type_mismatch(
-                    &member_ty.to_string(),
-                    &left_ty.to_string(),
+                    &self.diagnostic_type(member_ty),
+                    &self.diagnostic_type(&left_ty),
                     span,
                 ));
             }
@@ -713,8 +733,11 @@ impl TypeChecker {
                         }
                         return ResolvedType::Bool;
                     }
-                    self.errors
-                        .push(errors::type_mismatch(&elem_ty.to_string(), &left_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(elem_ty),
+                        &self.diagnostic_type(&left_ty),
+                        span,
+                    ));
                     return ResolvedType::Bool;
                 }
                 Some(CollectionTypeId::Dict) if args.len() >= 2 => {
@@ -723,8 +746,11 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(left.span, &left_ty, key_ty);
                         return ResolvedType::Bool;
                     }
-                    self.errors
-                        .push(errors::type_mismatch(&key_ty.to_string(), &left_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(key_ty),
+                        &self.diagnostic_type(&left_ty),
+                        span,
+                    ));
                     return ResolvedType::Bool;
                 }
                 _ => {}
@@ -739,7 +765,12 @@ impl TypeChecker {
         // Fallback: keep previous permissive behavior but note mismatch.
         self.errors.push(errors::type_mismatch(
             "supported membership (str, list, set, dict)",
-            &format!("{} {} {}", left_ty, op, right_ty),
+            &format!(
+                "{} {} {}",
+                self.diagnostic_type(&left_ty),
+                op,
+                self.diagnostic_type(&right_ty)
+            ),
             span,
         ));
         ResolvedType::Bool
@@ -779,7 +810,7 @@ mod optional_text_tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         Ok(())
     }
@@ -799,7 +830,7 @@ mod optional_text_tests {
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let mut checker = crate::typechecker::TypeChecker::new();
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
         }
         Ok(())
@@ -818,7 +849,7 @@ mod optional_text_tests {
             let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
             let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
             let mut checker = crate::typechecker::TypeChecker::new();
-            assert!(checker.check_program(&program).is_err());
+            assert!(checker.check_test_program(&program).is_err());
         }
         Ok(())
     }

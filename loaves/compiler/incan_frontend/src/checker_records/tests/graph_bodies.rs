@@ -37,7 +37,9 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
     let parsed = program(source)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(checker.check_work().method_bodies, 2);
     let lowered = lower_graph_test_module(&parsed, &checker);
     let outputs = super::checked_graph_record_outputs(&parsed, &checker, &["main".into()])?;
@@ -91,11 +93,14 @@ fn ordinary_nominal_methods_publish_their_own_checked_records() -> Result<(), Bo
         let mut warm = TypeChecker::new();
         warm.set_current_module_path(Some(vec!["main".into()]));
         warm.set_graph_body_records(super::GraphBodyRecords::new(selected.clone())?);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(warm.check_work().method_bodies, expected_checks);
         let mut fresh = TypeChecker::new();
         fresh.set_current_module_path(Some(vec!["main".into()]));
-        fresh.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        fresh
+            .check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         let restored_frames = current
             .declarations
             .iter()
@@ -122,7 +127,9 @@ fn per_owner_call_reads_survive_without_a_namespace_and_refuse_another_reader() 
     let parsed = program("def callee() -> int:\n    return 1\n\ndef caller() -> int:\n    return callee()\n")?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(module.clone()));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let mut lowered = lower_graph_test_module(&parsed, &checker);
     let access = crate::body_ir::SettledCallInputs::from_modules(std::slice::from_ref(&lowered))?;
     let reads = access.reads(&mut lowered);
@@ -232,7 +239,8 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
     let module = vec!["main".to_owned()];
     let mut cold = TypeChecker::new();
     cold.set_current_module_path(Some(module.clone()));
-    cold.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    cold.check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     let checked = checked_owner_record_outputs(&source, &cold, &module)?;
     let mut warm = TypeChecker::new();
     warm.set_current_module_path(Some(module));
@@ -250,7 +258,8 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
         .ok_or("no lexical scope tree")?;
     assert!(allocation[3].parse::<usize>()? >= 3);
     warm.set_graph_body_records(super::GraphBodyRecords::new(vec![selected.clone()])?);
-    warm.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    warm.check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(warm.check_work().function_bodies, 1);
     assert_eq!(warm.symbols.next_scope_index(), cold.symbols.next_scope_index());
     assert_eq!(
@@ -271,7 +280,9 @@ fn restored_nested_scopes_match_fresh_bindings_in_later_owners() -> Result<(), B
     let mut refused = TypeChecker::new();
     refused.set_current_module_path(Some(vec!["main".into()]));
     refused.set_graph_body_records(super::GraphBodyRecords::new(vec![bad])?);
-    refused.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    refused
+        .check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(refused.check_work().function_bodies, 2);
     assert_eq!(refused.symbols.next_scope_index(), cold.symbols.next_scope_index());
     Ok(())
@@ -287,7 +298,9 @@ fn selected_graph_body_requires_current_physical_inputs() -> Result<(), Box<dyn 
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(super::GraphBodyRecords::new(records).map_err(|error| error.to_string())?);
-        checker.check_program(parsed).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(parsed)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok(checker)
     };
     let cold = check(&original, Vec::new())?;
@@ -354,7 +367,9 @@ fn selected_scalar_frames_rebind_comments_and_documentation() -> Result<(), Box<
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(super::GraphBodyRecords::new(records).map_err(|error| error.to_string())?);
-        checker.check_program(parsed).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(parsed)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok(checker)
     };
     let parsed = program(src)?;
@@ -494,7 +509,9 @@ fn graph_body_republication_with_a_competing_scalar_product() -> Result<(), Box<
         if let Some(scalar) = scalar {
             checker.set_callable_body_reuse(scalar);
         }
-        checker.check_program(parsed).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(parsed)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok::<_, String>(checker)
     };
     let original = program(source)?;
@@ -590,7 +607,9 @@ fn physical_owner_frames_follow_selected_callable_handles() -> Result<(), Box<dy
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(module.clone()));
         checker.set_graph_body_records(super::GraphBodyRecords::new(records).map_err(|err| err.to_string())?);
-        checker.check_program(program).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(program)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok(checker)
     };
     let original = program(source)?;
@@ -658,7 +677,9 @@ fn physical_owner_frames_follow_selected_nominal_reads() -> Result<(), Box<dyn s
     ))?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".to_owned()]));
-    checker.check_program(&parsed).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&parsed)
+        .map_err(|errors| format!("{errors:?}"))?;
     let owner = parsed.declarations[2].span;
     let before = checker
         .graph_body_physical_inputs(&parsed, owner)
@@ -711,7 +732,7 @@ fn physical_owner_frames_follow_foreign_callable_reads() -> Result<(), Box<dyn s
         checker.register_dependency_module_path_segments("provider", path);
         checker.select_dependency_interfaces(vec![interface]);
         checker
-            .check_with_imports(&consumer, &[("provider", provider)])
+            .check_test_program_with_imports(&consumer, &[("provider", provider)])
             .map_err(|errors| format!("{errors:?}"))?;
         consumer
             .declarations
@@ -780,7 +801,7 @@ fn physical_owner_frames_follow_constant_values() -> Result<(), Box<dyn std::err
         checker.register_dependency_module_path_segments("provider", path);
         checker.select_dependency_interfaces(vec![interface]);
         checker
-            .check_with_imports(&consumer, &[("provider", &provider)])
+            .check_test_program_with_imports(&consumer, &[("provider", &provider)])
             .map_err(|errors| format!("{errors:?}"))?;
         consumer
             .declarations
@@ -819,7 +840,7 @@ fn loan_free_match_owner_publishes_reusable_value() -> Result<(), Box<dyn std::e
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;
@@ -846,7 +867,7 @@ fn identityless_checked_owner_publishes_fallback_reason() -> Result<(), Box<dyn 
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
 
     let outputs = checked_owner_record_outputs(&program, &checker, &["main".into()])?;

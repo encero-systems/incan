@@ -36,7 +36,7 @@ mod narrowing;
 mod native_bindings;
 mod place_writes;
 mod statements;
-use crate::typechecker::helpers::{collection_type_id, ensure_bool_condition, option_ty};
+use crate::typechecker::helpers::{collection_type_id, option_ty};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssertIsPatternKind {

@@ -30,7 +30,7 @@ fn document_of(source: &str) -> Result<(EditorDocument, bool), String> {
     };
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(vec!["main".into()]));
-    let passed = checker.check_program(&module.ast).is_ok();
+    let passed = checker.check_test_program(&module.ast).is_ok();
     Ok((editor_document(&module, &checker), passed))
 }
 
@@ -137,7 +137,7 @@ fn a_loaf_index_lists_public_modules_with_their_members() -> Result<(), Box<dyn 
     provider.set_current_package_identity(Some(package.into()));
     provider.set_current_module_path(Some(path.clone()));
     provider
-        .check_program(&declarations)
+        .check_test_program(&declarations)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&declarations, &provider);
     let mut api = CheckedApiMetadataPackage {

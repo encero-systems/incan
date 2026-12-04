@@ -193,7 +193,7 @@ impl BodyBuilder<'_, '_> {
         if let Some(hook) = hook {
             let failure = format!(
                 "validated newtype construction failed: {}::{}",
-                declaration.name, hook.declaration_name
+                declaration.canonical.declaration_name, hook.declaration_name
             );
             let checked =
                 self.checked_newtype_hook_call(&declaration.name, hook, total, &target, scope, source_span, out);

@@ -18,7 +18,7 @@ fn manifest(source: &str, version: &str) -> Result<LibraryManifest, String> {
     let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = typechecker::TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut manifest = LibraryManifest::from_checked_exports("prices", version, &exports);
@@ -330,7 +330,7 @@ fn namespaced(source: &str) -> Result<LibraryManifest, String> {
     checker.set_current_package_identity(Some("prices".into()));
     checker.set_current_module_path(Some(module.clone()));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut api = CheckedApiMetadataPackage {

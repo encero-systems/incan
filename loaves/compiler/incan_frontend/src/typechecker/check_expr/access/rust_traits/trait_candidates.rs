@@ -430,7 +430,7 @@ impl TypeChecker {
         );
         if !Self::native_result_carries_parameters(&result, open) {
             self.errors.push(crate::diagnostics::errors::rust_callee_not_selected(
-                &format!("rust::{}.{}", call.rust_path, call.method),
+                &format!("rust::{}.{}", self.diagnostic_rust_syntax(call.rust_path), call.method),
                 crate::diagnostics::errors::NativeCalleeGap::OpenTypeParameters(open),
                 call.span,
             ));
@@ -468,7 +468,7 @@ impl TypeChecker {
                 .iter()
                 .skip(1)
                 .take(trait_arguments)
-                .map(render_resolved_type_as_rust_arg)
+                .map(|ty| self.diagnostic_rust_type(ty))
                 .collect::<Vec<_>>();
             let display = match candidate.path.rsplit_once("::") {
                 Some((trait_path, method)) if !arguments.is_empty() => {

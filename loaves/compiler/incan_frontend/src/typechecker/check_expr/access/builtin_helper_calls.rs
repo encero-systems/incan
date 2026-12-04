@@ -124,14 +124,16 @@ impl TypeChecker {
             let count_ty = self.check_expr(count_arg);
             if !self.types_compatible(&count_ty, &ResolvedType::Int) {
                 self.errors
-                    .push(errors::type_mismatch("int", &count_ty.to_string(), span));
+                    .push(errors::type_mismatch("int", &self.diagnostic_type(&count_ty), span));
             }
         }
 
         if !matches!(value_ty, ResolvedType::Unknown) && !self.is_copy_type(&value_ty) && !self.is_clone_type(&value_ty)
         {
-            self.errors
-                .push(errors::list_repeat_requires_clone(&value_ty.to_string(), span));
+            self.errors.push(errors::list_repeat_requires_clone(
+                &self.diagnostic_type(&value_ty),
+                span,
+            ));
         }
 
         if !valid_args {
@@ -217,8 +219,8 @@ impl TypeChecker {
                 self.errors.push(errors::call_argument_type_mismatch(
                     callee.as_str(),
                     None,
-                    &expected.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(&expected),
+                    &self.diagnostic_type(actual),
                     expr.span,
                 ));
                 valid = false;
@@ -261,8 +263,8 @@ impl TypeChecker {
             self.errors.push(errors::call_argument_type_mismatch(
                 callee,
                 None,
-                &member_ty.to_string(),
-                &actual.to_string(),
+                &self.diagnostic_type(member_ty),
+                &self.diagnostic_type(actual),
                 expr.span,
             ));
         }
@@ -306,8 +308,8 @@ impl TypeChecker {
                 self.errors.push(errors::call_argument_type_mismatch(
                     CALLEE,
                     None,
-                    &expected.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(expected),
+                    &self.diagnostic_type(actual),
                     expr.span,
                 ));
             }
@@ -384,7 +386,7 @@ impl TypeChecker {
                     callee,
                     Some(parameter),
                     &ResolvedType::Str.to_string(),
-                    &actual.to_string(),
+                    &self.diagnostic_type(actual),
                     expr.span,
                 ));
                 continue;

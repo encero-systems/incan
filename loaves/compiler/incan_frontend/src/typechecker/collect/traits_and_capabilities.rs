@@ -303,8 +303,8 @@ impl TypeChecker {
                             self.errors.push(errors::supertrait_requires_conflict(
                                 &tname,
                                 &field,
-                                &existing.to_string(),
-                                &inst.to_string(),
+                                &self.diagnostic_type(&existing),
+                                &self.diagnostic_type(&inst),
                                 span,
                             ));
                         }

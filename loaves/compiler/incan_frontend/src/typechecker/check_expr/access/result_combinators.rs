@@ -41,7 +41,7 @@ impl TypeChecker {
                 };
                 let Some(call) = methods.get("__call__") else {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), "__call__", span));
+                        .push(errors::missing_method(&self.diagnostic_type(ty), "__call__", span));
                     return None;
                 };
                 Some(self.method_types_substituting_call_site_self(call, ty))
@@ -49,7 +49,7 @@ impl TypeChecker {
             ResolvedType::Unknown => Some((Vec::new(), ResolvedType::Unknown)),
             _ => {
                 self.errors
-                    .push(errors::missing_method(&ty.to_string(), "__call__", span));
+                    .push(errors::missing_method(&self.diagnostic_type(ty), "__call__", span));
                 None
             }
         }
@@ -79,16 +79,19 @@ impl TypeChecker {
             && !self.types_compatible(input_ty, &param.ty)
         {
             self.errors.push(errors::type_mismatch(
-                &param.ty.to_string(),
-                &input_ty.to_string(),
+                &self.diagnostic_type(&param.ty),
+                &self.diagnostic_type(input_ty),
                 span,
             ));
         }
         if let Some(expected) = expected_ret
             && !self.types_compatible(&ret, expected)
         {
-            self.errors
-                .push(errors::type_mismatch(&expected.to_string(), &ret.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                &self.diagnostic_type(expected),
+                &self.diagnostic_type(&ret),
+                span,
+            ));
         }
         ret
     }

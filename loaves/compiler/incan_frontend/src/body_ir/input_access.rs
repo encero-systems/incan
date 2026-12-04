@@ -245,7 +245,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let facts = checker.into_type_info();
         let providers = super::super::ProviderOperationCatalog::new();
@@ -285,7 +285,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = crate::typechecker::TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let facts = checker.into_type_info();
         let providers = super::super::ProviderOperationCatalog::new();

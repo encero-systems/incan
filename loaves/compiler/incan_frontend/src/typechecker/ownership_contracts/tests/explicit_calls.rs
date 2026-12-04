@@ -338,7 +338,7 @@ fn package_ordinary_call_requires_exact_selected_header_without_local_binding() 
     let mut checker = TypeChecker::new();
     checker.set_current_package_identity(Some("fixture_records".into()));
     checker.set_current_module_path(Some(vec!["codec".into()]));
-    if let Err(errors) = checker.check_program(&program) {
+    if let Err(errors) = checker.check_test_program(&program) {
         checker.errors = errors;
     }
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);

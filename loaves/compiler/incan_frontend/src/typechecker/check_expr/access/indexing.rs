@@ -155,7 +155,7 @@ impl TypeChecker {
         }
         if self.is_std_json_value_type(&base_ty) && !Self::is_std_json_value_index_type(&index_ty) {
             self.errors.push(errors::json_value_index_type_mismatch(
-                &index_ty.to_string(),
+                &self.diagnostic_type(&index_ty),
                 index.span,
             ));
             return option_ty(ResolvedType::Named(stdlib::JSON_VALUE_TYPE_NAME.to_string()));
@@ -180,8 +180,8 @@ impl TypeChecker {
                         self.record_read_destination_if_compatible(index.span, &index_ty, key_ty);
                     } else {
                         self.errors.push(errors::index_type_mismatch(
-                            &key_ty.to_string(),
-                            &index_ty.to_string(),
+                            &self.diagnostic_type(key_ty),
+                            &self.diagnostic_type(&index_ty),
                             index.span,
                         ));
                     }
@@ -193,8 +193,11 @@ impl TypeChecker {
                     if let Some(ret) = self.resolve_index_dunder(&receiver_ty, index, &index_ty, span) {
                         ret
                     } else {
-                        self.errors
-                            .push(errors::missing_method(&receiver_ty.to_string(), "__getitem__", span));
+                        self.errors.push(errors::missing_method(
+                            &self.diagnostic_type(&receiver_ty),
+                            "__getitem__",
+                            span,
+                        ));
                         ResolvedType::Unknown
                     }
                 }
@@ -224,8 +227,8 @@ impl TypeChecker {
                     self.record_read_destination_if_compatible(index.span, &index_ty, &key_ty);
                 } else if !text_probe_for_text_key {
                     self.errors.push(errors::index_type_mismatch(
-                        &key_ty.to_string(),
-                        &index_ty.to_string(),
+                        &self.diagnostic_type(&key_ty),
+                        &self.diagnostic_type(&index_ty),
                         index.span,
                     ));
                 }
@@ -237,7 +240,7 @@ impl TypeChecker {
                     ret
                 } else {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), "__getitem__", span));
+                        .push(errors::missing_method(&self.diagnostic_type(&ty), "__getitem__", span));
                     ResolvedType::Unknown
                 }
             }
@@ -248,8 +251,11 @@ impl TypeChecker {
     /// Report an index whose checked type is not an integer where the receiver is indexed by position.
     fn require_int_index(&mut self, index_ty: &ResolvedType, index: &Spanned<Expr>) {
         if !is_intlike_for_index(index_ty) {
-            self.errors
-                .push(errors::index_type_mismatch("int", &index_ty.to_string(), index.span));
+            self.errors.push(errors::index_type_mismatch(
+                "int",
+                &self.diagnostic_type(index_ty),
+                index.span,
+            ));
         }
     }
 
@@ -303,47 +309,34 @@ impl TypeChecker {
         let end_ty = slice.end.as_ref().map(|e| self.check_expr(e));
         let step_ty = slice.step.as_ref().map(|st| self.check_expr(st));
 
-        // Helper: validate that an already-computed type is int-like (or Unknown during inference).
-        let check_intlike_ty = |ty: &ResolvedType, span: Span, errors: &mut Vec<_>| {
-            if !is_intlike_for_index(ty) {
-                errors.push(errors::index_type_mismatch("int", &ty.to_string(), span));
-            }
-        };
-        // Helper: if a slice component exists, validate its already-computed type using the component span.
-        let check_component = |ty_opt: Option<&ResolvedType>, expr_opt: Option<&Spanned<Expr>>, errors: &mut Vec<_>| {
-            if let (Some(ty), Some(expr)) = (ty_opt, expr_opt) {
-                check_intlike_ty(ty, expr.span, errors);
-            }
-        };
-
         if self.retain_rust_byte_slice(base, &base_ty, span).is_some() {
-            check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-            check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-            check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+            self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+            self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+            self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
             return ResolvedType::Bytes;
         }
 
         match base_ty {
             ty if self.is_user_operator_receiver(&ty) => {
                 let errors_before = self.errors.len();
-                check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                 if self.errors.len() > errors_before {
                     return ResolvedType::Unknown;
                 }
                 self.resolve_slice_dunder(&ty, slice, span).unwrap_or_else(|| {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), SLICE_HOOK, span));
+                        .push(errors::missing_method(&self.diagnostic_type(&ty), SLICE_HOOK, span));
                     ResolvedType::Unknown
                 })
             }
             ResolvedType::Generic(name, args) => match collection_type_id(name.as_str()) {
                 Some(CollectionTypeId::List) => {
                     // Validate slice bounds/step for lists as well (indices must be int-like).
-                    check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                    check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                    check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                    self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                    self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                    self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                     ResolvedType::Generic(collection_name(CollectionTypeId::List).to_string(), args)
                 }
                 _ => ResolvedType::Unknown,
@@ -353,9 +346,9 @@ impl TypeChecker {
                 || is_frozen_bytes(&ty) =>
             {
                 // Reuse the already checked components so their diagnostics retain their original spans.
-                check_component(start_ty.as_ref(), slice.start.as_deref(), &mut self.errors);
-                check_component(end_ty.as_ref(), slice.end.as_deref(), &mut self.errors);
-                check_component(step_ty.as_ref(), slice.step.as_deref(), &mut self.errors);
+                self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());
+                self.require_int_slice_component(end_ty.as_ref(), slice.end.as_deref());
+                self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                 if matches!(ty, ResolvedType::Bytes) || is_frozen_bytes(&ty) {
                     ResolvedType::Bytes
                 } else {
@@ -363,6 +356,13 @@ impl TypeChecker {
                 }
             }
             _ => ResolvedType::Unknown,
+        }
+    }
+
+    /// Validate a present slice component using its already checked type and original source span.
+    fn require_int_slice_component(&mut self, ty: Option<&ResolvedType>, expr: Option<&Spanned<Expr>>) {
+        if let (Some(ty), Some(expr)) = (ty, expr) {
+            self.require_int_index(ty, expr);
         }
     }
 

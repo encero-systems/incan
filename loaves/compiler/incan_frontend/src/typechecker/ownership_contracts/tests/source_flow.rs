@@ -580,7 +580,7 @@ fn local_mode_facts_stay_with_their_callable() -> Result<(), Box<dyn std::error:
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.legacy_body_checking = legacy;
-        let _ = checker.check_program(&program);
+        let _ = checker.check_test_program(&program);
         assert_eq!(checker.type_info.protocols.explicit_local_modes.len(), 1);
         assert_eq!(checker.type_info.protocols.explicit_input_flow.len(), 1);
         assert!(

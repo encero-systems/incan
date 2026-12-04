@@ -41,7 +41,7 @@ fn body_ir_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error:
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    if let Err(errors) = checker.check_program(&program) {
+    if let Err(errors) = checker.check_test_program(&program) {
         let errors: Vec<_> = errors
             .iter()
             .filter(|error| !error.message.contains("in Incan, not `&"))

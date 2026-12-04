@@ -84,8 +84,9 @@ fn assert_checkers(
     legacy: &mut TypeChecker,
 ) -> Result<bool, Box<dyn std::error::Error>> {
     let source = "fresh legacy versus extracted influences";
-    let candidate_result = candidate.check_program(program);
+    let candidate_result = candidate.check_test_program(program);
     let legacy_result = legacy.legacy_check_program(program);
+    legacy.assert_test_diagnostics(&legacy_result);
     assert_eq!(candidate_result, legacy_result, "{source}");
     if program.declarations.iter().any(|declaration| {
         matches!(&declaration.node, crate::ast::Declaration::Function(function) if function.name == "sum_items")
@@ -279,7 +280,7 @@ fn assert_check_work_scope() -> Result<(), Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
-    assert!(checker.check_program(&program).is_err());
+    assert!(checker.check_test_program(&program).is_err());
     let work = checker.check_work();
     assert_eq!(work.function_declarations, 2);
     assert_eq!(work.function_bodies, 2);

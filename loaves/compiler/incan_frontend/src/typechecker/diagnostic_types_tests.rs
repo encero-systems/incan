@@ -1,17 +1,25 @@
 use super::TypeChecker;
+use crate::ast::Program;
 use crate::diagnostics::{CompileError, DiagnosticPhase, code_for_error, format_error};
 
-/// Check source that must produce exactly one type mismatch, keeping its complete structured diagnostic.
-fn one_type_mismatch(source: &str) -> Result<CompileError, Box<dyn std::error::Error>> {
+/// Parse a diagnostic fixture without losing lexer or parser errors.
+fn parse(source: &str) -> Result<Program, Box<dyn std::error::Error>> {
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
-    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    Ok(crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?)
+}
+
+/// Check a diagnostic fixture with its source dependencies and retain its one structured error.
+fn one_type_error(source: &str, dependencies: &[(&str, &Program)]) -> Result<CompileError, Box<dyn std::error::Error>> {
+    let program = parse(source)?;
     let mut checker = TypeChecker::new();
-    let errors = checker
-        .check_program(&program)
-        .err()
-        .ok_or("expected one type mismatch")?;
-    assert_eq!(errors.len(), 1, "the mismatch has one owning diagnostic");
-    errors.into_iter().next().ok_or_else(|| "missing type mismatch".into())
+    let check = if dependencies.is_empty() {
+        checker.check_test_program(&program)
+    } else {
+        checker.check_test_program_with_imports(&program, dependencies)
+    };
+    let errors = check.err().ok_or("expected one type error")?;
+    assert_eq!(errors.len(), 1, "the check has one owning diagnostic");
+    errors.into_iter().next().ok_or_else(|| "missing type error".into())
 }
 
 /// Plain enum construction keeps source type names in non-generic and generic mismatch diagnostics (#2763).
@@ -31,10 +39,9 @@ fn plain_enum_construction_keeps_source_names_in_mismatch_diagnostics() -> Resul
     ];
 
     for (source_type, source, message) in cases {
-        let error = one_type_mismatch(source)?;
+        let error = one_type_error(source, &[])?;
         assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
         assert_eq!(error.message, message);
-        assert!(!error.message.contains("__incan_carrier_"));
         assert_eq!(error.actual(), Some(source_type));
         assert!(
             !error.notes().is_empty(),
@@ -47,5 +54,63 @@ fn plain_enum_construction_keeps_source_names_in_mismatch_diagnostics() -> Resul
         assert!(rendered.contains("= hint:"));
         assert!(rendered.contains(source_type));
     }
+    Ok(())
+}
+
+/// Field and iterator diagnostics involving an imported newtype use the provider declaration's name.
+#[test]
+fn imported_newtype_field_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let paths = parse("pub type Path = newtype str\n")?;
+    let source = "import paths\n\ndef main() -> None:\n    println(paths.Path(\"a/b.txt\").name)\n";
+    let error = one_type_error(source, &[("paths", &paths)])?;
+    assert_eq!(error.message, "Type 'Path' has no field 'name'");
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    let source = "import paths\n\ndef main() -> None:\n    [1, 2].iter().take(paths.Path(\"a\"))\n";
+    let error = one_type_error(source, &[("paths", &paths)])?;
+    assert_eq!(error.message, "Type mismatch: expected 'int', found 'Path'");
+    Ok(())
+}
+
+/// Reading a local newtype's method as a field names its source declaration.
+#[test]
+fn local_newtype_field_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"type Meters = newtype int:
+    pub def doubled(self) -> int:
+        return self.0 * 2
+
+def main() -> None:
+    println(Meters(3).doubled)
+"#;
+    let error = one_type_error(source, &[])?;
+    assert_eq!(error.message, "Type 'Meters' has no field 'doubled'");
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    Ok(())
+}
+
+/// An argument mismatch names a newtype nested in a collection, including its repair hint.
+#[test]
+fn argument_diagnostic_names_the_imported_newtype_in_a_list() -> Result<(), Box<dyn std::error::Error>> {
+    let paths = parse("pub type Path = newtype str\n")?;
+    let source = r#"import paths
+
+def read(count: int) -> None:
+    pass
+
+def main() -> None:
+    read([paths.Path("a/b.txt")])
+"#;
+    let error = one_type_error(source, &[("paths", &paths)])?;
+    assert_eq!(
+        error.message,
+        "Argument 'count' of 'read' has type mismatch: expected 'Int', found 'List[Path]'"
+    );
+    assert_eq!(error.actual(), Some("List[Path]"));
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    assert!(
+        error
+            .hints()
+            .iter()
+            .any(|hint| hint.contains("change parameter 'count' to accept 'List[Path]'"))
+    );
     Ok(())
 }

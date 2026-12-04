@@ -375,7 +375,7 @@ mod tests {
         checker.set_current_module_path(Some(vec![module.to_owned()]));
         checker.set_current_package_identity(Some("interface_test".to_owned()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         Ok((program, checker))
     }
@@ -636,7 +636,8 @@ mod tests {
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));
         warm.set_callable_body_reuse(selection);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(
             warm.body_check_trace_count(),
             3,
@@ -674,7 +675,7 @@ mod tests {
             &["lib".to_owned()],
         )?);
         late_warm
-            .check_program(&late_program)
+            .check_test_program(&late_program)
             .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(
             scalar_module(&late_program, &late_warm),
@@ -761,7 +762,8 @@ mod tests {
         warm.set_current_module_path(Some(vec!["hello".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));
         warm.set_callable_body_reuse(selection);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(warm.check_work().declaration_local_checks, 0);
         assert_eq!(warm.check_work().body_local_checks, 1);
         assert_eq!(warm.check_work().local_record_evaluations, 1);
@@ -801,7 +803,8 @@ mod tests {
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));
         warm.set_callable_body_reuse(selection);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(warm.type_info().reused_callable_bodies.len(), 3);
         assert_eq!(scalar_module(&current, &warm), scalar_module(&current, &cold));
         let retained = CallableBodyProducts::from_checked(&current, &edited, &warm, &scalar_module(&current, &warm))?;
@@ -821,7 +824,7 @@ mod tests {
         rejected.set_current_module_path(Some(vec!["lib".to_owned()]));
         rejected.set_current_package_identity(Some("interface_test".to_owned()));
         rejected.set_callable_body_reuse(selection);
-        assert!(rejected.check_program(&signature).is_err());
+        assert!(rejected.check_test_program(&signature).is_err());
         let missing_source = source.replace("first(value) +", "other(value) +");
         let tokens = crate::lexer::lex(&missing_source).map_err(|errors| format!("{errors:?}"))?;
         let missing = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
@@ -889,7 +892,8 @@ mod tests {
         let selected = products.select(&current, &edited, "interface_test", &["lib".to_owned()])?;
         assert_eq!(selected.len(), 3);
         warm.set_callable_body_reuse(selected);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(warm.type_info().reused_callable_bodies.len(), 3);
         assert_eq!(scalar_module(&current, &warm), scalar_module(&current, &cold));
         let current_products =
@@ -937,7 +941,7 @@ mod tests {
         if let Ok(selected) = products.select(&parsed, &forward, "interface_test", &["lib".to_owned()]) {
             rejected.set_callable_body_reuse(selected);
         }
-        assert!(rejected.check_program(&parsed).is_err());
+        assert!(rejected.check_test_program(&parsed).is_err());
         Ok(())
     }
 
@@ -956,7 +960,8 @@ mod tests {
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));
         warm.set_callable_body_reuse(products.select(&current, &edited, "interface_test", &["lib".to_owned()])?);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert_eq!(warm.type_info().reused_callable_bodies.len(), 3);
         assert_eq!(scalar_module(&current, &warm), scalar_module(&current, &cold));
         for changed in [
@@ -990,7 +995,8 @@ mod tests {
         warm.set_current_module_path(Some(vec!["lib".to_owned()]));
         warm.set_current_package_identity(Some("interface_test".to_owned()));
         warm.set_callable_body_reuse(selected);
-        warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+        warm.check_test_program(&current)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert!(warm.type_info().reused_callable_bodies.is_empty());
         assert_eq!(scalar_module(&current, &warm), scalar_module(&current, &cold));
         Ok(())
@@ -1014,7 +1020,8 @@ mod tests {
             let selected = products.select(&current, &edited, "interface_test", &["lib".to_owned()])?;
             assert_eq!(selected.len(), retained);
             warm.set_callable_body_reuse(selected);
-            warm.check_program(&current).map_err(|errors| format!("{errors:?}"))?;
+            warm.check_test_program(&current)
+                .map_err(|errors| format!("{errors:?}"))?;
             assert_eq!(warm.type_info().reused_callable_bodies.len(), retained);
             assert_eq!(scalar_module(&current, &warm), scalar_module(&current, &cold));
         }
