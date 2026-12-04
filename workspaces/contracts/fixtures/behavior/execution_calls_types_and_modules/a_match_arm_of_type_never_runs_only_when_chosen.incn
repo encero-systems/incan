@@ -1,0 +1,31 @@
+# behavior: a match whose one arm is of type Never takes the other arm's type, and the Never arm runs only when chosen (#3862)
+# expect-stdout:
+#   n
+#   11
+# expect-exit: 0
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Choose the arm that returns a value and compute with it."""
+    value: int = match note("n", 1):
+        0 => exit(3)
+        _ => 10
+    println(value + 1)

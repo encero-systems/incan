@@ -1,0 +1,14 @@
+# behavior: awaiting a value of type Never ends the program there (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+async def main() -> None:
+    """Await a value that does not return."""
+    println("before")
+    value = await exit(3)
+    println(value)

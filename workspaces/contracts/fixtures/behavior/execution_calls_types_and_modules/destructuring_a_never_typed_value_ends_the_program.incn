@@ -1,0 +1,15 @@
+# behavior: destructuring a value of type Never ends the program before any name is bound (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Destructure a value that does not return."""
+    println("before")
+    first, second = exit(3)
+    println(first)
+    println(second)
