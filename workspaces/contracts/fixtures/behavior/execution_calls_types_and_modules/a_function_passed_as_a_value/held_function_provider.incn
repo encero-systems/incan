@@ -1,4 +1,6 @@
-"""Publish a static that holds an ordinary function value."""
+"""Publish a type with a static method, a static function value, and a Rust function."""
+
+pub from rust::std::process import id
 
 
 pub def three() -> int:
@@ -6,3 +8,11 @@ pub def three() -> int:
 
 
 pub static MAKE: () -> int = three
+
+
+pub model Counter:
+    pub value: int
+
+    @staticmethod
+    pub def start() -> Counter:
+        return Counter(value=1)

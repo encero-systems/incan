@@ -8,9 +8,9 @@
 //! refused, a Rust item without a description, a type parameter, a call that does not return) stays with the paths that
 //! own it.
 
-use crate::ast::{CallArg, Expr, Span, Spanned};
+use crate::ast::{Expr, Span, Spanned};
 use crate::diagnostics::errors;
-use crate::symbols::{ResolvedType, StaticInfo, SymbolKind, VariableInfo};
+use crate::symbols::ResolvedType;
 use crate::typechecker::helpers::collection_type_id;
 
 use super::{IdentKind, TypeChecker};
@@ -32,35 +32,6 @@ impl TypeChecker {
             return true;
         }
         self.refuse_uncallable_value(value.as_deref(), callee_ty, span)
-    }
-
-    /// Check a call of a module member, spelled `member` (`helpers.LIMIT`), that is not a function, a type or a Rust
-    /// item: a child module and a value whose type cannot be called are refused.
-    pub(in crate::typechecker::check_expr) fn check_module_member_value_call(
-        &mut self,
-        member: &str,
-        kind: &SymbolKind,
-        args: &[CallArg],
-        span: Span,
-    ) -> ResolvedType {
-        let refusal = match kind {
-            SymbolKind::Module(_) => Some(errors::module_not_callable(member, span)),
-            SymbolKind::Variable(VariableInfo { ty, .. }) | SymbolKind::Static(StaticInfo { ty, .. })
-                if cannot_be_called(ty) =>
-            {
-                Some(errors::value_not_callable(
-                    Some(member),
-                    &self.diagnostic_source_type(ty),
-                    span,
-                ))
-            }
-            _ => None,
-        };
-        if let Some(refusal) = refusal {
-            self.check_call_args(args);
-            self.errors.push(refusal);
-        }
-        ResolvedType::Unknown
     }
 
     /// Refuse a call of the value the program spells `value`, of checked type `ty`, when that type cannot be called.

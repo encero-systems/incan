@@ -133,3 +133,42 @@ fn a_value_of_a_type_parameter_called_is_refused() -> Result<(), Box<dyn std::er
     assert_eq!(error.message, "Type 'T' has no method '__call__(...)'");
     Ok(())
 }
+
+/// A callable static takes and returns the same types through an import, a module name, and a module alias.
+#[test]
+fn callable_module_members_keep_their_checked_signature() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = "pub def echo(value: int) -> int:\n    return value\n\npub static APPLY: (int) -> int = echo\n";
+    let provider_program = parse(provider)?;
+    let imports = [("helpers", &provider_program)];
+    for (import, callee) in [
+        ("from helpers import APPLY", "APPLY"),
+        ("import helpers", "helpers.APPLY"),
+        ("import helpers as helper", "helper.APPLY"),
+    ] {
+        let source = format!("{import}\n\ndef invoke() -> int:\n    return {callee}(3)\n");
+        TypeChecker::new()
+            .check_test_program_with_imports(&parse(&source)?, &imports)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let source = format!("{import}\n\ndef invoke() -> str:\n    return {callee}(3)\n");
+        let diagnostics = TypeChecker::new()
+            .check_test_program_with_imports(&parse(&source)?, &imports)
+            .err()
+            .ok_or("contradictory return annotation was accepted")?;
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("expected 'Str', found 'Int'"),
+            "{diagnostics:?}"
+        );
+        let source = format!("{import}\n\ndef invoke() -> int:\n    return {callee}(\"wrong\")\n");
+        let diagnostics = TypeChecker::new()
+            .check_test_program_with_imports(&parse(&source)?, &imports)
+            .err()
+            .ok_or("wrong argument type was accepted")?;
+        assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+        assert!(
+            diagnostics[0].message.contains("expected 'Int', found 'Str'"),
+            "{diagnostics:?}"
+        );
+    }
+    Ok(())
+}

@@ -1,0 +1,25 @@
+"""Call a type's static method, a held function, and a Rust item through module paths."""
+
+from held_function_provider import Counter, MAKE, id
+import held_function_provider
+import held_function_provider as helper
+import qualified_call_paths
+
+
+pub def main() -> None:
+    """Compare the by-name, module, aliased, and nested call results."""
+    println(Counter.start().value)
+    println(MAKE())
+    println(id() > 0)
+
+    println(held_function_provider.Counter.start().value)
+    println(held_function_provider.MAKE())
+    println(held_function_provider.id() > 0)
+
+    println(helper.Counter.start().value)
+    println(helper.MAKE())
+    println(helper.id() > 0)
+
+    println(qualified_call_paths.provider.Counter.start().value)
+    println(qualified_call_paths.provider.MAKE())
+    println(qualified_call_paths.provider.id() > 0)
