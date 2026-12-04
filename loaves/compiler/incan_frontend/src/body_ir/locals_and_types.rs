@@ -65,6 +65,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             external_locals: HashMap::new(),
             remaining_reads: HashMap::new(),
             pending_argument_reads: Vec::new(),
+            compound_index_target: None,
             loop_scopes: Vec::new(),
             conditional_scopes: Vec::new(),
             terminal_paths: Vec::new(),
