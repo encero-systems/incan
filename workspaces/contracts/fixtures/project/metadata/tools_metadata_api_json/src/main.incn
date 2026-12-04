@@ -14,8 +14,9 @@
 #             "name": "open_path",
 #             "name": "CandidatePath",
 #             "name": "FALLBACK",
-#                   "name": "Path"
-#                     "name": "Path"
+#                   "name": "Path",
+#                     "name": "Path",
+#                         "declaration_name": "Path",
 #         "module_path": [
 #     "schema_version": 2
 # expect-stderr:

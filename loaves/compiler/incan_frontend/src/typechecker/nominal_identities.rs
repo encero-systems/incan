@@ -22,10 +22,7 @@ impl TypeChecker {
             ResolvedType::Named(name) | ResolvedType::Generic(name, _)
                 if split_canonical_public_library_type_name(name).is_some() =>
             {
-                self.public_library_type_identities
-                    .get(name)
-                    .and_then(|identity| identity.canonical.as_ref())
-                    .map(|declaration| (name.as_str(), declaration.declaration_name.as_str()))
+                Some((name.as_str(), self.diagnostic_nominal_name(name)))
             }
             _ => None,
         };
@@ -40,8 +37,16 @@ impl TypeChecker {
             .to_string()
     }
 
-    /// Render just a nominal head when an existing diagnostic names the declaration without its type arguments.
+    /// Name the declaration behind a checked nominal key, without rendering type arguments or changing source aliases.
     pub(super) fn diagnostic_nominal_name<'a>(&'a self, name: &'a str) -> &'a str {
+        if split_canonical_public_library_type_name(name).is_some()
+            && let Some(declaration) = self
+                .public_library_type_identities
+                .get(name)
+                .and_then(|identity| identity.canonical.as_ref())
+        {
+            return &declaration.declaration_name;
+        }
         diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities)
     }
 

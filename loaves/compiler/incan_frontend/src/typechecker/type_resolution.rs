@@ -380,9 +380,8 @@ impl TypeChecker {
     /// Retain the canonical nominal selected at each module-qualified annotation node.
     ///
     /// The shared resolver intentionally returns the type a direct import would bind, but a module-only import has no
-    /// lexical type binding that can recover that declaration later. Preserve the checker-proven carrier at the exact
-    /// dotted node, including nested generic arguments, so two providers declaring the same leaf name remain distinct
-    /// and compatibility never guesses from the written path.
+    /// lexical type binding that can recover that declaration later. Preserve the checker-proven declaration key at
+    /// each dotted node, including nested generic arguments, so same-spelled types stay distinct.
     fn retain_qualified_annotation_nominals(&self, written: &Type, resolved: ResolvedType) -> ResolvedType {
         match (written, resolved) {
             (Type::Dotted(segments), resolved) => self.retain_qualified_nominal(segments, resolved),
@@ -435,11 +434,22 @@ impl TypeChecker {
         }
     }
 
-    /// Replace a dotted nominal's direct-import spelling with its checker-proven canonical carrier.
+    /// Keep a Loaf's proven binding so exports retain its exact artifact and declaration. Source module declarations
+    /// use their canonical carrier, which also distinguishes local declarations that share a name.
     fn retain_qualified_nominal(&self, segments: &[String], resolved: ResolvedType) -> ResolvedType {
         let Some(reference) = self.type_info.qualified_type_reference(&segments.join(".")) else {
             return resolved;
         };
+        if let ResolvedType::Named(binding) | ResolvedType::Generic(binding, _) = &resolved
+            && self
+                .public_library_type_identities
+                .get(binding)
+                .is_some_and(|identity| {
+                    identity.canonical.as_ref() == Some(&reference.identity) && identity.selected_provider.is_some()
+                })
+        {
+            return resolved;
+        }
         let Some(carrier) = incan_semantics_core::body_ir::nominal_carrier_key(&reference.identity) else {
             return resolved;
         };
