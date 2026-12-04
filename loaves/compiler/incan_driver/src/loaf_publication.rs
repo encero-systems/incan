@@ -18,13 +18,14 @@ use std::sync::Arc;
 use sha2::{Digest, Sha256};
 
 use crate::error::{CliError, CliResult};
+use crate::session::CompilationAnalysis;
 use crate::unit::UnitDescription;
 
 use exports::{LibraryReexportResolver, module_key};
 use incan_frontend::api_metadata::{
     CHECKED_API_METADATA_SCHEMA_VERSION, CheckedApiMetadata, CheckedApiMetadataPackage, CheckedApiPackageIdentity,
     collect_checked_api_alias_metadata, collect_checked_api_metadata, materialize_api_alias_projections,
-    materialize_checked_api_public_namespaces, validate_checked_api_docstrings,
+    materialize_checked_api_public_namespaces, present_checked_api_type_names, validate_checked_api_docstrings,
 };
 use incan_frontend::ast::{Declaration, ImportKind, Visibility};
 use incan_frontend::contract_metadata::{CanonicalModelBundle, ContractMetadataPackage};
@@ -44,7 +45,7 @@ use incan_frontend::registry_metadata::{
     CHECKED_REGISTRY_METADATA_SCHEMA_VERSION, CheckedRegistryMetadataModule, CheckedRegistryMetadataPackage,
     CheckedRegistryPackageIdentity, collect_checked_registry_metadata, materialize_registry_reexport_projections,
 };
-use incan_frontend::typechecker::TypeChecker;
+use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
@@ -269,24 +270,27 @@ impl PublicationFacts {
 
     /// Build the Loaf's library manifest: the entry module's public names, its checked API and identity graph, its
     /// public registries, prepared vocabulary and publishable contract models. `modules` are the unit's checked
-    /// modules, for diagnostics.
+    /// modules, for diagnostics. Their analysis identifies the declarations named by checked API type carriers.
     pub fn library_manifest(
         self,
         modules: &[ParsedModule],
         entry: &ParsedModule,
         unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
         model_bundles: &[CanonicalModelBundle],
     ) -> CliResult<LibraryManifest> {
-        self.library_publication(modules, entry, unit, model_bundles)
+        self.library_publication(modules, entry, unit, analysis, model_bundles)
             .map(|publication| publication.manifest)
     }
 
-    /// Finish the same library manifest with the checked vocabulary report requested by the caller.
+    /// Finish the library manifest and, for a checked source inspection, make its API readable after deriving
+    /// semantic identities. Ordinary publication keeps the checked type keys needed by library consumers.
     pub fn library_publication(
         mut self,
         modules: &[ParsedModule],
         entry: &ParsedModule,
         unit: &UnitDescription,
+        analysis: &CompilationAnalysis,
         model_bundles: &[CanonicalModelBundle],
     ) -> CliResult<LibraryPublication> {
         let checked_vocabulary = self
@@ -300,7 +304,7 @@ impl PublicationFacts {
         } else {
             &self.api_modules[..]
         };
-        let docstring_errors = rendered_docstring_errors(documented, modules);
+        let docstring_errors = rendered_docstring_errors(documented, modules, analysis)?;
         if !docstring_errors.is_empty() {
             return Err(CliError::failure(docstring_errors.trim_end()));
         }
@@ -372,6 +376,12 @@ impl PublicationFacts {
             .identity_graph
             .extend_checked_api_exports(&self.package, &api, &self.exports_by_source_module)
             .map_err(|error| CliError::failure(format!("failed to publish checked module identities: {error}")))?;
+        if self.inspection && checked_vocabulary.is_some() {
+            for module in &mut api.modules {
+                let checked = checked_api_module(analysis, &module.module_path)?;
+                present_checked_api_type_names(module, checked);
+            }
+        }
         manifest.contract_metadata.api = Some(api);
 
         // ---- Public registries ----
@@ -602,10 +612,24 @@ fn native_union_member(ty: &IncanType) -> CliResult<TypeRef> {
     })
 }
 
-/// Render each checked API docstring refusal against the source of the module it names, or as its bare message when
-/// that module is not among the unit's checked modules.
-fn rendered_docstring_errors(documented: &[CheckedApiMetadata], modules: &[ParsedModule]) -> String {
-    validate_checked_api_docstrings(documented)
+/// Borrow the exact module's nominal facts for the type references its checker projected into the API.
+fn checked_api_module<'a>(analysis: &'a CompilationAnalysis, module_path: &[String]) -> CliResult<&'a TypeCheckInfo> {
+    analysis.type_info_for_module_path(module_path).ok_or_else(|| {
+        CliError::failure(format!(
+            "missing checked type facts for API module `{}`",
+            module_key(module_path)
+        ))
+    })
+}
+
+/// Render checked API docstring refusals with their source spans and the declaring module's type names.
+fn rendered_docstring_errors(
+    documented: &[CheckedApiMetadata],
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+) -> CliResult<String> {
+    let diagnostics = validate_checked_api_docstrings(documented, |path| checked_api_module(analysis, path))?;
+    Ok(diagnostics
         .into_iter()
         .map(|diagnostic| {
             match modules
@@ -620,5 +644,5 @@ fn rendered_docstring_errors(documented: &[CheckedApiMetadata], modules: &[Parse
                 None => format!("{}\n", diagnostic.error.message),
             }
         })
-        .collect::<String>()
+        .collect::<String>())
 }

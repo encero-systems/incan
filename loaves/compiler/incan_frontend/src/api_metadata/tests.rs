@@ -10,6 +10,13 @@ use crate::{lexer, parser, typechecker};
 
 mod documentation;
 mod public_namespaces;
+mod type_names;
+
+/// Validate fixtures whose signatures contain no internal nominals.
+fn validate_docstrings(metadata: CheckedApiMetadata) -> Result<Vec<super::ApiDocstringDiagnostic>, String> {
+    let checked = typechecker::TypeCheckInfo::default();
+    validate_checked_api_docstrings(&[metadata], |_| Ok(&checked))
+}
 
 fn metadata_for(source: &str) -> Result<CheckedApiMetadata, Vec<crate::diagnostics::CompileError>> {
     let tokens = lexer::lex(source)?;
@@ -250,7 +257,7 @@ pub def avg(values: List[float]) -> float:
     return 0.0
 "#;
     let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
-    let diagnostics = validate_checked_api_docstrings(&[metadata]);
+    let diagnostics = validate_docstrings(metadata)?;
     let messages = diagnostics
         .iter()
         .map(|diagnostic| diagnostic.error.message.as_str())
@@ -318,7 +325,7 @@ pub def decorated(value: int) -> int:
         }
     );
 
-    let diagnostics = validate_checked_api_docstrings(&[metadata]);
+    let diagnostics = validate_docstrings(metadata)?;
     assert!(
         diagnostics.is_empty(),
         "expected decorated source signature to satisfy docstring validation, got {diagnostics:?}"
@@ -371,7 +378,7 @@ pub def col(name: str) -> ColumnExpr:
         }
     );
 
-    let diagnostics = validate_checked_api_docstrings(&[metadata]);
+    let diagnostics = validate_docstrings(metadata)?;
     assert!(
         diagnostics.is_empty(),
         "expected generic decorator factory source signature to satisfy docstring validation, got {diagnostics:?}"
@@ -812,7 +819,7 @@ pub model Order:
     pub id: int
 "#;
     let metadata = metadata_for(source).map_err(|errs| format!("{errs:?}"))?;
-    let diagnostics = validate_checked_api_docstrings(&[metadata]);
+    let diagnostics = validate_docstrings(metadata)?;
     let messages = diagnostics
         .iter()
         .map(|diagnostic| diagnostic.error.message.as_str())

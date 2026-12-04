@@ -261,7 +261,10 @@ pub(super) fn api_trait(
                 renamed_from_lifecycle: None,
                 default_is_empty: false,
                 ty: type_ref_from_resolved(ty),
-                surface_type_name: Some(ty.to_string()),
+                surface_type_name: Some(
+                    ty.for_diagnostic(&checker.type_info().declarations.named_type_identities, None)
+                        .to_string(),
+                ),
                 visibility: crate::library_manifest::MemberVisibilityExport::Public,
                 has_default: false,
                 default: None,

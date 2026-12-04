@@ -45,6 +45,7 @@ mod export_conversion;
 mod member_metadata;
 mod partial_defaults;
 mod public_namespaces;
+mod type_names;
 
 pub use checked_collection::{collect_checked_api_alias_metadata, collect_checked_api_metadata};
 use declaration_builders::{
@@ -74,6 +75,7 @@ pub use public_namespaces::{
 };
 use public_namespaces::{callable_from_function, checked_kind, public};
 pub(crate) use public_namespaces::{is_package_root_module, resolve_api_alias_target};
+pub use type_names::present_checked_api_type_names;
 
 /// Schema version of checked API metadata packages and modules.
 ///
@@ -651,6 +653,7 @@ impl DocstringBuilder {
 struct CallableDocFacts<'a> {
     params: &'a [ParamExport],
     return_type: &'a TypeRef,
+    checked: &'a crate::typechecker::TypeCheckInfo,
     decorators: &'a [DecoratorMetadata],
     aliases: Vec<&'a str>,
 }
