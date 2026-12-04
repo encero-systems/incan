@@ -1,8 +1,8 @@
 """
 Admit a local Loaf that is no workspace member by copy, as a registry user would receive it (RFC 125).
 
-The files its facets select (`loaf_sources`) are placed in the Bakery's Git store under the digest of their canonical
-source archive, exactly as a fetched commit's tree is. The root's lock pins that digest, and the Bakery remembers it
+The files its facets select (`loaf_sources`) are placed in the Bakery's Git store under their original directory and
+canonical source archive digest. The root's lock pins that digest, and the Bakery remembers it
 for the directory, so a consumer without a lock keeps the same admission. A build never admits again on its own: once
 an admission is remembered and the store holds the copy, consumers build from the copy and the directory is not read
 again, so later edits reach them only after `oven update NAME` admits the Loaf again. A workspace member is not
@@ -48,7 +48,7 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
             remembered = Some(LocalPin(name=name, directory=directory.0, digest=digest))
             recorder = "this Bakery"
     if let Some(pin) = remembered:
-        if store.admitted(pin.digest)? is not None:
+        if store.admitted(pin.directory, pin.digest)? is not None:
             pins.pin_local(pin, "")
             return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
