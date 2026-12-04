@@ -314,10 +314,57 @@ pub fn conflicting_method_overload(
     .with_hint("Change the positional argument count or a parameter type so each call selects only one overload")
 }
 
-/// Report a method call where arguments and expected type still leave multiple trait-backed overloads.
-pub fn ambiguous_trait_method_call(method: &str, span: Span) -> CompileError {
-    CompileError::type_error(format!("Ambiguous trait method call '{}'", method), span)
-        .with_hint("Add an expected result type or make the call arguments select one trait instantiation")
+/// The fixes that can select one of the methods a call leaves tied, by RFC 025's method disambiguation rules. Each is
+/// offered only when it can work for the candidates in front of it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousMethodFixes<'a> {
+    /// The candidates' parameter types differ, so the call's arguments can select one (rule 1).
+    pub arguments: bool,
+    /// The candidates' result types differ, so an expected result type can select one (rule 2).
+    pub expected_result: bool,
+    /// Neither differs, so only a generic bound that names one instantiation can (rule 3).
+    pub bound: Option<AmbiguousMethodBound<'a>>,
+}
+
+/// A generic function whose bound names one trait instantiation, as the hint spells it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousMethodBound<'a> {
+    /// The bounded function's signature, such as `def label_of[T with Tag[int]](value: T) -> str`.
+    pub signature: &'a str,
+    /// The call in its body, such as `value.label()`.
+    pub call: &'a str,
+    /// The instantiation the bound names, such as `Tag[int]`.
+    pub instantiation: &'a str,
+}
+
+/// Report a method call where arguments and expected type still leave multiple trait-backed overloads, naming each
+/// candidate by the trait instantiation it comes from and offering only the fixes that can select one.
+pub fn ambiguous_trait_method_call(
+    method: &str,
+    candidates: &[String],
+    fixes: AmbiguousMethodFixes<'_>,
+    span: Span,
+) -> CompileError {
+    let named = candidates
+        .iter()
+        .map(|candidate| format!("`{candidate}.{method}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut error = CompileError::type_error(format!("Ambiguous trait method call '{}'", method), span)
+        .with_note(format!("Candidates: {named}"));
+    if fixes.arguments {
+        error = error.with_hint("Pass arguments whose types only one candidate's parameters accept");
+    }
+    if fixes.expected_result {
+        error = error.with_hint("Give the call an expected result type that only one candidate returns");
+    }
+    if let Some(bound) = fixes.bound {
+        error = error.with_hint(format!(
+            "Select one instantiation with a generic bound: in `{}`, `{}` calls the `{}` method",
+            bound.signature, bound.call, bound.instantiation
+        ));
+    }
+    error
 }
 
 /// Report an abstract method spelling used where a concrete type method body is required.
