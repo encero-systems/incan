@@ -1,0 +1,25 @@
+"""A procedural macro library names neither the folder it was linked in nor the toolchain it was linked against."""
+
+from codegen import macro_link_arguments
+
+
+pub def test_a_procedural_macro_is_named_by_its_file_name_and_keeps_no_debug_map() -> Result[None, str]:
+    """
+    Apple's linker writes the path a shared library is linked at as its install name, and the paths of the archives
+    it linked as its debug map; its UUID and signature follow from both. A macro linked inside a home would name that
+    home, so two homes would store different bytes under one unit identity (#3855). The name given is the library's
+    own file name under `@rpath`, and the linker writes no debug map.
+    """
+    named = macro_link_arguments("proc-macro", "libmacros-0123456789abcdef", ["--target", "aarch64-apple-darwin"])
+    expected = ["-C", "link-arg=-Wl,-install_name,@rpath/libmacros-0123456789abcdef.dylib", "-C", "link-arg=-Wl,-S"]
+    assert named == expected, f"named {named}"
+    return Ok(None)
+
+
+pub def test_only_a_procedural_macro_for_an_apple_target_is_linked_apart() -> Result[None, str]:
+    """A Rust library is not linked, and an ELF shared object is already named by its file name alone."""
+    library = macro_link_arguments("lib", "libsupport-0123456789abcdef", ["--target", "aarch64-apple-darwin"])
+    assert library == [], f"a Rust library was linked with {library}"
+    linux = macro_link_arguments("proc-macro", "libmacros-0123456789abcdef", ["--target", "x86_64-unknown-linux-gnu"])
+    assert linux == [], f"a Linux macro was linked with {linux}"
+    return Ok(None)
