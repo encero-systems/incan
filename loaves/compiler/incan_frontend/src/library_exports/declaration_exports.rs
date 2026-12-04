@@ -110,7 +110,7 @@ pub(super) fn checked_type_alias_export(
     let checked = checker.declaration_view().alias(&alias.name)?;
     Some(CheckedTypeAliasExport {
         name: alias.name.clone(),
-        type_params: checked_type_params(&alias.type_params, checker),
+        type_params: checked_type_params(&alias.type_params, checker)?,
         target: checked.target.clone(),
     })
 }
@@ -146,7 +146,7 @@ pub(super) fn checked_model_export(model: &ModelDecl, checker: &TypeChecker) -> 
         .collect();
     Some(CheckedModelExport {
         name: model.name.clone(),
-        type_params: checked_type_params(&model.type_params, checker),
+        type_params: checked_type_params(&model.type_params, checker)?,
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
         derives: sorted_vec(derives.to_vec()),
@@ -185,7 +185,7 @@ pub(super) fn checked_class_export(class: &ClassDecl, checker: &TypeChecker) -> 
         .collect::<Vec<_>>();
     Some(CheckedClassExport {
         name: class.name.clone(),
-        type_params: checked_type_params(&class.type_params, checker),
+        type_params: checked_type_params(&class.type_params, checker)?,
         extends: extends.clone(),
         traits: sorted_vec(traits.to_vec()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, owner_type_params, checker),
@@ -223,7 +223,7 @@ pub(super) fn checked_trait_export(trait_decl: &TraitDecl, checker: &TypeChecker
     Some(CheckedTraitExport {
         name: trait_decl.name.clone(),
         source_name: trait_decl.name.clone(),
-        type_params: checked_type_params(&trait_decl.type_params, checker),
+        type_params: checked_type_params(&trait_decl.type_params, checker)?,
         supertraits: sorted_type_bounds(
             trait_decl
                 .traits
@@ -268,7 +268,7 @@ pub(super) fn checked_enum_export(enum_decl: &EnumDecl, checker: &TypeChecker) -
 
     Some(CheckedEnumExport {
         name: enum_decl.name.clone(),
-        type_params: checked_type_params(&enum_decl.type_params, checker),
+        type_params: checked_type_params(&enum_decl.type_params, checker)?,
         traits: sorted_vec(enum_info.traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(&enum_info.trait_adoptions, &enum_info.type_params, checker),
         value_type: enum_info.value_enum.as_ref().map(|value_enum| value_enum.value_type),
@@ -309,7 +309,7 @@ pub(super) fn checked_newtype_export(
 
     Some(CheckedNewtypeExport {
         name: newtype_decl.name.clone(),
-        type_params: checked_type_params(&newtype_decl.type_params, checker),
+        type_params: checked_type_params(&newtype_decl.type_params, checker)?,
         traits: sorted_vec(traits.clone()),
         trait_adoptions: checked_trait_adoption_closure(trait_adoptions, &info.type_params, checker),
         derives: sorted_vec(derives.clone()),
@@ -346,28 +346,16 @@ pub(super) fn checked_static_export(static_name: &str, checker: &TypeChecker) ->
     })
 }
 
-/// Convert source type parameters into export type parameters with their trait bounds resolved.
-pub(super) fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Vec<CheckedTypeParam> {
+/// Export the bounds resolved in the type declaration's scope.
+fn checked_type_params(type_params: &[TypeParam], checker: &TypeChecker) -> Option<Vec<CheckedTypeParam>> {
     type_params
         .iter()
-        .map(|type_param| CheckedTypeParam {
-            name: type_param.name.clone(),
-            bounds: checked_trait_bounds(&type_param.bounds, checker),
-        })
-        .collect()
-}
-
-/// Resolve source trait bounds into checked export metadata.
-pub(super) fn checked_trait_bounds(bounds: &[TraitBound], checker: &TypeChecker) -> Vec<CheckedTypeBound> {
-    bounds
-        .iter()
-        .map(|bound| {
-            let type_args = bound
-                .type_args
-                .iter()
-                .map(|arg| checker.resolve_known_annotation(&arg.node))
-                .collect();
-            checked_trait_bound(bound, type_args, checker)
+        .map(|type_param| {
+            let checked = checker.checked_declaration_type_param_bounds(type_param)?;
+            Some(CheckedTypeParam {
+                name: type_param.name.clone(),
+                bounds: map_type_bound_infos(checked),
+            })
         })
         .collect()
 }

@@ -125,13 +125,80 @@ fn bounded_declaration(declaration: &Declaration) -> Option<(&str, &[TypeParam])
 }
 
 impl TypeChecker {
+    /// Check generic bounds in scope after binding the declaration's type parameters.
+    /// Bound heads use the generic bound namespace, and their arguments use ordinary checked type resolution.
+    pub(super) fn resolve_written_type_param_bounds(&mut self, param: &TypeParam) -> Vec<TypeBoundInfo> {
+        param
+            .bounds
+            .iter()
+            .map(|bound| {
+                let name = self.resolve_generic_bound_name(&bound.name, bound.name_span);
+                let known = name.starts_with("::")
+                    || builtin_traits::from_str(&name).is_some()
+                    || self.builtin_derive_bound(&name).is_some()
+                    || ResolvedType::builtin_simple(&name).is_some()
+                    || self.lookup_symbol(&name).is_some();
+                if !known {
+                    self.errors.push(errors::unknown_symbol(&bound.name, bound.name_span));
+                }
+                TypeBoundInfo {
+                    name,
+                    source_name: self.trait_bound_source_name(&bound.name),
+                    type_args: bound
+                        .type_args
+                        .iter()
+                        .map(|arg| self.resolve_type_checked(arg))
+                        .collect(),
+                    module_path: self.trait_bound_module_path(&bound.name),
+                    implementation_type_params: Vec::new(),
+                    inferred: false,
+                }
+            })
+            .collect()
+    }
+
+    /// Keep a type declaration's checked bounds for its methods and checked API export within this module check.
+    /// This does not add applied bounds to the separate table of enforced nominal obligations.
+    pub(super) fn check_declaration_type_param_bounds(&mut self, params: &[TypeParam]) {
+        for param in params.iter().filter(|param| !param.bounds.is_empty()) {
+            let bounds = self.resolve_written_type_param_bounds(param);
+            self.checked_declaration_type_param_bounds.insert(param.span, bounds);
+        }
+    }
+
+    /// Read a type declaration's checked bounds without reopening the written annotations.
+    pub(crate) fn checked_declaration_type_param_bounds(&self, param: &TypeParam) -> Option<&[TypeBoundInfo]> {
+        if param.bounds.is_empty() {
+            return Some(&[]);
+        }
+        self.checked_declaration_type_param_bounds
+            .get(&param.span)
+            .map(Vec::as_slice)
+    }
+
+    /// Make the owner's already checked bounds available in a method's separate lexical scope.
+    pub(super) fn owner_type_param_bounds(&mut self, params: &[TypeParam]) -> HashMap<String, Vec<TypeBoundInfo>> {
+        let mut active = HashMap::new();
+        for param in params {
+            let Some(bounds) = self.checked_declaration_type_param_bounds(param) else {
+                self.errors.push(crate::diagnostics::CompileError::new(
+                    format!("internal compiler error: missing checked bounds for '{}'", param.name),
+                    param.span,
+                ));
+                continue;
+            };
+            active.insert(param.name.clone(), bounds.to_vec());
+        }
+        active
+    }
+
     /// Record the declared type-parameter bounds of the nominals `declarations` defines (#1280).
     ///
     /// Call after collection, so a bound naming a trait declared further down the module resolves. Only plain trait
-    /// bounds are recorded: a bound with type arguments names the declaration's own parameters and is left to the
-    /// checks that own it. A declaration whose name is bound to something else (an import collision) is skipped, and a
-    /// declaration without bounds clears any entry it had, so a table reused across checks never keeps a bound the
-    /// current declaration does not have.
+    /// bounds are recorded here. Applied bounds are checked in the owner's scope for its methods and API.
+    ///
+    /// Skip a declaration whose name collides with another binding. A declaration without bounds clears its old
+    /// entry so later checks use only the requirements it still declares.
     pub(in crate::typechecker) fn record_local_nominal_type_param_bounds(
         &mut self,
         declarations: &[Spanned<Declaration>],
