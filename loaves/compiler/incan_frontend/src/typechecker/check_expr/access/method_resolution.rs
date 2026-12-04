@@ -28,42 +28,13 @@ impl TypeChecker {
         expected_return_ty: Option<&ResolvedType>,
     ) -> Option<ResolvedType> {
         if let Some(overloads) = method_overloads.and_then(|overloads| overloads.get(method)) {
-            let trait_entries = trait_adoptions
-                .map(|trait_adoptions| {
-                    trait_adoptions
-                        .iter()
-                        .filter_map(|adoption| {
-                            self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span)
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default();
-            let candidates = overloads
-                .iter()
-                .filter(|info| receiver_surface.accepts_method(info))
-                .cloned()
-                .map(|info| {
-                    let dispatch = trait_entries
-                        .iter()
-                        .find(|entry| {
-                            info.trait_target
-                                .as_ref()
-                                .is_none_or(|target| target.name == entry.origin_trait)
-                                && self.method_sigs_compatible(&info, &entry.info)
-                                && self.method_sigs_compatible(&entry.info, &info)
-                        })
-                        .map(|entry| {
-                            self.resolved_trait_dispatch(
-                                &entry.origin_trait,
-                                entry.origin_type_args.clone(),
-                                entry.origin_module_path.as_deref(),
-                                entry.implementation_type_params.clone(),
-                                entry.info.receiver == Some(Receiver::Mutable),
-                            )
-                        });
-                    MethodCandidate { info, dispatch }
-                })
-                .collect::<Vec<_>>();
+            let candidates = self.overload_candidates(
+                overloads,
+                trait_adoptions.unwrap_or_default(),
+                method,
+                receiver_surface,
+                call_site_span,
+            );
             if !candidates.is_empty() {
                 return self.resolve_method_overload(
                     method,
@@ -120,7 +91,7 @@ impl TypeChecker {
         call_site_span: Span,
     ) -> Vec<MethodCandidate> {
         let mut candidates = Vec::new();
-        for adoption in trait_adoptions {
+        for (position, adoption) in trait_adoptions.iter().enumerate() {
             if let Some(entry) = self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span) {
                 if !receiver_surface.accepts_method(&entry.info) {
                     continue;
@@ -143,8 +114,66 @@ impl TypeChecker {
                 candidates.push(MethodCandidate {
                     info: entry.info,
                     dispatch: Some(dispatch),
+                    adoption: Some(position),
                 });
             }
+        }
+        candidates
+    }
+
+    /// The type's own methods named `method`, in declaration order, each with the trait method it implements. By RFC
+    /// 025's pairing, an overload implements the first trait method it fills that no earlier overload took, so two
+    /// overloads of one signature come from two instantiations; one that finds none untaken shares the first it fills.
+    fn overload_candidates(
+        &mut self,
+        overloads: &[MethodInfo],
+        trait_adoptions: &[TypeBoundInfo],
+        method: &str,
+        receiver_surface: MemberBindingSurface,
+        call_site_span: Span,
+    ) -> Vec<MethodCandidate> {
+        let mut entries = Vec::new();
+        for (position, adoption) in trait_adoptions.iter().enumerate() {
+            if let Some(entry) = self.trait_method_entry_resolved_for_adoption(adoption, method, call_site_span) {
+                entries.push((position, entry));
+            }
+        }
+        let mut taken = vec![false; entries.len()];
+        let mut candidates = Vec::new();
+        for info in overloads.iter().filter(|info| receiver_surface.accepts_method(info)) {
+            let fills = |index: &usize| {
+                let entry = &entries[*index].1;
+                info.trait_target
+                    .as_ref()
+                    .is_none_or(|target| target.name == entry.origin_trait)
+                    && self.method_sigs_compatible(info, &entry.info)
+                    && self.method_sigs_compatible(&entry.info, info)
+            };
+            let paired = (0..entries.len())
+                .find(|index| !taken[*index] && fills(index))
+                .or_else(|| (0..entries.len()).find(fills));
+            let Some(index) = paired else {
+                candidates.push(MethodCandidate {
+                    info: info.clone(),
+                    dispatch: None,
+                    adoption: None,
+                });
+                continue;
+            };
+            taken[index] = true;
+            let (position, entry) = &entries[index];
+            let dispatch = self.resolved_trait_dispatch(
+                &entry.origin_trait,
+                entry.origin_type_args.clone(),
+                entry.origin_module_path.as_deref(),
+                entry.implementation_type_params.clone(),
+                entry.info.receiver == Some(Receiver::Mutable),
+            );
+            candidates.push(MethodCandidate {
+                info: info.clone(),
+                dispatch: Some(dispatch),
+                adoption: Some(*position),
+            });
         }
         candidates
     }
@@ -237,8 +266,8 @@ impl TypeChecker {
             ));
         }
 
-        self.errors
-            .push(errors::ambiguous_trait_method_call(method, call_site_span));
+        let error = self.ambiguous_method_call(method, &best, receiver_ty, call_site_span);
+        self.errors.push(error);
         Some(ResolvedType::Unknown)
     }
 
@@ -706,7 +735,7 @@ impl TypeChecker {
             return Some(ResolvedType::Unknown);
         }
         let mut candidates = Vec::new();
-        for bound in &active_bounds {
+        for (position, bound) in active_bounds.iter().enumerate() {
             if let Some(entry) = self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span) {
                 if matches!(receiver_ty, ResolvedType::Ref(_)) && entry.info.receiver == Some(Receiver::Mutable) {
                     continue;
@@ -721,6 +750,7 @@ impl TypeChecker {
                 candidates.push(MethodCandidate {
                     info: entry.info,
                     dispatch: Some(dispatch),
+                    adoption: Some(position),
                 });
             }
         }

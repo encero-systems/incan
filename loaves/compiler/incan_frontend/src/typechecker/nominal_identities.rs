@@ -15,6 +15,13 @@ impl TypeChecker {
             .to_string()
     }
 
+    /// Render a checked type as the program spells it, for a diagnostic that names it in code to write or in a trait
+    /// instantiation (`Tag[int]`), with carriers named by their declarations.
+    pub(super) fn diagnostic_source_type(&self, ty: &ResolvedType) -> String {
+        ty.for_source_diagnostic(&self.type_info.declarations.named_type_identities)
+            .to_string()
+    }
+
     /// Render just a nominal head when an existing diagnostic names the declaration without its type arguments.
     pub(super) fn diagnostic_nominal_name<'a>(&'a self, name: &'a str) -> &'a str {
         diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities)
