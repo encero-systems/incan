@@ -121,8 +121,9 @@ fn literal_materialization(expression: &ast::Spanned<ast::Expr>, info: &TypeChec
     };
     if info
         .declarations
-        .newtype_construction
+        .named_type_identities
         .get(name)
+        .and_then(|identity| info.declarations.newtype_construction.get(identity))
         .is_some_and(|construction| construction.checked_constructor.is_some() || !construction.constraints.is_empty())
     {
         return false;

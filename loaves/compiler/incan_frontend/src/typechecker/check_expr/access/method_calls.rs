@@ -204,8 +204,7 @@ impl TypeChecker {
 
     /// Classify a checked member-call receiver without recovering ownership from its spelling.
     ///
-    /// The identifier resolution fact is authoritative for type expressions. A module-qualified constructor keeps
-    /// the callee's identity on the whole span of a call that produces an instance. `TypeToken[T]` results support
+    /// The identifier resolution fact is authoritative for type expressions. `TypeToken[T]` results support
     /// type-owned dispatch, including checked classmethod receiver values.
     pub(super) fn checked_member_receiver_surface(
         &self,
@@ -213,11 +212,10 @@ impl TypeChecker {
         base_ty: &ResolvedType,
     ) -> MemberBindingSurface {
         if matches!(base_ty, ResolvedType::TypeToken(_))
-            || (!matches!(&base.node, Expr::MethodCall(..))
-                && matches!(
-                    self.type_info.ident_kind(base.span),
-                    Some(IdentKind::TypeName | IdentKind::Trait)
-                ))
+            || matches!(
+                self.type_info.ident_kind(base.span),
+                Some(IdentKind::TypeName | IdentKind::Trait)
+            )
         {
             return MemberBindingSurface::Type;
         }

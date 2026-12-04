@@ -296,10 +296,18 @@ pub fn is_direct_native_rusttype_alias(newtype: &ast::NewtypeDecl, type_info: &T
 /// generic trait adoption or owner parameters; lint suppressions change nothing at run time. Associated type targets
 /// are resolved by checking into the retained method frames and trait implementation identities. Interop edges and
 /// method partials require additional representation facts and remain outside this profile. Bare and module-qualified
-/// JSON protocol derives use the checker's canonical serde selections, as on models.
-pub fn is_direct_replacement_checked_newtype(newtype: &ast::NewtypeDecl, type_info: &TypeCheckInfo) -> bool {
+/// JSON protocol derives use the checker's canonical serde selections, as on models. `span` is the declaration's own
+/// span, whose checked identity keys its construction facts.
+pub fn is_direct_replacement_checked_newtype(
+    span: ast::Span,
+    newtype: &ast::NewtypeDecl,
+    type_info: &TypeCheckInfo,
+) -> bool {
     let selections = type_info.declarations.body_ir_newtype_derives.get(&newtype.name);
-    let Some(facts) = type_info.declarations.newtype_construction.get(&newtype.name) else {
+    let Some(identity) = type_info.declarations.declaration_identities.get(&span) else {
+        return false;
+    };
+    let Some(facts) = type_info.declarations.newtype_construction.get(identity) else {
         return false;
     };
     if (!facts.constraints.is_empty() || facts.checked_constructor.is_some())
@@ -308,7 +316,7 @@ pub fn is_direct_replacement_checked_newtype(newtype: &ast::NewtypeDecl, type_in
             .flatten()
             .chain(facts.automatic_derives.iter())
             .any(|selection| selection == "serde::Deserialize")
-        && checked_json::checked_deserialize_selection(newtype, type_info).is_none()
+        && checked_json::checked_deserialize_selection(newtype, identity, type_info).is_none()
     {
         return false;
     }

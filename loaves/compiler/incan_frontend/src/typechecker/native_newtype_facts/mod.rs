@@ -87,7 +87,7 @@ impl NativeFactGuard {
             Self::Owner(span, name, identity, construction, parameter, binder_identity) => {
                 info.declarations.declaration_identities.get(span) == Some(identity)
                     && info.declarations.named_type_identities.get(name) == Some(identity)
-                    && info.declarations.newtype_construction.get(name) == Some(construction.as_ref())
+                    && info.declarations.newtype_construction.get(identity) == Some(construction.as_ref())
                     && info.declarations.named_type_identities.get(parameter) == binder_identity.as_ref()
             }
         }

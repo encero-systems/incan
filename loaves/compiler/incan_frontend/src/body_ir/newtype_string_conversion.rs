@@ -20,7 +20,7 @@ pub(super) fn automatic_candidate(
     if !matches!(owner.origin, SymbolOrigin::Module(_)) {
         return bir::NewtypeStringConversion::Unselected;
     }
-    let Some(facts) = info.declarations.newtype_construction.get(&source.name) else {
+    let Some(facts) = info.declarations.newtype_construction.get(owner) else {
         return bir::NewtypeStringConversion::Unselected;
     };
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, info, &facts.type_params);

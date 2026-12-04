@@ -1,8 +1,8 @@
 //! Validated-newtype coercions, rigid type parameters, and type compatibility.
 
 use super::{
-    CollectionTypeId, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, StringLikeId, SurfaceTypeKind,
-    TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo, UNION_TYPE_NAME,
+    CanonicalSymbolId, CollectionTypeId, HashMap, HashSet, MethodInfo, NewtypeInfo, ResolvedType, Span, StringLikeId,
+    SurfaceTypeKind, TraitId, TypeBoundInfo, TypeChecker, TypeCompatibilityDepthGuard, TypeInfo, UNION_TYPE_NAME,
     ValidatedNewtypeCoercionInfo, ValidatedNewtypeCoercionMode, ValidatedNewtypeCoercionStep, builtin_traits,
     collection_type_id, conventions, errors, helpers, numeric_type_id_for_compat, numeric_type_losslessly_widens_to,
     stringlike_type_id, surface_types, type_info,
@@ -111,21 +111,25 @@ impl TypeChecker {
             visiting.remove(target_name);
             return Some(Vec::new());
         }
-        let ctor = self.validated_newtype_ctor_name(target_name, &newtype);
+        let owner_identity = self.checked_nominal_type_identities().get(target_name).cloned();
+        let ctor = owner_identity
+            .as_ref()
+            .and_then(|owner| self.validated_newtype_ctor(owner, &newtype));
         let ctor_identity = ctor
             .as_deref()
             .and_then(|name| newtype.methods.get(name))
             .and_then(|method| method.identity.clone());
+        let constraints = if ctor.is_some() {
+            Vec::new()
+        } else {
+            newtype.constraints.clone()
+        };
         steps.push(ValidatedNewtypeCoercionStep {
             newtype_name: target_name.clone(),
-            owner_identity: self.checked_nominal_type_identities().get(target_name).cloned(),
+            owner_identity,
             ctor,
             ctor_identity,
-            constraints: if self.validated_newtype_ctor_name(target_name, &newtype).is_some() {
-                Vec::new()
-            } else {
-                newtype.constraints.clone()
-            },
+            constraints,
         });
         visiting.remove(target_name);
         Some(steps)
@@ -140,7 +144,7 @@ impl TypeChecker {
     }
 
     /// Retain a selected hook in the consumer's owner binding, including when an import renamed that owner.
-    /// The caller must first validate the hook through `validated_newtype_ctor_name`; only its proven Ok owner is
+    /// The caller must first validate the hook through `validated_newtype_ctor`; only its proven Ok owner is
     /// rebound, preserving the original parameters, error type, and canonical method identity.
     pub(super) fn newtype_constructor_binding(
         method: &MethodInfo,
@@ -160,9 +164,17 @@ impl TypeChecker {
         }
     }
 
-    /// Return the checked-construction hook only when its collected signature returns this newtype's exact owner.
-    /// Source aliases and retained carriers compare through their admitted declaration identities.
+    /// Return the checked-construction hook of the newtype a source name binds here, asked by that binding's
+    /// declaration identity; a name that binds no newtype declaration has no hook.
     pub fn validated_newtype_ctor_name(&self, newtype_name: &str, newtype: &NewtypeInfo) -> Option<String> {
+        let owner = self.checked_nominal_type_identities().get(newtype_name).cloned()?;
+        self.validated_newtype_ctor(&owner, newtype)
+    }
+
+    /// Return the checked-construction hook only when its collected signature returns the declaration `owner`.
+    /// Whether the Ok type denotes that declaration is one question about identities: `Self`, or a nominal type whose
+    /// spelling (a source name, an import alias, a retained carrier) this module's nominal scope binds to `owner`.
+    pub(super) fn validated_newtype_ctor(&self, owner: &CanonicalSymbolId, newtype: &NewtypeInfo) -> Option<String> {
         let method = newtype.methods.get(conventions::NEWTYPE_FROM_UNDERLYING_METHOD)?;
         if method.receiver.is_some() || method.params.len() != 1 {
             return None;
@@ -177,11 +189,14 @@ impl TypeChecker {
             return None;
         }
         let ok_ty = result_args.first()?;
-        if !(matches!(ok_ty, ResolvedType::Named(name) if name == newtype_name)
-            || matches!(ok_ty, ResolvedType::SelfType)
-            || self.retained_nominal_types_compatible(ok_ty, &ResolvedType::Named(newtype_name.to_owned()))
-                == Some(true))
-        {
+        let denotes_owner = match ok_ty {
+            ResolvedType::SelfType => true,
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _) => {
+                self.checked_nominal_type_identities().get(name) == Some(owner)
+            }
+            _ => false,
+        };
+        if !denotes_owner {
             return None;
         }
         let err_ty = result_args.get(1)?;

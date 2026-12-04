@@ -26,7 +26,7 @@ pub(super) fn has_checked_string_payload(
     let NewtypeDeserialize::Checked(hook) = &declaration.newtype_deserialize else {
         return false;
     };
-    let Some(facts) = info.declarations.newtype_construction.get(&declaration.name) else {
+    let Some(facts) = info.declarations.newtype_construction.get(owner) else {
         return false;
     };
     arguments == [IncanType::Primitive(IncanPrimitiveType::Str)]
@@ -66,11 +66,13 @@ pub(super) fn has_checked_string_payload(
 /// This is the single selection boundary for admission and nominal collection. Source parameter flags must agree
 /// with the owned input contract even when normalized call bindings erase mutability. Consumer-side corruption
 /// checks independently validate the retained hook body and closed contract before native serde is allowed.
+/// `identity` is the declaration's checked identity, which keys its construction facts.
 pub(super) fn checked_deserialize_selection(
     source: &ast::NewtypeDecl,
+    identity: &CanonicalSymbolId,
     info: &TypeCheckInfo,
 ) -> Option<CanonicalSymbolId> {
-    let facts = info.declarations.newtype_construction.get(&source.name)?;
+    let facts = info.declarations.newtype_construction.get(identity)?;
     let selections = info.declarations.body_ir_newtype_derives.get(&source.name)?;
     if !selections
         .iter()
