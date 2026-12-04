@@ -54,13 +54,17 @@ fn checked_type(source: &str, at: &str) -> Result<ResolvedType, Box<dyn std::err
 
 /// A function `run` with the body `lines` (each indented once), beside the import of `stop`.
 fn in_function(lines: &str) -> String {
-    format!("from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int]) -> None:\n{lines}\n")
+    format!(
+        "from rust::demo import stop\n\n\ndef run(flag: bool, items: list[int], held: (int) -> int) -> None:\n{lines}\n"
+    )
 }
 
+/// Verify that an expression's result is `Never` when one of its required operands cannot return.
 #[test]
 fn an_expression_with_a_never_operand_is_never() -> Result<(), Box<dyn std::error::Error>> {
     let cases = [
         ("    value = stop()(1)\n    println(value)", "stop()(1)"),
+        ("    value = held(stop())\n    println(value)", "held(stop())"),
         ("    value = stop().abs()\n    println(value)", "stop().abs()"),
         ("    value = stop().real\n    println(value)", "stop().real"),
         ("    value = stop()[0]\n    println(value)", "stop()[0]"),

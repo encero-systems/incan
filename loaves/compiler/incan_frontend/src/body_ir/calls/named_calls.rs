@@ -7,7 +7,7 @@ use super::{
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
-    /// Lower a call to a locally held callable value, a nominal construction, or a direct named function.
+    /// Lower a call to a held callable value, a nominal construction, or a direct named function.
     ///
     /// A bare identifier that resolves to one of this body's locals is deliberately a
     /// [`bir::CallableTarget::Local`] call: it carries the local read's ownership fact, so a closure's lexical
@@ -15,8 +15,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// enforces the stored value's fixed callable contract before any call arguments are lowered. An identifier the
     /// typechecker resolved to a `model`/`class` construction lowers to a constructor aggregate instead of a call
     /// (see [`Self::lower_nominal_construction`]) -- construction is not invocation, and representing it as a call
-    /// would invite a consumer to execute it as one. Any other bare identifier remains a direct
-    /// [`bir::Callee::Function`] call.
+    /// would invite a consumer to execute it as one. A canonical static identity selects a read of its value;
+    /// a function declaration selects a direct [`bir::Callee::Function`] call.
     ///
     /// Every one of those paths binds its arguments through the same [`plan_declared_args`] planner and records the
     /// result as a [`bir::ArgumentBinding`], so named, out-of-order, and defaulted spellings resolve identically
@@ -46,10 +46,48 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return value;
         }
         self.settle_open_call_arguments(span, args);
-        let ast::Expr::Ident(name) = &callee.node else {
-            return self.lower_evaluated_callable_call(callee, type_args, args, span, scope, out);
-        };
-        self.lower_named_call(callee, name.clone(), &call, out)
+        if let ast::Expr::Ident(name) = &callee.node {
+            return self.lower_named_call(callee, name.clone(), &call, out);
+        }
+        self.lower_evaluated_callable_call(callee, &call, out)
+    }
+
+    /// Evaluate the held function and arguments in source order up to the argument that cannot return. The checked
+    /// `Never` result needs no argument binding or indirect call because execution cannot reach either operation.
+    pub(super) fn lower_held_call_with_never_argument(
+        &mut self,
+        callee: &ast::Spanned<ast::Expr>,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+    ) -> Option<bir::Operand> {
+        if !matches!(self.resolve_ty(call.span), IncanType::Never) {
+            return None;
+        }
+        let mut arguments = call.args.iter().map(|arg| match arg {
+            ast::CallArg::Positional(expr)
+            | ast::CallArg::Named(_, expr)
+            | ast::CallArg::PositionalUnpack(expr)
+            | ast::CallArg::KeywordUnpack(expr) => expr,
+        });
+        let never = arguments
+            .clone()
+            .position(|arg| matches!(self.resolve_ty(arg.span), IncanType::Never))?;
+        for expression in std::iter::once(callee).chain(arguments.by_ref().take(never)) {
+            let value = self.lower_expr_to_operand(expression, call.scope, out);
+            if matches!(&value, bir::Operand::Place(read) if read.place.global().is_some() || !read.place.projection.is_empty())
+            {
+                self.push_assign_temp(
+                    bir::Rvalue::Use(value),
+                    self.resolve_ty(expression.span),
+                    call.scope,
+                    hir_span(expression.span),
+                    out,
+                );
+            }
+        }
+        arguments
+            .next()
+            .map(|arg| self.lower_expr_to_operand(arg, call.scope, out))
     }
 
     /// Lower compiler-retained direct-call forms before open argument settlement and ordinary name dispatch.
@@ -246,7 +284,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         None
     }
 
-    /// Resolve explicit call-site arguments before selecting an operator, local callable or named declaration.
+    /// Select an operator, callable value, or named declaration using the checker's retained call facts.
     pub(super) fn lower_resolved_named_call(
         &mut self,
         callee: &ast::Spanned<ast::Expr>,
@@ -278,6 +316,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
         if let Some(&local) = self.bindings.get(&name) {
             return self.lower_local_callable_value(callee, &name, local, call, out);
+        }
+        if self
+            .type_info
+            .resolved_identity(callee.span)
+            .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Static)
+        {
+            return self.lower_evaluated_callable_call(callee, call, out);
         }
         self.lower_declared_named_call(callee, name, resolved_type_args, call, out)
     }
@@ -341,6 +386,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         call: &CallLoweringSite<'_>,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        if let Some(value) = self.lower_held_call_with_never_argument(callee, call, out) {
+            return value;
+        }
         let (args, span, scope, hir_span_value) = (call.args, call.span, call.scope, call.hir_span);
         let checked = self.resolve_ty(callee.span);
         let storage = &self.locals[local.index()].ty;
@@ -731,8 +779,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         Some(self.call_stored_callable(place, slots, args, span, scope, out))
     }
 
-    /// Call the callable a field expression reads, `(self.callback)(value)`: the field is read in place rather than
-    /// evaluated into an owned temporary, and the value it holds is called (#2948).
+    /// Call a stored instance field in place. A property or module storage read is evaluated by the ordinary
+    /// expression route so its getter or global storage access runs before the arguments.
     pub(super) fn lower_stored_callable_expression_call(
         &mut self,
         expression: &ast::Spanned<ast::Expr>,
@@ -741,14 +789,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
-        let mut field = expression;
-        while let ast::Expr::Paren(inner) = &field.node {
-            field = inner;
-        }
-        let ast::Expr::Field(base, name) = &field.node else {
+        let ast::Expr::Field(base, name) = &expression.node else {
             return None;
         };
-        let IncanType::Function { params, .. } = self.resolve_ty(field.span) else {
+        if self.is_property_read(expression.span) || self.is_module_namespace_span(base.span) {
+            return None;
+        }
+        let IncanType::Function { params, .. } = self.resolve_ty(expression.span) else {
             return None;
         };
         if params
@@ -758,10 +805,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             return None;
         }
         let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
-        let mut place = self.lower_checked_field_base(base, field.span, scope, out);
+        let mut place = self.lower_checked_field_base(base, expression.span, scope, out);
         place
             .projection
-            .extend(self.lower_checked_field_projections(base, name, field.span));
+            .extend(self.lower_checked_field_projections(base, name, expression.span));
         Some(self.call_stored_callable(place, slots, args, span, scope, out))
     }
 

@@ -1,0 +1,32 @@
+# behavior: a held function and earlier arguments are evaluated before an argument of type Never ends execution (#3865, #3862)
+# expect-stdout:
+#   callee
+#   first
+# expect-exit: 3
+
+from rust::std::process import exit
+from first_value import FIRST
+
+
+def combine(first: int, second: int, third: int) -> int:
+    """Report when the held function is invoked."""
+    println("invoked")
+    return first + second + third
+
+
+def choose() -> (int, int, int) -> int:
+    """Produce the function value and record when it is evaluated."""
+    println("callee")
+    return combine
+
+
+def report(label: str) -> int:
+    """Report when an argument is evaluated."""
+    println(label)
+    return 1
+
+
+def main() -> None:
+    """Evaluate the held call up to the argument that stops execution."""
+    result: str = choose()(FIRST, exit(3), report("last"))
+    println(result)
