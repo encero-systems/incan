@@ -28,3 +28,33 @@ pub model Stamped:
 
     pub label: str
     pub mark: str = stamp("imported default")
+
+
+pub def tag(label: str) -> str:
+    """
+    Print `label` when called, so the caller sees that a field named `tag` calls this function.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(f"tag {label}")
+    return label
+
+
+pub model Named:
+    """Fields named like the imported function and this module's function their defaults call."""
+
+    pub label: str
+    pub stamp: str = stamp("imported model")
+    pub tag: str = tag("imported model")
+
+
+pub class NamedClass:
+    """The same fields on a class declared in this module."""
+
+    pub label: str
+    pub stamp: str = stamp("imported class")
+    pub tag: str = tag("imported class")
