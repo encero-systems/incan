@@ -76,6 +76,7 @@ mod generated_members;
 mod indexing;
 mod iterator_calls;
 mod member_access;
+mod method_ambiguity;
 mod method_call_targets;
 mod method_calls;
 mod method_resolution;
@@ -121,6 +122,9 @@ struct EnumVariantInstantiation {
 struct MethodCandidate {
     info: MethodInfo,
     dispatch: Option<crate::typechecker::ResolvedMethodDispatch>,
+    /// The position, among the receiver's adoptions or bounds, of the trait instantiation the method comes from; an
+    /// ambiguity names its candidates in that order.
+    adoption: Option<usize>,
 }
 
 /// Source method lookup context; shared borrowed receivers exclude mutable declarations before arguments are checked.
