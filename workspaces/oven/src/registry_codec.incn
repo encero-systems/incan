@@ -5,6 +5,10 @@ from std.fs import MappedView
 from std.io import BytesIO, Endian, _BytesIO
 from registry_units import RegistryUnit
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract import RegistryRequest
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+
+pub const REGISTRY_PAGE_SCHEMA: str = "incan.registry-page/3"
 
 
 pub model Catalog:
@@ -13,6 +17,7 @@ pub model Catalog:
     pub units: list[RegistryUnit]
     pub listings: list[str]
     pub artifacts: list[str]
+    pub offers: list[RegistryOffer]
 
 
 model Reader:
@@ -55,6 +60,20 @@ model Reader:
             found.append(self.text()?)
         return Ok(found)
 
+    def flag(mut self) -> Result[bool, str]:
+        """Read a boolean whose wire value must be zero or one."""
+        value = self.number()?
+        if value > 1:
+            return Err("registry page flag is not a boolean")
+        return Ok(value == 1)
+
+    def offer(mut self) -> Result[RegistryOffer, str]:
+        """Read one declared offer from the same immutable page as its compiled products."""
+        request = RegistryRequest(
+            loaf=self.text()?, requirement=self.text()?, features=self.texts()?, default_features=self.flag()?,
+        )
+        return Ok(RegistryOffer(request=request, version=self.text()?, defines_default=self.flag()?))
+
     def unit(mut self) -> Result[RegistryUnit, str]:
         """Decode a row in the versioned field order; booleans have exactly two encodings."""
         loaf = self.text()?
@@ -80,7 +99,7 @@ model Reader:
 pub def decode(view: MappedView) -> Result[Catalog, str]:
     """Read a versioned table, refusing unknown versions, truncated rows, duplicate entries and trailing bytes."""
     mut reader = Reader(view=view)
-    if reader.text()? != "incan.registry-page/2":
+    if reader.text()? != REGISTRY_PAGE_SCHEMA:
         return Err("unsupported registry page version")
     count = reader.number()?
     if count > (view.len() - reader.offset) // 128:
@@ -97,9 +116,15 @@ pub def decode(view: MappedView) -> Result[Catalog, str]:
         units.append(unit)
         listings.append(reader.text()?)
         artifacts.append(reader.text()?)
+    offer_count = reader.number()?
+    if offer_count > (view.len() - reader.offset) // 48:
+        return Err("registry page offers run past the page")
+    mut offers: list[RegistryOffer] = []
+    for _index in range(offer_count):
+        offers.append(reader.offer()?)
     if reader.offset != view.len():
         return Err("registry page has trailing bytes")
-    return Ok(Catalog(units=units, listings=listings, artifacts=artifacts))
+    return Ok(Catalog(units=units, listings=listings, artifacts=artifacts, offers=offers))
 
 
 pub def encode(catalog: Catalog) -> Result[bytes, str]:
@@ -107,13 +132,28 @@ pub def encode(catalog: Catalog) -> Result[bytes, str]:
     if len(catalog.units) != len(catalog.listings) or len(catalog.units) != len(catalog.artifacts):
         return Err("registry page observation rows differ from its units")
     buffer = BytesIO(b"")
-    put_text(buffer, "incan.registry-page/2")?
+    put_text(buffer, REGISTRY_PAGE_SCHEMA)?
     put_number(buffer, len(catalog.units))?
     for index in range(len(catalog.units)):
         put_unit(buffer, catalog.units[index])?
         put_text(buffer, catalog.listings[index])?
         put_text(buffer, catalog.artifacts[index])?
+    put_number(buffer, len(catalog.offers))?
+    for offer in catalog.offers:
+        put_text(buffer, offer.request.loaf)?
+        put_text(buffer, offer.request.requirement)?
+        put_texts(buffer, offer.request.features)?
+        put_flag(buffer, offer.request.default_features)?
+        put_text(buffer, offer.version)?
+        put_flag(buffer, offer.defines_default)?
     return Ok(buffer.getvalue())
+
+
+def put_flag(buffer: _BytesIO, flag: bool) -> Result[None, str]:
+    """Write the canonical one-bit value in the registry page's scalar representation."""
+    if flag:
+        return put_number(buffer, 1)
+    return put_number(buffer, 0)
 
 
 def put_unit(buffer: _BytesIO, unit: RegistryUnit) -> Result[None, str]:

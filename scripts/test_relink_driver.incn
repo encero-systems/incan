@@ -9,7 +9,9 @@ from std.hash import sha256
 from std.json import JsonValue
 from std.tempfile import TemporaryDirectory
 from pub::internal_models.unit_admission import decode_unit_admission
+from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 from native_build import runtime_root, share_seed_generations
+from registry_checksums import REGISTRY_CHECKSUMS
 from relink_driver import (
     CANDIDATE_HOME,
     Relink,
@@ -640,6 +642,9 @@ def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
     oven = repo.joinpath("workspaces/oven")
     make_directory(oven.joinpath("src"))?
     write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"workspaces/oven\"]\n")?
+    pins = repo.joinpath(REGISTRY_CHECKSUMS)
+    make_directory(pins.parent())?
+    write(pins, "{\"checksums\":{},\"source_archives\":{},\"feature_defaults\":{}}")?
     io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
     io_result(oven.joinpath("src/toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
     _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
@@ -787,9 +792,12 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
                 assert reason.startswith("relink stopped before its commit, and the home is unchanged"), reason
                 assert candidate.0 in reason, reason
         assert installation_state(home)? == installed, f"the {attempt} stopped candidate changed the installation"
-        driver = manifest_path(candidate.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
+        candidate_toolchain = candidate.joinpath(TOOLCHAIN_DIRECTORY)
+        driver = manifest_path(candidate_toolchain, "driver")?
         assert not driver.endswith("bin/incan-rustc-driver-a"), f"the {attempt} candidate kept the home's driver"
-        assert not candidate.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves").exists(), "providers were not withdrawn"
+        assert not candidate_toolchain.joinpath("loaves").exists(), "providers were not withdrawn"
+        closure = json_result(JsonValue.parse(read(candidate_toolchain.joinpath("registry/closure.json"))?))?
+        assert len(required_items(closure, DECLARED_SUPPLY)?) == 0
         candidates = [entry.name() for entry in io_result(home.iterdir())? if CANDIDATE_HOME in entry.name()]
         assert candidates == [CANDIDATE_HOME], f"after the {attempt} relink the home holds {candidates}"
         assert not candidate.joinpath("left-by-the-first").exists(), "the second relink kept the first candidate"
@@ -825,11 +833,14 @@ def tree_state(directory: Path) -> Result[list[str], str]:
 
 
 def observed_home(root: Path, records_source: bool) -> Result[Path, str]:
-    """A home whose manifest names the driver's schema and may record the fixture's Oven source identity."""
+    """A home with a seed registry closure, a driver schema and an optional Oven source identity."""
     home = root.joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
-    make_directory(toolchain)?
+    registry = toolchain.joinpath("registry")
+    make_directory(registry)?
+    write(registry.joinpath("closure.json"), "{\"schema\":\"incan.oven.closure/1\",\"externs\":{},\"units\":[]}")?
     mut named = "\"unit_descriptor_schema\":\"unadmitted_rust\","
+    named += "\"registry_units\":\"registry/closure.json\","
     if records_source:
         named += f"\"{OVEN_SOURCE}\":{FIXTURE_OVEN_SOURCE},"
     write_manifest(toolchain, MANIFEST_HEAD + named + "\"search\":[]}")?

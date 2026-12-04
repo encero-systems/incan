@@ -11,7 +11,7 @@ from rust::checksum import hash
 from rust::foreign_math import fabs
 from rust::libc import WEXITSTATUS
 from rust::serde_json import Value as PublicValue
-from rust::serde_json::value import Value as ModuleValue, RawValue
+from rust::serde_json::value import Value as ModuleValue
 from rust::serde_json::de import from_slice
 from rust::serde_json import from_slice as public_from_slice
 from rust::sha2 import Sha256
