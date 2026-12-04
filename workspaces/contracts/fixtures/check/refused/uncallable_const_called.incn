@@ -1,0 +1,13 @@
+# behavior: a call of a const whose type cannot be called is refused by the check at the call, "'LIMIT' has type 'int', which cannot be called", in a function body and in a field default alike, instead of passing the check and failing at a later stage (#3847)
+# expect-diagnostic: INCAN-T0001
+
+const LIMIT: int = 3
+
+
+model Settings:
+    limit: int = LIMIT()
+
+
+def main() -> None:
+    println(LIMIT())
+    println(Settings().limit)

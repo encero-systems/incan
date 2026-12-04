@@ -1,0 +1,11 @@
+# behavior: a call of a local or a parameter whose type cannot be called is refused by the check at the call, "'count' has type 'int', which cannot be called" and "'name' has type 'str', which cannot be called", instead of passing the check and failing at a later stage (#3847)
+# expect-diagnostic: INCAN-T0001
+
+def twice(count: int) -> int:
+    return count()
+
+
+def main() -> None:
+    name = "incan"
+    println(name())
+    println(twice(3))
