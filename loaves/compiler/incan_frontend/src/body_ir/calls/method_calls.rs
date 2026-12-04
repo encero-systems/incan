@@ -557,39 +557,36 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// Invoke a checked callable expression through its evaluated value, retaining source evaluation order.
     ///
-    /// The expression's retained function signature owns argument binding. A call result or closure expression is an
-    /// owned value evaluated before its arguments. A field read, `(self.callback)(value)`, calls the value the field
-    /// holds in place (#2948). Reads of other callable storage, explicit type applications, rest parameters and open
-    /// carriers remain named refusals; no declaration is selected by source spelling.
+    /// The checked function signature owns argument binding. Parentheses are transparent. Frame locals and stored
+    /// fields retain their existing place reads. Other callable expressions, including a static read or indexed
+    /// value, are evaluated once before the arguments and called through their resulting local place.
     pub(super) fn lower_evaluated_callable_call(
         &mut self,
-        expression: &ast::Spanned<ast::Expr>,
-        type_args: &[ast::Spanned<ast::Type>],
-        args: &[ast::CallArg],
-        span: ast::Span,
-        scope: bir::ScopeId,
+        mut expression: &ast::Spanned<ast::Expr>,
+        call: &CallLoweringSite<'_>,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        let hir_span_value = hir_span(span);
-        // A callee of type Never does not return: the call is never made, and its value is the callee's (#3862).
+        let (type_args, args, span, scope, hir_span_value) =
+            (call.type_args, call.args, call.span, call.scope, call.hir_span);
+        while let ast::Expr::Paren(inner) = &expression.node {
+            expression = inner;
+        }
+        // The callee itself ends evaluation before argument binding when its checked type is Never (#3862).
         if matches!(self.resolve_ty(expression.span), IncanType::Never) {
             return self.lower_expr_to_operand(expression, scope, out);
         }
-        if type_args.is_empty()
-            && let Some(value) = self.lower_stored_callable_expression_call(expression, args, span, scope, out)
-        {
+        if let Some(value) = self.lower_held_call_with_never_argument(expression, call, out) {
             return value;
         }
-        if !matches!(
-            expression.node,
-            ast::Expr::Call(..) | ast::Expr::MethodCall(..) | ast::Expr::Closure(..)
-        ) {
-            return self.unsupported_operand(
-                "callable expression without a retained owned evaluation".to_string(),
-                scope,
-                hir_span_value,
-                out,
-            );
+        if type_args.is_empty() {
+            if let ast::Expr::Ident(name) = &expression.node
+                && let Some(&local) = self.bindings.get(name)
+            {
+                return self.lower_local_callable_value(expression, name, local, call, out);
+            }
+            if let Some(value) = self.lower_stored_callable_expression_call(expression, args, span, scope, out) {
+                return value;
+            }
         }
         let ty = self.resolve_ty(expression.span);
         let IncanType::Function { params, .. } = &ty else {

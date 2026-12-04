@@ -444,7 +444,8 @@ impl TypeChecker {
         None
     }
 
-    /// Infer callable values and operator receivers only after declaration-specific call policies decline.
+    /// Infer callable values and operator receivers after declaration-specific policies decline. Checked operands
+    /// of type `Never` end evaluation before the held function can be invoked.
     pub(super) fn check_direct_value_call(&mut self, call: &DirectCallSite<'_>) -> ResolvedType {
         let (callee, type_args, args, span, expected_return_ty) = (
             call.callee,
@@ -472,6 +473,9 @@ impl TypeChecker {
                 }
                 let resolved_params = Self::substitute_callable_params(&params, &type_bindings);
                 let arg_types = self.check_call_arg_types_for_params(args, &resolved_params);
+                if let Some(never) = Self::never_after_operands(&arg_types) {
+                    return never;
+                }
                 self.validate_callable_arg_bindings(
                     "<callable>",
                     &resolved_params,
