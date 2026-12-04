@@ -1,7 +1,7 @@
 """
 A home relink leaves the home holding what a release install holds, its Oven and compiler of one generation: a
 toolchain installed from an archive the release's own pack wrote, so the standard Loaves' native closures are relocated
-into it and its standard sources are this tree's, and an Oven that reads the relinked compiler's unit schema. It builds
+into it and its standard sources are this tree's, and an Oven built for this tree's sources. It builds
 that generation in a candidate home beside the installation and commits it last, as a release install does.
 """
 
@@ -15,23 +15,21 @@ from release_support import digest
 const ROUND_TRIP_PROGRAM: str = "def main() -> None:\n    println(\"one generation\")\n"
 
 
-pub def build_conductor(context: NativeContext, schema: str) -> Result[Path, str]:
+pub def build_conductor(context: NativeContext) -> Result[Path, str]:
     """
     Build this tree's Oven with the home's own Oven and compiler before the driver changes, as a release's seed builds
-    its first Oven: the relinked compiler reads the unit schema `schema`, which the home's Oven does not write. A home
-    whose Oven and compiler are of different generations cannot build it, and the refusal says so; the home is
-    unchanged.
+    its first Oven. The source question did not establish that the home's Oven matches this tree. If the seed pair
+    cannot build the replacement, the home keeps its current installation.
     """
     match build_tool(context, "oven", false, "relink-conductor-build"):
         Ok(oven) => return Ok(oven)
         Err(reason) =>
             stopped = "relink stopped before the driver changed, and the home is unchanged: "
-            moved = f"the relinked compiler reads the unit schema `{schema}`, "
-            replaced = "so this tree's Oven must replace the home's, "
+            replaced = "this tree's source identity requires a replacement Oven, "
             failed = "and the home's Oven and compiler could not build it. "
             generations = "An Oven and a compiler of different generations cannot; "
             cure = "relink a home installed from a release bundle."
-            return Err(stopped + moved + replaced + failed + generations + cure + f"\n{reason}")
+            return Err(stopped + replaced + failed + generations + cure + f"\n{reason}")
 
 
 pub def stopped_before_commit(reason: str, candidate: Path) -> str:

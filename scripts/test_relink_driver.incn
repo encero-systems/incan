@@ -27,6 +27,7 @@ from relink_driver import (
     withdraw_seed_providers,
 )
 from relink_home import require_one_generation
+from relink_source import OVEN_SOURCE, oven_source_answer, oven_source_decision
 from release_support import TOOLCHAIN_DIRECTORY, digest
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
@@ -34,6 +35,33 @@ from check_support import io_result, json_result, make_directory, read, required
 const MANIFEST_HEAD: str = "{\"driver\":\"bin/incan-rustc-driver-a\",\"sysroot\":\"sysroot\",\"externs\":[],"
 # Where the entry directory sits in an installed registry path `registry/entries/sha256-DIGEST/...`.
 const ENTRY_COMPONENT: int = 2
+const FIXTURE_OVEN_SOURCE: str = """
+{"rule":"incan.project.sources/1","digest":"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}
+"""
+
+
+def test_relink_keeps_only_an_oven_with_the_same_source_identity() -> Result[None, str]:
+    """A same-rule match keeps the Oven. Each other source answer takes the replacement path."""
+    text = FIXTURE_OVEN_SOURCE
+    identity = json_result(JsonValue.parse(text))?
+    installed = JsonValue.object({OVEN_SOURCE: identity})
+    known = oven_source_answer(Some(0), text, "")?
+    assert oven_source_decision(installed, known).keep, "the same source identity must retain the Oven"
+    old_rule = json_result(JsonValue.parse(text.replace("sources/1", "sources/0")))?
+    changed = json_result(JsonValue.parse(text.replace("0123456789", "1123456789")))?
+    for different in [
+        JsonValue.object({}),
+        JsonValue.object({OVEN_SOURCE: old_rule}),
+        JsonValue.object({OVEN_SOURCE: changed}),
+    ]:
+        assert not oven_source_decision(different, known).keep, "the recorded rule and digest must both match"
+    unavailable = oven_source_answer(Some(3), "", "source identity unavailable for Loaf `runtime`")?
+    unknown = oven_source_answer(Some(2), "", "incan build: unknown option `--source-identity`")?
+    for absent in [unavailable, unknown]:
+        decision = oven_source_decision(installed, absent)
+        assert not decision.keep and decision.identity is None, "the candidate must replace and ask its new Oven"
+    assert oven_source_answer(Some(1), "", "no root loaf.toml").is_err(), "a broken project must refuse the relink"
+    return Ok(None)
 
 
 def test_compiler_home_reports_each_manifest_change() -> Result[None, str]:
@@ -655,6 +683,13 @@ unless action == "build" && flag == "--profile" && profile == "release"
   abort "unexpected home Oven invocation: #{ARGV.inspect}"
 end
 
+if ARGV[4] == "--source-identity"
+  root = File.dirname(ENV.fetch("INCAN_HOME"))
+  File.open(File.join(root, "requests"), "ab") { |requests| requests.puts("source") }
+  puts 'PROJECT_SOURCE'
+  exit
+end
+
 def record(observation)
   File.open(File.join(__dir__, "requests"), "ab") { |requests| requests.puts(observation.join(":")) }
 end
@@ -684,44 +719,45 @@ end
 """
 
 
-def test_a_home_relink_builds_this_trees_oven_before_the_driver_changes_when_the_schema_moves() -> Result[None, str]:
+def test_a_home_relink_builds_this_trees_oven_when_its_source_identity_is_missing() -> Result[None, str]:
     """
-    When the relinked driver reads a unit schema the home's manifest does not name, the home's own Oven builds this
-    tree's Oven after the driver and before the driver changes, from the seed's tool source as a release's seed builds
-    its first Oven. A relink that cannot build it stops with the home unchanged.
+    A missing Oven source record calls for a new Oven even when the unit schema agrees. The home's pair builds it
+    before the driver changes, using the seed's tool source. If that build refuses, the home keeps its installation.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    home = observed_home(root, "")?
-    match run(observed_home_relink(root, home, home_oven("unadmitted_rust"))?):
+    home = observed_home(root, false)?
+    relink = observed_home_relink(root, home, home_oven("unadmitted_rust"))?
+    before = digest(home.joinpath("bin/incan"))?
+    match run(relink):
         Ok(_) => assert false, "the fixture's home Oven builds no Oven"
         Err(reason) =>
             assert reason.startswith("relink stopped before the driver changed, and the home is unchanged"), reason
-            assert "`unadmitted_rust`" in reason, reason
+            assert "source identity requires a replacement Oven" in reason, reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "helper:seed\ndriver:candidate\noven:seed\n", observed
+    assert observed == "source\nhelper:seed\ndriver:candidate\noven:seed\n", observed
     driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
     assert driver.endswith("bin/incan-rustc-driver-a"), driver
-    assert io_result(home.joinpath("bin/incan").read_bytes())? == b"earlier oven", "a stopped relink replaced the Oven"
+    assert digest(home.joinpath("bin/incan"))? == before, "a stopped relink replaced the Oven"
     assert not home.joinpath(CANDIDATE_HOME).exists(), "a relink without this tree's Oven started a candidate"
     return Ok(None)
 
 
-def test_a_home_relink_keeps_the_homes_oven_when_the_schema_does_not_move() -> Result[None, str]:
+def test_a_home_relink_keeps_the_homes_oven_when_the_sources_match() -> Result[None, str]:
     """
-    When the relinked driver reads the unit schema the home's manifest names, the relink builds no Oven and goes on to
-    install the driver with the home's own Oven, here as far as the fixture driver's identity check.
+    With a matching Oven source identity, the relink proceeds directly to candidate driver installation, here as far
+    as the fixture driver's identity check.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    home = observed_home(root, "unadmitted_rust")?
+    home = observed_home(root, true)?
     match run(observed_home_relink(root, home, home_oven("unadmitted_rust"))?):
         Ok(_) => assert false, "the fixture driver passes no identity check"
         Err(reason) =>
             stopped = "relink stopped before its commit, and the home is unchanged: "
             assert reason.startswith(stopped + "standard Rust ABI driver identity failed"), reason
     observed = read(root.joinpath("requests"))?
-    assert observed == "helper:seed\ndriver:candidate\n", observed
+    assert observed == "source\nhelper:seed\ndriver:candidate\n", observed
     return Ok(None)
 
 
@@ -734,15 +770,15 @@ def test_a_stopped_candidate_leaves_the_home_as_it_was_and_the_next_relink_remov
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    home = observed_home(root, "unadmitted_rust")?
+    home = observed_home(root, true)?
     library = home.joinpath(TOOLCHAIN_DIRECTORY).joinpath("loaves/incan_stdlib_primitives/release/lib.rlib")
     make_directory(library.parent())?
     io_result(library.write_bytes(b"rlib"))?
-    installed = installation_state(home)?
     # The fixture driver passes the identity check and extracts an ABI; the fixture's helper is no program, so the
     # relink stops when the candidate's providers are readmitted.
     oven = home_oven("unadmitted_rust").replace("\"exit 1\", \"\"]", ADMITTED_DRIVER_ANSWERS)
     relink = observed_home_relink(root, home, oven)?
+    installed = installation_state(home)?
     candidate = home.joinpath(CANDIDATE_HOME)
     for attempt in ["first", "second"]:
         match run(relink):
@@ -788,24 +824,23 @@ def tree_state(directory: Path) -> Result[list[str], str]:
     return Ok(state)
 
 
-def observed_home(root: Path, schema: str) -> Result[Path, str]:
-    """A home whose manifest names `schema` for its compiler, or none when it is empty, with an Oven of its own."""
+def observed_home(root: Path, records_source: bool) -> Result[Path, str]:
+    """A home whose manifest names the driver's schema and may record the fixture's Oven source identity."""
     home = root.joinpath("home")
     toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
     make_directory(toolchain)?
-    mut named = ""
-    if schema != "":
-        named = f"\"unit_descriptor_schema\":\"{schema}\","
+    mut named = "\"unit_descriptor_schema\":\"unadmitted_rust\","
+    if records_source:
+        named += f"\"{OVEN_SOURCE}\":{FIXTURE_OVEN_SOURCE},"
     write_manifest(toolchain, MANIFEST_HEAD + named + "\"search\":[]}")?
     _ = fixture_sysroot(toolchain)?
     make_directory(home.joinpath("bin"))?
-    io_result(home.joinpath("bin/incan").write_bytes(b"earlier oven"))?
     return Ok(home)
 
 
 def home_oven(schema: str) -> str:
     """The observing home Oven, whose driver reads `schema`."""
-    return HOME_OVEN_OBSERVER.replace("DRIVER_SCHEMA", schema)
+    return HOME_OVEN_OBSERVER.replace("DRIVER_SCHEMA", schema).replace("PROJECT_SOURCE", FIXTURE_OVEN_SOURCE)
 
 
 def observed_home_relink(root: Path, home: Path, oven: str) -> Result[Relink, str]:
@@ -813,6 +848,7 @@ def observed_home_relink(root: Path, home: Path, oven: str) -> Result[Relink, st
     repo, seed = seeded_repository(root)?
     builder = root.joinpath("builder")
     executable(builder, oven)?
+    executable(home.joinpath("bin/incan"), oven)?
     mut relink = observed_relink(repo, root.joinpath("lane"), home, builder, seed)
     relink.install = true
     return Ok(relink)
