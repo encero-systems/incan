@@ -42,6 +42,7 @@ mod declared_direct_calls;
 mod direct_calls;
 mod function_overloads;
 mod generic_bounds;
+mod module_calls;
 mod open_values;
 mod rust_boundary;
 mod rust_callable_bounds;
@@ -68,7 +69,31 @@ struct DirectCallSite<'a> {
     expected_return_ty: Option<&'a ResolvedType>,
 }
 
+/// A selected call has one argument list and result destination, whether or not its syntax has a callee node.
+#[derive(Clone, Copy)]
+pub(super) struct ResolvedCallSite<'a> {
+    pub(super) callee_span: Option<Span>,
+    pub(super) type_args: &'a [Spanned<Type>],
+    pub(super) args: &'a [CallArg],
+    pub(super) span: Span,
+    pub(super) expected_return_ty: Option<&'a ResolvedType>,
+}
+
+impl<'a> DirectCallSite<'a> {
+    /// Borrow the argument contract after lookup has established the selected callee.
+    fn selected(&self) -> ResolvedCallSite<'a> {
+        ResolvedCallSite {
+            callee_span: Some(self.callee.span),
+            type_args: self.type_args,
+            args: self.args,
+            span: self.span,
+            expected_return_ty: self.expected_return_ty,
+        }
+    }
+}
+
 /// Return whether the last Rust path segment looks like a type name.
+
 fn rust_path_last_segment_looks_like_type(path: &str) -> bool {
     path.rsplit("::")
         .next()

@@ -1,9 +1,10 @@
 //! Checked builtin method, length, list repetition and module-qualified calls.
 
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, BuiltinCollectionHelperId, BuiltinFnId, CollectionTypeId, DeclaredSlot,
-    IdentKind, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind, SemanticSourceTargetKind,
-    ast, bir, collection_helpers, collections, fixed_elements, hir_span, legacy_enumerate_argument, slot_ordered_pair,
+    AbiV0RuntimeRequirement, BodyBuilder, BuiltinCollectionHelperId, BuiltinFnId, CallLoweringSite, CollectionTypeId,
+    DeclaredSlot, DirectCallDeclaration, IdentKind, IncanCallableParamKind, IncanPrimitiveType, IncanType,
+    ResolvedOperatorKind, ResolvedType, SemanticSourceTargetKind, ast, bir, collection_helpers, collections,
+    fixed_elements, hir_span, legacy_enumerate_argument, slot_ordered_pair,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -222,26 +223,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// eventual-output type; the private checker fact supplies that distinction.
     ///
     /// Returns `None` when the receiver is not a module, leaving every other receiver shape untouched.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn lower_module_qualified_call(
         &mut self,
         recv: &ast::Spanned<ast::Expr>,
         name: &str,
-        type_args: &[ast::Spanned<ast::Type>],
-        args: &[ast::CallArg],
-        span: ast::Span,
-        scope: bir::ScopeId,
+        callee_span: ast::Span,
+        call: &CallLoweringSite<'_>,
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
+        let (type_args, args, span, scope, hir_span_value) =
+            (call.type_args, call.args, call.span, call.scope, call.hir_span);
         if !self.is_module_namespace_span(recv.span) {
             return None;
         }
-        let hir_span_value = hir_span(span);
 
         // Without the call's own resolved identity there is no target: the module qualifier names where to look,
         // not what was found. Refusing here rather than falling through to the method path reports the construct
         // the source actually wrote.
-        let Some(canonical) = self.type_info.resolved_identity(span).cloned() else {
+        let Some(canonical) = self.type_info.resolved_identity(callee_span).cloned() else {
             return Some(self.unsupported_operand(
                 format!("module-qualified call `{name}` without a resolved canonical declaration"),
                 scope,
@@ -249,12 +248,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             ));
         };
+        if canonical.kind == SemanticSourceTargetKind::Static {
+            return Some(self.lower_qualified_static_callable(canonical, callee_span, call, out));
+        }
         if matches!(
             canonical.kind,
             SemanticSourceTargetKind::Model | SemanticSourceTargetKind::Class | SemanticSourceTargetKind::Newtype
         ) {
             if self.type_info.body_ir_constructor_field_binding(span).is_some() {
-                return Some(self.lower_nominal_construction(name, args, span, span, scope, out));
+                return Some(self.lower_nominal_construction(name, args, span, callee_span, scope, out));
             }
             let Some(slots) = self.supplied_module_constructor_slots(&canonical, args) else {
                 return Some(self.unsupported_operand(
@@ -268,7 +270,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 name,
                 args,
                 span,
-                span,
+                callee_span,
                 scope,
                 out,
                 (slots.len(), &slots),
@@ -280,45 +282,83 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return Some(self.unsupported_operand(description, scope, hir_span_value, out));
             }
         };
-        let declared: Option<Vec<DeclaredSlot>> = self
-            .type_info
-            .body_ir_call_site_callable_params(span)
-            .map(|params| params.iter().map(DeclaredSlot::from_checked_param).collect());
-        let (operands, binding) =
-            match self.bind_declared_args(&format!("function `{name}`"), declared, args, scope, out) {
-                Ok(bound) => bound,
-                Err(description) => {
-                    return Some(self.unsupported_operand(description, scope, hir_span_value, out));
-                }
-            };
-        let returned = self.resolve_ty(span);
-        let ty = if self.checked_module_async_call(&canonical, span) {
-            IncanType::Generic {
-                base: "Awaitable".to_owned(),
-                args: vec![returned],
-            }
-        } else {
-            returned
+        let declaration = DirectCallDeclaration {
+            is_async: self.checked_module_async_call(&canonical, span),
+            slots: self
+                .type_info
+                .body_ir_call_site_callable_params(span)
+                .map(|params| params.iter().map(DeclaredSlot::from_checked_param).collect()),
+            direct_call_id: None,
+            builtin: None,
+            canonical: Some(canonical),
         };
-        Some(self.push_call_temp(
-            // The declaration lives in another module, so it has no span identity in this one. `canonical` is the
-            // fact that survives the boundary, and it is the only one a consumer may dispatch on here.
-            bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
-                receiver_type: None,
-                name: name.to_string(),
-                direct_call_id: None,
-                canonical: Some(canonical),
-                builtin: None,
-                type_args: resolved_type_args,
-                binding,
-            })),
-            operands,
-            ty,
-            scope,
-            hir_span_value,
+        Some(self.lower_selected_named_call(
+            callee_span,
+            name.to_owned(),
+            resolved_type_args,
+            declaration,
             false,
+            call,
             out,
         ))
+    }
+
+    /// Read the same canonical static cell a by-name import reads, then invoke its function value.
+    fn lower_qualified_static_callable(
+        &mut self,
+        identity: super::CanonicalSymbolId,
+        callee_span: ast::Span,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+    ) -> bir::Operand {
+        if let Some(value) = self.lower_held_call_with_never_argument(call, out, |builder, out| {
+            // The call's result is Never, so only the owning declaration can supply the storage signature.
+            let Some(global) = builder
+                .global_place(identity.clone(), IncanType::Unknown)
+                .filter(|storage| matches!(&storage.ty, IncanType::Function { .. }))
+            else {
+                builder.unsupported_operand(
+                    "static callable without retained storage".into(),
+                    call.scope,
+                    call.hir_span,
+                    out,
+                );
+                return;
+            };
+            let ty = global.ty.clone();
+            let value = builder.source_place_operand(bir::Place::from_global(global), &ty);
+            builder.push_assign_temp(bir::Rvalue::Use(value), ty, call.scope, hir_span(callee_span), out);
+        }) {
+            return value;
+        }
+        let Some(params) = self.type_info.body_ir_call_site_callable_params(call.span) else {
+            return self.unsupported_operand(
+                "static callable without a checked signature".into(),
+                call.scope,
+                call.hir_span,
+                out,
+            );
+        };
+        let Some(result) = self.type_info.expr_type(call.span) else {
+            return self.unsupported_operand(
+                "static callable without a checked result".into(),
+                call.scope,
+                call.hir_span,
+                out,
+            );
+        };
+        let ty = self.checked_type(&ResolvedType::Function(params.to_vec(), Box::new(result.clone())));
+        self.lower_materialized_callable_call(ty, callee_span, call, out, move |builder, ty, out| {
+            let Some(global) = builder.global_place(identity, ty.clone()) else {
+                return builder.unsupported_operand(
+                    "static callable without retained storage".into(),
+                    call.scope,
+                    call.hir_span,
+                    out,
+                );
+            };
+            builder.source_place_operand(bir::Place::from_global(global), ty)
+        })
     }
 
     /// The checked result type of the method call at `span`.

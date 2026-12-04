@@ -1,9 +1,9 @@
 //! Builtin, surface-function, and stdlib-module call dispatch.
 
 use super::TypeChecker;
-use crate::ast::{CallArg, Expr, ParamKind, Span, Spanned, Type};
+use crate::ast::{CallArg, Expr, Span, Spanned, Type};
 use crate::diagnostics::errors::{self, HashedCollectionRole};
-use crate::symbols::{CallableParam, FunctionInfo, ResolvedType};
+use crate::symbols::{CallableParam, ResolvedType};
 use crate::typechecker::derive_requirements::DeriveSupport;
 use crate::typechecker::helpers::{collection_type_id, dict_ty, is_frozen_str, list_ty, option_ty, result_ty, set_ty};
 use incan_lang::lang::builtins::{self as core_builtins, BuiltinFnId};
@@ -68,52 +68,6 @@ impl TypeChecker {
 
         self.check_builtin_call_inner(name, args, call_span, None, false)
             .unwrap_or(ResolvedType::Unknown)
-    }
-
-    /// Validate call arity for a stdlib module helper.
-    fn validate_stdlib_module_call_arity(
-        &mut self,
-        callable: &str,
-        params: &[CallableParam],
-        args: &[CallArg],
-        span: Span,
-    ) -> bool {
-        let normal_params = params
-            .iter()
-            .filter(|param| param.kind == ParamKind::Normal)
-            .collect::<Vec<_>>();
-        let required = normal_params.iter().filter(|param| !param.has_default).count();
-        let max = normal_params.len();
-        let accepts_extra_args = params
-            .iter()
-            .any(|param| matches!(param.kind, ParamKind::RestPositional | ParamKind::RestKeyword));
-        let supplied = args.len();
-
-        if supplied < required || (!accepts_extra_args && supplied > max) {
-            self.errors.push(errors::builtin_arity(callable, max, supplied, span));
-            return false;
-        }
-        true
-    }
-
-    /// Type-check a stdlib module function call with an explicit arity gate.
-    ///
-    /// This always delegates to [`Self::validate_function_call`] so type-related diagnostics are still emitted, but if
-    /// arity validation fails the returned type is forced to [`ResolvedType::Unknown`] to avoid propagating a
-    /// misleading inferred result.
-    pub(in crate::typechecker::check_expr) fn validate_stdlib_module_function_call(
-        &mut self,
-        callable: &str,
-        info: &FunctionInfo,
-        explicit_type_args: &[Spanned<Type>],
-        args: &[CallArg],
-        call_span: Span,
-        expected_return_ty: Option<&ResolvedType>,
-    ) -> ResolvedType {
-        let arity_ok = self.validate_stdlib_module_call_arity(callable, &info.params, args, call_span);
-        let resolved =
-            self.validate_function_call(callable, info, explicit_type_args, args, call_span, expected_return_ty);
-        if arity_ok { resolved } else { ResolvedType::Unknown }
     }
 
     /// Return the union a `Some(payload)` checked against `Option[expected_inner]` injects its payload into.

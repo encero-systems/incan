@@ -517,6 +517,12 @@ impl TypeChecker {
                 .collect::<Vec<_>>();
             source_type_path.push(source_name.clone());
             canonical_public_library_type_name(library, &source_type_path.join("::"))
+        } else if let Some(carrier) = self
+            .type_info
+            .resolved_identity(span)
+            .and_then(|identity| self.retained_nominal_carriers.get(identity))
+        {
+            carrier.clone()
         } else {
             source_name.clone()
         };

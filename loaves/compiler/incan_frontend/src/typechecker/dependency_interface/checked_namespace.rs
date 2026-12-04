@@ -398,7 +398,9 @@ impl CheckedNamespaceInterface {
                 .get(key)
                 .ok_or_else(|| format!("checked namespace declaration `{name}` has no identity"))?
                 .clone();
-            let Some(mut kind) = converter.symbol_kind_from_api_declaration(None, declaration) else {
+            let kind = namespace_rust_import(declaration, &identity)
+                .or_else(|| converter.symbol_kind_from_api_declaration(None, declaration));
+            let Some(mut kind) = kind else {
                 let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
                     return Err(format!("checked namespace declaration `{name}` has no semantic symbol"));
                 };
@@ -828,6 +830,33 @@ fn namespace_declaration_span(declaration: &crate::api_metadata::ApiDeclaration)
     }
 }
 
+/// Restore a public Rust import from its checked alias and existing canonical item identity.
+/// The consumer's Rust metadata remains the authority for the item's callable and layout contracts.
+fn namespace_rust_import(
+    declaration: &crate::api_metadata::ApiDeclaration,
+    identity: &CanonicalSymbolId,
+) -> Option<SymbolKind> {
+    let crate::api_metadata::ApiDeclaration::Alias(alias) = declaration else {
+        return None;
+    };
+    if !alias.is_public
+        || alias.target_path.first().map(String::as_str) != Some(incan_lang::lang::decorators::RUST_NAMESPACE)
+        || identity.kind != SemanticSourceTargetKind::RustItem
+    {
+        return None;
+    }
+    let SymbolOrigin::RustCrate(path) = &identity.origin else {
+        return None;
+    };
+    let crate_name = path.first()?.clone();
+    Some(SymbolKind::RustItem(crate::symbols::RustItemInfo {
+        crate_name,
+        path: path.join("::"),
+        binding: crate::symbols::RustImportBindingKind::FromImport,
+        metadata: None,
+    }))
+}
+
 /// Project one supported frozen API row into the source module's public export table.
 fn namespace_exports(declaration: &crate::api_metadata::ApiDeclaration) -> Vec<ExportedSymbol> {
     match declaration {
@@ -863,6 +892,32 @@ mod tests {
         ResolvedType, SemanticSourceTargetKind, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo,
         executable_scope_value, provider_input_contract, restore_executable_scope_value, wire,
     };
+
+    /// A restored checked namespace exposes a Rust import under its public alias and keeps the selected item.
+    #[test]
+    fn installable_retains_rust_reexport_bindings() -> Result<(), String> {
+        let source = "pub from rust::std::process import id as process_id\n";
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let module_path = vec!["helpers".to_owned()];
+        let mut checker = TypeChecker::new();
+        checker.set_current_module_path(Some(module_path.clone()));
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let saved = CheckedNamespaceInterface::from_checked("helpers", &module_path, &program, &checker)?
+            .ok_or("expected a retained namespace")?;
+        let installed = saved.installable()?;
+        let Some(SymbolKind::RustItem(item)) = installed.member_symbols.get("process_id") else {
+            return Err("missing Rust reexport after installing the checked namespace".into());
+        };
+        assert_eq!(item.path, "std::process::id");
+        assert_eq!(
+            installed.direct_member_identities.get("process_id"),
+            saved.identities.get("process_id")
+        );
+        Ok(())
+    }
 
     /// A retained editable interface must install the same nominal ownership tables used by ordinary dependencies.
     #[test]

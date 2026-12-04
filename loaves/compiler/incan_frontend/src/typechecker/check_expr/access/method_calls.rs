@@ -6,6 +6,7 @@ use super::{
     SymbolKind, Type, TypeArgumentOrigin, TypeChecker, TypeInfo, collection_type_id, errors, substitute_resolved_type,
     type_param_subst_map,
 };
+use crate::typechecker::check_expr::calls::ResolvedCallSite;
 use crate::typechecker::undetermined_type_params::{OpenConstruction, written_arguments, written_expression};
 
 impl TypeChecker {
@@ -617,7 +618,17 @@ impl TypeChecker {
         if let Some(result) = self.check_compiler_known_method_call(&call) {
             return result;
         }
-        if let Some(result) = self.check_module_method_call(&call) {
+        if let Some(result) = self.check_module_call(
+            base,
+            method,
+            ResolvedCallSite {
+                callee_span: None,
+                type_args,
+                args,
+                span,
+                expected_return_ty,
+            },
+        ) {
             return result;
         }
         let (base_ty, receiver_surface) = self.check_method_receiver(&call);
