@@ -209,17 +209,19 @@ impl TypeChecker {
 
     /// Resolve a generic placeholder's declared bound before permissive fallback can erase its result type.
     ///
-    /// A borrowed placeholder retains protocol payloads such as `Iterator[T].__next__() -> Option[T]` downstream.
+    /// What a bound declares is available on every form of the receiver: the parameter itself and any shared or
+    /// mutable borrow of it, however many borrows deep, reach the bound through one rule that looks through the
+    /// borrows (#3892). The borrowed receiver is still the call's receiver, so access rules see the borrow.
     pub(super) fn resolve_bound_placeholder_method(
         &mut self,
         call: &MethodCallSite<'_>,
         base_ty: &ResolvedType,
         arg_types: &[ResolvedType],
     ) -> Option<ResolvedType> {
-        let receiver = match base_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            _ => base_ty,
-        };
+        let mut receiver = base_ty;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner.as_ref();
+        }
         if !self.is_generic_placeholder_type(receiver) {
             return None;
         }
@@ -627,3 +629,7 @@ impl TypeChecker {
         Some(substitute_resolved_type(&result, &type_bindings))
     }
 }
+
+#[cfg(test)]
+#[path = "receiver_method_fallbacks_tests.rs"]
+mod tests;

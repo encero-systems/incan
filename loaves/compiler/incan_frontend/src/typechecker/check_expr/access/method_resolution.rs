@@ -706,8 +706,8 @@ impl TypeChecker {
 
     #[allow(clippy::too_many_arguments)]
     /// Resolve a method call on a generic placeholder using the active `T with Trait[...]` bound stack.
-    /// A shared reference exposes the referent's shared methods and substitutes that referent for Self; it never
-    /// authorizes a mutable receiver through the reference.
+    /// A borrow of the placeholder, shared or mutable and however many borrows deep, exposes the referent's methods and
+    /// substitutes that referent for Self; a shared borrow on the way never authorizes a mutable receiver (#3892).
     pub(in crate::typechecker) fn resolve_generic_placeholder_method(
         &mut self,
         placeholder_name: &str,
@@ -734,10 +734,16 @@ impl TypeChecker {
                 .push(errors::hash_method_through_hash_bound(placeholder_name, call_site_span));
             return Some(ResolvedType::Unknown);
         }
+        let mut receiver = receiver_ty;
+        let mut shared = false;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            shared |= matches!(receiver, ResolvedType::Ref(_));
+            receiver = inner.as_ref();
+        }
         let mut candidates = Vec::new();
         for (position, bound) in active_bounds.iter().enumerate() {
             if let Some(entry) = self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span) {
-                if matches!(receiver_ty, ResolvedType::Ref(_)) && entry.info.receiver == Some(Receiver::Mutable) {
+                if shared && entry.info.receiver == Some(Receiver::Mutable) {
                     continue;
                 }
                 let dispatch = self.resolved_trait_dispatch(
@@ -757,10 +763,6 @@ impl TypeChecker {
         if candidates.is_empty() {
             return None;
         }
-        let receiver = match receiver_ty {
-            ResolvedType::Ref(inner) => inner.as_ref(),
-            _ => receiver_ty,
-        };
         self.resolve_method_overload(
             method,
             &candidates,
