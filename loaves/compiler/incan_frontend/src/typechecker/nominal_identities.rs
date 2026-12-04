@@ -5,13 +5,31 @@ use std::sync::Arc;
 
 use incan_semantics_core::{CanonicalSymbolId, write_rust_type_with_nominal_names};
 
-use super::{CheckingNominalScope, TypeChecker};
+use super::{CheckingNominalScope, TypeChecker, split_canonical_public_library_type_name};
 use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
     /// Render a checked type for a diagnostic using the declaration identities already retained for its carriers.
     pub(super) fn diagnostic_type(&self, ty: &ResolvedType) -> String {
-        ty.for_diagnostic(&self.type_info.declarations.named_type_identities)
+        ty.for_diagnostic(&self.type_info.declarations.named_type_identities, None)
+            .to_string()
+    }
+
+    /// Name the declaration of a missing-method receiver when its checked signature uses a private Loaf type key.
+    /// Direct source spellings, including import aliases, still name the type as the receiver spells it.
+    pub(super) fn diagnostic_method_receiver_type(&self, ty: &ResolvedType) -> String {
+        let provider_name = match ty {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _)
+                if split_canonical_public_library_type_name(name).is_some() =>
+            {
+                self.public_library_type_identities
+                    .get(name)
+                    .and_then(|identity| identity.canonical.as_ref())
+                    .map(|declaration| (name.as_str(), declaration.declaration_name.as_str()))
+            }
+            _ => None,
+        };
+        ty.for_diagnostic(&self.type_info.declarations.named_type_identities, provider_name)
             .to_string()
     }
 

@@ -57,14 +57,26 @@ fn plain_enum_construction_keeps_source_names_in_mismatch_diagnostics() -> Resul
     Ok(())
 }
 
-/// Field and iterator diagnostics involving an imported newtype use the provider declaration's name.
+/// Member and iterator diagnostics involving an imported newtype use the provider declaration's name.
 #[test]
-fn imported_newtype_field_diagnostic_names_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
-    let paths = parse("pub type Path = newtype str\n")?;
+fn imported_newtype_diagnostics_name_the_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let paths = parse("pub type Path = newtype str:\n    pub def text(self) -> str:\n        return self.0\n")?;
+    let program = parse("import paths\n\ndef main() -> None:\n    println(paths.Path(\"a/b.txt\").text())\n")?;
+    TypeChecker::new()
+        .check_test_program_with_imports(&program, &[("paths", &paths)])
+        .map_err(|errors| format!("{errors:?}"))?;
     let source = "import paths\n\ndef main() -> None:\n    println(paths.Path(\"a/b.txt\").name)\n";
     let error = one_type_error(source, &[("paths", &paths)])?;
     assert_eq!(error.message, "Type 'Path' has no field 'name'");
     assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    let source = "import paths\n\ndef main() -> None:\n    paths.Path(\"a/b.txt\").missing()\n";
+    let error = one_type_error(source, &[("paths", &paths)])?;
+    assert_eq!(error.message, "Type 'Path' has no method 'missing(...)'");
+    assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    assert_eq!(
+        source.get(error.span.start..error.span.end),
+        Some("paths.Path(\"a/b.txt\").missing()")
+    );
     let source = "import paths\n\ndef main() -> None:\n    [1, 2].iter().take(paths.Path(\"a\"))\n";
     let error = one_type_error(source, &[("paths", &paths)])?;
     assert_eq!(error.message, "Type mismatch: expected 'int', found 'Path'");

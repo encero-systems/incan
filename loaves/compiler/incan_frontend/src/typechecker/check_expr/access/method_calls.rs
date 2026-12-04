@@ -204,19 +204,20 @@ impl TypeChecker {
 
     /// Classify a checked member-call receiver without recovering ownership from its spelling.
     ///
-    /// The identifier resolution fact is authoritative for ordinary and parenthesized type expressions. A
-    /// `TypeToken[T]` value is also type-owned, which covers checked classmethod receiver values. Everything else is
-    /// an instance receiver, even when its source spelling happens to begin with an uppercase letter.
+    /// The identifier resolution fact is authoritative for type expressions. A module-qualified constructor keeps
+    /// the callee's identity on the whole span of a call that produces an instance. `TypeToken[T]` results support
+    /// type-owned dispatch, including checked classmethod receiver values.
     pub(super) fn checked_member_receiver_surface(
         &self,
         base: &Spanned<Expr>,
         base_ty: &ResolvedType,
     ) -> MemberBindingSurface {
         if matches!(base_ty, ResolvedType::TypeToken(_))
-            || matches!(
-                self.type_info.ident_kind(base.span),
-                Some(IdentKind::TypeName | IdentKind::Trait)
-            )
+            || (!matches!(&base.node, Expr::MethodCall(..))
+                && matches!(
+                    self.type_info.ident_kind(base.span),
+                    Some(IdentKind::TypeName | IdentKind::Trait)
+                ))
         {
             return MemberBindingSurface::Type;
         }
@@ -703,11 +704,7 @@ impl TypeChecker {
             return result;
         }
 
-        if let Some(result) = self.resolve_nominal_receiver_method(&call, &base_ty, receiver_surface, &arg_types) {
-            return result;
-        }
-
-        self.check_method_fallback(&call, &base_ty, &arg_types)
+        self.check_nominal_receiver_method(&call, &base_ty, receiver_surface, &arg_types)
     }
 
     /// Check a numeric resize method or an integer overflow helper on a numeric receiver.
