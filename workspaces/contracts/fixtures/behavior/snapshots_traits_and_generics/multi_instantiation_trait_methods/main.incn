@@ -1,9 +1,16 @@
-# behavior: 9 former snapshots traits and generics cases run in order, each program from its own module: multi_instantiation_trait_methods, newtype_trait_targets, protocol_hooks, std_fallible_iterator_loop, structural_coercion, trait_bound_explicit, trait_bound_inference, trait_supertrait_assignability, traits
+# behavior: 9 former snapshots traits and generics cases and the adoptions of one trait across modules (#3804) run in order, each program from its own module: multi_instantiation_trait_methods, adoptions_across_modules, newtype_trait_targets, protocol_hooks, std_fallible_iterator_loop, structural_coercion, trait_bound_explicit, trait_bound_inference, trait_supertrait_assignability, traits
 # expect-stdout:
 #  1 1.5
 #  1 1.5
 #  3
 #  7
+#  int str
+#  2 word
+#  stamp stamp
+#  str int
+#  pair str pair int
+#  word 4
+#  word 5
 #  1
 #  value
 #  5
@@ -48,6 +55,7 @@
 """Run the program of each former case in order."""
 
 import multi_instantiation_trait_methods
+import adoptions_across_modules
 import newtype_trait_targets
 import protocol_hooks
 import standard_fallible_iterator_loop
@@ -61,6 +69,7 @@ import traits
 def main() -> None:
     """Run each former case's program in turn."""
     multi_instantiation_trait_methods.main()
+    adoptions_across_modules.main()
     newtype_trait_targets.main()
     protocol_hooks.main()
     standard_fallible_iterator_loop.main()

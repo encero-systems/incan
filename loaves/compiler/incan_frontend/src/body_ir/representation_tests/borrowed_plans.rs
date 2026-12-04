@@ -68,7 +68,7 @@ fn planned(source: &str) -> Result<BTreeMap<String, String>, Box<dyn std::error:
 }
 
 /// Check, build and lower one library module into its unit plan.
-fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
+pub(super) fn lowered(source: &str) -> Result<incan_lowering::Plan, Box<dyn std::error::Error>> {
     let module = body_ir_module(source)?;
     let inputs = incan_lowering::SourceInputs {
         sources: vec![source.to_owned()],

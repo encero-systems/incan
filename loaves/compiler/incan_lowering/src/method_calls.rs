@@ -33,6 +33,7 @@ use crate::list_methods::materialized_receiver;
 use crate::method_refusals::owner_method_refusal;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
+use crate::owner_implementations::owner_method_implementation;
 use crate::plan_indices::table_position;
 use crate::reflection::lower_reflection;
 use crate::result_carriers::lower_carrier_method;
@@ -40,7 +41,7 @@ use crate::result_combinators::{lower_result_combinator, result_combinator};
 use crate::sequence_builtins::argument_type;
 use crate::static_methods::{StaticCall, lower_static_method_body, lower_static_sdk_method};
 use crate::static_storage::computed_static_type;
-use crate::traits::{is_lazy_method_body, receiver_selects_slot_arguments};
+use crate::traits::{instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{instantiate, request_instance};
 use crate::value_enum_methods::{lower_enum_message, lower_value_enum_getter_from, lower_value_enum_method};
 use crate::value_enums::{enum_message_layout, value_getter_owner, value_method_owner};
@@ -393,7 +394,7 @@ pub fn nominal_owner(module: &BodyIrModule, actual: &PlanType) -> Option<PlanTyp
 }
 
 /// The retained declaration identity a model or source enum receiver owner fills its trait slots under.
-fn owner_identity(module: &BodyIrModule, owner: &PlanType) -> Result<CanonicalSymbolId, String> {
+pub fn owner_identity(module: &BodyIrModule, owner: &PlanType) -> Result<CanonicalSymbolId, String> {
     match owner {
         PlanType::Model(index, _) => {
             if let Some(declaration) = module.nominal_declarations.get(table_position(*index)) {
@@ -441,117 +442,13 @@ fn receiver_fills_source_slot(
     }))
 }
 
-/// Select one concrete owner's retained implementation for an instance trait call.
+/// Select one concrete owner's retained implementation identity for an instance trait call.
 fn owner_method_identity(
     module: &BodyIrModule,
     target: &MethodTarget,
     owner: &PlanType,
 ) -> Result<CanonicalSymbolId, String> {
-    owner_callable_identity(
-        module,
-        target.canonical.as_ref(),
-        &target.name,
-        target.trait_arguments.as_ref(),
-        owner,
-    )
-}
-
-/// Select one concrete owner's retained implementation for instance and associated trait calls.
-pub fn owner_callable_identity(
-    module: &BodyIrModule,
-    checked: Option<&CanonicalSymbolId>,
-    name: &str,
-    trait_arguments: Option<&Vec<IncanType>>,
-    owner: &PlanType,
-) -> Result<CanonicalSymbolId, String> {
-    let Some(checked) = checked else {
-        return Err("unsupported Body IR unproven Method".into());
-    };
-    let identity = owner_identity(module, owner)?;
-    let mut canonical = checked.clone();
-    for declaration in &module.nominal_declarations {
-        if declaration.canonical != identity {
-            continue;
-        }
-        if let Some(inheritance) = &declaration.class_inheritance
-            && let Some(implementation) = inheritance.methods.iter().find(|entry| entry.method == canonical)
-        {
-            canonical = implementation.implementation.clone();
-        }
-    }
-    let mut selected: Option<&incan_semantics_core::body_ir::TraitImplementation> = None;
-    for implementation in &module.trait_implementations {
-        if implementation.owner != identity || implementation.method != canonical {
-            continue;
-        }
-        let matches = match trait_arguments {
-            Some(arguments) => *arguments == implementation.slot_arguments,
-            None => receiver_selects_slot_arguments(module, implementation, owner),
-        };
-        if !matches {
-            continue;
-        }
-        match selected {
-            Some(previous) => {
-                if previous.implementation != implementation.implementation
-                    || previous.type_arguments != implementation.type_arguments
-                {
-                    return Err("unsupported Body IR trait method at several instantiations for one receiver".into());
-                }
-            }
-            None => selected = Some(implementation),
-        }
-    }
-    match selected {
-        Some(implementation) => Ok(implementation.implementation.clone()),
-        None => {
-            if !method_belongs_to_owner(&canonical, &identity)
-                && let Some(declared) = declared_owner_method(module, &identity, name)?
-            {
-                return Ok(declared);
-            }
-            Ok(canonical)
-        }
-    }
-}
-
-/// Select one retained method body declared directly by the concrete receiver when no trait record names it.
-fn declared_owner_method(
-    module: &BodyIrModule,
-    owner: &CanonicalSymbolId,
-    name: &str,
-) -> Result<Option<CanonicalSymbolId>, String> {
-    let mut selected: Option<&CanonicalSymbolId> = None;
-    for body in &module.bodies {
-        let Some(identity) = &body.canonical else {
-            continue;
-        };
-        if identity.origin != owner.origin
-            || identity.kind != SemanticSourceTargetKind::Method
-            || identity.declaration_name != name
-            || identity.declaration_span.start < owner.declaration_span.start
-            || identity.declaration_span.end > owner.declaration_span.end
-        {
-            continue;
-        }
-        match selected {
-            Some(previous) => {
-                if previous != identity {
-                    return Err("unsupported Body IR several declared methods for one receiver slot".into());
-                }
-            }
-            None => selected = Some(identity),
-        }
-    }
-    Ok(selected.cloned())
-}
-
-/// Preserve an exact checked overload when its canonical declaration is already inside the receiver owner.
-fn method_belongs_to_owner(method: &CanonicalSymbolId, owner: &CanonicalSymbolId) -> bool {
-    method.origin == owner.origin
-        && method.kind == SemanticSourceTargetKind::Method
-        && method.declaration_span.start >= owner.declaration_span.start
-        && method.declaration_span.end <= owner.declaration_span.end
+    Ok(owner_method_implementation(module, target, owner)?.identity)
 }
 
 /// Borrow the concrete receiver and execute its selected body, naming the frame when its receiver is refused.
@@ -596,12 +493,16 @@ pub fn owner_method_index(
     builder: &Builder,
 ) -> Result<usize, String> {
     let identity = owner_identity(module, owner)?;
-    let selected_identity = owner_method_identity(module, target, owner)?;
+    let selected = owner_method_implementation(module, target, owner)?;
+    let selected_identity = selected.identity;
     let candidates = builder.program.body_indices.candidates(&selected_identity);
     let mut selected_index: Option<usize> = None;
     for index in &candidates {
         let body = &module.bodies[*index];
-        if body.canonical.as_ref() != Some(&selected_identity) || body.params.is_empty() {
+        if body.canonical.as_ref() != Some(&selected_identity)
+            || body.params.is_empty()
+            || !instantiated_for_adoption(body, selected.adoption.as_deref())
+        {
             continue;
         }
         let receiver = frame_type(
