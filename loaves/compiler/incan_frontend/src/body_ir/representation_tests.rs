@@ -23,6 +23,7 @@ mod module_path_newtypes;
 mod native_defaults;
 mod native_payloads;
 mod never_defaults;
+mod never_operands;
 mod read_patterns;
 mod seed;
 mod shared_loans;

@@ -237,6 +237,8 @@ pub(super) fn tuple_element_types(ty: &IncanType, count: usize) -> Vec<IncanType
     }
     match tuple_type_elements(ty) {
         Some(items) if items.len() == count => items.to_vec(),
+        // A value of type Never binds no element: each name is of type Never, as the checker binds it (#3862).
+        _ if matches!(ty, IncanType::Never) => vec![IncanType::Never; count],
         _ => vec![IncanType::Unknown; count],
     }
 }

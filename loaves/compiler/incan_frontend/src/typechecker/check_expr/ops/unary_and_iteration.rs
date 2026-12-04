@@ -43,6 +43,9 @@ impl TypeChecker {
             return operand_ty;
         }
         let operand_ty = crate::typechecker::helpers::borrowed_value_type(self.check_expr(operand));
+        if let Some(never) = Self::never_after_operands([&operand_ty]) {
+            return never;
+        }
         match op {
             UnaryOp::Neg => {
                 let exact_family = match &operand_ty {
