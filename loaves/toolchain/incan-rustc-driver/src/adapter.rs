@@ -214,8 +214,15 @@ pub fn compile(
         // A development link on Darwin has already stored every unit object by its content.
         held.publish(output, stores_objects)?;
     }
-    if shared_store.is_some() {
-        crate::native_shared::write_witness(output, &callbacks.loaded)?;
+    if let Some(store) = shared_store {
+        let observations = installed.store.as_deref().unwrap_or(store);
+        crate::native_shared::write_witness(
+            output,
+            &callbacks.loaded,
+            &shared,
+            observations,
+            identity.target.ends_with("-apple-darwin"),
+        )?;
     }
     if let Some(capture) = completed {
         capture.store_result(output);

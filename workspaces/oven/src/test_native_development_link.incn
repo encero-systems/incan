@@ -14,6 +14,7 @@ from scratch import scratch_directory
 from error_text import json_result
 from json_fields import required_flag, required_text, string_value
 from pub::incan_platform.error_text import io_result
+from shared_link import library_witness
 
 # Where each column sits in a native plan report's `mono-item` line, as the driver writes it: the item's category, its
 # codegen unit count and units, its definition and its symbol.
@@ -109,6 +110,8 @@ def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result
         return Err("the one-body edit did not preserve the other two Plan products")
     native = read(plan)?
     executable = root.joinpath("target/incan/debug/bin/main")
+    if greeting == "hello":
+        require_loader_witness(executable)?
     mapped = Command.new("/usr/bin/dsymutil").args(["--dump-debug-map", executable.0]).output().map_err((error) => str(error))?
     if not mapped.status.success() or mapped.stderr != b"":
         return Err("could not read the actual selected program's debug map")
@@ -116,6 +119,80 @@ def link_edit(root: Path, binary: str, greeting: str, seen: list[str]) -> Result
     main = select_callable(native, debug_map, source, bakery, "main")?
     changed = select_callable(native, debug_map, source, bakery, "greeting")?
     return issued_hash_counts(root, trace, seen, main, changed)
+
+
+model MachOLoads:
+    """The executable's direct dylib install names and ordered runtime search paths."""
+
+    libraries: list[str] = []
+    rpaths: list[str] = []
+
+
+def read_load_commands(executable: Path) -> Result[MachOLoads, str]:
+    """Read every Mach-O dylib load command and LC_RPATH directly from the native executable."""
+    output = Command.new("/usr/bin/otool").args(["-l", executable.0]).output().map_err((error) => str(error))?
+    if not output.status.success():
+        return Err(f"otool failed for {executable.0}")
+    mut commands = MachOLoads()
+    mut command = ""
+    dylib_commands = [
+        "LC_LOAD_DYLIB", "LC_LOAD_WEAK_DYLIB", "LC_REEXPORT_DYLIB", "LC_LOAD_UPWARD_DYLIB", "LC_LAZY_LOAD_DYLIB",
+    ]
+    for row in from_utf8(output.stdout).map_err((error) => str(error))?.split("\n"):
+        line = row.strip()
+        if line.startswith("cmd "):
+            command = line[4:]
+        if command in dylib_commands and line.startswith("name "):
+            commands.libraries.append(line[5:].split(" (offset ")[0])
+        if command == "LC_RPATH" and line.startswith("path "):
+            commands.rpaths.append(line[5:].split(" (offset ")[0])
+    return Ok(commands)
+
+
+def reached_library(name: str, rpaths: list[str]) -> Result[Path, str]:
+    """Resolve a file-backed member using the executable's emitted absolute LC_RPATH entries in order."""
+    if not name.startswith("@rpath/"):
+        return Err(f"unexpected file-backed library load command {name}")
+    for rpath in rpaths:
+        if rpath.startswith("/"):
+            path = Path(rpath).joinpath(name[7:])
+            if path.is_file():
+                return Ok(path)
+    return Err(f"the executable's runtime search paths cannot reach {name}")
+
+
+def require_loader_witness(executable: Path) -> Result[None, str]:
+    """Classify each direct load as a witness member or an OS library and verify the actual loader mappings."""
+    witness = library_witness(executable)
+    document = parse_json(read(witness)?)?
+    assert required_text(document, "schema")? == "incan.native-shared/2"
+    members = json_result(json_result(document.require("libraries"))?.expect_array())?
+    mut by_name: Dict[str, JsonValue] = {}
+    for member in members:
+        name = required_text(member, "name")?
+        assert name not in by_name, f"duplicate witness member {name}"
+        assert sorted([key for key in member.keys()]) == ["name", "path", "sha256"], f"malformed member {name}"
+        by_name[name] = member
+    commands = read_load_commands(executable)?
+    child = Command.new(executable.0).env("DYLD_PRINT_LIBRARIES", "1").output().map_err((error) => str(error))?
+    if not child.status.success() or child.stdout != b"hello\x0a":
+        return Err(f"the directly launched executable failed: {child.status.code()}")
+    mapped = from_utf8(child.stderr).map_err((error) => str(error))?
+    mut consumed: list[str] = []
+    for name in commands.libraries:
+        if name.startswith("/usr/lib/") or name.startswith("/System/Library/"):
+            assert name not in by_name and f" {name}\n" in mapped, f"unclassified OS library {name}"
+        else:
+            assert name in by_name and name not in consumed, f"unclassified or repeated dylib {name}"
+            member = by_name[name]
+            reached = reached_library(name, commands.rpaths)?
+            assert required_text(member, "path")? == reached.0, f"wrong launch path for {name}"
+            assert f" {reached.0}\n" in mapped, f"dyld did not map the witnessed file {reached.0}"
+            assert required_text(member, "sha256")? == file_digest(reached)?, f"wrong content identity for {name}"
+            consumed.append(name)
+    assert sorted(consumed) == sorted([name for name in by_name.keys()]), "an unused witness member"
+    assert len(consumed) >= 2, "the carrier and the pinned Rust runtime must both be exercised"
+    return Ok(None)
 
 
 def verify_main_signature(root: Path, trace: Path) -> Result[None, str]:
