@@ -1,196 +1,29 @@
 //! Lowering a declared parameter default into the form a direct consumer can supply for an omitted argument.
 
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, CanonicalSymbolId, HashSet, HirSourceSpan,
-    IncanCallableParamKind, IncanType, LocalNominalDeclarations, SemanticSourceTargetKind, ast, bir, hir_span,
-    lower_method_body, method_partial_target,
+    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, HirSourceSpan, IncanCallableParamKind, IncanType,
+    SemanticSourceTargetKind, ast, bir, hir_span, lower_method_body, method_partial_target,
 };
 
-/// Classify declaration-owned field defaults by their retained frames: the same record for a model declared in this
-/// module and for one a dependency published, so a construction means the same wherever its model is declared.
-///
-/// A default is fresh when it constructs only literal data: constants, literal containers, checked enum variants and
-/// models built from such values whose omitted fields have fresh defaults of their own. Calls, parameter reads and
-/// writes to existing storage are not fresh, so they cannot cross a supplied argument's observable evaluation.
-pub(super) struct FreshDefaults<'a> {
-    /// Local and published declarations, each with the field-default frame its declaring module retained.
-    declarations: &'a LocalNominalDeclarations,
-    /// Owners whose defaults are being classified, so a cyclic default is never proven fresh.
-    visiting: Vec<CanonicalSymbolId>,
-    /// Whether a declaration that declares field defaults had no frame attached yet.
-    pub(super) awaited: bool,
-}
-
-impl<'a> FreshDefaults<'a> {
-    pub(super) fn new(declarations: &'a LocalNominalDeclarations) -> Self {
-        Self {
-            declarations,
-            visiting: Vec::new(),
-            awaited: false,
-        }
-    }
-
-    /// Select the retained declaration with this exact canonical identity.
-    pub(super) fn declaration(&self, canonical: &CanonicalSymbolId) -> Option<&'a bir::NominalDeclaration> {
-        let declarations = self.declarations;
-        declarations
-            .values()
-            .find(|declaration| &declaration.canonical == canonical)
-    }
-
-    /// Whether field `slot` of `declaration` has a default whose evaluation constructs only fresh data.
-    pub(super) fn field(&mut self, declaration: &'a bir::NominalDeclaration, slot: usize) -> bool {
-        let Some(frame) = declaration.field_default_body.as_deref() else {
-            self.awaited |= declaration.has_field_defaults;
-            return false;
-        };
-        if frame.params.len() != declaration.fields.len() || self.visiting.contains(&declaration.canonical) {
-            return false;
-        }
-        self.visiting.push(declaration.canonical.clone());
-        let fresh = frame.params.get(slot).is_some_and(|param| self.default(&param.default));
-        self.visiting.pop();
-        fresh
-    }
-
-    /// A default is a closed computation: each statement assigns one fresh temporary from fresh operands.
-    fn default(&mut self, default: &bir::CallableParamDefault) -> bool {
-        let bir::CallableParamDefault::Source(computation) = default else {
-            return false;
-        };
-        let mut initialized = HashSet::new();
-        for statement in &computation.stmts {
-            let bir::StatementKind::Assign { place, rvalue } = &statement.kind else {
-                return false;
-            };
-            let bir::PlaceRoot::Local(local) = place.root else {
-                return false;
-            };
-            if !place.projection.is_empty() || initialized.contains(&local) || !self.rvalue(rvalue, &initialized) {
-                return false;
-            }
-            initialized.insert(local);
-        }
-        literal_default_operand(&computation.result, &initialized)
-    }
-
-    /// Admit literal containers, checked enum variants and model constructions whose operands refer only to constants
-    /// or fresh temporaries. Variant and model construction call no user callable; a field a nested construction
-    /// omits is fresh only when its own declaration's default is.
-    fn rvalue(&mut self, value: &bir::Rvalue, initialized: &HashSet<bir::LocalId>) -> bool {
-        let fresh_elements = |elements: &[bir::ArgumentElement]| {
-            elements.iter().all(|element| {
-                matches!(element, bir::ArgumentElement::One(operand) if literal_default_operand(operand, initialized))
-            })
-        };
-        match value {
-            bir::Rvalue::Use(operand) | bir::Rvalue::UnaryOp(_, operand) => {
-                literal_default_operand(operand, initialized)
-            }
-            bir::Rvalue::FieldlessEnumVariant(_) | bir::Rvalue::ValueEnumVariant(_) => true,
-            bir::Rvalue::Aggregate(
-                bir::AggregateKind::List
-                | bir::AggregateKind::Set
-                | bir::AggregateKind::Tuple
-                | bir::AggregateKind::EnumVariant(_),
-                elements,
-            ) => fresh_elements(elements),
-            bir::Rvalue::Aggregate(bir::AggregateKind::Constructor(target), elements) => {
-                fresh_elements(elements) && self.constructed(target)
-            }
-            bir::Rvalue::Dict(entries) => entries.iter().all(|entry| {
-                matches!(entry, bir::DictEntry::Pair(key, value)
-                    if literal_default_operand(key, initialized) && literal_default_operand(value, initialized))
-            }),
-            _ => false,
-        }
-    }
-
-    /// Whether every field a nested construction omits takes a fresh default from its declaration's frame.
-    fn constructed(&mut self, target: &bir::ConstructorTarget) -> bool {
-        let (bir::ArgumentBinding::Resolved { defaulted_slots, .. }
-        | bir::ArgumentBinding::ResolvedDeclarationOrder { defaulted_slots, .. }) = &target.binding
-        else {
-            return false;
-        };
-        if defaulted_slots.is_empty() {
-            return true;
-        }
-        let Some(declaration) = target
-            .canonical
-            .as_ref()
-            .and_then(|canonical| self.declaration(canonical))
-        else {
-            return false;
-        };
-        defaulted_slots.iter().all(|slot| self.field(declaration, *slot))
-    }
-}
-
-/// Accept immutable constant data and fresh whole temporaries, excluding parameter reads and projections.
-fn literal_default_operand(value: &bir::Operand, initialized: &HashSet<bir::LocalId>) -> bool {
-    match value {
-        bir::Operand::Constant(_) => true,
-        bir::Operand::Place(value) => {
-            value.place.projection.is_empty()
-                && matches!(value.place.root, bir::PlaceRoot::Local(local) if initialized.contains(&local))
-        }
-    }
-}
-
 /// Retain each admitted model or class's field defaults in a declaration-owned frame, evaluated only for omitted slots.
-///
-/// Each frame joins `visible` as soon as it is lowered, so a later default that constructs this module's model reads
-/// the same frame an importing module reads. A frame that constructed a model whose frame was not attached yet is
-/// lowered once more after every frame of this module is attached.
 pub(super) fn attach_nominal_field_defaults(
     program: &ast::Program,
     declarations: &mut [bir::NominalDeclaration],
-    visible: &mut LocalNominalDeclarations,
-    facts: BodyIrLoweringFacts<'_, '_>,
+    facts: &BodyIrLoweringFacts<'_, '_>,
 ) {
-    let mut awaited = Vec::new();
     for source in &program.declarations {
-        if attach_field_default_frame(source, declarations, visible, facts) {
-            awaited.push(source);
+        let (name, fields) = match &source.node {
+            ast::Declaration::Model(model) => (&model.name, &model.fields),
+            ast::Declaration::Class(class) => (&class.name, &class.fields),
+            _ => continue,
+        };
+        let Some(declaration) = declarations.iter_mut().find(|value| value.name == *name) else {
+            continue;
+        };
+        if declaration.has_field_defaults {
+            declaration.field_default_body = Some(field_default_frame(source.span, fields, declaration, facts));
         }
     }
-    for source in awaited {
-        attach_field_default_frame(source, declarations, visible, facts);
-    }
-}
-
-/// Lower one model or class's field-default frame and publish it to `visible`; report whether it awaited a frame.
-fn attach_field_default_frame(
-    source: &ast::Spanned<ast::Declaration>,
-    declarations: &mut [bir::NominalDeclaration],
-    visible: &mut LocalNominalDeclarations,
-    template: BodyIrLoweringFacts<'_, '_>,
-) -> bool {
-    let (name, fields) = match &source.node {
-        ast::Declaration::Model(model) => (&model.name, &model.fields),
-        ast::Declaration::Class(class) => (&class.name, &class.fields),
-        _ => return false,
-    };
-    let Some(declaration) = declarations.iter_mut().find(|value| value.name == *name) else {
-        return false;
-    };
-    if !declaration.has_field_defaults {
-        return false;
-    }
-    let facts = BodyIrLoweringFacts {
-        local_nominal_declarations: visible,
-        ..template
-    };
-    let (frame, awaited) = field_default_frame(source.span, fields, declaration, &facts);
-    if let Some(entry) = visible
-        .get_mut(name)
-        .filter(|entry| entry.canonical == declaration.canonical)
-    {
-        entry.field_default_body = Some(frame.clone());
-    }
-    declaration.field_default_body = Some(frame);
-    awaited
 }
 
 /// Lower the declaration-local frame whose parameters are the canonical field slots and their deferred defaults.
@@ -199,7 +32,7 @@ fn field_default_frame(
     fields: &[ast::Spanned<ast::FieldDecl>],
     declaration: &bir::NominalDeclaration,
     facts: &BodyIrLoweringFacts<'_, '_>,
-) -> (Box<bir::Body>, bool) {
+) -> Box<bir::Body> {
     // ---- Declaration-local frame ----
     let span = hir_span(source_span);
     let mut builder = BodyBuilder::new(
@@ -237,7 +70,7 @@ fn field_default_frame(
     }
     let named_type_identities =
         builder.finish_type_identities(super::parameter_types::shared_declared_type_identities(facts.type_info));
-    let frame = Box::new(bir::Body {
+    Box::new(bir::Body {
         trait_default_instantiation: None,
         nominal_instantiation: Vec::new(),
         type_parameters: Vec::new(),
@@ -267,8 +100,7 @@ fn field_default_frame(
         is_async: false,
         retired_rust_facade_wire: None,
         native_attributes: Vec::new(),
-    });
-    (frame, builder.awaited_default_frame)
+    })
 }
 
 /// Retain each admitted model or class's method partials as frames of their target methods whose defaults are the

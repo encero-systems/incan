@@ -3,8 +3,8 @@
 
 use super::{
     BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, IncanType,
-    SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, defaults, fixed_elements,
-    hir_span, nominal_argument_expressions, parameter_types,
+    SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, fixed_elements, hir_span,
+    nominal_argument_expressions, parameter_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -275,48 +275,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.lower_newtype_ingress(expr, coercion, scope, out)
     }
 
-    /// Find a supplied computation that would precede an omitted field's default whose evaluation is not fresh.
-    ///
-    /// Body IR records an omitted field without an evaluation point, and its consumers evaluate omitted defaults after
-    /// every supplied argument. That order is the declared one unless a supplied computation follows an omitted field
-    /// whose default could observe it or be observed by it. The default's freshness comes from the frame its
-    /// declaring module retained, which is the same record for a model declared here and for an imported one.
-    pub(super) fn interleaved_default(
-        &mut self,
-        canonical: Option<&CanonicalSymbolId>,
-        supplied_slots: &[usize],
-        planned: &[(usize, &ast::Spanned<ast::Expr>)],
-    ) -> Option<InterleavedDefault> {
-        if supplied_slots.windows(2).any(|pair| pair[0] > pair[1]) {
-            return None;
-        }
-        let mut fresh = defaults::FreshDefaults::new(self.local_nominal_declarations);
-        let declaration = canonical.and_then(|identity| fresh.declaration(identity));
-        let interleaved = planned
-            .iter()
-            .filter(|(_, expression)| !matches!(expression.node, ast::Expr::Literal(_)))
-            .find_map(|(slot, _)| {
-                (0..*slot)
-                    .find(|prior| {
-                        !supplied_slots.contains(prior)
-                            && !declaration.is_some_and(|declaration| fresh.field(declaration, *prior))
-                    })
-                    .map(|omitted| {
-                        let field = |slot: usize| {
-                            declaration
-                                .and_then(|declaration| declaration.fields.get(slot).cloned())
-                                .unwrap_or_else(|| format!("#{slot}"))
-                        };
-                        InterleavedDefault {
-                            omitted: field(omitted),
-                            supplied: field(*slot),
-                        }
-                    })
-            });
-        self.awaited_default_frame |= interleaved.is_some() && fresh.awaited;
-        interleaved
-    }
-
     /// Lower a `model`/`class` or plain-newtype construction into a [`bir::AggregateKind::Constructor`] aggregate.
     ///
     /// Models/classes bind named fields; a newtype binds its single positional argument to tuple slot zero. Lowering
@@ -389,15 +347,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let planned: Vec<(usize, &ast::Spanned<ast::Expr>)> =
             argument_slots.iter().copied().zip(written_exprs).collect();
         let canonical = self.constructed_declaration_identity(callee_span, span);
-        // A native record evaluates the defaults it publishes after the written arguments, as Rust evaluates a struct
-        // update. Elsewhere supplied operands precede deferred defaults; only retained fresh defaults may cross that
-        // boundary.
+        // A construction evaluates its supplied arguments in the order written, then the defaults of its omitted
+        // fields in declaration order (RFC 122). Body IR records the omitted slots; every consumer evaluates them after
+        // the supplied operands, and a native record evaluates the defaults it publishes the same way.
         let native_owner = self.native_construction_owner(span);
-        if native_owner.is_none()
-            && let Some(interleaved) = self.interleaved_default(canonical.as_ref(), argument_slots, &planned)
-        {
-            return self.unsupported_operand(interleaved.refusal(name), scope, hir_span_value, out);
-        }
         let contextual_types = self.retain_constructor_argument_carriers(canonical.as_ref(), field_count, &planned);
         let single_field =
             self.single_checked_field_ingress(canonical.as_ref(), &planned, field_count, scope, hir_span_value, out);
@@ -553,26 +506,5 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         }
         elements
-    }
-}
-
-/// An omitted field whose default must be evaluated before a supplied argument but cannot be ordered with it.
-pub(super) struct InterleavedDefault {
-    /// The omitted field whose default is not fresh.
-    omitted: String,
-    /// The later field whose supplied argument is a computation.
-    supplied: String,
-}
-
-impl InterleavedDefault {
-    /// Name the construction, the field, its default and the supplied argument, and what to write instead.
-    fn refusal(&self, owner: &str) -> String {
-        let InterleavedDefault { omitted, supplied } = self;
-        format!(
-            "model field-default evaluation interleaved with supplied arguments on `{owner}`: the default of the \
-             omitted field `{omitted}` is not a fresh value, so it cannot be evaluated before the supplied \
-             `{supplied}` argument as declaration order requires; supply `{omitted}` explicitly or pass `{supplied}` \
-             a literal"
-        )
     }
 }

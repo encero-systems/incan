@@ -82,10 +82,7 @@ pub(super) fn build_module_seed_observed(
     let published_methods = published_methods::collect(context);
     let runtime_type_conflicts = parameter_types::runtime_name_conflicts(context);
     let model_constants = model_constants::collect(program, type_info, &local_nominal_declarations);
-    // Field-default frames are lowered against the declarations with every frame attached so far, which the attach
-    // step supplies in place of this empty map; bodies then read every frame.
-    let unattached = LocalNominalDeclarations::new();
-    let attaching_facts = BodyIrLoweringFacts {
+    let lowering_facts = BodyIrLoweringFacts {
         model_constants: &model_constants,
         local_enum_declarations: &local_enum_declarations,
         published_methods: &published_methods,
@@ -99,7 +96,7 @@ pub(super) fn build_module_seed_observed(
         local_nongeneric_functions: &local_nongeneric_functions,
         local_receiver_methods: &local_receiver_methods,
         local_trait_partials: &local_trait_partials,
-        local_nominal_declarations: &unattached,
+        local_nominal_declarations: &local_nominal_declarations,
         local_fieldless_enum_declarations: &local_fieldless_enum_declarations,
         local_value_enum_declarations: &local_value_enum_declarations,
         runtime_type_conflicts: &runtime_type_conflicts,
@@ -108,16 +105,7 @@ pub(super) fn build_module_seed_observed(
         registry_package,
         provider_operations,
     };
-    defaults::attach_nominal_field_defaults(
-        program,
-        &mut nominal_declarations,
-        &mut local_nominal_declarations,
-        attaching_facts,
-    );
-    let lowering_facts = BodyIrLoweringFacts {
-        local_nominal_declarations: &local_nominal_declarations,
-        ..attaching_facts
-    };
+    defaults::attach_nominal_field_defaults(program, &mut nominal_declarations, &lowering_facts);
     defaults::attach_method_partial_defaults(program, &mut nominal_declarations, &lowering_facts);
     let mut bodies = lower_source_bodies(program, &lowering_facts, include_inline_tests, observer);
     let mut static_declarations = collect_source_storage(program, &lowering_facts, &constant_declarations);

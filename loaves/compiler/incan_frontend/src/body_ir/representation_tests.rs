@@ -16,6 +16,7 @@ mod borrowed_plans;
 mod borrowed_values;
 mod carriers;
 mod comparison;
+mod construction_order;
 mod equality;
 mod metadata;
 mod native_defaults;
