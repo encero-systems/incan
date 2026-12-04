@@ -5,8 +5,7 @@
 #   oven check src/main.incn
 # expect-exit: 1
 # expect-stderr-contains:
-#   Clove `leaky`: compiling `csrc/leaky.c` read
-#   which is outside the Loaf root and its declared include roots
+#   Clove `leaky`: compiling `csrc/leaky.c` read `<project>/shared.h`, which is outside the Loaf root and its declared include roots
 
 from pub::leaky import ready
 

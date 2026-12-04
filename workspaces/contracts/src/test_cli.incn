@@ -1,27 +1,32 @@
-"""A project case's stdout names its own directory `<project>`, so a case can expect a path Oven prints."""
+"""A case can use `<project>` for its own directory in either stream."""
 
 from std.fs import Path
 from std.tempfile import TemporaryDirectory
-from cli import located
+from compare import located
+from files import io_result
 from run import Outcome
 
 
-def test_a_case_reads_its_project_directory_as_a_placeholder() -> None:
-    """The project directory, as given and as resolved, reads `<project>` in stdout; stderr and the status stay."""
-    scratch = TemporaryDirectory.try_new().unwrap()
-    project = scratch.path().joinpath("case")
-    project.joinpath("alpha").mkdir(true, true).unwrap()
-    resolved = project.resolve().unwrap()
+def test_a_case_reads_its_project_directory_as_a_placeholder() -> Result[None, str]:
+    """Both streams substitute the absolute and resolved project paths, leaving the status intact."""
+    scratch = io_result(TemporaryDirectory.try_new())?
+    root = io_result(scratch.path().resolve())?
+    io_result(root.joinpath("alpha").mkdir(true, true))?
+    project = Path(f"{root.0}/alpha/..")
+    resolved = io_result(project.resolve())?
     stdout = f"  - alpha ({project.0}/alpha)\n  - root ({resolved.0})\n"
-    outcome = Outcome(stdout=stdout, stderr=f"at {project.0}", code=Some(0))
+    stderr = f"at {resolved.0}/beta\nfrom {project.0}\n"
+    outcome = Outcome(stdout=stdout, stderr=stderr, code=Some(0))
     seen = located(outcome, project)
     assert seen.stdout == "  - alpha (<project>/alpha)\n  - root (<project>)\n"
-    assert seen.stderr == f"at {project.0}"
+    assert seen.stderr == "at <project>/beta\nfrom <project>\n"
     assert seen.code == Some(0)
+    return Ok(None)
 
 
 def test_a_project_directory_is_replaced_only_where_it_is_absolute() -> None:
     """Only the directory's absolute spellings are replaced, so its bare name never rewrites other text."""
-    outcome = Outcome(stdout="case: case/alpha\n", stderr="", code=Some(1))
+    outcome = Outcome(stdout="case: case/alpha\n", stderr="at case/beta\n", code=Some(1))
     seen = located(outcome, Path("case"))
     assert seen.stdout == "case: case/alpha\n"
+    assert seen.stderr == "at case/beta\n"
