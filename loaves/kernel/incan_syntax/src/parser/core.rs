@@ -20,7 +20,10 @@ enum IndexOrSlice {
     Slice(SliceExpr),
 }
 
-#[derive(Debug, Clone)]
+type ActiveVocabKeyword = std::sync::Arc<ActiveImportedKeywordSpec>;
+type ActiveVocabKeywords = std::collections::HashMap<String, Vec<ActiveVocabKeyword>>;
+
+#[derive(Debug)]
 struct ActiveImportedKeywordSpec {
     keyword_name: String,
     compound_tokens: Vec<String>,
@@ -35,6 +38,83 @@ struct ActiveImportedKeywordSpec {
     is_declaration_owned_clause: bool,
     clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
     expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
+    /// The clauses and nested declarations registered by this specific declaration.
+    children: ActiveVocabKeywords,
+}
+
+impl ActiveImportedKeywordSpec {
+    /// Compile one keyword and its directly owned grammar for reuse each time the parser enters this block.
+    fn from_keyword(
+        provider: &str,
+        namespace: &str,
+        decorators: &[String],
+        keyword: &incan_vocab::KeywordSpec,
+        declaration: Option<&incan_vocab::DeclarationSurface>,
+        clause: Option<&incan_vocab::ClauseSurface>,
+    ) -> ActiveVocabKeyword {
+        let mut children = ActiveVocabKeywords::new();
+        if let Some(declaration) = declaration {
+            for clause in &declaration.clauses {
+                let keyword = owned_clause_keyword(declaration, clause);
+                let spec = Self::from_keyword(provider, namespace, decorators, &keyword, None, Some(clause));
+                children.entry(keyword.name).or_default().push(spec);
+            }
+            for child in &declaration.declarations {
+                let keyword = incan_vocab::KeywordSpec::block(&child.keyword)
+                    .with_compound_tokens(child.compound_tokens.clone())
+                    .with_placement(child.placement.clone());
+                let spec = Self::from_keyword(provider, namespace, decorators, &keyword, Some(child), None);
+                children.entry(keyword.name).or_default().push(spec);
+            }
+        }
+        std::sync::Arc::new(Self {
+            keyword_name: keyword.name.clone(),
+            compound_tokens: keyword.compound_tokens.clone(),
+            dependency_key: provider.to_string(),
+            activation_namespace: namespace.to_string(),
+            valid_decorators: decorators.to_vec(),
+            surface_kind: keyword.surface_kind,
+            placement: keyword.placement.clone(),
+            declaration_head_kind: declaration.map(|declaration| declaration.head_kind).unwrap_or_default(),
+            declaration_body_kind: declaration.map(|declaration| declaration.body_kind).unwrap_or_default(),
+            desugar_target: declaration
+                .map(|declaration| declaration.desugars_to)
+                .unwrap_or(incan_vocab::DesugarTarget::Statements),
+            is_declaration_owned_clause: clause.is_some(),
+            clause_body_kind: clause.map(|clause| clause.body_kind),
+            expression_item_modifiers: clause
+                .map(|clause| clause.expression_item_modifiers.clone())
+                .unwrap_or_default(),
+            children,
+        })
+    }
+
+    /// Record the selected keyword contract on the raw AST for frontend validation and desugaring.
+    fn binding(&self) -> VocabKeywordBinding {
+        VocabKeywordBinding {
+            is_declaration_owned_clause: self.is_declaration_owned_clause,
+            dependency_key: self.dependency_key.clone(),
+            activation_namespace: self.activation_namespace.clone(),
+            surface_kind: self.surface_kind,
+            compound_tokens: self.compound_tokens.clone(),
+            placement: self.placement.clone(),
+            clause_body_kind: self.clause_body_kind,
+        }
+    }
+}
+
+/// Recover a clause's transport signature from its declaration and its own compound spelling and body kind.
+fn owned_clause_keyword(
+    declaration: &incan_vocab::DeclarationSurface,
+    clause: &incan_vocab::ClauseSurface,
+) -> incan_vocab::KeywordSpec {
+    let surface_kind = match clause.body_kind {
+        incan_vocab::ClauseBodyKind::NestedItems => incan_vocab::KeywordSurfaceKind::SubBlock,
+        _ => incan_vocab::KeywordSurfaceKind::BlockContextKeyword,
+    };
+    incan_vocab::KeywordSpec::new(&clause.keyword, surface_kind)
+        .with_compound_tokens(clause.compound_tokens.clone())
+        .in_block(&declaration.keyword)
 }
 
 #[derive(Debug, Clone)]
@@ -101,10 +181,8 @@ pub struct Parser<'a> {
     /// still reach the user.
     pending_lex_errors: Vec<CompileError>,
     active_soft_keywords: std::collections::HashSet<KeywordId>,
-    active_imported_keyword_specs: std::collections::HashMap<String, Vec<ActiveImportedKeywordSpec>>,
-    vocab_block_stack: Vec<String>,
-    vocab_body_kind_stack: Vec<Option<incan_vocab::ClauseBodyKind>>,
-    vocab_expression_item_modifier_stack: Vec<Vec<incan_vocab::ExpressionItemModifierSurface>>,
+    active_imported_keyword_specs: ActiveVocabKeywords,
+    vocab_block_stack: Vec<ActiveVocabKeyword>,
     module_path: Option<String>,
     library_imported_vocab: ImportedLibraryVocab,
     library_imported_dsl_surfaces: ImportedLibraryDslSurfaces,
@@ -174,8 +252,6 @@ impl<'a> Parser<'a> {
             active_soft_keywords: std::collections::HashSet::new(),
             active_imported_keyword_specs: std::collections::HashMap::new(),
             vocab_block_stack: Vec::new(),
-            vocab_body_kind_stack: Vec::new(),
-            vocab_expression_item_modifier_stack: Vec::new(),
             module_path,
             library_imported_vocab: library_imported_vocab.cloned().unwrap_or_default(),
             library_imported_dsl_surfaces: library_imported_dsl_surfaces.cloned().unwrap_or_default(),
@@ -504,154 +580,81 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
+            let namespace = match &registration.activation {
+                incan_vocab::KeywordActivation::OnImport { namespace } => namespace.as_str(),
+                _ => provider_key,
+            };
+            let declarations = self
+                .library_imported_dsl_surfaces
+                .get(provider_key)
+                .into_iter()
+                .flatten()
+                .filter(|surface| match (&surface.activation, &registration.activation) {
+                    (
+                        incan_vocab::KeywordActivation::OnImport { namespace: declared },
+                        incan_vocab::KeywordActivation::OnImport { namespace },
+                    ) => {
+                        let declared = declared.trim();
+                        declared == namespace.trim() || (declared.is_empty() && namespace == provider_key)
+                    }
+                    _ => surface.activation == registration.activation,
+                })
+                .flat_map(|surface| &surface.declarations)
+                .collect::<Vec<_>>();
+            let mut owned_keywords = std::collections::HashSet::new();
+            for declaration in &declarations {
+                collect_owned_vocab_keywords(declaration, &mut owned_keywords);
+            }
+
             for keyword in &registration.keywords {
-                let declaration_surface =
-                    self.active_declaration_surface_for_keyword(provider_key, keyword, import_path);
-                let desugar_target = declaration_surface
-                    .map(|declaration| declaration.desugars_to)
-                    .unwrap_or(incan_vocab::DesugarTarget::Statements);
-                let declaration_head_kind = declaration_surface
-                    .map(|declaration| declaration.head_kind)
-                    .unwrap_or_default();
-                let declaration_body_kind = declaration_surface
-                    .map(|declaration| declaration.body_kind)
-                    .unwrap_or_default();
-                let clause_surface = self.active_clause_surface_for_keyword(provider_key, keyword, import_path);
-                let is_declaration_owned_clause = clause_surface.is_some();
-                let (clause_body_kind, expression_item_modifiers) = clause_surface
-                    .map(|clause| (Some(clause.body_kind), clause.expression_item_modifiers.clone()))
-                    .unwrap_or((None, Vec::new()));
-                let specs = self
-                    .active_imported_keyword_specs
-                    .entry(keyword.name.clone())
-                    .or_default();
-                specs.push(ActiveImportedKeywordSpec {
-                    keyword_name: keyword.name.clone(),
-                    compound_tokens: keyword.compound_tokens.clone(),
-                    dependency_key: provider_key.to_string(),
-                    activation_namespace: match &registration.activation {
-                        incan_vocab::KeywordActivation::OnImport { namespace } => namespace.clone(),
-                        _ => provider_key.to_string(),
-                    },
-                    valid_decorators: registration.valid_decorators.clone(),
-                    surface_kind: keyword.surface_kind,
-                    placement: keyword.placement.clone(),
-                    declaration_head_kind,
-                    declaration_body_kind,
-                    desugar_target,
-                    is_declaration_owned_clause,
-                    clause_body_kind,
-                    expression_item_modifiers,
-                });
                 if let Some(id) = incan_lang::lang::keywords::from_str(&keyword.name)
                     && incan_lang::lang::keywords::is_soft(id)
                 {
                     self.active_soft_keywords.insert(id);
                 }
-            }
-        }
-    }
-
-    /// Return the declaration surface declared by a rich DSL surface for one imported keyword.
-    ///
-    /// Keyword registrations are still the parser activation index, but declaration-only contract such as the desugar
-    /// target lives on the richer `DslSurface`. Joining them here keeps expression-position vocab parsing driven by
-    /// metadata instead of keyword spellings.
-    fn active_declaration_surface_for_keyword(
-        &self,
-        provider_key: &str,
-        keyword: &incan_vocab::KeywordSpec,
-        import_path: &[String],
-    ) -> Option<&incan_vocab::DeclarationSurface> {
-        let surfaces = self.library_imported_dsl_surfaces.get(provider_key)?;
-
-        /// Recursively locate a declaration surface matching the activated keyword registration.
-        fn find<'a>(
-            declarations: &'a [incan_vocab::DeclarationSurface],
-            keyword: &incan_vocab::KeywordSpec,
-        ) -> Option<&'a incan_vocab::DeclarationSurface> {
-            for declaration in declarations {
-                if declaration.keyword == keyword.name
-                    && declaration.compound_tokens == keyword.compound_tokens
-                    && declaration.placement == keyword.placement
-                {
-                    return Some(declaration);
+                let declaration = declarations.iter().copied().find(|declaration| {
+                    declaration.keyword == keyword.name
+                        && declaration.compound_tokens == keyword.compound_tokens
+                        && declaration.placement == keyword.placement
+                });
+                if declaration.is_none() && owned_keywords.contains(keyword) {
+                    continue;
                 }
-                if let Some(declaration) = find(&declaration.declarations, keyword) {
-                    return Some(declaration);
-                }
-            }
-            None
-        }
-
-        for surface in surfaces {
-            if !dsl_surface_applies_to_import_path(surface, import_path) {
-                continue;
-            }
-            if let Some(declaration) = find(&surface.declarations, keyword) {
-                return Some(declaration);
-            }
-        }
-        None
-    }
-
-    /// Return the clause surface declared by a rich DSL surface for one imported keyword.
-    ///
-    /// Low-level keyword registrations do not carry clause-body structure. When the same library also provides the
-    /// author-facing `DslSurface`, parser-only forms such as expression-list item modifiers can be gated by the richer
-    /// public contract instead of guessed later by the AST bridge.
-    fn active_clause_surface_for_keyword(
-        &self,
-        provider_key: &str,
-        keyword: &incan_vocab::KeywordSpec,
-        import_path: &[String],
-    ) -> Option<&incan_vocab::ClauseSurface> {
-        let surfaces = self.library_imported_dsl_surfaces.get(provider_key)?;
-
-        /// Recursively locate the clause surface nested under the activated declaration.
-        fn find<'a>(
-            declarations: &'a [incan_vocab::DeclarationSurface],
-            keyword: &incan_vocab::KeywordSpec,
-        ) -> Option<&'a incan_vocab::ClauseSurface> {
-            let incan_vocab::KeywordPlacement::InBlock(parents) = &keyword.placement else {
-                return None;
-            };
-            for declaration in declarations {
-                if parents.iter().any(|parent| parent == &declaration.keyword)
-                    && let Some(clause) = declaration.clauses.iter().find(|clause| {
-                        clause.keyword == keyword.name && clause.compound_tokens == keyword.compound_tokens
-                    })
-                {
-                    return Some(clause);
-                }
-                if let Some(clause) = find(&declaration.declarations, keyword) {
-                    return Some(clause);
-                }
-            }
-            None
-        }
-
-        for surface in surfaces {
-            if !dsl_surface_applies_to_import_path(surface, import_path) {
-                continue;
-            }
-            if let Some(clause) = find(&surface.declarations, keyword) {
-                return Some(clause);
+                let spec = ActiveImportedKeywordSpec::from_keyword(
+                    provider_key,
+                    namespace,
+                    &registration.valid_decorators,
+                    keyword,
+                    declaration,
+                    None,
+                );
+                self.active_imported_keyword_specs
+                    .entry(keyword.name.clone())
+                    .or_default()
+                    .push(spec);
             }
         }
-        None
     }
 }
 
-/// Return `true` when a DSL surface's descriptors are in scope for a namespace: an `Always` surface is in scope at
-/// module start and at every import.
-fn dsl_surface_applies_to_import_path(surface: &incan_vocab::DslSurface, import_path: &[String]) -> bool {
-    match &surface.activation {
-        incan_vocab::KeywordActivation::Always => true,
-        incan_vocab::KeywordActivation::OnImport { namespace } => {
-            import_path_activates_namespace(import_path, namespace)
-        }
-        _ => false,
+/// Identify the flattened transport entries already activated through their owning declarations.
+fn collect_owned_vocab_keywords(
+    declaration: &incan_vocab::DeclarationSurface,
+    keywords: &mut std::collections::HashSet<incan_vocab::KeywordSpec>,
+) {
+    keywords.extend(
+        declaration
+            .clauses
+            .iter()
+            .map(|clause| owned_clause_keyword(declaration, clause)),
+    );
+    for child in &declaration.declarations {
+        keywords.insert(
+            incan_vocab::KeywordSpec::block(&child.keyword)
+                .with_compound_tokens(child.compound_tokens.clone())
+                .with_placement(child.placement.clone()),
+        );
+        collect_owned_vocab_keywords(child, keywords);
     }
 }
 

@@ -126,9 +126,8 @@ impl<'a> Parser<'a> {
         let Some(keyword_name) = self.current_vocab_keyword_name() else {
             return Ok(None);
         };
-        let parent_keyword = self.vocab_block_stack.last().cloned();
         let Some(spec) = self
-            .find_active_vocab_block_spec(&keyword_name, parent_keyword.as_deref())
+            .find_active_vocab_block_spec(&keyword_name, self.vocab_block_stack.last())
             .cloned()
         else {
             return Ok(None);
@@ -193,11 +192,10 @@ impl<'a> Parser<'a> {
     fn parse_vocab_expression_block(
         &mut self,
         keyword_name: String,
-        spec: ActiveImportedKeywordSpec,
+        spec: ActiveVocabKeyword,
     ) -> Result<VocabBlockStmt, CompileError> {
-        let spec_compound_tokens = spec.compound_tokens.clone();
         self.advance();
-        self.consume_vocab_compound_tokens(&spec_compound_tokens)?;
+        self.consume_vocab_compound_tokens(&spec.compound_tokens)?;
 
         let mut header_args = Vec::new();
         while !self.check_punct(PunctuationId::Colon) && !self.check_punct(PunctuationId::LBrace) {
@@ -210,11 +208,7 @@ impl<'a> Parser<'a> {
         let (body, body_item_trailing_commas) = if self.match_punct(PunctuationId::Colon) {
             self.expect(&TokenKind::Newline, "Expected newline after ':'")?;
             self.expect_suite_indent("Expected indented block after vocab keyword")?;
-            let body = self.parse_scoped_vocab_indented_body(
-                &keyword_name,
-                spec.clause_body_kind,
-                spec.expression_item_modifiers.clone(),
-            )?;
+            let body = self.parse_scoped_vocab_indented_body(&spec)?;
             self.expect(&TokenKind::Dedent, "Expected dedent after vocab block body")?;
             if spec.declaration_body_kind == incan_vocab::DeclarationBodyKind::Clauses
                 && let Some(item) = body.iter().find(|item| {
@@ -231,11 +225,7 @@ impl<'a> Parser<'a> {
             let body_item_trailing_commas = vec![false; body.len()];
             (body, body_item_trailing_commas)
         } else if self.match_punct(PunctuationId::LBrace) {
-            self.parse_scoped_vocab_braced_body(
-                &keyword_name,
-                spec.clause_body_kind,
-                spec.expression_item_modifiers.clone(),
-            )?
+            self.parse_scoped_vocab_braced_body(&spec)?
         } else {
             return Err(errors::expected_token_message(
                 "Expected ':' or '{' after vocab expression declaration header",
@@ -246,15 +236,7 @@ impl<'a> Parser<'a> {
 
         Ok(VocabBlockStmt {
             keyword: keyword_name,
-            keyword_binding: VocabKeywordBinding {
-                is_declaration_owned_clause: spec.is_declaration_owned_clause,
-                dependency_key: spec.dependency_key,
-                activation_namespace: spec.activation_namespace,
-                surface_kind: spec.surface_kind,
-                compound_tokens: spec_compound_tokens,
-                placement: spec.placement,
-                clause_body_kind: spec.clause_body_kind,
-            },
+            keyword_binding: spec.binding(),
             decorators: Vec::new(),
             signature_head: None,
             header_args,
@@ -267,18 +249,11 @@ impl<'a> Parser<'a> {
     /// Parse an indentation-delimited vocab body with the same scoped context used by statement vocab blocks.
     fn parse_scoped_vocab_indented_body(
         &mut self,
-        keyword_name: &str,
-        clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
-        expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
+        spec: &ActiveVocabKeyword,
     ) -> Result<Vec<Spanned<Statement>>, CompileError> {
-        self.vocab_block_stack.push(keyword_name.to_string());
-        self.vocab_body_kind_stack.push(clause_body_kind);
-        self.vocab_expression_item_modifier_stack
-            .push(expression_item_modifiers);
+        self.vocab_block_stack.push(std::sync::Arc::clone(spec));
         let body = self.block();
         self.vocab_block_stack.pop();
-        self.vocab_body_kind_stack.pop();
-        self.vocab_expression_item_modifier_stack.pop();
         body
     }
 
@@ -288,31 +263,24 @@ impl<'a> Parser<'a> {
     /// active child keyword metadata for the owning declaration rather than from source line breaks.
     fn parse_scoped_vocab_braced_body(
         &mut self,
-        keyword_name: &str,
-        clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
-        expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
+        spec: &ActiveVocabKeyword,
     ) -> Result<(Vec<Spanned<Statement>>, Vec<bool>), CompileError> {
-        self.vocab_block_stack.push(keyword_name.to_string());
-        self.vocab_body_kind_stack.push(clause_body_kind);
-        self.vocab_expression_item_modifier_stack
-            .push(expression_item_modifiers);
+        self.vocab_block_stack.push(std::sync::Arc::clone(spec));
         let body = self.braced_vocab_body(None);
         self.vocab_block_stack.pop();
-        self.vocab_body_kind_stack.pop();
-        self.vocab_expression_item_modifier_stack.pop();
         body
     }
 
     /// Parse braced body items until the matching `}`.
     fn braced_vocab_body(
         &mut self,
-        sibling_parent_keyword: Option<String>,
+        sibling_parent: Option<ActiveVocabKeyword>,
     ) -> Result<(Vec<Spanned<Statement>>, Vec<bool>), CompileError> {
         let mut body = Vec::new();
         let mut body_item_trailing_commas = Vec::new();
         self.skip_newlines();
         while !self.check_punct(PunctuationId::RBrace) && !self.is_at_end() {
-            if self.braced_vocab_body_boundary(sibling_parent_keyword.as_deref()) {
+            if self.braced_vocab_body_boundary(sibling_parent.as_ref()) {
                 break;
             }
             if let Some(child) = self.try_braced_vocab_child()? {
@@ -329,7 +297,7 @@ impl<'a> Parser<'a> {
             body_item_trailing_commas.push(self.match_punct(PunctuationId::Comma));
             self.skip_newlines();
         }
-        if sibling_parent_keyword.is_none() {
+        if sibling_parent.is_none() {
             self.expect_punct(PunctuationId::RBrace, "Expected '}' after vocab expression block")?;
         }
         Ok((body, body_item_trailing_commas))
@@ -337,18 +305,18 @@ impl<'a> Parser<'a> {
 
     /// Parse one child clause/declaration inside a braced vocab body when metadata says the current token starts one.
     fn try_braced_vocab_child(&mut self) -> Result<Option<Spanned<Statement>>, CompileError> {
-        let parent_keyword = self.vocab_block_stack.last().cloned();
+        let parent = self.vocab_block_stack.last().cloned();
         let Some(keyword_name) = self.current_vocab_keyword_name() else {
             return Ok(None);
         };
         let Some(spec) = self
-            .find_active_vocab_block_spec(&keyword_name, parent_keyword.as_deref())
+            .find_active_vocab_block_spec(&keyword_name, parent.as_ref())
             .cloned()
         else {
             return Ok(None);
         };
         let start = self.current_span().start;
-        let block = self.parse_braced_vocab_child_from_spec(keyword_name, spec, parent_keyword)?;
+        let block = self.parse_braced_vocab_child_from_spec(keyword_name, spec, parent)?;
         let end = self.tokens[self.pos.saturating_sub(1)].span.end;
         Ok(Some(Spanned::new(Statement::VocabBlock(block), Span::new(start, end))))
     }
@@ -357,50 +325,28 @@ impl<'a> Parser<'a> {
     fn parse_braced_vocab_child_from_spec(
         &mut self,
         keyword_name: String,
-        spec: ActiveImportedKeywordSpec,
-        sibling_parent_keyword: Option<String>,
+        spec: ActiveVocabKeyword,
+        sibling_parent: Option<ActiveVocabKeyword>,
     ) -> Result<VocabBlockStmt, CompileError> {
-        let spec_compound_tokens = spec.compound_tokens.clone();
         self.advance();
-        self.consume_vocab_compound_tokens(&spec_compound_tokens)?;
+        self.consume_vocab_compound_tokens(&spec.compound_tokens)?;
 
         let (body, body_item_trailing_commas) = if self.match_punct(PunctuationId::Colon) {
             self.expect(&TokenKind::Newline, "Expected newline after ':'")?;
             self.expect_suite_indent("Expected indented block after vocab keyword")?;
-            let body = self.parse_scoped_vocab_indented_body(
-                &keyword_name,
-                spec.clause_body_kind,
-                spec.expression_item_modifiers.clone(),
-            )?;
+            let body = self.parse_scoped_vocab_indented_body(&spec)?;
             self.expect(&TokenKind::Dedent, "Expected dedent after vocab block body")?;
             let body_item_trailing_commas = vec![false; body.len()];
             (body, body_item_trailing_commas)
         } else if self.match_punct(PunctuationId::LBrace) {
-            self.parse_scoped_vocab_braced_body(
-                &keyword_name,
-                spec.clause_body_kind,
-                spec.expression_item_modifiers.clone(),
-            )?
+            self.parse_scoped_vocab_braced_body(&spec)?
         } else {
-            self.parse_braced_vocab_inline_body(
-                &keyword_name,
-                spec.clause_body_kind,
-                spec.expression_item_modifiers.clone(),
-                sibling_parent_keyword,
-            )?
+            self.parse_braced_vocab_inline_body(&spec, sibling_parent)?
         };
 
         Ok(VocabBlockStmt {
             keyword: keyword_name,
-            keyword_binding: VocabKeywordBinding {
-                is_declaration_owned_clause: spec.is_declaration_owned_clause,
-                dependency_key: spec.dependency_key,
-                activation_namespace: spec.activation_namespace,
-                surface_kind: spec.surface_kind,
-                compound_tokens: spec_compound_tokens,
-                placement: spec.placement,
-                clause_body_kind: spec.clause_body_kind,
-            },
+            keyword_binding: spec.binding(),
             decorators: Vec::new(),
             signature_head: None,
             header_args: Vec::new(),
@@ -413,38 +359,31 @@ impl<'a> Parser<'a> {
     /// Parse the inline body after a braced child keyword, e.g. `FROM orders` or `SELECT amount as total`.
     fn parse_braced_vocab_inline_body(
         &mut self,
-        keyword_name: &str,
-        clause_body_kind: Option<incan_vocab::ClauseBodyKind>,
-        expression_item_modifiers: Vec<incan_vocab::ExpressionItemModifierSurface>,
-        sibling_parent_keyword: Option<String>,
+        spec: &ActiveVocabKeyword,
+        sibling_parent: Option<ActiveVocabKeyword>,
     ) -> Result<(Vec<Spanned<Statement>>, Vec<bool>), CompileError> {
-        self.vocab_block_stack.push(keyword_name.to_string());
-        self.vocab_body_kind_stack.push(clause_body_kind);
-        self.vocab_expression_item_modifier_stack
-            .push(expression_item_modifiers);
+        self.vocab_block_stack.push(std::sync::Arc::clone(spec));
 
-        let body = match clause_body_kind {
+        let body = match spec.clause_body_kind {
             Some(incan_vocab::ClauseBodyKind::ExpressionList) => {
-                self.braced_expression_items_until_boundary(sibling_parent_keyword.as_deref())
+                self.braced_expression_items_until_boundary(sibling_parent.as_ref())
             }
             Some(incan_vocab::ClauseBodyKind::Expression) | None => {
-                self.braced_single_expression_until_boundary(sibling_parent_keyword.as_deref())
+                self.braced_single_expression_until_boundary(sibling_parent.as_ref())
             }
-            _ => self.braced_vocab_body(sibling_parent_keyword),
+            _ => self.braced_vocab_body(sibling_parent),
         };
 
         self.vocab_block_stack.pop();
-        self.vocab_body_kind_stack.pop();
-        self.vocab_expression_item_modifier_stack.pop();
         body
     }
 
     /// Parse one expression clause body in braced syntax.
     fn braced_single_expression_until_boundary(
         &mut self,
-        sibling_parent_keyword: Option<&str>,
+        sibling_parent: Option<&ActiveVocabKeyword>,
     ) -> Result<(Vec<Spanned<Statement>>, Vec<bool>), CompileError> {
-        if self.braced_vocab_body_boundary(sibling_parent_keyword) {
+        if self.braced_vocab_body_boundary(sibling_parent) {
             return Ok((Vec::new(), Vec::new()));
         }
         let start = self.current_span().start;
@@ -459,16 +398,16 @@ impl<'a> Parser<'a> {
     /// Parse expression-list entries in braced syntax until the next sibling clause/declaration.
     fn braced_expression_items_until_boundary(
         &mut self,
-        sibling_parent_keyword: Option<&str>,
+        sibling_parent: Option<&ActiveVocabKeyword>,
     ) -> Result<(Vec<Spanned<Statement>>, Vec<bool>), CompileError> {
         let mut statements = Vec::new();
         let mut trailing_commas = Vec::new();
-        while !self.braced_vocab_body_boundary(sibling_parent_keyword) {
+        while !self.braced_vocab_body_boundary(sibling_parent) {
             statements.push(self.braced_vocab_expression_list_item()?);
             self.skip_newlines();
             let had_comma = self.match_punct(PunctuationId::Comma);
             trailing_commas.push(had_comma);
-            if !had_comma && self.braced_vocab_body_boundary(sibling_parent_keyword) {
+            if !had_comma && self.braced_vocab_body_boundary(sibling_parent) {
                 break;
             }
             self.skip_newlines();
@@ -490,10 +429,10 @@ impl<'a> Parser<'a> {
     }
 
     /// Return whether braced parsing reached a terminator for the current inline body.
-    fn braced_vocab_body_boundary(&self, sibling_parent_keyword: Option<&str>) -> bool {
+    fn braced_vocab_body_boundary(&self, sibling_parent: Option<&ActiveVocabKeyword>) -> bool {
         self.check_punct(PunctuationId::RBrace)
             || self.is_at_end()
-            || sibling_parent_keyword.is_some_and(|parent| self.current_starts_vocab_block_for_parent(Some(parent)))
+            || sibling_parent.is_some_and(|parent| self.current_starts_vocab_block_for_parent(parent))
     }
 
     /// Parse `partial Target(name=value)` after the `partial` marker has already been consumed.
