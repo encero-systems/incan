@@ -1,0 +1,14 @@
+# behavior: a field read of a value of type Never ends the program at the value (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Read a field of a value that does not return."""
+    println("before")
+    value = exit(3).real
+    println(value)

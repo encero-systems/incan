@@ -1,0 +1,15 @@
+# behavior: a slice bound of type Never ends the program after the sliced value is evaluated (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Slice a list up to a bound that does not return."""
+    items = [1, 2, 3]
+    println("before")
+    value = items[0:exit(3)]
+    println(value)

@@ -632,6 +632,10 @@ impl TypeChecker {
             self.check_call_args(args);
             return ResolvedType::Unknown;
         }
+        if let Some(never) = Self::never_after_operands([&base_ty]) {
+            self.check_call_args(args);
+            return never;
+        }
         self.check_method_receiver_use(&call, reached.as_ref().unwrap_or(&base_ty));
 
         if let Some(result) = self.check_registry_method_call(&call, &base_ty) {

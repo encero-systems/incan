@@ -92,7 +92,7 @@ pub(in crate::typechecker) enum TupleShape {
     /// interop instead of through `int`. This is the same rule applied to a bare type variable: not proven
     /// tuple-shaped must refuse.
     OpaqueRust,
-    /// `Unknown` or `Never`: bind `Unknown` per name and stay silent.
+    /// `Unknown` or `Never`: stay silent; each name binds `Unknown`, or `Never` for a value of type `Never`.
     ///
     /// `Unknown` is recovery-only — checking already failed upstream, so a second diagnostic here is noise on top
     /// of the real one. `Never` is the bottom type, and [`TypeChecker::types_compatible`] already answers

@@ -1,0 +1,15 @@
+# behavior: a for loop over a value of type Never ends the program before its first item (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Iterate a value that does not return."""
+    println("before")
+    for item in exit(3):
+        println(item)
+    println("after")

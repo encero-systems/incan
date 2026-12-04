@@ -60,10 +60,7 @@ impl TypeChecker {
             Expr::Set(elems) => self.check_set(elems),
             Expr::Paren(inner) => self.check_expr(inner),
             Expr::Constructor(name, args) => self.check_constructor(name, args, expr.span),
-            Expr::FString(parts) => {
-                self.check_fstring_parts(parts);
-                ResolvedType::Str
-            }
+            Expr::FString(parts) => self.check_fstring_parts(parts),
             Expr::Yield(inner) => {
                 let context = self.current_yield_context.clone();
                 match context {

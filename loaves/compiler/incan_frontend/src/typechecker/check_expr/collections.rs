@@ -333,11 +333,13 @@ impl TypeChecker {
             Some(ListEntry::Element(value)) => Some(&value.node),
             _ => None,
         };
+        let mut member_types = Vec::new();
 
         for elem in elems {
             match elem {
                 ListEntry::Element(value) => {
                     let value_ty = self.check_expr_with_expected(value, hinted_elem_ty.as_ref());
+                    member_types.push(value_ty.clone());
                     if hinted_elem_ty.is_none()
                         && let Some(seed) = first_member
                         && self.types_compatible(&value_ty, &elem_ty)
@@ -349,6 +351,10 @@ impl TypeChecker {
                 ListEntry::Spread(value) => {
                     let expected_spread = hinted_elem_ty.clone().map(list_ty);
                     let spread_ty = self.check_expr_with_expected(value, expected_spread.as_ref());
+                    member_types.push(spread_ty.clone());
+                    if Self::never_after_operands([&spread_ty]).is_some() {
+                        continue;
+                    }
                     if let ResolvedType::Tuple(item_types) = spread_ty {
                         for item_ty in item_types {
                             self.check_collection_member_type(
@@ -390,7 +396,7 @@ impl TypeChecker {
                 self.retain_literal_carrier_types(value, &elem_ty);
             }
         }
-        list_ty(elem_ty)
+        Self::never_after_operands(&member_types).unwrap_or_else(|| list_ty(elem_ty))
     }
 
     /// Retain peer-proven list element types only for source list literals with compatible checked types.
@@ -422,7 +428,7 @@ impl TypeChecker {
     /// Type-check a tuple literal.
     pub(in crate::typechecker::check_expr) fn check_tuple(&mut self, elems: &[Spanned<Expr>]) -> ResolvedType {
         let elem_types: Vec<_> = elems.iter().map(|e| self.check_expr(e)).collect();
-        ResolvedType::Tuple(elem_types)
+        Self::never_after_operands(&elem_types).unwrap_or(ResolvedType::Tuple(elem_types))
     }
 
     /// Type-check a tuple literal against the tuple type its destination expects.
@@ -449,11 +455,18 @@ impl TypeChecker {
         else {
             return self.check_tuple(elems);
         };
-        let elem_types = elems
+        let checked: Vec<_> = elems
             .iter()
+            .zip(&expected_elems)
+            .map(|(elem, expected_elem)| self.check_expr_with_expected(elem, Some(expected_elem)))
+            .collect();
+        if let Some(never) = Self::never_after_operands(&checked) {
+            return never;
+        }
+        let elem_types = checked
+            .into_iter()
             .zip(expected_elems)
-            .map(|(elem, expected_elem)| {
-                let elem_ty = self.check_expr_with_expected(elem, Some(&expected_elem));
+            .map(|(elem_ty, expected_elem)| {
                 if !has_open_part(&expected_elem) && self.types_compatible(&elem_ty, &expected_elem) {
                     expected_elem
                 } else {
@@ -485,6 +498,7 @@ impl TypeChecker {
         let mut key_ty = hinted_key_ty.clone().unwrap_or(ResolvedType::Unknown);
         let mut val_ty = hinted_value_ty.clone().unwrap_or(ResolvedType::Unknown);
         let mut first_key_span = None;
+        let mut member_types = Vec::new();
 
         for entry in entries {
             match entry {
@@ -494,6 +508,7 @@ impl TypeChecker {
                     }
                     let observed_key_ty = self.check_expr_with_expected(key, hinted_key_ty.as_ref());
                     let observed_value_ty = self.check_expr_with_expected(value, hinted_value_ty.as_ref());
+                    member_types.extend([observed_key_ty.clone(), observed_value_ty.clone()]);
                     self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, key.span);
                     self.check_collection_member_type(
                         hinted_value_ty.as_ref(),
@@ -508,6 +523,10 @@ impl TypeChecker {
                         _ => None,
                     };
                     let spread_ty = self.check_expr_with_expected(value, expected_spread.as_ref());
+                    member_types.push(spread_ty.clone());
+                    if Self::never_after_operands([&spread_ty]).is_some() {
+                        continue;
+                    }
                     let Some((observed_key_ty, observed_value_ty)) = Self::dict_spread_entry_types(&spread_ty) else {
                         self.errors.push(errors::type_mismatch(
                             "Dict[_, _]",
@@ -540,7 +559,7 @@ impl TypeChecker {
                 self.retain_literal_carrier_types(value, &val_ty);
             }
         }
-        dict_ty(key_ty, val_ty)
+        Self::never_after_operands(&member_types).unwrap_or_else(|| dict_ty(key_ty, val_ty))
     }
 
     /// Type-check a set literal.
@@ -576,11 +595,12 @@ impl TypeChecker {
             ResolvedType::Unknown
         };
 
+        let mut member_types = vec![elem_ty.clone()];
         for elem in elems.iter().skip(1) {
-            self.check_expr_with_expected(elem, expected_elem);
+            member_types.push(self.check_expr_with_expected(elem, expected_elem));
         }
 
-        set_ty(elem_ty)
+        Self::never_after_operands(&member_types).unwrap_or_else(|| set_ty(elem_ty))
     }
 }
 

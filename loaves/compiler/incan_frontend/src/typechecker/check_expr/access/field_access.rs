@@ -308,6 +308,9 @@ impl TypeChecker {
         if matches!(base_ty, ResolvedType::Unknown) {
             return ResolvedType::Unknown;
         }
+        if let Some(never) = Self::never_after_operands([base_ty]) {
+            return never;
+        }
         if let Some(result) = self.resolve_checked_extractor_field(base, base_ty, field, span) {
             return result;
         }

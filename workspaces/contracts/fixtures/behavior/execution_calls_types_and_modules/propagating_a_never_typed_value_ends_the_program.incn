@@ -1,0 +1,20 @@
+# behavior: the ? operator on a value of type Never ends the program there (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def attempt() -> Result[int, str]:
+    """Propagate the error of a value that does not return."""
+    value = exit(3)?
+    return Ok(value)
+
+
+def main() -> None:
+    """Run `attempt` and print its result."""
+    println("before")
+    println(attempt())
+    println("after")

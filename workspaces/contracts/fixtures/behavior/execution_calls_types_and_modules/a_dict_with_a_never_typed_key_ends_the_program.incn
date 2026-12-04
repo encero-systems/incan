@@ -1,0 +1,14 @@
+# behavior: a dict literal with a key of type Never ends the program at that key (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Build a dict whose key does not return."""
+    println("before")
+    value = {exit(3): 1}
+    println(value)

@@ -1,0 +1,33 @@
+# behavior: an and whose right operand is of type Never stays a bool, and its right side runs only when the left is true (#3862)
+# expect-stdout:
+#   skipped
+#   false
+#   flag
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Skip the right side once, then run it."""
+    skipped: bool = note("skipped", 0) == 1 and exit(4)
+    println(skipped)
+    flag = note("flag", 1) == 1
+    value: bool = flag and exit(3)
+    println(value)

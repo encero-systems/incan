@@ -146,6 +146,9 @@ impl TypeChecker {
             base_ty = *inner;
         }
         let index_ty = self.check_expr(index);
+        if let Some(never) = Self::never_after_operands([&base_ty, &index_ty]) {
+            return never;
+        }
         // A native fixed-size array reads its checked element type at any integer index.
         if let ResolvedType::RustPath(path) = &base_ty
             && let Some((element, _length)) = self.rust_array_parts(path)
@@ -308,6 +311,10 @@ impl TypeChecker {
         let start_ty = slice.start.as_ref().map(|s| self.check_expr(s));
         let end_ty = slice.end.as_ref().map(|e| self.check_expr(e));
         let step_ty = slice.step.as_ref().map(|st| self.check_expr(st));
+        let bounds = [&start_ty, &end_ty, &step_ty].into_iter().flatten();
+        if let Some(never) = Self::never_after_operands(std::iter::once(&base_ty).chain(bounds)) {
+            return never;
+        }
 
         if self.retain_rust_byte_slice(base, &base_ty, span).is_some() {
             self.require_int_slice_component(start_ty.as_ref(), slice.start.as_deref());

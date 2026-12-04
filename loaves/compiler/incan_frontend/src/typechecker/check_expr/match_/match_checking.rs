@@ -211,6 +211,9 @@ impl TypeChecker {
         }
         self.check_match_exhaustiveness(&subject_ty, arms, _span);
         self.note_dictionary_pattern_lookup(subject);
+        if let Some(never) = Self::never_after_operands([&subject_ty]) {
+            return never;
+        }
         let arm_destination = expected
             .map(|expected| self.expand_type_aliases(expected.clone()))
             .filter(|expected| {
