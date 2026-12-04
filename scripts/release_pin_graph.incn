@@ -1,0 +1,245 @@
+"""Place changed Incan project sources using the graphs of the programs that produce the bundle."""
+
+from rust::std::path import Path as RustPath
+from rust::std::process import Command
+from rust::std::string import String as RustString
+from std.fs import Path
+from std.json import JsonValue
+from std.toml import TomlValue
+from check_support import (
+    io_result,
+    json_result,
+    make_directory,
+    read,
+    required_flag,
+    required_items,
+    required_text,
+    write,
+)
+from release_programs import ReleaseProgram
+from release_support import seed_toolchain_directory
+
+const GRAPH_EVIDENCE: str = "program-graphs"
+# The fields of the compiler's --source-graph report. Unknown fields require a new reader.
+const REPORT_FIELDS: FrozenList[str] = ["read", "absent", "complete", "imports", "surfaces"]
+
+
+pub model ProgramGraph:
+    """The repository paths a program's collection read and the absent paths its imports probed."""
+
+    pub read: list[str]
+    pub absent: list[str]
+
+    pub def places(self, path: str) -> bool:
+        """Whether a path was read by the collection or probed by an import."""
+        return path in self.read or path in self.absent
+
+
+pub model ProgramCollection:
+    """A release program's source graph or the reason its project must count whole."""
+
+    pub program: ReleaseProgram
+    pub graph: Result[ProgramGraph, str]
+
+
+pub model Placement:
+    """The changed toolchain sources and the collections used to place the project changes."""
+
+    pub sources: list[str]
+    pub outside_graph: list[str]
+    pub collections: list[ProgramCollection]
+
+
+pub def graph_refusals(placement: Placement) -> list[str]:
+    """Name each collection failure that kept a project's changed sources in the comparison."""
+    mut rules: list[str] = []
+    for collection in placement.collections:
+        if let Err(reason) = collection.graph:
+            rules.append(f"all of {collection.program.project}/ counted for {collection.program.name}, because {reason}")
+    return rules
+
+
+pub def program_graph_record(placement: Placement) -> JsonValue:
+    """Record each collected program by name and the changed project paths placed outside its graph."""
+    mut programs: Dict[str, JsonValue] = {}
+    for collection in placement.collections:
+        if let Ok(graph) = collection.graph:
+            program = collection.program
+            programs[program.name] = JsonValue.object(
+                {"entry": JsonValue.string(program.source_path()), "profile": JsonValue.string(program.profile), "read": JsonValue.int(
+                    len(graph.read),
+                ), "probed": JsonValue.int(len(graph.absent)), "outside_graph": JsonValue.array(
+                    [JsonValue.string(path) for path in placement.outside_graph if program.contains(path)],
+                )},
+            )
+    return JsonValue.object(programs)
+
+
+pub def collect_changed_graphs(
+    candidates: list[str],
+    programs: list[ReleaseProgram],
+    seed_home: Path,
+    source: Path,
+    evidence: Path,
+) -> list[ProgramCollection]:
+    """Collect each program once when a changed Incan file in its project needs placement."""
+    return [ProgramCollection(
+        program=program,
+        graph=collect_program_graph(program, seed_home, source, evidence.joinpath(GRAPH_EVIDENCE)),
+    ) for program in programs if program.affected_by(candidates)]
+
+
+pub def place_changes(changed: list[str], candidates: list[str], collections: list[ProgramCollection]) -> Placement:
+    """
+    Exclude a candidate only when its project's programs can place it and every collected graph leaves it out.
+
+    The checkout describes the pinned commit's source reach when a pin is accepted: the compiler and every file it
+    read and path it probed agree with that commit. An edited import changes a file the collection read, and a
+    removed source still demanded by an import changes a probed path.
+    """
+    outside = [path for path in candidates if outside_graphs(path, collections)]
+    return Placement(
+        sources=[path for path in changed if path not in outside],
+        outside_graph=outside,
+        collections=collections,
+    )
+
+
+def outside_graphs(path: str, collections: list[ProgramCollection]) -> bool:
+    """Require a complete graph for every covering program and no read or probe of the path."""
+    mut placed = false
+    for collection in collections:
+        covers = collection.program.contains(path)
+        match collection.graph:
+            Err(_) =>
+                if covers:
+                    return false
+            Ok(graph) =>
+                if graph.places(path):
+                    return false
+                if covers:
+                    placed = true
+    return placed
+
+
+pub def collect_program_graph(
+    program: ReleaseProgram,
+    seed_home: Path,
+    source: Path,
+    evidence: Path,
+) -> Result[ProgramGraph, str]:
+    """
+    Collect one release program's graph with the pinned toolchain in the program's production profile.
+
+    1. Check that the release's entry graph can represent its project build.
+    2. Describe the unit and verify that it selected the declared project and entry.
+    3. Collect the graph with that toolchain's compiler and read it strictly.
+    """
+    # 1. A shared project library needs more than an entry graph.
+    root = io_result(source.resolve())?
+    project = root.joinpath(program.project)
+    manifest = project.joinpath("loaf.toml")
+    require_entry_graph(read(manifest)?)?
+
+    # 2. Retain the unit description and validate the source boundary.
+    entry = root.joinpath(program.source_path())
+    directory = evidence.joinpath(program.name)
+    make_directory(directory)?
+    description = directory.joinpath("unit.json")
+    arguments = ["describe-unit", entry.0, "--unattended", "--profile", program.profile]
+    unit = toolchain_text(seed_home.joinpath("bin/oven"), arguments, seed_home, root)?
+    write(description, unit)?
+    require_program_unit(unit, project, entry, program.profile)?
+
+    # 3. The compiler collects in a parsing-only session, without requiring native dependency preparation.
+    toolchain = seed_home.joinpath(seed_toolchain_directory(seed_home)?)
+    installed = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
+    driver = toolchain.joinpath(required_text(installed, "driver")?)
+    report = toolchain_text(driver, ["--rust-imports", description.0, "--source-graph"], seed_home, root)?
+    write(directory.joinpath("source-graph.json"), report)?
+    return read_program_graph(report, root.0, program.source_path())
+
+
+pub def require_entry_graph(manifest: str) -> Result[None, str]:
+    """Require an entry-only graph to account for the build without a shared project library."""
+    scripts = TomlValue
+        .parse(manifest)
+        .and_then((value) => value.get_value("project.scripts"))
+        .and_then((value) => value.as_table())
+        .map_err((error) => error.message())?
+    mut entries: set[str] = set()
+    for script in scripts.values():
+        entries.add(script.as_str().map_err((error) => error.message())?)
+    if len(entries) > 1:
+        return Err("the manifest declares multiple executable sources that can share a project library")
+    return Ok(None)
+
+
+def require_program_unit(text: str, project: Path, entry: Path, profile: str) -> Result[None, str]:
+    """Require the described unit to account for the release's exact program and project."""
+    unit = json_result(JsonValue.parse(text))?
+    if unit.get("project_library") is not None:
+        return Err("the described program links a shared project library")
+    if required_text(unit, "kind")? != "program" or required_text(unit, "profile")? != profile:
+        return Err(f"the unit did not describe a program in profile {profile}")
+    if required_text(unit, "project_root")? != project.0 or required_text(unit, "source")? != entry.0:
+        return Err(f"the unit did not describe {entry.0} in project {project.0}")
+    return Ok(None)
+
+
+pub def read_program_graph(text: str, root: str, entry: str) -> Result[ProgramGraph, str]:
+    """
+    Read a complete compiler source graph for `entry`.
+
+    1. The report is one object with only known fields.
+    2. It read the entry and reports absolute read and absent paths. Paths under the checkout become relative.
+    """
+    # 1. One object of known fields.
+    report = json_result(JsonValue.parse(text.strip()))?
+    fields = json_result(report.expect_object())?
+    for key in fields.keys():
+        if key not in REPORT_FIELDS:
+            return Err(f"the source-graph report has a field this reader does not know: `{key}`")
+
+    # 2. A complete collection of the entry.
+    if not required_flag(report, "complete")?:
+        return Err("the compiler could not complete the program's collection")
+    found = relative_paths(required_items(report, "read")?, root)?
+    if entry not in found:
+        return Err(f"the source-graph report does not read {entry}")
+    return Ok(ProgramGraph(read=found, absent=relative_paths(required_items(report, "absent")?, root)?))
+
+
+def relative_paths(items: list[JsonValue], root: str) -> Result[list[str], str]:
+    """Place absolute report paths below the checkout and preserve absolute paths outside it."""
+    mut prefix = root
+    if not prefix.endswith("/"):
+        prefix += "/"
+    mut paths: list[str] = []
+    for item in items:
+        path = json_result(item.expect_str())?
+        if not RustPath.new(path).is_absolute():
+            return Err(f"the source-graph report names a path that is not absolute: `{path}`")
+        if path.startswith(prefix):
+            paths.append(path[len(prefix):])
+        else:
+            paths.append(path)
+    return Ok(paths)
+
+
+def toolchain_text(program: Path, arguments: list[str], seed_home: Path, source: Path) -> Result[str, str]:
+    """Run one pinned toolchain command on the checkout with its standard library and no resident owner."""
+    mut command = Command.new(program.0)
+    for argument in arguments:
+        command.arg(argument)
+    command.env("INCAN_HOME", seed_home.0)
+    command.env("INCAN_STDLIB", source.joinpath("loaves/stdlib").0)
+    command.env("INCAN_NO_BANNER", "1")
+    command.env("OVEN_OWNER", "off")
+    command.env_remove("RUSTC_BOOTSTRAP")
+    command.current_dir(source.0)
+    output = command.output().map_err((error) => f"cannot run {program.0}: {error}")?
+    if not output.status.success():
+        detail = RustString.from_utf8_lossy(output.stderr).into_owned()
+        return Err(f"{program.name()} {arguments[0]} failed: {detail.strip()}")
+    return Ok(RustString.from_utf8_lossy(output.stdout).into_owned())

@@ -76,8 +76,10 @@ pub model ReleaseOptions:
     source still carries those sources unchanged. `seed_bridge` optionally names one direct child of the qualified
     source used only while that seed builds release tools. `stamp_signer` selects the release workflow's first
     invocation, which stamps the signer into the shipped `incan`, packs, and leaves installed verification to the
-    second; `signed_bundle` selects that second invocation, on the bundle the workflow signed in between. A local
-    qualification sets neither.
+    second; `verified_bundle` selects that second invocation, on the bundle the workflow signed in between. With
+    `pinned`, `verified_bundle` is instead the unsigned bundle `build-toolchain.comic` pins for this host, which stands
+    in for a build only while no toolchain source differs from the commit it was built from. A local qualification
+    sets none of them.
     """
 
     pub source_sha: str
@@ -89,7 +91,9 @@ pub model ReleaseOptions:
     pub seed_source: str = ""
     pub seed_bridge: str = ""
     pub stamp_signer: bool = false
-    pub signed_bundle: str = ""
+    pub verified_bundle: str = ""
+    # The verified bundle is the pinned, unsigned one (`--verify-pinned`) rather than the one the workflow signed.
+    pub pinned: bool = false
     # Return the exact fresh verification installation to the junction owner.
     pub retain_verified_home: bool = false
     # Where reusable seed censuses are stored and read; empty selects the seed home's own cache.
@@ -129,14 +133,6 @@ model ReleaseSignal:
 
     pid: int
     group: bool
-
-
-pub model VerificationOptions:
-    """Installed-verification evidence directory, worker count, and per-command timeout."""
-
-    pub output: Path
-    pub jobs: int
-    pub timeout_seconds: int
 
 
 @derive(Clone, Eq)
@@ -366,7 +362,8 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
     mut seed_source = ""
     mut seed_bridge = ""
     mut stamp_signer = false
-    mut signed_bundle = ""
+    mut verified_bundle = ""
+    mut pinned = false
     mut reference_cache = ""
     mut index = 0
     while index < len(arguments):
@@ -393,10 +390,15 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
         elif argument == "--stamp-signer":
             stamp_signer = true
             index += 1
-        elif argument == "--verify-installed":
+        elif argument == "--verify-installed" or argument == "--verify-pinned":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
+                if argument == "--verify-pinned":
+                    return Err("--verify-pinned needs the directory of the pinned bundle")
                 return Err("--verify-installed needs the directory of the signed bundle")
-            signed_bundle = str(arguments[index + 1])
+            if verified_bundle != "":
+                return Err("--verify-installed and --verify-pinned each name the bundle to verify: pass one")
+            verified_bundle = str(arguments[index + 1])
+            pinned = argument == "--verify-pinned"
             index += 2
         elif argument == "--reference-cache":
             if index + 1 >= len(arguments) or arguments[index + 1] == "":
@@ -421,9 +423,11 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
         return Err(
             "usage: release.incn SHA OUT [--keep-trees] [--retain-verified-home] [--prove-fixed-point] "
             + "[--seed-source SHA] [--seed-bridge SHA] [--jobs N] [--timeout SECONDS] [--reference-cache DIR] "
-            + "[--stamp-signer | --verify-installed BUNDLE]",
+            + "[--stamp-signer | --verify-installed BUNDLE | --verify-pinned BUNDLE]",
         )
-    if stamp_signer and signed_bundle != "":
+    if stamp_signer and pinned:
+        return Err("--stamp-signer packs a release to sign; --verify-pinned verifies the pinned one: pass one")
+    if stamp_signer and verified_bundle != "":
         return Err("--stamp-signer packs a release to sign; --verify-installed verifies the signed one: pass one")
     if stamp_signer and retain_verified_home:
         return Err("--retain-verified-home requires installed verification")
@@ -442,38 +446,12 @@ pub def parse_release_options(arguments: list[str]) -> Result[ReleaseOptions, st
             seed_source=seed_source,
             seed_bridge=seed_bridge,
             stamp_signer=stamp_signer,
-            signed_bundle=signed_bundle,
+            verified_bundle=verified_bundle,
+            pinned=pinned,
             retain_verified_home=retain_verified_home,
             reference_cache=reference_cache,
         ),
     )
-
-
-pub def parse_verification_options(arguments: list[str]) -> Result[VerificationOptions, str]:
-    """Parse `OUT [--jobs N] [--timeout SECONDS]` for an already installed toolchain."""
-    mut positional: list[str] = []
-    mut jobs = 2
-    mut timeout = 120
-    mut index = 0
-    while index < len(arguments):
-        argument = str(arguments[index])
-        if argument == "--jobs" or argument == "--timeout":
-            if index + 1 >= len(arguments):
-                return Err(f"{argument} needs a positive integer")
-            value = positive(arguments[index + 1], argument)?
-            if argument == "--jobs":
-                jobs = value
-            else:
-                timeout = value
-            index += 2
-        elif argument.startswith("-"):
-            return Err(f"unknown option `{argument}`")
-        else:
-            positional.append(argument)
-            index += 1
-    if len(positional) != 1:
-        return Err("usage: verify_installation.incn OUT [--jobs N] [--timeout SECONDS]")
-    return Ok(VerificationOptions(output=Path(positional[0]), jobs=jobs, timeout_seconds=timeout))
 
 
 pub def check_baseline(baseline: str, log: str) -> Result[BaselineReport, str]:
@@ -1196,7 +1174,7 @@ def epoch_nanoseconds() -> Result[int, str]:
         .map_err((error) => str(error))
 
 
-def positive(value: str, option: str) -> Result[int, str]:
+pub def positive(value: str, option: str) -> Result[int, str]:
     """Parse one positive decimal option value."""
     if value == "":
         return Err(f"{option} needs a positive integer")
