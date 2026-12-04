@@ -413,8 +413,11 @@ def stage_registry(toolchain: Toolchain, stage: Path) -> Result[set[str], str]:
     mut shipped: set[str] = set()
     for unit in registry.units:
         shipped.add(unit.entry)
-    if let Some(checkout) = packed_checkout()?:
-        shipped = shipped_entries(registry.units, checkout)?
+    if packed_checkout()? is not None:
+        supply = match registry.offers:
+            Some(found) => found
+            None => return Err(f"{source.0}: no declared registry supply to pack")
+        shipped = shipped_entries(registry.units, set([loaf for loaf in supply.by_loaf.keys()]))
     for unit in registry.units:
         if ships(unit, shipped) and Path(unit.directory).is_dir():
             stage_directory(Path(unit.directory), stage)?
