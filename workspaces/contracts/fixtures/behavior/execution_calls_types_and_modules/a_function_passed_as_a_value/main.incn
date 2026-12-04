@@ -1,6 +1,13 @@
-# behavior: 16 former execution calls types and modules cases run in order, each program from its own module: a_function_passed_as_a_value, a_shadow_request_does_not_alter_replacement_execution, assert_is_none_passes_on_an_absent_option, checked_nominal_target_refuses_at_its_retained_reference_span, cli_executes_direct_named_callable_with_a_replacement_receipt, cli_executes_exact_std_async_activation_with_task_receipts, cli_executes_typed_body_ir_and_persists_a_replacement_receipt, cli_executes_typed_empty_scalar_tuple_list_with_a_replacement_receipt, cli_json_report_projects_canonical_execution_evidence, cli_refuses_an_unsupported_sibling_without_a_receipt, a_model_declared_in_an_import_cycle, a_rust_import_in_an_imported_module, call_into_a_module_lowered_on_its_own, facade_chain_shares_one_declaration, parity_names_reached_locally_imported_aliased_and_reexported, typed_list_in_a_callee_module
+# behavior: Imported, local, and computed function values execute along with the existing call, type, and module programs (#3865).
 # expect-stdout:
 #  49
+#  3
+#  3
+#  3
+#  3
+#  3
+#  0
+#  3
 #  42
 #  absent
 #  3
@@ -62,11 +69,13 @@ import call_into_a_module_lowered_on_its_own
 import facade_chain_shares_one_declaration
 import parity_names_reached_locally_imported_aliased_and_reexported
 import typed_list_in_a_callee_module
+import held_function_values
 
 
 async def main() -> None:
     """Run each former case's program in turn."""
     a_function_passed_as_a_value.main()
+    held_function_values.main()
     a_shadow_request_does_not_alter_replacement_execution.main()
     assert_is_none_passes_on_an_absent_option.main()
     checked_nominal_target_refuses_at_its_retained_reference_span.main()

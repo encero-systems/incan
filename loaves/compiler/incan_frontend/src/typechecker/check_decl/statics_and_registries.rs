@@ -64,7 +64,7 @@ impl TypeChecker {
         }
     }
 
-    /// Validate a module static declaration and record its final type for later lowering.
+    /// Validate a module static and retain its declared function signature for storage lowering.
     pub(super) fn check_static(&mut self, static_decl: &StaticDecl, span: Span) {
         let expected_ty = self.resolve_type_checked(&static_decl.ty);
         let previous_registry_entry_context = self.checking_registry_entry_static_initializer;
@@ -80,6 +80,13 @@ impl TypeChecker {
                 &self.diagnostic_type(&value_ty),
                 static_decl.value.span,
             ));
+        } else if matches!(expected_ty, ResolvedType::Function(..)) && value_ty != expected_ty {
+            // A closure or named function can supply parameter names that the static's written function type
+            // does not expose. The initializer and later reads must agree on the static's storage signature.
+            self.type_info
+                .expressions
+                .value_destination_types
+                .insert(static_decl.value.span, expected_ty.clone());
         }
 
         if let Some(symbol_id) = self.symbols.lookup_local(&static_decl.name)
