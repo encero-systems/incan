@@ -1,0 +1,33 @@
+# Adoptions across modules: a generic bound selects the adoption it names, and a default in two adoptions runs once per adoption, when another module declares the trait, the adopter or both (#3804)
+
+from multi_instantiation_trait_methods import Boxed, Stamp, Stamped, Tag
+
+
+model Pair with (Tag[int], Tag[str]):
+    def label(self) -> str:
+        return "pair int"
+
+    def label(self) -> str:
+        return "pair str"
+
+
+model Marked with (Stamp[int], Stamp[str]):
+    """A value with two stamps from another module's trait, each method the trait's default."""
+
+
+def label_of[T, Source with Tag[T]](source: Source) -> str:
+    """Select the method of the adoption the bound names."""
+    return source.label()
+
+
+def stamp_of[T, Source with Stamp[T]](source: Source, value: T) -> T:
+    """Call the default of the adoption the bound names."""
+    return source.stamp(value)
+
+
+pub def main() -> None:
+    println(f"{label_of[str, Boxed](Boxed())} {label_of[int, Boxed](Boxed())}")
+    println(f"{label_of[str, Pair](Pair())} {label_of[int, Pair](Pair())}")
+    word = "word"
+    println(f"{stamp_of[str, Stamped](Stamped(), word)} {stamp_of[int, Stamped](Stamped(), 4)}")
+    println(f"{stamp_of[str, Marked](Marked(), word)} {stamp_of[int, Marked](Marked(), 5)}")

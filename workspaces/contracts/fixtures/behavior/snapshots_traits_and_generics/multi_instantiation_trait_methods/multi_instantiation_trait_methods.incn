@@ -1,4 +1,4 @@
-# Former case multi_instantiation_trait_methods: model and enum trait overloads dispatch by result type, including calls through generic bounds, while ordinary class method overloads dispatch by argument types and counts (#2256, #2890; RFC 174)
+# Former case multi_instantiation_trait_methods: model and enum trait overloads dispatch by result type, including calls through generic bounds, while ordinary class method overloads dispatch by argument types and counts (#2256, #2890; RFC 174); a generic bound selects the adoption it names among two methods of one signature, and a default in two adoptions runs once per adoption (#3804)
 
 trait Convert[T]:
     def convert(self) -> T: ...
@@ -34,9 +34,48 @@ class Writer:
         return value
 
 
+pub trait Tag[T]:
+    def label(self) -> str: ...
+
+
+pub model Boxed with (Tag[int], Tag[str]):
+    def label(self) -> str:
+        return "int"
+
+    def label(self) -> str:
+        return "str"
+
+
+pub trait Stamp[T]:
+    def stamp(self, value: T) -> T:
+        return value
+
+    def kind(self) -> str:
+        return "stamp"
+
+
+pub model Stamped with (Stamp[int], Stamp[str]):
+    """A value with two stamps, each method the trait's default."""
+
+
 def convert_bound[T, Source with Convert[T]](source: Source) -> T:
     """Dispatch the checked trait instantiation after the concrete adopter and result type are supplied."""
     return source.convert()
+
+
+def label_bound[T, Source with Tag[T]](source: Source) -> str:
+    """Select the method of the adoption the bound names, among two of one signature."""
+    return source.label()
+
+
+def stamp_bound[T, Source with Stamp[T]](source: Source, value: T) -> T:
+    """Call the default of the adoption the bound names."""
+    return source.stamp(value)
+
+
+def kind_bound[T, Source with Stamp[T]](source: Source) -> str:
+    """Call the default of the adoption the bound names, whose two instances declare the same locals."""
+    return source.kind()
 
 
 pub def main() -> None:
@@ -55,3 +94,7 @@ pub def main() -> None:
     writer = Writer()
     println(writer.write(b"abc"))
     println(writer.write(7, "little"))
+    println(f"{label_bound[int, Boxed](Boxed())} {label_bound[str, Boxed](Boxed())}")
+    word = "word"
+    println(f"{stamp_bound[int, Stamped](Stamped(), 2)} {stamp_bound[str, Stamped](Stamped(), word)}")
+    println(f"{kind_bound[int, Stamped](Stamped())} {kind_bound[str, Stamped](Stamped())}")

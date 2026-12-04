@@ -25,9 +25,10 @@ use crate::frame::{
 use crate::generic_callables::owned_callable_slots;
 use crate::layout_types::native_source_type;
 use crate::list_methods::call_destination;
-use crate::method_calls::{nominal_owner, owner_callable_identity};
+use crate::method_calls::nominal_owner;
 use crate::model_values::{is_json_deserialize_method, lower_model_from_json};
 use crate::models::model_type;
+use crate::owner_implementations::owner_callable_identity;
 use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
