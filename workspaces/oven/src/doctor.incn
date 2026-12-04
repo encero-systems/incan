@@ -13,6 +13,7 @@ from std.fs import Path
 from std.json import JsonValue
 from cli_help import render
 from home_paths import TOOLCHAIN, home
+from toolchain import installed_versions
 from error_text import json_result
 
 pub const DOCTOR_USAGE: str = "incan tools doctor [--format text|json]"
@@ -67,7 +68,7 @@ pub def doctor(format: str) -> Result[i32, str]:
         Err(reason) => home_text = f"(unavailable: {reason})"
         Ok(directory) =>
             home_text = directory.0
-            match toolchains(directory):
+            match installed_versions(directory):
                 Ok(found) => installed = found
                 Err(reason) => home_text = f"{directory.0} (toolchains unavailable: {reason})"
             for program in PROGRAMS:
@@ -102,21 +103,6 @@ def state(installed: list[str]) -> str:
     if TOOLCHAIN in installed:
         return "installed"
     return "not installed; run `incan toolchain install ARCHIVE`"
-
-
-def toolchains(directory: Path) -> Result[list[str], str]:
-    """
-    The toolchain versions installed in the home; none when it has no `toolchains` directory yet, and the listing
-    failure when that directory cannot be listed.
-    """
-    installed = directory.joinpath("toolchains")
-    if not installed.is_dir():
-        return Ok([])
-    mut names: list[str] = []
-    for item in installed.iterdir().map_err((error) => f"cannot {error.message()}")?:
-        if item.is_dir() and not item.name().startswith("."):
-            names.append(item.name())
-    return Ok(sorted(names))
 
 
 def entry(path: str) -> Entry:

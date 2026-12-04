@@ -4,17 +4,25 @@ and its Oven, so two Ovens with one compiler generation over one store never reu
 """
 
 from engine_state import Identity, records_generation
+from engine_endpoint import endpoint
+from scratch import scratch_directory
 
 
 pub def test_two_ovens_of_one_compiler_generation_write_records_of_different_generations() -> Result[None, str]:
-    """The records generation changes with the service generation alone, and with the compiler generation alone."""
+    """Compiler or service byte changes rekey records; a different executable placement only scopes its endpoint."""
     first = Identity(store_id="store", profile="incan.engine.unit-records/1", service_generation="oven-a", compiler_generation="compiler-a", uid=501)
     mut other_oven = first
     other_oven.service_generation = "oven-b"
     mut other_compiler = first
     other_compiler.compiler_generation = "compiler-b"
+    mut other_placement = first
+    other_placement.profile = "incan.engine.unit-records/1/other-placement"
     generation = records_generation(first)?
     assert generation != records_generation(other_oven)?, "two Ovens of one compiler generation share a records generation"
     assert generation != records_generation(other_compiler)?, "two compilers under one Oven share a records generation"
-    assert generation == records_generation(first)?
+    assert generation == records_generation(other_placement)?
+    scratch = scratch_directory()?
+    original = endpoint(scratch.path(), first).map_err((error) => error.detail)?
+    relocated = endpoint(scratch.path(), other_placement).map_err((error) => error.detail)?
+    assert original.socket != relocated.socket
     return Ok(None)

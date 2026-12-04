@@ -35,7 +35,9 @@ model RuntimeLayout:
 pub def retain_install_runtime(source: Path, directory: Path) -> Result[RetainedRuntimeReceipt, str]:
     """Select an authenticated release handoff or retain the complete configured local distribution."""
     carrier = home()?
-    if let Some(receipt) = read_retained_runtime_receipt(carrier.0, source.0, directory.0)?:
+    if let Some(mut receipt) = read_retained_runtime_receipt(carrier.0, source.0, directory.parent().0)?:
+        # The release claims this home's install root before the installer reserves its private generation.
+        receipt.install_scope = directory.0
         return Ok(receipt)
     digest = portable_tree_digest(source.0)?
     layout = RuntimeLayout(source=source, digest=digest)

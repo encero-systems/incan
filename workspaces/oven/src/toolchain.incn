@@ -1,7 +1,7 @@
 """
 The toolchain Oven runs: its compiler, and the native closure every compiled unit links (DD-0008).
 
-Its description is `<home>/toolchains/<toolchain>/toolchain.json` (`incan.toolchain/1`):
+Its description is `toolchain.json` (`incan.toolchain/1`) in the generation the home's `bin/incan` selects:
 
 - `driver`: the compiler, `incan-rustc-driver`.
 - `sysroot`: the pinned Rust toolchain the compiler was built against. The compiler verifies the match by content
@@ -35,13 +35,14 @@ used as written (a bootstrap home that has not been packed).
 
 from pub::incan_platform.trace import Operation
 from pub::incan_platform.directory_retention import RetainedRuntimeReceipt
+from pub::incan_platform.toolchain_location import active_generation, legacy_generations
 from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
 from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
-from home_paths import TOOLCHAIN, home, toolchain_directory as selected_toolchain_directory
+from home_paths import TOOLCHAIN, home, release_directory_at, toolchain_directory as selected_toolchain_directory
 from target_selection import cross_target
 from observation import observe
 from json_fields import array, field, strings, text_field, required_items, required_text
@@ -134,6 +135,21 @@ pub def load_toolchain() -> Result[Toolchain, str]:
 pub def toolchain_directory() -> Result[Path, str]:
     """The installed directory of the toolchain this Oven version selects."""
     return selected_toolchain_directory()
+
+
+pub def installed_versions(carrier: Path) -> Result[list[str], str]:
+    """Report the selected generation's version, or the version directories of an earlier installation."""
+    if let Some(active) = active_generation(carrier.0)?:
+        manifest = read_json(carrier.joinpath(active).joinpath("toolchain.json"))?
+        return Ok([required_text(manifest, "name")?])
+    earlier = legacy_generations(carrier.0)?
+    if len(earlier) > 0:
+        return Ok([Path(item).name() for item in earlier])
+    # A home may share another home's toolchains by linking its directory.
+    manifest = release_directory_at(carrier)?.joinpath("toolchain.json")
+    if manifest.is_file():
+        return Ok([required_text(read_json(manifest)?, "name")?])
+    return Ok([])
 
 
 pub def installed_libraries() -> Result[list[Path], str]:
