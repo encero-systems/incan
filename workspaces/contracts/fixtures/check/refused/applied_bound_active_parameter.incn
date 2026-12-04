@@ -1,0 +1,16 @@
+# behavior: A generic argument in the active parameter position must satisfy the applied trait bound (#3884)
+# expect-diagnostic: INCAN-T0001
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[fs.Path]]:
+    pub value: T
+
+def receive[U](value: Holder[U]) -> None:
+    pass
+
+def main() -> None:
+    println(1)

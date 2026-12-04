@@ -43,7 +43,7 @@ def remember[F](func: F) -> F:
 
 
 @register()
-pub def from_csv[T]() -> str:
+pub def from_csv[T with Clone]() -> str:
     """Reflect the closed schema with the existing per-instantiation decorator lifetime."""
     return registered_application([reflected_schema_marker[T]()])
 

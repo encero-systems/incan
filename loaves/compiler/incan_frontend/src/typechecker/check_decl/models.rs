@@ -11,7 +11,6 @@ impl TypeChecker {
     /// Validate a model declaration and defaults, returning its exact lexical inputs before member checking begins.
     pub(super) fn prepare_model_declaration(&mut self, model: &ModelDecl) -> (crate::symbols::PreparedScope, bool) {
         self.symbols.enter_scope(ScopeKind::Model);
-        self.refuse_unbounded_model_members(model);
 
         // ---- Declared derives ----
         self.validate_decorators_rejecting_user_defined(&model.decorators, "model");
@@ -57,6 +56,7 @@ impl TypeChecker {
             );
         }
         self.check_declaration_type_param_bounds(&model.type_params);
+        self.enter_owner_bound_scope(&model.type_params);
         self.refuse_unsupported_callable_markers(
             &model.type_params,
             CallableMarkerOwner::Nominal {
@@ -107,6 +107,7 @@ impl TypeChecker {
 
         self.check_model_fields(model, active_model_fields);
 
+        self.current_type_param_bound_details.pop();
         (self.symbols.suspend_scope(), has_validate)
     }
 

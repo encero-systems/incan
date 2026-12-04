@@ -1,0 +1,17 @@
+"""Publish a model with a bounded item and an adopter of a different trait instantiation."""
+
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+
+pub model Holder[T with Payload[int]]:
+    pub value: T
+
+
+pub model Wrong with Payload[str]:
+    pub value: int
+
+    def marker(self) -> int:
+        """Return the payload's marker."""
+        return self.value

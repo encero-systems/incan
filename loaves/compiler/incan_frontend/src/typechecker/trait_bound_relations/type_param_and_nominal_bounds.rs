@@ -4,6 +4,7 @@ use super::{
     DeriveId, HashMap, ResolvedType, SymbolKind, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits,
     derives, numerics, substitute_resolved_type,
 };
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
 
 impl TypeChecker {
     /// Return the active generic placeholder name represented by `ty`.
@@ -162,13 +163,46 @@ impl TypeChecker {
 
     /// Return whether two bound records identify the same trait, accounting for import aliases.
     pub(in crate::typechecker) fn type_bound_names_match(&self, left: &TypeBoundInfo, right: &TypeBoundInfo) -> bool {
+        if let Some(trait_id) = builtin_traits::from_str(Self::type_bound_source_name(left))
+            && self.bound_is_builtin_trait(left, trait_id)
+            && self.bound_is_builtin_trait(right, trait_id)
+        {
+            return true;
+        }
         match (self.type_bound_identity(left), self.type_bound_identity(right)) {
-            (Some(left), Some(right)) => left == right,
+            (Some(left), Some(right)) => {
+                if left == right {
+                    return true;
+                }
+                self.bound_trait_declaration_key(left) == self.bound_trait_declaration_key(right)
+            }
             (Some(_), None) | (None, Some(_)) => false,
             (None, None) => {
                 left.name == right.name && Self::type_bound_source_name(left) == Self::type_bound_source_name(right)
             }
         }
+    }
+
+    /// Project a retained trait path to the exact owning declaration. A package-qualified path already names its
+    /// library and declaring module, including while that package is being built and has no installed manifest.
+    fn bound_trait_declaration_key(&self, (path, name): (Vec<String>, String)) -> (SymbolOrigin, String) {
+        if let Some(identity) = self
+            .dependency_member_identity(&crate::ast::ImportPath::simple(path.clone()), &name)
+            .or_else(|| self.package_trait_declaration(&path, &name))
+            .filter(|identity| identity.kind == SemanticSourceTargetKind::Trait)
+        {
+            return (identity.origin, identity.declaration_name);
+        }
+        let origin = match path.as_slice() {
+            [root, library, module_path @ ..] if root == super::super::PUBLIC_LIBRARY_NAMESPACE => {
+                SymbolOrigin::Package {
+                    library: library.clone(),
+                    module_path: module_path.to_vec(),
+                }
+            }
+            _ => SymbolOrigin::Module(path),
+        };
+        (origin, name)
     }
 
     /// Compare one active and required bound after applying call-site substitutions.
@@ -204,6 +238,11 @@ impl TypeChecker {
             return true;
         }
         if self.builtin_comparison_bound_implies(active, required) {
+            return true;
+        }
+        if self.builtin_derive_bound(&active.name) == Some(DeriveId::Copy)
+            && self.bound_is_builtin_trait(required, TraitId::Clone)
+        {
             return true;
         }
 
@@ -309,7 +348,7 @@ impl TypeChecker {
     pub(super) fn type_satisfies_nominal_trait_bound_with_args(
         &self,
         ty: &ResolvedType,
-        bound_trait: &str,
+        bound: &TypeBoundInfo,
         expected_args: &[ResolvedType],
     ) -> bool {
         match ty {
@@ -320,13 +359,13 @@ impl TypeChecker {
             | ResolvedType::Trait(_)
             | ResolvedType::CallSiteInfer => true,
             ResolvedType::Named(type_name) => {
-                self.type_implements_trait_with_args(type_name, &[], bound_trait, expected_args)
+                self.type_implements_trait_with_args(type_name, &[], bound, expected_args)
             }
             ResolvedType::Generic(type_name, type_args) => {
-                self.type_implements_trait_with_args(type_name, type_args, bound_trait, expected_args)
+                self.type_implements_trait_with_args(type_name, type_args, bound, expected_args)
             }
             ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) | ResolvedType::TypeToken(inner) => {
-                self.type_satisfies_nominal_trait_bound_with_args(inner, bound_trait, expected_args)
+                self.type_satisfies_nominal_trait_bound_with_args(inner, bound, expected_args)
             }
             ResolvedType::Int
             | ResolvedType::Float
@@ -347,11 +386,11 @@ impl TypeChecker {
     }
 
     /// Check a concrete model/class adoption list for a matching generic trait instantiation.
-    pub(super) fn type_implements_trait_with_args(
+    fn type_implements_trait_with_args(
         &self,
         type_name: &str,
         concrete_type_args: &[ResolvedType],
-        bound_trait: &str,
+        bound: &TypeBoundInfo,
         expected_args: &[ResolvedType],
     ) -> bool {
         let Some(info) = self.lookup_semantic_type_info(type_name) else {
@@ -385,7 +424,7 @@ impl TypeChecker {
             && derives.is_some_and(|items| {
                 items
                     .iter()
-                    .any(|derive| self.builtin_derive_satisfies_trait(derive, bound_trait))
+                    .any(|derive| self.builtin_derive_satisfies_trait(derive, &bound.name))
             })
         {
             return true;
@@ -412,15 +451,14 @@ impl TypeChecker {
             if direct_args.len() != adopted_info.type_params.len() {
                 continue;
             }
-            if self.trait_name_matches(&adoption.name, bound_trait)
-                && self.trait_args_match(&direct_args, expected_args)
-            {
+            if self.type_bound_names_match(adoption, bound) && self.trait_args_match(&direct_args, expected_args) {
                 return true;
             }
 
             let subst = crate::resolved_type_subst::type_param_subst_map(&adopted_info.type_params, &direct_args);
             for (supertrait_name, supertrait_args) in self.semantic_supertrait_closure(&adoption.name) {
-                if !self.trait_name_matches(&supertrait_name, bound_trait) {
+                let ancestor = crate::typechecker::nominal_type_param_bounds::builtin_bound(&supertrait_name);
+                if !self.type_bound_names_match(&ancestor, bound) {
                     continue;
                 }
                 let instantiated = supertrait_args
