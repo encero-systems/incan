@@ -1,9 +1,41 @@
 /// `return`, `assert`, `break`, `if`, `while`, `loop`, `for` and `unsafe` statements, and `for` bindings.
 impl<'a> Parser<'a> {
-    /// Parse `return` with an optional value; a newline or dedent right after the keyword makes it a bare `return`.
+    /// Parse one statement that does not open a suite: the statements of a block that may also be written as the
+    /// inline body of a match arm.
+    fn simple_statement(&mut self) -> Result<Statement, CompileError> {
+        if self.check_keyword(KeywordId::Return) {
+            self.return_stmt()
+        } else if self.is_assert_statement_keyword() {
+            self.assert_stmt()
+        } else if let Some(surface_stmt) = self.try_surface_keyword_statement()? {
+            Ok(surface_stmt)
+        } else if self.check_keyword(KeywordId::Break) {
+            self.break_stmt()
+        } else if self.check_keyword(KeywordId::Continue) {
+            self.advance();
+            Ok(Statement::Continue)
+        } else if self.check_keyword(KeywordId::Pass) || self.check(&TokenKind::Punctuation(PunctuationId::Ellipsis)) {
+            // `...` is equivalent to `pass` (Python-style placeholder).
+            self.advance();
+            Ok(Statement::Pass)
+        } else if self.check_keyword(KeywordId::Static) {
+            Err(errors::static_only_allowed_at_module_scope(self.current_span()))
+        } else if self.check_keyword(KeywordId::Let) || self.check_keyword(KeywordId::Mut) {
+            self.assignment_stmt(TupleValueSpelling::BareOrParenthesized)
+        } else {
+            // Could be assignment or expression
+            self.assignment_or_expr_stmt()
+        }
+    }
+
+    /// Parse `return` with an optional value; a newline, dedent or `case` right after the keyword makes it a bare
+    /// `return`.
     fn return_stmt(&mut self) -> Result<Statement, CompileError> {
         self.expect(&TokenKind::Keyword(KeywordId::Return), "Expected 'return'")?;
-        let expr = if !self.check(&TokenKind::Newline) && !self.check(&TokenKind::Dedent) {
+        let expr = if !self.check(&TokenKind::Newline)
+            && !self.check(&TokenKind::Dedent)
+            && !self.check(&TokenKind::Keyword(KeywordId::Case))
+        {
             Some(self.expression()?)
         } else {
             None

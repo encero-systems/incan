@@ -185,51 +185,23 @@ impl Formatter {
         }
     }
 
-    /// Try to format a match arm body as an inline statement.
+    /// Try to format a match arm body of one statement on the arm's line.
+    ///
+    /// The statement is written as a block writes it. It stays on the arm's line when that writes exactly one line and
+    /// the arm's line still fits: a statement that opens a suite always writes more than one line, and every statement
+    /// that does not is one the parser reads as an inline arm body (`inline_statement`).
     pub(super) fn try_format_inline_match_statement(&mut self, stmts: &[Spanned<Statement>]) -> bool {
         let [stmt] = stmts else {
             return false;
         };
-        if stmt.leading_blank_lines > 0 {
-            return false;
-        }
 
         let checkpoint = self.writer.checkpoint();
-        if !self.format_statement_inline(&stmt.node)
-            || self.writer.output_since_contains_newline(checkpoint)
-            || self.writer.line_length_exceeded()
-        {
-            self.writer.restore(checkpoint);
-            return false;
+        self.format_statement(stmt);
+        if self.writer.output_since_is_one_fitting_line_end(checkpoint) {
+            return true;
         }
-
-        self.writer.newline();
-        true
-    }
-
-    /// Format only statements accepted by the parser in inline match-arm contexts.
-    pub(super) fn format_statement_inline(&mut self, stmt: &Statement) -> bool {
-        match stmt {
-            Statement::Expr(expr) => self.format_spanned_expr(expr),
-            Statement::Return(expr) => {
-                self.writer.write("return");
-                if let Some(e) = expr {
-                    self.writer.write(" ");
-                    self.format_spanned_expr(e);
-                }
-            }
-            Statement::Pass => self.writer.write("pass"),
-            Statement::Break(value) => {
-                self.writer.write("break");
-                if let Some(expr) = value {
-                    self.writer.write(" ");
-                    self.format_spanned_expr(expr);
-                }
-            }
-            Statement::Continue => self.writer.write("continue"),
-            other => return self.write_assignment_statement(other),
-        }
-        true
+        self.writer.restore(checkpoint);
+        false
     }
 
     /// Preserve source-sensitive literal patterns before emitting the pattern's structural syntax.
