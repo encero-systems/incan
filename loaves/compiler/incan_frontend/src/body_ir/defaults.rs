@@ -204,7 +204,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// source read, every explicitly unsupported Body-IR form, and a default without a usable canonical type fact
     /// refuse at the default expression's own span. The final condition is deliberately fail-closed: Body IR may
     /// not make an unchecked source default executable by reconstructing source semantics. This leaves a direct
-    /// consumer no reason to consult AST/HIR/typechecker state or legacy execution.
+    /// consumer no reason to consult AST/HIR/typechecker state or legacy execution. `Unknown` is that missing fact;
+    /// `Never` is a checked type, the type of a default that does not return (`code: int = exit(3)`), and lowers
+    /// like any other call: the construction or call that omits it ends there (#3848).
     pub(super) fn lower_callable_default(
         &mut self,
         default_expr: Option<&ast::Spanned<ast::Expr>>,
@@ -261,11 +263,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 })
             })
             .or_else(|| {
-                matches!(
-                    self.resolve_ty(default_expr.span),
-                    IncanType::Unknown | IncanType::Never
-                )
-                .then(|| {
+                matches!(self.resolve_ty(default_expr.span), IncanType::Unknown).then(|| {
                     (
                         hir_span(default_expr.span),
                         "default expression lacks a usable typecheck fact".to_string(),

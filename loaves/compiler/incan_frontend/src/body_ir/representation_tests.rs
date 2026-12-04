@@ -21,6 +21,7 @@ mod equality;
 mod metadata;
 mod native_defaults;
 mod native_payloads;
+mod never_defaults;
 mod read_patterns;
 mod seed;
 mod shared_loans;

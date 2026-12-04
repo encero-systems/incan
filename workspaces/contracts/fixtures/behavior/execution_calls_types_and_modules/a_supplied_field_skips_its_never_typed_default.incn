@@ -1,0 +1,18 @@
+# behavior: a model field default whose type is Never does not run when the construction supplies the field (#3848)
+# expect-stdout:
+#   7
+
+
+from rust::std::process import exit
+
+
+model Settings:
+    """A field whose default does not return."""
+
+    code: int = exit(3)
+
+
+def main() -> None:
+    """Construct the model with the field supplied."""
+    settings = Settings(code=7)
+    println(settings.code)

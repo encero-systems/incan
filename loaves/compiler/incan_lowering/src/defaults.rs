@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
 use crate::call_arguments::call_argument_operand;
 use crate::collections::is_collection;
 use crate::explicit_arguments::{argument_access, parameter_accesses};
-use crate::frame::{Builder, drop_owned, literal};
+use crate::frame::{Builder, drop_owned, literal, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
@@ -237,6 +237,17 @@ fn library_default(
     }
 }
 
+/// The slot of a default that does not return: its type is Never, so its call ended the block (#3848).
+///
+/// As after any statement of type Never, what follows is unreachable: the construction or call that omitted the
+/// argument is never completed. What lowering still emits for it goes to a new block that no edge reaches, and the
+/// slot is a place of the slot's own type that no reachable code reads.
+fn unreachable_slot(builder: &mut Builder, ty: &PlanType, span: &SourceSpan) -> Operand {
+    let unreachable = builder.new_block(span);
+    builder.select(unreachable);
+    read_place(temporary(builder, ty.clone(), span), true, span)
+}
+
 /// Isolate default-local identities from caller locals and drop temporary owners after extracting the result.
 ///
 /// With `owned`, a collection default is moved into the slot that stores it; otherwise the call borrows it and its
@@ -290,6 +301,12 @@ pub fn evaluate_default(
     let anchor = builder.anchor.replace(span.clone());
     for statement in &computation.stmts {
         lower_statement(module, builder, statement)?;
+        if builder.closed[builder.current] {
+            builder.anchor = anchor;
+            builder.local_offset = saved;
+            builder.owned = incoming;
+            return Ok(unreachable_slot(builder, ty, span));
+        }
     }
     builder.anchor = anchor;
     let before = builder.owned.clone();
