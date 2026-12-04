@@ -13,11 +13,14 @@ tree, and each source archive's digest. Every fetched byte is checked against th
 
 from std.fs import Path
 from std.json import JsonValue
+from std.tempfile import TemporaryDirectory
 from archive_registry_generation import (
     ARCHIVE_REGISTRY_GENERATION, ArchiveProducerSelection, PreparedArchiveRegistry, prepare_archive_registry,
 )
 from native_build import NativeContext, common_environment, readmit_build_home, require_native_step, step
 from registry_checksums import REGISTRY_CHECKSUMS
+from registry_feature_manifest import source_defines_default
+from registry_supply import package_default
 from release_helpers import command_text, manifest_string, read_json
 from release_support import TOOLCHAIN_DIRECTORY, digest, write_json
 from check_support import io_result, json_result, make_directory, read, write
@@ -149,7 +152,7 @@ pub def admit_archive_writer(context: NativeContext, helper: Path, plan: Archive
     io_result(root.mkdir(true, false))?
     _ = io_result(plan.policy.copy(root.joinpath("registry-checksums.json"), true, false))?
     stage_index(context, plan, root)?
-    stage_sources(context, plan, root)?
+    stage_sources(context, plan.units, root)?
     project = root.joinpath("project")
     io_result(project.mkdir(false, false))?
     _ = io_result(context.repo.joinpath(PROJECT).copy(project.joinpath("loaf.toml"), true, false))?
@@ -219,28 +222,69 @@ def git(context: NativeContext, checkout: Path, operation: str, arguments: list[
     return require_native_step(context, child)
 
 
-def stage_sources(context: NativeContext, plan: ArchiveWriterPlan, root: Path) -> Result[None, str]:
+pub def pinned_feature_sources(pins: JsonValue, coordinates: list[Tuple[str, str]]) -> Result[list[ArchiveUnit], str]:
+    """Bind each requested version to its issued archive pin with the same policy as the writer bootstrap."""
+    bootstrap = json_result(pins.require("archive_writer_bootstrap"))?
+    registry = manifest_string(bootstrap, "registry")?
+    archives = json_result(pins.require("source_archives"))?
+    mut units: list[ArchiveUnit] = []
+    for loaf, version in coordinates:
+        row = JsonValue.object({"loaf": JsonValue.string(loaf), "version": JsonValue.string(version)})
+        units.append(archive_unit(row, archives, registry)?)
+    return Ok(units)
+
+
+pub def read_source_defaults(
+    context: NativeContext, units: list[ArchiveUnit], root: Path,
+) -> Result[Dict[str, JsonValue], str]:
+    """Read each package's feature table only after its archive has authenticated at the pinned digest."""
+    blobs = stage_sources(context, units, root)?
+    mut facts: Dict[str, JsonValue] = {}
+    for unit in units:
+        archive = blobs.joinpath(f"{unit.checksum[7:]}.tar")
+        defined = source_defines_default(archive, f"{unit.loaf} {unit.version}")?
+        facts[unit.checksum] = JsonValue.bool(defined)
+    return Ok(facts)
+
+
+pub def verify_source_defaults(
+    context: NativeContext, pins: JsonValue, evidence: JsonValue, coordinates: list[Tuple[str, str]],
+) -> Result[None, str]:
+    """Refuse release evidence that disagrees with a selected package's authenticated source archive."""
+    units = pinned_feature_sources(pins, coordinates)?
+    temporary = io_result(TemporaryDirectory.try_new_with("registry-feature-evidence-", "", Some(context.lane)))?
+    observed = read_source_defaults(context, units, temporary.path())?
+    for unit in units:
+        recorded = package_default(pins, evidence, unit.loaf, unit.version)?
+        actual = json_result(observed[unit.checksum].expect_bool())?
+        if actual != recorded:
+            return Err(f"registry feature evidence for {unit.loaf} {unit.version} disagrees with {unit.checksum}")
+    return Ok(None)
+
+
+def stage_sources(context: NativeContext, units: list[ArchiveUnit], root: Path) -> Result[Path, str]:
     """Fetch each pinned source archive anonymously by digest, and refuse any byte that is not that digest."""
     blobs = root.joinpath("sources/blobs/sha256")
     make_directory(blobs)?
     configuration = root.joinpath("anonymous-registry.json")
     write_json(configuration, JsonValue.object({"auths": JsonValue.object({})}))?
-    for unit in plan.units:
+    for unit in units:
         if not unit.checksum.startswith("sha256:"):
             return Err(f"{unit.loaf} {unit.version}: the source archive pin is not a sha256 digest")
         hexadecimal = unit.checksum[7:]
         archive = blobs.joinpath(f"{hexadecimal}.tar")
-        reference = f"{SOURCE_REGISTRY}/{unit.loaf}@{unit.checksum}"
-        name = f"archive-writer-fetch-{unit.loaf.split("/")[-1]}"
-        fetch = step(
-            context, name, "oras",
-            ["blob", "fetch", "--registry-config", configuration.0, reference, "--output", archive.0], {}, root,
-            context.evidence.joinpath(f"{name}.log"),
-        )
-        require_native_step(context, fetch)?
+        if not archive.is_file():
+            reference = f"{SOURCE_REGISTRY}/{unit.loaf}@{unit.checksum}"
+            name = f"archive-writer-fetch-{unit.loaf.split("/")[-1]}"
+            fetch = step(
+                context, name, "oras",
+                ["blob", "fetch", "--registry-config", configuration.0, reference, "--output", archive.0], {}, root,
+                context.evidence.joinpath(f"{name}.log"),
+            )
+            require_native_step(context, fetch)?
         if f"sha256:{digest(archive)?}" != unit.checksum:
             return Err(f"{unit.loaf} {unit.version}: the fetched source archive is not its pinned digest")
-    return Ok(None)
+    return Ok(blobs)
 
 
 pub def project_writerless_launcher(source: Path) -> Result[None, str]:

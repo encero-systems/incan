@@ -259,6 +259,9 @@ def known_request(name: str) -> Result[RegistrySelection, str]:
         for request in intent.rust_inputs:
             if request.alias == name and request.loaf == Some(f"crates-io/{name}") and request.version != "":
                 return Ok(
-                    RegistrySelection(loaf=f"crates-io/{name}", requirement=request.version, features=request.features),
+                    RegistrySelection(
+                        loaf=f"crates-io/{name}", requirement=request.version, features=request.features,
+                        default_features=request.default_features,
+                    ),
                 )
     return Err(f"unknown Rust crate `{name}`: no version specified; add @ \"VERSION\" to its import")

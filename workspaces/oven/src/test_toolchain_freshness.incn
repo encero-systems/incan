@@ -26,6 +26,7 @@ from unit_freshness import fingerprint, sdk_settings_identity, unit_compiler_ide
 from freshness_fixtures import compiler_fingerprint, fixture, reconcile, unit_key, write
 from error_text import json_result
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY
 
 
 def rewrite_in_place(path: Path, text: str) -> Result[None, str]:
@@ -268,7 +269,9 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     # 1. One installed producer entry, linked into a closure of its own.
     toolchain = load_toolchain()?
     installed = Path(toolchain.registry_units)
-    supplied = required_items(read_json(installed)?, "units")?[0]
+    original = read_json(installed)?
+    supplied = required_items(original, "units")?[0]
+    supply = json_result(original.require(DECLARED_SUPPLY))?
     # Exercise the legacy completion contract even when the supplying installation already carries native facts.
     mut legacy: Dict[str, JsonValue] = {}
     for key in supplied.keys():
@@ -285,7 +288,10 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
     artifact = JsonValue.string(f"entries/{entry}/artifacts/{sole_artifact(source)?}")
     externs = JsonValue.object({required_text(item, "entry")?: JsonValue.object({"path": artifact})})
     closure = directory.joinpath("closure.json")
-    document = {"schema": JsonValue.string("incan.oven.closure/1"), "externs": externs, "units": JsonValue.array([item])}
+    document = {
+        "schema": JsonValue.string("incan.oven.closure/1"), "externs": externs, "units": JsonValue.array([item]),
+        DECLARED_SUPPLY: supply,
+    }
     write(closure, json_text(JsonValue.object(document))?)?
     settled(closure)?
     first = read_registry_units(closure)?.units[0]
@@ -317,9 +323,12 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
         baked_closure,
         json_text(
             JsonValue.object(
-                {"schema": JsonValue.string("incan.oven.closure/1"), "externs": externs, "units": JsonValue.array(
-                    [JsonValue.object(published), JsonValue.object(unavailable)],
-                )},
+                {
+                    "schema": JsonValue.string("incan.oven.closure/1"),
+                    DECLARED_SUPPLY: supply,
+                    "externs": externs,
+                    "units": JsonValue.array([JsonValue.object(published), JsonValue.object(unavailable)]),
+                },
             ),
         )?,
     )?
@@ -341,9 +350,12 @@ def check_registry_completion(scratch: Path) -> Result[None, str]:
         outside_closure,
         json_text(
             JsonValue.object(
-                {"schema": JsonValue.string("incan.oven.closure/1"), "externs": outside_externs, "units": JsonValue.array(
-                    [JsonValue.object(outside)],
-                )},
+                {
+                    "schema": JsonValue.string("incan.oven.closure/1"),
+                    DECLARED_SUPPLY: supply,
+                    "externs": outside_externs,
+                    "units": JsonValue.array([JsonValue.object(outside)]),
+                },
             ),
         )?,
     )?
@@ -415,7 +427,11 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
         None =>
             assert false, "the typed page is not mapped"
         Some(view) =>
-            assert decode_catalog(view)?.units == catalog.units
+            decoded = decode_catalog(view)?
+            assert decoded.units == catalog.units
+            assert len(decoded.offers) == len(catalog.offers) and len(decoded.offers) > 0
+            for index in range(len(catalog.offers)):
+                assert json_text(decoded.offers[index].to_json())? == json_text(catalog.offers[index].to_json())?
             for length in [0, 7, 35, view.len() - 1]:
                 if let Some(truncated) = view.slice(0, length):
                     match decode_catalog(truncated):
@@ -426,7 +442,9 @@ def check_registry_page_codec(scratch: Path, catalog: Catalog) -> Result[None, s
     sourced.registry = "loaves.pub"
     sourced.source_archive = "registry/sources/sha256-source.loaf"
     sourced.source_digest = "sha256:source"
-    sourced_catalog = Catalog(units=[sourced], listings=[catalog.listings[0]], artifacts=[catalog.artifacts[0]])
+    sourced_catalog = Catalog(
+        units=[sourced], listings=[catalog.listings[0]], artifacts=[catalog.artifacts[0]], offers=catalog.offers,
+    )
     sourced_page = scratch.joinpath("registry-codec-source.page")
     io_result(sourced_page.write_bytes(encode_catalog(sourced_catalog)?))?
     sourced_mapping = io_result(sourced_page.map_read())?

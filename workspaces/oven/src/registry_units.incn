@@ -4,6 +4,9 @@ from std.fs import Path
 from rust_activation import version_matches
 from semver_req import compare_version_order, parse_version
 from error_text import intake_result
+pub from pub::incan_registry_contract import RegistryRequest as RegistrySelection
+from pub::incan_registry_contract.registry_offers import RegistryOffers
+from registry_runtime_demand import RuntimeRegistryDemand, restrict_demands
 
 # The two routes a crate the registry does not publish has, appended to its refusal.
 const UNPUBLISHED_HINT: str = "  = hint: declare it as a local Rust facet, `ALIAS = { loaf = \"NAME\", path = \"DIR\" }`, or publish it to the registry"
@@ -51,14 +54,6 @@ pub model RegistryUnit:
         return Ok(len([feature for feature in selection.features if feature not in self.features]) == 0)
 
 
-pub model RegistrySelection:
-    """One authored registry version and feature requirement."""
-
-    pub loaf: str
-    pub requirement: str
-    pub features: list[str]
-
-
 pub model RegistryDemand:
     """A registry requirement in its consumer's compilation domain."""
 
@@ -69,7 +64,9 @@ pub model RegistryDemand:
 
     pub def key(self) -> str:
         """Retain distinct requirements while deduplicating equivalent requests deterministically."""
-        return f"{self.domain}:{self.selection.loaf}:{self.selection.requirement}:{sorted(self.selection.features)}"
+        features = sorted(self.selection.features)
+        prefix = f"{self.domain}:{self.selection.loaf}:{self.selection.requirement}"
+        return f"{prefix}:{features}:{self.selection.default_features}"
 
 
 pub model RegistryUnits:
@@ -77,6 +74,8 @@ pub model RegistryUnits:
 
     pub units: list[RegistryUnit]
     pub search: list[str]
+    # Publisher-owned binding graphs do not come from an installed closure.
+    pub offers: Option[RegistryOffers] = None
     pub bindings: Dict[str, str] = {}
     pub anchors: list[Tuple[str, str]] = []
     pub recorded_bindings: list[Tuple[str, str]] = []
@@ -93,7 +92,7 @@ pub model RegistryUnits:
             binding for binding in hosted.installation_bindings if binding[0] == "host"
         ]
         return RegistryUnits(
-            units=units, search=self.search + hosted.search, anchors=self.anchors + hosted.anchors,
+            units=units, search=self.search + hosted.search, anchors=self.anchors + hosted.anchors, offers=self.offers,
             installation_bindings=installed,
         )
 
@@ -133,6 +132,7 @@ pub model RegistryUnits:
                 kept.direct = true
             requests[demand.key()] = kept
         roots = [requests[key] for key in sorted([key for key in requests.keys()])]
+        restricted = restrict_demands(roots, self.offers)?
         # 2. A root can be chosen only when every recorded dependency agrees with the selected graph.
         mut pinned: Dict[str, str] = {}
         for domain, entry in self.anchors:
@@ -141,7 +141,7 @@ pub model RegistryUnits:
             pinned = extend(entries[entry], entries, pinned, domain)?
         names = ", ".join(sorted([request.selection.loaf for request in roots]))
         solutions = resolve(
-            roots,
+            restricted,
             0,
             entries,
             pinned,
@@ -163,6 +163,7 @@ pub model RegistryUnits:
             RegistryUnits(
                 units=units,
                 search=self.search,
+                offers=self.offers,
                 bindings=bindings,
                 anchors=self.anchors,
                 recorded_bindings=self.recorded_bindings,
@@ -173,7 +174,7 @@ pub model RegistryUnits:
 
 
 def resolve(
-    roots: list[RegistryDemand],
+    roots: list[RuntimeRegistryDemand],
     index: int,
     entries: Dict[str, RegistryUnit],
     chosen: Dict[str, str],
@@ -187,10 +188,10 @@ def resolve(
     """Backtrack exact producer closures, stopping after two distinct solutions prove ambiguity."""
     if index == len(roots):
         return Ok([(chosen, bindings)])
-    demand = roots[index]
+    demand = roots[index].demand
     groups = candidate_groups(
         [unit for unit in entries.values()],
-        demand,
+        roots[index],
         resolved,
         recorded,
         installation,
@@ -266,7 +267,7 @@ def extend(
 
 def candidate_groups(
     units: list[RegistryUnit],
-    demand: RegistryDemand,
+    restricted: RuntimeRegistryDemand,
     resolved: Dict[str, str],
     recorded: list[Tuple[str, str]],
     installation: list[Tuple[str, str]],
@@ -274,12 +275,13 @@ def candidate_groups(
     mode: str,
 ) -> Result[list[list[RegistryUnit]], str]:
     """Honor exact producer records, distinguishing an unavailable request from an incompatible recorded choice."""
+    demand = restricted.demand
     if demand.key() in resolved:
         return Ok([[unit for unit in units if unit.identity() == resolved[demand.key()]]])
     loaf = demand.selection.loaf
     locked = [unit for unit in units if (demand.domain, unit.identity()) in recorded and unit.loaf == loaf]
     if len(locked) > 0:
-        compatible = [unit for unit in locked if unit.qualifies(demand.selection)?]
+        compatible = [unit for unit in locked if restricted.qualifies(unit)?]
         if len(compatible) > 0:
             # Prefer the consumer's profile without overriding exact native producer anchors.
             matching = [unit for unit in compatible if unit.profile == profile]
@@ -289,11 +291,11 @@ def candidate_groups(
         # RFC 125: versions coexist, so a requirement no recorded version admits takes a version of its own, as in a
         # fresh lock. Another producer of a recorded version is refused: the lock's producer of it is exact.
         versions = [unit.version for unit in locked]
-        if len([unit for unit in units if unit.version in versions and unit.qualifies(demand.selection)?]) > 0:
+        if len([unit for unit in units if unit.version in versions and restricted.qualifies(unit)?]) > 0:
             return Err(f"recorded registry closure does not satisfy {demand.key()}")
     mut candidates: list[RegistryUnit] = []
     for domain in [demand.domain, "host", "target"]:
-        candidates = [unit for unit in units if unit.domain == domain and unit.qualifies(demand.selection)?]
+        candidates = [unit for unit in units if unit.domain == domain and restricted.qualifies(unit)?]
         if len(candidates) > 0:
             break
     if len(candidates) == 0:
