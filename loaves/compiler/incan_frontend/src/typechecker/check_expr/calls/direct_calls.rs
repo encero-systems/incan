@@ -1,12 +1,9 @@
 //! Call checking entry points and direct calls to compiler-known, field-constructor, module, class and builtin callees.
 
 use super::{
-    CallArg, CallableParam, CanonicalSymbolId, DirectCallSite, Expr, FieldInfo, IdentKind, KeywordId,
-    PublicModuleConstructorContext, ResolvedType, RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned,
-    SurfaceTypeId, SymbolKind, Type, TypeChecker, TypeInfo, canonical_public_library_type_name, errors, keywords,
-    surface_types,
+    CallArg, CallableParam, CanonicalSymbolId, DirectCallSite, Expr, FieldInfo, IdentKind, KeywordId, ResolvedType,
+    SemanticSourceTargetKind, Span, Spanned, SymbolKind, Type, TypeChecker, TypeInfo, errors, keywords,
 };
-use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {
     /// Read a nongeneric variant's declared positional payload signature for contextual checking and both constructor
@@ -94,7 +91,9 @@ impl TypeChecker {
         if let Some(result) = self.check_direct_field_constructor(&call) {
             return result;
         }
-        if let Some(result) = self.check_imported_module_direct_call(&call) {
+        if let Expr::Field(base, member) = &callee.node
+            && let Some(result) = self.check_module_call(base, member, call.selected())
+        {
             return result;
         }
         if let Some(result) =
@@ -201,215 +200,6 @@ impl TypeChecker {
             }
         }
         None
-    }
-
-    /// Resolve imported module members and retain their source and canonical identities before checking arguments.
-    pub(super) fn check_imported_module_direct_call(&mut self, call: &DirectCallSite<'_>) -> Option<ResolvedType> {
-        let (callee, span) = (call.callee, call.span);
-        // Imported module function calls whose signatures are known via the stdlib AST cache
-        // (for example `math.sqrt(...)`).
-        if let Expr::Field(base, method) = &callee.node
-            && let Some((module_name, module_path)) = self.imported_module_for_expr(base)
-        {
-            self.record_module_namespace_reference(base.span, &module_path);
-            // Ensure lowering marks the receiver identifier as a module-path binding.
-            if let Some((head, head_span)) = Self::dotted_namespace_head(base) {
-                let _ = self.check_ident(head, head_span);
-            }
-            let resolved = match self.resolve_module_namespace_member(&module_path, method) {
-                Ok(resolved) => resolved,
-                Err(failure) => {
-                    self.report_namespace_resolution_failure(failure, span);
-                    return Some(ResolvedType::Unknown);
-                }
-            };
-            let identity = resolved.canonical.clone();
-            let surface_rust_item = resolved.surface_rust_item.clone();
-            let kind = match resolved.kind {
-                ResolvedNamespaceMemberKind::SurfaceType(surface) => {
-                    return Some(self.check_module_surface_constructor(
-                        surface,
-                        identity,
-                        surface_rust_item,
-                        call.type_args,
-                        call.args,
-                        call.span,
-                        call.callee.span,
-                    ));
-                }
-                ResolvedNamespaceMemberKind::Symbol(kind) => kind,
-                ResolvedNamespaceMemberKind::Method(_) => return Some(ResolvedType::Unknown),
-            };
-            let callable = format!("{module_name}.{method}");
-            if let Some(library) = resolved.public_library.as_deref()
-                && let Some((_, rest)) = self.loaf_module(&module_path)
-                && let Some(projection) =
-                    self.lookup_pub_library_module_partial_projection(library, &rest, method, &callable)
-            {
-                self.type_info.record_partial_projection(projection);
-            }
-            let source_kind = match &kind {
-                SymbolKind::Type(type_info) => Self::source_target_kind_for_type_info(type_info).unwrap_or("type"),
-                _ => "function",
-            };
-            if let Some(source_module_path) = resolved.source_module_path.as_ref() {
-                self.record_source_target(
-                    span,
-                    source_module_path.clone(),
-                    resolved.source_name.clone(),
-                    source_kind,
-                );
-                self.record_source_target(
-                    callee.span,
-                    source_module_path.clone(),
-                    resolved.source_name.clone(),
-                    source_kind,
-                );
-            }
-            if let Some(identity) = resolved.canonical {
-                self.type_info.record_resolved_identity(callee.span, identity);
-            }
-            return Some(self.check_resolved_module_direct_call(
-                call,
-                &callable,
-                kind,
-                resolved.source_module_path.unwrap_or_default(),
-                resolved.source_name,
-                resolved.public_library,
-            ));
-        }
-        None
-    }
-
-    /// Check a compiler-owned surface constructor reached through its published standard-library module.
-    ///
-    /// Surface declarations such as `std.web.Html` deliberately have no source AST entry in the Loaf cache. Their
-    /// registry ownership is the same authority used by a direct import, so the qualified form retains that builtin
-    /// identity and constructor contract rather than falling through to value-method lookup.
-    pub(in crate::typechecker::check_expr) fn check_module_surface_constructor(
-        &mut self,
-        surface: SurfaceTypeId,
-        identity: Option<CanonicalSymbolId>,
-        rust_item: Option<RustItemInfo>,
-        type_args: &[Spanned<Type>],
-        args: &[CallArg],
-        span: Span,
-        callee_span: Span,
-    ) -> ResolvedType {
-        let member = surface_types::as_str(surface);
-        if surface != SurfaceTypeId::Html {
-            self.check_call_args(args);
-            return ResolvedType::Unknown;
-        }
-        if !type_args.is_empty() {
-            self.errors
-                .push(errors::explicit_call_site_type_args_not_supported(span));
-        }
-        let parameters = [CallableParam::positional(ResolvedType::Str)];
-        self.check_call_arg_types_for_params(args, &parameters);
-        self.type_info.record_call_site_callable_params_exact(span, &parameters);
-        let identity = identity.or_else(|| self.surface_type_identity(surface));
-        let native_path = identity
-            .as_ref()
-            .and_then(incan_semantics_core::body_ir::native_nominal_item);
-        let checked_layout = rust_item.and_then(|info| {
-            let metadata = info.metadata.as_deref()?;
-            match &metadata.kind {
-                RustItemKind::Type(layout) => Some((info.path, layout.clone())),
-                _ => None,
-            }
-        });
-        if let Some((path, layout)) = checked_layout {
-            self.retain_rust_layout(&path, &layout);
-        }
-        let result = native_path.map_or_else(|| ResolvedType::Named(member.to_string()), ResolvedType::RustPath);
-        if let Some(identity) = identity {
-            self.record_body_ir_html_constructor_with_owner(args, span, &identity);
-            if callee_span != span {
-                self.type_info.record_resolved_identity(callee_span, identity);
-            }
-        }
-        self.record_module_constructor_callee(span, callee_span, &result);
-        result
-    }
-
-    /// Check a resolved module function, overload set or public constructor using its retained declaration facts.
-    pub(super) fn check_resolved_module_direct_call(
-        &mut self,
-        call: &DirectCallSite<'_>,
-        callable: &str,
-        kind: SymbolKind,
-        source_module_path: Vec<String>,
-        source_name: String,
-        public_library: Option<String>,
-    ) -> ResolvedType {
-        let (callee, type_args, args, span, expected_return_ty) = (
-            call.callee,
-            call.type_args,
-            call.args,
-            call.span,
-            call.expected_return_ty,
-        );
-        match (kind, public_library) {
-            (SymbolKind::Function(info), _) => {
-                let errors_before_call = self.errors.len();
-                let result = self.validate_stdlib_module_function_call(
-                    callable,
-                    &info,
-                    type_args,
-                    args,
-                    span,
-                    expected_return_ty,
-                );
-                let identity = self.type_info.resolved_identity(callee.span).cloned();
-                self.check_capturing_call_arguments(identity.as_ref(), callable, &info.params, args);
-                self.retain_body_ir_async_call_target(
-                    info.is_async,
-                    &source_name,
-                    span,
-                    callee.span,
-                    errors_before_call,
-                );
-                result
-            }
-            (SymbolKind::FunctionOverloads(overloads), _) => self.validate_function_overload_call_with_callee_span(
-                callable,
-                &overloads,
-                type_args,
-                args,
-                span,
-                Some(callee.span),
-                expected_return_ty,
-            ),
-            (
-                SymbolKind::Type(type_info @ (TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Newtype(_))),
-                library,
-            ) => {
-                let canonical_name = if let Some(library) = library {
-                    let mut source_type_path = source_module_path.iter().skip(2).cloned().collect::<Vec<_>>();
-                    source_type_path.push(source_name.clone());
-                    canonical_public_library_type_name(&library, &source_type_path.join("::"))
-                } else {
-                    source_name
-                };
-                self.check_public_module_type_constructor_call(
-                    PublicModuleConstructorContext {
-                        display_name: callable,
-                        canonical_name: &canonical_name,
-                        type_info: &type_info,
-                    },
-                    type_args,
-                    args,
-                    span,
-                    callee.span,
-                )
-            }
-            (SymbolKind::RustItem(info), _) => match self.check_declared_rust_direct_call(&info, call) {
-                Some(result) => result,
-                None => ResolvedType::Unknown,
-            },
-            (member, _) => self.check_module_member_value_call(callable, &member, args, span),
-        }
     }
 
     /// Resolve named and value calls after syntax-specific and imported-module checking has declined.
@@ -540,7 +330,7 @@ impl TypeChecker {
                 call.callee.span,
                 call.expected_return_ty,
             ),
-            SymbolKind::RustItem(info) => return self.check_declared_rust_direct_call(&info, call),
+            SymbolKind::RustItem(info) => return self.check_declared_rust_direct_call(&info, call.selected()),
             SymbolKind::Trait(_) => {
                 self.check_call_args(call.args);
                 self.errors.push(errors::cannot_instantiate_trait(name, call.span));

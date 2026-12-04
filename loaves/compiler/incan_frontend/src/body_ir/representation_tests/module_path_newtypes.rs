@@ -39,7 +39,7 @@ fn lowered_main(consumer_source: &str) -> Result<String, Box<dyn std::error::Err
 }
 
 /// Each kind of construction fact reaches a construction written through the module path, as through the imported
-/// name: the checked hook is called, and nothing is left unsupported.
+/// name: the checked hook is called, and a projected newtype value retains instance dispatch.
 #[test]
 fn module_path_newtype_constructions_lower() -> Result<(), Box<dyn std::error::Error>> {
     for (import, prefix) in [
@@ -47,11 +47,12 @@ fn module_path_newtype_constructions_lower() -> Result<(), Box<dyn std::error::E
         ("from labels import Label, Positive, Percent", ""),
     ] {
         let source = format!(
-            "{import}\n\ndef main() -> None:\n    println({prefix}Label(\"a\").text())\n    println({prefix}Positive(2).0)\n    println({prefix}Percent(0.5).0)\n"
+            "{import}\n\ndef main() -> None:\n    println({prefix}Label(\"a\").text())\n    println({prefix}Label(\"a\").0.starts_with(\"a\"))\n    println({prefix}Positive(2).0)\n    println({prefix}Percent(0.5).0)\n"
         );
         let main = lowered_main(&source)?;
         assert!(!main.contains("Unsupported"), "{import}: {main}");
         assert!(main.contains("NewtypeHookExtract"), "{import}: {main}");
+        assert!(main.contains("StartsWith"), "{import}: {main}");
     }
     Ok(())
 }

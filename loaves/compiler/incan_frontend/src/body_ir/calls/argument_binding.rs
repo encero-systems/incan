@@ -101,12 +101,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 
     /// The type a `Type.member(..)` call is made on, when its receiver is a type rather than a value.
     ///
-    /// A bare identifier follows [`named_static_receiver_type`]. An explicitly instantiated nominal (`Box[int]`) is
-    /// the checker's applied type for the whole receiver, so an associated call closes the owner's type parameters at
-    /// exactly those arguments; an application the checker did not type as that nominal is a value receiver.
-    /// Qualified generic heads must agree with the receiver's checked declaration identity, not its source spelling.
-    /// Expression-form `Self` retains the checker's open or concrete owning type without inventing a lexical binding.
-    /// A checked factory's retained owner closes a bare receiver even when its return value wraps Self in a Result.
+    /// A named type uses [`named_static_receiver_type`], including a module-qualified reference. An explicitly
+    /// instantiated nominal (`Box[int]`) is the checker's applied type for the whole receiver, so an associated
+    /// call closes the owner's type parameters at exactly those arguments; an application the checker did not type
+    /// as that nominal is a value receiver. Qualified generic heads must agree with the receiver's checked
+    /// declaration identity, not its source spelling. Expression-form `Self` retains the checker's open or concrete
+    /// owning type without inventing a lexical binding. A checked factory's retained owner closes a bare receiver
+    /// even when its return value wraps Self in a Result.
     pub(in crate::body_ir) fn static_receiver_type(
         &self,
         recv: &ast::Spanned<ast::Expr>,
@@ -147,12 +148,29 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 }
                 Some(self.type_info.qualify_semantic_type(checked))
             }
+            ast::Expr::Field(..)
+                if matches!(
+                    self.type_info.ident_kind(recv.span),
+                    Some(IdentKind::TypeName | IdentKind::Trait)
+                ) =>
+            {
+                let identity = self.type_info.resolved_identity(recv.span)?;
+                named_static_receiver_type(&identity.declaration_name, identity)?;
+                let carrier = incan_semantics_core::body_ir::nominal_carrier_key(identity)?;
+                Some(IncanType::Named(carrier))
+            }
+            ast::Expr::Paren(inner) => self.static_receiver_type(inner, call_span),
             ast::Expr::Index(owner, _) => {
-                let ast::Expr::Ident(name) = &owner.node else {
+                if !matches!(owner.node, ast::Expr::Ident(_))
+                    && !matches!(
+                        self.type_info.ident_kind(owner.span),
+                        Some(IdentKind::TypeName | IdentKind::Trait)
+                    )
+                {
                     return None;
-                };
+                }
                 let identity = self.type_info.resolved_identity(owner.span)?;
-                named_static_receiver_type(name, identity)?;
+                named_static_receiver_type(&identity.declaration_name, identity)?;
                 match self.resolve_ty(recv.span) {
                     IncanType::Generic { base, args }
                         if parameter_types::retained_nominal_identity(&base, self.type_info) == Some(identity) =>
