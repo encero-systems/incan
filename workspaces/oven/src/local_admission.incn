@@ -52,7 +52,7 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
             pins.pin_local(pin, "")
             return Ok(pin)
         # 2. The store lost the copy; the directory may still hold exactly the remembered files.
-        entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
+        entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
         digest = archive_digest(entries)?
         if digest != pin.digest:
             return Err(changed_refusal(pin, recorder, digest))
@@ -62,7 +62,7 @@ pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapsh
     # 3. A first admission, or one `oven update` asked for.
     if pins.runs_locked():
         return Err(not_pinned(name, directory))
-    entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
+    entries = loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)?
     trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
     digest = store.admit(directory, name, entries)?
     line = admission_line(name, directory, entries, digest)
@@ -80,8 +80,13 @@ pub def loaf_entries(directory: Path) -> Result[list[TarEntry], str]:
     """What admitting the Loaf at `directory` copies, selected from its manifest exactly as admission selects it."""
     manifest = directory.joinpath("loaf.toml")
     raw = manifest.read_bytes().map_err((error) => f"cannot {error.message()}")?
-    selection = selection_of(directory, intake_result(decoded_manifest(raw, manifest.0))?)?
-    return loaf_archive_entries(directory, loaf_sources(selection)?)
+    return loaf_entries_from_snapshot(directory, intake_result(decoded_manifest(raw, manifest.0))?)
+
+
+pub def loaf_entries_from_snapshot(directory: Path, snapshot: ManifestSnapshot) -> Result[list[TarEntry], str]:
+    """Use the authenticated manifest already read during selection to produce the admission archive."""
+    selection = selection_of(directory, snapshot)?
+    return loaf_archive_entries(directory, loaf_sources(selection)?, snapshot.evidence.raw_bytes)
 
 
 def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:

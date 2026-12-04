@@ -1,0 +1,121 @@
+"""The archive identities of the libraries supplied by source-built or installed toolchains."""
+
+from std.fs import Path
+from std.json import JsonValue
+from files import json_text, read_json
+from home import StandardPackage, configured_stdlib, standard_packages
+from intake import ManifestReader
+from json_fields import required_text
+from loaf_local_graph import LocalFacet
+from registry_shipping import enclosing_checkout
+from registry_units import RegistryDemand, RegistryUnits
+from rust_manifest import rust_facet
+from rust_fact_values import fact_digest
+from rust_registry import read_registry_units, registry_selection, resolve_registry
+from source_identity_inputs import ARCHIVE_RULE, LIBRARY_SOURCES, REGISTRY_RULE, SourceReads, identity_record
+from toolchain import Toolchain, rust_compiler, toolchain_file
+from toolchain_support_plan import support_facets, support_runtime
+from error_text import json_result
+
+
+pub model LibrarySources:
+    """The source evidence or the name of the first supplied library whose evidence is unavailable."""
+
+    pub facts: list[str] = []
+    pub unavailable: str = ""
+
+
+pub def toolchain_sources(toolchain: Toolchain, mut reads: SourceReads) -> Result[LibrarySources, str]:
+    """Use source-selected providers when INCAN_STDLIB points into a checkout, otherwise use installed evidence."""
+    packages = standard_packages()?
+    if let Some(stdlib) = configured_stdlib():
+        repository = match enclosing_checkout(Path(stdlib))?:
+            Some(root) => root
+            None => return Err("INCAN_STDLIB must name a checkout's standard Loaves")
+        facets = support_facets(repository, rust_compiler(toolchain), packages)?
+        registry = resolve_registry(read_registry_units(Path(toolchain.registry_units))?, facets, "release")?
+        records = production_source_records(repository, facets, registry, packages, reads)?
+        return installed_source_records(JsonValue.object({LIBRARY_SOURCES: records}), [], [])
+    document = read_json(toolchain_file()?)?
+    return installed_source_records(document, [native.name for native in toolchain.externs], [p.name for p in packages])
+
+
+pub def installed_source_records(
+    document: JsonValue, native: list[str], standard: list[str],
+) -> Result[LibrarySources, str]:
+    """Require the named providers' own records, without consulting their artifact or dep-info fingerprints."""
+    records: Dict[str, JsonValue] = match document.get(LIBRARY_SOURCES):
+        Some(value) => json_result(value.expect_object())?
+        None => {}
+    mut names: Dict[str, str] = {}
+    for name in native:
+        names[f"native:{name}"] = name
+    for name in standard:
+        names[f"standard:{name}"] = name
+    for key in sorted([key for key in names.keys()]):
+        if key not in records:
+            return Ok(LibrarySources(unavailable=names[key]))
+    mut facts: list[str] = []
+    for key in sorted([key for key in records.keys()]):
+        record = records[key]
+        rule = required_text(record, "rule")?
+        digest = required_text(record, "digest")?
+        if (rule != ARCHIVE_RULE and rule != REGISTRY_RULE) or not fact_digest(digest):
+            return Ok(LibrarySources(unavailable=names.get(key).unwrap_or(key)))
+        selection = required_text(record, "selection")?
+        facts.append(json_text(JsonValue.array([JsonValue.string(value) for value in [key, selection, rule, digest]]))?)
+    return Ok(LibrarySources(facts=facts))
+
+
+pub def production_source_records(
+    repository: Path, facets: list[LocalFacet], registry: RegistryUnits, packages: list[StandardPackage],
+    mut reads: SourceReads,
+) -> Result[JsonValue, str]:
+    """
+    Record the source inputs of the same provider selection that publishes the toolchain's libraries.
+
+    1. Archive the native Loaves and the standard providers. A mixed Loaf's native and Incan facets share one archive.
+    2. Retain the selected registry sources, including the runtime's registry aliases exposed as native externs.
+    """
+    mut records: Dict[str, JsonValue] = {}
+    reader = ManifestReader()
+    runtime = support_runtime(repository).0
+    # 1. A native crate is named by the facet that actually supplies it, using the producer's manifest convention.
+    for facet in facets:
+        crate_name = rust_facet(facet.project, reader=reader)?.crate_name
+        selection = source_selection(facet.package, facet.version, facet.domain.value(), facet.features)
+        records[f"native:{crate_name}"] = source_record(ARCHIVE_RULE, reads.digest(facet.project, reader)?, selection)?
+    for package in packages:
+        digest = reads.digest(package.root, reader)?
+        records[f"standard:{package.name}"] = source_record(ARCHIVE_RULE, digest, package.name)?
+    # 2. The registry pin identifies the issued package archive instead of the selected native output.
+    mut entries: Dict[str, JsonValue] = {}
+    for unit in registry.units:
+        selection = source_selection(unit.loaf, unit.version, unit.domain, unit.features)
+        record = source_record(REGISTRY_RULE, unit.source_digest, selection)?
+        entries[unit.entry] = record
+        records[f"registry:{unit.domain}:{unit.loaf}@{unit.version}"] = record
+    for facet in facets:
+        if facet.project != runtime:
+            continue
+        for index in range(len(facet.registry)):
+            alias = facet.registry_aliases[index].replace("-", "_")
+            key = f"native:{alias}"
+            if key not in records:
+                selection = registry_selection(facet.registry[index])?
+                demand = RegistryDemand(selection=selection, domain=facet.domain.value())
+                entry = registry.bindings[demand.key()]
+                records[key] = entries[entry]
+    return Ok(JsonValue.object(records))
+
+
+def source_selection(name: str, version: str, domain: str, features: list[str]) -> str:
+    """The logical library and features, independent of the installed artifact or selected profile."""
+    return f"{name}@{version}:{domain}:{",".join(sorted(features))}"
+
+
+def source_record(rule: str, digest: str, selection: str) -> Result[JsonValue, str]:
+    """Name one selected library's source identity in the toolchain manifest."""
+    mut record = identity_record(rule, digest)
+    json_result(record.set("selection", JsonValue.string(selection)))?
+    return Ok(record)

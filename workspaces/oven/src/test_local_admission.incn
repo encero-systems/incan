@@ -6,6 +6,7 @@ canonical source archive and pinned by the root's lock.
 
 from rust::incan_stdlib::testing import TestEnv
 from std.fs import Path
+from std.json import JsonValue
 from compiler_graph_records import ReceiptProjectionCache
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
 from engine_epochs import prepare_admitted_submit
@@ -21,12 +22,66 @@ from loaf_sources import rust_source_tree, unit_source_files
 from clove_units import expanded
 from lock_format import LockLoaf, lock_path, read_lock
 from observation import load_ledger
-from project_lock import LockCommand, ensure_project_lock, lock_project
+from project_lock import LockCommand, ensure_project_lock, lock_project, resolve_source_lock
+from project_source_identity import source_lock_digest
 from scratch import scratch_directory
 from source_archive_codec import TarEntry, archive_digest, checked_paths
+from source_identity_inputs import LIBRARY_SOURCES, SourceReads
 from store_path_conversion import store_path
 from pub::incan_platform.error_text import io_result
 from pub::incan_platform.store import SnapshotAdmission
+from toolchain_source_identity import installed_source_records
+from unit_options import Options
+
+
+pub def test_project_source_identity_follows_the_selected_loaves(mut env: TestEnv) -> Result[None, str]:
+    """Relocation and copy admission preserve sources; an entry, dependency source or edge edit changes them."""
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    first = scratch.path().joinpath("first")
+    second = scratch.path().joinpath("second")
+    for root in [first, second]:
+        leaf(root.joinpath("leaf"), "41")?
+        consumer(root.joinpath("app"), "../leaf")?
+    write(first.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
+    before = project_digest(first)?
+    assert project_digest(second)? == before, "the admitted copy and the live member name different sources"
+    write(first.joinpath("leaf/src/lib.incn"), library("42"))?
+    dependency = project_digest(first)?
+    assert dependency != before, "a dependency edit kept the same identity"
+    main = first.joinpath("app/src/main.incn")
+    write(main, read(main)? + "\n# A different entry body.\n")?
+    entry = project_digest(first)?
+    assert entry != dependency, "an entry edit kept the same identity"
+    manifest = first.joinpath("app/loaf.toml")
+    write(manifest, read(manifest)?.replace("leaf = ", "other = "))?
+    assert project_digest(first)? != entry, "a dependency declaration edit kept the same identity"
+    assert not lock_path(first.joinpath("app")).is_file(), "the source question published a lock"
+    return Ok(None)
+
+
+def project_digest(root: Path) -> Result[str, str]:
+    """Resolve the same lock as the build source question and seal its declared graph."""
+    app = root.joinpath("app")
+    options = Options(path=app.0)
+    lock = resolve_source_lock(app, options.profile, options.request, {}, options.manifests, false)?
+    mut reads = SourceReads()
+    return source_lock_digest(lock, options, [], reads)
+
+
+pub def test_installed_source_identity_needs_the_archive_record() -> Result[None, str]:
+    """An old toolchain's native fingerprint cannot answer the canonical source question."""
+    digest = JsonValue.string("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    legacy = JsonValue.object(
+        {"sources": digest, "path": JsonValue.string("native/libcore.rlib")},
+    )
+    missing = installed_source_records(legacy, ["core"], [])?
+    assert missing.unavailable == "core" and len(missing.facts) == 0
+    record = JsonValue.object({"rule": JsonValue.string("library.portable-inputs"), "digest": digest})
+    wrong = JsonValue.object({LIBRARY_SOURCES: JsonValue.object({"native:core": record})})
+    incompatible = installed_source_records(wrong, ["core"], [])?
+    assert incompatible.unavailable == "core" and len(incompatible.facts) == 0
+    return Ok(None)
 
 
 pub def test_admission_through_the_lock(mut env: TestEnv) -> Result[None, str]:
