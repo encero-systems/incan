@@ -7,6 +7,7 @@ from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration, Instant
+from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -14,6 +15,7 @@ from files import discard_file, parse_json
 from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
+from pub::incan_platform.file_limits import open_file_limits
 from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
 from engine_endpoint import HANDSHAKE_SECONDS, ServiceEndpoint, endpoint, handshake, owner_uid, connect_with
 from engine_service import greet
@@ -732,6 +734,55 @@ def await_selected(mut channel: Channel, request: bytes) -> Result[None, str]:
             _ => pass
 
 
+pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Result[None, str]:
+    """
+    1. Derive a reduced launch limit from the harness's available descriptors.
+    2. Run a fresh program through the normal launcher with only its soft limit reduced.
+    3. Greet more clients than the launch limit while they are all connected, then stop the engine.
+    """
+    # 1. The harness must be able to hold both the proof sockets and its own descriptors.
+    limits = open_file_limits()?
+    available = int(limits.soft.unwrap_or(128u64))
+    launch_limit = min([64, available // 2])
+    if launch_limit < 32:
+        return Err(f"the test harness has too few descriptors for the launch-limit proof: {available}")
+
+    # 2. A unique program forces the caller through the engine rather than returning a replay.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("raised-fd-bakery")
+    source = root.joinpath("main.incn")
+    marker = hexlify(session_id()?)
+    io_result(source.write_text(f"def main() -> None:\n    println(\"{marker}\")\n", "utf-8", "strict", None))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", "ulimit -S -n \"$1\" && shift && exec \"$@\"", "engine-launcher", str(launch_limit)])
+    command.args([binary, "run", source.0]).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
+    assert from_utf8(outcome.stdout).map_err((error) => str(error))? == f"{marker}\n"
+
+    # 3. Each authenticated client stays connected until the last one has received Welcome.
+    served = greet_simultaneous_clients(store, binary, launch_limit + 1)
+    stopped = stop_example_engine(binary, store)
+    served?
+    return stopped
+
+
+def greet_simultaneous_clients(store: Path, binary: str, expected: int) -> Result[None, str]:
+    """Greet the requested number on the existing engine without retrying or replacing its generation."""
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    path = endpoint(store, identity).map_err(detail)?.socket
+    mut clients: list[Channel] = []
+    for _caller in range(expected):
+        channel = handshake(Channel(transport=dial(path)?), identity).map_err(detail)?
+        clients.append(channel)
+    assert len(clients) == expected
+    return Ok(None)
+
+
 pub def test_descriptor_exhaustion_pauses_accept_without_losing_callers() -> Result[None, str]:
     """A 64-descriptor engine serves its open peer while 80 callers wait for Welcome or complete."""
     scratch = scratch_directory()?
@@ -753,7 +804,7 @@ pub def test_descriptor_exhaustion_pauses_accept_without_losing_callers() -> Res
 
 
 def start_descriptor_limited_engine(binary: str, store: Path, identity: Identity, trace: Path) -> Result[Child, str]:
-    """Run the real engine with 64 descriptors."""
+    """Set both limits to 64 so this engine still exercises descriptor exhaustion after startup."""
     arguments = [
         "-c",
         "ulimit -n 64 && exec \"$@\"",

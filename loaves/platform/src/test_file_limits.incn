@@ -1,0 +1,49 @@
+"""Check the platform file-limit API against inherited limits and the kernel's raise target."""
+
+from rust::std::env::consts import OS
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from rust::incan_platform_clock import darwin_sysctl_number
+from file_limits import open_file_limits, raise_open_file_limit
+
+
+pub def test_open_file_limits_match_the_inherited_limits() -> Result[None, str]:
+    """Compare the two readings with the limits inherited by a child shell."""
+    limits = open_file_limits()?
+    output = Command.new("/bin/sh").args(["-c", "ulimit -Sn && ulimit -Hn"]).output().map_err((error) => str(error))?
+    assert output.status.success()
+    inherited = str(from_utf8(output.stdout).map_err((error) => str(error))?).strip().split("\n")
+    assert len(inherited) == 2
+    assert inherited[0] == limit_text(limits.soft)
+    assert inherited[1] == limit_text(limits.hard)
+    return Ok(None)
+
+
+pub def test_raise_open_file_limit_preserves_the_hard_limit() -> Result[None, str]:
+    """The case process reaches its allowed soft limit and can repeat the operation."""
+    before = open_file_limits()?
+    raise_open_file_limit()?
+    after = open_file_limits()?
+    assert after.hard == before.hard
+    if let Some(soft) = before.soft:
+        mut expected = before.hard.unwrap_or(soft)
+        if OS == "macos":
+            ceiling = darwin_sysctl_number("kern.maxfilesperproc").map_err((error) => str(error))?
+            if before.hard is None or expected > ceiling:
+                expected = ceiling
+        if expected < soft:
+            expected = soft
+        assert after.soft == Some(expected)
+    if before.soft is None:
+        assert after.soft is None
+    raise_open_file_limit()?
+    repeated = open_file_limits()?
+    assert repeated.soft == after.soft and repeated.hard == after.hard
+    return Ok(None)
+
+
+def limit_text(limit: Option[u64]) -> str:
+    """Spell a descriptor limit in the format printed by the shell."""
+    if let Some(value) = limit:
+        return str(value)
+    return "unlimited"

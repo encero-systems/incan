@@ -8,6 +8,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.encoding.hex import hexlify
 from std.fs import Path
+from pub::incan_platform.file_limits import raise_open_file_limit
 from pub::incan_platform.ipc import AcceptError, Listener, listen, open_entropy, read_session_id, stale, wait_for_reads
 from pub::incan_platform.probes import memory_pressure
 from pub::incan_platform.trace import flush as flush_trace
@@ -110,7 +111,14 @@ def positive_seconds(text: str) -> bool:
 
 
 pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None, Refusal]:
-    """Hold this generation's scheduling lock through startup, all client work and final socket withdrawal."""
+    """
+    Hold this generation's scheduling lock through startup, all client work and final socket withdrawal.
+
+    The engine first raises its soft open-file limit as far as the host allows. A refused raise is traced and the
+    engine serves with the limit it inherited.
+    """
+    if let Err(error) = raise_open_file_limit():
+        trace(f"engine could not raise its open-file limit: {error}")
     selected = endpoint(root, identity)?
     held = Path(selected.lock).try_lock_exclusive().map_err((error) => transport(error.message()))?
     if held is None:
