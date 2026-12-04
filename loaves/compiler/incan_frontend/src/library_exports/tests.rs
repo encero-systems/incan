@@ -26,6 +26,7 @@ fn checked_foreign_generic_bound_retains_import_identity() {
     let bound = checked_trait_bound(
         &TraitBound {
             name: "Owned".to_string(),
+            name_span: Span::default(),
             type_args: vec![],
         },
         Vec::new(),
