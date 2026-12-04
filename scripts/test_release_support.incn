@@ -1080,7 +1080,8 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
     manifest = "{\"name\": \"" + TOOLCHAIN_VERSION + "\", \"registry_units\": \"" + seed_closure + "\"}\n"
     write(candidate.joinpath("toolchain.json"), manifest)?
     # 1. The candidate's closure carries each unit's pin; the seed's stays as it was.
-    write_checksummed_registry(candidate, pins)?
+    pinned = json_result(JsonValue.parse(read(pins)?))?
+    _ = write_checksummed_registry(candidate, pinned, pinned, [])?
     written = json_result(JsonValue.parse(read(candidate.joinpath("registry/closure.json"))?))?
     units: list[JsonValue] = required_items(written, "units")?
     mut recorded: list[str] = []
@@ -1103,7 +1104,6 @@ def test_the_release_s_registry_closure_records_each_unit_s_pinned_checksum() ->
                 "{\"units\": [{\"loaf\": \"crates-io/rand\", \"version\": \"0.9.2\"}, {\"loaf\": \"crates-io/libc\", " + "\"version\": \"0.2.190\"}]}",
             ),
     )?
-    pinned = json_result(JsonValue.parse(pins_text))?
     match checksummed_closure(unpinned, pinned):
         Ok(_) => return Err("a closure with an unpinned Loaf version was accepted")
         Err(reason) =>
@@ -1156,7 +1156,8 @@ def require_repacked_registry_archive(root: Path) -> Result[None, str]:
     manifest_text = "{\"registry_units\":\"" + seed_closure.0 + "\"}"
     write(candidate.joinpath("toolchain.json"), manifest_text)?
 
-    write_checksummed_registry(candidate, pins)?
+    policy = json_result(JsonValue.parse(read(pins)?))?
+    _ = write_checksummed_registry(candidate, policy, policy, [])?
     written = read(candidate.joinpath("registry/closure.json"))?
     document = json_result(JsonValue.parse(written))?
     units = required_items(document, "units")?
@@ -1184,7 +1185,8 @@ def require_repacked_writer_refusal(root: Path, pins: Path, closure: str, reason
     manifest = candidate.joinpath("toolchain.json")
     before = "{\"registry_units\":\"" + seed.0 + "\"}"
     write(manifest, before)?
-    match write_checksummed_registry(candidate, pins):
+    policy = json_result(JsonValue.parse(read(pins)?))?
+    match write_checksummed_registry(candidate, policy, policy, []):
         Ok(_) => return Err(f"the release writer accepted the invalid {reason_text} candidate")
         Err(reason) => assert reason_text in reason, reason
     assert read(manifest)? == before

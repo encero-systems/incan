@@ -36,7 +36,9 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import host_memory, shared_memory
-from release_archive_writer import admit_archive_writer, archive_writer_plan, project_writerless_launcher
+from release_archive_writer import (
+    admit_archive_writer, archive_writer_plan, project_writerless_launcher, verify_source_defaults,
+)
 from portable_driver_pair import DriverReceipts, PortableDriverPair, driver_receipts, read_driver_pair
 from release_support import (
     FAMILIES,
@@ -72,7 +74,7 @@ from release_support import (
 )
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
-from registry_checksums import REGISTRY_CHECKSUMS, write_checksummed_registry
+from registry_checksums import prepare_candidate_registry
 from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
@@ -467,7 +469,9 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
     seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
     # The candidate ships its own registry closure, each unit with the source checksum the release pins.
-    write_checksummed_registry(run.paths.toolchain, run.paths.source.joinpath(REGISTRY_CHECKSUMS))?
+    prepared = prepare_candidate_registry(run.paths.toolchain, run.paths.source, run.root)?
+    context = native_context(run, run.seed_oven, run.paths.home)
+    verify_source_defaults(context, prepared.pins, prepared.evidence, prepared.coordinates())?
     preserve_registry_lock(run.paths.toolchain)?
     retain_seed_digests(run, seed)?
     if run.target == "x86_64-unknown-linux-gnu":

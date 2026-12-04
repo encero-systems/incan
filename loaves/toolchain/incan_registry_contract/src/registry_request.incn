@@ -1,0 +1,39 @@
+"""Version and feature requirements shared by preparation and compiled registry selection."""
+
+from semver_req import parse_requirement, parse_version, requirement_matches
+
+pub const DEFAULT_FEATURE: str = "default"
+
+
+pub def requests_default_feature(default_features: bool, defines_default: bool) -> bool:
+    """A default-features flag adds the default feature when the selected package defines it."""
+    return default_features and defines_default
+
+
+pub model RegistryRequest:
+    """One authored registry requirement before selection of a concrete package version or compiled unit."""
+
+    pub loaf: str
+    pub requirement: str
+    pub features: list[str]
+    pub default_features: bool = true
+
+    pub def accepts_version(self, version: str) -> Result[bool, str]:
+        """Test the selected version with the same requirement grammar as local Rust dependency activation."""
+        return Ok(requirement_matches(parse_requirement(self.requirement)?, parse_version(version)?))
+
+    pub def features_covered_by(self, offered: list[str], defines_default: bool) -> bool:
+        """Check the request's explicitly named features and its default flag against the selected package's supply."""
+        if requests_default_feature(self.default_features, defines_default) and DEFAULT_FEATURE not in offered:
+            return false
+        return len([feature for feature in self.features if feature not in offered]) == 0
+
+    pub def effective_features(self, defines_default: bool) -> list[str]:
+        """Expand only the default flag, leaving authored feature names intact."""
+        if requests_default_feature(self.default_features, defines_default) and DEFAULT_FEATURE not in self.features:
+            return self.features + [str(DEFAULT_FEATURE)]
+        return self.features
+
+    pub def description(self) -> str:
+        """Spell the requirement, feature names, and default flag so a refusal identifies the authored request."""
+        return f"{self.requirement} with features {self.features} (default-features = {self.default_features})"

@@ -1,0 +1,52 @@
+"""Match a registry request against the declarations retained by a qualified toolchain."""
+
+from registry_request import RegistryRequest
+from declared_supply import RegistryOffer
+
+
+pub model RegistryOffers:
+    """The immutable declarations grouped by their scoped package name."""
+
+    pub by_loaf: Dict[str, list[RegistryOffer]]
+
+    pub def permitted_versions(self, request: RegistryRequest) -> Result[Dict[str, bool], str]:
+        """
+        Return every offered version and its default definition for the requested feature set.
+
+        1. Find the declarations of the requested package.
+        2. Intersect their offers with the request's version and feature needs.
+        3. Refuse an unavailable request with the package's complete retained declarations.
+        """
+        mut permitted: Dict[str, bool] = {}
+        mut descriptions: list[str] = []
+        if request.loaf in self.by_loaf:
+            for offer in self.by_loaf[request.loaf]:
+                if offer.covers(request)?:
+                    permitted[offer.version] = offer.defines_default
+                else:
+                    descriptions.append(f"{offer.request.description()} at {offer.version}")
+        if len(permitted) > 0:
+            return Ok(permitted)
+        mut supplied = ", ".join(descriptions)
+        if supplied == "":
+            supplied = "none"
+        return Err(
+            f"{request.loaf} {request.description()} is outside the toolchain's declared registry supply. "
+            + f"The toolchain supplies {supplied}.",
+        )
+
+
+pub def index_offers(offers: list[RegistryOffer]) -> Result[RegistryOffers, str]:
+    """Group decoded declarations and refuse a conflicting default definition for the same package version."""
+    mut by_loaf: Dict[str, list[RegistryOffer]] = {}
+    mut defaults: Dict[str, bool] = {}
+    for offer in offers:
+        loaf = offer.request.loaf
+        package = f"{loaf}@{offer.version}"
+        if package in defaults and defaults[package] != offer.defines_default:
+            return Err(f"declared registry supply has conflicting default evidence for {package}")
+        defaults[package] = offer.defines_default
+        if loaf not in by_loaf:
+            by_loaf[loaf] = []
+        by_loaf[loaf].append(offer)
+    return Ok(RegistryOffers(by_loaf=by_loaf))
