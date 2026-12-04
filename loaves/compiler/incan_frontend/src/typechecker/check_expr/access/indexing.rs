@@ -247,7 +247,14 @@ impl TypeChecker {
                     ResolvedType::Unknown
                 }
             }
-            _ => ResolvedType::Unknown,
+            // The indexed value's own check left it untyped; that check owns the diagnostic.
+            ResolvedType::Unknown => ResolvedType::Unknown,
+            // A scalar, `None`, a function value or any other value without element access (#3885).
+            ty => {
+                self.errors
+                    .push(errors::not_indexable(&self.diagnostic_source_type(&ty), span));
+                ResolvedType::Unknown
+            }
         }
     }
 
@@ -346,7 +353,7 @@ impl TypeChecker {
                     self.require_int_slice_component(step_ty.as_ref(), slice.step.as_deref());
                     ResolvedType::Generic(collection_name(CollectionTypeId::List).to_string(), args)
                 }
-                _ => ResolvedType::Unknown,
+                _ => self.refuse_unsliceable(ResolvedType::Generic(name, args), span),
             },
             ty if matches!(ty, ResolvedType::Str | ResolvedType::Bytes)
                 || is_frozen_str(&ty)
@@ -362,8 +369,22 @@ impl TypeChecker {
                     ResolvedType::Str
                 }
             }
-            _ => ResolvedType::Unknown,
+            // The sliced value's own check left it untyped; that check owns the diagnostic.
+            ResolvedType::Unknown => ResolvedType::Unknown,
+            ty => self.refuse_unsliceable(ty, span),
         }
+    }
+
+    /// Refuse slice syntax on a value whose type defines no slicing (#3885): a dict, a set, a tuple, an `Option`, a
+    /// scalar, `None` or a function value. The refusal is the one a model without `__getslice__` already receives,
+    /// so a passing check never leaves a slice untyped.
+    fn refuse_unsliceable(&mut self, ty: ResolvedType, span: Span) -> ResolvedType {
+        self.errors.push(errors::missing_method(
+            &self.diagnostic_source_type(&ty),
+            SLICE_HOOK,
+            span,
+        ));
+        ResolvedType::Unknown
     }
 
     /// Validate a present slice component using its already checked type and original source span.
@@ -417,3 +438,7 @@ impl TypeChecker {
         Some(ret)
     }
 }
+
+#[cfg(test)]
+#[path = "indexing_tests.rs"]
+mod tests;

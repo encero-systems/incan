@@ -1,0 +1,7 @@
+# behavior: indexing a `bool` is refused at the index; a check that passes leaves no index untyped (#3885)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    x = True
+    value = x["a"]
+    println("after")
