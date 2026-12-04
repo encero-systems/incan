@@ -2,7 +2,7 @@
 # expect-exit: 1
 # expect-stderr-contains:
 #   Call to 'apply_custom' violates generic bound
-#   requires 'Callable1[Int, Int]' but got '(Int) -> Int'
+#   requires 'Callable1[int, int]' but got '(Int) -> Int'
 
 from pub::counterfeit import apply_custom
 

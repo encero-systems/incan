@@ -215,7 +215,7 @@ impl TypeChecker {
         let fixture_args = self.check_function_fixture_marker(func);
         self.validate_surface_modifier_typecheck_actions(&func.surface_modifiers, &func.return_type);
 
-        let previous_annotation_owner = self.prepare_function_generic_context(func);
+        let previous_annotation_owner = self.prepare_function_generic_context(func, decl_span);
 
         // ---- Signature defaults and frame bindings ----
         self.refuse_rust_borrow_spellings(&func.return_type);
@@ -363,7 +363,11 @@ impl TypeChecker {
     }
 
     /// Bind a function's declared generic parameters and bounds before checking its defaults or frame.
-    pub(super) fn prepare_function_generic_context(&mut self, func: &FunctionDecl) -> Option<super::AnnotationOwner> {
+    pub(super) fn prepare_function_generic_context(
+        &mut self,
+        func: &FunctionDecl,
+        span: Span,
+    ) -> Option<super::AnnotationOwner> {
         // Define type parameters so explicit generic bounds are visible in function-level type resolution.
         for param in &func.type_params {
             self.symbols.define_with_target_kind(
@@ -377,7 +381,8 @@ impl TypeChecker {
             );
         }
         self.refuse_unsupported_callable_markers(&func.type_params, CallableMarkerOwner::Callable);
-        let active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
+        let mut active_bounds = self.type_param_bound_details_from_type_params(&func.type_params);
+        self.activate_signature_bounds(span, &mut active_bounds);
         self.current_type_param_bound_details.push(active_bounds);
         self.enter_annotation_owner(&func.name, &func.type_params)
     }
@@ -666,7 +671,6 @@ impl TypeChecker {
             |mode| has_source || mode == incan_lang::lang::types::ownership::OwnershipMode::Owned,
             has_source,
         );
-        self.refuse_unbounded_nominal_type_arguments(&ty, annotation.span);
         self.refuse_trait_type_nested_in_annotation(&ty, annotation.span);
         let retained_native_result = has_source
             && self
@@ -699,7 +703,6 @@ impl TypeChecker {
                 let annotation = self.parameter_annotation(param, explicit_borrows);
                 let param_ty = self.resolve_type_checked_for_input(&annotation, defer_inputs);
                 let param_ty = self.canonical_borrow_type(param_ty, explicit_borrows);
-                self.refuse_unbounded_nominal_type_arguments(&param_ty, param.node.ty.span);
                 self.refuse_trait_type_nested_in_annotation(&param_ty, param.node.ty.span);
                 if param.node.kind != ParamKind::Normal {
                     return param_ty;

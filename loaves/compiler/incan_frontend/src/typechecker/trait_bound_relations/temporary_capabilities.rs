@@ -289,7 +289,7 @@ impl TypeChecker {
         };
         adoptions
             .iter()
-            .any(|adoption| self.type_bound_implies_bound_info(adoption, &required, &substitutions))
+            .any(|adoption| self.type_bound_implies_bound_info(adoption, &required, &substitutions, &HashMap::new()))
     }
 
     /// Return compiler-provided `TryFrom[str]` conformance for a concrete Incan newtype.

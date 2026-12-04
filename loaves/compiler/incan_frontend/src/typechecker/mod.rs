@@ -92,6 +92,7 @@ mod ownership_contracts;
 mod program_check;
 mod rust_metadata;
 mod rust_signatures;
+mod signature_bounds;
 mod static_dependencies;
 mod static_initializer_writes;
 mod symbol_lookup;
@@ -757,9 +758,11 @@ pub struct TypeChecker {
     pub warned_public_c_abi_raw_call_owners: HashSet<(String, crate::ast::Span)>,
     /// In-scope generic type-parameter trait bounds, preserving generic arguments for RFC 025 dispatch.
     pub current_type_param_bound_details: Vec<HashMap<String, Vec<TypeBoundInfo>>>,
-    /// Declared plain trait bounds of the bounded nominals visible to the checked module, keyed by the declaring
+    /// Declared trait bounds of the bounded nominals visible to the checked module, keyed by the declaring
     /// module and declaration name: `(type parameter, bounds)` in declaration order (#1280).
     pub(in crate::typechecker) nominal_type_param_bounds: nominal_type_param_bounds::NominalBoundTable,
+    /// Bounds supplied by parameter and result annotations, keyed by the current callable's declaration span.
+    callable_signature_bounds: HashMap<Span, signature_bounds::SignatureBounds>,
     /// Checked declaration bounds for the current source module, keyed by the written binder span.
     checked_declaration_type_param_bounds: HashMap<Span, Vec<TypeBoundInfo>>,
     /// Deduplicate missing-`@requires` diagnostics within a single trait default method body.

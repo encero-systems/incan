@@ -10,7 +10,6 @@ impl TypeChecker {
     /// Validate enum decorators, value-enum rules, and variant payload field types.
     pub(super) fn check_enum(&mut self, en: &EnumDecl, program: Option<&Program>) {
         self.symbols.enter_scope(ScopeKind::Block);
-        self.refuse_unbounded_enum_members(en);
 
         self.validate_decorators_rejecting_user_defined(&en.decorators, "enum");
         self.validate_made_private_decorators(&en.decorators, en.visibility, &format!("enum '{}'", en.name));
@@ -32,6 +31,7 @@ impl TypeChecker {
             );
         }
         self.check_declaration_type_param_bounds(&en.type_params);
+        self.enter_owner_bound_scope(&en.type_params);
         self.refuse_unsupported_callable_markers(
             &en.type_params,
             CallableMarkerOwner::Nominal {
@@ -102,6 +102,7 @@ impl TypeChecker {
             .collect();
         self.check_derive_contract(DerivedKind::Enum, &en.name, &en.decorators, &member_spans, &en.methods);
 
+        self.current_type_param_bound_details.pop();
         self.symbols.exit_scope();
     }
 

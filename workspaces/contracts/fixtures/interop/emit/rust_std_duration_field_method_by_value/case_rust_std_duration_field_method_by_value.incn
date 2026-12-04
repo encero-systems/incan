@@ -2,9 +2,10 @@
 
 from rust::std::time import Duration as RustDuration
 from std.collections import Deque
+from std.derives.comparison import Eq
 
 
-enum Equivalent:
+enum Equivalent with Eq:
     """Treat both variants as equal through authored behavior."""
 
     First

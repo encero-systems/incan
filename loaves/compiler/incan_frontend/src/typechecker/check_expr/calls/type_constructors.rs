@@ -24,6 +24,7 @@ impl TypeChecker {
             type_info,
         } = context;
         if let Some(ret) = self.check_type_constructor_hook_call(type_name, type_info, type_args, args, span) {
+            self.refuse_module_constructor_type_arguments(&ret, type_args, span);
             self.record_module_constructor_callee(span, callee_span, &ret);
             return ret;
         }
@@ -86,6 +87,7 @@ impl TypeChecker {
         }
         let result = explicit_ty.unwrap_or(constructor_ty);
         let result = self.retain_module_constructor_owner(span, result);
+        self.refuse_module_constructor_type_arguments(&result, type_args, span);
         self.record_module_constructor_callee(span, callee_span, &result);
         result
     }

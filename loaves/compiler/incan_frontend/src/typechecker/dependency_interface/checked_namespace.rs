@@ -420,6 +420,7 @@ impl CheckedNamespaceInterface {
             if let Some(members) = self.members.get(name) {
                 members.restore(&mut kind, declaration);
             }
+            converter.record_api_nominal_type_param_bounds(declaration, &identity);
             symbols.insert(name.to_owned(), kind.clone());
             symbol_rows.push((
                 Symbol {
@@ -456,6 +457,7 @@ impl CheckedNamespaceInterface {
             direct_member_symbols: symbols,
             direct_member_type_aliases: Arc::default(),
             direct_member_identities: identities,
+            nominal_type_param_bounds: std::mem::take(&mut converter.nominal_type_param_bounds),
             declaration_nominal_scopes: Arc::new(std::mem::take(&mut converter.declaration_nominal_scopes)),
             retained_nominal_carriers: Arc::new(std::mem::take(&mut converter.retained_nominal_carriers)),
             declaration_callables: Arc::new(std::mem::take(&mut converter.declaration_callables)),

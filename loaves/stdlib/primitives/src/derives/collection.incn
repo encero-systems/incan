@@ -872,7 +872,7 @@ pub model ZipIterator[T, Left with Iterator[T], U, Right with Iterator[U]] with 
             None => return None
 
 
-pub model TakeWhileIterator[T with Clone, Source with Iterator[T]] with Iterator[T]:
+pub model TakeWhileIterator[T, Source with Iterator[T]] with Iterator[T]:
     """
     Lazy state for `Iterator.take_while()`.
     """
@@ -898,7 +898,7 @@ pub model TakeWhileIterator[T with Clone, Source with Iterator[T]] with Iterator
                 return None
 
 
-pub model SkipWhileIterator[T with Clone, Source with Iterator[T]] with Iterator[T]:
+pub model SkipWhileIterator[T, Source with Iterator[T]] with Iterator[T]:
     """
     Lazy state for `Iterator.skip_while()`.
     """
