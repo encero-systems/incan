@@ -239,8 +239,8 @@ impl TypeChecker {
         });
         if mutable && matches!(source, ResolvedType::Ref(_)) {
             self.errors.push(crate::diagnostics::errors::type_mismatch(
-                &format!("&mut {path}"),
-                &source.to_string(),
+                &format!("&mut {}", self.diagnostic_rust_syntax(path)),
+                &self.diagnostic_type(&source),
                 call.receiver_span,
             ));
             return Some(ResolvedType::Unknown);

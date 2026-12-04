@@ -25,7 +25,6 @@ use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::TypeChecker;
 use super::helpers::collection_type_id;
-use super::json_member_requirements::builtin_type_without_json_form;
 
 /// What the checker can say about a declared type's role at a route boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +200,7 @@ impl TypeChecker {
         if self.route_type_shape(return_type, RouteRole::Response) == RouteTypeShape::DoesNotFit {
             self.errors.push(errors::route_handler_return_not_response(
                 &func.name,
-                &return_type.to_string(),
+                &self.diagnostic_type(&return_type),
                 func.return_type.span,
             ));
         }
@@ -402,7 +401,7 @@ impl TypeChecker {
             return None;
         }
         self.type_without_json_form(payload, direction)
-            .map(|(offending, builtin)| (ty.to_string(), offending, builtin))
+            .map(|(offending, builtin)| (self.diagnostic_type(ty), offending, builtin))
     }
 
     /// Return the spelling of the first type inside `ty` that certainly cannot cross as JSON in `direction`, and
@@ -414,18 +413,18 @@ impl TypeChecker {
     /// [`Self::nominal_certainly_lacks_json_form`]; every other leaf -- a scalar, an enum, a newtype, a Rust-origin or
     /// unresolved type -- is left to the build.
     fn type_without_json_form(&self, ty: &ResolvedType, direction: JsonPayloadDirection) -> Option<(String, bool)> {
-        if let Some(builtin) = builtin_type_without_json_form(ty) {
+        if let Some(builtin) = self.builtin_type_without_json_form(ty) {
             return Some((builtin, true));
         }
         match ty {
             ResolvedType::Named(name) => self
                 .nominal_certainly_lacks_json_form(name, direction.protocol())
-                .then(|| (name.clone(), false)),
+                .then(|| (self.diagnostic_nominal_name(name).to_owned(), false)),
             ResolvedType::Generic(name, args) => {
                 if collection_type_id(name).is_none()
                     && self.nominal_certainly_lacks_json_form(name, direction.protocol())
                 {
-                    return Some((name.clone(), false));
+                    return Some((self.diagnostic_nominal_name(name).to_owned(), false));
                 }
                 args.iter().find_map(|arg| self.type_without_json_form(arg, direction))
             }

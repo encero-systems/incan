@@ -115,9 +115,12 @@ impl TypeChecker {
         if kinds.len() < 2 {
             return;
         }
-        let members = kinds.iter().map(ToString::to_string).collect::<Vec<_>>();
+        let members = kinds
+            .iter()
+            .map(|member| self.diagnostic_type(member))
+            .collect::<Vec<_>>();
         self.errors.push(errors::collection_literal_has_no_one_member(
-            &expected.to_string(),
+            &self.diagnostic_type(expected),
             &members,
             span,
         ));
@@ -252,8 +255,8 @@ impl TypeChecker {
         }
 
         self.errors.push(errors::type_mismatch(
-            &member_ty.to_string(),
-            &value_ty.to_string(),
+            &self.diagnostic_type(member_ty),
+            &self.diagnostic_type(&value_ty),
             span,
         ));
     }
@@ -269,8 +272,8 @@ impl TypeChecker {
         if let Some(expected) = hinted_ty {
             if !self.types_compatible(&value_ty, expected) {
                 self.errors.push(errors::type_mismatch(
-                    &expected.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(expected),
+                    &self.diagnostic_type(&value_ty),
                     span,
                 ));
             } else if has_open_part(expected) && !has_open_part(&value_ty) {
@@ -371,7 +374,7 @@ impl TypeChecker {
                     } else {
                         self.errors.push(errors::type_mismatch(
                             "List[_] or tuple[...]",
-                            &spread_ty.to_string(),
+                            &self.diagnostic_type(&spread_ty),
                             value.span,
                         ));
                     }
@@ -506,8 +509,11 @@ impl TypeChecker {
                     };
                     let spread_ty = self.check_expr_with_expected(value, expected_spread.as_ref());
                     let Some((observed_key_ty, observed_value_ty)) = Self::dict_spread_entry_types(&spread_ty) else {
-                        self.errors
-                            .push(errors::type_mismatch("Dict[_, _]", &spread_ty.to_string(), value.span));
+                        self.errors.push(errors::type_mismatch(
+                            "Dict[_, _]",
+                            &self.diagnostic_type(&spread_ty),
+                            value.span,
+                        ));
                         continue;
                     };
                     self.check_collection_member_type(hinted_key_ty.as_ref(), &mut key_ty, observed_key_ty, value.span);
@@ -659,7 +665,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let start = source.rfind("[]").ok_or("the empty list argument")?;
         match checker.body_ir_checked_value_type(Span::new(start, start + 2)) {

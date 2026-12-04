@@ -269,6 +269,16 @@ pub(super) fn source_nominal_argument(ty: &ResolvedType, symbols: &SymbolTable) 
 
 /// Render one checked type as a Rust generic argument without retaining source-only collection spellings.
 pub fn render_resolved_type_as_rust_arg(ty: &ResolvedType) -> String {
+    render_rust_arg_with_nominal_names(ty, None)
+}
+
+/// Render the Rust shape while allowing diagnostics to name retained declarations at nominal leaves.
+pub(crate) fn render_rust_arg_with_nominal_names<'a>(
+    ty: &'a ResolvedType,
+    names: Option<&dyn Fn(&'a str) -> &'a str>,
+) -> String {
+    let nested = |ty| render_rust_arg_with_nominal_names(ty, names);
+    let nominal = |name| names.map_or(name, |spell| spell(name));
     match ty {
         ResolvedType::Never => "!".to_string(),
         ResolvedType::Int => "i64".to_string(),
@@ -279,36 +289,31 @@ pub fn render_resolved_type_as_rust_arg(ty: &ResolvedType) -> String {
         ResolvedType::Bytes => "Vec<u8>".to_string(),
         ResolvedType::FrozenStr => "incan_std_primitives::frozen::FrozenStr".to_string(),
         ResolvedType::FrozenBytes => "incan_std_primitives::frozen::FrozenBytes".to_string(),
-        ResolvedType::FrozenList(inner) => format!(
-            "incan_std_primitives::frozen::FrozenList<{}>",
-            render_resolved_type_as_rust_arg(inner)
-        ),
+        ResolvedType::FrozenList(inner) => format!("incan_std_primitives::frozen::FrozenList<{}>", nested(inner)),
         ResolvedType::FrozenDict(key, value) => format!(
             "incan_std_primitives::frozen::FrozenDict<{}, {}>",
-            render_resolved_type_as_rust_arg(key),
-            render_resolved_type_as_rust_arg(value)
+            nested(key),
+            nested(value)
         ),
-        ResolvedType::FrozenSet(inner) => format!(
-            "incan_std_primitives::frozen::FrozenSet<{}>",
-            render_resolved_type_as_rust_arg(inner)
-        ),
+        ResolvedType::FrozenSet(inner) => format!("incan_std_primitives::frozen::FrozenSet<{}>", nested(inner)),
         ResolvedType::Unit => "()".to_string(),
-        ResolvedType::Named(name) => name
-            .strip_prefix("pub::")
-            .map_or_else(|| name.clone(), ToString::to_string),
+        ResolvedType::Named(name) => {
+            let name = nominal(name);
+            name.strip_prefix("pub::").unwrap_or(name).to_owned()
+        }
         ResolvedType::Trait(identity) => identity.declaration_name.clone(),
         ResolvedType::TypeVar(name) => name.clone(),
         ResolvedType::Generic(name, args) => {
             if collections::from_str(name.as_str()) == Some(CollectionTypeId::Tuple) {
-                return render_rust_tuple(args);
+                return render_rust_tuple(args, nested);
             }
             if args.is_empty() {
-                return name.clone();
+                return nominal(name).to_owned();
             }
             if name == "[]"
                 && let [element] = args.as_slice()
             {
-                return format!("[{}]", render_resolved_type_as_rust_arg(element));
+                return format!("[{}]", nested(element));
             }
             let base = match collections::from_str(name.as_str()) {
                 Some(CollectionTypeId::List) => "Vec",
@@ -320,41 +325,40 @@ pub fn render_resolved_type_as_rust_arg(ty: &ResolvedType) -> String {
                 Some(CollectionTypeId::FrozenDict) => "incan_std_primitives::frozen::FrozenDict",
                 Some(CollectionTypeId::FrozenSet) => "incan_std_primitives::frozen::FrozenSet",
                 Some(CollectionTypeId::Generator) => "incan_std_primitives::iter::Generator",
-                Some(CollectionTypeId::Tuple) | None => name,
+                Some(CollectionTypeId::Tuple) | None => nominal(name),
             };
-            let rendered_args = args
-                .iter()
-                .map(render_resolved_type_as_rust_arg)
-                .collect::<Vec<_>>()
-                .join(", ");
+            let rendered_args = args.iter().map(nested).collect::<Vec<_>>().join(", ");
             format!("{base}<{rendered_args}>")
         }
         ResolvedType::Function(params, ret) => {
             let params = params
                 .iter()
-                .map(|param| render_resolved_type_as_rust_arg(&param.ty))
+                .map(|param| nested(&param.ty))
                 .collect::<Vec<_>>()
                 .join(", ");
-            format!("fn({params}) -> {}", render_resolved_type_as_rust_arg(ret))
+            format!("fn({params}) -> {}", nested(ret))
         }
         ResolvedType::TypeToken(inner) => {
-            format!(
-                "incan_std_primitives::reflection::TypeToken<{}>",
-                render_resolved_type_as_rust_arg(inner)
-            )
+            format!("incan_std_primitives::reflection::TypeToken<{}>", nested(inner))
         }
-        ResolvedType::Tuple(items) => render_rust_tuple(items),
+        ResolvedType::Tuple(items) => render_rust_tuple(items, nested),
         ResolvedType::SelfType => "Self".to_string(),
-        ResolvedType::Ref(inner) => format!("&{}", render_resolved_type_as_rust_arg(inner)),
-        ResolvedType::RefMut(inner) => format!("&mut {}", render_resolved_type_as_rust_arg(inner)),
-        ResolvedType::RustPath(path) => path.clone(),
+        ResolvedType::Ref(inner) => format!("&{}", nested(inner)),
+        ResolvedType::RefMut(inner) => format!("&mut {}", nested(inner)),
+        ResolvedType::RustPath(path) => match names {
+            Some(spell) => {
+                std::fmt::from_fn(|f| incan_semantics_core::write_rust_type_with_nominal_names(f, path, spell))
+                    .to_string()
+            }
+            None => path.clone(),
+        },
         ResolvedType::CallSiteInfer | ResolvedType::Unknown => "_".to_string(),
     }
 }
 
 /// Render one checked tuple using Rust's single-element trailing-comma rule.
-pub(super) fn render_rust_tuple(items: &[ResolvedType]) -> String {
-    let rendered = items.iter().map(render_resolved_type_as_rust_arg).collect::<Vec<_>>();
+fn render_rust_tuple<'a>(items: &'a [ResolvedType], nested: impl Fn(&'a ResolvedType) -> String) -> String {
+    let rendered = items.iter().map(nested).collect::<Vec<_>>();
     match rendered.as_slice() {
         [only] => format!("({only},)"),
         _ => format!("({})", rendered.join(", ")),

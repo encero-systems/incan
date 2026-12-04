@@ -473,8 +473,8 @@ impl TypeChecker {
             }
             RustArgBoundaryMatch::NoMatch => {
                 self.errors.push(errors::type_mismatch(
-                    rust_type_display,
-                    &arg_ty.to_string(),
+                    &self.diagnostic_rust_syntax(rust_type_display),
+                    &self.diagnostic_type(&arg_ty),
                     arg_expr.span,
                 ));
             }

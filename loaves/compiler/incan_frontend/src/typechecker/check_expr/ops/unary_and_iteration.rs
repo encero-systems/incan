@@ -33,8 +33,11 @@ impl TypeChecker {
             let operand_ty = self.check_suffixed_int_literal(value, true, operand.span);
             self.record_expr_type(operand.span, operand_ty.clone());
             if numerics::info_for(suffix).family == NumericFamily::UnsignedInteger {
-                self.errors
-                    .push(errors::type_mismatch("signed numeric", &operand_ty.to_string(), span));
+                self.errors.push(errors::type_mismatch(
+                    "signed numeric",
+                    &self.diagnostic_type(&operand_ty),
+                    span,
+                ));
                 return ResolvedType::Unknown;
             }
             return operand_ty;
@@ -53,8 +56,11 @@ impl TypeChecker {
                     // A negated exact-width value keeps its type, as same-type arithmetic does.
                     operand_ty
                 } else if exact_family == Some(NumericFamily::UnsignedInteger) {
-                    self.errors
-                        .push(errors::type_mismatch("signed numeric", &operand_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        "signed numeric",
+                        &self.diagnostic_type(&operand_ty),
+                        span,
+                    ));
                     ResolvedType::Unknown
                 } else if self.types_compatible(&operand_ty, &ResolvedType::Int) {
                     ResolvedType::Int
@@ -71,18 +77,21 @@ impl TypeChecker {
                     }
                     if self.is_user_operator_receiver(&operand_ty) {
                         self.errors
-                            .push(errors::missing_method(&operand_ty.to_string(), method, span));
+                            .push(errors::missing_method(&self.diagnostic_type(&operand_ty), method, span));
                         return ResolvedType::Unknown;
                     }
-                    self.errors
-                        .push(errors::type_mismatch("numeric", &operand_ty.to_string(), span));
+                    self.errors.push(errors::type_mismatch(
+                        "numeric",
+                        &self.diagnostic_type(&operand_ty),
+                        span,
+                    ));
                     ResolvedType::Unknown
                 }
             }
             UnaryOp::Not => {
                 if !self.types_compatible(&operand_ty, &ResolvedType::Bool) {
                     self.errors
-                        .push(errors::type_mismatch("bool", &operand_ty.to_string(), span));
+                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&operand_ty), span));
                 }
                 ResolvedType::Bool
             }
@@ -103,11 +112,11 @@ impl TypeChecker {
                     }
                     if self.is_user_operator_receiver(&operand_ty) {
                         self.errors
-                            .push(errors::missing_method(&operand_ty.to_string(), method, span));
+                            .push(errors::missing_method(&self.diagnostic_type(&operand_ty), method, span));
                         return ResolvedType::Unknown;
                     }
                     self.errors
-                        .push(errors::type_mismatch("int", &operand_ty.to_string(), span));
+                        .push(errors::type_mismatch("int", &self.diagnostic_type(&operand_ty), span));
                     ResolvedType::Unknown
                 }
             }
@@ -141,7 +150,7 @@ impl TypeChecker {
         }
         if cond_ty.is_option() || cond_ty.is_result() {
             self.errors
-                .push(errors::type_mismatch("bool", &cond_ty.to_string(), span));
+                .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
             return;
         }
 
@@ -153,7 +162,8 @@ impl TypeChecker {
             match self.resolve_operator_dunder(cond_ty, method, &args, &arg_types, span, Some(&ResolvedType::Bool)) {
                 Some(ret) => {
                     if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                        self.errors.push(errors::type_mismatch("bool", &ret.to_string(), span));
+                        self.errors
+                            .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
                         return;
                     }
                     self.type_info
@@ -167,13 +177,13 @@ impl TypeChecker {
                 }
                 None => self
                     .errors
-                    .push(errors::missing_method(&cond_ty.to_string(), method, span)),
+                    .push(errors::missing_method(&self.diagnostic_type(cond_ty), method, span)),
             }
             return;
         }
 
         self.errors
-            .push(errors::type_mismatch("bool", &cond_ty.to_string(), span));
+            .push(errors::type_mismatch("bool", &self.diagnostic_type(cond_ty), span));
     }
 
     /// Resolve `len(x)` for a user-defined receiver through `__len__(self) -> int`.
@@ -189,7 +199,8 @@ impl TypeChecker {
         match ret {
             Some(ret) => {
                 if !self.types_compatible(&ret, &ResolvedType::Int) {
-                    self.errors.push(errors::type_mismatch("int", &ret.to_string(), span));
+                    self.errors
+                        .push(errors::type_mismatch("int", &self.diagnostic_type(&ret), span));
                     return Some(ResolvedType::Unknown);
                 }
                 self.type_info
@@ -198,7 +209,7 @@ impl TypeChecker {
             }
             None => {
                 self.errors
-                    .push(errors::missing_method(&receiver_ty.to_string(), method, span));
+                    .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
                 None
             }
         }
@@ -219,7 +230,8 @@ impl TypeChecker {
         match ret {
             Some(ret) => {
                 if !self.types_compatible(&ret, &ResolvedType::Bool) {
-                    self.errors.push(errors::type_mismatch("bool", &ret.to_string(), span));
+                    self.errors
+                        .push(errors::type_mismatch("bool", &self.diagnostic_type(&ret), span));
                     return Some(ResolvedType::Unknown);
                 }
                 self.type_info
@@ -228,7 +240,7 @@ impl TypeChecker {
             }
             None => {
                 self.errors
-                    .push(errors::missing_method(&receiver_ty.to_string(), method, span));
+                    .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
                 None
             }
         }
@@ -252,7 +264,7 @@ impl TypeChecker {
             }
             None => {
                 self.errors
-                    .push(errors::missing_method(&receiver_ty.to_string(), method, span));
+                    .push(errors::missing_method(&self.diagnostic_type(receiver_ty), method, span));
                 None
             }
         }
@@ -271,8 +283,11 @@ impl TypeChecker {
         let next_ret = hooks.next_type;
 
         let Some(item_ty) = next_ret.option_inner_type().cloned() else {
-            self.errors
-                .push(errors::type_mismatch("Option[_]", &next_ret.to_string(), span));
+            self.errors.push(errors::type_mismatch(
+                "Option[_]",
+                &self.diagnostic_type(&next_ret),
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         };
 
@@ -308,8 +323,11 @@ impl TypeChecker {
             .map(|returned| self.body_ir_protocol_call(receiver_ty, next_method, returned, span));
         self.type_info.restore_call_site_facts(span, written_call);
         let Some(returned) = returned else {
-            self.errors
-                .push(errors::missing_method(&receiver_ty.to_string(), next_method, span));
+            self.errors.push(errors::missing_method(
+                &self.diagnostic_type(receiver_ty),
+                next_method,
+                span,
+            ));
             return None;
         };
         let item = returned.option_inner_type()?.clone();
@@ -342,7 +360,7 @@ impl TypeChecker {
         else {
             self.errors.push(errors::type_mismatch(
                 "Result[Option[_], _]",
-                &next_ret.to_string(),
+                &self.diagnostic_type(&next_ret),
                 protocol_span,
             ));
             return Some(ResolvedType::Unknown);
@@ -354,8 +372,8 @@ impl TypeChecker {
         match self.current_return_error_type.clone() {
             Some(expected_error) if !self.types_compatible(&error_ty, &expected_error) => {
                 self.errors.push(errors::incompatible_error_type(
-                    &expected_error.to_string(),
-                    &error_ty.to_string(),
+                    &self.diagnostic_type(&expected_error),
+                    &self.diagnostic_type(&error_ty),
                     protocol_span,
                 ));
             }
@@ -524,7 +542,7 @@ impl TypeChecker {
             Some(iterator_ty) => iterator_ty,
             None => {
                 self.errors.push(errors::missing_method(
-                    &receiver_ty.to_string(),
+                    &self.diagnostic_type(receiver_ty),
                     iter_method,
                     protocol_span,
                 ));
@@ -550,7 +568,7 @@ impl TypeChecker {
             Some(next_ret) => next_ret,
             None => {
                 self.errors.push(errors::missing_method(
-                    &iterator_ty.to_string(),
+                    &self.diagnostic_type(&iterator_ty),
                     next_method,
                     protocol_span,
                 ));

@@ -102,8 +102,11 @@ impl TypeChecker {
         let result_ty = match expected {
             Some(expected) => {
                 if let Some((ty, span)) = participating.find(|(ty, _)| !self.types_compatible(ty, expected)) {
-                    self.errors
-                        .push(errors::type_mismatch(&expected.to_string(), &ty.to_string(), *span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(expected),
+                        &self.diagnostic_type(ty),
+                        *span,
+                    ));
                     return Some(ResolvedType::Unknown);
                 }
                 expected.clone()
@@ -122,8 +125,11 @@ impl TypeChecker {
                         result_ty = widened;
                         continue;
                     }
-                    self.errors
-                        .push(errors::type_mismatch(&result_ty.to_string(), &ty.to_string(), *span));
+                    self.errors.push(errors::type_mismatch(
+                        &self.diagnostic_type(&result_ty),
+                        &self.diagnostic_type(ty),
+                        *span,
+                    ));
                     return Some(ResolvedType::Unknown);
                 }
                 result_ty

@@ -93,7 +93,9 @@ fn check_path_rust_reexport_without_manifest() -> Result<(), Box<dyn std::error:
         let program = parse_reexport_program(&format!(
             "from {source} import answer\n\ndef main() -> int:\n    return answer()\n"
         ))?;
-        checker.check_program(&program).map_err(|errors| format!("{errors:?}"))
+        checker
+            .check_test_program(&program)
+            .map_err(|errors| format!("{errors:?}"))
     };
     assert_eq!(open()?.demanded_fixture_manifests(), ["probe"]);
     for source in ["pub::probe.keys", "pub::probe"] {
@@ -208,7 +210,7 @@ fn a_root_rust_import_reads_a_projected_nominal_alias_without_the_facade_manifes
     consumer.set_loaves(Arc::clone(&loaves));
     let program = parse_reexport_program("from pub::probe import answer\n\ndef main() -> int:\n    return answer()\n")?;
     consumer
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let demands = loaves.demanded_fixture_manifests();
     let name = crate::typechecker::canonical_public_library_type_name("probe", "MappedView");
@@ -270,7 +272,7 @@ fn a_named_rust_text_constant_keeps_the_path_facade_deferred() -> Result<(), Box
          def main() -> str:\n    if answer() == 0:\n        return consume(CHECKER_PROFILE)\n    return \"other\"\n",
     )?;
     consumer
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let symbol = consumer
         .lookup_symbol("CHECKER_PROFILE")
@@ -329,7 +331,7 @@ fn a_source_bridge_refreshes_a_root_rust_type_without_the_whole_manifest() -> Re
         checker.import_module(&bridge, "bridge");
         let demands = loaves.demanded_fixture_manifests();
         checker
-            .check_program(&consumer)
+            .check_test_program(&consumer)
             .map_err(|errors| format!("{errors:?}"))?;
         let Some(SymbolKind::RustItem(item)) = checker.dependency_member_symbol_for_path(&bridge_path, "Output") else {
             return Err("the source bridge did not retain its checked Rust type".into());
@@ -463,7 +465,9 @@ fn rust_reexport_provider(
         checker.set_current_package_identity(Some("probe".into()));
         checker.set_current_module_path(Some(path.to_vec()));
         checker.set_loaves(Arc::new(producer_index));
-        checker.check_program(program).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(program)
+            .map_err(|errors| format!("{errors:?}"))?;
         Ok::<_, String>(checker)
     };
     let root_path = vec!["lib".to_owned()];

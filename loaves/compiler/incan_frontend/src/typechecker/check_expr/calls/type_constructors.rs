@@ -57,8 +57,8 @@ impl TypeChecker {
                 let value_ty = self.check_expr_with_expected(value, Some(&newtype.underlying));
                 if !self.types_compatible(&value_ty, &newtype.underlying) {
                     self.errors.push(errors::type_mismatch(
-                        &newtype.underlying.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(&newtype.underlying),
+                        &self.diagnostic_type(&value_ty),
                         value.span,
                     ));
                 }

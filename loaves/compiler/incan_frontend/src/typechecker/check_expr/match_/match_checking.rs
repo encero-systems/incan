@@ -404,7 +404,7 @@ impl TypeChecker {
                     );
                 }
             }
-            let mut missing = remaining.iter().map(ToString::to_string).collect::<Vec<_>>();
+            let mut missing = remaining.iter().map(|ty| self.diagnostic_type(ty)).collect::<Vec<_>>();
             let none = constructors::as_str(ConstructorId::None);
             if subject_ty.is_option() && !has_wildcard && !option_variants.contains(none) {
                 missing.push(none.to_string());

@@ -41,7 +41,9 @@ fn configured(name: &str) -> TypeChecker {
 fn provider() -> Result<(Program, TypeChecker, Arc<ModuleDependencyInterface>), String> {
     let source = program(PROVIDER)?;
     let mut checker = configured("conversions");
-    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     let retained = CheckedNamespaceInterface::from_checked("conversions", &path("conversions"), &source, &checker)?
         .ok_or("an overloaded module published no checked namespace")?;
     let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
@@ -83,9 +85,9 @@ fn check_consumer(
     if warm {
         checker.select_dependency_interfaces(vec![Arc::clone(installed)]);
         let empty = program("").map_err(|message| vec![CompileError::type_error(message, Default::default())])?;
-        checker.check_with_imports(consumer, &[("conversions", &empty)])?;
+        checker.check_test_program_with_imports(consumer, &[("conversions", &empty)])?;
     } else {
-        checker.check_with_imports(consumer, &[("conversions", provider)])?;
+        checker.check_test_program_with_imports(consumer, &[("conversions", provider)])?;
     }
     Ok(checker)
 }
@@ -183,7 +185,7 @@ fn a_reexported_overload_set_publishes_its_facade() -> Result<(), String> {
     checker.select_dependency_interfaces(vec![Arc::clone(&provider_installed)]);
     let empty = program("")?;
     checker
-        .check_with_imports(&facade, &[("conversions", &empty)])
+        .check_test_program_with_imports(&facade, &[("conversions", &empty)])
         .map_err(|errors| format!("{errors:?}"))?;
     let retained = CheckedNamespaceInterface::from_checked("facade", &path("facade"), &facade, &checker)?
         .ok_or("a facade re-exporting an overload set published no checked namespace")?;
@@ -192,11 +194,11 @@ fn a_reexported_overload_set_publishes_its_facade() -> Result<(), String> {
     let mut warm = configured("main");
     warm.register_dependency_module_path_segments("facade", path("facade"));
     warm.select_dependency_interfaces(vec![Arc::clone(&provider_installed), installed]);
-    warm.check_with_imports(&consumer, &[("conversions", &empty), ("facade", &empty)])
+    warm.check_test_program_with_imports(&consumer, &[("conversions", &empty), ("facade", &empty)])
         .map_err(|errors| format!("warm: {errors:?}"))?;
     let mut cold = configured("main");
     cold.register_dependency_module_path_segments("facade", path("facade"));
-    cold.check_with_imports(&consumer, &[("conversions", &provider_source), ("facade", &facade)])
+    cold.check_test_program_with_imports(&consumer, &[("conversions", &provider_source), ("facade", &facade)])
         .map_err(|errors| format!("cold: {errors:?}"))?;
     Ok(())
 }
@@ -215,7 +217,9 @@ fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
     let source = program(PACES)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(path("paces")));
-    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     let retained = CheckedNamespaceInterface::from_checked("paces", &path("paces"), &source, &checker)?
         .ok_or("an enum with overloads published no checked namespace")?;
     let installed = CheckedNamespaceInterface::from_wire_value(retained.wire_value()?)?.installable()?;
@@ -247,7 +251,7 @@ fn an_overloaded_method_publishes_each_overload_s_key() -> Result<(), String> {
     warm.register_dependency_module_path_segments("paces", path("paces"));
     warm.select_dependency_interfaces(vec![Arc::clone(&installed)]);
     let empty = program("")?;
-    warm.check_with_imports(&consumer, &[("paces", &empty)])
+    warm.check_test_program_with_imports(&consumer, &[("paces", &empty)])
         .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(warm.dependency_member_keys, own, "the consumer holds other keys");
     let mut selected = warm
@@ -279,7 +283,9 @@ const TAGS: &str = concat!(
 fn checked_tags(source: &Program) -> Result<TypeChecker, String> {
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(path("tags")));
-    checker.check_program(source).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(source)
+        .map_err(|errors| format!("{errors:?}"))?;
     Ok(checker)
 }
 
@@ -339,7 +345,9 @@ fn two_methods_of_one_key_stop_publication() -> Result<(), String> {
     let source = program(PACES)?;
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(path("paces")));
-    checker.check_program(&source).map_err(|errors| format!("{errors:?}"))?;
+    checker
+        .check_test_program(&source)
+        .map_err(|errors| format!("{errors:?}"))?;
     let identities = &mut checker.type_info.declarations.source_identities;
     let mut grows = identities
         .keys()

@@ -3,11 +3,34 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use incan_semantics_core::CanonicalSymbolId;
+use incan_semantics_core::{CanonicalSymbolId, write_rust_type_with_nominal_names};
 
 use super::{CheckingNominalScope, TypeChecker};
+use crate::symbols::{ResolvedType, diagnostic_nominal_name, render_rust_arg_with_nominal_names};
 
 impl TypeChecker {
+    /// Render a checked type for a diagnostic using the declaration identities already retained for its carriers.
+    pub(super) fn diagnostic_type(&self, ty: &ResolvedType) -> String {
+        ty.for_diagnostic(&self.type_info.declarations.named_type_identities)
+            .to_string()
+    }
+
+    /// Render just a nominal head when an existing diagnostic names the declaration without its type arguments.
+    pub(super) fn diagnostic_nominal_name<'a>(&'a self, name: &'a str) -> &'a str {
+        diagnostic_nominal_name(name, &self.type_info.declarations.named_type_identities)
+    }
+
+    /// Keep a Rust signature's spelling while naming any checked nominal arguments by their declarations.
+    pub(super) fn diagnostic_rust_type(&self, ty: &ResolvedType) -> String {
+        render_rust_arg_with_nominal_names(ty, Some(&|name| self.diagnostic_nominal_name(name)))
+    }
+
+    /// Render a retained Rust type spelling whose checked arguments have already been projected into Rust syntax.
+    pub(super) fn diagnostic_rust_syntax(&self, path: &str) -> String {
+        std::fmt::from_fn(|f| write_rust_type_with_nominal_names(f, path, &|name| self.diagnostic_nominal_name(name)))
+            .to_string()
+    }
+
     /// Share the current nominal map only while its mutation-owned inputs match; release a stale snapshot before
     /// collecting its replacement so the checker retains no historical publication during allocation.
     pub(super) fn checked_nominal_type_identities(&self) -> Arc<BTreeMap<String, CanonicalSymbolId>> {
@@ -87,14 +110,16 @@ mod tests {
         );
         checker.import_module(&right, "right");
         assert_fresh(&checker);
-        checker.check_program(&main).map_err(|errors| format!("{errors:?}"))?;
+        checker
+            .check_test_program(&main)
+            .map_err(|errors| format!("{errors:?}"))?;
         assert!(checker.checking_nominal_scope.borrow().is_none());
         let published = checker.type_info.declarations.named_type_identities.clone();
         assert_fresh(&checker);
         assert_eq!(checker.take_checked_nominal_type_identities(), published);
         assert!(checker.checking_nominal_scope.borrow().is_none());
         let refused = program("def wrong() -> int:\n    return \"wrong\"\n")?;
-        assert!(checker.check_program(&refused).is_err());
+        assert!(checker.check_test_program(&refused).is_err());
         assert!(checker.checking_nominal_scope.borrow().is_none());
         Ok(())
     }
@@ -182,7 +207,7 @@ mod tests {
             let program = program(source)?;
             let mut checker = TypeChecker::new();
             checker
-                .check_program(&program)
+                .check_test_program(&program)
                 .map_err(|errors| format!("{errors:?}"))?;
             let operations = Default::default();
             let context = crate::body_ir::BodyIrContext {

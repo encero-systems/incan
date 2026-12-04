@@ -545,7 +545,7 @@ mod tests {
         checker.set_not_prepared_loaves(HashSet::from(["words".to_string()]));
 
         let errors = checker
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("expected not-prepared diagnostic")?;
 

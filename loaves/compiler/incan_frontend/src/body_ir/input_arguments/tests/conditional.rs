@@ -124,7 +124,7 @@ fn conditional_reinitialization_requires_every_continuing_path() -> Result<(), B
         let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let errors = crate::typechecker::TypeChecker::new()
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .unwrap_or_default();
         assert_eq!(

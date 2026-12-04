@@ -26,7 +26,7 @@ fn published(package: &str, module: &str, source: &str, loaves: LoafIndex) -> Te
     checker.set_current_module_path(Some(path.clone()));
     checker.set_loaves(Arc::new(loaves));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{package}.{module}: {errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut api = CheckedApiMetadataPackage {

@@ -386,7 +386,7 @@ fn api_metadata_publishes_borrows_as_their_reference_twins() -> Result<(), Box<d
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let api = crate::api_metadata::collect_checked_api_metadata(&program, &checker, vec!["views".to_owned()]);
         Ok(api
@@ -430,7 +430,7 @@ fn library_metadata_keeps_an_exclusive_borrow_exclusive() -> Result<(), Box<dyn 
         let mut checker = TypeChecker::new();
         checker.set_current_package_identity(Some("provider".into()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let api = crate::api_metadata::collect_checked_api_metadata(&program, &checker, vec!["cursors".to_owned()]);
         let published = format!("{:?}", api.declarations);

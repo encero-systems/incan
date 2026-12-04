@@ -57,7 +57,7 @@ fn native_construction_calls_published_defaults() -> Result<(), Box<dyn std::err
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let binding = facts
@@ -147,7 +147,7 @@ fn greeting_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();
@@ -191,7 +191,7 @@ fn byte_buffer_result_is_incan_bytes_in_body_ir() -> Result<(), Box<dyn std::err
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();
@@ -235,7 +235,7 @@ fn mut_text_local_from_static_text_constant_owns_its_text() -> Result<(), Box<dy
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();

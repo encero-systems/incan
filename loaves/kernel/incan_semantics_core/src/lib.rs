@@ -64,6 +64,7 @@ pub use types::{
     AbiV0Ownership, AbiV0Representation, AbiV0ReservedFacts, AbiV0RuntimeRequirement, AbiV0TypeFacts,
     AbiV0TypeIdentity, IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanPrimitiveType, IncanType,
     RuntimeBuiltinType, RuntimeCarrier, function_type, generic, native_array_type, rust_tuple_arity,
+    write_rust_type_with_nominal_names,
 };
 
 /// Stable feature key used by parser handoff and semantics dispatch.

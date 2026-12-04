@@ -91,7 +91,7 @@ impl TypeChecker {
         );
         if !shared || !sized_length {
             self.errors.push(errors::rust_item_shape_not_supported(
-                &path,
+                &self.diagnostic_rust_syntax(&path),
                 "length requires a shared `len(&self)` method returning int or usize",
                 span,
             ));
@@ -141,7 +141,7 @@ impl TypeChecker {
             }
             RustItemKind::Unsupported { description } => {
                 self.errors.push(errors::rust_item_shape_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     description,
                     call.span,
                 ));
@@ -155,7 +155,7 @@ impl TypeChecker {
                     "constant"
                 };
                 self.errors.push(errors::rust_item_shape_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     description,
                     call.span,
                 ));
@@ -265,7 +265,7 @@ impl TypeChecker {
                     Some(candidates) => errors::NativeCalleeGap::Ambiguous(candidates),
                     None => errors::NativeCalleeGap::NoCandidate,
                 };
-                let callee = format!("rust::{}.{}", call.rust_path, call.method);
+                let callee = format!("rust::{}.{}", self.diagnostic_rust_syntax(call.rust_path), call.method);
                 self.errors
                     .push(errors::rust_callee_not_selected(&callee, gap, call.span));
             }
@@ -273,7 +273,7 @@ impl TypeChecker {
         }
         if metadata.is_none() && self.receiver_names_rust_trait_import(call.receiver_binding, call.method) {
             self.errors.push(errors::rust_trait_receiver_mode_unavailable(
-                call.rust_path,
+                &self.diagnostic_rust_syntax(call.rust_path),
                 call.method,
                 call.span,
             ));
@@ -529,7 +529,7 @@ impl TypeChecker {
         if !call.type_args.is_empty() {
             if specializes_owner && owner.has_const_params {
                 self.errors.push(errors::rust_receiver_const_generics_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     call.span,
                 ));
                 return None;
@@ -570,7 +570,7 @@ impl TypeChecker {
         if let Some(receiver) = contextual_receiver.as_ref() {
             if owner.has_const_params {
                 self.errors.push(errors::rust_receiver_const_generics_not_supported(
-                    call.rust_path,
+                    &self.diagnostic_rust_syntax(call.rust_path),
                     call.span,
                 ));
                 return None;

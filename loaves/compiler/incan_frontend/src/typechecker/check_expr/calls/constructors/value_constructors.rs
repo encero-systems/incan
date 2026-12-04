@@ -38,7 +38,7 @@ impl TypeChecker {
         let arg_types = self.check_call_arg_types_for_params(args, &params);
         if args.len() != 1 {
             self.errors.push(errors::builtin_arity(
-                &format!("{enum_name}.from_value()"),
+                &format!("{}.from_value()", self.diagnostic_nominal_name(enum_name)),
                 1,
                 args.len(),
                 span,
@@ -49,8 +49,8 @@ impl TypeChecker {
             let expr = Self::call_arg_expr(arg);
             if !self.types_compatible(arg_ty, &expected) {
                 self.errors.push(errors::type_mismatch(
-                    &expected.to_string(),
-                    &arg_ty.to_string(),
+                    &self.diagnostic_type(&expected),
+                    &self.diagnostic_type(arg_ty),
                     expr.span,
                 ));
             }
@@ -75,7 +75,7 @@ impl TypeChecker {
         self.check_call_args(args);
         if !args.is_empty() {
             self.errors.push(errors::builtin_arity(
-                &format!("{enum_name}.value()"),
+                &format!("{}.value()", self.diagnostic_nominal_name(enum_name)),
                 0,
                 args.len(),
                 span,
@@ -258,8 +258,8 @@ impl TypeChecker {
                     let value_ty = self.check_expr_with_expected(value, Some(&expected));
                     if !self.types_compatible(&value_ty, &expected) {
                         self.errors.push(errors::type_mismatch(
-                            &expected.to_string(),
-                            &value_ty.to_string(),
+                            &self.diagnostic_type(&expected),
+                            &self.diagnostic_type(&value_ty),
                             value.span,
                         ));
                     }
@@ -323,7 +323,7 @@ impl TypeChecker {
                     let actual = self.check_expr_with_expected(expr, Some(&ResolvedType::Str));
                     if !self.types_compatible(&actual, &ResolvedType::Str) {
                         self.errors
-                            .push(errors::type_mismatch("str", &actual.to_string(), expr.span));
+                            .push(errors::type_mismatch("str", &self.diagnostic_type(&actual), expr.span));
                     }
                 }
                 CallArg::Named(field, expr) if field.node == "message" => {
@@ -331,14 +331,14 @@ impl TypeChecker {
                     let actual = self.check_expr_with_expected(expr, Some(&ResolvedType::Str));
                     if !self.types_compatible(&actual, &ResolvedType::Str) {
                         self.errors
-                            .push(errors::type_mismatch("str", &actual.to_string(), expr.span));
+                            .push(errors::type_mismatch("str", &self.diagnostic_type(&actual), expr.span));
                     }
                 }
                 CallArg::Named(field, expr) if field.node == "code" => {
                     let actual = self.check_expr_with_expected(expr, Some(&ResolvedType::Str));
                     if !self.types_compatible(&actual, &ResolvedType::Str) {
                         self.errors
-                            .push(errors::type_mismatch("str", &actual.to_string(), expr.span));
+                            .push(errors::type_mismatch("str", &self.diagnostic_type(&actual), expr.span));
                     }
                 }
                 CallArg::Named(_, expr) => {
@@ -377,7 +377,7 @@ impl TypeChecker {
         let type_params = Self::constructor_hook_owner_type_params(type_info);
         if !type_args.is_empty() && type_args.len() != type_params.len() {
             self.errors.push(errors::explicit_type_arg_arity(
-                type_name,
+                self.diagnostic_nominal_name(type_name),
                 type_params,
                 &Self::written_type_args(type_args),
                 span,

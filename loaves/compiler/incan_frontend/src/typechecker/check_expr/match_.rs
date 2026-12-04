@@ -165,10 +165,13 @@ impl TypeChecker {
         if !family.is_some_and(|family| family.admits(literal)) {
             let found = match literal {
                 Literal::None => constructors::as_str(ConstructorId::None).to_string(),
-                _ => self.check_literal(literal, span).to_string(),
+                _ => {
+                    let literal_ty = self.check_literal(literal, span);
+                    self.diagnostic_type(&literal_ty)
+                }
             };
             self.errors.push(errors::pattern_literal_type_mismatch(
-                &position_ty.to_string(),
+                &self.diagnostic_type(&position_ty),
                 &found,
                 span,
             ));
@@ -187,8 +190,8 @@ impl TypeChecker {
                     != super::super::numeric_type_id_for_compat(&position_ty)
             {
                 self.errors.push(errors::pattern_literal_type_mismatch(
-                    &position_ty.to_string(),
-                    &literal_ty.to_string(),
+                    &self.diagnostic_type(&position_ty),
+                    &self.diagnostic_type(&literal_ty),
                     span,
                 ));
             }

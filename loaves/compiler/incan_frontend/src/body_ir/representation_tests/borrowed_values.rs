@@ -64,7 +64,7 @@ fn check(source: &str) -> Result<(ast::Program, TypeCheckInfo), Vec<CompileError
     checker.set_loaves(Arc::new(loaves));
     let tokens = crate::lexer::lex(source).map_err(|_| Vec::new())?;
     let program = crate::parser::parse(&tokens).map_err(|_| Vec::new())?;
-    if let Err(errors) = checker.check_program(&program) {
+    if let Err(errors) = checker.check_test_program(&program) {
         let errors: Vec<CompileError> = errors
             .into_iter()
             .filter(|error| !error.message.contains("in Incan, not `&"))
@@ -220,7 +220,7 @@ fn borrowed_copy_values_are_copied_not_cloned() -> Result<(), Box<dyn std::error
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();

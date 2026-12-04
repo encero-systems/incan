@@ -73,7 +73,7 @@ pub(super) fn published_module(
     checker.set_current_module_path(Some(path.clone()));
     checker.set_loaves(Arc::new(loaves));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{package}.{module}: {errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut api = CheckedApiMetadataPackage {
@@ -105,7 +105,7 @@ pub(super) fn published_root(package: &str, source: &str, loaves: LoafIndex) -> 
     checker.set_current_module_path(Some(path.clone()));
     checker.set_loaves(Arc::new(loaves));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{package}: {errors:?}"))?;
     let exports = collect_checked_public_exports(&program, &checker);
     let mut api = CheckedApiMetadataPackage {
@@ -184,7 +184,7 @@ fn check_consumer(source: &str) -> TestResult<incan_semantics_core::body_ir::Bod
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker.set_loaves(Arc::new(LoafIndex::new(loaves)?));
-    checker.check_program(&program).map_err(|errors| {
+    checker.check_test_program(&program).map_err(|errors| {
         let messages = errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>();
         format!("{messages:?}")
     })?;
@@ -285,7 +285,7 @@ fn checked_library_module(
         checker.register_dependency_module_path_segments(name, vec![(*name).to_owned()]);
     }
     checker
-        .check_with_imports(&program, siblings)
+        .check_test_program_with_imports(&program, siblings)
         .map_err(|errors| format!("{package}.{module}: {errors:?}"))?;
     Ok((program, checker))
 }
@@ -363,7 +363,7 @@ fn a_rust_item_a_library_reexports_through_a_second_module_keeps_its_identity() 
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker.set_loaves(Arc::new(LoafIndex::new([web])?));
-    checker.check_program(&program).map_err(|errors| {
+    checker.check_test_program(&program).map_err(|errors| {
         let messages = errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>();
         format!("consumer: {messages:?}")
     })?;

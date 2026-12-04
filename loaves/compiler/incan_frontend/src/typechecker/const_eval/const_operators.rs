@@ -38,8 +38,11 @@ impl TypeChecker {
                         value,
                     })
                 } else {
-                    self.errors
-                        .push(errors::const_unary_op_not_supported("-", &result.ty.to_string(), span));
+                    self.errors.push(errors::const_unary_op_not_supported(
+                        "-",
+                        &self.diagnostic_type(&result.ty),
+                        span,
+                    ));
                     None
                 }
             }
@@ -57,7 +60,7 @@ impl TypeChecker {
                 } else {
                     self.errors.push(errors::const_unary_op_not_supported(
                         "not",
-                        &result.ty.to_string(),
+                        &self.diagnostic_type(&result.ty),
                         span,
                     ));
                     None
@@ -75,8 +78,11 @@ impl TypeChecker {
                         value,
                     })
                 } else {
-                    self.errors
-                        .push(errors::const_unary_op_not_supported("~", &result.ty.to_string(), span));
+                    self.errors.push(errors::const_unary_op_not_supported(
+                        "~",
+                        &self.diagnostic_type(&result.ty),
+                        span,
+                    ));
                     None
                 }
             }
@@ -355,8 +361,8 @@ impl TypeChecker {
                 let Some(numeric_op) = numeric_op_from_ast(op) else {
                     self.errors.push(errors::const_binary_op_not_supported(
                         &op.to_string(),
-                        &left.ty.to_string(),
-                        &right.ty.to_string(),
+                        &self.diagnostic_type(&left.ty),
+                        &self.diagnostic_type(&right.ty),
                         span,
                     ));
                     return None;
@@ -379,8 +385,8 @@ impl TypeChecker {
             _ => {
                 self.errors.push(errors::const_binary_op_not_supported(
                     &op.to_string(),
-                    &left.ty.to_string(),
-                    &right.ty.to_string(),
+                    &self.diagnostic_type(&left.ty),
+                    &self.diagnostic_type(&right.ty),
                     span,
                 ));
                 None
@@ -399,8 +405,8 @@ impl TypeChecker {
         if !matches!((&left.ty, &right.ty), (ResolvedType::Int, ResolvedType::Int)) {
             self.errors.push(errors::const_binary_op_not_supported(
                 &op.to_string(),
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -443,8 +449,8 @@ impl TypeChecker {
         let right_numeric = numeric_ty_from_resolved(&right.ty);
         if !(left_numeric.is_some() && right_numeric.is_some()) && !self.types_compatible(&left.ty, &right.ty) {
             self.errors.push(errors::const_compare_incompatible(
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -467,8 +473,8 @@ impl TypeChecker {
         if !matches!(left.ty, ResolvedType::Bool) || !matches!(right.ty, ResolvedType::Bool) {
             self.errors.push(errors::const_logical_op_requires_bool(
                 &op.to_string(),
-                &left.ty.to_string(),
-                &right.ty.to_string(),
+                &self.diagnostic_type(&left.ty),
+                &self.diagnostic_type(&right.ty),
                 span,
             ));
             return None;
@@ -507,7 +513,7 @@ impl TypeChecker {
         }
         if !is_intlike_for_index(&index_result.ty) {
             self.errors.push(errors::const_string_index_requires_int(
-                &index_result.ty.to_string(),
+                &self.diagnostic_type(&index_result.ty),
                 index.span,
             ));
             return None;
@@ -553,7 +559,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "start",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     start.span,
                 ));
                 return None;
@@ -566,7 +572,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "end",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     end.span,
                 ));
                 return None;
@@ -579,7 +585,7 @@ impl TypeChecker {
             if !is_intlike_for_index(&result.ty) {
                 self.errors.push(errors::const_slice_component_requires_int(
                     "step",
-                    &result.ty.to_string(),
+                    &self.diagnostic_type(&result.ty),
                     step.span,
                 ));
                 return None;

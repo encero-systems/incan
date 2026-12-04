@@ -72,7 +72,7 @@ fn reexporting(package: &str, root: &[&str]) -> Result<LibraryManifest, Box<dyn 
         checker.set_current_package_identity(Some(package.into()));
         checker.set_current_module_path(Some(path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let mut checked = collect_checked_api_metadata(&program, &checker, path.clone());
         let published = crate::library_exports::collect_checked_public_exports(&program, &checker);
@@ -222,7 +222,7 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
             checker.set_current_module_path(Some(vec!["main".to_owned()]));
             checker.set_loaves(Arc::new(index));
             checker
-                .check_with_imports_and_exports(&program, &[], Default::default())
+                .check_test_program_with_exports(&program, &[], Default::default())
                 .map_err(|errors| format!("{errors:?}"))?;
             checker.seal_current_module_dependency_interface("main", &program, exports, true);
             let read = thread_selection::read_keys();
@@ -258,7 +258,7 @@ const TYPE_SCOPES_TEMPDIR_CASES: &[MutRow<tempfile::TempDir, Box<dyn std::error:
             checker.set_current_module_path(Some(vec!["main".to_owned()]));
             checker.set_loaves(Arc::new(index));
             checker
-                .check_with_imports_and_exports(&program, &[], Default::default())
+                .check_test_program_with_exports(&program, &[], Default::default())
                 .map_err(|errors| format!("{errors:?}"))?;
             let read = thread_selection::read_keys();
             assert!(

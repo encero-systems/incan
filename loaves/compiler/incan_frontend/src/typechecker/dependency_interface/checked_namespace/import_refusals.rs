@@ -48,7 +48,7 @@ impl Providers {
             let dependencies = sources.iter().map(|(key, program)| (*key, program)).collect::<Vec<_>>();
             let mut checker = configured(module.path, modules);
             checker
-                .check_with_imports(&parsed, &dependencies)
+                .check_test_program_with_imports(&parsed, &dependencies)
                 .map_err(|errors| format!("{}: {errors:?}", module.key))?;
             let retained =
                 CheckedNamespaceInterface::from_checked(module.key, &segments(module.path), &parsed, &checker)?
@@ -74,14 +74,14 @@ impl Providers {
                 .iter()
                 .map(|(key, _)| (*key, &self.empty))
                 .collect::<Vec<_>>();
-            return consumer.check_with_imports(source, &dependencies);
+            return consumer.check_test_program_with_imports(source, &dependencies);
         }
         let dependencies = self
             .sources
             .iter()
             .map(|(key, program)| (*key, program))
             .collect::<Vec<_>>();
-        consumer.check_with_imports(source, &dependencies)
+        consumer.check_test_program_with_imports(source, &dependencies)
     }
 }
 

@@ -36,9 +36,11 @@ impl TypeChecker {
             return Ok(());
         }
         if owner.has_const_params {
-            return Err(errors::rust_receiver_const_generics_not_supported(path, span));
+            return Err(errors::rust_receiver_const_generics_not_supported(
+                &self.diagnostic_rust_syntax(path),
+                span,
+            ));
         }
-        let callee = format!("rust::{path}.{}", method.name);
         let native_parameters = method
             .impl_type_params
             .iter()
@@ -97,6 +99,7 @@ impl TypeChecker {
                 self.checked_rust_method_receiver(method, owner, path, &native_parameters, &bindings, receiver)
             else {
                 let gap = errors::NativeCalleeGap::NoCandidate;
+                let callee = format!("rust::{}.{}", self.diagnostic_rust_syntax(path), method.name);
                 return Err(errors::rust_callee_not_selected(&callee, gap, span));
             };
             parameters.insert(0, parameter);
@@ -192,7 +195,7 @@ impl TypeChecker {
             );
             return Ok(());
         }
-        let callee = format!("rust::{path}.{}", method.name);
+        let callee = format!("rust::{}.{}", self.diagnostic_rust_syntax(path), method.name);
         let gap = errors::NativeCalleeGap::OpenTypeParameters(open);
         Err(errors::rust_callee_not_selected(&callee, gap, span))
     }
@@ -708,7 +711,10 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         self.errors.push(CompileError::type_error(
-            format!("Rust method `rust::{rust_path}::{method}` has no admitted callable signature"),
+            format!(
+                "Rust method `rust::{}::{method}` has no admitted callable signature",
+                self.diagnostic_rust_syntax(rust_path),
+            ),
             span,
         ));
         ResolvedType::Unknown

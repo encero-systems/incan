@@ -490,11 +490,11 @@ impl TypeChecker {
                     continue;
                 }
                 let error = errors::generic_bound_not_satisfied(
-                    type_name,
+                    self.diagnostic_nominal_name(type_name),
                     type_param,
                     &self.type_bound_display(bound, bindings),
                     self.generic_bound_target(&bound.name),
-                    &argument.to_string(),
+                    &self.diagnostic_type(argument),
                     origin,
                     span,
                 );

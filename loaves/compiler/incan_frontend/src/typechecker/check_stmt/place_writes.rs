@@ -175,7 +175,11 @@ impl TypeChecker {
                         self.check_field_assignment_value(field_assign, expected_ty);
                     }
                     None => {
-                        self.errors.push(errors::missing_field(type_name, field, span));
+                        self.errors.push(errors::missing_field(
+                            self.diagnostic_nominal_name(type_name),
+                            field,
+                            span,
+                        ));
                     }
                 }
             }
@@ -190,7 +194,11 @@ impl TypeChecker {
                         self.check_field_assignment_value(field_assign, expected_ty);
                     }
                     None => {
-                        self.errors.push(errors::missing_field(type_name, field, span));
+                        self.errors.push(errors::missing_field(
+                            self.diagnostic_nominal_name(type_name),
+                            field,
+                            span,
+                        ));
                     }
                 }
             }
@@ -204,7 +212,7 @@ impl TypeChecker {
                 }
                 None => {
                     self.errors
-                        .push(errors::missing_field(&obj_ty.to_string(), field, span));
+                        .push(errors::missing_field(&self.diagnostic_type(obj_ty), field, span));
                 }
             },
             ResolvedType::Unknown => {
@@ -213,7 +221,7 @@ impl TypeChecker {
             _ => {
                 // Cannot assign fields to primitive types
                 self.errors
-                    .push(errors::missing_field(&obj_ty.to_string(), field, span));
+                    .push(errors::missing_field(&self.diagnostic_type(obj_ty), field, span));
             }
         }
         self.note_iteration_field_replacement(&field_assign.object, field_assign.target_span);
@@ -227,8 +235,8 @@ impl TypeChecker {
         if !self.types_compatible(&value_ty, &expected_ty) {
             self.errors.push(errors::field_type_mismatch(
                 &field_assign.field,
-                &expected_ty.to_string(),
-                &value_ty.to_string(),
+                &self.diagnostic_type(&expected_ty),
+                &self.diagnostic_type(&value_ty),
                 field_assign.value.span,
             ));
         }
@@ -283,7 +291,7 @@ impl TypeChecker {
                 if !matches!(index_ty, ResolvedType::Int) {
                     self.errors.push(errors::index_type_mismatch(
                         "int",
-                        &index_ty.to_string(),
+                        &self.diagnostic_type(&index_ty),
                         index_assign.index.span,
                     ));
                 }
@@ -291,8 +299,8 @@ impl TypeChecker {
                     && !self.types_compatible(&value_ty, elem_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(
-                        &elem_ty.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(elem_ty),
+                        &self.diagnostic_type(&value_ty),
                         index_assign.value.span,
                     ));
                 }
@@ -303,8 +311,8 @@ impl TypeChecker {
                     && !self.types_compatible(&index_ty, key_ty)
                 {
                     self.errors.push(errors::index_type_mismatch(
-                        &key_ty.to_string(),
-                        &index_ty.to_string(),
+                        &self.diagnostic_type(key_ty),
+                        &self.diagnostic_type(&index_ty),
                         index_assign.index.span,
                     ));
                 }
@@ -312,8 +320,8 @@ impl TypeChecker {
                     && !self.types_compatible(&value_ty, val_ty)
                 {
                     self.errors.push(errors::index_value_type_mismatch(
-                        &val_ty.to_string(),
-                        &value_ty.to_string(),
+                        &self.diagnostic_type(val_ty),
+                        &self.diagnostic_type(&value_ty),
                         index_assign.value.span,
                     ));
                 }
@@ -328,7 +336,7 @@ impl TypeChecker {
                     .is_none()
                 {
                     self.errors
-                        .push(errors::missing_method(&ty.to_string(), "__setitem__", span));
+                        .push(errors::missing_method(&self.diagnostic_type(ty), "__setitem__", span));
                 }
             }
         }
@@ -348,13 +356,13 @@ impl TypeChecker {
                 // A written `tuple[A, B]` is immutable like a tuple literal's type below.
                 Some(CollectionTypeId::Tuple) => Some(errors::tuple_field_assignment(span)),
                 _ if self.is_user_operator_receiver(obj_ty) => None,
-                _ => Some(errors::not_indexable(&obj_ty.to_string(), span)),
+                _ => Some(errors::not_indexable(&self.diagnostic_type(obj_ty), span)),
             },
             ResolvedType::Tuple(_) => Some(errors::tuple_field_assignment(span)),
             ResolvedType::Str => Some(errors::string_index_assignment_not_allowed(span)),
             ResolvedType::Unknown => None,
             ty if self.is_user_operator_receiver(ty) => None,
-            _ => Some(errors::not_indexable(&obj_ty.to_string(), span)),
+            _ => Some(errors::not_indexable(&self.diagnostic_type(obj_ty), span)),
         };
         let refused = refusal.is_some();
         self.errors.extend(refusal);
