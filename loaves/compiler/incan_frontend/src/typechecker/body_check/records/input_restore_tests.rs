@@ -756,7 +756,9 @@ fn current_source_value_uses_are_not_projected_as_record_authority() -> Result<(
 
     let mut fresh = crate::typechecker::TypeChecker::new();
     fresh.set_graph_body_records(crate::checker_records::GraphBodyRecords::new(Vec::new())?);
-    fresh.check_program(&program).map_err(|errors| format!("{errors:?}"))?;
+    fresh
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
     assert_eq!(fresh.check_work().function_bodies, 2);
     assert_eq!(fresh.check_work().body_view_reuses, 0);
     assert!(!fresh.restored_body_record(owner));

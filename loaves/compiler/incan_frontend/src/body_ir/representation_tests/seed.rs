@@ -9,7 +9,7 @@ pub(super) fn checked_seed(
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     let mut checker = TypeChecker::new();
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();

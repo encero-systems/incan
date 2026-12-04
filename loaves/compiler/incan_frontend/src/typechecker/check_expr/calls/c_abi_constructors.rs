@@ -45,7 +45,7 @@ impl TypeChecker {
             .unwrap_or(ResolvedType::Unknown);
         if !self.types_compatible(&actual, &ResolvedType::Str) {
             self.errors.push(CompileError::type_error(
-                format!("c.cstr(value) requires str, found {actual}"),
+                format!("c.cstr(value) requires str, found {}", self.diagnostic_type(&actual)),
                 span,
             ));
             return Some(ResolvedType::Unknown);
@@ -150,7 +150,10 @@ impl TypeChecker {
         let actual = self.check_expr_with_expected(value, Some(&value_type));
         if !self.types_compatible(&actual, &value_type) {
             self.errors.push(CompileError::type_error(
-                format!("c.{member}(value) requires {value_label}, found {actual}"),
+                format!(
+                    "c.{member}(value) requires {value_label}, found {}",
+                    self.diagnostic_type(&actual)
+                ),
                 span,
             ));
             return Some(ResolvedType::Unknown);
@@ -294,7 +297,10 @@ impl TypeChecker {
             && !Self::checked_c_integer_bridge_compatible(&actual, &count_type)
         {
             self.errors.push(CompileError::type_error(
-                format!("{method}(written) requires an integer count, found {actual}"),
+                format!(
+                    "{method}(written) requires an integer count, found {}",
+                    self.diagnostic_type(&actual)
+                ),
                 span,
             ));
             return ResolvedType::Unknown;
@@ -462,7 +468,10 @@ impl TypeChecker {
             .unwrap_or(ResolvedType::Unknown);
         if !self.types_compatible(&actual, &ResolvedType::Int) {
             self.errors.push(CompileError::type_error(
-                format!("copy_utf8(max_bytes=...) requires int, found {actual}"),
+                format!(
+                    "copy_utf8(max_bytes=...) requires int, found {}",
+                    self.diagnostic_type(&actual)
+                ),
                 span,
             ));
             return Some(ResolvedType::Unknown);

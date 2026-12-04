@@ -54,7 +54,7 @@ fn check_graph(
     let consumer = parse(CONSUMER)?;
     let mut first = checker("provider", loaves, cache);
     first
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("provider: {errors:?}"))?;
     let exports: Arc<[_]> = crate::module::exported_symbols(&provider).into();
     let interface = first.seal_current_module_dependency_interface("provider", &provider, exports, true);
@@ -62,7 +62,7 @@ fn check_graph(
     let mut second = checker("consumer", loaves, cache);
     second.select_dependency_interfaces(vec![Arc::clone(&interface)]);
     second
-        .check_with_imports(&consumer, &[("provider", &provider)])
+        .check_test_program_with_imports(&consumer, &[("provider", &provider)])
         .map_err(|errors| format!("consumer: {errors:?}"))?;
     let builds = cache.layout_build_counts();
     let consumer_tables = format!("{:?}", second.dependency_interface_snapshot());
@@ -522,7 +522,7 @@ fn a_loaf_install_record_replays_the_dependency_interface_without_opening_manife
     let mut producer = checker("provider", &loaves, &DependencyInterfacePreparationCache::default());
     let provider = parse(PROVIDER)?;
     producer
-        .check_program(&provider)
+        .check_test_program(&provider)
         .map_err(|errors| format!("{errors:?}"))?;
     producer.cache_transitive_pub_export_semantics("specs");
     let interface = producer.seal_current_module_dependency_interface(

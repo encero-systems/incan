@@ -42,7 +42,7 @@ pub(super) fn catalog_with(extra: &str) -> Result<LibraryManifest, Box<dyn std::
     checker.set_current_package_identity(Some("prices".into()));
     checker.set_current_module_path(Some(vec!["money".to_owned()]));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let module = vec!["money".to_owned()];
     let exports = crate::library_exports::collect_checked_public_exports(&program, &checker);
@@ -83,7 +83,7 @@ fn a_program_checks_an_imported_function_from_its_declaration_records() -> Resul
     let mut checker = crate::typechecker::TypeChecker::new();
     checker.set_loaves(Arc::new(index));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let read = thread_selection::read_keys();
     let reads = selection.0.reads();
@@ -144,7 +144,7 @@ fn codecs() -> Result<LibraryManifest, Box<dyn std::error::Error>> {
         checker.set_current_package_identity(Some(CODECS.into()));
         checker.set_current_module_path(Some(path.clone()));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         exports.push((
             path.clone(),
@@ -177,7 +177,7 @@ fn standard_import_reads() -> Result<Vec<String>, Box<dyn std::error::Error>> {
     checker.set_current_module_path(Some(vec!["main".to_owned()]));
     checker.set_loaves(Arc::new(index));
     checker
-        .check_with_imports_and_exports(&program, &[], Default::default())
+        .check_test_program_with_exports(&program, &[], Default::default())
         .map_err(|errors| format!("{errors:?}"))?;
     checker.seal_current_module_dependency_interface("main", &program, exports, true);
     Ok(thread_selection::read_keys())
@@ -207,7 +207,7 @@ pub(super) fn manifest_import_reads(
     let mut checker = crate::typechecker::TypeChecker::new();
     checker.set_loaves(Arc::new(index));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     Ok(thread_selection::read_keys())
 }
@@ -228,7 +228,7 @@ fn a_program_checks_a_function_naming_the_loafs_own_type_from_its_records() -> R
     checker.set_current_module_path(Some(vec!["main".to_owned()]));
     checker.set_loaves(Arc::new(index));
     checker
-        .check_with_imports_and_exports(&program, &[], Default::default())
+        .check_test_program_with_exports(&program, &[], Default::default())
         .map_err(|errors| format!("{errors:?}"))?;
     checker.seal_current_module_dependency_interface("main", &program, exports, true);
     let read = thread_selection::read_keys();

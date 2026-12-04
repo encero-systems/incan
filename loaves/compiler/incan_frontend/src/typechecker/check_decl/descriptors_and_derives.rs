@@ -52,8 +52,10 @@ impl TypeChecker {
             if let Err(reason) = self.registry_descriptor_value_type_is_valid(&ty, &mut visiting) {
                 self.errors.push(CompileError::type_error(
                     format!(
-                        "@derive(Descriptor) field `{}.{}` has unsupported type `{ty}`: {reason}",
-                        model.name, field.node.name
+                        "@derive(Descriptor) field `{}.{}` has unsupported type `{}`: {reason}",
+                        model.name,
+                        field.node.name,
+                        self.diagnostic_type(&ty)
                     ),
                     field.span,
                 ));
@@ -108,7 +110,10 @@ impl TypeChecker {
                     Err("FrozenSet values do not yet have an RFC 113 structural encoding".to_string())
                 }
                 Some(kind) => Err(format!("collection `{kind:?}` has an invalid descriptor arity")),
-                None => Err(format!("generic type `{name}` is not a concrete descriptor value")),
+                None => Err(format!(
+                    "generic type `{}` is not a concrete descriptor value",
+                    self.diagnostic_nominal_name(name)
+                )),
             },
             ResolvedType::Tuple(_) => Err("tuple values do not yet have an RFC 113 structural encoding".to_string()),
             ResolvedType::Function(_, _) => {
@@ -207,7 +212,7 @@ impl TypeChecker {
         visiting: &mut HashSet<String>,
     ) -> Result<(), String> {
         let Some(type_info) = self.lookup_semantic_type_info(name) else {
-            return Err(format!("unknown nominal type `{name}`"));
+            return Err(format!("unknown nominal type `{}`", self.diagnostic_nominal_name(name)));
         };
         match type_info {
             TypeInfo::Enum(info) => info

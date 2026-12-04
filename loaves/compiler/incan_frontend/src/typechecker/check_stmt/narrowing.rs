@@ -33,8 +33,8 @@ impl TypeChecker {
             && !self.record_native_usize_return(expr, &return_ty, &expected)
         {
             self.errors.push(errors::return_type_mismatch(
-                &expected.to_string(),
-                &return_ty.to_string(),
+                &self.diagnostic_type(&expected),
+                &self.diagnostic_type(&return_ty),
                 span,
             ));
         }

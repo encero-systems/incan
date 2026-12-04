@@ -105,12 +105,12 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
         declaring.set_current_module_path(Some(module_path.clone()));
         if module_path == owner_path {
             declaring
-                .check_program(program)
+                .check_test_program(program)
                 .map_err(|errors| format!("{errors:?}"))?;
         } else {
             declaring.register_dependency_module_path_segments("primitives_reflection", owner_path.clone());
             declaring
-                .check_with_imports(program, &[("primitives_reflection", &declaration)])
+                .check_test_program_with_imports(program, &[("primitives_reflection", &declaration)])
                 .map_err(|errors| format!("{errors:?}"))?;
         }
         checked_exports.push((module_path.clone(), collect_checked_public_exports(program, &declaring)));
@@ -143,7 +143,7 @@ fn checked_metadata_seed(source: &str) -> Result<(TypeCheckInfo, bir::BodyIrModu
     let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
     let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let facts = checker.into_type_info();
     let providers = ProviderOperationCatalog::new();

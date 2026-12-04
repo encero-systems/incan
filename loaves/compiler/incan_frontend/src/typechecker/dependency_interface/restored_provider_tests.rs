@@ -27,7 +27,7 @@ fn rebuilt_loaf(directory: &std::path::Path) -> Result<(LoafIndex, CanonicalSymb
     provider.set_current_package_identity(Some("compiled".into()));
     provider.set_current_module_path(Some(path.clone()));
     provider
-        .check_program(&declarations)
+        .check_test_program(&declarations)
         .map_err(|errors| format!("{errors:?}"))?;
     let exports = collect_checked_public_exports(&declarations, &provider);
     let mut api = CheckedApiMetadataPackage {
@@ -85,7 +85,7 @@ fn a_reopened_namespace_admits_compiled_types_under_this_builds_instance() -> Re
     let mut checker = TypeChecker::new();
     checker.set_current_module_path(Some(path.clone()));
     checker
-        .check_program(&program)
+        .check_test_program(&program)
         .map_err(|errors| format!("{errors:?}"))?;
     let key = "pub::compiled::values::Packet";
     checker.public_library_type_identities.insert(

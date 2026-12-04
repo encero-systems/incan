@@ -52,7 +52,13 @@ impl TypeChecker {
         let error = if let Some(value) = self.unprintable_value(&operand_ty) {
             errors::value_has_no_printed_form(position, name, value, operand.span)
         } else if let Some(element) = self.unprintable_element(&operand_ty) {
-            errors::element_has_no_printed_form(position, name, &operand_ty.to_string(), element, operand.span)
+            errors::element_has_no_printed_form(
+                position,
+                name,
+                &self.diagnostic_type(&operand_ty),
+                element,
+                operand.span,
+            )
         } else {
             return;
         };
@@ -86,7 +92,7 @@ impl TypeChecker {
             }
             _ => match self.derive_support(&operand_ty, DeriveId::Debug) {
                 DeriveSupport::Missing(holder) => {
-                    let type_name = holder.to_string();
+                    let type_name = self.diagnostic_type(&holder);
                     errors::value_has_no_debug_form(
                         name,
                         UndebuggableValue::Type { type_name: &type_name },
@@ -143,7 +149,7 @@ impl TypeChecker {
     ///
     /// A union value, a generator, a function, `bytes` or `FrozenBytes` (#1838: the two share one display contract),
     /// and a model, class, enum or newtype that provides no `Display` have none.
-    fn unprintable_value<'ty>(&self, ty: &'ty ResolvedType) -> Option<UnprintableValue<'ty>> {
+    fn unprintable_value<'ty>(&'ty self, ty: &'ty ResolvedType) -> Option<UnprintableValue<'ty>> {
         // Only a type parameter the enclosing declaration binds is judged by its bounds; a callee's type parameter that
         // inference left open is not a value type the program wrote.
         if let Some(type_param) = self.active_type_param_name(ty) {
@@ -171,7 +177,7 @@ impl TypeChecker {
                 if self.nominal_provides_display(type_name) == Some(false) =>
             {
                 Some(UnprintableValue::Nominal {
-                    type_name: type_name.as_str(),
+                    type_name: self.diagnostic_nominal_name(type_name),
                 })
             }
             _ => None,

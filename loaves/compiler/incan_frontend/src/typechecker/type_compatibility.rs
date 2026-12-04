@@ -82,7 +82,10 @@ impl TypeChecker {
             _ => return None,
         };
         if !visiting.insert(target_name.clone()) {
-            self.errors.push(errors::newtype_coercion_cycle(target_name, span));
+            self.errors.push(errors::newtype_coercion_cycle(
+                self.diagnostic_nominal_name(target_name),
+                span,
+            ));
             return None;
         }
 
@@ -101,8 +104,10 @@ impl TypeChecker {
             self.validated_newtype_coercion_steps(actual, &newtype.underlying, visiting, span)?
         };
         if !newtype.implicit_coercion_enabled {
-            self.errors
-                .push(errors::implicit_newtype_coercion_disabled(target_name, span));
+            self.errors.push(errors::implicit_newtype_coercion_disabled(
+                self.diagnostic_nominal_name(target_name),
+                span,
+            ));
             visiting.remove(target_name);
             return Some(Vec::new());
         }

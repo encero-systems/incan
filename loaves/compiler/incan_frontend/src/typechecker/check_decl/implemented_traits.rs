@@ -220,7 +220,7 @@ mod tests {
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["tags".into()]));
         checker
-            .check_program(&program)
+            .check_test_program(&program)
             .map_err(|errors| format!("{errors:?}"))?;
         let mut labels = Vec::new();
         for (method, traits) in &checker.type_info.declarations.implemented_traits {
@@ -282,7 +282,7 @@ mod tests {
         let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let mut checker = TypeChecker::new();
         checker.set_current_module_path(Some(vec!["tags".into()]));
-        let Err(errors) = checker.check_program(&program) else {
+        let Err(errors) = checker.check_test_program(&program) else {
             return Err("the direct call was accepted".into());
         };
         let messages = errors.iter().map(|error| error.message.as_str()).collect::<Vec<_>>();

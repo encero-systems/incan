@@ -88,8 +88,8 @@ impl TypeChecker {
                                 self.record_value_destination_if_compatible(inner.span, &yield_ty, &element_ty);
                             } else {
                                 self.errors.push(errors::type_mismatch(
-                                    &element_ty.to_string(),
-                                    &yield_ty.to_string(),
+                                    &self.diagnostic_type(&element_ty),
+                                    &self.diagnostic_type(&yield_ty),
                                     inner.span,
                                 ));
                             }

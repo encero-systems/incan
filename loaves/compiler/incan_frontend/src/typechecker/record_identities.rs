@@ -106,7 +106,7 @@ model Collision:
         let tokens = lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
         let program = parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
         let errors = TypeChecker::new()
-            .check_program(&program)
+            .check_test_program(&program)
             .err()
             .ok_or("colliding earliest names were accepted")?;
         assert!(errors.iter().any(|error| error.stable_code() == Some("INCAN-T0128")));

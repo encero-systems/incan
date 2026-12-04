@@ -5,7 +5,7 @@ use super::{
     ConstructorId, Expr, ForStmt, IfStmt, LoopContextKind, LoopStmt, Pattern, PatternArg, ResolvedType, ScopeKind,
     Span, Spanned, Statement, SurfaceStmt, SurfaceStmtPayload, SurfaceStmtTypeCheck, Symbol, SymbolKind, TraitId,
     TupleShape, Type, TypeChecker, UnsafeStmt, VariableInfo, WhileStmt, builtin_traits, classify_tuple_shape,
-    collection_type_id, constructors, ensure_bool_condition, errors, keywords, runtime_errors,
+    collection_type_id, constructors, errors, keywords, runtime_errors,
 };
 
 impl TypeChecker {
@@ -172,7 +172,7 @@ impl TypeChecker {
             TupleShape::OpaqueRust => {
                 self.errors.push(errors::tuple_unpack_rust_shape_unverified(
                     arity,
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(value_ty),
                     span,
                 ));
                 vec![ResolvedType::Unknown; arity]
@@ -180,7 +180,7 @@ impl TypeChecker {
             TupleShape::NotTuple => {
                 self.errors.push(errors::tuple_unpack_expects_tuple_value(
                     arity,
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(value_ty),
                     span,
                 ));
                 vec![ResolvedType::Unknown; arity]
@@ -300,7 +300,7 @@ impl TypeChecker {
                     TupleShape::OpaqueRust => {
                         self.errors.push(errors::for_pattern_rust_shape_unverified(
                             items.len(),
-                            &ty.to_string(),
+                            &self.diagnostic_type(ty),
                             pattern.span,
                         ));
                         vec![ResolvedType::Unknown; items.len()]
@@ -311,7 +311,7 @@ impl TypeChecker {
                         // then project `.0`/`.1` out of an `int` (#1125).
                         self.errors.push(errors::for_pattern_expects_tuple_item(
                             items.len(),
-                            &ty.to_string(),
+                            &self.diagnostic_type(ty),
                             pattern.span,
                         ));
                         vec![ResolvedType::Unknown; items.len()]
@@ -365,8 +365,13 @@ impl TypeChecker {
         match &assert_stmt.kind {
             AssertKind::Condition(condition) => {
                 let cond_ty = self.check_expr(condition);
-                let is_compatible = self.types_compatible(&cond_ty, &ResolvedType::Bool);
-                ensure_bool_condition(&cond_ty, condition.span, is_compatible, &mut self.errors);
+                if !self.types_compatible(&cond_ty, &ResolvedType::Bool) {
+                    self.errors.push(errors::type_mismatch(
+                        "bool",
+                        &self.diagnostic_type(&cond_ty),
+                        condition.span,
+                    ));
+                }
             }
             AssertKind::IsPattern { value, pattern } => self.check_assert_is_pattern(value, pattern),
             AssertKind::Raises { call, error_type } => {
@@ -387,7 +392,7 @@ impl TypeChecker {
             if !self.types_compatible(&msg_ty, &ResolvedType::Str) {
                 self.errors.push(errors::type_mismatch(
                     &ResolvedType::Str.to_string(),
-                    &msg_ty.to_string(),
+                    &self.diagnostic_type(&msg_ty),
                     message.span,
                 ));
             }
@@ -417,7 +422,7 @@ impl TypeChecker {
         if !compatible && !matches!(scrutinee_ty, ResolvedType::Unknown) {
             self.errors.push(errors::type_mismatch(
                 expected,
-                &scrutinee_ty.to_string(),
+                &self.diagnostic_type(&scrutinee_ty),
                 scrutinee.span,
             ));
             return;
@@ -670,7 +675,7 @@ impl TypeChecker {
 
         self.errors.push(errors::type_mismatch(
             "fallible iterator with __iter__() and __next__() -> Result[Option[_], _]",
-            &iter_ty.to_string(),
+            &self.diagnostic_type(iter_ty),
             iter_expr.span,
         ));
         ResolvedType::Unknown

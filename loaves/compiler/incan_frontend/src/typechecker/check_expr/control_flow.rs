@@ -42,8 +42,11 @@ impl TypeChecker {
             return output_ty;
         }
 
-        self.errors
-            .push(errors::type_mismatch("Awaitable[_]", &inner_ty.to_string(), span));
+        self.errors.push(errors::type_mismatch(
+            "Awaitable[_]",
+            &self.diagnostic_type(&inner_ty),
+            span,
+        ));
         ResolvedType::Unknown
     }
 
@@ -306,7 +309,7 @@ impl TypeChecker {
             let Some(binding_ty) = self.await_output_type(&arm.awaitable, &awaitable_ty) else {
                 self.errors.push(errors::type_mismatch(
                     "Awaitable[_]",
-                    &awaitable_ty.to_string(),
+                    &self.diagnostic_type(&awaitable_ty),
                     arm.awaitable.span,
                 ));
                 arm_binding_types.push(None);
@@ -444,15 +447,16 @@ impl TypeChecker {
         span: Span,
     ) -> ResolvedType {
         if !inner_ty.is_result() {
-            self.errors.push(errors::try_on_non_result(&inner_ty.to_string(), span));
+            self.errors
+                .push(errors::try_on_non_result(&self.diagnostic_type(inner_ty), span));
             return ResolvedType::Unknown;
         }
 
         match (inner_ty.result_err_type(), self.current_return_error_type.clone()) {
             (Some(inner_err), Some(expected_err)) if !self.types_compatible(inner_err, &expected_err) => {
                 self.errors.push(errors::incompatible_error_type(
-                    &expected_err.to_string(),
-                    &inner_err.to_string(),
+                    &self.diagnostic_type(&expected_err),
+                    &self.diagnostic_type(inner_err),
                     span,
                 ));
             }
@@ -514,12 +518,15 @@ impl TypeChecker {
         let end_ty = self.check_expr(end);
 
         if start_ty != ResolvedType::Int {
-            self.errors
-                .push(errors::type_mismatch("int", &start_ty.to_string(), start.span));
+            self.errors.push(errors::type_mismatch(
+                "int",
+                &self.diagnostic_type(&start_ty),
+                start.span,
+            ));
         }
         if end_ty != ResolvedType::Int {
             self.errors
-                .push(errors::type_mismatch("int", &end_ty.to_string(), end.span));
+                .push(errors::type_mismatch("int", &self.diagnostic_type(&end_ty), end.span));
         }
 
         ResolvedType::Generic(surface_types::RANGE_TYPE_NAME.to_string(), vec![ResolvedType::Int])

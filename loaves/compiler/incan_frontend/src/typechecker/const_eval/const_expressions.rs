@@ -25,7 +25,7 @@ impl TypeChecker {
             self.errors.push(errors::const_mutable_collection_annotation(
                 &konst.name,
                 &ann.node.to_string(),
-                &frozen.to_string(),
+                &self.diagnostic_type(&frozen),
                 ann.span,
             ));
         }
@@ -60,8 +60,8 @@ impl TypeChecker {
                 None if self.types_compatible(&result.ty, &expected) => result.ty = expected,
                 None => {
                     self.errors.push(errors::type_mismatch(
-                        &expected.to_string(),
-                        &result.ty.to_string(),
+                        &self.diagnostic_type(&expected),
+                        &self.diagnostic_type(&result.ty),
                         konst.value.span,
                     ));
                 }
@@ -106,7 +106,8 @@ impl TypeChecker {
                 {
                     self.errors.push(CompileError::type_error(
                         format!(
-                            "Integer literal {value} does not fit in {expected}; valid range is {minimum}..={maximum}"
+                            "Integer literal {value} does not fit in {}; valid range is {minimum}..={maximum}",
+                            self.diagnostic_type(expected),
                         ),
                         span,
                     ));
@@ -114,7 +115,10 @@ impl TypeChecker {
                 }
                 IntegerBounds::Unsigned { maximum } if !u128::try_from(value).is_ok_and(|value| value <= maximum) => {
                     self.errors.push(CompileError::type_error(
-                        format!("Integer literal {value} does not fit in {expected}; valid range is 0..={maximum}"),
+                        format!(
+                            "Integer literal {value} does not fit in {}; valid range is 0..={maximum}",
+                            self.diagnostic_type(expected),
+                        ),
                         span,
                     ));
                     return Some(false);
@@ -131,7 +135,10 @@ impl TypeChecker {
         };
         if !fits {
             self.errors.push(CompileError::type_error(
-                format!("Constant value {value} does not fit in {expected}"),
+                format!(
+                    "Constant value {value} does not fit in {}",
+                    self.diagnostic_type(expected)
+                ),
                 span,
             ));
         }

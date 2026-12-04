@@ -58,8 +58,8 @@ impl TypeChecker {
                 && !self.types_compatible(value_ty, &element_ty)
             {
                 self.errors.push(errors::type_mismatch(
-                    &element_ty.to_string(),
-                    &value_ty.to_string(),
+                    &self.diagnostic_type(&element_ty),
+                    &self.diagnostic_type(&value_ty),
                     span,
                 ));
             }

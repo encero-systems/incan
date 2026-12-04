@@ -3,7 +3,7 @@
 use super::{
     CallableParam, CanonicalSymbolId, CompileError, EnumInfo, Expr, GenericPartialTarget, IdentKind, ResolvedType,
     RustItemInfo, RustItemKind, SemanticSourceTargetKind, Span, Spanned, SymbolKind, TypeBoundInfo, TypeChecker,
-    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors, rust_receiver_display,
+    TypeInfo, VariantInfo, Visibility, canonical_public_library_type_name, conventions, errors,
     substitute_resolved_type, surface_types, type_param_subst_map,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
@@ -34,7 +34,11 @@ impl TypeChecker {
                 //
                 // Therefore numeric field spellings do NOT participate in alias lookup on models.
                 if field.parse::<usize>().is_ok() {
-                    self.errors.push(errors::missing_field(type_name, field, span));
+                    self.errors.push(errors::missing_field(
+                        self.diagnostic_nominal_name(type_name),
+                        field,
+                        span,
+                    ));
                     return Some(ResolvedType::Unknown);
                 }
                 let (_, info) = self.resolve_field_info(&model.fields, field, true, false)?;
@@ -219,7 +223,11 @@ impl TypeChecker {
             self.type_info.record_resolved_identity(span, identity);
         }
         if inaccessible {
-            self.errors.push(errors::private_property(type_name, property, span));
+            self.errors.push(errors::private_property(
+                self.diagnostic_nominal_name(type_name),
+                property,
+                span,
+            ));
             return Some(ResolvedType::Unknown);
         }
         self.type_info
@@ -610,8 +618,11 @@ impl TypeChecker {
                     };
                 }
                 // Module membership from rust-analyzer is authoritative.
-                self.errors
-                    .push(errors::missing_field(rust_receiver_display(path).as_str(), field, span));
+                self.errors.push(errors::missing_field(
+                    &format!("rust::{}", self.diagnostic_rust_syntax(path)),
+                    field,
+                    span,
+                ));
                 ResolvedType::Unknown
             }
             RustItemKind::Type(owner) => {
@@ -651,8 +662,11 @@ impl TypeChecker {
                 }
                 // No admitted metadata names the item: refuse it rather than leave the access untyped.
                 self.rust_path_field_type(path, field, span).unwrap_or_else(|| {
-                    self.errors
-                        .push(errors::rust_associated_item_metadata_unavailable(path, field, span));
+                    self.errors.push(errors::rust_associated_item_metadata_unavailable(
+                        &self.diagnostic_rust_syntax(path),
+                        field,
+                        span,
+                    ));
                     ResolvedType::Unknown
                 })
             }
@@ -781,7 +795,9 @@ impl TypeChecker {
                 {
                     return elements[idx].clone();
                 }
-                checker.errors.push(errors::missing_field(&ty.to_string(), field, span));
+                checker
+                    .errors
+                    .push(errors::missing_field(&checker.diagnostic_type(ty), field, span));
                 ResolvedType::Unknown
             }
             ResolvedType::Function(_, _) if field == "__name__" => {
@@ -801,7 +817,11 @@ impl TypeChecker {
                 if let Some(property_ty) = checker.resolve_nominal_property_type(type_name, None, field, span) {
                     return property_ty;
                 }
-                checker.errors.push(errors::missing_field(type_name, field, span));
+                checker.errors.push(errors::missing_field(
+                    checker.diagnostic_nominal_name(type_name),
+                    field,
+                    span,
+                ));
                 ResolvedType::Unknown
             }
             ResolvedType::Generic(type_name, type_args) => {
@@ -815,7 +835,11 @@ impl TypeChecker {
                 {
                     return property_ty;
                 }
-                checker.errors.push(errors::missing_field(type_name, field, span));
+                checker.errors.push(errors::missing_field(
+                    checker.diagnostic_nominal_name(type_name),
+                    field,
+                    span,
+                ));
                 ResolvedType::Unknown
             }
             ResolvedType::TypeVar(name) => {
@@ -826,11 +850,15 @@ impl TypeChecker {
                 if let Some(property_ty) = checker.resolve_generic_placeholder_property(name, field, span) {
                     return property_ty;
                 }
-                checker.errors.push(errors::missing_field(&ty.to_string(), field, span));
+                checker
+                    .errors
+                    .push(errors::missing_field(&checker.diagnostic_type(ty), field, span));
                 ResolvedType::Unknown
             }
             _ => {
-                checker.errors.push(errors::missing_field(&ty.to_string(), field, span));
+                checker
+                    .errors
+                    .push(errors::missing_field(&checker.diagnostic_type(ty), field, span));
                 ResolvedType::Unknown
             }
         }
