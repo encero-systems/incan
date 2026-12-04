@@ -7,16 +7,12 @@ use incan_semantics_core::{body_ir::NOMINAL_CARRIER_KEY_PREFIX, write_rust_type_
 use super::CheckedApiMetadata;
 use crate::library_manifest::{TypeRef, VisitTypeRefs};
 use crate::symbols::diagnostic_nominal_name;
-use crate::typechecker::{TypeCheckInfo, split_canonical_public_library_type_name};
+use crate::typechecker::TypeCheckInfo;
 
-/// Use the checker's diagnostic naming rule for internal nominal keys. Keep the existing API spelling of ordinary
-/// names, including source aliases and the registry's collection names.
+/// Use the declaration selected by the checker for every nominal spelling, including import aliases. Names with
+/// no nominal declaration, such as the registry's collection names, retain their canonical spelling.
 pub(super) fn api_nominal_name<'a>(name: &'a str, checked: &'a TypeCheckInfo) -> &'a str {
-    if name.starts_with(NOMINAL_CARRIER_KEY_PREFIX) || split_canonical_public_library_type_name(name).is_some() {
-        diagnostic_nominal_name(name, &checked.declarations.named_type_identities)
-    } else {
-        name
-    }
+    diagnostic_nominal_name(name, &checked.declarations.named_type_identities)
 }
 
 /// Render checked nominal arguments inside a Rust type path while preserving the surrounding Rust spelling.

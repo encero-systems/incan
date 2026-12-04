@@ -4,12 +4,37 @@ use incan_semantics_core::body_ir::NOMINAL_CARRIER_KEY_PREFIX;
 
 use super::{ApiDeclaration, TypeChecker, TypeRef, collect_checked_api_metadata, lexer, parser};
 use crate::api_metadata::{present_checked_api_type_names, validate_checked_api_docstrings};
+use crate::library_manifest::VisitTypeRefs;
 
 /// Check nominal leaves at generic depth, a true disagreement, and the same leaves in reader-facing metadata.
 #[test]
 fn api_docstrings_and_inspection_use_checked_declaration_names() -> Result<(), String> {
     let source = r#"
 import labels
+from labels import Label as LocalLabel
+
+pub const EMPTY: Option[labels.Label] = None
+
+pub type CandidateLabel = labels.Label
+
+@requires(label: labels.Label)
+pub trait KeepsLabel:
+    def label(self) -> labels.Label
+
+pub trait Carries[T]:
+    def item(self) -> T
+
+pub trait CarriesLabel with Carries[labels.Label]:
+    def label(self) -> labels.Label
+
+pub def open_label[T with Carries[labels.Label]](value: labels.Label, _owner: T) -> labels.Label:
+    return value
+
+pub def nested(values: list[Option[labels.Label]]) -> list[Option[labels.Label]]:
+    return values
+
+pub def imported_as(value: LocalLabel) -> LocalLabel:
+    return value
 
 pub model Reader:
     pub value: labels.Label
@@ -52,6 +77,9 @@ pub model Reader:
     assert!(matches!(field_type, TypeRef::Named { name, .. } if name.starts_with(NOMINAL_CARRIER_KEY_PREFIX)));
 
     present_checked_api_type_names(&mut api, checked);
+    api.visit_type_refs(&mut |ty| {
+        assert_ne!(*ty, TypeRef::Unknown, "a checked source annotation lost its type");
+    });
     let reader = reader_model(&api)?;
     let label = TypeRef::Named {
         name: "Label".into(),
@@ -69,6 +97,18 @@ pub model Reader:
         "{:?}",
         method.return_type
     );
+    for name in ["open_label", "imported_as"] {
+        let function = api
+            .declarations
+            .iter()
+            .find_map(|declaration| match declaration {
+                ApiDeclaration::Function(function) if function.name == name => Some(function),
+                _ => None,
+            })
+            .ok_or_else(|| format!("missing function {name}"))?;
+        assert_eq!(function.params.first().ok_or("missing value parameter")?.ty, label);
+        assert_eq!(function.return_type, label);
+    }
     Ok(())
 }
 

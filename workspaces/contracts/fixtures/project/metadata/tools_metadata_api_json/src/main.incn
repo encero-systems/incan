@@ -1,4 +1,4 @@
-# behavior: API JSON reports checked declarations at schema version 2 (#3142) and names imported types (#3841)
+# behavior: API JSON names checked module-qualified types in function signatures, aliases, constants, and fields (#3863)
 # cli-commands:
 #   tools metadata api src/main.incn
 # expect-stdout-contains:
@@ -11,6 +11,10 @@
 #             "is_async": false,
 #             "kind": "function",
 #             "name": "add",
+#             "name": "open_path",
+#             "name": "CandidatePath",
+#             "name": "FALLBACK",
+#                   "name": "Path"
 #                     "name": "Path"
 #         "module_path": [
 #     "schema_version": 2
@@ -22,6 +26,14 @@
 import std.fs as fs
 
 pub const LIMIT: int = 3
+
+pub const FALLBACK: Option[fs.Path] = None
+
+pub type CandidatePath = fs.Path
+
+pub def open_path(value: fs.Path) -> fs.Path:
+    """Return a path."""
+    return value
 
 
 pub model Point:
