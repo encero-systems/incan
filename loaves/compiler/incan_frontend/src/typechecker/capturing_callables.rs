@@ -517,15 +517,11 @@ impl TypeChecker {
     /// refused.
     pub(super) fn check_capturing_value_call_arguments(
         &mut self,
-        callee: &Spanned<Expr>,
+        callee: &str,
         params: &[CallableParam],
         args: &[CallArg],
     ) {
-        let callee = match &strip_parens(callee).node {
-            Expr::Ident(name) => name.clone(),
-            _ => "the called value".to_string(),
-        };
-        self.check_capturing_arguments(None, &callee, params, args);
+        self.check_capturing_arguments(None, callee, params, args);
     }
 
     /// Check each argument bound to a function-typed parameter of `params`: a capturing callable is accepted for a

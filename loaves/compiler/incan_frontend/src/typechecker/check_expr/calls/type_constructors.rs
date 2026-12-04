@@ -416,7 +416,7 @@ impl TypeChecker {
         explicit_type_args: &[Spanned<Type>],
         args: &[CallArg],
         span: Span,
-        callee_span: Span,
+        callee_span: Option<Span>,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
         let error_count_before = self.errors.len();
@@ -435,14 +435,16 @@ impl TypeChecker {
                     .body_ir_diverging_import_calls
                     .insert(span, path.split("::").map(str::to_owned).collect());
             }
-            self.record_expr_type(
-                callee_span,
-                self.resolved_function_type_from_rust_sig_for_owner_path(signature, false, path),
-            );
-            self.type_info
-                .expressions
-                .ident_kinds
-                .insert(callee_span, IdentKind::RustImport);
+            if let Some(callee_span) = callee_span {
+                self.record_expr_type(
+                    callee_span,
+                    self.resolved_function_type_from_rust_sig_for_owner_path(signature, false, path),
+                );
+                self.type_info
+                    .expressions
+                    .ident_kinds
+                    .insert(callee_span, IdentKind::RustImport);
+            }
         }
         result
     }
