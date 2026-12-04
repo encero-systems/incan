@@ -760,6 +760,8 @@ pub struct TypeChecker {
     /// Declared plain trait bounds of the bounded nominals visible to the checked module, keyed by the declaring
     /// module and declaration name: `(type parameter, bounds)` in declaration order (#1280).
     pub(in crate::typechecker) nominal_type_param_bounds: nominal_type_param_bounds::NominalBoundTable,
+    /// Checked declaration bounds for the current source module, keyed by the written binder span.
+    checked_declaration_type_param_bounds: HashMap<Span, Vec<TypeBoundInfo>>,
     /// Deduplicate missing-`@requires` diagnostics within a single trait default method body.
     pub current_trait_missing_requires_emitted: Option<HashSet<String>>,
     /// Collected module-level const declarations (for rich const-eval + cycle detection).

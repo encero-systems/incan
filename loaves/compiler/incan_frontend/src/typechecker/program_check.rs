@@ -223,6 +223,7 @@ impl TypeChecker {
         self.checking_nominal_scope.get_mut().take();
         self.validate_source_type_names = false;
         self.unknown_source_type_names_emitted.clear();
+        self.checked_declaration_type_param_bounds.clear();
         self.source_type_declaration_names = Self::collect_source_type_declaration_names(&program.declarations);
         self.source_type_alias_names = Self::collect_source_type_alias_names(&program.declarations);
         self.const_decls.clear();

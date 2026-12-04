@@ -179,7 +179,7 @@ impl TypeChecker {
         self.validate_surface_modifier_typecheck_actions(&method.surface_modifiers, &method.return_type);
 
         self.define_method_type_parameters(method, owner_params);
-        let mut active_bounds = self.type_param_bound_details_from_type_params(owner_params);
+        let mut active_bounds = self.owner_type_param_bounds(owner_params);
         active_bounds.extend(self.type_param_bound_details_from_type_params(&method.type_params));
         self.current_type_param_bound_details.push(active_bounds);
         let previous_annotation_owner = self.enter_annotation_owner(&method.name, &method.type_params);
