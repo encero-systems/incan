@@ -53,6 +53,7 @@ from engine_wire import RefusalKind, zero_id, joined, scalar
 from engine_protocol_fixtures import (
     await_connection, await_exit, await_service, detail, json_text_is, launch_service, release_service_result, stop_engine,
 )
+from engine_socket_fixtures import socket_directory
 from trace_adapter import count_work, finish_counting
 from error_text import json_result
 from json_fields import required_int, required_text, string_value
@@ -63,7 +64,8 @@ from pub::incan_platform.error_text import io_result, store_result
 pub def test_a_frame_read_waits_when_the_peer_would_block_between_parts() -> Result[None, str]:
     """A nonblocking transport resumes one frame after its peer pauses between partial writes."""
     scratch = scratch_directory()?
-    socket = scratch.path().joinpath("split.sock")
+    endpoints = socket_directory(scratch.path())?
+    socket = endpoints.path().joinpath("split.sock")
     source = scratch.path().joinpath("writer.incn")
     write(
         source,
