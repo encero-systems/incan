@@ -10,25 +10,25 @@ from engine_proof_pages import PAGE_ROWS, byte_limit, demand_values, frame_value
 from engine_proof_records import PROOF, proof_description
 from engine_lowering_evidence import LoweringWork, ProofSelection
 from engine_programs import ProgramOutcome
-from pub::incan_platform.store import SnapshotAdmission, Transaction, begin, commit, get, put
-from store_path_conversion import snapshot, store_path
+from pub::incan_platform.store import Snapshot, Transaction, begin, commit, get, put
+from store_path_conversion import snapshot
 from pub::incan_platform.error_text import store_result
 
 
 pub def retain(store: Path, run: str, capture: CaptureCounters, produced: Borrowed[ProgramOutcome]) -> Result[str, str]:
     """Retain one requested report; ordinary unchanged requests never write a report or grow the store."""
-    mut admission = SnapshotAdmission.for_store(store_path(store))
-    _ = store_result(commit(prepare_report(admission, run, capture, produced)?))?
+    selected = store_result(snapshot(store))?
+    _ = store_result(commit(prepare_report(selected, run, capture, produced)?))?
     return Ok(run)
 
 
 pub def prepare_report(
-    mut admission: SnapshotAdmission,
+    selected: Snapshot,
     run: str,
     capture: CaptureCounters,
     produced: Borrowed[ProgramOutcome],
 ) -> Result[Transaction, str]:
-    """Prepare a requested report in the current home view using the settlement's authenticated admission."""
+    """Prepare a requested report for the authenticated home view supplied by the publisher."""
     if produced.incomplete_provider_proof != "":
         return Err(produced.incomplete_provider_proof)
     editable = capture.in_reach
@@ -77,7 +77,6 @@ pub def prepare_report(
         "store_digest_only_payload_bytes": produced.store_digest_only_payload_bytes,
         "store_digest_only_reads": produced.store_digest_only_reads,
     }
-    selected = store_result(admission.open())?
     mut transaction = begin(selected)
     mut lowering: Option[LoweringWork] = None
     if let Some(work) = produced.lowering_work:
