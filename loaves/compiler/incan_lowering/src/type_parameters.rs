@@ -33,15 +33,19 @@ pub struct Instance {
     pub original_callable: bool,
 }
 
+/// A request's local declarations and, for a trait default, the adoption it was instantiated for: one default of one
+/// adopter at `Tag[int]` and at `Tag[str]` can declare the same locals and still be two frames.
+type InstanceShape = (Vec<LocalDecl>, Option<TraitDefaultInstantiation>);
+
 /// Drain executable requests while retaining only their exact checked equivalence shapes after processing.
 #[derive(Default)]
 pub struct InstanceQueue {
     pub pending: VecDeque<Instance>,
-    pub seen: BTreeMap<InstanceKey, Vec<Vec<LocalDecl>>>,
+    pub seen: BTreeMap<InstanceKey, Vec<InstanceShape>>,
 }
 
 impl InstanceQueue {
-    /// Preserve the first request with the same canonical arguments, local declarations, storage and role.
+    /// Preserve the first request with the same canonical arguments, local declarations, adoption, storage and role.
     pub fn add(&mut self, request: Instance) {
         let key = (
             request.body.canonical.clone(),
@@ -49,12 +53,16 @@ impl InstanceQueue {
             request.owned_callable_slots.clone(),
             request.original_callable,
         );
+        let shape = (
+            request.body.locals.clone(),
+            request.body.trait_default_instantiation.clone(),
+        );
         if let Some(shapes) = self.seen.get(&key)
-            && shapes.iter().any(|shape| *shape == request.body.locals)
+            && shapes.contains(&shape)
         {
             return;
         }
-        self.seen.entry(key).or_default().push(request.body.locals.clone());
+        self.seen.entry(key).or_default().push(shape);
         self.pending.push_back(request);
     }
 }
@@ -115,6 +123,7 @@ fn instance_matches(
     original_callable: bool,
 ) -> bool {
     retained.body.canonical == body.canonical
+        && retained.body.trait_default_instantiation == body.trait_default_instantiation
         && retained.arguments == arguments
         && retained.body.locals == body.locals
         && retained.owned_callable_slots == owned_callable_slots
