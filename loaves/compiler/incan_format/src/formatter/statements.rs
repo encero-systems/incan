@@ -124,9 +124,9 @@ impl Formatter {
         self.format_statement_value(value);
     }
 
-    /// Write a binding, reassignment, field, index or compound assignment without ending the line, so a statement line
-    /// and an inline match arm share one spelling. Returns whether `stmt` is one of those assignments.
-    pub(super) fn write_assignment_statement(&mut self, stmt: &Statement) -> bool {
+    /// Write a binding, reassignment, field, index or compound assignment without ending the line. Returns whether
+    /// `stmt` is one of those assignments.
+    fn write_assignment_statement(&mut self, stmt: &Statement) -> bool {
         match stmt {
             Statement::Assignment(assign) => {
                 match assign.binding {
