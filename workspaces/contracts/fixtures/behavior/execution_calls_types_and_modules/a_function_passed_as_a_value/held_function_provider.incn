@@ -1,0 +1,8 @@
+"""Publish a static that holds an ordinary function value."""
+
+
+pub def three() -> int:
+    return 3
+
+
+pub static MAKE: () -> int = three
