@@ -1,7 +1,6 @@
 """Exercise caller handshakes, request and lease concurrency, and engine lifecycle through real Oven processes."""
 
 from core_process import executable
-from rust::std::env::consts import OS
 from rust::std::io import ErrorKind
 from rust::std::os::unix::fs import symlink
 from rust::std::process import Child, Command, Stdio
@@ -15,8 +14,8 @@ from files import discard_file, parse_json
 from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
-from pub::incan_platform.ipc import Connection, Listener, dial, dial_socket, listen, open_entropy, session_id
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
+from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
+from engine_endpoint import HANDSHAKE_SECONDS, ServiceEndpoint, endpoint, handshake, owner_uid, connect_with
 from engine_service import greet
 from engine_channel import Channel, SendOutcome, is_control
 from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
@@ -753,15 +752,9 @@ pub def test_descriptor_exhaustion_pauses_accept_without_losing_callers() -> Res
     return Ok(None)
 
 
-def start_descriptor_limited_engine(
-    binary: str,
-    store: Path,
-    identity: Identity,
-    trace: Path,
-    backlog: Option[int] = None,
-) -> Result[Child, str]:
-    """Run the real engine with 64 descriptors and, when requested, a short kernel listen queue."""
-    mut arguments = [
+def start_descriptor_limited_engine(binary: str, store: Path, identity: Identity, trace: Path) -> Result[Child, str]:
+    """Run the real engine with 64 descriptors."""
+    arguments = [
         "-c",
         "ulimit -n 64 && exec \"$@\"",
         "engine",
@@ -774,57 +767,69 @@ def start_descriptor_limited_engine(
         identity.compiler_generation,
         "5",
     ]
-    if let Some(limit) = backlog:
-        arguments.append(str(limit))
     mut command = Command.new("/bin/sh")
     command.args(arguments).env("INCAN_ENGINE_TRACE", trace.0)
     return command.spawn().map_err((error) => str(error))
 
 
-pub def test_a_caller_redials_when_a_live_engines_listen_queue_is_full() -> Result[None, str]:
-    """On macOS, 12 CLI callers complete after a 64-descriptor engine's two-entry queue refuses dials."""
-    if OS != "macos":
-        # A blocking Unix dial waits instead of returning ECONNREFUSED when a Linux listen queue fills.
-        return Ok(None)
+pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Result[None, str]:
+    """
+    1. Start a real engine and edit the project so callers need the engine.
+    2. Make the socket refuse dials while the engine holds its lifetime lock, then restore the listener.
+    3. Require every caller to complete and each waiting caller to record its elapsed wait once.
+    """
+    # 1. Warm the engine, then give callers an unbuilt entry.
     scratch = scratch_directory()?
-    store = scratch.path().joinpath("fd-bakery")
-    engine_trace = scratch.path().joinpath("engine-trace")
+    store = scratch.path().joinpath("redial-bakery")
     caller_trace = scratch.path().joinpath("caller-trace")
-    for path in [store, engine_trace, caller_trace]:
-        io_result(path.mkdir(true, true))?
+    io_result(caller_trace.mkdir(true, true))?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = client_project(scratch.path().joinpath("redial"))?
+    run_client_project(binary, source, store, None)?
+
+    # 2. Keep the same engine alive across the refused dials.
+    served = exercise_refused_dials(binary, source, store, caller_trace)
+    stopped = stop_example_engine(binary, store)
+    served?
+    stopped?
+
+    # 3. The callers completed. Check their wait traces.
+    return require_dial_wait(caller_trace)
+
+
+def exercise_refused_dials(binary: str, source: Path, store: Path, caller_trace: Path) -> Result[None, str]:
+    """Temporarily put a socket without a listener at the live engine's address."""
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
     mut identity = service_identity(store)?
     identity.service_generation = service_generation(binary)?
-    source = client_project(scratch.path().joinpath("queued"))?
-    mut engine = start_descriptor_limited_engine(binary, store, identity, engine_trace, Some(2))?
-    served = serve_refused_dials(binary, source, store, identity, engine_trace, caller_trace)
-    if served.is_err():
-        _ = engine.kill()
-    exit = engine.wait().map_err((error) => str(error))?
-    served?
-    assert exit.success()
+    selected = endpoint(store, identity).map_err(detail)?
+    if io_result(Path(selected.lock).try_lock_exclusive())? is not None:
+        return Err("the engine did not hold its lifetime lock")
+    socket = Path(selected.socket)
+    parked = Path(f"{selected.socket}.live")
+    _ = io_result(socket.rename(parked))?
+    mut callers: list[Child] = []
+    waiting = start_refused_callers(callers, binary, source, store, caller_trace, selected)
+    restored = io_result(parked.replace(socket))
+    reaped = reap_redial_callers(callers, restored.is_err() or waiting.is_err())
+    restored?
+    waiting?
+    return reaped
+
+
+def leave_stale_socket(path: str) -> Result[None, str]:
+    """Bind and drop the listener, leaving only the socket file."""
+    _ = listen(path, true)?
     return Ok(None)
 
 
-def serve_refused_dials(
-    binary: str,
-    source: Path,
-    store: Path,
-    identity: Identity,
-    engine_trace: Path,
-    caller_trace: Path,
-) -> Result[None, str]:
-    """Hold pressure until the CLI callers have had time to dial, then free the queue and reap every caller."""
-    mut existing = await_service(store, identity)?
-    filled = fill_listen_queue(endpoint(store, identity).map_err(detail)?.socket, engine_trace)?
-    mut callers: list[Child] = []
-    spawned = start_pressure_callers(callers, binary, source, store, caller_trace)
-    sleep(Duration.from_millis(750))
-    for socket in filled:
-        _ = socket.close()
+def reap_redial_callers(mut callers: list[Child], abort: bool) -> Result[None, str]:
+    """Reap every child, requiring the ordinary program output when the fixture succeeded."""
     mut failures: list[str] = []
     while len(callers) > 0:
-        caller = callers.pop()
+        mut caller = callers.pop()
+        if abort:
+            _ = caller.kill()
         match caller.wait_with_output():
             Ok(output) =>
                 if not output.status.success() or output.stdout != b"admitted\x0a" or output.stderr != b"":
@@ -832,47 +837,45 @@ def serve_refused_dials(
                         Ok(stderr) => failures.append(f"caller status {output.status}: {stderr}")
                         Err(error) => failures.append(f"caller status {output.status} with invalid stderr: {error}")
             Err(error) => failures.append(str(error))
-    spawned?
-    assert len(failures) == 0, "\n".join(failures)
-    require_dial_wait(caller_trace)?
-    return stop_low_limit_engine(existing)
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
 
 
-def start_pressure_callers(
+def start_refused_callers(
     mut callers: BorrowedMut[list[Child]],
     binary: str,
     source: Path,
     store: Path,
     trace: Path,
+    selected: ServiceEndpoint,
 ) -> Result[None, str]:
-    """Keep custody of each CLI child as it starts, including when a later start fails."""
+    """Verify the kernel refusal, then wait for a caller to enter the connection path."""
+    leave_stale_socket(selected.socket)?
+    match dial_socket(selected.socket):
+        Ok(_) => return Err("the socket accepted a dial with no listener")
+        Err(error) =>
+            if error.kind() != ErrorKind.ConnectionRefused:
+                return Err(f"expected a refused engine dial, got {error}")
+            println("engine socket refused a dial with no listener")
     for _caller in range(12):
-        callers.append(start_pressure_caller(binary, source, store, trace)?)
-    return Ok(None)
+        callers.append(start_redial_caller(binary, source, store, trace)?)
+    # A caller holds the startup lock through its dial and handshake.
+    started = Instant.now()
+    while started.elapsed() < Duration.from_secs(HANDSHAKE_SECONDS):
+        if io_result(Path(selected.startup_lock).try_lock_exclusive())? is None:
+            sleep(Duration.from_millis(100))
+            return Ok(None)
+        sleep(Duration.from_millis(10))
+    return Err("no caller entered the engine connection path")
 
 
-def start_pressure_caller(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:
-    """Run one CLI caller against the full engine queue and capture its output."""
+def start_redial_caller(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:
+    """Run one CLI caller against the temporarily unavailable listener and capture its output."""
     mut command = Command.new(binary)
     command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
     command.stdout(Stdio.piped()).stderr(Stdio.piped())
     return command.spawn().map_err((error) => str(error))
-
-
-def fill_listen_queue(socket: str, trace: Path) -> Result[list[Connection], str]:
-    """Hold the engine's descriptors and queued sockets until the kernel refuses a dial."""
-    mut held: list[Connection] = []
-    for _slot in range(80):
-        match dial_socket(socket):
-            Ok(connected) => held.append(connected)
-            Err(error) =>
-                if error.kind() != ErrorKind.ConnectionRefused:
-                    return Err(str(error))
-                if len(traced(trace, "engine accept paused: no file descriptors available")?) > 0:
-                    return Ok(held)
-        # Let the engine accept this connection before trying the next.
-        sleep(Duration.from_millis(20))
-    return Err("the kernel did not refuse a dial while the engine had no descriptors")
 
 
 def require_dial_wait(trace: Path) -> Result[None, str]:

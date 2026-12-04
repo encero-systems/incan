@@ -5,11 +5,10 @@ It carries bytes and the OS identity of the peer, nothing else: what a payload e
 """
 
 from rust::libc import EMFILE, ENFILE
-from rust::rustix::net import listen as set_socket_backlog
 from rust::std::fs import File, Permissions, remove_file, set_permissions, symlink_metadata
 from rust::std::io import Error, ErrorKind, Read, Write
 from rust::std::net import Shutdown
-from rust::std::os::fd import AsFd, AsRawFd
+from rust::std::os::fd import AsRawFd
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt
 from rust::std::os::unix::net import UnixListener, UnixStream
 from rust::std::sync import Arc, Mutex
@@ -318,11 +317,6 @@ pub class Listener:
         match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.set_nonblocking(true):
             Ok(_) => return Ok(None)
             Err(error) => return Err(f"cannot poll {path}: {error}")
-
-    pub def set_backlog(self, backlog: i32) -> Result[None, str]:
-        """Set the bound the operating system uses for the queue on this listening socket."""
-        socket = self.socket.lock().map_err((_) => "the listener lock is poisoned")?
-        return set_socket_backlog(socket.as_fd(), backlog).map_err((error) => f"cannot set listen backlog: {error}")
 
 
 def check_accept_capacity() -> Result[None, AcceptError]:

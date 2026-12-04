@@ -64,8 +64,6 @@ const PROFILE_ARGUMENT: int = 2
 const SERVICE_GENERATION_ARGUMENT: int = 3
 const COMPILER_GENERATION_ARGUMENT: int = 4
 const IDLE_SECONDS_ARGUMENT: int = 5
-# An internal test may also limit the OS listen queue on the engine it launches.
-const BACKLOG_ARGUMENT: int = 6
 
 
 pub class Client:
@@ -86,7 +84,7 @@ class Greeting:
 
 pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     """Enter the internal service role in this executable; no standalone engine executable is created."""
-    if len(arguments) != 6 and len(arguments) != 7:
+    if len(arguments) != 6:
         return Err(
             transport(
                 "internal engine requires store directory, store id, profile, service/compiler generations and idle seconds",
@@ -103,12 +101,7 @@ pub def serve(arguments: list[str]) -> Result[None, Refusal]:
     )
     if not positive_seconds(arguments[IDLE_SECONDS_ARGUMENT]):
         return Err(transport("engine idle timeout must be positive seconds"))
-    mut backlog: Option[i32] = None
-    if len(arguments) == 7:
-        if not positive_seconds(arguments[BACKLOG_ARGUMENT]):
-            return Err(transport("engine listen backlog must be positive"))
-        backlog = Some(int(arguments[BACKLOG_ARGUMENT]).wrapping_resize())
-    return serve_at(root, identity, int(arguments[IDLE_SECONDS_ARGUMENT]), backlog)
+    return serve_at(root, identity, int(arguments[IDLE_SECONDS_ARGUMENT]))
 
 
 def positive_seconds(text: str) -> bool:
@@ -116,7 +109,7 @@ def positive_seconds(text: str) -> bool:
     return text != "" and len(text) <= 9 and digits_only(text) and int(text) >= 1
 
 
-pub def serve_at(root: Path, identity: Identity, idle: int = 600, backlog: Option[i32] = None) -> Result[None, Refusal]:
+pub def serve_at(root: Path, identity: Identity, idle: int = 600) -> Result[None, Refusal]:
     """Hold this generation's scheduling lock through startup, all client work and final socket withdrawal."""
     selected = endpoint(root, identity)?
     held = Path(selected.lock).try_lock_exclusive().map_err((error) => transport(error.message()))?
@@ -124,8 +117,6 @@ pub def serve_at(root: Path, identity: Identity, idle: int = 600, backlog: Optio
         return Err(transport("another engine of this generation owns this store"))
     withdraw_stale(selected.socket)?
     mut listener = listen(selected.socket, false).map_err(transport)?
-    if let Some(limit) = backlog:
-        listener.set_backlog(limit).map_err(transport)?
     # A caller whose runtime directory names another socket path finds this one through the store; without the
     # record only callers sharing this environment can.
     _ = record_endpoint(selected.record, selected.socket)

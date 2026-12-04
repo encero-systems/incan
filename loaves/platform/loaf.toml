@@ -16,6 +16,6 @@ rust-edition = "2024"
 
 [dependencies]
 libc = { loaf = "crates-io/libc", version = "0.2" }
-rustix = { loaf = "crates-io/rustix", version = "1.1", features = ["fs", "net"], default-features = true }
+rustix = { loaf = "crates-io/rustix", version = "1.1", features = ["fs"], default-features = true }
 serde = { loaf = "crates-io/serde", version = "1.0", features = ["derive"], default-features = true }
 serde_json = { loaf = "crates-io/serde_json", version = "1.0", default-features = true }
