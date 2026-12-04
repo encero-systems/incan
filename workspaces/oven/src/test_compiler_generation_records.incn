@@ -68,6 +68,17 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     same = prepare_captured_source_inputs(published.snapshot, begin(published.snapshot), unit, inputs, "compiler-a")?
     assert generation not in same.keys, "the writing compiler's capture reported a compiler change"
     assert body_owners_reading(published.snapshot, same.keys, CHECKER_PROFILE)? == []
+    mut changed_rust = unit
+    changed_rust.rust_facts_context = "another admitted Rust generation"
+    edited = prepare_captured_source_inputs(
+        published.snapshot,
+        begin(published.snapshot),
+        changed_rust,
+        inputs,
+        "compiler-a",
+    )?
+    assert generation in edited.keys, "a changed Rust generation reported no checking input change"
+    assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == [identity]
     return Ok(None)
 
 
