@@ -1,0 +1,28 @@
+# behavior: a comparison evaluates its left operand, then ends the program at a right operand of type Never (#3862)
+# expect-stdout:
+#   left
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Compare a computed value with a value that does not return."""
+    value = note("left", 1) == exit(3)
+    println(value)

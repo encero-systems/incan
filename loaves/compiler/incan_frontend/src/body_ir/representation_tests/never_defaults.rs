@@ -15,7 +15,7 @@ const SETTINGS: &str = "from rust::demo import stop\n\nmodel Settings:\n    code
 def make() -> Settings:\n    return Settings()\n";
 
 /// Check `source` against a Rust function `demo::stop() -> !` and build its Body IR module.
-fn stopping_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
+pub(super) fn stopping_module(source: &str) -> Result<bir::BodyIrModule, Box<dyn std::error::Error>> {
     let mut loaves = LoafIndex::default();
     loaves.add_rust_facts(
         &Default::default(),

@@ -571,6 +571,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
+        // A callee of type Never does not return: the call is never made, and its value is the callee's (#3862).
+        if matches!(self.resolve_ty(expression.span), IncanType::Never) {
+            return self.lower_expr_to_operand(expression, scope, out);
+        }
         if type_args.is_empty()
             && let Some(value) = self.lower_stored_callable_expression_call(expression, args, span, scope, out)
         {

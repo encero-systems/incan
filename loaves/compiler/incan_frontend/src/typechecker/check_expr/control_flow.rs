@@ -34,6 +34,9 @@ impl TypeChecker {
         let prev_await_operand_span = self.await_operand_span.replace(inner.span);
         let inner_ty = self.check_expr(inner);
         self.await_operand_span = prev_await_operand_span;
+        if let Some(never) = Self::never_after_operands([&inner_ty]) {
+            return never;
+        }
 
         if let Some(output_ty) = self.await_output_type(inner, &inner_ty) {
             self.note_inferred_field_suspension(span);
@@ -436,6 +439,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let expected_result_ty = expected_ok_ty.map(|ok_ty| result_ty(ok_ty.clone(), ResolvedType::Unknown));
         let inner_ty = self.check_expr_with_expected(inner, expected_result_ty.as_ref());
+        if let Some(never) = Self::never_after_operands([&inner_ty]) {
+            return never;
+        }
 
         self.validate_try_result_type(&inner_ty, span)
     }
@@ -482,7 +488,7 @@ impl TypeChecker {
             self.symbols.exit_scope();
         }
 
-        ResolvedType::Unit
+        Self::never_after_operands([&cond_ty]).unwrap_or(ResolvedType::Unit)
     }
 
     /// Type-check a value-producing `loop:` expression.
@@ -516,6 +522,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let start_ty = self.check_expr(start);
         let end_ty = self.check_expr(end);
+        if let Some(never) = Self::never_after_operands([&start_ty, &end_ty]) {
+            return never;
+        }
 
         if start_ty != ResolvedType::Int {
             self.errors.push(errors::type_mismatch(

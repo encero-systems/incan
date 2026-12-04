@@ -46,6 +46,7 @@ mod list_methods;
 mod literal_carriers;
 mod match_;
 mod match_coverage;
+mod never_operands;
 mod numeric_literals;
 mod ops;
 mod partials;

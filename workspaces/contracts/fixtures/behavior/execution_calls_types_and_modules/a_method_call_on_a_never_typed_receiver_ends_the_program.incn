@@ -1,0 +1,14 @@
+# behavior: a method call whose receiver is of type Never ends the program at the receiver (#3862)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def main() -> None:
+    """Call a method on a value that does not return."""
+    println("before")
+    value = exit(3).abs()
+    println(value)

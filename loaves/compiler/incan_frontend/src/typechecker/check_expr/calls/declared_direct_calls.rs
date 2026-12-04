@@ -452,6 +452,10 @@ impl TypeChecker {
                 .push(errors::explicit_call_site_type_args_not_supported(span));
         }
         let callee_ty = self.check_expr(callee);
+        if let Some(never) = Self::never_after_operands([&callee_ty]) {
+            self.check_call_args(args);
+            return never;
+        }
 
         match callee_ty {
             ResolvedType::Function(params, ret) => {
