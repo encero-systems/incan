@@ -1,0 +1,15 @@
+"""A function that another module's field default calls."""
+
+
+pub def stamp(label: str) -> str:
+    """
+    Print `label` when called, so the caller sees when and how often a default runs.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(f"stamp {label}")
+    return label

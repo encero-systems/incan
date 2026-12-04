@@ -1,0 +1,30 @@
+# behavior: a local model's omitted field default that calls a function cannot run before a supplied computation on a later field, so the construction is refused, naming the field, the argument and what to write instead, as for an imported model (#3809)
+# expect-stderr-contains:
+#   model field-default evaluation interleaved with supplied arguments on `Noted`: the default of the omitted field `stamp` is not a fresh value, so it cannot be evaluated before the supplied `label` argument as declaration order requires; supply `stamp` explicitly or pass `label` a literal
+# expect-exit: 1
+
+
+def note(label: str) -> str:
+    """
+    Print `label` when called.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(label)
+    return label
+
+
+model Noted:
+    """A default with an effect, declared before a field a caller supplies."""
+
+    stamp: str = note("default")
+    label: str
+
+
+def main() -> None:
+    """Construct the model with its effectful default omitted."""
+    println(Noted(label=note("supplied")).label)

@@ -281,6 +281,7 @@ type LocalValueEnumDeclarations = HashMap<String, bir::ValueEnumDeclaration>;
 /// These facts are collected once from checked source and remain frontend-only: emitted Body IR carries only the
 /// identities and representations a later direct executor needs. Keeping the bundle explicit avoids widening any
 /// individual lowering helper's parameter surface as profiles add one bounded source-local fact at a time.
+#[derive(Clone, Copy)]
 struct BodyIrLoweringFacts<'type_info, 'source> {
     /// Canonical provider-owned immutable method signatures available at the checked consumer boundary.
     published_methods: &'source [published_methods::PublishedMethod],
@@ -505,6 +506,9 @@ struct BodyBuilder<'type_info, 'source> {
     /// Local owners whose earlier operands remain unread until a call, dictionary write, or comprehension insertion.
     /// Nested evaluation cannot move one of these owners out from under the pending outer operand.
     pending_argument_reads: Vec<bir::LocalId>,
+    /// Whether a construction was refused because a source-local model's field-default frame was not attached yet.
+    /// A field-default frame that sets it is lowered again once every local frame is attached.
+    awaited_default_frame: bool,
     /// Active normalized loop scopes. Reads of enclosing owners must survive the next iteration even at their last
     /// textual use.
     loop_scopes: Vec<bir::ScopeId>,

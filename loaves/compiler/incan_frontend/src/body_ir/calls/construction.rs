@@ -2,7 +2,7 @@
 //! arguments.
 
 use super::{
-    BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, HashSet, IncanType,
+    BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, IncanType,
     SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, defaults, fixed_elements,
     hir_span, nominal_argument_expressions, parameter_types,
 };
@@ -261,71 +261,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.type_info.declarations.named_type_identities.get(&owner).cloned()
         }
     }
-
-    /// Whether field `slot` of the source-local model or class `owner` declares an effect-free fresh value.
-    ///
-    /// Literal construction is admitted directly. A zero-argument local nominal construction is admitted only when
-    /// every field it omits has the same proof recursively. Missing fields, supplied arguments, cycles, imported
-    /// owners and ordinary calls stay observable and therefore cannot cross a supplied argument's evaluation.
-    pub(super) fn field_default_is_effect_free(&self, owner: &str, slot: usize) -> bool {
-        let Some(declaration) = self.local_nominal_declarations.get(owner) else {
-            return false;
-        };
-        self.function_default_sources
-            .get(owner)
-            .filter(|fields| fields.len() == declaration.fields.len())
-            .and_then(|fields| fields.get(slot))
-            .and_then(|field| field.default.as_ref())
-            .is_some_and(|default| self.default_source_is_effect_free(default, &mut HashSet::new()))
-    }
-
-    /// Prove fresh default construction from source declarations without executing a user callable. A fieldless or
-    /// value enum variant the checker resolved, such as `Kind.Plain`, calls nothing either.
-    fn default_source_is_effect_free(&self, value: &ast::Spanned<ast::Expr>, visiting: &mut HashSet<String>) -> bool {
-        if value.is_literal_construction(&|span| self.type_info.resolved_collection_constructor(span).is_some()) {
-            return true;
-        }
-        if let ast::Expr::Field(base, variant) = &value.node
-            && (self
-                .local_fieldless_enum_variant_target(base, variant, value.span)
-                .is_some()
-                || self.local_value_enum_variant_target(base, value.span).is_some())
-        {
-            return true;
-        }
-        let (owner, arguments) = match &value.node {
-            ast::Expr::Constructor(owner, arguments) => (owner, arguments.as_slice()),
-            ast::Expr::Call(callee, type_arguments, arguments) if type_arguments.is_empty() => {
-                let ast::Expr::Ident(owner) = &callee.node else {
-                    return false;
-                };
-                (owner, arguments.as_slice())
-            }
-            _ => return false,
-        };
-        if !arguments.is_empty() || !visiting.insert(owner.clone()) {
-            return false;
-        }
-        let proven = self
-            .local_nominal_declarations
-            .get(owner)
-            .and_then(|declaration| {
-                self.function_default_sources
-                    .get(owner)
-                    .filter(|fields| fields.len() == declaration.fields.len())
-            })
-            .is_some_and(|fields| {
-                fields.iter().all(|field| {
-                    field
-                        .default
-                        .as_ref()
-                        .is_some_and(|default| self.default_source_is_effect_free(default, visiting))
-                })
-            });
-        visiting.remove(owner);
-        proven
-    }
-
     /// Lower a value the checker coerces into a newtype where it is used (RFC 017).
     ///
     /// Source-local nongeneric chains evaluate the input once and retain every selected hook or predicate before its
@@ -340,39 +275,46 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         self.lower_newtype_ingress(expr, coercion, scope, out)
     }
 
-    /// Refuse a supplied computation that would precede an observable omitted default. Canonically matched local
-    /// literal defaults and declaration-owned literal construction have no source effect to reorder.
-    /// The checked local source or declaring frame supplies this evidence; absent or unproven defaults stay refused.
-    pub(super) fn construction_interleaves_default_effects(
-        &self,
+    /// Find a supplied computation that would precede an omitted field's default whose evaluation is not fresh.
+    ///
+    /// Body IR records an omitted field without an evaluation point, and its consumers evaluate omitted defaults after
+    /// every supplied argument. That order is the declared one unless a supplied computation follows an omitted field
+    /// whose default could observe it or be observed by it. The default's freshness comes from the frame its
+    /// declaring module retained, which is the same record for a model declared here and for an imported one.
+    pub(super) fn interleaved_default(
+        &mut self,
         canonical: Option<&CanonicalSymbolId>,
-        owner: &str,
         supplied_slots: &[usize],
         planned: &[(usize, &ast::Spanned<ast::Expr>)],
-    ) -> bool {
+    ) -> Option<InterleavedDefault> {
         if supplied_slots.windows(2).any(|pair| pair[0] > pair[1]) {
-            return false;
+            return None;
         }
-        let declaration = canonical.and_then(|identity| {
-            self.local_nominal_declarations
-                .values()
-                .find(|value| &value.canonical == identity)
-        });
-        let defaults = declaration.and_then(|declaration| declaration.field_default_body.as_deref());
-        let local_source = self
-            .local_nominal_declarations
-            .get(owner)
-            .filter(|source| Some(&source.canonical) == canonical);
-        planned.iter().any(|(slot, expression)| {
-            !matches!(expression.node, ast::Expr::Literal(_))
-                && (0..*slot).any(|prior| {
-                    !supplied_slots.contains(&prior)
-                        && !(local_source.is_some() && self.field_default_is_effect_free(owner, prior))
-                        && defaults
-                            .and_then(|frame| frame.params.get(prior))
-                            .is_none_or(|parameter| !defaults::is_literal_default(&parameter.default))
-                })
-        })
+        let mut fresh = defaults::FreshDefaults::new(self.local_nominal_declarations);
+        let declaration = canonical.and_then(|identity| fresh.declaration(identity));
+        let interleaved = planned
+            .iter()
+            .filter(|(_, expression)| !matches!(expression.node, ast::Expr::Literal(_)))
+            .find_map(|(slot, _)| {
+                (0..*slot)
+                    .find(|prior| {
+                        !supplied_slots.contains(prior)
+                            && !declaration.is_some_and(|declaration| fresh.field(declaration, *prior))
+                    })
+                    .map(|omitted| {
+                        let field = |slot: usize| {
+                            declaration
+                                .and_then(|declaration| declaration.fields.get(slot).cloned())
+                                .unwrap_or_else(|| format!("#{slot}"))
+                        };
+                        InterleavedDefault {
+                            omitted: field(omitted),
+                            supplied: field(*slot),
+                        }
+                    })
+            });
+        self.awaited_default_frame |= interleaved.is_some() && fresh.awaited;
+        interleaved
     }
 
     /// Lower a `model`/`class` or plain-newtype construction into a [`bir::AggregateKind::Constructor`] aggregate.
@@ -448,18 +390,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             argument_slots.iter().copied().zip(written_exprs).collect();
         let canonical = self.constructed_declaration_identity(callee_span, span);
         // A native record evaluates the defaults it publishes after the written arguments, as Rust evaluates a struct
-        // update. Elsewhere supplied operands precede deferred defaults; only retained effect-free defaults may cross
-        // that boundary.
+        // update. Elsewhere supplied operands precede deferred defaults; only retained fresh defaults may cross that
+        // boundary.
         let native_owner = self.native_construction_owner(span);
         if native_owner.is_none()
-            && self.construction_interleaves_default_effects(canonical.as_ref(), name, argument_slots, &planned)
+            && let Some(interleaved) = self.interleaved_default(canonical.as_ref(), argument_slots, &planned)
         {
-            return self.unsupported_operand(
-                format!("model field-default evaluation interleaved with supplied arguments on `{name}`"),
-                scope,
-                hir_span_value,
-                out,
-            );
+            return self.unsupported_operand(interleaved.refusal(name), scope, hir_span_value, out);
         }
         let contextual_types = self.retain_constructor_argument_carriers(canonical.as_ref(), field_count, &planned);
         let single_field =
@@ -616,5 +553,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         }
         elements
+    }
+}
+
+/// An omitted field whose default must be evaluated before a supplied argument but cannot be ordered with it.
+pub(super) struct InterleavedDefault {
+    /// The omitted field whose default is not fresh.
+    omitted: String,
+    /// The later field whose supplied argument is a computation.
+    supplied: String,
+}
+
+impl InterleavedDefault {
+    /// Name the construction, the field, its default and the supplied argument, and what to write instead.
+    fn refusal(&self, owner: &str) -> String {
+        let InterleavedDefault { omitted, supplied } = self;
+        format!(
+            "model field-default evaluation interleaved with supplied arguments on `{owner}`: the default of the \
+             omitted field `{omitted}` is not a fresh value, so it cannot be evaluated before the supplied \
+             `{supplied}` argument as declaration order requires; supply `{omitted}` explicitly or pass `{supplied}` \
+             a literal"
+        )
     }
 }
