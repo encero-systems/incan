@@ -228,6 +228,66 @@ fn imported_vocab_cases() {
     run_vocab_cases(IMPORTED_VOCAB_CASES);
 }
 
+/// Build parser inputs from the compiler-facing projection of each provider's rich declarations.
+fn clause_owner_registrations(
+    providers: &[(&str, &[(&str, incan_vocab::ClauseSurface)])],
+) -> (super::helpers::VocabKeywords, Option<super::helpers::VocabSurfaces>) {
+    let mut keywords = super::helpers::VocabKeywords::new();
+    let mut surfaces = super::helpers::VocabSurfaces::new();
+    for (provider, declarations) in providers {
+        let surface = declarations.iter().fold(
+            incan_vocab::DslSurface::on_import(provider),
+            |surface, (name, clause)| {
+                surface.with_declaration(
+                    incan_vocab::DeclarationSurface::named(name)
+                        .with_clause_body()
+                        .desugars_to_expression()
+                        .with_clause(clause.clone()),
+                )
+            },
+        );
+        let metadata = incan_vocab::VocabRegistration::new().with_surface(surface).metadata();
+        keywords.insert((*provider).to_string(), metadata.keyword_registrations);
+        surfaces.insert((*provider).to_string(), metadata.dsl_surfaces);
+    }
+    (keywords, Some(surfaces))
+}
+
+/// Check that both blocks parsed their shared spelling with the selected declaration's body kind and provider.
+fn check_shared_clause_owners(
+    parsed: Result<crate::ast::Program, Vec<CompileError>>,
+    providers: [&str; 2],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let program = parsed.map_err(|errors| format!("parse errors: {errors:?}"))?;
+    let Some(crate::ast::Declaration::Function(function)) = program.declarations.last().map(|decl| &decl.node) else {
+        return Err("expected function declaration".into());
+    };
+    assert_eq!(function.body.len(), providers.len());
+    let kinds = [
+        incan_vocab::ClauseBodyKind::Expression,
+        incan_vocab::ClauseBodyKind::ExpressionList,
+    ];
+    for ((statement, provider), kind) in function.body.iter().zip(providers).zip(kinds) {
+        let crate::ast::Statement::Assignment(assignment) = &statement.node else {
+            return Err("expected assignment".into());
+        };
+        let crate::ast::Expr::VocabBlock(block) = &assignment.value.node else {
+            return Err("expected vocabulary expression".into());
+        };
+        let [clause] = block.body.as_slice() else {
+            return Err("expected one vocabulary clause".into());
+        };
+        let crate::ast::Statement::VocabBlock(clause) = &clause.node else {
+            return Err("expected an owned clause".into());
+        };
+        assert_eq!(clause.keyword, "FROM");
+        assert!(clause.keyword_binding.is_declaration_owned_clause);
+        assert_eq!(clause.keyword_binding.dependency_key, provider);
+        assert_eq!(clause.keyword_binding.clause_body_kind, Some(kind));
+    }
+    Ok(())
+}
+
 const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
     VocabCase {
         name: "test_parse_imported_vocab_block_statement",
@@ -409,6 +469,52 @@ const IMPORTED_VOCAB_CASES: &[VocabCase] = &[
                                 if item.alias.as_deref() == Some("total")
                         )
             ));
+            Ok(())
+        },
+    },
+    VocabCase {
+        name: "shared_clause_uses_its_declaration_in_one_provider",
+        source: "import pub::analytics\n\ndef configure() -> None:\n  a = query one:\n    FROM orders\n  b = query two:\n    FROM amount as total\n",
+        registrations: || {
+            clause_owner_registrations(&[(
+                "analytics",
+                &[
+                    ("query one", incan_vocab::ClauseSurface::expr("FROM")),
+                    ("query two", incan_vocab::ClauseSurface::expr_list("FROM")),
+                ],
+            )])
+        },
+        check: |_source, parsed| check_shared_clause_owners(parsed, ["analytics", "analytics"]),
+    },
+    VocabCase {
+        name: "shared_clause_uses_its_declaration_across_providers",
+        source: "import pub::first\nimport pub::second\n\ndef configure() -> None:\n  a = query one { FROM orders }\n  b = query two { FROM amount as total }\n",
+        registrations: || {
+            clause_owner_registrations(&[
+                ("first", &[("query one", incan_vocab::ClauseSurface::expr("FROM"))]),
+                (
+                    "second",
+                    &[("query two", incan_vocab::ClauseSurface::expr_list("FROM"))],
+                ),
+            ])
+        },
+        check: |_source, parsed| check_shared_clause_owners(parsed, ["first", "second"]),
+    },
+    VocabCase {
+        name: "a_clause_registered_by_another_declaration_stays_a_statement",
+        source: "import pub::first\nimport pub::second\n\ndef configure() -> None:\n  value = query two:\n    FROM\n",
+        registrations: || {
+            clause_owner_registrations(&[
+                ("first", &[("query one", incan_vocab::ClauseSurface::expr("FROM"))]),
+                ("second", &[("query two", incan_vocab::ClauseSurface::expr("SELECT"))]),
+            ])
+        },
+        check: |source, parsed| {
+            let errors = parsed.err().ok_or("expected an ordinary-statement diagnostic")?;
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].message, "Expected a clause in `query`, found a statement");
+            let span = errors[0].span;
+            assert_eq!(source.get(span.start..span.end), Some("FROM"));
             Ok(())
         },
     },

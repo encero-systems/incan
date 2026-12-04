@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use incan_lang::interop::RustItemMetadata;
 use incan_lang::lang::standard_packages::{STANDARD_PACKAGE_NAMESPACE_POLICIES, StandardPackageNamespacePolicy};
-use incan_vocab::{KeywordActivation, KeywordRegistration, KeywordSpec};
+use incan_vocab::{KeywordActivation, KeywordRegistration};
 
 use crate::rust_abi_cache::{RustAbiCache, RustAbiCacheError, RustTypeAliasLookup, ShippedRustAbiCache};
 
@@ -1255,20 +1255,22 @@ fn owns(namespace: &LoafNamespace, module: &[String]) -> bool {
     }
 }
 
-/// One Loaf's keyword registration as its consumer's parser reads it: named keywords only, sorted and deduplicated,
-/// with an import-activated registration defaulting to the Loaf's own key as its namespace.
+/// Normalize a Loaf's parser registration, keeping distinct placements and compound spellings.
+///
+/// Import activation defaults to the Loaf's own key. Preserve the order of registrations with the same leading name.
 fn normalize_keyword_registration(key: &str, registration: &KeywordRegistration) -> Option<KeywordRegistration> {
-    let mut keywords: Vec<KeywordSpec> = registration
+    let mut seen = std::collections::HashSet::new();
+    let mut keywords = registration
         .keywords
         .iter()
         .filter(|keyword| !keyword.name.trim().is_empty())
+        .filter(|keyword| seen.insert(*keyword))
         .cloned()
-        .collect();
+        .collect::<Vec<_>>();
     if keywords.is_empty() {
         return None;
     }
     keywords.sort_by(|left, right| left.name.cmp(&right.name));
-    keywords.dedup_by(|left, right| left.name == right.name && left.surface_kind == right.surface_kind);
     let activation = match &registration.activation {
         KeywordActivation::Always => KeywordActivation::Always,
         KeywordActivation::OnImport { namespace } => KeywordActivation::OnImport {
