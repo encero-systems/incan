@@ -32,7 +32,6 @@ mod body_ir_closure_parameters;
 mod body_ir_empty_lists;
 mod body_ir_nominals;
 mod body_ir_reexports;
-mod body_ir_string_slices;
 mod body_ir_values;
 mod builtin_method_args;
 mod calls;

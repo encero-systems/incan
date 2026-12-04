@@ -312,11 +312,17 @@ impl TypeChecker {
                     )
                 }
             }
-            ResolvedType::Str => (
-                incan_lang::lang::types::stringlike::as_str(incan_lang::lang::types::stringlike::StringLikeId::Str),
-                string_methods::from_str(method).map(string_methods::as_str)?,
-                string_methods::from_str(method).map(BuiltinMethodId::Str),
-            ),
+            // `str` owns the primitive text slice as a member beside its public methods, so `value.__slice__(a, b)`
+            // selects the operation `value[a:b]` does (#3893).
+            ResolvedType::Str => {
+                let owner =
+                    incan_lang::lang::types::stringlike::as_str(incan_lang::lang::types::stringlike::StringLikeId::Str);
+                let Some(BuiltinMethodId::Str(id)) = incan_lang::lang::builtins::method_from_parts(owner, method)
+                else {
+                    return None;
+                };
+                (owner, string_methods::as_str(id), Some(BuiltinMethodId::Str(id)))
+            }
             ResolvedType::FrozenStr => {
                 let method = string_methods::from_str(method)?;
                 (

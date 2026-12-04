@@ -41,7 +41,6 @@ impl TypeChecker {
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
                 self.retain_body_ir_empty_list_use(expr, errors_before);
-                self.retain_body_ir_string_slice_call(expr, errors_before);
                 ty
             }
             Expr::Partial(partial) => self.check_partial_expr(partial, expr.span),
@@ -302,7 +301,6 @@ impl TypeChecker {
         let ty = self.check_method_call_with_expected(base, method, type_args, args, expr.span, Some(expected_ty));
         self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
         self.retain_body_ir_empty_list_use(expr, errors_before);
-        self.retain_body_ir_string_slice_call(expr, errors_before);
         ty
     }
 

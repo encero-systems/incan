@@ -101,3 +101,93 @@ fn a_shared_borrow_reaches_the_bound_s_shared_methods_only() -> Result<(), Box<d
     }
     Ok(())
 }
+
+/// Check `body` as the body of `main`, after a model `Plain` with no methods and a model `Shown` that defines `__str__`
+/// and `__next__`.
+fn check_main(body: &str) -> Result<(String, TypeChecker, Result<(), Vec<CompileError>>), String> {
+    let source = format!(
+        "model Plain:\n    value: int\n\n\nmodel Shown:\n    value: int\n\n    def __str__(self) -> str:\n        return \"shown\"\n\n    def __next__(mut self) -> Option[int]:\n        return Some(self.value)\n\n\ndef main() -> None:\n{body}\n"
+    );
+    let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+    let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+    let mut checker = TypeChecker::new();
+    let result = checker.check_test_program(&program);
+    Ok((source, checker, result))
+}
+
+#[test]
+fn a_magic_method_called_by_name_is_typed_by_its_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    let cases = [
+        (
+            "    value = \"abcdef\"\n    part = value.__slice__(1, 3)\n",
+            "value.__slice__(1, 3)",
+            ResolvedType::Str,
+        ),
+        (
+            "    shown = Shown(value=1)\n    text = shown.__str__()\n",
+            "shown.__str__()",
+            ResolvedType::Str,
+        ),
+        (
+            "    mut shown = Shown(value=1)\n    item = shown.__next__()\n",
+            "shown.__next__()",
+            option_ty(ResolvedType::Int),
+        ),
+    ];
+    for (body, call, declared) in cases {
+        let (source, checker, result) = check_main(body)?;
+        assert!(result.is_ok(), "`{call}` is accepted: {result:?}");
+        assert_eq!(recorded(&source, &checker, call), Some(&declared), "`{call}`");
+    }
+    let (_, _, result) = check_main("    value = \"abcdef\"\n    text: list[str] = value.__slice__(1, 3)\n")?;
+    let errors = result
+        .err()
+        .ok_or("a `str` slice called by name is accepted as a list")?;
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    Ok(())
+}
+
+#[test]
+fn a_string_slice_called_by_name_takes_two_int_bounds() -> Result<(), Box<dyn std::error::Error>> {
+    for call in [
+        "value.__slice__(1)",
+        "value.__slice__(1, 2, 3)",
+        "value.__slice__(1, \"b\")",
+    ] {
+        let (_, _, result) = check_main(&format!("    value = \"abcdef\"\n    part = {call}\n"))?;
+        let errors = result.err().ok_or_else(|| format!("`{call}` is accepted"))?;
+        assert_eq!(errors.len(), 1, "`{call}`: {errors:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_magic_method_the_receiver_does_not_have_is_refused_at_the_call() -> Result<(), Box<dyn std::error::Error>> {
+    let receivers = ["\"abc\"", "[1, 2]", "{\"a\": 1}", "Plain(value=1)"];
+    let calls = ["__eq__(r)", "__iter__()", "__next__()", "__str__()", "__slice__(0, 1)"];
+    for receiver in receivers {
+        for call in calls {
+            if receiver == "\"abc\"" && call.starts_with("__slice__") {
+                continue;
+            }
+            let expression = format!("r.{call}");
+            let (source, _, result) = check_main(&format!("    r = {receiver}\n    x = {expression}\n"))?;
+            let errors = result
+                .err()
+                .ok_or_else(|| format!("`{expression}` on `{receiver}` is accepted"))?;
+            assert_eq!(errors.len(), 1, "`{expression}` on `{receiver}`: {errors:?}");
+            let name = &call[..call.find('(').ok_or("a call")?];
+            assert!(
+                errors[0].message.contains(&format!("has no method '{name}(...)'")),
+                "{}",
+                errors[0].message
+            );
+            let start = source.rfind(&expression).ok_or("the call")?;
+            assert_eq!(
+                (errors[0].span.start, errors[0].span.end),
+                (start, start + expression.len())
+            );
+        }
+    }
+    Ok(())
+}

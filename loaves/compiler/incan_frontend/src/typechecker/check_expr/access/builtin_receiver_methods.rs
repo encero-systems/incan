@@ -139,6 +139,9 @@ impl TypeChecker {
                 vec![ResolvedType::Str, ResolvedType::Named("ValidationError".to_string())],
             ));
         }
+        if matches!(base_ty, ResolvedType::Str) && call.method == string_methods::as_str(StringMethodId::Slice) {
+            return Some(self.check_string_slice_method_call(call, arg_types));
+        }
         let selected = if matches!(base_ty, ResolvedType::Str) {
             runtime_string_method_identity_and_return(call.method)
         } else if is_frozen_str(base_ty) {
