@@ -401,4 +401,87 @@ mod tests {
         check_tags(&source)?.map_err(|errors| format!("{errors:?}"))?;
         Ok(())
     }
+
+    /// The module `tags` a consumer imports: `Boxed` with its two `label` methods of one signature, and `Single` with a
+    /// public method declared once and an unmarked one.
+    const TAGS_MODULE: &str = "pub trait Tag[T]:\n    def label(self) -> str: ...\n\npub model Boxed with (Tag[int], \
+                               Tag[str]):\n    pub n: int = 0\n\n    def label(self) -> str:\n        return \"int\"\n\n    \
+                               def label(self) -> str:\n        return \"str\"\n\npub model Single:\n    pub n: int = \
+                               0\n\n    pub def name(self) -> str:\n        return \"single\"\n\n    def hidden(self) -> \
+                               str:\n        return \"hidden\"\n";
+
+    /// Check `body` as the `main` of a consumer that imports with `import`, against the module `tags`, through the test
+    /// helpers that refuse internal names in diagnostic text.
+    fn check_consumer(import: &str, body: &str) -> Result<Result<(), Vec<crate::diagnostics::CompileError>>, String> {
+        let parse = |source: &str| {
+            let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+            crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))
+        };
+        let tags = parse(TAGS_MODULE)?;
+        let consumer = parse(&format!("{import}\n\ndef main() -> None:\n    {body}\n"))?;
+        let mut checker = TypeChecker::new();
+        Ok(checker.check_test_program_with_imports(&consumer, &[("tags", &tags)]))
+    }
+
+    /// The one error `body` is refused with in a consumer that imports with `import`: its message, notes and hints.
+    fn consumer_error(
+        import: &str,
+        body: &str,
+    ) -> Result<(String, Vec<String>, Vec<String>), Box<dyn std::error::Error>> {
+        let Err(errors) = check_consumer(import, body)? else {
+            return Err(format!("`{body}` was accepted").into());
+        };
+        let [error] = errors.as_slice() else {
+            return Err(format!("expected one error, found {errors:?}").into());
+        };
+        Ok((error.message.clone(), error.notes().to_vec(), error.hints().to_vec()))
+    }
+
+    /// A value built through its module path is an instance of its declaration, so a call of its methods goes through
+    /// the one method resolution a value of the imported name goes through: the same-signature ambiguity is refused
+    /// with the same diagnostic, candidates and hint included (#3843).
+    #[test]
+    fn a_call_through_a_module_path_is_ambiguous_as_through_the_imported_name() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let by_path = consumer_error("import tags", "println(tags.Boxed().label())")?;
+        let by_name = consumer_error("from tags import Boxed", "println(Boxed().label())")?;
+        assert_eq!(by_path, by_name);
+        let (message, notes, hints) = by_path;
+        assert_eq!(message, "Ambiguous trait method call 'label'");
+        assert_eq!(notes, ["Candidates: `Tag[int].label`, `Tag[str].label`"]);
+        assert_eq!(hints, [LABEL_BOUND_HINT]);
+        let in_parentheses = consumer_error("import tags", "println((tags.Boxed()).label())")?;
+        assert_eq!(in_parentheses.0, "Ambiguous trait method call 'label'");
+        Ok(())
+    }
+
+    /// A method declared once is selected through a module path and gives the call its declared result type, and an
+    /// unmarked method stays private to its type however the value is built (#3843).
+    #[test]
+    fn a_method_declared_once_is_typed_through_a_module_path() -> Result<(), Box<dyn std::error::Error>> {
+        check_consumer("import tags", "name: str = tags.Single().name()")?.map_err(|errors| format!("{errors:?}"))?;
+        let (message, _, _) = consumer_error("import tags", "count: int = tags.Single().name()")?;
+        assert_eq!(
+            message,
+            "Assignment to 'count' has type mismatch: expected 'Int', found 'Str'"
+        );
+        let by_path = consumer_error("import tags", "println(tags.Single().hidden())")?;
+        let by_name = consumer_error("from tags import Single", "println(Single().hidden())")?;
+        assert_eq!(by_path, by_name);
+        assert_eq!(by_path.0, "Method 'hidden' on 'Single' is private");
+        Ok(())
+    }
+
+    /// A method its declaration does not have is refused through a module path as through the imported name, on an
+    /// instance and on the type (#3843).
+    #[test]
+    fn a_missing_method_is_refused_through_a_module_path() -> Result<(), Box<dyn std::error::Error>> {
+        let by_path = consumer_error("import tags", "println(tags.Single().missing())")?;
+        let by_name = consumer_error("from tags import Single", "println(Single().missing())")?;
+        assert_eq!(by_path, by_name);
+        assert_eq!(by_path.0, "Type 'Single' has no method 'missing(...)'");
+        let (message, _, _) = consumer_error("import tags", "println(tags.Single.missing())")?;
+        assert_eq!(message, "Type 'Single' has no method 'missing(...)'");
+        Ok(())
+    }
 }
