@@ -2,12 +2,13 @@
 
 from rust::std::env::consts import OS
 from rust::std::fs import metadata
+from rust::std::io import Error, ErrorKind
 from rust::std::os::unix::fs import MetadataExt
 from rust::std::thread import sleep
 from rust::std::time import Duration, Instant
 from std.fs import Path
 from std.environ import get_or
-from pub::incan_platform.ipc import dial
+from pub::incan_platform.ipc import Connection, dial, dial_socket
 from core_process import executable as current_executable, spawn_detached, running, terminate
 from engine_channel import Channel, SendOutcome
 from engine_messages import Message, Stop
@@ -18,8 +19,11 @@ from unit_freshness import fingerprint
 from home_paths import BAKERY_OVERRIDE
 from files import discard_file
 from publication import publish
+from observation import trace
 
 const STARTUP_POLLS: int = 2500
+# A full listen queue sends no notification when the next dial can succeed.
+const DIAL_RETRY_MS: u64 = 25
 # A handshake that has not completed in five seconds is a stuck peer, not engine work to wait for.
 pub const HANDSHAKE_SECONDS: u64 = 5
 # Each running engine's identity record: `identity-` and its endpoint's short name.
@@ -54,9 +58,9 @@ pub def endpoint(root: Path, identity: Identity) -> Result[ServiceEndpoint, Refu
     """
     directory = root.joinpath("engine")
     prepare_directory(directory.0).map_err(transport)?
-    name = fingerprint(
-        [identity.store_id, identity.profile, identity.service_generation, identity.compiler_generation],
-    ).map_err(transport)?
+    name = fingerprint([identity.store_id, identity.profile, identity.service_generation, identity.compiler_generation]).map_err(
+        transport,
+    )?
     short = name[:20]
     path = f"{socket_prefix(directory.0).map_err(transport)?}e-{short}.sock"
     bindable(path).map_err(transport)?
@@ -105,23 +109,8 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
     """Serialize startup, reach or launch the store's engine and require its Welcome."""
     selected = endpoint(root, identity)?
     held = Path(selected.startup_lock).lock_exclusive().map_err((error) => transport(error.message()))?
-    match dial(selected.socket):
-        Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
-        # No engine answers there yet: the steps below reach the one that holds the lock or start one.
-        Err(_) => pass
-    # The service holds this lock for its entire lifetime, including its final drain.
-    if not service_available(selected.lock)?:
-        # A service started under another runtime directory listens elsewhere; the store records where. The handshake
-        # still requires this caller's full identity there.
-        if let Some(recorded) = recorded_endpoint(selected.record):
-            if recorded != selected.socket:
-                match dial(recorded):
-                    Ok(transport) => return handshake(Channel(transport=transport), identity, selected.lock)
-                    # Its recorded socket does not answer either, which the refusal below states.
-                    Err(_) => pass
-        return Err(
-            Refusal(kind=RefusalKind.Identity, detail="this generation's engine holds its lock but answers no socket; drain it first"),
-        )
+    if let Some(connected) = connect_running(selected)?:
+        return handshake(Channel(transport=connected), identity, selected.lock)
     arguments = [
         "--internal-engine",
         root.0,
@@ -142,6 +131,65 @@ def connect_once(root: Path, identity: Identity, executable: str, idle: int) -> 
         sleep(Duration.from_millis(2))
     terminate(child).map_err(transport)?
     return Err(transport("engine did not acknowledge startup"))
+
+
+def connect_running(selected: Borrowed[ServiceEndpoint]) -> Result[Option[Connection], Refusal]:
+    """Reach the local or recorded socket. Return None only when a failed dial finds no engine holding the lock."""
+    match dial_socket(selected.socket):
+        Ok(connected) => return Ok(Some(connected))
+        Err(error) =>
+            if service_available(selected.lock)?:
+                return Ok(None)
+            # An engine under another runtime directory records where it listens.
+            if let Some(recorded) = recorded_endpoint(selected.record):
+                if recorded != selected.socket:
+                    return connect_locked(recorded, selected.lock, dial_socket(recorded))
+            return connect_locked(selected.socket, selected.lock, Err(error))
+
+
+def connect_locked(
+    socket: str,
+    lifetime: str,
+    attempted: Result[Connection, Error],
+) -> Result[Option[Connection], Refusal]:
+    """Measure one continuous wait after a locked engine's socket refuses the initial dial."""
+    match attempted:
+        Ok(connected) => return Ok(Some(connected))
+        Err(error) =>
+            if not dial_refused(error):
+                if service_available(lifetime)?:
+                    return Ok(None)
+                return Err(locked_without_socket())
+    started = Instant.now()
+    connected = redial_locked(socket, lifetime)
+    trace(f"engine dial waited: {started.elapsed().as_millis()} ms")
+    return connected
+
+
+def redial_locked(socket: str, lifetime: str) -> Result[Option[Connection], Refusal]:
+    """Wait for a slot in the listen queue or for the existing engine to release its lifetime lock."""
+    while not service_available(lifetime)?:
+        sleep(Duration.from_millis(DIAL_RETRY_MS))
+        match dial_socket(socket):
+            Ok(connected) => return Ok(Some(connected))
+            Err(error) =>
+                # The engine may withdraw its socket just before releasing its lifetime lock.
+                if error.kind() != ErrorKind.NotFound and not dial_refused(error):
+                    return Err(locked_without_socket())
+    return Ok(None)
+
+
+def dial_refused(error: Error) -> bool:
+    """Whether the OS refused a dial in a way that can mean a full Unix socket queue."""
+    return error.kind() == ErrorKind.ConnectionRefused or error.kind() == ErrorKind.WouldBlock
+
+
+def locked_without_socket() -> Refusal:
+    """Report a socket failure other than queue pressure when its engine still holds the store."""
+    return Refusal(
+        kind=RefusalKind.Identity,
+        detail="this generation's engine holds its lock but answers no socket; drain it first",
+    )
 
 
 def engine_environment(root: Path) -> dict[str, str]:
@@ -288,7 +336,9 @@ pub def stop_engines(root: Path) -> Result[int, Refusal]:
         identity = recorded_identity(root, record)?
         selected = endpoint(root, identity)?
         if selected.lock != lifetime:
-            return Err(Refusal(kind=RefusalKind.Identity, detail=f"engine identity record {record.0} names another engine"))
+            return Err(
+                Refusal(kind=RefusalKind.Identity, detail=f"engine identity record {record.0} names another engine"),
+            )
         ask_to_stop(selected, identity)?
         # 3. It has stopped once its lifetime lock is free.
         await_exit(lifetime)?

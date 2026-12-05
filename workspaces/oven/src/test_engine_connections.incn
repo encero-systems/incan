@@ -1,12 +1,13 @@
-"""How a caller connects to a records engine: it waits for a busy engine's Welcome while the engine holds its lifetime
-lock, and connects again when the engine exits idle as it connects."""
+"""Exercise caller handshakes, request and lease concurrency, and engine lifecycle through real Oven processes."""
 
 from core_process import executable
+from rust::std::io import ErrorKind
 from rust::std::os::unix::fs import symlink
-from rust::std::process import Command
+from rust::std::process import Child, Command, Stdio
 from rust::std::str import from_utf8
 from rust::std::thread import sleep, spawn
 from rust::std::time import Duration, Instant
+from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
@@ -14,11 +15,12 @@ from files import discard_file, parse_json
 from home_paths import installation_catalog
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
-from pub::incan_platform.ipc import Listener, listen
-from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
+from pub::incan_platform.file_limits import open_file_limits
+from pub::incan_platform.ipc import Listener, dial, dial_socket, listen, open_entropy, session_id
+from engine_endpoint import HANDSHAKE_SECONDS, ServiceEndpoint, endpoint, handshake, owner_uid, connect_with
 from engine_service import greet
-from engine_channel import Channel, is_control
-from engine_messages import Hello, Submit
+from engine_channel import Channel, SendOutcome, is_control
+from engine_messages import BindingOutcome, CompletionStatus, Drain, Hello, Message, Stop, Submit
 from engine_client import RequestDelivery
 from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
@@ -27,7 +29,7 @@ from scratch import scratch_directory
 from home import owners_dir
 from resident_endpoints import recorded_socket
 from engine_wire import Refusal, RefusalKind, joined, zero_id
-from engine_protocol_fixtures import detail, json_text_is
+from engine_protocol_fixtures import await_service, detail, json_text_is, release_service_result
 from store_path_conversion import snapshot
 from json_fields import required_int, required_text
 from error_text import json_result
@@ -94,7 +96,7 @@ def check_enclosing_view_spelling(binary: str, root: Path) -> Result[None, str]:
     if equivalent.digest != before.digest:
         stop_example_engine(binary, store)?
         return Err(
-            f"equivalent project-directory spelling published generation {equivalent.generation} after {before.generation}"
+            f"equivalent project-directory spelling published generation {equivalent.generation} after {before.generation}",
         )
 
     linked = root.joinpath("enclosing-link")
@@ -178,6 +180,7 @@ def residents_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
     engine = match peer?.pid:
         Some(pid) => pid
         None => return Err("the engine's socket names no process")
+
     before = process_tree_usage(engine)?.cpu_ns
     sleep(Duration.from_secs(IDLE_SECONDS))
     used = process_tree_usage(engine)?.cpu_ns - before
@@ -197,10 +200,14 @@ def client_project(project: Path) -> Result[Path, str]:
     source = project.joinpath("src/main.incn")
     io_result(source.parent().mkdir(true, true))?
     io_result(
-        project.joinpath("loaf.toml").write_text(
-            "[project]\nname = \"client_admission_probe\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n",
-            "utf-8", "strict", None,
-        ),
+        project
+            .joinpath("loaf.toml")
+            .write_text(
+                "[project]\nname = \"client_admission_probe\"\nversion = \"0.1.0\"\n[project.scripts]\nmain = \"src/main.incn\"\n",
+                "utf-8",
+                "strict",
+                None,
+            ),
     )?
     io_result(source.write_text("def main() -> None:\n    println(\"admitted\")\n", "utf-8", "strict", None))?
     return Ok(source)
@@ -321,7 +328,8 @@ def settlement_row(binary: str, root: Path, boundary: str) -> Result[None, str]:
         assert after > before, f"the publication before the {boundary} boundary is missing"
     if boundary in ["releasing", "nowhere"]:
         match printed:
-            Some(output) => assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
+            Some(output) =>
+                assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
             None => return Err(f"the program of the build ended at {boundary} did not run")
     # A lease ends after its caller has gone, so the loss at `releasing` may reach the trace after the build returned.
     mut expected = 1
@@ -567,6 +575,7 @@ pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, 
     _lifetime = match io_result(Path(selected.lock).try_lock_exclusive())?:
         Some(lock) => lock
         None => return Err("the test could not hold the engine's lifetime lock")
+
     listener = listen(selected.socket, true)?
     engine = spawn(() => greet_after_a_build(listener, identity, store))
     started = Instant.now()
@@ -615,6 +624,385 @@ def close_as_an_exiting_engine(listener: Listener, socket: str) -> Result[None, 
     return Ok(None)
 
 
+pub def test_many_client_requests_and_execution_leases_share_an_engine() -> Result[None, str]:
+    """Greet 40 callers, attach their requests before any completes, and complete another while all 40 hold leases."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("many-bakery")
+    trace = root.joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    source = client_project(root.joinpath("many-project"))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    run_client_project(binary, source, store, Some(trace))?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    proved = attach_and_complete_many(store, identity, binary, source, trace)
+    stopped = stop_example_engine(binary, store)
+    proved?
+    return stopped
+
+
+def attach_and_complete_many(
+    store: Path,
+    identity: Identity,
+    binary: str,
+    source: Path,
+    trace: Path,
+) -> Result[None, str]:
+    """Pause the warmed settlement while all same-origin requests attach, then let it complete them in order."""
+    mut clients: list[Channel] = []
+    mut requests: list[bytes] = []
+    for _client in range(40):
+        mut channel = connect_with(store, identity, binary).map_err(detail)?
+        channel.transport.wait_at_most(30)
+        clients.append(channel)
+        requests.append(session_id()?)
+    settlement = traced_pid(trace, "engine settlement started: ", "settlement")?
+    signal_settlement(settlement, "-STOP")?
+    attached = submit_many(clients, requests, source)
+    resumed = signal_settlement(settlement, "-CONT")
+    attached?
+    resumed?
+    for index in range(len(clients)):
+        mut channel = clients[index]
+        await_selected(channel, requests[index])?
+        clients[index] = channel
+    mut further = connect_with(store, identity, binary).map_err(detail)?
+    further.transport.wait_at_most(30)
+    request = session_id()?
+    submit_for_lease(further, request, source)?
+    await_selected(further, request)?
+    release_service_result(further, request)?
+    further.transport.close()?
+    for channel in clients:
+        channel.transport.close()?
+    return Ok(None)
+
+
+def signal_settlement(pid: str, signal: str) -> Result[None, str]:
+    """Pause or resume the settlement belonging to this test's fresh Bakery."""
+    outcome = Command.new("kill").args([signal, pid]).output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"could not send {signal} to test settlement {pid}")
+    return Ok(None)
+
+
+def submit_many(mut clients: list[Channel], requests: list[bytes], source: Path) -> Result[None, str]:
+    """Require Accepted from each connection before any of the paused requests can settle."""
+    for index in range(len(clients)):
+        mut channel = clients[index]
+        request = requests[index]
+        submit_for_lease(channel, request, source)?
+        reply = channel.receive().map_err(detail)?
+        if reply.header.request != request:
+            return Err("engine replied to a different request")
+        match reply.message:
+            Message.Accepted(_) => channel.acknowledge(reply).map_err(detail)?
+            Message.Refused(reason) => return Err(reason.detail)
+            _ => return Err("engine did not attach the request")
+        clients[index] = channel
+    return Ok(None)
+
+
+def submit_for_lease(mut channel: Channel, request: bytes, source: Path) -> Result[None, str]:
+    """Ask the real engine to select an executable and retain its lease."""
+    submit = Submit(
+        command="run",
+        view="view",
+        input_selection="debug",
+        requested_roots=source.0,
+        options="",
+        observation_policy="",
+    )
+    match channel.send(request, Message.Submit(submit)).map_err(detail)?:
+        SendOutcome.Sent(_) => return Ok(None)
+        SendOutcome.Blocked => return Err("the test request did not have send credit")
+
+
+def await_selected(mut channel: Channel, request: bytes) -> Result[None, str]:
+    """Require a successful completion for this request, leaving its execution lease on the open channel."""
+    while true:
+        frame = channel.receive().map_err(detail)?
+        channel.acknowledge(frame).map_err(detail)?
+        match frame.message:
+            Message.Complete(value) =>
+                assert frame.header.request == request
+                assert value.status == CompletionStatus.Success
+                assert value.binding_outcome == BindingOutcome.Selected
+                return Ok(None)
+            Message.Refused(value) => return Err(value.detail)
+            _ => pass
+
+
+pub def test_engine_greets_more_clients_than_its_launchers_soft_limit() -> Result[None, str]:
+    """
+    1. Derive a reduced launch limit from the harness's available descriptors.
+    2. Run a fresh program through the normal launcher with only its soft limit reduced.
+    3. Greet more clients than the launch limit while they are all connected, then stop the engine.
+    """
+    # 1. The harness must be able to hold both the proof sockets and its own descriptors.
+    limits = open_file_limits()?
+    available = int(limits.soft.unwrap_or(128u64))
+    launch_limit = min([64, available // 2])
+    if launch_limit < 32:
+        return Err(f"the test harness has too few descriptors for the launch-limit proof: {available}")
+
+    # 2. A unique program forces the caller through the engine rather than returning a replay.
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("raised-fd-bakery")
+    source = root.joinpath("main.incn")
+    marker = hexlify(session_id()?)
+    io_result(source.write_text(f"def main() -> None:\n    println(\"{marker}\")\n", "utf-8", "strict", None))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut command = Command.new("/bin/sh")
+    command.args(["-c", "ulimit -S -n \"$1\" && shift && exec \"$@\"", "engine-launcher", str(launch_limit)])
+    command.args([binary, "run", source.0]).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(str(from_utf8(outcome.stderr).map_err((error) => str(error))?))
+    assert from_utf8(outcome.stdout).map_err((error) => str(error))? == f"{marker}\n"
+
+    # 3. Each authenticated client stays connected until the last one has received Welcome.
+    served = greet_simultaneous_clients(store, binary, launch_limit + 1)
+    stopped = stop_example_engine(binary, store)
+    served?
+    return stopped
+
+
+def greet_simultaneous_clients(store: Path, binary: str, expected: int) -> Result[None, str]:
+    """Greet the requested number on the existing engine without retrying or replacing its generation."""
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    path = endpoint(store, identity).map_err(detail)?.socket
+    mut clients: list[Channel] = []
+    for _caller in range(expected):
+        channel = handshake(Channel(transport=dial(path)?), identity).map_err(detail)?
+        clients.append(channel)
+    assert len(clients) == expected
+    return Ok(None)
+
+
+pub def test_descriptor_exhaustion_pauses_accept_without_losing_callers() -> Result[None, str]:
+    """A 64-descriptor engine serves its open peer while 80 callers wait for Welcome or complete."""
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("fd-bakery")
+    io_result(store.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    trace = scratch.path().joinpath("trace")
+    io_result(trace.mkdir(true, true))?
+    mut engine = start_descriptor_limited_engine(binary, store, identity, trace)?
+    served = serve_under_descriptor_pressure(store, identity, trace)
+    if served.is_err():
+        _ = engine.kill()
+    exit = engine.wait().map_err((error) => str(error))?
+    served?
+    assert exit.success()
+    return Ok(None)
+
+
+def start_descriptor_limited_engine(binary: str, store: Path, identity: Identity, trace: Path) -> Result[Child, str]:
+    """Set both limits to 64 so this engine still exercises descriptor exhaustion after startup."""
+    arguments = [
+        "-c",
+        "ulimit -n 64 && exec \"$@\"",
+        "engine",
+        binary,
+        "--internal-engine",
+        store.0,
+        identity.store_id,
+        identity.profile,
+        identity.service_generation,
+        identity.compiler_generation,
+        "5",
+    ]
+    mut command = Command.new("/bin/sh")
+    command.args(arguments).env("INCAN_ENGINE_TRACE", trace.0)
+    return command.spawn().map_err((error) => str(error))
+
+
+pub def test_a_caller_redials_when_a_locked_engines_socket_refuses_dials() -> Result[None, str]:
+    """
+    1. Start a real engine and edit the project so callers need the engine.
+    2. Make the socket refuse dials while the engine holds its lifetime lock, then restore the listener.
+    3. Require every caller to complete and each waiting caller to record its elapsed wait once.
+    """
+    # 1. Warm the engine, then give callers an unbuilt entry.
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("redial-bakery")
+    caller_trace = scratch.path().joinpath("caller-trace")
+    io_result(caller_trace.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = client_project(scratch.path().joinpath("redial"))?
+    run_client_project(binary, source, store, None)?
+
+    # 2. Keep the same engine alive across the refused dials.
+    served = exercise_refused_dials(binary, source, store, caller_trace)
+    stopped = stop_example_engine(binary, store)
+    served?
+    stopped?
+
+    # 3. The callers completed. Check their wait traces.
+    return require_dial_wait(caller_trace)
+
+
+def exercise_refused_dials(binary: str, source: Path, store: Path, caller_trace: Path) -> Result[None, str]:
+    """Temporarily put a socket without a listener at the live engine's address."""
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    selected = endpoint(store, identity).map_err(detail)?
+    if io_result(Path(selected.lock).try_lock_exclusive())? is not None:
+        return Err("the engine did not hold its lifetime lock")
+    socket = Path(selected.socket)
+    parked = Path(f"{selected.socket}.live")
+    _ = io_result(socket.rename(parked))?
+    mut callers: list[Child] = []
+    waiting = start_refused_callers(callers, binary, source, store, caller_trace, selected)
+    restored = io_result(parked.replace(socket))
+    reaped = reap_redial_callers(callers, restored.is_err() or waiting.is_err())
+    restored?
+    waiting?
+    return reaped
+
+
+def leave_stale_socket(path: str) -> Result[None, str]:
+    """Bind and drop the listener, leaving only the socket file."""
+    _ = listen(path, true)?
+    return Ok(None)
+
+
+def reap_redial_callers(mut callers: list[Child], abort: bool) -> Result[None, str]:
+    """Reap every child, requiring the ordinary program output when the fixture succeeded."""
+    mut failures: list[str] = []
+    while len(callers) > 0:
+        mut caller = callers.pop()
+        if abort:
+            _ = caller.kill()
+        match caller.wait_with_output():
+            Ok(output) =>
+                if not output.status.success() or output.stdout != b"admitted\x0a" or output.stderr != b"":
+                    match from_utf8(output.stderr):
+                        Ok(stderr) => failures.append(f"caller status {output.status}: {stderr}")
+                        Err(error) => failures.append(f"caller status {output.status} with invalid stderr: {error}")
+            Err(error) => failures.append(str(error))
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def start_refused_callers(
+    mut callers: BorrowedMut[list[Child]],
+    binary: str,
+    source: Path,
+    store: Path,
+    trace: Path,
+    selected: ServiceEndpoint,
+) -> Result[None, str]:
+    """Verify the kernel refusal, then wait for a caller to enter the connection path."""
+    leave_stale_socket(selected.socket)?
+    match dial_socket(selected.socket):
+        Ok(_) => return Err("the socket accepted a dial with no listener")
+        Err(error) =>
+            if error.kind() != ErrorKind.ConnectionRefused:
+                return Err(f"expected a refused engine dial, got {error}")
+            println("engine socket refused a dial with no listener")
+    for _caller in range(12):
+        callers.append(start_redial_caller(binary, source, store, trace)?)
+    # A caller holds the startup lock through its dial and handshake.
+    started = Instant.now()
+    while started.elapsed() < Duration.from_secs(HANDSHAKE_SECONDS):
+        if io_result(Path(selected.startup_lock).try_lock_exclusive())? is None:
+            sleep(Duration.from_millis(100))
+            return Ok(None)
+        sleep(Duration.from_millis(10))
+    return Err("no caller entered the engine connection path")
+
+
+def start_redial_caller(binary: str, source: Path, store: Path, trace: Path) -> Result[Child, str]:
+    """Run one CLI caller against the temporarily unavailable listener and capture its output."""
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0)
+    command.stdout(Stdio.piped()).stderr(Stdio.piped())
+    return command.spawn().map_err((error) => str(error))
+
+
+def require_dial_wait(trace: Path) -> Result[None, str]:
+    """At least one caller waited for a dial, and each waiting caller recorded its elapsed time once."""
+    prefix = "engine dial waited: "
+    mut waits = 0
+    for path in io_result(trace.glob("*.jsonl"))?:
+        text = io_result(path.read_text("utf-8", "strict"))?
+        lines = text.split(prefix)
+        assert len(lines) <= 2, "one caller traced more than one wait"
+        if len(lines) == 2:
+            elapsed = int(lines[1].split(" ")[0])
+            assert elapsed > 0, "a caller made no measurable wait"
+            println(f"refused engine dial waited {elapsed} ms")
+            waits += 1
+    assert waits > 0, "no caller traced a wait after the kernel refused its dial"
+    return Ok(None)
+
+
+def serve_under_descriptor_pressure(store: Path, identity: Identity, trace: Path) -> Result[None, str]:
+    """Queue 80 Hellos before closing any connection, then require a reply on each original socket."""
+    mut existing = await_service(store, identity)?
+    path = endpoint(store, identity).map_err(detail)?.socket
+    mut callers: list[Channel] = []
+    for _caller in range(80):
+        mut channel = Channel(transport=dial(path)?)
+        channel.transport.wait_at_most(HANDSHAKE_SECONDS)
+        _ = channel.send(zero_id(), Message.Hello(identity.hello())).map_err(detail)?
+        callers.append(channel)
+    pause = "engine accept paused: no file descriptors available"
+    assert len(traced_within(trace, pause, 1, 2000)?) == 1, "the engine did not record descriptor exhaustion"
+    sleep(Duration.from_millis(150))
+    mut pauses = 0
+    for path in io_result(trace.glob("*.jsonl"))?:
+        pauses += len(io_result(path.read_text("utf-8", "strict"))?.split(pause)) - 1
+    assert pauses == 1, f"one continuous descriptor shortage produced {pauses} trace events"
+    assert not callers[79].transport.readable()?, "the last caller did not wait for a descriptor"
+    drain_reply(existing)?
+    for waiting in callers:
+        mut channel = waiting
+        welcome = channel.receive().map_err(detail)?
+        match welcome.message:
+            Message.Welcome(_) => pass
+            _ => return Err("a waiting caller did not receive Welcome")
+        channel.acknowledge(welcome).map_err(detail)?
+        acknowledgment = channel.receive().map_err(detail)?
+        match acknowledgment.message:
+            Message.Ack(_) => pass
+            _ => return Err("a waiting caller did not receive its Hello acknowledgment")
+        drain_reply(channel)?
+        channel.transport.close()?
+    return stop_low_limit_engine(existing)
+
+
+def stop_low_limit_engine(mut channel: Channel) -> Result[None, str]:
+    """Stop the engine through the original authenticated connection and require its reply."""
+    _ = channel.send(zero_id(), Message.Stop(Stop(reason="all waiting callers finished"))).map_err(detail)?
+    stopped = channel.receive().map_err(detail)?
+    match stopped.message:
+        Message.Event(value) =>
+            assert value.status == "Stopping"
+        _ => return Err("the low-limit engine did not answer Stop")
+    return Ok(None)
+
+
+def drain_reply(mut channel: Channel) -> Result[None, str]:
+    """Exercise an existing connection's control lane without asking the engine for more descriptors."""
+    _ = channel.send(zero_id(), Message.Drain(Drain(reason="descriptor pressure probe"))).map_err(detail)?
+    reply = channel.receive().map_err(detail)?
+    match reply.message:
+        Message.Event(value) =>
+            assert value.status == "Draining"
+        _ => return Err("an open caller did not receive its control reply")
+    return channel.acknowledge(reply).map_err(detail)
+
+
 def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
     """Accept one caller, stay busy past the handshake bound as a running build does, then greet it."""
     mut accepting = listener
@@ -622,7 +1010,8 @@ def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> 
     sleep(Duration.from_secs(HANDSHAKE_SECONDS))
     sleep(Duration.from_millis(500))
     state = ServiceState(identity=identity, store=store, last_active=0)
-    mut client = greet(Channel(transport=caller), state).map_err(detail)?
+    mut sessions = open_entropy()?
+    mut client = greet(Channel(transport=caller), state, sessions).map_err(detail)?
     # An engine keeps a greeted caller open; this one reads until the caller closes its end.
     while client.channel.receive().is_ok():
         pass
@@ -741,11 +1130,13 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
         Err(_) => return Err("the leaving engine thread panicked")
     match twice:
         Ok(_) => return Err("a request whose engines both went away completed")
-        Err(reason) => assert "lost its new engine too" in reason, reason
+        Err(reason) =>
+            assert "lost its new engine too" in reason, reason
     assert lost.resubmissions == 1, f"the client submitted the request again {lost.resubmissions} times"
     match once:
         Ok(_) => return Err("a refused request completed")
-        Err(reason) => assert reason == "the probe engine refuses this request", reason
+        Err(reason) =>
+            assert reason == "the probe engine refuses this request", reason
     assert refused.resubmissions == 0, "a refused request was submitted again"
     discard_file(Path(selected.socket))
     relistener = listen(selected.socket, true)?
@@ -757,7 +1148,8 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
     mut unwritten = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
     match unwritten.answered(submit, early):
         Ok(_) => return Err("a request refused before it was written completed")
-        Err(reason) => assert reason == "the probe engine refused before the request", reason
+        Err(reason) =>
+            assert reason == "the probe engine refused before the request", reason
     assert unwritten.resubmissions == 0, "a request refused before it was written was submitted again"
     recorded = [line for line in io_result(journal.read_text("utf-8", "strict"))?.split("\n") if line != ""]
     assert len(recorded) == RESUBMISSION_ENTRIES, f"the journal keeps {len(recorded)} entries"
@@ -777,7 +1169,8 @@ def leave_requests(listener: Listener, identity: Identity, store: Path, refusals
     for refusal in refusals:
         caller = accepting.accept()?
         state = ServiceState(identity=identity, store=store, last_active=0)
-        mut client = greet(Channel(transport=caller), state).map_err(detail)?
+        mut sessions = open_entropy()?
+        mut client = greet(Channel(transport=caller), state, sessions).map_err(detail)?
         # The caller acknowledges its Welcome before it sends the request.
         mut frame = client.channel.receive().map_err(detail)?
         while is_control(frame.message):
@@ -794,7 +1187,8 @@ def refuse_and_close(listener: Listener, identity: Identity, store: Path) -> Res
     mut accepting = listener
     caller = accepting.accept()?
     state = ServiceState(identity=identity, store=store, last_active=0)
-    mut client = greet(Channel(transport=caller), state).map_err(detail)?
+    mut sessions = open_entropy()?
+    mut client = greet(Channel(transport=caller), state, sessions).map_err(detail)?
     # The caller's acknowledgment of its Welcome ends its handshake; only its request is still to come.
     _ = client.channel.receive().map_err(detail)?
     reason = Refusal(kind=RefusalKind.Busy, detail="the probe engine refused before the request")
