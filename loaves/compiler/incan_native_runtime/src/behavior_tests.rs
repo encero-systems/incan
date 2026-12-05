@@ -43,9 +43,9 @@ use crate::{
     register_callable_name, remove_list, repeat_list, replace_text, run_async_entry, run_future_entry,
     run_result_future_entry, saturating_add_u8, saturating_mul_u8, saturating_pow_u8, saturating_sub_u8,
     serialize_bool, serialize_float, serialize_int, serialize_model, serialize_string, set_generator, set_list,
-    skip_generator, skip_while_int_generator, slice_list, slice_text, slice_text_bounds, sorted_float, sorted_list,
-    split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator, strip_text,
-    sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
+    skip_generator, skip_while_int_generator, slice_list, slice_list_view, slice_text, slice_text_bounds, sorted_float,
+    sorted_list, split_default_text, split_text, split_whitespace_text, starts_text, str_callable_step_generator,
+    strip_text, sum_bool, sum_int, sum_int_generator, swap_list, take_generator, take_while_int_generator,
     text_codec_encoding_valid, text_codec_errors_valid, text_items, truth_bool, truth_float, truth_int, truth_list,
     truth_text, unequal_decimal, unequal_dict, unequal_list, unequal_model, unequal_set, unequal_text, unexpected_some,
     unwrap_err, unwrap_none, upper_text, validate_encoder_label, validate_newtype_constraint, validate_range,
@@ -484,8 +484,8 @@ mod lists_and_collections {
         empty_set, equal_dict, equal_list, equal_set, extend_dict, extend_list, extend_list_set, extend_set, get_dict,
         get_list, index_list, insert_dict, insert_set, keys_dict, length_dict, length_list, length_set, nth_dict,
         nth_set, optional_dict, panic_message, poll_zip, pop_list, reborrow_list_mut, remove_list, repeat_list,
-        set_list, slice_list, sorted_float, sorted_list, swap_list, text, unequal_dict, unequal_list, unequal_set,
-        values_dict, zip_lists, zip_lists_generator,
+        set_list, slice_list, slice_list_view, sorted_float, sorted_list, swap_list, text, unequal_dict, unequal_list,
+        unequal_set, values_dict, zip_lists, zip_lists_generator,
     };
 
     /// List reads and writes accept negative indices as Python does, and sorting, slicing, search, concatenation and
@@ -501,6 +501,7 @@ mod lists_and_collections {
         assert_eq!(sorted_list(&values), vec![1, 2, 3]);
         assert_eq!(sorted_float(&vec![2.5, -1.0, 0.0]), vec![-1.0, 0.0, 2.5]);
         assert_eq!(slice_list(&values, true, 0, true, 2, false, 0), vec![3, 1]);
+        assert_eq!(slice_list_view(&values[1..], true, -1, false, 0, false, 0), vec![2]);
         assert_eq!(count_list(&values, 1), 1);
         assert_eq!(index_list(&values, 2), 2);
         assert!(contains_list(&values, 3) && !contains_list(&values, 9));

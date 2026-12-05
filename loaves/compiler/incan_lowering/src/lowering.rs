@@ -496,6 +496,10 @@ fn checked_entry(modules: &[BodyIrModule], entry: i64) -> Result<usize, String> 
 
 include!("runtime_continuation.rs");
 
+#[cfg(test)]
+#[path = "tests/retry_snapshots.rs"]
+mod retry_snapshots;
+
 /// Rebase ordinary-frame body positions after resolved dependency modules enter before authored modules.
 fn rebase_emitted_frames(context: &BodyIrModule, previous: &EmittedFrames) -> EmittedFrames {
     let mut emitted = no_emitted_frames();
@@ -738,6 +742,8 @@ struct RetrySnapshot {
     future_callees: Vec<(usize, Callee)>,
     externals: Vec<ExternalFunction>,
     instances: Vec<Instance>,
+    #[cfg(test)]
+    held: retry_snapshots::HeldSnapshot,
 }
 
 impl RetrySnapshot {
@@ -755,6 +761,8 @@ impl RetrySnapshot {
                 .collect(),
             externals: inventories.externals.clone(),
             instances: inventories.instances.clone(),
+            #[cfg(test)]
+            held: retry_snapshots::HeldSnapshot::take(),
         }
     }
 

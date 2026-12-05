@@ -547,6 +547,20 @@ fn slice_lending_items_reach_vector_pointers_through_forwarders() -> Result<(), 
     Ok(())
 }
 
+/// A function read as a value inside a loop registers its name behind its unit's registration cell, so only the first
+/// read pays for the owned strings and the name table; every later read costs the cell's lookup.
+#[test]
+fn a_function_read_as_a_value_registers_its_name_once() -> Result<(), Box<dyn std::error::Error>> {
+    let source = "def describe(text: str) -> str:\n    return text\n\ndef described(texts: list[str]) -> int:\n    mut total = 0\n    for text in texts:\n        show = describe\n        total += len(show(text))\n    return total\n";
+    let plans = planned(source)?;
+    let plan = function(&plans, "described")?;
+    assert_eq!(plan.matches("register_callable_name").count(), 1, "{plan}");
+    assert_eq!(plan.matches("read_static_bool_in_unit").count(), 1, "{plan}");
+    assert_eq!(plan.matches("write_static_bool_in_unit").count(), 1, "{plan}");
+    assert!(plan.contains("SwitchBool") && plan.contains("Int(-"), "{plan}");
+    Ok(())
+}
+
 /// A list construct without a slice route reads a lent slice through a copy taken at that construct: concatenation,
 /// `min` and `max`, `enumerate`, `zip`, `sum` and `sorted`. `bool` measures the slice in place, and a closure captures
 /// the slice it reads.
