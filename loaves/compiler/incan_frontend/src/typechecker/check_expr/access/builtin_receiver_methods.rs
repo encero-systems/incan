@@ -407,12 +407,19 @@ impl TypeChecker {
                     // The list stores its own element: a borrowed value is cloned into it (RFC 164).
                     self.record_value_destination_if_compatible(value.span, argument, &element);
                 }
-                let fresh = matches!(call.args.first(), Some(CallArg::Positional(value) | CallArg::Named(_, value)) if self.is_fresh_value(value));
+                // The list keeps the value, as an `Owned[T]` input does (RFC 164): a new value moves in, and so does a
+                // binding the body gives up, which the end of the body decides. Anything else is copied (#1821, #3894).
+                let value = match call.args.first() {
+                    Some(CallArg::Positional(value) | CallArg::Named(_, value)) => Some(value),
+                    _ => None,
+                };
+                let fresh = value.is_some_and(|value| self.is_fresh_value(value));
                 if !fresh && !self.is_copy_type(clone_ty) && !self.is_clone_type(clone_ty) {
-                    self.errors.push(errors::list_append_requires_clone(
-                        &self.diagnostic_type(clone_ty),
-                        call.span,
-                    ));
+                    let element = self.diagnostic_type(clone_ty);
+                    if !value.is_some_and(|value| self.retain_appended_binding(call.span, value, &element)) {
+                        self.errors
+                            .push(errors::list_append_requires_clone(&element, call.span));
+                    }
                 }
                 ResolvedType::Unit
             }

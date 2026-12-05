@@ -1,0 +1,35 @@
+# behavior: the standard iterator trait's consuming defaults, whose calls on `self` are typed by the trait's own declarations, poll a list iterator to the end (#3894)
+# expect-stdout:
+#   3
+#   6
+#   6
+#   true
+#   false
+#   2
+#   [1, 2, 3]
+
+
+def add(total: int, item: int) -> int:
+    return total + item
+
+
+def above_one(item: int) -> bool:
+    return item > 1
+
+
+def above_five(item: int) -> bool:
+    return item > 5
+
+
+def main() -> None:
+    values = [1, 2, 3]
+    println(values.iter().count())
+    println(values.iter().fold(0, add))
+    println(values.iter().reduce(0, add))
+    println(values.iter().any(above_one))
+    println(values.iter().all(above_one))
+    match values.iter().find(above_one):
+        Some(item) => println(item)
+        None => println("none")
+    collected: list[int] = values.iter().collect()
+    println(collected)

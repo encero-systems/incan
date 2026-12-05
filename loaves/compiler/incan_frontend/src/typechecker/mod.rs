@@ -619,6 +619,8 @@ pub struct TypeChecker {
     loop_item_bodies: HashSet<CanonicalSymbolId>,
     /// Candidate loop-item transfers retained until the active callable's ownership graph is built.
     loop_item_candidates: std::collections::BTreeMap<Span, ownership_contracts::loop_items::Candidate>,
+    /// Appends of a local binding whose type cannot be copied, retained until the end of their body (#3894).
+    appended_bindings: std::collections::BTreeMap<Span, ownership_contracts::appended_values::AppendedBinding>,
     /// Active loop-item roots, used only to retain the lexical parent relation of nested candidate loops.
     active_loop_items: std::collections::BTreeMap<CanonicalSymbolId, Span>,
     /// Local declarations whose explicit ownership bodies were refused before callers were checked. The marker
@@ -1213,6 +1215,8 @@ pub fn check(program: &Program) -> Result<(), Vec<CompileError>> {
     TypeChecker::new().check_program(program)
 }
 
+#[cfg(test)]
+mod appended_value_tests;
 #[cfg(test)]
 mod diagnostic_test_support;
 #[cfg(test)]

@@ -322,18 +322,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     }
 
     /// The checked result type of the method call at `span`.
-    ///
-    /// In the standard library's own trait defaults, a call on an open `Self` receiver keeps its checked type open for
-    /// legacy; its slot's declared result, which the checker retains for Body IR only, is the call's type instead.
     pub(in crate::body_ir) fn method_call_result_type(&self, span: ast::Span) -> IncanType {
-        let checked = self.resolve_ty(span);
-        if !matches!(checked, IncanType::Unknown) {
-            return checked;
-        }
-        self.type_info
-            .traits
-            .self_method_result_types
-            .get(&span)
-            .map_or(checked, |declared| self.checked_type(declared))
+        self.resolve_ty(span)
     }
 }
