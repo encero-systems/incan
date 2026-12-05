@@ -127,6 +127,7 @@ pub(super) fn attach_nominal_field_defaults(
             decl_id: declaration.direct_declaration_id.clone(),
             direct_call_id: declaration.direct_declaration_id.clone(),
             canonical: Some(declaration.canonical.clone()),
+            implements: Vec::new(),
             name: declaration.name.clone(),
             span,
             return_type: IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit),

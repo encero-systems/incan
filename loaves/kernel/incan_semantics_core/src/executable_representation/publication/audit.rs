@@ -137,15 +137,20 @@ impl<'a> PublicationAudit<'a> {
         }
     }
 
-    /// Rebase only producer-local origins; a foreign reexport retains its declaring package identity. Native items
-    /// require adapter validation against the selected Rust closure, never an Incan executable fragment.
-    pub(super) fn identity(&mut self, identity: &mut CanonicalSymbolId, required: bool) -> Result<(), CoverageReason> {
+    /// Spell a producer-local identity by the publishing package, as consumers see it, without admitting it.
+    pub(super) fn rebase(&self, identity: &mut CanonicalSymbolId) {
         if let SymbolOrigin::Module(module_path) = &identity.origin {
             identity.origin = SymbolOrigin::Package {
                 library: self.library.to_owned(),
                 module_path: module_path.clone(),
             };
         }
+    }
+
+    /// Rebase only producer-local origins; a foreign reexport retains its declaring package identity. Native items
+    /// require adapter validation against the selected Rust closure, never an Incan executable fragment.
+    pub(super) fn identity(&mut self, identity: &mut CanonicalSymbolId, required: bool) -> Result<(), CoverageReason> {
+        self.rebase(identity);
         if identity.scope_discriminant.is_some() {
             return Err(CoverageReason::UnresolvedReference);
         }

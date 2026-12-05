@@ -59,7 +59,9 @@ impl TypeChecker {
     }
 
     /// Freeze source identities using settled collected signatures, before defaults, bodies or decorator rebinding.
+    /// The trait instantiations each method implements are recorded first, from the same collected declarations.
     pub(super) fn record_source_declaration_identities(&mut self, program: &Program) {
+        self.record_implemented_traits(program);
         let nominals = self.checked_nominal_type_identities();
         let mut identities = BTreeMap::new();
         for declaration in &program.declarations {

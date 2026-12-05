@@ -397,14 +397,26 @@ fn retain_instance(
     names: &mut FunctionNames,
     function: Function,
 ) -> Result<(), String> {
-    if !named_functions(names, functions, &function.name).is_empty() {
-        return Err(format!(
-            "unsupported Body IR type parameter instance symbol collision {}",
-            function.name
-        ));
+    if let Some(&existing) = named_functions(names, functions, &function.name).first() {
+        return Err(frame_name_collision(&functions[existing], &function));
     }
     functions.push(function.into());
     Ok(())
+}
+
+/// A frame's name says which declaration it is, so two frames under one name are a fault in the naming, reported with
+/// the place of each declaration.
+pub fn frame_name_collision(first: &Function, second: &Function) -> String {
+    format!(
+        "internal error: frame name {} is given to the declaration at {}:{}:{} and to the one at {}:{}:{}",
+        second.name,
+        first.span.file,
+        first.span.line,
+        first.span.column,
+        second.span.file,
+        second.span.line,
+        second.span.column
+    )
 }
 
 /// Whether the unit lowers the runtime itself, which governs its own instances.

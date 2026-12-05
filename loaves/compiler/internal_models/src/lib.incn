@@ -41,6 +41,7 @@ pub from rust::internal_models_native import (
     TraitTypeArgument,
     TraitDefaultInstantiation,
     TraitFieldWitness,
+    ImplementedTrait,
     CompilerTraitAdoption,
     CompilerBody,
     CompilerNominalDeclaration,
