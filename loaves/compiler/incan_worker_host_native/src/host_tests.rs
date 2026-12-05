@@ -10,10 +10,12 @@ use std::time::{Duration, Instant};
 use incan_worker_host_bindings::{Connection, bound_reads, dial, listen, receive_frame, send_frame, write_raw};
 
 use crate::host::{
-    HostSettings, WorkerActivation, WorkerHost, complete, complete_record, hands_rustc_off, host_for, next_activation,
-    next_request,
+    HostSettings, WorkerActivation, WorkerHost, complete, complete_record, hands_rustc_off, host_for, lowered_bound,
+    next_activation, next_request,
 };
-use crate::lifecycle::{ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, Retirement, lifecycle};
+use crate::lifecycle::{
+    ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, RELEASE_IDLE_MILLIS, Retirement, lifecycle,
+};
 use crate::protocol::{
     CompileRequest, MISMATCH, PANIC_STATUS, SCHEMA, WorkerCommand, compile_frame, handoff, parse_document,
     read_completion, retired,
@@ -145,6 +147,9 @@ fn served_record(host: &mut WorkerHost) -> Result<RecordMessage, String> {
     match next_activation(host) {
         Some(WorkerActivation::Record(request)) => Ok(request),
         Some(WorkerActivation::Compile(_)) => Err("the host substituted a compile request".to_owned()),
+        Some(WorkerActivation::Idle) => {
+            Err("the host handed out an idle turn instead of the record request".to_owned())
+        }
         None => Err("the host retired instead of serving a record request".to_owned()),
     }
 }
@@ -344,13 +349,15 @@ fn editor_check_keeps_the_worker_through_ordinary_idleness() -> Outcome {
 }
 
 /// Saved-build unit compiles, which write graph bodies and plan record products, keep the worker past its ordinary idle
-/// period, until the retained-work idle period after the last one has also passed.
+/// period, until the retained-work idle period after the last one has also passed. When its release window passes, the
+/// worker gets one idle turn to drop what it keeps, and keeps waiting.
 #[test]
 fn saved_build_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     let socket = socket_path("saved-build-idle");
     let mut configuration = settings(&socket, 40, FOOTPRINT_MARGIN, None);
     configuration.bounds = Bounds {
         retained_idle_millis: 300,
+        release_idle_millis: 100,
         ..Bounds::new(40, FOOTPRINT_MARGIN, FOOTPRINT_CEILING)
     };
     let mut host = host_for(&configuration)?;
@@ -368,9 +375,28 @@ fn saved_build_keeps_the_worker_through_ordinary_idleness() -> Outcome {
     let started = Instant::now();
     complete(&mut host, &ActivationOutcome::Exited(0), 1000, -1);
     assert!(!retired(&reply(&mut renewed)?));
+    assert!(matches!(next_activation(&mut host), Some(WorkerActivation::Idle)));
+    assert!(
+        started.elapsed().as_millis() < 300,
+        "the idle turn waited for the retained-work idle period"
+    );
     assert!(ended(&mut host));
     assert!(started.elapsed().as_millis() >= 300);
     Ok(())
+}
+
+/// The lower-only bounds read their setting one way: a smaller decimal number shortens the bound, and an empty,
+/// non-numeric or larger value leaves it, so the two-minute release window is never lengthened. Zero is such a smaller
+/// number: a worker whose release window is zero drops what it keeps as soon as it is idle after each request.
+#[test]
+fn a_lower_only_bound_shortens_and_never_lengthens() {
+    assert_eq!(lowered_bound("3000", RELEASE_IDLE_MILLIS), 3000);
+    assert_eq!(lowered_bound("0", RELEASE_IDLE_MILLIS), 0);
+    assert_eq!(lowered_bound("", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
+    assert_eq!(lowered_bound("two minutes", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
+    assert_eq!(lowered_bound("-1", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
+    assert_eq!(lowered_bound("999999999", RELEASE_IDLE_MILLIS), RELEASE_IDLE_MILLIS);
+    assert_eq!(lowered_bound("1", FOOTPRINT_CEILING), 1);
 }
 
 /// Growth is measured from the first successful retained editor check, so loading the project is not counted against

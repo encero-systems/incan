@@ -8,7 +8,8 @@
 //! and neither does a rustc handoff whose footprint after the released heap is within those bounds.
 //!
 //! An editor check or a successful build that publishes compiler records keeps its worker for 15 minutes of idleness,
-//! as does such a build that handed rustc to its caller after lowering; the first successful retained-project
+//! as does such a build that handed rustc to its caller after lowering; once two minutes of that idleness have passed,
+//! the worker drops what it keeps for the next request and keeps its process. The first successful retained-project
 //! activation establishes its memory baseline. A light activation (formatting, a
 //! source listing, an import collection) is held only to the ceiling. What a worker retains is its live heap when the
 //! entry can read it, else its physical footprint, judged against the least it kept after a compile.
@@ -19,6 +20,9 @@ use crate::protocol::{Fault, Reply};
 
 pub const IDLE_SECONDS: i64 = 10;
 pub const RETAINED_IDLE_MILLIS: i64 = 900_000;
+/// How long a worker kept for retained work waits idle before it drops what it keeps for the next request. Longer than
+/// a pause between two saves, so a save after such a pause still reuses what the last one left.
+pub const RELEASE_IDLE_MILLIS: i64 = 120_000;
 pub const FOOTPRINT_MARGIN: i64 = 16_777_216;
 pub const FOOTPRINT_STRIKES: i64 = 2;
 /// A compile of the lowering library through a worker passes 6.5 GB; a dev-loop harness of every subject peaks at
@@ -68,16 +72,19 @@ pub struct Bounds {
     pub margin: i64,
     pub ceiling: i64,
     pub retained_idle_millis: i64,
+    /// The idle time after which a worker kept for retained work drops what it keeps.
+    pub release_idle_millis: i64,
 }
 
 impl Bounds {
-    /// Bounds with the standard retained-work idle period.
+    /// Bounds with the standard retained-work idle period and release window.
     pub fn new(idle_millis: i64, margin: i64, ceiling: i64) -> Self {
         Self {
             idle_millis,
             margin,
             ceiling,
             retained_idle_millis: RETAINED_IDLE_MILLIS,
+            release_idle_millis: RELEASE_IDLE_MILLIS,
         }
     }
 }
@@ -135,6 +142,29 @@ impl Lifecycle {
     /// Whether the ordinary request idle period has elapsed.
     pub fn past_ordinary_idle(&self) -> bool {
         elapsed_millis(self.last_activity) >= self.bounds.idle_millis
+    }
+
+    /// Whether the release window has passed since the last request.
+    pub fn past_release_idle(&self) -> bool {
+        elapsed_millis(self.last_activity) >= self.bounds.release_idle_millis
+    }
+
+    /// Milliseconds until the release window ends; 0 once it has.
+    pub fn until_release(&self) -> i64 {
+        (self.bounds.release_idle_millis - elapsed_millis(self.last_activity)).max(0)
+    }
+
+    /// Milliseconds until the next idle boundary still ahead: the end of the ordinary idle period, then of the
+    /// retained-work one; 0 once both have passed.
+    pub fn until_idle(&self) -> i64 {
+        let ordinary = self.bounds.idle_millis - elapsed_millis(self.last_activity);
+        if ordinary > 0 {
+            return ordinary;
+        }
+        match self.last_retained_activity {
+            Some(last) => (self.bounds.retained_idle_millis - elapsed_millis(last)).max(0),
+            None => 0,
+        }
     }
 
     /// Retire once both the ordinary idle period and any retained-work idle period have elapsed.

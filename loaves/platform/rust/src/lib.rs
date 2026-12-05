@@ -4,7 +4,8 @@
 //! RFC 005 refuses unsafe Rust calls from Incan. This facet contains only the OS calls needed to expose host-aligned
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
-//! group, beside the safe registry that reaps the children a long-lived process starts and does not wait on;
+//! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
+//! and the wait for one of a set of sockets to become readable;
 //! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
 //! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
 //! same host boot.
@@ -595,51 +596,54 @@ pub fn barrier_sync(path: &str) -> io::Result<()> {
     std::fs::File::open(path)?.sync_all()
 }
 
-/// Children this process started and does not wait on, each kept until [`reap_retained_children`] finds it exited, so
-/// a long-lived process, as the records engine with its retired compiler workers, holds no zombie.
-static RETAINED_CHILDREN: std::sync::Mutex<Vec<std::process::Child>> = std::sync::Mutex::new(Vec::new());
-
-/// Keep a started child this process will not wait on, to be reaped once it exits.
-pub fn retain_child(child: std::process::Child) -> io::Result<()> {
-    RETAINED_CHILDREN
-        .lock()
-        .map_err(|_| io::Error::other("the retained children are poisoned"))?
-        .push(child);
-    Ok(())
-}
-
-/// Reap every retained child that has exited and return how many; a running child stays retained.
-pub fn reap_retained_children() -> io::Result<usize> {
-    let mut children = RETAINED_CHILDREN
-        .lock()
-        .map_err(|_| io::Error::other("the retained children are poisoned"))?;
-    let before = children.len();
-    let mut failure = None;
-    children.retain_mut(|child| match child.try_wait() {
-        Ok(Some(_)) => false,
-        Ok(None) => true,
-        Err(error) => {
-            failure.get_or_insert(error);
-            true
-        }
-    });
-    match failure {
-        Some(error) => Err(error),
-        None => Ok(before - children.len()),
+/// Wait until one of `descriptors` can be read without blocking, has hung up or failed, or `timeout_ms` passes; a
+/// negative timeout waits without bound. Whether one did: a wait a signal interrupts reports none, so the caller reads
+/// its deadlines again. A negative descriptor is ignored, as a closed connection's is. Nothing is read or consumed.
+pub fn wait_readable(descriptors: &[i64], timeout_ms: i64) -> io::Result<bool> {
+    let mut polled = Vec::with_capacity(descriptors.len());
+    for &descriptor in descriptors {
+        let fd = libc::c_int::try_from(descriptor).unwrap_or(-1);
+        polled.push(libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        });
     }
+    let timeout = libc::c_int::try_from(timeout_ms.max(-1)).unwrap_or(libc::c_int::MAX);
+    let count =
+        libc::nfds_t::try_from(polled.len()).map_err(|_| io::Error::other("too many descriptors to wait on"))?;
+    // SAFETY: `polled` holds `count` initialized records that live for the call; poll writes only their `revents`.
+    let ready = unsafe { libc::poll(polled.as_mut_ptr(), count, timeout) };
+    if ready < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(error);
+    }
+    Ok(ready > 0)
 }
 
-/// How many started children this process still retains.
-pub fn retained_children() -> io::Result<usize> {
-    Ok(RETAINED_CHILDREN
-        .lock()
-        .map_err(|_| io::Error::other("the retained children are poisoned"))?
-        .len())
+/// The stack of a thread that only waits for one child to exit.
+const REAPER_STACK_BYTES: usize = 64 * 1024;
+
+/// Keep a started child this process will not wait on: a thread blocked in its wait reaps it as it exits, so a
+/// long-lived process, as an engine settlement with its retired compiler workers, holds no zombie whatever it is doing,
+/// and nothing polls for it.
+pub fn retain_child(mut child: std::process::Child) -> io::Result<()> {
+    std::thread::Builder::new()
+        .name("incan-child-reaper".to_owned())
+        .stack_size(REAPER_STACK_BYTES)
+        .spawn(move || {
+            // The exit status is nobody's to read: the child was started to outlive its request.
+            let _ = child.wait();
+        })
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{kill_process_group, linux_process_row, reap_retained_children, retain_child, retained_children};
+    use super::{kill_process_group, linux_process_row, retain_child, wait_readable};
     use std::os::unix::process::{CommandExt, ExitStatusExt};
 
     /// A Linux status record of this user's live process becomes one row in bytes; another user's process and an
@@ -726,20 +730,49 @@ mod tests {
         Ok(())
     }
 
-    /// A child this process retains instead of waiting on is reaped once it exits, so no zombie outlives it.
+    /// A wait reports a socket once a byte or its peer's hang-up is waiting, returns at its timeout while none is, and
+    /// ignores a closed descriptor.
+    #[test]
+    fn a_wait_reports_a_readable_socket_and_otherwise_times_out() -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair()?;
+        let descriptors = [-1, i64::from(reader.as_raw_fd())];
+        let started = std::time::Instant::now();
+        assert!(!wait_readable(&descriptors, 50)?, "an empty socket read as readable");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(40),
+            "the wait ended before its timeout"
+        );
+        writer.write_all(b"x")?;
+        assert!(wait_readable(&descriptors, -1)?, "a waiting byte was not reported");
+        let (closing, open) = std::os::unix::net::UnixStream::pair()?;
+        drop(closing);
+        assert!(
+            wait_readable(&[i64::from(open.as_raw_fd())], 1000)?,
+            "a hung-up peer was not reported"
+        );
+        Ok(())
+    }
+
+    /// A child this process retains instead of waiting on is reaped as it exits, with no call that polls for it, so no
+    /// zombie outlives it.
     #[test]
     fn a_retained_child_is_reaped_once_it_exits() -> Result<(), Box<dyn std::error::Error>> {
-        let before = retained_children()?;
-        retain_child(std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?)?;
-        retain_child(std::process::Command::new("/bin/sleep").arg("0.2").spawn()?)?;
+        let child = std::process::Command::new("/bin/sh").args(["-c", "exit 0"]).spawn()?;
+        let pid = libc::pid_t::try_from(child.id())?;
+        retain_child(child)?;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        let mut reaped = 0;
-        while reaped < 2 && std::time::Instant::now() < deadline {
-            reaped += reap_retained_children()?;
+        // SAFETY: signal 0 only asks whether the process exists; an unreaped zombie still does.
+        while unsafe { libc::kill(pid, 0) } == 0 && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        assert_eq!(reaped, 2, "an exited retained child was not reaped");
-        assert_eq!(retained_children()?, before);
+        // SAFETY: as above.
+        assert_ne!(
+            unsafe { libc::kill(pid, 0) },
+            0,
+            "an exited retained child was not reaped"
+        );
         Ok(())
     }
 }
