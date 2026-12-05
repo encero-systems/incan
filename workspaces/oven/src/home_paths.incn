@@ -7,12 +7,44 @@ The bakery is resolved here and only here: `INCAN_BAKERY`, then `[storage] root`
 
 from std.environ import get_or
 from std.fs import Path
+from pub::incan_platform.toolchain_location import (
+    TOOLCHAINS, active_generation, executable_generation, selected_generation,
+)
+from rust::std::env import current_exe
 from storage_policy import StoragePolicy, policy_file, read_policy
 from target_selection import cross_target, target_support
 
 pub const TOOLCHAIN: str = "0.6.0-dev.14"
 # The environment override of `[storage] root`, and the source a location it selects reports.
 pub const BAKERY_OVERRIDE: str = "INCAN_BAKERY"
+
+
+model Qualification:
+    """The staged placement visible only to the installer while it admits its prepared inputs."""
+
+    generation: str = ""
+
+    def select(mut self, generation: str) -> None:
+        """Set the staged directory, or clear the private placement after qualification."""
+        self.generation = generation
+
+
+static QUALIFICATION: Qualification = Qualification()
+
+
+model Placement:
+    """The one physical installation selected by a process for its home."""
+
+    carrier: str = ""
+    directory: str = ""
+
+    def remember(mut self, carrier: Path, directory: Path) -> None:
+        """Retain the selected path without revisiting the selector on ordinary input reads."""
+        self.carrier = carrier.0
+        self.directory = directory.0
+
+
+static PLACEMENT: Placement = Placement()
 
 
 pub model BakeryLocation:
@@ -97,10 +129,47 @@ pub def toolchain_directory() -> Result[Path, str]:
 
 pub def release_directory() -> Result[Path, str]:
     """
-    The installed directory of this Oven version's release, which holds the host's own support, in its one spelling:
-    when the home's `toolchains` is a link, the directory it leads to, which is where the installation is admitted.
+    Locate the host's toolchain through the same entry point that selects its Oven. An Oven launched directly inside
+    a generation uses that generation, including when the installer qualifies it before publishing the entry point.
     """
-    return resolved_location(home()?.joinpath("toolchains").joinpath(TOOLCHAIN))
+    carrier = home()?
+    if QUALIFICATION.generation != "":
+        return Ok(Path(QUALIFICATION.generation))
+    if PLACEMENT.carrier == carrier.0:
+        return Ok(Path(PLACEMENT.directory))
+    directory = process_release_directory(carrier)?
+    PLACEMENT.remember(carrier, directory)
+    return Ok(directory)
+
+
+def process_release_directory(carrier: Path) -> Result[Path, str]:
+    """Keep a directly executed generation pinned, or follow this home's selector once."""
+    if let Ok(running) = current_exe():
+        if let Some(generation) = executable_generation(carrier.0, str(running.to_string_lossy())):
+            return Ok(carrier.joinpath(generation))
+    return release_directory_at(carrier)
+
+
+pub def release_directory_at(carrier: Path) -> Result[Path, str]:
+    """Read the selected physical generation in another home, without using this process's qualification scope."""
+    # A linked toolchains directory shares the originating home's installed artifacts and selection.
+    toolchains = carrier.joinpath(TOOLCHAINS)
+    if toolchains.is_symlink():
+        physical = toolchains.resolve().map_err((error) => f"cannot {error.message()}")?
+        if physical.name() == TOOLCHAINS:
+            if let Some(generation) = active_generation(physical.parent().0)?:
+                return Ok(physical.parent().joinpath(generation))
+    return resolved_location(carrier.joinpath(selected_generation(carrier.0, TOOLCHAIN)?))
+
+
+pub def qualify_generation[Context](
+    generation: Path, context: Context, qualify: (Path, Context) -> Result[None, str],
+) -> Result[None, str]:
+    """Give the installer's own validation the prepared generation without changing the home's entry point."""
+    QUALIFICATION.select(generation.0)
+    result = qualify(generation, context)
+    QUALIFICATION.select("")
+    return result
 
 
 pub def native_support_directory() -> Result[Path, str]:
@@ -117,7 +186,7 @@ pub def installed(directory: Path) -> bool:
     match home():
         Err(_) => return false
         Ok(found) =>
-            toolchains = found.joinpath("toolchains")
+            toolchains = found.joinpath(TOOLCHAINS)
             mut spelled = [toolchains.0]
             if let Ok(resolved) = toolchains.resolve():
                 spelled.append(resolved.0)

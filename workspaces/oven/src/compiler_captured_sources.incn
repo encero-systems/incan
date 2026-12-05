@@ -89,6 +89,26 @@ model CapturedDependencyRoots:
     derived: bool = false
 
 
+model EngineProgram:
+    """
+    The running engine's own program, observed once per process. It is part of an immutable installation generation,
+    which a home replaces with one rename and never changes in place, so it cannot change under the process: a
+    request after the first touches nothing of the frozen installation for it. A home that selects another generation
+    is served by that generation's engine, whose endpoint identity names the new program (`engine_client`).
+    """
+
+    observed: str = ""
+
+    def stamp(mut self) -> Result[str, str]:
+        """The program's stamp, from the first request's observation."""
+        if self.observed == "":
+            self.observed = observe(Path(executable()?))?.stamp
+        return Ok(self.observed)
+
+
+static ENGINE_PROGRAM: EngineProgram = EngineProgram()
+
+
 pub def publish_captured_source_inputs(
     selected: Snapshot,
     unit: UnitDescription,
@@ -122,7 +142,7 @@ pub def prepare_captured_source_inputs(
         prepared=transaction,
         unit=unit,
         origin=source_origin(unit),
-        engine=observe(Path(executable()?))?.stamp,
+        engine=ENGINE_PROGRAM.stamp()?,
         retain_projections=retain_projections,
         validated=validated,
     )

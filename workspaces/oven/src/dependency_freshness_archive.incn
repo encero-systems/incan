@@ -24,7 +24,10 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
     # 1. A nested C sysroot stays ordinary content; no root-link or staging escape spelling is admitted.
     for member in ["c/sysroot", "./c/sysroot", "c/sysroot/usr/include/stdio.h"]:
         admit_archive_member(member)?
-    for member in ["sysroot", "./sysroot", "sysroot/lib/rustlib", "../outside", "c/../../outside", "/outside"]:
+    for member in [
+        "sysroot", "./sysroot", "sysroot/lib/rustlib", "../outside", "c/../../outside", "/outside",
+        "bin/incan", "./bin/./incan", ".admitted/release-signer.json",
+    ]:
         match admit_archive_member(member):
             Ok(_) =>
                 assert false, f"unsafe archive member was admitted: {member}"
@@ -64,7 +67,8 @@ pub def verify_archive_members(scratch: Path) -> Result[None, str]:
             assert "archive toolchain archive-member-probe does not match" in message, message
         assert read(prior)? == "unchanged"
         for entry in io_result(home.joinpath("toolchains").iterdir())?:
-            assert not entry.name().startswith(".install-"), entry.0
+            assert not entry.name().startswith(".install"), entry.0
+            assert not entry.name().startswith(".generation-"), entry.0
     # 4. Each run would otherwise leave about 1 GB of sealed runtime in the temporary directory.
     remove_retained_tree(home.0)?
     assert not home.exists()

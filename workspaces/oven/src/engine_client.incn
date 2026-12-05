@@ -50,6 +50,13 @@ const ANSWER_AFTER_WRITE_SECONDS: u64 = 5
 static console_capture: dict[str, str] = {}
 
 
+model CompilerSelection:
+    """Portable compiler identity and the admitted placement it runs from."""
+
+    compiler: str
+    placement: str
+
+
 pub model CheckAnswer:
     """
     One engine check: whether it passed, the compiler's report, its error text, the engine's work counters and the
@@ -227,7 +234,9 @@ def execute_in(
         if let Some(found) = bound:
             fork_project_view(store, found, view)?
     elif not proofs and command != "check" and output == "" and unit_options == "":
-        if let Some(code) = execute_local(store, admission, view, compiler, command, absolute, profile, arguments, argv0)?:
+        if let Some(code) = execute_local(
+            store, admission, view, compiler.compiler, command, absolute, profile, arguments, argv0,
+        )?:
             return Ok(code)
     identity = identity_for(store, compiler)?
     first = connect(store, identity).map_err(detail)?
@@ -378,7 +387,7 @@ pub def service_identity(store: Path) -> Result[Identity, str]:
     return identity_for(store, installed_compiler()?)
 
 
-def installed_compiler() -> Result[str, str]:
+def installed_compiler() -> Result[CompilerSelection, str]:
     """
     Read this home's installation admission once, before deciding whether a service is needed: in the home's own view
     of its bakery, or, for an `INCAN_BAKERY` invocation, which binds no view, in the home's installation catalog.
@@ -394,16 +403,19 @@ def installed_compiler() -> Result[str, str]:
     return Ok(compiler)
 
 
-def identity_for(store: Path, compiler: str) -> Result[Identity, str]:
-    """Prepare service negotiation only for a request that cannot be answered by a local record read."""
+def identity_for(store: Path, compiler: CompilerSelection) -> Result[Identity, str]:
+    """
+    Bind the endpoint to the admitted placement so a staged or relocated installation cannot use another one's
+    live engine. Its portable producer identity still admits the same cached records.
+    """
     binary = executable()?
     generation = service_generation(binary)?
     return Ok(
         Identity(
             store_id=physical_store_identity(store)?,
-            profile="incan.engine.unit-records/1",
+            profile=f"incan.engine.unit-records/1/{compiler.placement}",
             service_generation=generation,
-            compiler_generation=compiler,
+            compiler_generation=compiler.compiler,
             uid=owner_uid(store).map_err(detail)?,
         ),
     )
@@ -416,7 +428,7 @@ def physical_store_identity(store: Path) -> Result[str, str]:
         None => return Err("engine store root disappeared during admission")
 
 
-def installation_compiler(store: Path, view: str) -> Result[str, str]:
+def installation_compiler(store: Path, view: str) -> Result[CompilerSelection, str]:
     """Admit a toolchain once per installation in `view` of `store`, independent of project or alternate stores."""
     directory = toolchain_directory()?
     admission, catalog = selected_installation(directory)?
@@ -429,11 +441,12 @@ def installation_compiler(store: Path, view: str) -> Result[str, str]:
     else:
         known = admitted_installation(store, view, key, admission)?
     if let Some(compiler) = known:
-        return Ok(compiler)
+        return Ok(CompilerSelection(compiler=compiler, placement=admission))
     _held = store_result(claim(store, f"incan.engine.installation\t{view}"))?
     if let Some(compiler) = admitted_installation(store, view, key, admission)?:
-        return Ok(compiler)
-    return record_installation(store, view, key, admission, compiler_fingerprint(load_toolchain()?)?)
+        return Ok(CompilerSelection(compiler=compiler, placement=admission))
+    compiler = record_installation(store, view, key, admission, compiler_fingerprint(load_toolchain()?)?)?
+    return Ok(CompilerSelection(compiler=compiler, placement=admission))
 
 
 pub def admitted_installation(store: Path, view: str, key: str, admission: str) -> Result[Option[str], str]:

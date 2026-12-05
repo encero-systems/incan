@@ -17,6 +17,7 @@ from rust::std::process import Command
 from cli_help import render
 from files import read
 from home_paths import TOOLCHAIN, home
+from toolchain import installed_versions
 from semver_req import Version, VersionReq, parse_requirement, parse_version, requirement_matches
 from unit import project_root_of
 from intake import read_project
@@ -433,19 +434,10 @@ pub def require_toolchain(requirements: list[Layer]) -> Result[None, str]:
 
 def installed() -> list[str]:
     """The toolchain versions installed in the home, the active one when the home cannot be listed."""
-    mut names: list[str] = []
-    match home():
-        Err(_) => pass
-        Ok(directory) =>
-            match directory.joinpath("toolchains").iterdir():
-                Err(_) => pass
-                Ok(entries) =>
-                    for entry in entries:
-                        if entry.is_dir() and not entry.name().startswith("."):
-                            names.append(entry.name())
+    names = home().and_then(installed_versions).unwrap_or([])
     if len(names) == 0:
-        names.append(TOOLCHAIN)
-    return sorted(names)
+        return [TOOLCHAIN]
+    return names
 
 
 pub def project_admission(root: Path) -> Result[None, str]:

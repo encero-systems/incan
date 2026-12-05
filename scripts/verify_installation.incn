@@ -34,7 +34,7 @@ from release_support import (
     ReleaseSpan,
     ReleaseTrace,
     ReservedStep,
-    TOOLCHAIN_DIRECTORY,
+    installed_toolchain,
     Step,
     append_timing,
     baseline_summary,
@@ -440,7 +440,7 @@ def installed_contract_report(installation: Installation) -> Result[BaselineRepo
 pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, str]:
     """Refuse stale generations and nonlocal paths in portable installed content after local observations may exist."""
     installation = io_result(home.resolve())?
-    toolchain = installation.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(installation)?
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
     if len(io_result(toolchain.rglob("*.previous.*"))?) > 0:
@@ -474,7 +474,7 @@ pub def audit_relocation(home: Path, builder_paths: list[str]) -> Result[None, s
 
 pub def require_pristine_relocation_inputs(home: Path) -> Result[None, str]:
     """Require the archive to contain no path-keyed observation cache before installed commands regenerate them."""
-    toolchain = io_result(home.resolve())?.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(io_result(home.resolve())?)?
     if not toolchain.is_dir():
         return Err(f"missing installed toolchain: {toolchain.0}")
     for name in ["native", "loaves"]:
@@ -532,7 +532,7 @@ def prepare(output: Path, jobs: int, timeout_seconds: int) -> Result[Installatio
 
 pub def require_shipped_standard_sources(home: Path) -> Result[None, str]:
     """Refuse an installation that ships no standard sources, so no gate can read the checkout's instead."""
-    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(home)?
     if not toolchain.joinpath("stdlib/primitives/loaf.toml").is_file():
         return Err("the installed toolchain ships no standard sources: stdlib/primitives/loaf.toml is missing")
     return Ok(None)
@@ -666,7 +666,7 @@ def run_driver_integration(installation: Installation) -> Result[None, str]:
     oven = installation.home.joinpath("bin/oven")
     if not oven.is_file():
         return Err("the installed Oven project command is required for direct-driver integration")
-    toolchain = installation.home.joinpath(TOOLCHAIN_DIRECTORY)
+    toolchain = installed_toolchain(installation.home)?
     manifest = json_result(JsonValue.parse(read(toolchain.joinpath("toolchain.json"))?))?
     driver = installed_path(toolchain, json_text(manifest, "driver")?)
     sysroot = installed_path(toolchain, json_text(manifest, "sysroot")?)

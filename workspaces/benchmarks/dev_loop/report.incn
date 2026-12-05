@@ -10,6 +10,7 @@ from std.environ import EnvironError, args
 from std.fs import IoError, Path
 from std.hash import HashError, file_digest
 from std.json import JsonValue
+from pub::incan_platform.toolchain_location import selected_generation
 
 # Where each operand sits on the command line `SAMPLES_DIR OUTPUT.md OVEN INCAN_HOME [TIMES.tsv]`.
 const SAMPLES_ARGUMENT: int = 0
@@ -307,10 +308,10 @@ pub def selected_toolchain(oven: Path, home: Path, working_directory: Path) -> R
 
 
 def toolchain_directory(home: Path, version: str) -> Result[Path, str]:
-    """Join a single installed version component under the toolchains directory."""
+    """Resolve the selected generation, using the checked version for an earlier installation."""
     if version in ["", ".", ".."] or Path(version).name() != version or "\\" in version:
         return Err(f"invalid toolchain version {version} for {home.0}")
-    return Ok(home.joinpath("toolchains").joinpath(version))
+    return Ok(home.joinpath(selected_generation(home.0, version)?))
 
 
 pub model Captured:

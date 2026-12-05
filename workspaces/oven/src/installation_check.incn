@@ -1,9 +1,8 @@
 """Qualify the installed development runtime through the ordinary run and test routes before installation returns."""
 
 from pub::incan_platform.trace import Operation
-from rust::std::env import current_exe
 from rust::std::fs import create_dir, remove_dir_all
-from rust::std::process import Command, id
+from rust::std::process import Command
 from std.fs import Path
 from files import write
 from rust_target import decoded
@@ -13,13 +12,7 @@ const GREETING: str = "incan installation verified"
 const TEST_SOURCE: str = "test_installation.incn"
 
 
-pub def verify_installed_runtime(directory: Path) -> Result[None, str]:
-    """Check the installed compiler, development runtime and loader with this Oven's ordinary command route."""
-    oven = current_exe().map_err((error) => str(error))?
-    return verify_runtime(str(oven.display()), directory)
-
-
-pub def verify_runtime(oven: str, directory: Path) -> Result[None, str]:
+pub def verify_runtime(oven: str, project: Path) -> Result[None, str]:
     """
     Qualify one installation, preserving its native preparation and removing only this check's temporary project.
 
@@ -29,7 +22,6 @@ pub def verify_runtime(oven: str, directory: Path) -> Result[None, str]:
     3. Remove the project on success or failure; shared runtime artifacts remain available in the home.
     """
     # 1. A collision refuses rather than overwrite an existing project.
-    project = directory.parent().joinpath(f".installation-check-{id()}")
     create_dir(project.0).map_err((error) => str(error))?
     # 2. The same routes prepare installed manifest facts and the reached development and test runtime once, so the
     #    home's first project links against them.
@@ -51,6 +43,7 @@ def check_program(oven: str, source: Path) -> Result[None, str]:
     write(source, f"def main() -> None:\n    println(\"{GREETING}\")\n")?
     mut command = Command.new(oven)
     command.arg("run").arg(source.0)
+    command.env("OVEN_ENGINE_BINARY", oven)
     command.env_remove("INCAN_STDLIB")
     command.env_remove("INCAN_SOURCE_ROOT")
     command.env_remove("RUSTC_BOOTSTRAP")
@@ -72,6 +65,7 @@ def check_test(oven: str, project: Path) -> Result[None, str]:
     )?
     mut command = Command.new(oven)
     command.arg("test").arg(TEST_SOURCE)
+    command.env("OVEN_ENGINE_BINARY", oven)
     command.current_dir(project.0)
     command.env_remove("INCAN_STDLIB")
     command.env_remove("INCAN_SOURCE_ROOT")
