@@ -2,12 +2,43 @@
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
+from rust::std::fs import symlink_metadata
 from std.environ import get_or
+from std.encoding.hex import hexlify
 from std.fs import Path
+from std.hash import sha256
 from std.json import JsonValue
 from files import make_directory, read, write
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
+
+
+const OBSERVED_MARKER: str = "run22-observed-4d7f0a2e8b3c5a1d"
+const UNOBSERVED_MARKER: str = "run22-unobserved-5937c6240a2f1e8b"
+
+
+pub def test_large_invocation_environment_allows_plain_check_build_and_run() -> Result[None, str]:
+    """A plain project can check, build and run with an environment larger than a frame."""
+    return large_environment_case(false)
+
+
+pub def test_large_invocation_environment_reaches_rust_without_leaking_into_records() -> Result[None, str]:
+    """Rust can read a multi-page value while the Bakery and traces retain only authorized outputs."""
+    return large_environment_case(true)
+
+
+pub def test_rust_diagnostics_reach_the_caller_without_being_retained() -> Result[None, str]:
+    """Rust's full error reaches the caller while records and traces exclude the diagnostic."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("bakery")
+    binary = oven_binary()
+    expression = 'const _: () = panic!("{}", env!("OVEN_FAILURE_READING")); ""'
+    _ = setup_rust(root, "reflected_environment", expression, None, false)?
+    verified = verify_rust_diagnostic(binary, root.joinpath("app"), store)
+    if store.is_dir():
+        stop_example_engine(binary, store)?
+    return verified
 
 
 pub def test_editing_a_direct_rust_environment_input_changes_the_executable() -> Result[None, str]:
@@ -51,6 +82,158 @@ pub def test_editing_a_private_c_header_changes_the_executable() -> Result[None,
     stop_example_engine(binary, store)?
     require_bake(first, "c-first")?
     return require_bake(edited?, "c-edited")
+
+
+def large_environment_case(native: bool) -> Result[None, str]:
+    """Build fresh plain and Rust requests through the public CLI and check the written bytes."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    app = root.joinpath("app")
+    binary = oven_binary()
+    store = root.joinpath("bakery")
+    warm = root.joinpath("warm/main.incn")
+    if native:
+        make_directory(warm.parent())?
+        write(warm, "def main() -> None:\n    pass\n")?
+        mut expression = '{ let value = env!("OVEN_LARGE_READING"); '
+        expression += 'assert!(value.len() == 100000 && value.as_bytes()[99999] == b\'Z\'); '
+        expression += 'env!("OVEN_REPORTED_READING") }'
+        _ = setup_rust(root, "large_environment", expression, None, false)?
+    else:
+        make_directory(app.joinpath("src"))?
+        write(
+            app.joinpath("loaf.toml"),
+            '[project]\nname = "plain_large_environment"\nversion = "0.1.0"\n'
+            + '[project.scripts]\nmain = "src/main.incn"\n',
+        )?
+        write(app.joinpath("src/main.incn"), 'def main() -> None:\n    println("plain")\n')?
+    result = verify_large_environment(binary, app, store, native, warm)
+    if store.is_dir():
+        stop_example_engine(binary, store)?
+    return result
+
+
+def verify_large_environment(binary: str, app: Path, store: Path, native: bool, warm: Path) -> Result[None, str]:
+    """Check all three entry points, the compiler's value, and the Bakery and trace privacy boundary."""
+    if native:
+        start_without_markers(binary, store, warm)?
+    large = "".join(list.repeat("q", 99999)) + "Z"
+    padding = "".join(list.repeat("p", 70000))
+    mut expected = "plain\n"
+    if native:
+        expected = OBSERVED_MARKER + "\n"
+    for action in ["check", "build", "run"]:
+        trace = app.joinpath(action + ".trace")
+        mut child = Command.new(binary)
+        child.arg(action).arg("src/main.incn").args(["--profile", "debug"]).current_dir(app.0)
+            .env("INCAN_BAKERY", store.0).env("OVEN_TRACE", trace.0)
+            .env("OVEN_LARGE_READING", large)
+            .env("OVEN_REPORTED_READING", OBSERVED_MARKER).env("OVEN_UNREPORTED_READING", UNOBSERVED_MARKER)
+            .env("=OVEN_UNUSUAL", "entry")
+        # More than eight pages exercises credit reuse as well as splitting a single long value.
+        for index in range(7):
+            child.env(f"OVEN_ENV_TEST_PADDING_{index}", padding)
+        result = child.output().map_err((error) => str(error))?
+        errors = from_utf8(result.stderr).map_err((error) => str(error))?
+        assert result.status.success(), f"{action}: {errors}"
+        if action == "run":
+            output = from_utf8(result.stdout).map_err((error) => str(error))?
+            assert output == expected, "program did not receive the observed value"
+        trace_bytes = trace.read_bytes().map_err((error) => error.message())?
+        assert not contains_bytes(trace_bytes, UNOBSERVED_MARKER.encode())
+        assert not contains_bytes(trace_bytes, OBSERVED_MARKER.encode())
+        found = bakery_markers(store)?
+        if not native:
+            assert len(found) == 0, "observed marker reached a request that does not compile Rust"
+        else:
+            assert "archive" in found and "dependency report" in found
+            assert ("executable" in found) == (action != "check")
+    return Ok(None)
+
+
+def start_without_markers(binary: str, store: Path, warm: Path) -> Result[None, str]:
+    """Keep the caller's markers out of the resident's inherited environment."""
+    mut starter = Command.new(binary)
+    starter.arg("check").arg(warm.0).args(["--profile", "debug"])
+        .env("INCAN_BAKERY", store.0).env_remove("OVEN_REPORTED_READING").env_remove("OVEN_LARGE_READING")
+    started = starter.output().map_err((error) => str(error))?
+    if not started.status.success():
+        return Err("could not start the environment test's engine")
+    return Ok(None)
+
+
+def verify_rust_diagnostic(binary: str, app: Path, store: Path) -> Result[None, str]:
+    """Check the complete oversized console message, error location and code, and the trace and Bakery boundary."""
+    trace = app.joinpath("build.trace")
+    # The second request recompiles and exceeds the refusal frame's payload limit.
+    for value in [OBSERVED_MARKER, OBSERVED_MARKER + "".join(list.repeat("q", 80000))]:
+        mut child = Command.new(binary)
+        child.arg("build").arg("src/main.incn").args(["--profile", "debug"]).current_dir(app.0)
+            .env("INCAN_BAKERY", store.0).env("OVEN_TRACE", trace.0).env("OVEN_FAILURE_READING", value)
+            .env("SHLVL", "1").env("LC_ALL", "C").env("NO_COLOR", "1")
+        result = child.output().map_err((error) => str(error))?
+        errors = from_utf8(result.stderr).map_err((error) => str(error))?
+        assert not result.status.success(), "expected the Rust compile to fail"
+        assert f"error[E0080]: evaluation panicked: {value}\n" in errors, "the caller lost the Rust error or code"
+        assert " --> source/src/lib.rs:1:48\n" in errors, "the Rust source path or position changed"
+        assert "rustc --explain E0080" in errors, "the caller lost the compiler's final note"
+    reasons = read(trace)?
+    assert "Rust compile failed: unit=reflected_environment_bridge" in reasons
+    assert OBSERVED_MARKER not in reasons and 'panic!("{}", env!' not in reasons
+    assert len(bakery_markers(store)?) == 0
+    return Ok(None)
+
+
+def bakery_markers(store: Path) -> Result[Dict[str, str], str]:
+    """Authorize marker matches only in the producer's archive, executable and rustc dependency report."""
+    mut pending = [store]
+    mut found: Dict[str, str] = {}
+    while len(pending) > 0:
+        path = pending.pop()
+        metadata = symlink_metadata(path.0).map_err((error) => str(error))?
+        if metadata.is_dir():
+            pending.extend(path.iterdir().map_err((error) => error.message())?)
+        elif metadata.is_file():
+            raw = path.read_bytes().map_err((error) => error.message())?
+            assert not contains_bytes(raw, UNOBSERVED_MARKER.encode()), f"unreported environment in {path.0}"
+            if contains_bytes(raw, OBSERVED_MARKER.encode()):
+                kind = native_marker_kind(raw)
+                assert kind != "", f"invocation environment in {path.0}"
+                digest = hexlify(sha256.digest(raw))
+                if kind in found:
+                    assert found[kind] == digest, f"second {kind} holds the observed marker"
+                found[kind] = digest
+    return Ok(found)
+
+
+def native_marker_kind(raw: Borrowed[bytes]) -> str:
+    """Classify content-addressed Bakery payloads using their native signatures or rustc's env-dep line."""
+    if matches_at(raw, b"!<arch>\n", 0):
+        return "archive"
+    if matches_at(raw, b"\xcf\xfa\xed\xfe", 0) or matches_at(raw, b"\x7fELF", 0):
+        return "executable"
+    report = "# env-dep:OVEN_REPORTED_READING=" + OBSERVED_MARKER + "\n"
+    if contains_bytes(raw, report.encode()):
+        return "dependency report"
+    return ""
+
+
+def contains_bytes(raw: Borrowed[bytes], marker: bytes) -> bool:
+    """Search binary payloads without decoding them as Unicode."""
+    for index in range(len(raw) - len(marker) + 1):
+        if raw[index] == marker[0] and matches_at(raw, marker, index):
+            return true
+    return false
+
+
+def matches_at(raw: Borrowed[bytes], marker: Borrowed[bytes], offset: int) -> bool:
+    """Compare a candidate span without copying the Bakery payload."""
+    if offset + len(marker) > len(raw):
+        return false
+    for index in range(len(marker)):
+        if raw[offset + index] != marker[index]:
+            return false
+    return true
 
 
 def oven_binary() -> str:
