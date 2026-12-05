@@ -822,6 +822,9 @@ impl TypeChecker {
             }
             return ResolvedType::Str;
         }
+        if let Some(elements) = ty.tuple_elements() {
+            return checker.resolve_tuple_position(ty, elements, field, span);
+        }
         match ty {
             ResolvedType::Unknown => ResolvedType::Unknown,
             // Trait default methods typecheck against `Self`, but field access must be declared via
@@ -844,17 +847,6 @@ impl TypeChecker {
                         .unwrap_or(ResolvedType::Unknown)
                 }
             }
-            ResolvedType::Tuple(elements) => {
-                if let Ok(idx) = field.parse::<usize>()
-                    && idx < elements.len()
-                {
-                    return elements[idx].clone();
-                }
-                checker
-                    .errors
-                    .push(errors::missing_field(&checker.diagnostic_type(ty), field, span));
-                ResolvedType::Unknown
-            }
             ResolvedType::Function(_, _) if field == "__name__" => {
                 checker.retain_body_ir_callable_name_read(base, span);
                 if let Some(owner) = checker.type_info.resolved_identity(base.span).cloned() {
@@ -872,15 +864,8 @@ impl TypeChecker {
                 if let Some(property_ty) = checker.resolve_nominal_property_type(type_name, None, field, span) {
                     return property_ty;
                 }
-                if let Some(inputs) = checker.nominal_method_inputs(type_name, field) {
-                    let receiver = match &base.node {
-                        Expr::Ident(name) => name.as_str(),
-                        _ => "value",
-                    };
-                    let read = MethodRead { receiver, method: field, inputs: &inputs };
-                    checker
-                        .errors
-                        .push(read.refusal(checker.diagnostic_nominal_name(type_name), span));
+                if let Some(refusal) = checker.uninvoked_nominal_method(base, type_name, field, span) {
+                    checker.errors.push(refusal);
                     return ResolvedType::Unknown;
                 }
                 checker.errors.push(errors::missing_field(
@@ -932,9 +917,30 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
-    /// The input names of the method `name` the nominal type `type_name` declares, so that `value.name` read without a
-    /// call names it; `None` where the type declares no such method.
-    fn nominal_method_inputs(&self, type_name: &str, name: &str) -> Option<Vec<String>> {
+    /// Resolve a checked tuple's positional member and report an invalid position at the member read.
+    fn resolve_tuple_position(
+        &mut self,
+        ty: &ResolvedType,
+        elements: &[ResolvedType],
+        field: &str,
+        span: Span,
+    ) -> ResolvedType {
+        if let Some(element) = field.parse::<usize>().ok().and_then(|index| elements.get(index)) {
+            return element.clone();
+        }
+        self.errors
+            .push(errors::missing_field(&self.diagnostic_type(ty), field, span));
+        ResolvedType::Unknown
+    }
+
+    /// Explain an uninvoked method read using the declared input names. An absent method is an ordinary missing field.
+    fn uninvoked_nominal_method(
+        &self,
+        base: &Spanned<Expr>,
+        type_name: &str,
+        name: &str,
+        span: Span,
+    ) -> Option<CompileError> {
         let method = match self.lookup_semantic_type_info(type_name)? {
             TypeInfo::Model(info) => info.methods.get(name),
             TypeInfo::Class(info) => info.methods.get(name),
@@ -942,7 +948,21 @@ impl TypeChecker {
             TypeInfo::Enum(info) => info.methods.get(name),
             _ => None,
         }?;
-        Some(method.params.iter().map(|param| param.name.clone().unwrap_or_else(|| "_".into())).collect())
+        let inputs = method
+            .params
+            .iter()
+            .map(|param| param.name.clone().unwrap_or_else(|| "_".into()))
+            .collect::<Vec<_>>();
+        let receiver = match &base.node {
+            Expr::Ident(name) => name.as_str(),
+            _ => "value",
+        };
+        let read = MethodRead {
+            receiver,
+            method: name,
+            inputs: &inputs,
+        };
+        Some(read.refusal(self.diagnostic_nominal_name(type_name), span))
     }
 }
 

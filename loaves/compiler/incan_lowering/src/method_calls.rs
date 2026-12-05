@@ -11,6 +11,7 @@ use incan_semantics_core::body_ir::{
     Place as SourcePlace, ReflectionOperation,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
+use std::borrow::Cow;
 
 use crate::assignments::assignment_place;
 use crate::async_::construct_future;
@@ -1187,8 +1188,9 @@ fn lower_global_method(
 /// Fill a method partial's omitted slots from the frame its owner retains for that name and target, receiver excluded.
 ///
 /// A method partial's call carries its target's identity under the partial's own name; its presets are defaults of the
-/// owner's retained frame for that name and target, whose parameters must be the target body's own. One generic owner
-/// contributes a frame per closed layout; the retained receiver selects this instance. `None` means no such frame.
+/// owner's retained frame for that name and target, whose parameters must be the target body's own. One generic
+/// owner contributes a frame per closed layout; the retained receiver selects this instance. Method binders use the
+/// same checked arguments that instantiated the target. `None` means no such frame.
 pub(crate) fn method_partial_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -1198,21 +1200,30 @@ pub(crate) fn method_partial_arguments(
     types: &[PlanType],
     span: &SourceSpan,
 ) -> Result<Option<Vec<Operand>>, String> {
+    if !has_defaulted_slots(&target.binding) {
+        return Ok(None);
+    }
     for owner in &module.nominal_declarations {
         for preset in &owner.method_partial_defaults {
             if preset.name != target.name || Some(&preset.target) != target.canonical.as_ref() {
                 continue;
             }
-            let frame: &Body = &preset.frame;
-            if frame.canonical != body.canonical
-                || frame.params.len() != body.params.len()
-                || frame.params.len() != types.len() + 1
+            let template: &Body = &preset.frame;
+            if template.canonical != body.canonical
+                || template.params.len() != body.params.len()
+                || template.params.len() != types.len() + 1
             {
                 return Err("invalid Body IR method-partial frame".into());
             }
-            if frame.params[0].ty != body.params[0].ty {
+            if template.params[0].ty != body.params[0].ty {
                 continue;
             }
+            let frame = if template.type_parameters.is_empty() {
+                Cow::Borrowed(template)
+            } else {
+                let arguments = checked_type_arguments(builder, &target.type_args)?;
+                Cow::Owned(instantiate(template, &arguments, &[])?)
+            };
             for (declared, actual) in frame.params.iter().zip(&body.params) {
                 if declared.name != actual.name
                     || declared.ty != actual.ty
@@ -1222,7 +1233,7 @@ pub(crate) fn method_partial_arguments(
                 }
             }
             let call = DefaultCall {
-                body: frame,
+                body: &frame,
                 parameter_offset: 1,
                 owned: false,
             };

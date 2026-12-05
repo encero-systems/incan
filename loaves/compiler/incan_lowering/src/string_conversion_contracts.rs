@@ -153,7 +153,7 @@ fn conversion_owner_name(declaration: &incan_semantics_core::body_ir::NominalDec
         .is_some_and(|identity| *identity == declaration.canonical)
 }
 
-/// Require one public raw field with its exact owner identity, no binders, and no declared defaults.
+/// Require one public raw field with its exact owner identity, no binders, and no field defaults.
 fn raw_conversion_layout(declaration: &incan_semantics_core::body_ir::NominalDeclaration) -> bool {
     if !declaration.type_parameters.is_empty() || declaration.type_parameter_count != 0 {
         return false;
@@ -164,9 +164,7 @@ fn raw_conversion_layout(declaration: &incan_semantics_core::body_ir::NominalDec
     {
         return false;
     }
-    declaration.field_public == [true]
-        && !declaration.has_field_defaults
-        && declaration.method_partial_defaults.is_empty()
+    declaration.field_public == [true] && !declaration.has_field_defaults
 }
 
 /// Validate the canonical layout before or after project assembly gives it its exact retained carrier name.

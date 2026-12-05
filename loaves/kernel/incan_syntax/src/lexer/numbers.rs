@@ -6,6 +6,7 @@ use super::Lexer;
 use super::tokens::TokenKind;
 use crate::ast::{DecimalLiteral, FloatLiteral, IntLiteral, Span};
 use crate::diagnostics::errors;
+use incan_lang::lang::punctuation::PunctuationId;
 use incan_lang::lang::types::numerics::{self, NumericFamily, NumericTypeId};
 use incan_lang::numeric_strings::normalize_numeric_string;
 
@@ -30,6 +31,12 @@ impl<'a> Lexer<'a> {
     /// Scan an integer, float, or decimal literal after the first digit has been consumed.
     pub(super) fn scan_number(&mut self, start: usize) {
         let mut is_float = false;
+        // A dot already emitted as punctuation opens a member selection. A dot inside an ordinary number never
+        // becomes punctuation, so keeping the next separator here leaves float literals intact.
+        let positional_member = self
+            .tokens
+            .last()
+            .is_some_and(|token| token.kind.is_punctuation(PunctuationId::Dot));
 
         // Integer part
         while let Some(c) = self.peek() {
@@ -41,7 +48,7 @@ impl<'a> Lexer<'a> {
         }
 
         // Decimal part
-        if self.peek() == Some('.') {
+        if !positional_member && self.peek() == Some('.') {
             // Look ahead to ensure it's not `..` (range) or method call
             if self.peek_next().is_some_and(|c| c.is_ascii_digit()) {
                 is_float = true;

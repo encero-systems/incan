@@ -103,7 +103,7 @@ fn field_default_frame(
     })
 }
 
-/// Retain each admitted model or class's method partials as frames of their target methods whose defaults are the
+/// Retain each admitted nominal's method partials as frames of their target methods whose defaults are the
 /// presets (see [`bir::MethodPartialDefaults`]).
 ///
 /// The frame is the target method lowered with an empty block and each preset as its parameter's default, so a preset
@@ -127,6 +127,12 @@ pub(super) fn attach_method_partial_defaults(
                 &class.methods,
                 &class.method_aliases,
                 &class.method_partials,
+            ),
+            ast::Declaration::Newtype(newtype) => (
+                &newtype.name,
+                &newtype.methods,
+                &newtype.method_aliases,
+                &newtype.method_partials,
             ),
             _ => continue,
         };

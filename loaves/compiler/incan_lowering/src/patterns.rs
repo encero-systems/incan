@@ -328,10 +328,11 @@ fn literal_test(
         SourceConstant::Bool(flag) => (Constant::Bool(*flag), PlanType::Bool),
         SourceConstant::TypedNumeric(number) => {
             let constant = numeric_constant(number)?;
-            let Constant::Numeric(_, carrier) = &constant else {
-                return Err("unsupported Body IR nonprimitive numeric literal pattern".into());
+            let carrier = match &constant {
+                Constant::Numeric(_, carrier) => carrier.clone(),
+                Constant::Float(_) => PlanType::Float,
+                _ => return Err("unsupported Body IR nonprimitive numeric literal pattern".into()),
             };
-            let carrier = carrier.clone();
             (constant, carrier)
         }
         SourceConstant::Unit => (Constant::Unit, PlanType::Unit),

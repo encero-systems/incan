@@ -1,0 +1,9 @@
+from std.serde.json import Deserialize
+
+
+pub class Reader:
+    pub source: str
+
+    pub def get[T with Deserialize](self) -> Result[T, str]:
+        """Decode the stored source as the caller's requested type."""
+        return T.from_json(self.source)

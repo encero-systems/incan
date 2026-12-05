@@ -91,15 +91,15 @@ impl BodyIrModule {
         {
             return false;
         }
+        if !self.are_well_formed_method_partial_defaults(declaration) {
+            return false;
+        }
         if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
             return self.is_well_formed_newtype_layout(declaration);
         }
         if declaration.newtype_deserialize != crate::body_ir::NewtypeDeserialize::Unselected
             || declaration.newtype_string_conversion != crate::body_ir::NewtypeStringConversion::Unselected
         {
-            return false;
-        }
-        if !self.are_well_formed_method_partial_defaults(declaration) {
             return false;
         }
         if !self.class_inheritance_is_well_formed(declaration) {
@@ -141,8 +141,8 @@ impl BodyIrModule {
                 })
     }
 
-    /// Whether a newtype's layout is its one public `0` field of its own canonical identity, with no aliases, defaults,
-    /// inheritance or partial defaults, and well-formed string conversion and deserialization selections.
+    /// Whether a newtype retains its own public `0` field, without field aliases, field defaults or inheritance.
+    /// Method partial frames are validated through the common nominal check.
     fn is_well_formed_newtype_layout(&self, declaration: &NominalDeclaration) -> bool {
         self.declaration_id_for_canonical(
             &declaration.canonical,
@@ -157,7 +157,6 @@ impl BodyIrModule {
             && declaration.field_aliases.iter().all(Option::is_none)
             && !declaration.has_field_defaults
             && declaration.class_inheritance.is_none()
-            && declaration.method_partial_defaults.is_empty()
             && Self::has_well_formed_newtype_string_conversion(declaration)
             && self.has_well_formed_newtype_deserialize(declaration)
     }
@@ -496,7 +495,7 @@ impl BodyIrModule {
             }
     }
 
-    /// Whether each method-partial frame of a model or class is a uniquely named binding inside its owner whose frame
+    /// Whether each method-partial frame is a uniquely named binding inside its owner whose frame
     /// is the target method's own surface: the checked target is a method of this owner, and the frame carries that
     /// method's identity, name, span and direct call id, with the owner's receiver first.
     pub(super) fn are_well_formed_method_partial_defaults(&self, declaration: &NominalDeclaration) -> bool {

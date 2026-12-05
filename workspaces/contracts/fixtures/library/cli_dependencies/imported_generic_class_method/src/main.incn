@@ -1,0 +1,19 @@
+# behavior: A written type argument closes a bounded generic method on a concrete class from a dependency Loaf (#2995).
+# expect-stdout:
+#   8
+
+from std.serde import json
+from pub::readers import Reader
+
+
+@derive(json)
+model Amount:
+    value: int
+
+
+def main() -> None:
+    """Decode and report the value using the provider's generic method."""
+    reader = Reader(source='{"value":8}')
+    match reader.get[Amount]():
+        Ok(value) => println(value.value)
+        Err(error) => println(error)

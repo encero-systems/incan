@@ -140,8 +140,8 @@ pub(crate) fn method_partial_target<'a>(
 }
 
 /// Determine whether every method partial of a nominal owner has a retained default frame: each partial targets,
-/// directly or through a method alias, exactly one non-generic receiver method whose parameters its presets name.
-/// Owner parameters close with the owner's retained layout and preset frame at each checked instantiation.
+/// directly or through a method alias, exactly one receiver method whose parameters its presets name. Owner and
+/// method parameters close with the same checked arguments as the target frame.
 ///
 /// A call of such a partial is a call of its target method whose omitted presets are defaulted slots, so the frame
 /// carrying the presets as defaults is the whole executable fact (see [`bir::MethodPartialDefaults`]).
@@ -154,7 +154,6 @@ pub fn has_direct_replacement_method_partials(
     partials.iter().all(|partial| {
         method_partial_target(methods, aliases, &partial.node).is_some_and(|method| {
             method.node.receiver.is_some()
-                && method.node.type_params.is_empty()
                 && method.node.body.is_some()
                 && partial.node.args.iter().all(|preset| {
                     method
@@ -176,11 +175,13 @@ pub fn has_direct_replacement_literal_trait_partials(source: &ast::TraitDecl) ->
         &source.method_aliases,
         &source.method_partials,
     ) && source.method_partials.iter().all(|partial| {
-        partial
-            .node
-            .args
-            .iter()
-            .all(|preset| matches!(preset.value.node, ast::Expr::Literal(_)))
+        method_partial_target(&source.methods, &source.method_aliases, &partial.node)
+            .is_some_and(|target| target.node.type_params.is_empty())
+            && partial
+                .node
+                .args
+                .iter()
+                .all(|preset| matches!(preset.value.node, ast::Expr::Literal(_)))
     })
 }
 
@@ -287,15 +288,15 @@ pub fn is_direct_native_rusttype_alias(newtype: &ast::NewtypeDecl, type_info: &T
 
 /// Admit raw tuple wrappers with checked native derives, owner and method parameters, and trait adoptions.
 ///
-/// A trait adopted with type arguments is instantiated from the checker-recorded arguments. Integer primitive
+/// A trait adopted with type arguments is instantiated from the checker-recorded arguments. Primitive
 /// constraints retain their checked predicates at construction sites; source-local nongeneric hooks retain canonical
 /// calls followed by checked-result extraction. Selected owned-string serde hooks retain direct-only reconstruction
 /// facts, including an unbounded identity binder closed at exact checked uses; other validation profiles remain
 /// refused. Same-type method aliases, and short rebindings naming one
 /// of the newtype's own methods, keep the checked target identity, as aliases on models do, unless combined with a
 /// generic trait adoption or owner parameters; lint suppressions change nothing at run time. Associated type targets
-/// are resolved by checking into the retained method frames and trait implementation identities. Interop edges and
-/// method partials require additional representation facts and remain outside this profile. Bare and module-qualified
+/// are resolved by checking into the retained method frames and trait implementation identities. Same-type partials
+/// retain their preset default frames. Interop edges remain outside this profile. Bare and module-qualified
 /// JSON protocol derives use the checker's canonical serde selections, as on models. `span` is the declaration's own
 /// span, whose checked identity keys its construction facts.
 pub fn is_direct_replacement_checked_newtype(
@@ -339,7 +340,12 @@ pub fn is_direct_replacement_checked_newtype(
                 .any(|adoption| !adoption.node.type_args.is_empty()),
             !newtype.method_aliases.is_empty() || !newtype.rebindings.is_empty(),
         )
-        && newtype.method_partials.is_empty()
+        && has_direct_replacement_method_partials(
+            &newtype.type_params,
+            &newtype.methods,
+            &newtype.method_aliases,
+            &newtype.method_partials,
+        )
         && newtype.interop_edges.is_empty()
         && newtype
             .methods
