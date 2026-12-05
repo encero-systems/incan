@@ -19,6 +19,7 @@ from engine_programs import (
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, after_projection, initial_program_epoch
 from engine_capture import CaptureCounters, InputRole
+from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
     SnapshotAdmission, Transaction, begin as begin_selection, commit, commit_pinned, read_counts,
@@ -173,7 +174,9 @@ def settled_request(
                 observation = run
             if len(group) == 0:
                 group.append(begin_selection(selection.snapshot))
+            fault_at(FaultBoundary.Publishing)
             published = store_result(commit_pinned(group, pending.view))?
+            fault_at(FaultBoundary.Committed)
             drop(warning_claim)
             selected = published.snapshot
             # The commit flushed the baked unit's payloads; only now may the executable be viewed.
@@ -280,9 +283,11 @@ def announce_capture(pending: Borrowed[Pending], mut channel: BorrowedMut[Channe
     """Send the single immutable capture identity used by this request's subsequent result selection."""
     let capture: Borrowed[CapturedRequest] = pending.capture
     selected = f"snapshot:{capture.snapshot.generation}:{capture.snapshot.digest}"
-    return send(channel, pending.request, Message.Captured(Captured(epoch=capture.identity, snapshot=selected))).map_err(
+    sent = send(channel, pending.request, Message.Captured(Captured(epoch=capture.identity, snapshot=selected))).map_err(
         (reason) => reason.detail,
     )
+    fault_at(FaultBoundary.Captured)
+    return sent
 
 
 def settled_library(

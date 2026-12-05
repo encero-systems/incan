@@ -8,11 +8,7 @@ from rust::std::os::unix::process import CommandExt, ExitStatusExt
 from rust::std::process import Child, Command, ExitStatus
 from rust::std::rc import Rc
 from rust::std::time import Instant
-from rust::incan_platform_clock import (
-    kill_process_group,
-    reap_retained_children as native_reap,
-    retain_child as native_retain,
-)
+from rust::incan_platform_clock import kill_process_group, retain_child as native_retain
 from crate.probes import TreeUsage, process_tree_usage
 
 # The signal an owner's kill sends, as a killed child's status reports it.
@@ -208,14 +204,11 @@ pub class OwnedChild:
 
 
 pub def retain_child(child: Child) -> Result[None, str]:
-    """Keep a started child this process will not wait on, so it never outlives its exit as a zombie."""
+    """
+    Keep a started child this process will not wait on: it is reaped as it exits, whatever this process is doing, so
+    it never outlives its exit as a zombie and nothing polls for it.
+    """
     return native_retain(child).map_err((error) => f"cannot retain a child process: {error}")
-
-
-pub def reap_retained_children() -> Result[int, str]:
-    """Reap every retained child that has exited and return how many; a running child stays retained."""
-    reaped = native_reap().map_err((error) => f"cannot reap retained children: {error}")?
-    return Ok(int(reaped))
 
 
 def terminal_of(status: ExitStatus, reason: Option[ChildTerminal]) -> ChildTerminal:

@@ -104,6 +104,13 @@ pub(crate) fn decodes() -> usize {
     DECODES.load(Ordering::Relaxed)
 }
 
+/// Drop every checked page this worker keeps, as an idle worker does; the next read decodes its page again.
+pub(crate) fn release() {
+    if let Ok(mut guard) = DECODED.lock() {
+        *guard = None;
+    }
+}
+
 /// The checked pages this worker keeps and the bytes they were decoded from.
 pub(crate) fn inventory() -> (usize, u64) {
     DECODED

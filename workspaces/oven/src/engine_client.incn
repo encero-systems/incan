@@ -14,7 +14,7 @@ from bakery import bakery
 from core_process import executable
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
-from engine_endpoint import connect, owner_uid
+from engine_endpoint import connect, connect_with, engine_gone, owner_uid
 from engine_epochs import probe_submit
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
 from engine_lowering_evidence import ProofSelection
@@ -22,7 +22,8 @@ from engine_programs import read_program, program_handle, selected_program, rest
 from engine_proofs import report
 from engine_state import Identity
 pub from engine_state import service_generation
-from engine_wire import Refusal
+from engine_wire import Refusal, RefusalKind
+from error_text import json_result
 from incan_units import run_program
 from json_fields import required_text
 from observation import file_metadata, trace
@@ -40,6 +41,14 @@ from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from files import parse_json
 from pub::incan_platform.error_text import store_result
+
+# Where a home records each request its clients submitted again after their engine went away; a release's installed
+# verification refuses a home that has one.
+pub const RESUBMISSION_JOURNAL: str = "engine-resubmissions"
+# The journal keeps only its newest entries, so a home's record of lost engines stays bounded.
+pub const RESUBMISSION_ENTRIES: int = 64
+# How long a client whose write failed waits for the answer its engine may already have sent.
+const ANSWER_AFTER_WRITE_SECONDS: u64 = 5
 
 # While an overlay request runs, its console is collected here instead of being relayed to the terminal.
 static console_capture: dict[str, str] = {}
@@ -95,7 +104,7 @@ pub def submit_check(
     console_capture["capturing"] = "yes"
     console_capture["captured"] = ""
     console_capture["errors"] = ""
-    completed = await_completion(channel, request)
+    completed = await_answer(channel, request).map_err((lost) => lost.detail)
     report_text = console_capture.get("captured", "")
     errors = console_capture.get("errors", "")
     console_capture["capturing"] = ""
@@ -224,37 +233,35 @@ def execute_in(
     elif not proofs and command != "check" and output == "" and unit_options == "":
         if let Some(code) = execute_local(store, admission, view, compiler, command, absolute, profile, arguments, argv0)?:
             return Ok(code)
-    request = session_id()?
     identity = identity_for(store, compiler)?
-    mut channel = connect(store, identity).map_err(detail)?
+    first = connect(store, identity).map_err(detail)?
     record_work(Operation.EngineConnect, source.0, connecting)
-    # A native build may legitimately outlive a fixed read deadline; service ownership still bounds its lifetime.
-    channel.transport.wait_at_most(0)
     submitted = begin_work()
-    send(
-        channel,
-        request,
-        Message.Submit(
-            Submit(
-                command=command,
-                view=view,
-                input_selection=profile,
-                requested_roots=absolute.0,
-                options=format,
-                observation_policy=policy,
-                directory=working_directory().unwrap_or(""),
-                unit_options=unit_options,
-            ),
-        ),
-    )?
+    submit = Submit(
+        command=command,
+        view=view,
+        input_selection=profile,
+        requested_roots=absolute.0,
+        options=format,
+        observation_policy=policy,
+        directory=working_directory().unwrap_or(""),
+        unit_options=unit_options,
+    )
     # 2. Execution is impossible before a real captured epoch and a successful selected native result.
-    complete, interest = await_completion(channel, request)?
+    mut delivery = RequestDelivery(
+        store=store, identity=identity, executable=executable()?, journal=resubmission_journal()?,
+    )
+    answered = delivery.answered(submit, first)?
     record_work(Operation.EngineRequest, source.0, submitted)
+    mut channel = answered.channel
+    request = answered.request
+    complete = answered.complete
+    interest = answered.interest
     if complete.observation_handle != "":
         mut selection: Option[ProofSelection] = None
         if complete.binding_outcome == BindingOutcome.Selected:
             selection = Some(ProofSelection(snapshot=complete.snapshot, view=view))
-        println(report(store, complete.observation_handle, selection)?)
+        println(with_resubmissions(report(store, complete.observation_handle, selection)?, delivery.resubmissions)?)
     if complete.status != CompletionStatus.Success:
         return Ok(1)
     # A check, and a library build, selects no program.
@@ -487,31 +494,35 @@ def admitted_compiler(selected: Snapshot, key: str, admission: str) -> Result[Op
     return Ok(None)
 
 
-def await_completion(mut channel: Channel, request: bytes) -> Result[tuple[Complete, str], str]:
-    """Require Accepted before Captured and Captured before Complete, with exact request correlation throughout."""
+def await_answer(mut channel: Channel, request: bytes) -> Result[tuple[Complete, str], Lost]:
+    """
+    Require Accepted before Captured and Captured before Complete, with exact request correlation throughout. Without
+    a completion, say why: the engine's refusal or a protocol fault, or the stream ending under the request
+    (`Lost.transport`).
+    """
     mut interest = ""
     mut captured = false
     while true:
-        frame = channel.receive().map_err(detail)?
+        frame = channel.receive().map_err(stream_lost)?
         if frame.header.request != request:
-            return Err("engine replied for a different request")
+            return Err(Lost(detail="engine replied for a different request"))
         match frame.message:
             Message.Accepted(value) =>
                 if interest != "":
-                    return Err("engine accepted this request twice")
+                    return Err(Lost(detail="engine accepted this request twice"))
                 interest = value.interest_token
             Message.Captured(value) =>
                 if interest == "" or value.epoch == "" or value.snapshot == "":
-                    return Err("engine captured without accepted inputs")
+                    return Err(Lost(detail="engine captured without accepted inputs"))
                 captured = true
             Message.Event(event) =>
                 if event.status == "Console":
                     if console_capture.get("capturing", "") == "yes":
-                        streams = collect_console(event.trace_handle)?
+                        streams = collect_console(event.trace_handle).map_err(answer)?
                         console_capture["captured"] = console_capture.get("captured", "") + streams[0]
                         console_capture["errors"] = console_capture.get("errors", "") + streams[1]
                     else:
-                        relay_console(event.trace_handle)?
+                        relay_console(event.trace_handle).map_err(answer)?
                 elif event.status == "ProofIncomplete":
                     message = "engine proof incomplete: " + event.trace_handle + "\n"
                     if console_capture.get("capturing", "") == "yes":
@@ -520,17 +531,149 @@ def await_completion(mut channel: Channel, request: bytes) -> Result[tuple[Compl
                         _ = stderr().write_all(message.encode("utf-8"))
             Message.Complete(value) =>
                 if not captured:
-                    return Err("engine completed before capture")
-                channel.acknowledge(frame).map_err(detail)?
+                    return Err(Lost(detail="engine completed before capture"))
+                channel.acknowledge(frame).map_err(stream_lost)?
                 # The engine's reasons about this request's units are this command's reasons too.
                 for note in value.notes.split("\n"):
                     if note != "":
                         trace(note)
                 return Ok((value, interest))
-            Message.Refused(value) => return Err(value.detail)
+            Message.Refused(value) => return Err(Lost(detail=value.detail))
             Message.Ack(_) => pass
-            _ => return Err("unexpected engine reply while awaiting completion")
-        channel.acknowledge(frame).map_err(detail)?
+            _ => return Err(Lost(detail="unexpected engine reply while awaiting completion"))
+        channel.acknowledge(frame).map_err(stream_lost)?
+
+
+pub model Lost:
+    """Why a request got no completion: its engine's refusal or a protocol fault, or its stream ending (`transport`)."""
+
+    pub detail: str
+    pub transport: bool = false
+
+
+pub model Answered:
+    """A completed request: the connection that holds its lease, its request id, its completion and its interest."""
+
+    pub channel: Channel
+    pub request: bytes
+    pub complete: Complete
+    pub interest: str
+
+
+pub class RequestDelivery:
+    """
+    Deliver one request to the store's engine and await its completion. When that engine is gone under the request,
+    its stream ended without an answer and its lifetime lock free, the request is submitted once more to a fresh
+    engine: a request commits whole or rolls back, so it cannot apply twice. Each resubmission is named on standard
+    error, traced, counted, and recorded in `journal`, which a release's installed verification refuses to find. A
+    refusal, an engine still running, or a second loss ends the command.
+    """
+
+    pub store: Path
+    pub identity: Identity
+    pub executable: str
+    pub journal: ResubmissionJournal
+    pub resubmissions: int = 0
+
+    pub def answered(mut self, submit: Submit, first: Channel) -> Result[Answered, str]:
+        """The request's completion through `first`, or once more through a fresh engine when `first`'s is gone."""
+        match self.attempt(submit, first):
+            Ok(done) => return Ok(done)
+            Err(lost) =>
+                if not lost.transport or not engine_gone(self.store, self.identity).map_err(detail)?:
+                    return Err(lost.detail)
+                self.note_resubmission(lost.detail)?
+                fresh = connect_with(self.store, self.identity, self.executable).map_err(detail)?
+                match self.attempt(submit, fresh):
+                    Ok(done) => return Ok(done)
+                    Err(again) =>
+                        lost_again = f"the request lost its new engine too: {again.detail}"
+                        return Err(f"{lost.detail}; submitted once more, {lost_again}")
+
+    def attempt(self, submit: Submit, connected: Channel) -> Result[Answered, Lost]:
+        """Submit the request once through `connected` and await its completion."""
+        mut channel = connected
+        request = session_id().map_err(answer)?
+        # A native build may legitimately outlive a fixed read deadline; service ownership still bounds its lifetime.
+        channel.transport.wait_at_most(0)
+        match channel.send(request, Message.Submit(submit)):
+            Ok(SendOutcome.Sent(_)) => pass
+            Ok(SendOutcome.Blocked) => return Err(Lost(detail="engine request blocked without credit"))
+            Err(failed) =>
+                # The engine may have answered and closed before the write: a refusal it sent is the answer.
+                # Otherwise the write's own failure says whether the stream ended under the request.
+                channel.transport.wait_at_most(ANSWER_AFTER_WRITE_SECONDS)
+                if let Ok(frame) = channel.receive():
+                    match frame.message:
+                        Message.Refused(value) => return Err(Lost(detail=value.detail))
+                        _ => pass
+                return Err(stream_lost(failed))
+        complete, interest = await_answer(channel, request)?
+        return Ok(Answered(channel=channel, request=request, complete=complete, interest=interest))
+
+    def note_resubmission(mut self, cause: str) -> Result[None, str]:
+        """
+        Name the resubmission on standard error, trace it, count it and add it to the journal, which keeps its newest
+        `RESUBMISSION_ENTRIES` entries.
+        """
+        self.resubmissions += 1
+        message = (
+            f"engine resubmission: the engine of {self.store.0} ended without answering ({cause}); "
+            + "the request is submitted once more to a new engine"
+        )
+        _ = stderr().write_all((message + "\n").encode("utf-8"))
+        trace(message)
+        return self.journal.record(self.store, cause)
+
+
+pub class ResubmissionJournal:
+    """
+    Where a home records each request its clients submitted again after their engine went away. It keeps its newest
+    `RESUBMISSION_ENTRIES` entries, and every client appends under the journal's lock, so an append that drops the
+    oldest entries never loses one that another client is adding at the same moment.
+    """
+
+    pub path: Path
+
+    pub def record(self, store: Path, cause: str) -> Result[None, str]:
+        """Append one entry for `store` under the journal's lock, dropping the oldest past the bound."""
+        self.path.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+        held = self.path.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
+        mut entries: list[str] = []
+        if self.path.is_file():
+            text = self.path.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+            entries = [entry for entry in text.split("\n") if entry != ""]
+        entries.append(f"{store.0}\t{cause}")
+        kept = entries[max([0, len(entries) - RESUBMISSION_ENTRIES]):]
+        # `held` keeps the lock until the rewrite has returned.
+        return self.path.write_text("\n".join(kept) + "\n", "utf-8", "strict", None).map_err(
+            (error) => f"cannot {error.message()}",
+        )
+
+
+def stream_lost(refusal: Refusal) -> Lost:
+    """A read or write the stream refused: an ended or reset stream is a transport loss, anything else a fault."""
+    match refusal.kind:
+        RefusalKind.ShortRead => return Lost(detail=refusal.detail, transport=true)
+        RefusalKind.Transport => return Lost(detail=refusal.detail, transport=true)
+        _ => return Lost(detail=refusal.detail)
+
+
+def answer(detail: str) -> Lost:
+    """A failure that is no loss of the engine."""
+    return Lost(detail=detail)
+
+
+pub def resubmission_journal() -> Result[ResubmissionJournal, str]:
+    """This home's journal of the requests its clients submitted again to a new engine."""
+    return Ok(ResubmissionJournal(path=home()?.joinpath("owners").joinpath(RESUBMISSION_JOURNAL)))
+
+
+def with_resubmissions(text: str, count: int) -> Result[str, str]:
+    """The engine's report with how many times this command submitted its request again."""
+    mut document = parse_json(text)?
+    json_result(document.set("engine_resubmissions", JsonValue.int(count)))?
+    return json_result(document.to_json())
 
 
 def send(mut channel: Channel, request: bytes, message: Message) -> Result[None, str]:

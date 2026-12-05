@@ -12,22 +12,44 @@ from std.fs import Path
 from std.json import JsonValue
 from files import discard_file, parse_json
 from home_paths import installation_catalog
-from lowering_record_fixtures import proof_count, stop_example_engine
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from engine_client import service_generation, service_identity
 from pub::incan_platform.ipc import Listener, listen
 from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, connect_with
 from engine_service import greet
-from engine_channel import Channel
-from engine_messages import Hello
+from engine_channel import Channel, is_control
+from engine_messages import Hello, Submit
+from engine_client import RESUBMISSION_ENTRIES, RequestDelivery, ResubmissionJournal
+from engine_replies import send_refusal
 from engine_state import Identity, ServiceState
 from scratch import scratch_directory
 from home import owners_dir
 from resident_endpoints import recorded_socket
-from engine_wire import joined
+from engine_wire import Refusal, RefusalKind, joined, zero_id
 from engine_protocol_fixtures import detail, json_text_is
 from store_path_conversion import snapshot
-from json_fields import required_text
+from json_fields import required_int, required_text
+from error_text import json_result
 from pub::incan_platform.error_text import io_result, store_result
+from pub::incan_platform.probes import process_tree_usage
+
+# The entry a crash-matrix project builds after its first build, so the build at the boundary compiles and publishes.
+const EDITED_ENTRY: str = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
+# How long a coordinator ended by the crash matrix and its settlement may take to be gone, in milliseconds.
+const ORPHAN_BOUND_MILLIS: u64 = 60000
+# A compiler worker whose socket `oven owner stop` withdrew retires on its own within this bound, as the release's
+# teardown allows, in milliseconds.
+const WORKER_RETIRE_MILLIS: u64 = 10000
+# How many entries each of two clients records at once into a full resubmission journal.
+const CONCURRENT_ENTRIES: int = 16
+# How long an idle engine is watched after a build, and the CPU it and its residents may use meanwhile: a resident that
+# polled every 2 ms used about 4 ms each second.
+const IDLE_SECONDS: u64 = 2
+const IDLE_CPU_NS: int = 2_000_000
+# The release window an idle-release case gives its compiler worker, and how long it waits for that to pass. The
+# setting is part of the worker's generation, so only this case's own builds reach that worker.
+const WORKER_RELEASE_MILLIS: str = "4000"
+const PAST_WORKER_RELEASE_SECONDS: u64 = 6
 
 
 pub def test_a_records_client_authenticates_its_bakery_once_before_submit() -> Result[None, str]:
@@ -92,7 +114,8 @@ pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Resul
     """
     A resident starts in its home's owners directory, not in its starter's: the engine a project build starts, and the
     compiler workers a direct run starts, from a directory that is then deleted still serve the next build from
-    elsewhere. Each worker's starter records in the home where it listens.
+    elsewhere. Each worker's starter records in the home where it listens. Between builds, the engine, its settlement
+    and their compiler workers wait for their next request without using CPU.
     """
     scratch = scratch_directory()?
     root = scratch.path()
@@ -108,9 +131,11 @@ pub def test_a_resident_started_from_a_deleted_directory_still_serves() -> Resul
     body = "def main() -> None:\n    shown = \"admitted\"\n    println(shown)\n"
     io_result(later.write_text(body, "utf-8", "strict", None))?
     served = run_client_project(binary, later, store, None)
+    idle = residents_cpu_while_idle(binary, store)
     stopped = stop_example_engine(binary, store)
     started?
     served?
+    idle?
     stopped?
     # A direct run prepares its unit in the command itself, through the home's compiler workers.
     direct = root.joinpath("direct-starter")
@@ -136,6 +161,27 @@ def recorded_live_worker(owners: Path) -> Result[bool, str]:
                 if Path(socket).exists():
                     return Ok(true)
     return Ok(false)
+
+
+def residents_cpu_while_idle(binary: str, store: Path) -> Result[None, str]:
+    """
+    Require the engine serving `store`, its settlements and their compiler workers to use less than 2 ms of CPU over
+    the 2 s after its last build: each waits for its next request without polling, where one that polled every few
+    milliseconds used several.
+    """
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    channel = connect_with(store, identity, binary).map_err(detail)?
+    peer = channel.transport.peer()
+    _ = channel.transport.close()
+    engine = match peer?.pid:
+        Some(pid) => pid
+        None => return Err("the engine's socket names no process")
+    before = process_tree_usage(engine)?.cpu_ns
+    sleep(Duration.from_secs(IDLE_SECONDS))
+    used = process_tree_usage(engine)?.cpu_ns - before
+    assert used < IDLE_CPU_NS, f"the idle engine and its residents used {used} ns of CPU in {IDLE_SECONDS} s"
+    return Ok(None)
 
 
 def run_direct(binary: str, source: Path, directory: Path) -> Result[None, str]:
@@ -243,6 +289,263 @@ def client_submission_reads(rows: list[JsonValue], store: Path) -> Result[tuple[
     return Ok((before, after))
 
 
+pub def test_a_settlement_ended_at_any_boundary_leaves_the_store_whole() -> Result[None, str]:
+    """
+    The crash matrix. A settlement ended at a named boundary of a request (before it reads its first request, once
+    the request reached it, after its capture, just before and just after its publication commits, or while it holds
+    its caller's lease) leaves the store at its earlier generation, or at its new one once the publication committed,
+    never between. Its coordinator reaps it with its own exit and refuses its caller before the commit, and the same
+    engine then serves the next build with the same output. An arming file that names no boundary changes nothing.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for boundary in ["waiting", "submitted", "captured", "publishing", "committed", "releasing", "nowhere"]:
+        settlement_row(binary, root, boundary)?
+    return Ok(None)
+
+
+def settlement_row(binary: str, root: Path, boundary: str) -> Result[None, str]:
+    """One row of the matrix: the build that loses its settlement at `boundary`, then the same engine's next build."""
+    store, source = edited_project(binary, root, boundary)?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath(f"{boundary}-trace")
+    printed = run_with_fault(binary, source, store, boundary, trace)?
+    after = store_result(snapshot(store))?.generation
+    if boundary in ["waiting", "submitted", "captured", "publishing"]:
+        if let Some(_) = printed:
+            return Err(f"a build whose settlement ended at {boundary} completed")
+        assert after == before, f"a settlement ended at {boundary} moved the store from {before} to {after}"
+    else:
+        assert after > before, f"the publication before the {boundary} boundary is missing"
+    if boundary in ["releasing", "nowhere"]:
+        match printed:
+            Some(output) => assert output == "admitted\n", f"the build ended at {boundary} printed {output}"
+            None => return Err(f"the program of the build ended at {boundary} did not run")
+    # A lease ends after its caller has gone, so the loss at `releasing` may reach the trace after the build returned.
+    mut expected = 1
+    if boundary == "nowhere":
+        expected = 0
+    lost = traced_within(trace, "engine lost settlement: ", expected, ORPHAN_BOUND_MILLIS)?
+    if boundary == "nowhere":
+        assert len(lost) == 0, f"an arming file that names no boundary lost {lost}"
+    else:
+        assert len(lost) == 1, f"the engine lost {len(lost)} settlements at {boundary}: {lost}"
+        assert " child exited 86 after: " in lost[0], f"the settlement lost at {boundary} was reaped as {lost[0]}"
+    if boundary == "waiting":
+        # Whether the coordinator's first write or its first read found the settlement gone; both refuse alike.
+        println(f"a settlement ended before its first request: {lost[0]}")
+    # The coordinator that lost the settlement holds the store's lifetime lock, so it alone serves the next build.
+    coordinator = traced_pid(trace, "engine settlement started: ", "coordinator")?
+    run_client_project(binary, source, store, None)?
+    assert running(coordinator)?, f"the engine that lost its settlement at {boundary} did not serve the next build"
+    stop_example_engine(binary, store)?
+    return Ok(None)
+
+
+pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole() -> Result[None, str]:
+    """
+    A coordinator that ends as it relays its settlement's capture leaves the store at its earlier generation or at its
+    new one, and the store opens cleanly; it and its settlement are gone within the bound. Its caller, in a home of the
+    test's own, submits the request once more to a fresh engine, which builds the same program with the same output:
+    one resubmission, in that home's journal and in the report. `oven owner stop` then leaves none of its residents.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    home = linked_home(root.joinpath("home"))?
+    store, source = edited_project(binary, root, "relaying")?
+    before = store_result(snapshot(store))?.generation
+    trace = root.joinpath("relaying-trace")
+    report, printed = resubmitted_run(binary, home, source, store, trace)?
+    assert printed == "admitted\n", f"the resubmitted build printed {printed}"
+    assert required_int(report, "engine_resubmissions")? == 1, "the report counts another number of resubmissions"
+    journal = io_result(home.joinpath("owners").joinpath("engine-resubmissions").read_text("utf-8", "strict"))?
+    entries = [entry for entry in journal.split("\n") if entry != ""]
+    assert len(entries) == 1, f"the home's journal records {entries}"
+    mut serving: list[str] = []
+    for started in started_settlements(trace)?:
+        if running(started[0])?:
+            if started[0] not in serving:
+                serving.append(started[0])
+        else:
+            ended_within(started[1], ORPHAN_BOUND_MILLIS)?
+    assert len(serving) == 1, f"{len(serving)} engines serve the store after the resubmission"
+    after = store_result(snapshot(store))?.generation
+    assert after >= before, f"a coordinator ended under its settlement moved the store from {before} to {after}"
+    owner_stop(binary, home, store)?
+    ended_within(serving[0], ORPHAN_BOUND_MILLIS)?
+    for started in started_settlements(trace)?:
+        ended_within(started[1], ORPHAN_BOUND_MILLIS)?
+    left = residents_within(home, WORKER_RETIRE_MILLIS)?
+    assert len(left) == 0, f"`oven owner stop` left the home's residents {left}"
+    return Ok(None)
+
+
+def linked_home(home: Path) -> Result[Path, str]:
+    """
+    A home of the test's own: each entry links to the installed home's entry of the same name, except `owners`, which
+    is its own, so the engines, compiler workers and resubmission journal of its commands are its own.
+    """
+    installed = Path(get_or("INCAN_HOME", ""))
+    io_result(home.joinpath("owners").mkdir(true, true))?
+    for entry in io_result(installed.iterdir())?:
+        if entry.name() != "owners":
+            io_result(home.joinpath(entry.name()).symlink_to(entry))?
+    return Ok(home)
+
+
+def resubmitted_run(
+    binary: str,
+    home: Path,
+    source: Path,
+    store: Path,
+    trace: Path,
+) -> Result[tuple[JsonValue, str], str]:
+    """
+    Run `source` from `home` with the switch armed once for `relaying`, its engines traced into `trace` and the
+    engine report on; the report and what the program printed. The run must succeed.
+    """
+    io_result(trace.mkdir(true, true))?
+    armed = trace.parent().joinpath("relaying-armed")
+    io_result(armed.write_text("relaying", "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).arg("--engine-report").env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    command.env("INCAN_ENGINE_INTERNAL_FAULT", armed.0).env("INCAN_ENGINE_TRACE", trace.0)
+    outcome = command.output().map_err((error) => str(error))?
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"the resubmitted run failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok((command_proof(outcome.stdout)?, "\n".join(output.split("\n")[1:])))
+
+
+def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
+    """
+    `oven owner stop` for `home` and `store`, through the `oven` beside `binary`: the engines serving `store` stop and
+    the home's compiler workers retire. Naming the store keeps the stop off every other store's engines.
+    """
+    oven = Path(binary).parent().joinpath("oven")
+    mut command = Command.new(oven.0)
+    command.args(["owner", "stop"]).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"oven owner stop failed: {str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    return Ok(None)
+
+
+def residents_within(home: Path, bound: u64) -> Result[list[str], str]:
+    """The processes that still name `home` once none does, or once `bound` milliseconds have passed."""
+    started = Instant.now()
+    mut left = residents_of(home)?
+    while len(left) > 0 and started.elapsed() < Duration.from_millis(bound):
+        sleep(Duration.from_millis(100))
+        left = residents_of(home)?
+    return Ok(left)
+
+
+def residents_of(home: Path) -> Result[list[str], str]:
+    """The running processes whose command line names `home`: its engines' and compiler workers' processes."""
+    outcome = Command.new("ps").args(["-axo", "pid=,command="]).output().map_err((error) => str(error))?
+    listing = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    return Ok([line for line in listing.split("\n") if home.0 in line])
+
+
+def started_settlements(trace: Path) -> Result[list[list[str]], str]:
+    """Each traced settlement start, as its coordinator's process id and its own."""
+    mut started: list[list[str]] = []
+    for line in traced(trace, "engine settlement started: ")?:
+        mut pair: list[str] = ["", ""]
+        for word in line.split(" "):
+            if word.startswith("coordinator="):
+                pair[0] = word[len("coordinator="):]
+            elif word.startswith("settlement="):
+                pair[1] = word[len("settlement="):]
+        started.append(pair)
+    return Ok(started)
+
+
+def edited_project(binary: str, root: Path, name: str) -> Result[tuple[Path, Path], str]:
+    """
+    A project and its store, built once by an engine that is then stopped, with the entry edited so that its next
+    build compiles and publishes instead of reusing the first.
+    """
+    store = root.joinpath(f"{name}-bakery")
+    source = client_project(root.joinpath(f"{name}-project"))?
+    run_client_project(binary, source, store, None)?
+    stop_example_engine(binary, store)?
+    io_result(source.write_text(EDITED_ENTRY, "utf-8", "strict", None))?
+    return Ok((store, source))
+
+
+def run_with_fault(binary: str, source: Path, store: Path, boundary: str, trace: Path) -> Result[Option[str], str]:
+    """
+    Run `source` through an engine started with the crash-matrix switch armed once for `boundary` and its trace in
+    `trace`; what the program printed when the run succeeded, None when it was refused.
+    """
+    io_result(trace.mkdir(true, true))?
+    armed = trace.parent().joinpath(f"{boundary}-armed")
+    io_result(armed.write_text(boundary, "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_INTERNAL_FAULT", armed.0)
+    command.env("INCAN_ENGINE_TRACE", trace.0)
+    outcome = command.output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Ok(None)
+    return Ok(Some(str(from_utf8(outcome.stdout).map_err((error) => str(error))?)))
+
+
+def traced(trace: Path, prefix: str) -> Result[list[str], str]:
+    """Each distinct line of the engine's trace that starts with `prefix`, from every file in the directory."""
+    mut found: list[str] = []
+    for path in io_result(trace.glob("*"))?:
+        match path.read_text("utf-8", "strict"):
+            Ok(text) =>
+                for line in text.split("\n"):
+                    if prefix in line:
+                        entry = prefix + line.split(prefix)[1].split("\"")[0]
+                        if entry not in found:
+                            found.append(entry)
+            Err(_) => pass
+    return Ok(found)
+
+
+def traced_within(trace: Path, prefix: str, expected: int, bound: u64) -> Result[list[str], str]:
+    """The traced lines starting with `prefix` once `expected` of them have appeared, waiting at most `bound` ms."""
+    started = Instant.now()
+    mut found = traced(trace, prefix)?
+    while len(found) < expected and started.elapsed() < Duration.from_millis(bound):
+        sleep(Duration.from_millis(50))
+        found = traced(trace, prefix)?
+    return Ok(found)
+
+
+def traced_pid(trace: Path, prefix: str, field: str) -> Result[str, str]:
+    """The process id that `field=` names in the first traced line starting with `prefix`."""
+    lines = traced(trace, prefix)?
+    if len(lines) == 0:
+        return Err(f"the engine traced no `{prefix}` line")
+    for word in lines[0].split(" "):
+        if word.startswith(field + "="):
+            return Ok(word[len(field) + 1:])
+    return Err(f"`{lines[0]}` names no {field}")
+
+
+def running(pid: str) -> Result[bool, str]:
+    """Whether a process with id `pid` still exists."""
+    outcome = Command.new("kill").args(["-0", pid]).output().map_err((error) => str(error))?
+    return Ok(outcome.status.success())
+
+
+def ended_within(pid: str, bound: u64) -> Result[None, str]:
+    """Wait for process `pid` to end, for at most `bound` milliseconds."""
+    started = Instant.now()
+    while running(pid)?:
+        if started.elapsed() > Duration.from_millis(bound):
+            return Err(f"process {pid} still runs {bound} ms after its coordinator ended")
+        sleep(Duration.from_millis(50))
+    return Ok(None)
+
+
 pub def test_a_caller_waits_for_a_busy_engine_to_answer_hello() -> Result[None, str]:
     """
     An engine answers Hello between requests, so a caller that connects while another caller's build runs is greeted
@@ -322,4 +625,214 @@ def greet_after_a_build(listener: Listener, identity: Identity, store: Path) -> 
     # An engine keeps a greeted caller open; this one reads until the caller closes its end.
     while client.channel.receive().is_ok():
         pass
+    return Ok(None)
+
+
+pub def test_an_idle_compiler_worker_holds_nothing_and_keeps_its_process() -> Result[None, str]:
+    """
+    Four builds of one program, each after an edit, run on one compiler worker that keeps what they read: its resident
+    stores hold values after each build, for the next one. Once its release window passes, it drops them all on the
+    same process, and the next edit is built by that process, which reuses the unchanged function's Plan.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("idle-bakery")
+    trace = root.joinpath("idle-trace")
+    io_result(trace.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    source = root.joinpath("idle.incn")
+    for edit in range(4):
+        _ = idle_probe_run(binary, source, store, trace, edit)?
+    built = resident_rows(trace)?
+    workers = [process for process in built.keys() if len(built[process]) >= 4]
+    assert len(workers) == 1, f"four builds did not run on one compiler worker: {built}"
+    worker = workers[0]
+    for kept in built[worker][1:]:
+        assert sum(kept) > 0, f"the worker kept nothing between builds: {built[worker]}"
+    sleep(Duration.from_secs(PAST_WORKER_RELEASE_SECONDS))
+    idle = resident_rows(trace)?[worker]
+    assert len(idle) == len(built[worker]) + 1, f"the worker reported no idle turn: {idle}"
+    assert sum(idle[-1]) == 0, f"the idle worker still holds {idle[-1]}"
+    report = idle_probe_run(binary, source, store, trace, 4)?
+    stop_example_engine(binary, store)?
+    assert len(resident_rows(trace)?[worker]) > len(idle), "another process built the edit after the idle turn"
+    assert proof_count(report, "plan_function_reuses")? > 0, "the edit after the idle turn reused no Plan"
+    return Ok(None)
+
+
+def idle_probe_run(binary: str, source: Path, store: Path, trace: Path, edit: int) -> Result[JsonValue, str]:
+    """
+    Write the probe with `edit` in its entry, build and run it with the worker's release window shortened and its
+    resident stores traced, and return the engine's report.
+    """
+    unrelated = "def unrelated(value: int) -> int:\n    return value + 1\n\n\n"
+    entry = f"def main() -> None:\n    edit = {edit}\n    if edit >= 0:\n        println(\"admitted\")\n"
+    io_result(source.write_text(unrelated + entry + "    println(unrelated(41))\n", "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).args(["--profile", "release", "--engine-report"])
+    command.env("INCAN_BAKERY", store.0).env("INCAN_ENGINE_TRACE", trace.0).env("INCAN_NATIVE_TIMING", "1")
+    command.env("INCAN_WORKER_RELEASE_BOUND_MILLIS", WORKER_RELEASE_MILLIS)
+    outcome = command.output().map_err((error) => str(error))?
+    output = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success() or not output.endswith("admitted\n42\n"):
+        return Err(f"idle probe edit {edit}: status={outcome.status.code()} stdout={output}")
+    return command_proof(outcome.stdout)
+
+
+def resident_rows(trace: Path) -> Result[Dict[int, list[list[int]]], str]:
+    """Each compiler process's resident-store readings in the trace, in order: the values each store kept."""
+    mut rows: Dict[int, list[list[int]]] = {}
+    for path in io_result(trace.glob("engine-compiler-*.jsonl"))?:
+        for line in io_result(path.read_text("utf-8", "strict"))?.split("\n"):
+            if line == "" or not json_text_is(parse_json(line)?, "operation", "native_timing"):
+                continue
+            key = required_text(parse_json(line)?, "key")?
+            if not key.startswith("resident-stores: "):
+                continue
+            reading = parse_json(key[len("resident-stores: "):])?
+            process = required_int(reading, "process")?
+            mut values: list[int] = []
+            for kept in json_result(json_result(reading.require("stores"))?.expect_array())?:
+                values.append(required_int(kept, "values")?)
+            if process not in rows:
+                rows[process] = []
+            rows[process].append(values)
+    return Ok(rows)
+
+
+pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None, str]:
+    """
+    A client whose engine goes away under its request (the stream ends without an answer and no process holds the
+    engine's lifetime lock) names it, records it in its journal and submits the request once more to a new engine;
+    when that one goes away too, the command fails naming both losses. An engine that refuses the request and closes
+    is answered by its refusal alone, and nothing is submitted again. So is one that refuses and closes before the
+    request is written: the write fails, and the client reports the refusal it finds rather than the failed write. A
+    full journal drops its oldest entry for the new one.
+    """
+    scratch = scratch_directory()?
+    store = scratch.path().joinpath("store")
+    io_result(store.mkdir(true, true))?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    mut identity = service_identity(store)?
+    identity.service_generation = service_generation(binary)?
+    selected = endpoint(store, identity).map_err(detail)?
+    journal = scratch.path().joinpath("owners").joinpath("engine-resubmissions")
+    io_result(journal.parent().mkdir(true, true))?
+    older = "\n".join([f"older {index}" for index in range(RESUBMISSION_ENTRIES)]) + "\n"
+    io_result(journal.write_text(older, "utf-8", "strict", None))?
+    submit = Submit(
+        command="build",
+        view="probe",
+        input_selection="debug",
+        requested_roots=store.0,
+        options="",
+        observation_policy="",
+    )
+    listener = listen(selected.socket, true)?
+    leaving = spawn(() => leave_requests(listener, identity, store, ["", "", "the probe engine refuses this request"]))
+    kept = ResubmissionJournal(path=journal)
+    mut lost = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
+    twice = lost.answered(submit, connect_with(store, identity, binary).map_err(detail)?)
+    mut refused = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
+    once = refused.answered(submit, connect_with(store, identity, binary).map_err(detail)?)
+    match leaving.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("the leaving engine thread panicked")
+    match twice:
+        Ok(_) => return Err("a request whose engines both went away completed")
+        Err(reason) => assert "lost its new engine too" in reason, reason
+    assert lost.resubmissions == 1, f"the client submitted the request again {lost.resubmissions} times"
+    match once:
+        Ok(_) => return Err("a refused request completed")
+        Err(reason) => assert reason == "the probe engine refuses this request", reason
+    assert refused.resubmissions == 0, "a refused request was submitted again"
+    discard_file(Path(selected.socket))
+    relistener = listen(selected.socket, true)?
+    closing = spawn(() => refuse_and_close(relistener, identity, store))
+    early = connect_with(store, identity, binary).map_err(detail)?
+    match closing.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("the refusing engine thread panicked")
+    mut unwritten = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
+    match unwritten.answered(submit, early):
+        Ok(_) => return Err("a request refused before it was written completed")
+        Err(reason) => assert reason == "the probe engine refused before the request", reason
+    assert unwritten.resubmissions == 0, "a request refused before it was written was submitted again"
+    recorded = [line for line in io_result(journal.read_text("utf-8", "strict"))?.split("\n") if line != ""]
+    assert len(recorded) == RESUBMISSION_ENTRIES, f"the journal keeps {len(recorded)} entries"
+    assert recorded[0] == "older 1", f"the journal's oldest kept entry is {recorded[0]}"
+    newest = recorded[len(recorded) - 1]
+    assert newest.startswith(store.0 + "\t"), f"the journal's newest entry is {newest}"
+    return Ok(None)
+
+
+def leave_requests(listener: Listener, identity: Identity, store: Path, refusals: list[str]) -> Result[None, str]:
+    """
+    Serve one caller per entry of `refusals` as an engine that goes away under each request: greet the caller, read
+    its request, refuse it when the entry is a reason, and close. It never holds the lifetime lock, as an engine that
+    has exited does not.
+    """
+    mut accepting = listener
+    for refusal in refusals:
+        caller = accepting.accept()?
+        state = ServiceState(identity=identity, store=store, last_active=0)
+        mut client = greet(Channel(transport=caller), state).map_err(detail)?
+        # The caller acknowledges its Welcome before it sends the request.
+        mut frame = client.channel.receive().map_err(detail)?
+        while is_control(frame.message):
+            frame = client.channel.receive().map_err(detail)?
+        if refusal != "":
+            reason = Refusal(kind=RefusalKind.Busy, detail=refusal)
+            send_refusal(client.channel, frame.header.request, reason, "Submit").map_err(detail)?
+        _ = client.channel.transport.close()
+    return Ok(None)
+
+
+def refuse_and_close(listener: Listener, identity: Identity, store: Path) -> Result[None, str]:
+    """Greet one caller, refuse its request before reading it, and close, as an engine that ends before the write."""
+    mut accepting = listener
+    caller = accepting.accept()?
+    state = ServiceState(identity=identity, store=store, last_active=0)
+    mut client = greet(Channel(transport=caller), state).map_err(detail)?
+    # The caller's acknowledgment of its Welcome ends its handshake; only its request is still to come.
+    _ = client.channel.receive().map_err(detail)?
+    reason = Refusal(kind=RefusalKind.Busy, detail="the probe engine refused before the request")
+    send_refusal(client.channel, zero_id(), reason, "Submit").map_err(detail)?
+    _ = client.channel.transport.close()
+    return Ok(None)
+
+
+pub def test_clients_recording_at_once_keep_every_entry_of_a_full_journal() -> Result[None, str]:
+    """
+    Two clients that record resubmissions at the same moment both keep every entry, and a journal that is already full
+    drops only its oldest entries for theirs: each append and the trim it makes happen under the journal's lock.
+    """
+    scratch = scratch_directory()?
+    path = scratch.path().joinpath("owners").joinpath("engine-resubmissions")
+    io_result(path.parent().mkdir(true, true))?
+    older = "\n".join([f"older {index}" for index in range(RESUBMISSION_ENTRIES)]) + "\n"
+    io_result(path.write_text(older, "utf-8", "strict", None))?
+    first = spawn(() => record_resubmissions(path, "first"))
+    second = spawn(() => record_resubmissions(path, "second"))
+    match first.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("the first recording client panicked")
+    match second.join():
+        Ok(outcome) => outcome?
+        Err(_) => return Err("the second recording client panicked")
+    recorded = [line for line in io_result(path.read_text("utf-8", "strict"))?.split("\n") if line != ""]
+    assert len(recorded) == RESUBMISSION_ENTRIES, f"the journal keeps {len(recorded)} entries"
+    assert recorded[0] == f"older {2 * CONCURRENT_ENTRIES}", f"the journal's oldest kept entry is {recorded[0]}"
+    for client in ["first", "second"]:
+        for index in range(CONCURRENT_ENTRIES):
+            entry = f"/{client}\tlost {index}"
+            assert entry in recorded, f"the journal lost `{entry}`"
+    return Ok(None)
+
+
+def record_resubmissions(path: Path, client: str) -> Result[None, str]:
+    """Record `CONCURRENT_ENTRIES` resubmissions for the store `/client`, one after another."""
+    journal = ResubmissionJournal(path=path)
+    for index in range(CONCURRENT_ENTRIES):
+        journal.record(Path(f"/{client}"), f"lost {index}")?
     return Ok(None)

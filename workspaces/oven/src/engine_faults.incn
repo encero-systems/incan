@@ -1,0 +1,51 @@
+"""
+An internal switch for the engine's crash matrix: it ends one engine process at one named boundary of a request, as a
+crash there would, so a test can prove that each boundary completes durably or rolls back with every lock released.
+
+The switch names an arming file whose content names the boundary. The first process to reach that boundary removes
+the file and ends; every later process, the same engine's next settlement included, carries on. It is read only at
+the boundaries. Unset, it costs one environment lookup there; a file that names no boundary is never removed.
+"""
+
+from rust::std::process import exit
+from std.environ import get_or
+from std.fs import Path
+
+# The internal setting a crash-matrix test gives the engine it starts; no command or document offers it.
+const FAULT_SETTING: str = "INCAN_ENGINE_INTERNAL_FAULT"
+# The status a process ended by the switch exits with, which no ordinary end uses.
+const FAULT_STATUS: i32 = 86
+
+
+pub enum FaultBoundary(str):
+    """A point in a request at which the crash matrix can end the settlement or the coordinator serving it."""
+
+    # A settlement has started and has not read its first request; the coordinator is about to submit one.
+    Waiting = "waiting"
+    # The request has reached the settlement; nothing of it is captured yet.
+    Submitted = "submitted"
+    # The capture is announced to the coordinator; nothing is published yet.
+    Captured = "captured"
+    # The result's publication is staged and about to commit.
+    Publishing = "publishing"
+    # The publication has committed; the completion is not sent yet.
+    Committed = "committed"
+    # The caller has asked to release its execution lease, which the settlement still holds.
+    Releasing = "releasing"
+    # The coordinator is relaying its settlement's capture to the caller; the settlement works on.
+    Relaying = "relaying"
+
+
+pub def fault_at(boundary: FaultBoundary) -> None:
+    """
+    End this process with status 86 when the arming file names `boundary` and this process is the one that removes
+    it; otherwise do nothing.
+    """
+    armed = get_or(FAULT_SETTING, "")
+    if armed == "":
+        return
+    match Path(armed).read_text("utf-8", "strict"):
+        Ok(named) =>
+            if named.strip() == boundary.value() and Path(armed).unlink().is_ok():
+                exit(FAULT_STATUS)
+        Err(_) => pass

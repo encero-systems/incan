@@ -66,6 +66,7 @@ pub(crate) fn serve(arguments: &[String]) -> Result<(), Box<dyn std::error::Erro
                 incan_platform::release_free_heap();
                 incan_worker_host_native::complete_record(&mut host, reply, footprint(), live_heap());
             }
+            WorkerActivation::Idle => release_idle(),
         }
     }
     Ok(())
@@ -123,6 +124,23 @@ fn run(
         WorkerCommand::RustImports => crate::rust_imports::export(arguments).map(|()| 0)?,
     };
     Ok(ActivationOutcome::Exited(status.into()))
+}
+
+/// The idle turn: drop everything kept for the next request, store by store, and return the freed heap, keeping the
+/// process; the trace records what is left, which is nothing.
+fn release_idle() {
+    crate::frontend::decoded_pages::release();
+    crate::frontend::namespace_pages::release_resident();
+    incan_frontend::loaf_index::release_every_loaf_reading();
+    incan_lowering::resident_products::release_resident();
+    incan_platform::release_free_heap();
+    tracing::trace!(
+        target: "incan::invocation",
+        physical_bytes = footprint(),
+        live_bytes = live_heap(),
+        "compiler worker idle"
+    );
+    crate::native_timing::record_resident_stores(&resident_stores());
 }
 
 /// What this worker keeps between requests, store by store: the values kept and the bytes they were read from.
