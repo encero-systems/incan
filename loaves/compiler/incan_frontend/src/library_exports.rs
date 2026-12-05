@@ -256,7 +256,7 @@ pub struct CheckedTypeBound {
     pub type_args: Vec<ResolvedType>,
     pub module_path: Option<Vec<String>>,
     pub implementation_type_params: Vec<ImplementationTypeParamInfo>,
-    /// Whether the checker inferred this `Eq` or `Hash` bound from the callable's body (#1758).
+    /// Whether the checker inferred this requirement from the callable's body.
     pub inferred: bool,
 }
 

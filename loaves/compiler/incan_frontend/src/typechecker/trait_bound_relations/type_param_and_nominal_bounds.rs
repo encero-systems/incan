@@ -4,6 +4,11 @@ use super::{
     DeriveId, HashMap, ResolvedType, SymbolKind, TraitId, TypeBoundInfo, TypeChecker, TypeInfo, builtin_traits,
     derives, numerics, substitute_resolved_type,
 };
+use crate::api_metadata::ApiDeclaration;
+use crate::ast::BinaryOp;
+use crate::library_manifest::declaration_records::DeclarationFacet;
+use crate::typechecker::check_expr::binary_operator_dunder;
+use incan_lang::lang::stdlib;
 use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOrigin};
 
 impl TypeChecker {
@@ -125,6 +130,71 @@ impl TypeChecker {
             )
             && self.bound_is_builtin_trait(bound, trait_id))
         .then_some(trait_id)
+    }
+
+    /// Identify the checked standard trait's arithmetic operator when an unbounded generic body can use it.
+    ///
+    /// An importing source module can retain the declaration's identity without having the trait in scope. Read that
+    /// declaration's named signature when this activation has not loaded its methods.
+    pub(in crate::typechecker) fn callable_arithmetic_bound_operator(&self, bound: &TypeBoundInfo) -> Option<BinaryOp> {
+        let module_path = bound.module_path.as_deref()?;
+        if bound.type_args.len() != 2 || !module_path.first().is_some_and(|root| root == stdlib::STDLIB_ROOT) {
+            return None;
+        }
+        let operator = |method: &str| {
+            [BinaryOp::Add, BinaryOp::Sub, BinaryOp::Mul]
+                .into_iter()
+                .find(|&op| binary_operator_dunder(op) == Some(method))
+        };
+        let name = Self::type_bound_source_name(bound);
+        let key = format!("{}.{name}", module_path.join("."));
+        let visible = self.dependency_module_traits.get(&key).or_else(|| {
+            self.checked_stdlib_trait_path(&bound.name)
+                .filter(|path| {
+                    path.split_last()
+                        .is_some_and(|(item, owner)| item == name && owner == module_path)
+                })
+                .and_then(|_| self.lookup_semantic_trait_info(&bound.name))
+        });
+        if let Some(info) = visible {
+            if info.type_params.len() != 2 || info.methods.len() != 1 {
+                return None;
+            }
+            return info.methods.keys().next().and_then(|method| operator(method));
+        }
+
+        let (loaf, module) = self.loaf_module(module_path)?;
+        let declaration = module
+            .iter()
+            .map(String::as_str)
+            .chain(std::iter::once(name))
+            .collect::<Vec<_>>()
+            .join("::");
+        let Ok(Some(mut facts)) = self
+            .loaves
+            .declaration_facts(&loaf, DeclarationFacet::Signature, &declaration)
+        else {
+            return None;
+        };
+        if facts.len() != 1 {
+            return None;
+        }
+        let Some(Ok(ApiDeclaration::Trait(trait_decl))) = facts.pop().map(serde_json::from_value) else {
+            return None;
+        };
+        match trait_decl.methods.as_slice() {
+            [method] if trait_decl.type_params.len() == 2 => operator(&method.name),
+            _ => None,
+        }
+    }
+
+    /// An executable's modules and a library's own source share requirements through their checked declarations.
+    pub(in crate::typechecker) fn callable_source_is_in_current_project(&self, identity: &CanonicalSymbolId) -> bool {
+        match &identity.origin {
+            SymbolOrigin::Module(_) => true,
+            SymbolOrigin::Package { library, .. } => self.symbols.package_identity() == Some(library.as_str()),
+            SymbolOrigin::RustCrate(_) | SymbolOrigin::Builtin => false,
+        }
     }
 
     /// Return whether an active type parameter explicitly or transitively carries one builtin trait bound.

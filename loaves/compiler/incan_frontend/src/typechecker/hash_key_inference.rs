@@ -30,6 +30,8 @@ use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::surface::types::{self as surface_types, SurfaceTypeId};
 use incan_lang::lang::types::collections::CollectionTypeId;
 
+mod body_bounds;
+
 /// A generic callable of one module, named the way the module's own calls reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(in crate::typechecker) enum HashKeyCallable {
@@ -47,6 +49,7 @@ pub(in crate::typechecker) enum HashKeyCallable {
 /// One generic callable's declaration, prepared for the inference.
 struct ScanTarget<'a> {
     callable: HashKeyCallable,
+    generic_params: &'a [TypeParam],
     type_params: Vec<String>,
     params: Vec<(String, ParamKind, ResolvedType)>,
     return_type: ResolvedType,
@@ -135,7 +138,8 @@ impl TypeChecker {
         if targets.is_empty() {
             return;
         }
-        let influences = self.hash_key_influences(&targets);
+        let (influences, body_bounds) = self.collect_callable_influences(&targets);
+        let supplied = body_bounds.into_signature_bounds(self, &targets);
         let (requirements, _) = resolve_influences(&influences);
         let mut ordered = requirements.into_iter().collect::<Vec<_>>();
         ordered.sort();
@@ -151,17 +155,29 @@ impl TypeChecker {
                 self.hash_key_inference.local_requirements.push((callable, type_params));
             }
         }
+        self.install_callable_signature_bounds(declarations, supplied);
     }
 
     /// Scan each source body exactly once into local requirements and symbolic transfers. Resolution consumes these
     /// facts without retaining the source body or invoking expression checking.
-    fn hash_key_influences(&self, targets: &[ScanTarget<'_>]) -> HashKeyInfluences {
+    fn collect_callable_influences(&self, targets: &[ScanTarget<'_>]) -> (HashKeyInfluences, body_bounds::BodyBounds) {
         let mut influences = HashKeyInfluences::default();
-        for target in targets {
-            influences.rows.push(self.hash_key_influence(target, targets));
+        let mut body_bounds = body_bounds::BodyBounds::new(self, targets);
+        for (index, target) in targets.iter().enumerate() {
+            influences.rows.push(self.hash_key_influence(
+                target,
+                targets,
+                &mut body_bounds.for_target(self, targets, index),
+            ));
             influences.body_scans += 1;
         }
-        influences
+        (influences, body_bounds)
+    }
+
+    /// Project the unchanged hash-key inference facts for comparison with the legacy checker.
+    #[cfg(test)]
+    fn hash_key_influences(&self, targets: &[ScanTarget<'_>]) -> HashKeyInfluences {
+        self.collect_callable_influences(targets).0
     }
 
     /// Collect the generic functions and methods of `declarations` that have a body.
@@ -172,6 +188,7 @@ impl TypeChecker {
                 Declaration::Function(function) if !function.type_params.is_empty() => {
                     targets.push(ScanTarget {
                         callable: HashKeyCallable::Function(function.name.clone()),
+                        generic_params: &function.type_params,
                         type_params: self.hash_key_candidate_type_params(&function.type_params),
                         params: self.hash_key_scan_params(&function.params),
                         return_type: resolve_type(&function.return_type.node, &self.symbols),
@@ -184,6 +201,7 @@ impl TypeChecker {
                 Declaration::Newtype(newtype) => {
                     self.push_method_targets(&newtype.name, &newtype.methods, &mut targets);
                 }
+                Declaration::Trait(trait_) => self.push_method_targets(&trait_.name, &trait_.methods, &mut targets),
                 _ => {}
             }
         }
@@ -206,7 +224,12 @@ impl TypeChecker {
                     owner: owner.to_string(),
                     method: method.node.name.clone(),
                 },
-                type_params: self.hash_key_candidate_type_params(&method.node.type_params),
+                generic_params: &method.node.type_params,
+                type_params: if self.lookup_semantic_trait_info(owner).is_some() {
+                    Vec::new()
+                } else {
+                    self.hash_key_candidate_type_params(&method.node.type_params)
+                },
                 params: self.hash_key_scan_params(&method.node.params),
                 return_type: resolve_type(&method.node.return_type.node, &self.symbols),
                 body,
@@ -262,6 +285,9 @@ impl TypeChecker {
                 }
             }
             HashKeyCallable::Method { owner, method } => {
+                if let Some(trait_) = self.lookup_semantic_trait_info(owner) {
+                    return trait_.methods.get(method)?.identity.clone();
+                }
                 let methods = match self.lookup_type_info(owner)? {
                     TypeInfo::Model(info) => &info.methods,
                     TypeInfo::Class(info) => &info.methods,
@@ -276,7 +302,12 @@ impl TypeChecker {
 
     /// Return the type parameters of `target` its body hashes, and its local forwarding constraints, without revisiting
     /// syntax during propagation.
-    fn hash_key_influence(&self, target: &ScanTarget<'_>, targets: &[ScanTarget<'_>]) -> HashKeyInfluence {
+    fn hash_key_influence(
+        &self,
+        target: &ScanTarget<'_>,
+        targets: &[ScanTarget<'_>],
+        body_bounds: &mut body_bounds::BodyScan<'_, '_>,
+    ) -> HashKeyInfluence {
         let mut env = target
             .params
             .iter()
@@ -300,7 +331,7 @@ impl TypeChecker {
             }
         }
 
-        self.scan_hash_key_expressions(target, targets, &env, &mut hashed, &mut forwards);
+        self.scan_hash_key_expressions(target, targets, &env, &mut hashed, &mut forwards, body_bounds);
         HashKeyInfluence {
             callable: target.callable.clone(),
             direct: hashed.into_iter().collect(),
@@ -310,6 +341,7 @@ impl TypeChecker {
 
     /// Retain the expression-level direct uses and forwarding constraints after the restricted local environment is
     /// complete. This walk preserves the original scanner's traversal and its conservative treatment of unknowns.
+    #[allow(clippy::too_many_arguments)]
     fn scan_hash_key_expressions(
         &self,
         target: &ScanTarget<'_>,
@@ -317,12 +349,14 @@ impl TypeChecker {
         env: &HashMap<String, ResolvedType>,
         hashed: &mut Vec<String>,
         forwards: &mut Vec<HashKeyForward>,
+        body_bounds: &mut body_bounds::BodyScan<'_, '_>,
     ) {
         let owner = match &target.callable {
             HashKeyCallable::Method { owner, .. } => Some(owner.as_str()),
             HashKeyCallable::Function(_) => None,
         };
         any_expr_in_body(target.body, |expr| {
+            body_bounds.observe(expr, env, owner);
             match expr {
                 Expr::Call(callee, _, args) => {
                     if let (Expr::Ident(name), [CallArg::Positional(source)]) = (&callee.node, args.as_slice())

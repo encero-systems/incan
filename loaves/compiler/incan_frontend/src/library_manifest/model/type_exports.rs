@@ -25,9 +25,7 @@ pub struct TypeBoundExport {
     /// bounds alongside backend-inferred requirements. Older manifests omit the field.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub implementation_type_params: Vec<ImplementationTypeParamExport>,
-    /// An `Eq` or `Hash` bound the compiler inferred because the callable's body hashes the type parameter (#1758),
-    /// rather than one the source declared. A consumer refuses a call for it only when the type argument is known to
-    /// lack the derive. Older manifests omit the field.
+    /// A requirement inferred from a callable's body. Older manifests omit the field.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inferred: bool,
 }
