@@ -439,10 +439,9 @@ impl TypeChecker {
 
     /// Check a trait default's open `Self` receiver against its declared slot rather than a concrete implementation.
     ///
-    /// Standard-library source keeps the checked result open while retaining the slot, signature and declared result
-    /// for Body IR, unless the declared result names neither `Self` nor a type parameter: such a result is the same
-    /// type in every adopter, so it is the call's type, and `?` or an operator can use it (#3153). Other source uses
-    /// the existing generic-method validation (#1561).
+    /// A call on `self` of a method the trait or one of its supertraits declares is typed by that declaration through
+    /// the generic-method validation, wherever the trait lives (#1561, #3894). Standard-library source also retains
+    /// the declared parameters as the call's slot for Body IR.
     pub(super) fn check_trait_self_method_call(
         &mut self,
         call: &MethodCallSite<'_>,
@@ -464,16 +463,8 @@ impl TypeChecker {
             if self.checks_standard_library_source() {
                 self.type_info
                     .traits
-                    .self_method_result_types
-                    .insert(call.span, info.return_type.clone());
-                self.type_info
-                    .traits
                     .self_method_params
                     .insert(call.span, info.params.clone());
-                if is_closed_trait_result(&info.return_type) {
-                    return Some(info.return_type.clone());
-                }
-                return Some(ResolvedType::Unknown);
             }
             return Some(self.check_generic_method_call(
                 call.method,
@@ -615,28 +606,5 @@ impl TypeChecker {
             (Some(carrier), ResolvedType::Generic(_, arguments)) => ResolvedType::Generic(carrier, arguments),
             (_, result) => result,
         })
-    }
-}
-
-/// Whether a trait method's declared result names neither `Self`, a type parameter nor an unknown part, so it is the
-/// same type in every adopter of the trait (#3153).
-fn is_closed_trait_result(ty: &ResolvedType) -> bool {
-    match ty {
-        ResolvedType::SelfType | ResolvedType::TypeVar(_) | ResolvedType::Unknown | ResolvedType::CallSiteInfer => {
-            false
-        }
-        ResolvedType::FrozenList(inner)
-        | ResolvedType::FrozenSet(inner)
-        | ResolvedType::TypeToken(inner)
-        | ResolvedType::Ref(inner)
-        | ResolvedType::RefMut(inner) => is_closed_trait_result(inner),
-        ResolvedType::FrozenDict(key, value) => is_closed_trait_result(key) && is_closed_trait_result(value),
-        ResolvedType::Generic(_, arguments) | ResolvedType::Tuple(arguments) => {
-            arguments.iter().all(is_closed_trait_result)
-        }
-        ResolvedType::Function(params, result) => {
-            params.iter().all(|param| is_closed_trait_result(&param.ty)) && is_closed_trait_result(result)
-        }
-        _ => true,
     }
 }

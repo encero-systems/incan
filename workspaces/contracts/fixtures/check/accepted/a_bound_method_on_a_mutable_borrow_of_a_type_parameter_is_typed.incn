@@ -1,0 +1,28 @@
+# behavior: a method that a type parameter's bound declares is typed by the bound on a mutable borrow of the parameter, as on the parameter itself (#3892)
+# expect-accepted:
+
+trait Source[T]:
+    def __next__(mut self) -> Option[T]: ...
+
+
+model Countdown with Source[int]:
+    left: int
+
+    def __next__(mut self) -> Option[int]:
+        if self.left == 0:
+            return None
+        self.left -= 1
+        return Some(self.left)
+
+
+def advance[I with Source[int]](mut slot: Option[I]) -> int:
+    match slot.as_mut():
+        Some(nested) =>
+            match nested.__next__():
+                Some(item) => return item
+                None => return -1
+        None => return -2
+
+
+def main() -> None:
+    println(advance(Some(Countdown(left=3))))

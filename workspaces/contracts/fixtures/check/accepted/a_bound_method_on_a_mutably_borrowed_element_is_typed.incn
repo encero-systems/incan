@@ -1,0 +1,38 @@
+# behavior: a method without a magic name that a type parameter's bound declares is typed by the bound on the payload of `as_mut()`, on an `Option` local and on an element of a list (#3892)
+# expect-accepted:
+
+trait Gauge:
+    def level(self) -> int: ...
+    def bump(mut self) -> int: ...
+
+
+model Meter with Gauge:
+    reading: int
+
+    def level(self) -> int:
+        return self.reading
+
+    def bump(mut self) -> int:
+        self.reading += 1
+        return self.reading
+
+
+def raise_slot[G with Gauge](mut slot: Option[G]) -> None:
+    match slot.as_mut():
+        Some(meter) =>
+            println(meter.bump())
+            println(meter.level())
+        None => println("empty")
+
+
+def raise_first[G with Gauge](mut slots: list[Option[G]]) -> None:
+    match slots[0].as_mut():
+        Some(meter) =>
+            println(meter.bump())
+            println(meter.level())
+        None => println("empty")
+
+
+def main() -> None:
+    raise_slot(Some(Meter(reading=5)))
+    raise_first([Some(Meter(reading=10))])

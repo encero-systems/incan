@@ -1,0 +1,7 @@
+# behavior: the bounds of a string's `__slice__` called by name are `int`s (#3893)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    value = "abcdef"
+    part = value.__slice__(1, "3")
+    println(part)
