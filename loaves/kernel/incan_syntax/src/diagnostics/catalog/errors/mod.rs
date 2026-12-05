@@ -55,6 +55,7 @@ pub use derive_contract::{
     derive_member_lacks_derive, derive_not_applicable, derive_requires_derive, dunder_conflicts_with_derive,
     dunder_signature_mismatch, operator_not_provided, receiver_on_static_method, sorted_element_not_ordered,
 };
+pub use modules::source_module_outside_root;
 pub use modules::{
     cannot_read_file, circular_import, duplicate_library_export, import_link_loop, import_made_private,
     import_not_exported, import_not_exported_by_module, import_not_reexported_by_namespace,
@@ -96,6 +97,7 @@ pub use syntax::{
     unterminated_byte_string_newline, unterminated_escape_sequence, unterminated_fstring, unterminated_fstring_escape,
     unterminated_string, unterminated_string_newline,
 };
+pub use types::module_used_as_value;
 pub use types::{
     AmbiguousMethodBound, AmbiguousMethodFixes, CallableMarkerRefusal, DisplayPosition, GenericBoundTarget,
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, NativeCalleeGap, ReadOnlyScrutinee,
@@ -185,3 +187,4 @@ pub use types::{
     value_has_no_printed_form, value_not_callable, writable_binding_of_copied_element,
     writable_binding_of_read_only_place, yield_outside_generator,
 };
+pub use types::{binding_without_type, expression_without_type};

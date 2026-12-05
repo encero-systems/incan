@@ -41,6 +41,7 @@ from models import *                          # refused: wildcard (INCAN-P0001)
 - A run of `n` leading dots climbs `n - 1` directories. Each `super` climbs one. A single leading `.` is refused (`INCAN-P0001`).
 - The source root is the `[build] source-root` of `loaf.toml`; else the project's `src/` directory, when present; else the project root, the directory that holds `loaf.toml`.
 - Modules may import each other in a cycle. A module that imports itself is refused (`INCAN-T0001`).
+- A relative path that climbs above the source root is refused at the import (`INCAN-I0001`), even when a file exists there: a file above the source root has no module path.
 
 A module path `a.b` names the first of these files that exists: `a/b.incn`, `a/b.incan`, `a/b/mod.incn`, `a/b/mod.incan`, `a/b/__init__.incn`, `a/b/__init__.incan`.
 
@@ -66,6 +67,8 @@ An import binds a link to the declaration or module it names; an alias or re-exp
 The source position applies its operation after resolution. A call calls a function, constructs a type or invokes another callable member; an annotation uses a type or trait; a value reference reads the selected declaration; and a decorator applies the selected callable. `models.parse(path)` therefore calls the same declaration as `from models import parse`, and `models.Config` names the same declaration as `from models import Config` in annotations and constructor calls.
 
 Refused (`INCAN-T0001`): a namespace does not expose the requested member, including when that member is private, or the head does not provide a namespace for the remaining path. The diagnostic names the namespace and member once. The name `c` bound by `from std.interop import c` is not a module binding; its members, such as `c.i32`, are specified in [`std.interop`](stdlib/interop.md).
+
+A module is a namespace, not a value: it is read only as the head of a qualified name or as a callee. Refused (`INCAN-T0001`): a module named anywhere else, such as `m = math`, `show(math)` or `return math`.
 
 Refused (`INCAN-I0104`): following name links returns to a link already on the active lookup walk. The diagnostic lists the loop in order and identifies where each link is written. A cycle between modules remains accepted when resolving the requested name does not repeat a name link.
 

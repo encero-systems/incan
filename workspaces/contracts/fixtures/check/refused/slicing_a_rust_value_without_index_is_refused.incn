@@ -1,0 +1,10 @@
+# behavior: slicing a Rust value whose type declares no `Index` implementation, a `Mutex[int]`, is refused at the slice, as Rust declares it (#3905)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::sync import Mutex
+
+
+def main() -> None:
+    guard = Mutex.new(3)
+    value = guard[0:1]
+    println("after")

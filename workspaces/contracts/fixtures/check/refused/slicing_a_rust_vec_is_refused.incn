@@ -1,0 +1,11 @@
+# behavior: slicing a Rust `Vec[int]` is refused at the slice: Rust slices it with a range index, whose result is a borrowed view and not a value of its own (#3918)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::vec import Vec
+
+
+def main() -> None:
+    mut values: Vec[int] = Vec.new()
+    values.push(7)
+    part = values[0:1]
+    println("after")

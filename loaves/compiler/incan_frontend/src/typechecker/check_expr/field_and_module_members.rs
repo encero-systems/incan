@@ -134,6 +134,54 @@ impl TypeChecker {
         }
     }
 
+    /// Put the spans `expr` reads as a namespace into a namespace position while `expr` is checked: the base of a
+    /// qualified access and the head of its path (`math` in `math.sqrt(x)`, `pkg.sub` and `pkg` in `pkg.sub.f`), and a
+    /// called name. Returns how many spans were entered, for [`Self::leave_namespace_positions`].
+    pub(super) fn enter_namespace_positions(&mut self, expr: &Spanned<Expr>) -> usize {
+        let entered = self.namespace_position_spans.len();
+        let base = match &expr.node {
+            Expr::Field(base, _) | Expr::MethodCall(base, _, _, _) => Some(base),
+            Expr::Call(callee, _, _) => {
+                self.namespace_position_spans.push(callee.span);
+                match &callee.node {
+                    Expr::Field(base, _) => Some(base),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(base) = base
+            && let Some((_, head_span)) = Self::dotted_namespace_head(base)
+        {
+            self.namespace_position_spans.push(base.span);
+            if head_span != base.span {
+                self.namespace_position_spans.push(head_span);
+            }
+        }
+        self.namespace_position_spans.len() - entered
+    }
+
+    /// Leave the namespace positions [`Self::enter_namespace_positions`] entered.
+    pub(super) fn leave_namespace_positions(&mut self, entered: usize) {
+        let kept = self.namespace_position_spans.len().saturating_sub(entered);
+        self.namespace_position_spans.truncate(kept);
+    }
+
+    /// Return whether a name at `span` is read as a namespace rather than as a value.
+    pub(super) fn is_namespace_position_span(&self, span: Span) -> bool {
+        self.namespace_position_spans
+            .iter()
+            .rev()
+            .any(|&candidate| candidate == span)
+    }
+
+    /// Check the head of a qualified path a member is resolved through, in a namespace position.
+    pub(super) fn check_namespace_head(&mut self, head: &str, head_span: Span) {
+        self.namespace_position_spans.push(head_span);
+        let _ = self.check_ident(head, head_span);
+        self.namespace_position_spans.pop();
+    }
+
     /// The declaring identity of a callable reached through a module binding (`math.sqrt`), from the Loaf that owns
     /// the module or from the program's own module graph.
     ///
@@ -223,3 +271,7 @@ impl TypeChecker {
         ResolvedType::Function(info.params.clone(), Box::new(info.return_type.clone()))
     }
 }
+
+#[cfg(test)]
+#[path = "namespace_values_tests.rs"]
+mod namespace_values_tests;

@@ -310,6 +310,18 @@ pub def original_target() -> int:  # ✅
     return 2
 ```
 
+### Expression or Binding Without a Type
+
+**Error:**
+
+```text
+the compiler could not determine the type of this expression
+```
+
+**Problem:** The check could not determine the type of an expression or a binding (`INCAN-T0139`).
+
+**Solution:** If the diagnostic names a binding, write an annotation that determines its type. For example, write `predicate: (int) -> bool = (item) => item == 7` to give the closure parameter `item` a type. For an expression the checker cannot type, report the expression with the program that contains it.
+
 ## Philosophy: Explicit is Better
 
 Incan intentionally requires explicit handling of:

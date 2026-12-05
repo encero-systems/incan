@@ -45,6 +45,15 @@ pub fn source_module_not_found(
     error.with_hint(format!("Create {files}, or correct the module path"))
 }
 
+/// A parent-relative import climbs above the project's source root, where no module path names a file (#3868).
+pub fn source_module_outside_root(module: &str, span: Span) -> CompileError {
+    CompileError::new(format!("Module `{module}` is outside the project's source root"), span)
+        .with_stable_code("INCAN-I0001")
+        .with_primary_label(format!("`{module}` climbs above the source root"))
+        .with_note("A module is named by its path under the source root; a file above the root has no module path")
+        .with_hint("Move the module under the source root, or import it through a declared Loaf dependency")
+}
+
 /// Import path `std.<module>` does not match any known Incan stdlib module.
 ///
 /// Rust standard library paths must use the `rust::` prefix (e.g. `from rust::std::f64::consts import PI`).

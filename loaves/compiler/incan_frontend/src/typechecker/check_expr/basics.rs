@@ -190,6 +190,14 @@ impl TypeChecker {
             return ResolvedType::Unknown;
         };
         if let Some((kind, ty)) = self.module_identifier_facts(name) {
+            // A name that denotes a namespace has no type: its one fact is the namespace, read where a member is
+            // resolved through it. It cannot be bound, passed, returned or stored.
+            if !self.is_namespace_position_span(span) {
+                self.errors.push(errors::module_used_as_value(name, span));
+                self.type_info.expressions.ident_kinds.insert(span, kind);
+                return ResolvedType::Unknown;
+            }
+            self.namespace_name_spans.insert(span);
             return self.finish_identifier_read(span, kind, ty, source_target);
         }
         let (kind, ty) = match &sym.kind {

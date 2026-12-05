@@ -463,6 +463,9 @@ impl TypeChecker {
             self.errors
                 .push(errors::explicit_call_site_type_args_not_supported(span));
         }
+        if let Some(result) = self.check_immediately_called_closure(callee, call.selected()) {
+            return result;
+        }
         let callee_ty = self.check_expr(callee);
         if let Some(never) = Self::never_after_operands([&callee_ty]) {
             self.check_call_args(args);
@@ -516,13 +519,27 @@ impl TypeChecker {
         result: &ResolvedType,
         call: ResolvedCallSite<'_>,
     ) -> ResolvedType {
-        let first_error = self.errors.len();
+        self.bind_function_value_call(name, params, result, call, None, self.errors.len())
+    }
+
+    /// Validate and publish the held call's slots only when evaluation reaches the call. A directly invoked
+    /// closure supplies the argument types that were already checked to infer its signature.
+    fn bind_function_value_call(
+        &mut self,
+        name: &str,
+        params: &[CallableParam],
+        result: &ResolvedType,
+        call: ResolvedCallSite<'_>,
+        checked_args: Option<Vec<ResolvedType>>,
+        first_error: usize,
+    ) -> ResolvedType {
         let mut type_bindings = std::collections::HashMap::new();
         if let Some(expected) = call.expected_return_ty {
             self.infer_type_param_bindings(result, expected, &mut type_bindings);
         }
         let resolved_params = Self::substitute_callable_params(params, &type_bindings);
-        let arg_types = self.check_call_arg_types_for_params(call.args, &resolved_params);
+        let arg_types =
+            checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &resolved_params));
         if let Some(never) = Self::never_after_operands(&arg_types) {
             return never;
         }
@@ -550,5 +567,32 @@ impl TypeChecker {
             self.record_indirect_input_call(callee_span, &final_params, call.span);
         }
         substitute_resolved_type(result, &type_bindings)
+    }
+
+    /// Infer the parameters of an immediately called closure from its positional arguments (#3902).
+    /// The checked arguments then enter the ordinary held-call binder without being checked again.
+    fn check_immediately_called_closure(
+        &mut self,
+        callee: &Spanned<Expr>,
+        call: ResolvedCallSite<'_>,
+    ) -> Option<ResolvedType> {
+        let mut closure = callee;
+        while let Expr::Paren(inner) = &closure.node {
+            closure = inner;
+        }
+        let Expr::Closure(params, _) = &closure.node else {
+            return None;
+        };
+        if params.len() != call.args.len() || !call.args.iter().all(|arg| matches!(arg, CallArg::Positional(_))) {
+            return None;
+        }
+        let first_error = self.errors.len();
+        let arg_types = self.check_call_arg_types(call.args);
+        let inputs = arg_types.iter().cloned().map(CallableParam::positional).collect();
+        let expected = ResolvedType::Function(inputs, Box::new(ResolvedType::Unknown));
+        let ResolvedType::Function(params, result) = self.check_expr_with_expected(callee, Some(&expected)) else {
+            return Some(ResolvedType::Unknown);
+        };
+        Some(self.bind_function_value_call("the called value", &params, &result, call, Some(arg_types), first_error))
     }
 }
