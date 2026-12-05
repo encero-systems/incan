@@ -111,7 +111,7 @@ fn resolve_owner_self_reference(
 }
 
 /// Return declared type parameter names as a set.
-pub(super) fn type_param_name_set(
+pub(in crate::typechecker) fn type_param_name_set(
     owner_type_params: &[TypeParam],
     method_type_params: &[TypeParam],
 ) -> HashSet<String> {
@@ -122,8 +122,11 @@ pub(super) fn type_param_name_set(
         .collect()
 }
 
-/// Remove type parameters shadowed by inner declarations.
-fn shadow_declared_type_params(ty: ResolvedType, type_param_names: &HashSet<String>) -> ResolvedType {
+/// Give occurrences of the selected declaration's binders their substitutable type-variable representation.
+pub(in crate::typechecker) fn shadow_declared_type_params(
+    ty: ResolvedType,
+    type_param_names: &HashSet<String>,
+) -> ResolvedType {
     match ty {
         ResolvedType::Named(name) | ResolvedType::TypeVar(name) if type_param_names.contains(&name) => {
             ResolvedType::TypeVar(name)
@@ -168,6 +171,9 @@ fn shadow_declared_type_params(ty: ResolvedType, type_param_names: &HashSet<Stri
         ResolvedType::Ref(inner) => ResolvedType::Ref(Box::new(shadow_declared_type_params(*inner, type_param_names))),
         ResolvedType::RefMut(inner) => {
             ResolvedType::RefMut(Box::new(shadow_declared_type_params(*inner, type_param_names)))
+        }
+        ResolvedType::TypeToken(inner) => {
+            ResolvedType::TypeToken(Box::new(shadow_declared_type_params(*inner, type_param_names)))
         }
         other => other,
     }

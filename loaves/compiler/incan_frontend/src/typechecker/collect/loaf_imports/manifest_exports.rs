@@ -9,6 +9,7 @@ use super::{
     partial_export_from_api, partial_export_with_target_defaults, resolved_type_from_manifest_type_ref,
     trait_export_from_api,
 };
+use crate::library_manifest::TypeParamExport;
 use incan_lang::interop::RustItemMetadata;
 
 impl TypeChecker {
@@ -710,6 +711,19 @@ impl TypeChecker {
             )
     }
 
+    /// Borrow the nominal parameters from the exact selected manifest export.
+    pub(super) fn manifest_nominal_type_params<'a>(export: &ManifestExportRef<'a>) -> &'a [TypeParamExport] {
+        match export {
+            ManifestExportRef::Model(model) => &model.type_params,
+            ManifestExportRef::Class(class) => &class.type_params,
+            ManifestExportRef::Enum(en) => &en.type_params,
+            ManifestExportRef::Newtype(newtype) => &newtype.type_params,
+            ManifestExportRef::Trait(trait_export) => &trait_export.type_params,
+            ManifestExportRef::TypeAlias(alias) => &alias.type_params,
+            _ => &[],
+        }
+    }
+
     /// Define one symbol imported from a public library manifest.
     #[allow(clippy::too_many_arguments)] // Keeps provider, projection, alias, and source evidence explicit.
     pub(in crate::typechecker::collect) fn define_pub_import_symbol(
@@ -724,11 +738,7 @@ impl TypeChecker {
     ) {
         let partial_projection =
             self.partial_projection_from_manifest_export(manifest, &local_name, &export, imported_type_aliases, span);
-        let declared_type_params = match &export {
-            ManifestExportRef::Model(model) => model.type_params.clone(),
-            ManifestExportRef::Class(class) => class.type_params.clone(),
-            _ => Vec::new(),
-        };
+        let declared_type_params = Self::manifest_nominal_type_params(&export);
         let canonical = manifest
             .contract_metadata
             .identity_graph
@@ -778,7 +788,7 @@ impl TypeChecker {
         if let Some(identity) = self.public_library_nominal_type_identity(library, manifest, source_name) {
             self.public_library_type_identities.insert(local_name.clone(), identity);
         }
-        self.record_manifest_type_param_bounds(&local_name, &declared_type_params);
+        self.record_manifest_type_param_bounds(&local_name, declared_type_params);
         if let Some(target) = type_alias_target {
             self.record_dependency_import_type_alias_before_change(&local_name);
             self.type_aliases.insert(local_name.clone(), target);

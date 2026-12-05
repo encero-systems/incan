@@ -178,6 +178,19 @@ def wrap[T](value: T) -> int:                           # refused: Stream(item=v
     return 1
 ```
 
+A function or method acquires the bounds required by a trait in its parameter or return type when the trait is instantiated with the callable's own type parameter. The bounds hold in the body and apply to the type argument at each call.
+
+```incan
+trait DataSet[T with Clone]:
+    def item(self) -> T: ...
+
+trait BoundedDataSet[T with Clone] with DataSet[T]:
+    def bound(self) -> T: ...
+
+def upcast[T](value: BoundedDataSet[T]) -> DataSet[T]:
+    return value
+```
+
 ### Operations on a type parameter
 
 - A function or method body applies these to values of its own type parameter `T` without a declared bound: `==`, `!=`, `<`, `<=`, `>`, `>=`, `+`, `-` and `*`; `{value:?}`; `.clone()`; reading a `T` out of a `list[T]` by index or slice, or out of a `dict[K, T]` by key; using a `T` as a `set` element or `dict` key; and passing a `T` to a generic function or method that does one of these.
