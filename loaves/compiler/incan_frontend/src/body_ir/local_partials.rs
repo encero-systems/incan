@@ -194,7 +194,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // ---- Construction-time captures and deferred parameters ----
         let span = hir_span(expr_span);
         let mut frame = self.partial_captures(partial, &target, span, scope, out);
-        let (checked_params, result) = match self.resolve_ty(expr_span) {
+        let callable = self.resolve_ty(expr_span);
+        let declared = if partial.target.span == expr_span
+            && matches!(&callable, IncanType::Function { params, .. } if params.iter().any(|slot| {
+                matches!(slot.input_access, incan_semantics_core::IncanInputAccess::Shared | incan_semantics_core::IncanInputAccess::Owned)
+            })) {
+            self.type_info.expr_type(expr_span).map(|ty| self.checked_type(ty))
+        } else {
+            None
+        };
+        let (checked_params, result) = match declared.unwrap_or_else(|| callable.clone()) {
             IncanType::Function { params, return_type } => (params, *return_type),
             _ => (Vec::new(), target.result.clone()),
         };
@@ -255,7 +264,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     result,
                 }),
             },
-            self.resolve_ty(expr_span),
+            callable,
             scope,
             span,
             out,

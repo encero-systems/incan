@@ -164,15 +164,27 @@ pub fn generic_field_type(
     }
 }
 
-/// Retain an owned declaration binder; closed inputs reuse the ordinary callable ABI policy.
-///
-/// Mutable and rest inputs whose storage depends on an open binder remain refused, as do unclosed aggregate inputs.
+/// Preserve an authored input's value or shared-reference ABI around the same structural layout in every
+/// instantiation. An inferred open binder keeps its established by-value ABI.
 fn generic_callable_input(
     constructors: &ConstructorIndex,
     module: &BodyIrModule,
     parameter: &IncanCallableParam,
     parameters: &[String],
 ) -> Result<GenericLayoutType, String> {
+    if matches!(
+        parameter.input_access,
+        IncanInputAccess::Owned | IncanInputAccess::Shared
+    ) {
+        if parameter.kind != IncanCallableParamKind::Normal || parameter.is_mut || parameter.native_owned {
+            return Err("unsupported Body IR generic callable field input ownership".into());
+        }
+        let value = generic_field_type(constructors, module, &parameter.ty, parameters)?;
+        return Ok(match parameter.input_access {
+            IncanInputAccess::Shared => GenericLayoutType::SharedReference(Box::new(value)),
+            _ => value,
+        });
+    }
     if let IncanType::TypeVar(_) = parameter.ty {
         if parameter.kind != IncanCallableParamKind::Normal
             || parameter.is_mut

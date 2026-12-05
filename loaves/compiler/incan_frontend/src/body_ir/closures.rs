@@ -175,24 +175,24 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         }
 
         // ---- Bind the closure's own parameters, shadowing any outer binding of the same name ----
-        let param_types = self.closure_param_types(params, expr_span);
-        let mut closure_param_locals = Vec::with_capacity(params.len());
-        for (param, ty) in params.iter().zip(param_types) {
+        let inputs = self.closure_inputs(params, expr_span);
+        let mut closure_inputs = Vec::with_capacity(params.len());
+        for (param, (ty, access)) in params.iter().zip(inputs) {
             let previous = self.bindings.get(&param.node.name).copied();
             let total_reads = count_reads_in_expr(&param.node.name, &body_expr.node);
             let local = self.declare_new_local_with_reads(
                 param.node.name.clone(),
-                ty.clone(),
+                ty,
                 closure_scope,
                 hir_span(param.span),
                 total_reads,
             );
             self.locals[local.index()].origin = bir::LocalOrigin::Parameter;
-            closure_param_locals.push(local);
+            closure_inputs.push((local, access));
             saved_bindings.push((param.node.name.clone(), previous));
         }
 
-        let closure_params = self.lower_closure_callable_params(params, closure_param_locals, closure_scope, expr_span);
+        let closure_params = self.lower_closure_callable_params(params, closure_inputs, closure_scope);
         self.owned_parameters.extend(
             closure_params
                 .iter()
@@ -327,16 +327,11 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     fn lower_closure_callable_params(
         &mut self,
         params: &[ast::Spanned<ast::Param>],
-        parameter_locals: Vec<bir::LocalId>,
+        inputs: Vec<(bir::LocalId, IncanInputAccess)>,
         scope: bir::ScopeId,
-        expression: ast::Span,
     ) -> Vec<bir::CallableParam> {
-        let checked = match self.resolve_ty(expression) {
-            IncanType::Function { params, .. } => params,
-            _ => Vec::new(),
-        };
         let mut parameters = Vec::with_capacity(params.len());
-        for (index, (param, local)) in params.iter().zip(parameter_locals).enumerate() {
+        for (param, (local, input_access)) in params.iter().zip(inputs) {
             let ty = self.locals[local.index()].ty.clone();
             parameters.push(bir::CallableParam {
                 local,
@@ -346,11 +341,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 span: hir_span(param.span),
                 default: self.lower_callable_default(param.node.default.as_ref(), scope),
                 mutable: param.node.is_mut,
-                input_access: checked
-                    .get(index)
-                    .map_or(incan_semantics_core::IncanInputAccess::Inferred, |parameter| {
-                        parameter.input_access
-                    }),
+                input_access,
                 native_owned: self
                     .type_info
                     .expr_type(param.span)
@@ -360,25 +351,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         parameters
     }
 
-    /// Resolve each of a closure literal's parameter types from the typechecker's resolved callable type at the
-    /// closure's own span, falling back to [`IncanType::Unknown`] per parameter when unavailable or of mismatched
-    /// length. This target-agnostic model retains checked types rather than deriving a signature from target-language
-    /// closure syntax.
-    pub(super) fn closure_param_types(
+    /// Project the checked callable's inputs onto its deferred frame. A shared input is already a reference in the
+    /// checked closure body. The frame stores that reference directly, while the function type retains `Shared` as
+    /// its caller contract. This also keeps the reference representation portable without an owning body profile.
+    fn closure_inputs(
         &self,
         params: &[ast::Spanned<ast::Param>],
         expr_span: ast::Span,
-    ) -> Vec<IncanType> {
-        let resolved = match self.resolve_ty(expr_span) {
-            IncanType::Function {
-                params: callable_params,
-                ..
-            } => Some(callable_params.iter().map(|p| p.ty.clone()).collect::<Vec<_>>()),
-            _ => None,
-        };
-        match resolved {
-            Some(types) if types.len() == params.len() => types,
-            _ => vec![IncanType::Unknown; params.len()],
+    ) -> Vec<(IncanType, IncanInputAccess)> {
+        match self.resolve_ty(expr_span) {
+            IncanType::Function { params: checked, .. } if checked.len() == params.len() => checked
+                .into_iter()
+                .map(|parameter| match parameter.input_access {
+                    IncanInputAccess::Shared => (IncanType::Ref(Box::new(parameter.ty)), IncanInputAccess::Inferred),
+                    access => (parameter.ty, access),
+                })
+                .collect(),
+            _ => vec![(IncanType::Unknown, IncanInputAccess::Inferred); params.len()],
         }
     }
 

@@ -652,18 +652,21 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
 
         // ---- Context: bind the physical arguments and invoke that evaluated value ----
-        let (arguments, binding) = match self.lower_planned_args(
-            &planned,
-            slots.len(),
-            &slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>(),
-            &slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>(),
-            scope,
-            out,
-        ) {
+        let explicit = self.bind_held_input_args(args, span, scope, out);
+        let (mut arguments, binding) = match explicit.unwrap_or_else(|| {
+            self.lower_planned_args(
+                &planned,
+                slots.len(),
+                &slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>(),
+                &slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>(),
+                scope,
+                out,
+            )
+            .map(|(arguments, binding)| (fixed_elements(arguments), binding))
+        }) {
             Ok(bound) => bound,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
         };
-        let mut arguments = fixed_elements(arguments);
         let shared = slots
             .iter()
             .enumerate()

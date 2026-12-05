@@ -167,15 +167,19 @@ impl Builder<'_> {
         let mut ends = Vec::new();
         for arm in arms {
             self.restore_carrier_state(&entry);
+            let mut arm_input = remaining.clone();
             let binding = view.as_ref().and_then(|(path, payload)| {
                 super::super::builtins::carried_view_binding(&arm.node.pattern, *payload).map(|binding| (path, binding))
             });
             match binding {
                 Some((path, (name, span))) => self.view_arm_binding(name, span, path)?,
                 None => {
-                    self.arm_binding(
+                    let independent = view.is_none() && aggregate.is_none() && native.is_none();
+                    arm_input = self.arm_binding(
                         &arm.node.pattern,
-                        view.is_none() && aggregate.is_none() && native.is_none(),
+                        independent,
+                        independent && !self.loops.is_empty(),
+                        arm_input,
                     )?;
                     if let Some((path, payload)) = &aggregate
                         && let Some((name, span)) =
@@ -199,11 +203,11 @@ impl Builder<'_> {
                 self.constrained.insert(Root::Binding(payload.clone()));
             }
             let arm_input = if let Some(guard) = &arm.node.guard {
-                let guarded = self.expression(guard, remaining, false)?;
+                let guarded = self.expression(guard, arm_input, false)?;
                 remaining = guarded.clone();
                 guarded
             } else {
-                remaining.clone()
+                arm_input
             };
             let continuing = match &arm.node.body {
                 MatchBody::Expr(value) => self.expression(
@@ -689,13 +693,19 @@ impl Builder<'_> {
     /// grants no authority. Binding identities and permissions still come from pattern checking. Carrier views
     /// retain their separate alias/dependency path and flat payload patterns until nested dependency projection is
     /// available; unsupported patterns never receive guessed access facts.
-    fn arm_binding(&mut self, pattern: &Spanned<Pattern>, independent: bool) -> Result<(), Unavailable> {
+    fn arm_binding(
+        &mut self,
+        pattern: &Spanned<Pattern>,
+        independent: bool,
+        fresh: bool,
+        mut incoming: Vec<usize>,
+    ) -> Result<Vec<usize>, Unavailable> {
         let unsupported = || Unavailable {
             span: pattern.span,
             reason: "match pattern needs checked binding access".into(),
         };
         match &pattern.node {
-            Pattern::Wildcard | Pattern::Literal(_) => Ok(()),
+            Pattern::Wildcard | Pattern::Literal(_) => Ok(incoming),
             Pattern::Binding(name) | Pattern::MutBinding(name) if independent => {
                 let identity = self
                     .checker
@@ -706,14 +716,30 @@ impl Builder<'_> {
                         span: pattern.span,
                         reason: "missing checked match binding".into(),
                     })?;
-                self.root(&identity, pattern.span).map(|_| ())
+                let place = self.root(&identity, pattern.span)?;
+                if fresh {
+                    // Entering this arm again initializes a new payload. The pattern write, like a for-loop
+                    // binding, is independent of whether the source allows assigning to the name later.
+                    let permission = self.graph.permissions.get_mut(&place.root).ok_or_else(unsupported)?;
+                    permission.writable = true;
+                    incoming = self.event(
+                        incoming,
+                        super::Event::Access {
+                            place,
+                            access: super::Access::Replace,
+                            through: None,
+                        },
+                        pattern.span,
+                    );
+                }
+                Ok(incoming)
             }
-            Pattern::Group(inner) if independent => self.arm_binding(inner, true),
+            Pattern::Group(inner) if independent => self.arm_binding(inner, true, fresh, incoming),
             Pattern::Tuple(elements) if independent => {
                 for element in elements {
-                    self.arm_binding(element, true)?;
+                    incoming = self.arm_binding(element, true, fresh, incoming)?;
                 }
-                Ok(())
+                Ok(incoming)
             }
             Pattern::Constructor(name, arguments) => {
                 let checked_variant = self
@@ -726,7 +752,7 @@ impl Builder<'_> {
                 }
                 if !checked_variant {
                     match constructors::from_str(&name.node) {
-                        Some(ConstructorId::None) if arguments.is_empty() => return Ok(()),
+                        Some(ConstructorId::None) if arguments.is_empty() => return Ok(incoming),
                         Some(ConstructorId::Ok | ConstructorId::Err | ConstructorId::Some) if arguments.len() == 1 => {}
                         _ => return Err(unsupported()),
                     }
@@ -743,9 +769,9 @@ impl Builder<'_> {
                     {
                         return Err(unsupported());
                     }
-                    self.arm_binding(payload, true)?;
+                    incoming = self.arm_binding(payload, true, fresh, incoming)?;
                 }
-                Ok(())
+                Ok(incoming)
             }
             _ => Err(unsupported()),
         }

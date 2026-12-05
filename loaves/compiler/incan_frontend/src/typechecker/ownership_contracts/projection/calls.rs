@@ -45,6 +45,8 @@ pub(crate) struct CheckedInputInvocation<'a> {
     pub receiver: Option<CheckedInputReceiver>,
     /// Direct functions evaluate selected slots in declaration order; callable values and methods keep written order.
     pub declaration_order: bool,
+    /// The parameters of a held callable still carry their authored wrappers.
+    pub indirect: bool,
 }
 
 impl<'a> CheckedInputBody<'a> {
@@ -108,11 +110,28 @@ impl<'a> CheckedInputBody<'a> {
             arguments,
             receiver,
             declaration_order: call.kind != super::super::InputCallKind::Indirect && call.receiver.is_none(),
+            indirect: call.kind == super::super::InputCallKind::Indirect,
         })
     }
 }
 
 impl TypeCheckInfo {
+    /// The selected storage owner of an indirect call with authored input modes. A projected value can have a
+    /// different syntax span than its storage declaration, so the checked call fact supplies the identity.
+    pub(crate) fn held_function_call_target(&self, span: HirSourceSpan) -> Option<&CanonicalSymbolId> {
+        self.protocols
+            .explicit_input_calls
+            .get(&span)
+            .filter(|call| {
+                call.kind == super::super::InputCallKind::Indirect
+                    && call
+                        .parameters
+                        .iter()
+                        .any(|slot| self.checked_function_input(&slot.ty).is_some())
+            })
+            .map(|call| &call.callee)
+    }
+
     /// The direct returned view a selected call produces, read from its callee's contract: the access, the source
     /// slot and the declared stored-field path. Calls without a direct returned view, including calls whose view is
     /// carried in a `Result` or `Option`, or without selected facts, give `None`.

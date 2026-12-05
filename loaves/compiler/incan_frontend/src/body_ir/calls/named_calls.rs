@@ -371,13 +371,15 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .type_info
             .body_ir_call_site_callable_params(span)
             .map(|params| params.iter().map(DeclaredSlot::from_checked_param).collect());
-        let (mut operands, binding) =
-            match self.bind_declared_args(&format!("`{method}` of `{name}`"), declared, args, scope, out) {
-                Ok(bound) => bound,
-                Err(description) => {
-                    return self.unsupported_operand(description, scope, hir_span_value, out);
-                }
-            };
+        let explicit = self.bind_held_input_args(args, span, scope, out);
+        let (mut operands, binding) = match explicit
+            .unwrap_or_else(|| self.bind_declared_args(&format!("`{method}` of `{name}`"), declared, args, scope, out))
+        {
+            Ok(bound) => bound,
+            Err(description) => {
+                return self.unsupported_operand(description, scope, hir_span_value, out);
+            }
+        };
         let mut call_args = Vec::with_capacity(operands.len() + 1);
         call_args.push(bir::ArgumentElement::One(receiver));
         call_args.append(&mut operands);
@@ -815,7 +817,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .type_info
             .body_ir_call_site_callable_params(span)?
             .iter()
-            .map(DeclaredSlot::from_checked_param)
+            .map(|parameter| DeclaredSlot::from_held_checked_param(parameter, self.type_info))
             .collect::<Vec<_>>();
         let mut place = self.lower_checked_field_base(recv, span, scope, out);
         place
@@ -873,7 +875,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             .enumerate()
             .filter_map(|(index, slot)| matches!(slot.ty, IncanType::Ref(_)).then_some(index))
             .collect::<Vec<_>>();
-        let (mut operands, binding) = match self.bind_declared_args("stored callable", Some(slots), args, scope, out) {
+        let explicit = self.bind_held_input_args(args, span, scope, out);
+        let (mut operands, binding) = match explicit
+            .unwrap_or_else(|| self.bind_declared_args("stored callable", Some(slots), args, scope, out))
+        {
             Ok(bound) => bound,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
         };

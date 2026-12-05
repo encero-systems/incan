@@ -46,12 +46,16 @@ pub(super) struct DeclaredSlot {
 impl DeclaredSlot {
     /// Narrow a semantic callable parameter (a local callable value's signature) to its binding-relevant facts.
     pub(super) fn from_semantic_param(param: &IncanCallableParam) -> Self {
+        let ty = match param.input_access {
+            incan_semantics_core::IncanInputAccess::Shared => IncanType::Ref(Box::new(param.ty.clone())),
+            _ => param.ty.clone(),
+        };
         Self {
             name: param.name.clone(),
             has_default: param.has_default,
             is_partial_preset: param.is_partial_preset,
             kind: param.kind,
-            ty: param.ty.clone(),
+            ty,
             is_mut: param.is_mut,
         }
     }
@@ -66,6 +70,20 @@ impl DeclaredSlot {
             ty: semantic_type_from_resolved(&param.ty),
             is_mut: param.is_mut,
         }
+    }
+
+    /// Project a stored callable's authored slot to the exact value or reference used by argument binding.
+    pub(super) fn from_held_checked_param(param: &CallableParam, facts: &crate::typechecker::TypeCheckInfo) -> Self {
+        let mut slot = Self::from_checked_param(param);
+        if let Some((access, value)) = facts.checked_function_input(&param.ty) {
+            let value = semantic_type_from_resolved(value);
+            slot.ty = if access == incan_semantics_core::IncanInputAccess::Shared {
+                IncanType::Ref(Box::new(value))
+            } else {
+                value
+            };
+        }
+        slot
     }
 }
 /// Expand a statically shaped spread argument into the ordinary arguments it stands for.

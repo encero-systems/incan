@@ -684,8 +684,8 @@ impl Builder<'_> {
         }
     }
 
-    /// Copy values need no transfer; literal, formatted, list-literal, explicitly cloned and nested constructed
-    /// values own their fresh storage (a list literal's elements are Copy scalars, which its own evaluation checks).
+    /// Copy values need no transfer; literal, formatted, list-literal, named function, explicitly cloned and nested
+    /// constructed values own their fresh storage (a list literal's elements are checked separately).
     /// A source place with a non-Copy type is never reclassified as fresh merely because its last use is here.
     pub(super) fn fresh_or_copy_field(&self, value: &Spanned<Expr>) -> bool {
         if self
@@ -698,11 +698,17 @@ impl Builder<'_> {
         }
         match &value.node {
             Expr::Literal(_) | Expr::FString(_) | Expr::List(_) => true,
-            Expr::Field(_, _) => self
-                .checker
-                .type_info
-                .resolved_identity(value.span)
-                .is_some_and(|identity| identity.kind == SemanticSourceTargetKind::Variant),
+            Expr::Ident(_) | Expr::Field(_, _) => {
+                self.checker
+                    .type_info
+                    .resolved_identity(value.span)
+                    .is_some_and(|identity| {
+                        matches!(
+                            identity.kind,
+                            SemanticSourceTargetKind::Function | SemanticSourceTargetKind::Variant
+                        )
+                    })
+            }
             Expr::Paren(inner) => self.fresh_or_copy_field(inner),
             Expr::Call(callee, _, _) => {
                 self.checker.type_info.constructor_field_binding(value.span).is_some()
