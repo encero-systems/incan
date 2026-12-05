@@ -1,0 +1,20 @@
+# behavior: a class field default whose type is Never runs when a construction omits the field, and the program ends there (#3848)
+# expect-stdout:
+#   before
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+class Settings:
+    """A class field whose default does not return."""
+
+    pub code: int = exit(3)
+
+
+def main() -> None:
+    """Construct the class with the default omitted."""
+    println("before")
+    settings = Settings()
+    println(settings.code)

@@ -1,0 +1,46 @@
+# behavior: a construction that omits several defaults among several supplied computations evaluates every supplied argument in the order written, then each omitted default once, in declaration order, also when the arguments are written out of declaration order (RFC 122, #3839)
+# expect-stdout:
+#   b supplied
+#   d supplied
+#   a default
+#   c default
+#   e default
+#   a default b supplied c default d supplied e default
+#   d supplied
+#   b supplied
+#   a default
+#   c default
+#   e default
+#   a default b supplied c default d supplied e default
+
+
+def note(label: str) -> str:
+    """
+    Print `label` when called.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(label)
+    return label
+
+
+model Many:
+    """Defaults with effects declared around fields a caller supplies."""
+
+    a: str = note("a default")
+    b: str
+    c: str = note("c default")
+    d: str
+    e: str = note("e default")
+
+
+def main() -> None:
+    """Construct the model in declaration order and out of it, and print every field."""
+    ordered = Many(b=note("b supplied"), d=note("d supplied"))
+    println(f"{ordered.a} {ordered.b} {ordered.c} {ordered.d} {ordered.e}")
+    reordered = Many(d=note("d supplied"), b=note("b supplied"))
+    println(f"{reordered.a} {reordered.b} {reordered.c} {reordered.d} {reordered.e}")

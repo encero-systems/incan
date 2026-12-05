@@ -17,7 +17,7 @@ use crate::resolved_type_subst::{
     substitute_method_info, substitute_property_info, substitute_resolved_type, type_param_subst_map,
 };
 use crate::symbols::{
-    BindingRegistration, CallableParam, FieldInfo, FunctionInfo, ImplementationTypeParamInfo, MethodInfo, NewtypeInfo,
+    BindingRegistration, CallableParam, FunctionInfo, ImplementationTypeParamInfo, MethodInfo, NewtypeInfo,
     PropertyInfo, ResolvedType, ScopeKind, Symbol, SymbolKind, SymbolTable, TraitInfo, TypeBoundInfo, TypeInfo,
     UNION_TYPE_NAME, ValueEnumBacking, ValueEnumValue, VariableInfo, register_binding,
 };

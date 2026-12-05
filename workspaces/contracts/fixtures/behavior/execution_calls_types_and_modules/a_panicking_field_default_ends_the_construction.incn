@@ -1,0 +1,22 @@
+# behavior: a model field default that panics (a Rust function returning `!`) runs when a construction omits the field, and the program stops there with the panic (#3848)
+# expect-stdout:
+#   before
+# expect-stderr-contains:
+#   no code
+# expect-exit: 101
+
+
+from rust::std::panic import panic_any
+
+
+model Settings:
+    """A field whose default panics."""
+
+    code: int = panic_any("no code")
+
+
+def main() -> None:
+    """Construct the model with the default omitted."""
+    println("before")
+    settings = Settings()
+    println(settings.code)
