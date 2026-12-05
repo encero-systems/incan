@@ -31,6 +31,8 @@ use incan_lang::lang::surface::types::{self as surface_types, SurfaceTypeId};
 use incan_lang::lang::types::collections::CollectionTypeId;
 
 mod body_bounds;
+mod operators;
+pub(in crate::typechecker) use operators::{inferred_operator, operator_requirement_refusal};
 
 /// A generic callable of one module, named the way the module's own calls reach it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -627,6 +629,14 @@ impl TypeChecker {
         match &expr.node {
             Expr::Ident(name) => env.get(name).cloned(),
             Expr::Paren(inner) => Self::scan_type(inner, env),
+            Expr::Binary(
+                left,
+                crate::ast::BinaryOp::Add | crate::ast::BinaryOp::Sub | crate::ast::BinaryOp::Mul,
+                right,
+            ) => {
+                let left = Self::scan_type(left, env)?;
+                (Some(&left) == Self::scan_type(right, env).as_ref()).then_some(left)
+            }
             Expr::Index(base, _) => {
                 let base_ty = Self::scan_type(base, env)?;
                 match &base_ty {

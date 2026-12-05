@@ -36,13 +36,13 @@ use crate::method_calls::is_std_primitives_method;
 use crate::model_construction::checked_aggregate;
 use crate::models::model_place;
 use crate::numerics::{integer_carrier, is_float_constant, numeric_carrier};
-use crate::operand_borrows::borrow_text_operand;
+use crate::operand_borrows::{borrow_scalar_operand, borrow_text_operand};
 use crate::optional_text_equality::optional_text_equality;
 use crate::options::carrier_layout;
 use crate::plan_indices::{plan_index, table_position};
 use crate::result_carriers::retained_reference_value;
 use crate::sequence_builtins::source_operand_type;
-use crate::slice_inputs::{slice_equality, slice_view};
+use crate::slice_inputs::{slice_comparison, slice_view};
 use crate::statements::is_text_or_nominal;
 use crate::strings::emit_text_helper;
 use crate::text_ownership::drop_borrowed_text_temporaries;
@@ -272,8 +272,7 @@ fn scalar_binary(
     native_binary(builder, operator, left, right, span)
 }
 
-/// Select a structural comparison in the checked order: frozen, collection, tuple and newtype equality, then text,
-/// then tuple ordering.
+/// Route structural operands to the comparison contract of their exact retained carrier.
 fn structural_comparison(
     builder: &mut Builder,
     operator: BinOp,
@@ -281,11 +280,11 @@ fn structural_comparison(
     right: &SourceOperand,
     span: &SourceSpan,
 ) -> Result<Option<Operand>, String> {
-    if operator == BinOp::Eq || operator == BinOp::Ne {
+    if !matches!(operator, BinOp::Eq | BinOp::Ne) && !is_ordering(operator) {
+        return Ok(None);
+    }
+    if matches!(operator, BinOp::Eq | BinOp::Ne) {
         if let Some(result) = compare_frozen(builder, &operator, left, right, span)? {
-            return Ok(Some(result));
-        }
-        if let Some(result) = collection_equality(builder, operator, left, right, span)? {
             return Ok(Some(result));
         }
         if let Some(result) = tuple_comparison(builder, operator, left, right, span)? {
@@ -295,6 +294,9 @@ fn structural_comparison(
             return Ok(Some(result));
         }
     }
+    if let Some(result) = collection_comparison(builder, operator, left, right, span)? {
+        return Ok(Some(result));
+    }
     if let Some(result) = text_comparison(builder, operator, left, right, span)? {
         return Ok(Some(result));
     }
@@ -302,6 +304,35 @@ fn structural_comparison(
         return tuple_comparison(builder, operator, left, right, span);
     }
     Ok(None)
+}
+
+/// Compare two baked byte handles through the wrapper's actual Rust comparison implementation.
+fn frozen_byte_comparison(
+    builder: &mut Builder,
+    operator: BinOp,
+    left: &SourceOperand,
+    right: &SourceOperand,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let ty = PlanType::FrozenBytes;
+    let elements = [ty.clone()];
+    let operands = vec![
+        borrow_scalar_operand(builder, left, &elements, false, span)?,
+        borrow_scalar_operand(builder, right, &elements, false, span)?,
+    ];
+    let reference = PlanType::ScalarRef(elements.into());
+    let output = temporary(builder, PlanType::Bool, span);
+    instantiated_external_call(
+        builder,
+        comparison_trait_path(operator),
+        vec![ty.clone(), ty],
+        vec![reference.clone(), reference],
+        PlanType::Bool,
+        operands,
+        output.clone(),
+        span,
+    )?;
+    Ok(read_place(output, false, span))
 }
 
 /// A native scalar binary operation over two operands of one numeric, boolean or decimal type.
@@ -399,6 +430,15 @@ fn ordering_path(operator: BinOp) -> &'static str {
     }
 }
 
+/// Select the exact native comparison method, including the native implementation of inequality.
+pub fn comparison_trait_path(operator: BinOp) -> &'static str {
+    if operator == BinOp::Ne {
+        "core::cmp::PartialEq::ne"
+    } else {
+        ordering_path(operator)
+    }
+}
+
 /// Negate a native equality result for inequality.
 fn negated_result(builder: &mut Builder, output: Place, span: &SourceSpan) -> Operand {
     let negated = temporary(builder, PlanType::Bool, span);
@@ -424,7 +464,7 @@ fn external_enum_comparison_kind(builder: &Builder, owner: i64, operator: BinOp)
         else {
             return Err("invalid Body IR intrinsic enum comparison owner".into());
         };
-        if intrinsic.carrier != Carrier::Declared && equality {
+        if intrinsic.carrier != Carrier::Declared && (equality || is_ordering(operator)) {
             return Ok(Some(true));
         }
         return Ok(None);
@@ -661,7 +701,8 @@ fn comparison_operand_type(
 }
 
 /// Classify both checked layouts before evaluating either operand, then compare their shared collection views.
-fn collection_equality(
+/// Ordered sequences borrow slices. Unordered sets and dictionaries only reach this route for equality.
+fn collection_comparison(
     builder: &mut Builder,
     operator: BinOp,
     left: &SourceOperand,
@@ -672,12 +713,18 @@ fn collection_equality(
         return Ok(None);
     }
     let left_type = comparison_operand_type(builder, left, span)?;
-    let left_shape = equality_shape(&left_type);
     let right_type = comparison_operand_type(builder, right, span)?;
+    if left_type == PlanType::FrozenBytes && right_type == PlanType::FrozenBytes {
+        return frozen_byte_comparison(builder, operator, left, right, span).map(Some);
+    }
+    let left_shape = equality_shape(&left_type);
     let right_shape = equality_shape(&right_type);
     let (Some(first), Some(second)) = (left_shape, right_shape) else {
         return Ok(None);
     };
+    if is_ordering(operator) && !matches!(&first, PlanType::List(..)) {
+        return Ok(None);
+    }
     let unequal = operator == BinOp::Ne;
     if supports_frozen_list_equality(&first, &second) {
         let first_place = comparison_collection_place(builder, left, span)?;
@@ -696,8 +743,17 @@ fn collection_equality(
     let left_place = comparison_collection_place(builder, left, span)?;
     let right_place = comparison_collection_place(builder, right, span)?;
     // A lent slice compares its elements in place, and a vector beside it compares through its slice view.
-    if slice_view(builder, &left_place, span).is_some() || slice_view(builder, &right_place, span).is_some() {
-        return Ok(Some(slice_equality(builder, left_place, right_place, unequal, span)?));
+    if is_ordering(operator)
+        || slice_view(builder, &left_place, span).is_some()
+        || slice_view(builder, &right_place, span).is_some()
+    {
+        return Ok(Some(slice_comparison(
+            builder,
+            left_place,
+            right_place,
+            operator,
+            span,
+        )?));
     }
     let references = vec![
         list_borrow(builder, left_place, false, span)?,

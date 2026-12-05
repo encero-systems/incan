@@ -367,9 +367,9 @@ impl TypeChecker {
                 matches!(
                     kind,
                     CollectionTypeId::List
-                        | CollectionTypeId::FrozenList
                         | CollectionTypeId::Tuple
                         | CollectionTypeId::Option
+                        | CollectionTypeId::Result
                 ) && all_args_satisfy()
             }
             Some(TraitId::Hash) => {
