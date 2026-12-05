@@ -29,7 +29,7 @@ pub def manifest_vocabulary(manifest: Path) -> Result[ManifestVocabulary, str]:
     reading = retained_reading(manifest, [DESUGARER, VOCABULARY])?
     return Ok(
         ManifestVocabulary(
-            published=not nested(reading.fields, VOCABULARY).is_null(),
+            published=nested(reading.fields, VOCABULARY).expect_int().is_ok(),
             desugarer=nested(reading.fields, DESUGARER),
             digest=reading.digest,
         ),

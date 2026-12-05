@@ -82,9 +82,8 @@ pub fn library_source_seeds(
                 selected_source.display()
             ))
         })?;
-    if excluded.contains(selected_source)
-        || own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str())))
-    {
+    // The manifest declares this entry, so a standard package seeds it outside its namespace roots as any Loaf does.
+    if excluded.contains(selected_source) {
         return Err(CliError::failure(format!(
             "selected vocabulary source {} is excluded from the library",
             selected_source.display()

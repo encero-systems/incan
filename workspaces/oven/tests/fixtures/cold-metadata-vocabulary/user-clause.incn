@@ -1,0 +1,19 @@
+from std.vocab import ClauseSurface as StandardClause, DeclarationSurface, DslSurface, VocabRegistration
+
+
+model ClauseSurface:
+    keyword: str
+
+    def expr(spelling: str) -> Self:
+        return ClauseSurface(keyword=spelling)
+
+    def required(self) -> StandardClause:
+        return StandardClause.expr(self.keyword).required()
+
+
+pub def library_vocab() -> VocabRegistration:
+    """Register the query grammar for the user-clause fixture."""
+    expression = DeclarationSurface.named("query").with_clause_body().desugars_to_expression()
+    query = expression.with_clause(ClauseSurface.expr("FROM").required())
+    surface = DslSurface.on_import("queries").with_declaration(query)
+    return VocabRegistration.new().with_surface(surface)

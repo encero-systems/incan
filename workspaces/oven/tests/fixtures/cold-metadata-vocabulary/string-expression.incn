@@ -1,0 +1,46 @@
+"""Provide query, markup and scoped operators for checked metadata."""
+
+from std.vocab import (
+    ClauseSurface as QueryClause,
+    DeclarationSurface,
+    DesugarError,
+    DesugarOutput,
+    DesugarRequest,
+    DesugarResponse,
+    DslSurface,
+    EmbeddedFragmentDescriptor,
+    EmbeddedFragmentSubmode,
+    IncanExpr,
+    IncanExprKind,
+    ScopedSurfaceDescriptor,
+    ScopedSurfaceReceiver,
+    VocabRegistration,
+    VocabSyntaxNode,
+)
+
+
+pub def library_vocab() -> VocabRegistration:
+    """Register the query grammar for the string-expression fixture."""
+    expression = DeclarationSurface.named("query").with_clause_body().desugars_to_expression()
+    query = expression.with_clause(QueryClause.expr("FROM").required())
+    markup = DeclarationSurface.named("markup").with_statement_body()
+    fragment = EmbeddedFragmentDescriptor.new("query.markup", EmbeddedFragmentSubmode.Markup, "markup_tree")
+    fragment_body = fragment.in_declaration_body("markup")
+    surface = DslSurface.on_import("queries").with_declarations([query, markup]).with_embedded_fragment(fragment_body)
+    join = ScopedSurfaceDescriptor.operator("query.join", "+").in_declaration_body("markup").pairwise_chain()
+    mapping = ScopedSurfaceDescriptor.operator("query.map", "->").in_declaration_body("markup")
+    path = ScopedSurfaceDescriptor.leading_dot_path("query.field").in_declaration_body("markup")
+    field = path.with_receiver(ScopedSurfaceReceiver.OwningDeclaration)
+    scoped = surface.with_scoped_surfaces([join, mapping, field])
+    return VocabRegistration.new().with_surface(scoped).with_desugarer()
+
+
+pub def desugar(request: DesugarRequest) -> Result[DesugarResponse, DesugarError]:
+    """Return a string at the original clause expression's source span."""
+    match request.node:
+        VocabSyntaxNode.Declaration(declaration) =>
+            clause = declaration.clause("FROM")?
+            original = clause.expression()?
+            expression = IncanExpr(span=original.span, kind=IncanExprKind.Str("wrong return type"))
+            return Ok(DesugarResponse(output=DesugarOutput.Expression(expression)))
+        _ => return Err(DesugarError.at(request.node.span(), "query requires a declaration"))

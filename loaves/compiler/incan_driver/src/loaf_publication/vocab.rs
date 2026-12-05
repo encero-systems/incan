@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CliError, CliResult};
 use crate::unit::UnitDescription;
 use incan_frontend::api_metadata::ApiDeclaration;
-use incan_frontend::ast::{BindingKind, CallArg, Expr, FunctionDecl, Literal, Spanned, Statement};
+use incan_frontend::ast::{BindingKind, CallArg, Expr, FunctionDecl, ListEntry, Literal, Spanned, Statement};
 use incan_frontend::library_manifest::{MemberVisibilityExport, VocabDesugarerArtifact, VocabExports, VocabProvenance};
 use incan_frontend::loaf_index::{LoafIndex, LoafNamespace};
 use incan_frontend::parsed_module::ParsedModule;
@@ -234,6 +234,13 @@ enum CheckedValue {
         receiver: Option<Box<CheckedValue>>,
         arguments: Vec<CheckedValue>,
     },
+    List {
+        items: Vec<CheckedValue>,
+    },
+    Member {
+        owner: String,
+        member: String,
+    },
 }
 
 /// A member identified by the standard package's exact checked API declaration.
@@ -243,47 +250,76 @@ struct StandardMember<'a> {
     has_receiver: bool,
 }
 
+/// The standard descriptors a checked registration may name: builder methods and enum variants, each bound to the
+/// complete identity checking assigned it.
+struct StandardDescriptors<'a> {
+    methods: BTreeMap<CanonicalSymbolId, StandardMember<'a>>,
+    variants: BTreeMap<CanonicalSymbolId, StandardMember<'a>>,
+}
+
+/// The `std.primitives.vocab` modules whose declarations a checked registration may name.
+const DESCRIPTOR_MODULES: [&str; 2] = ["_descriptors", "scoped"];
+
 /// Bind the checked standard declarations to the complete identities that checking assigned them.
-fn descriptor_members(loaves: &LoafIndex) -> Option<BTreeMap<CanonicalSymbolId, StandardMember<'_>>> {
-    let module_path = ["primitives", "vocab", "_descriptors"];
-    let namespace = ["std", "primitives", "vocab", "_descriptors"].map(str::to_owned);
-    let entry = loaves.owner_of(&namespace)?;
-    if !matches!(entry.namespace, LoafNamespace::Standard { .. })
-        || entry.artifact.manifest.name != "incan_stdlib_primitives"
-    {
-        return None;
-    }
-    let api = entry.artifact.manifest.contract_metadata.api.as_ref()?;
-    let module = api
-        .modules
-        .iter()
-        .find(|module| module.module_path.iter().map(String::as_str).eq(module_path))?;
-    let mut members = BTreeMap::new();
-    for declaration in &module.declarations {
-        let ApiDeclaration::Model(model) = declaration else {
-            continue;
-        };
-        for method in &model.methods {
-            if method.alias_of.is_some() || !matches!(method.visibility, MemberVisibilityExport::Public) {
-                continue;
-            }
-            let Some(identity) = method.canonical.as_ref().and_then(|value| value.hydrate()) else {
-                continue;
-            };
-            let previous = members.insert(
-                identity,
-                StandardMember {
-                    owner: &model.name,
-                    name: &method.name,
-                    has_receiver: method.receiver.is_some(),
-                },
-            );
-            if previous.is_some() {
-                return None;
+fn descriptor_members(loaves: &LoafIndex) -> Option<StandardDescriptors<'_>> {
+    let mut descriptors = StandardDescriptors {
+        methods: BTreeMap::new(),
+        variants: BTreeMap::new(),
+    };
+    for module_name in DESCRIPTOR_MODULES {
+        let module_path = ["primitives", "vocab", module_name];
+        let namespace = ["std", "primitives", "vocab", module_name].map(str::to_owned);
+        let entry = loaves.owner_of(&namespace)?;
+        if !matches!(entry.namespace, LoafNamespace::Standard { .. })
+            || entry.artifact.manifest.name != "incan_stdlib_primitives"
+        {
+            return None;
+        }
+        let api = entry.artifact.manifest.contract_metadata.api.as_ref()?;
+        let module = api
+            .modules
+            .iter()
+            .find(|module| module.module_path.iter().map(String::as_str).eq(module_path))?;
+        for declaration in &module.declarations {
+            match declaration {
+                ApiDeclaration::Model(model) => {
+                    for method in &model.methods {
+                        if method.alias_of.is_some() || !matches!(method.visibility, MemberVisibilityExport::Public) {
+                            continue;
+                        }
+                        let Some(identity) = method.canonical.as_ref().and_then(|value| value.hydrate()) else {
+                            continue;
+                        };
+                        let member = StandardMember {
+                            owner: &model.name,
+                            name: &method.name,
+                            has_receiver: method.receiver.is_some(),
+                        };
+                        if descriptors.methods.insert(identity, member).is_some() {
+                            return None;
+                        }
+                    }
+                }
+                ApiDeclaration::Enum(enumeration) => {
+                    for variant in &enumeration.variants {
+                        let Some(identity) = variant.canonical.as_ref().and_then(|value| value.hydrate()) else {
+                            continue;
+                        };
+                        let member = StandardMember {
+                            owner: &enumeration.name,
+                            name: &variant.name,
+                            has_receiver: false,
+                        };
+                        if descriptors.variants.insert(identity, member).is_some() {
+                            return None;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
-    Some(members)
+    Some(descriptors)
 }
 
 /// Retain the selected vocabulary entry's checked literals, local identities and standard call targets.
@@ -293,7 +329,7 @@ fn checked_registration(
     facts: &TypeCheckInfo,
     loaves: &LoafIndex,
 ) -> Option<CheckedRegistration> {
-    let members = descriptor_members(loaves)?;
+    let descriptors = descriptor_members(loaves)?;
     let mut locals = BTreeMap::new();
     let mut bindings = Vec::new();
     let (last, prefix) = entry.body.split_last()?;
@@ -312,25 +348,26 @@ fn checked_registration(
         if !matches!(assignment.binding, BindingKind::Inferred | BindingKind::Let) {
             return None;
         }
-        let value = checked_value(&assignment.value, facts, &members, &locals)?;
+        let value = checked_value(&assignment.value, facts, &descriptors, &locals)?;
         let identity = facts.resolved_write_identity(assignment.name_span, &assignment.name)?;
         if locals.insert(identity.clone(), bindings.len()).is_some() {
             return None;
         }
         bindings.push(value);
     }
-    let result = checked_value(result, facts, &members, &locals)?;
+    let result = checked_value(result, facts, &descriptors, &locals)?;
     Some(CheckedRegistration { bindings, result })
 }
 
-/// Read a checked literal, immutable binding, or call with an exact admitted standard target.
+/// Read a checked literal, immutable binding, ordered list, standard enum member, or call with an exact admitted
+/// standard target.
 fn checked_value(
     expression: &Spanned<Expr>,
     facts: &TypeCheckInfo,
-    members: &BTreeMap<CanonicalSymbolId, StandardMember<'_>>,
+    descriptors: &StandardDescriptors<'_>,
     locals: &BTreeMap<CanonicalSymbolId, usize>,
 ) -> Option<CheckedValue> {
-    let resolve = |value: &Spanned<Expr>| checked_value(value, facts, members, locals);
+    let resolve = |value: &Spanned<Expr>| checked_value(value, facts, descriptors, locals);
     let Expr::MethodCall(receiver, _, types, arguments) = &expression.node else {
         return match &expression.node {
             Expr::Literal(Literal::String(value)) => Some(CheckedValue::Text { value: value.clone() }),
@@ -338,13 +375,28 @@ fn checked_value(
                 index: *locals.get(facts.resolved_identity(expression.span)?)?,
             }),
             Expr::Paren(inner) => resolve(inner),
+            Expr::List(entries) => entries
+                .iter()
+                .map(|entry| match entry {
+                    ListEntry::Element(value) => resolve(value),
+                    ListEntry::Spread(_) => None,
+                })
+                .collect::<Option<_>>()
+                .map(|items| CheckedValue::List { items }),
+            Expr::Field(..) => {
+                let variant = descriptors.variants.get(facts.resolved_identity(expression.span)?)?;
+                Some(CheckedValue::Member {
+                    owner: variant.owner.to_owned(),
+                    member: variant.name.to_owned(),
+                })
+            }
             _ => None,
         };
     };
     if !types.is_empty() {
         return None;
     }
-    let member = members.get(facts.resolved_identity(expression.span)?)?;
+    let member = descriptors.methods.get(facts.resolved_identity(expression.span)?)?;
     let receiver = if member.has_receiver {
         Some(Box::new(resolve(receiver)?))
     } else {
