@@ -11,6 +11,7 @@ use super::{
 };
 
 mod attempt;
+pub(super) mod executable_diagnostics;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;
@@ -76,96 +77,22 @@ fn retained_body_call_requirements(
     generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
 ) -> BTreeSet<CanonicalSymbolId> {
     let mut requirements = BTreeSet::new();
+    use incan_semantics_core::body_ir::{CallableTarget, Callee};
+
     for body in modules.iter().flat_map(|module| &module.bodies) {
-        collect_retained_body_calls(
-            &body.block.stmts,
-            package_identity,
-            generated_member_owners,
-            &mut requirements,
-        );
+        let _ = executable_diagnostics::find_checked_call(&body.block.stmts, &mut |callee, _| {
+            if let Callee::Function(CallableTarget::Named(target)) = callee
+                && let Some(identity) = &target.canonical
+            {
+                let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
+                if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity) {
+                    requirements.insert(requirement.clone());
+                }
+            }
+            None::<()>
+        });
     }
     requirements
-}
-
-/// Recover package execution roots from canonical calls in the body and its nested statement sequences.
-fn collect_retained_body_calls(
-    statements: &[incan_semantics_core::body_ir::Statement],
-    package_identity: &str,
-    generated_member_owners: &BTreeMap<CanonicalSymbolId, &CanonicalSymbolId>,
-    requirements: &mut BTreeSet<CanonicalSymbolId>,
-) {
-    use incan_semantics_core::body_ir::{CallableTarget, Callee, Rvalue, StatementKind};
-
-    for statement in statements {
-        match &statement.kind {
-            StatementKind::Call {
-                callee: Callee::Function(CallableTarget::Named(target)),
-                ..
-            } => {
-                if let Some(identity) = &target.canonical {
-                    let requirement = generated_member_owners.get(identity).copied().unwrap_or(identity);
-                    if matches!(&requirement.origin, SymbolOrigin::Package { library, .. } if library != package_identity)
-                    {
-                        requirements.insert(requirement.clone());
-                    }
-                }
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Match { arms, .. },
-                ..
-            } => {
-                for arm in arms {
-                    collect_retained_body_calls(
-                        &arm.guard_stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                    collect_retained_body_calls(
-                        &arm.body_stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                }
-            }
-            StatementKind::Assign {
-                rvalue: Rvalue::Closure { body, .. },
-                ..
-            } => collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements),
-            StatementKind::Assign {
-                rvalue: Rvalue::Generator { body, .. },
-                ..
-            } => collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements),
-            StatementKind::If {
-                then_block, else_block, ..
-            } => {
-                collect_retained_body_calls(
-                    &then_block.stmts,
-                    package_identity,
-                    generated_member_owners,
-                    requirements,
-                );
-                if let Some(block) = else_block {
-                    collect_retained_body_calls(&block.stmts, package_identity, generated_member_owners, requirements);
-                }
-            }
-            StatementKind::Loop { body } | StatementKind::UnsafeRegion { body, .. } => {
-                collect_retained_body_calls(&body.stmts, package_identity, generated_member_owners, requirements);
-            }
-            StatementKind::Race { arms, .. } => {
-                for arm in arms {
-                    collect_retained_body_calls(
-                        &arm.body.stmts,
-                        package_identity,
-                        generated_member_owners,
-                        requirements,
-                    );
-                }
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Carry checker-selected native nominal identities into governed source bodies before publication drops held layouts.
@@ -875,6 +802,7 @@ mod tests {
                 origins: Default::default(),
                 checked_local: Default::default(),
                 package_versions: Default::default(),
+                diagnostics: Default::default(),
                 layout_admissions: Default::default(),
                 package: String::new(),
                 layout_modules: Vec::new(),

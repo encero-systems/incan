@@ -16,7 +16,7 @@ use incan_driver::loaf_publication::{
 };
 use incan_driver::modules::collect_modules_detailed_with_session;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
-use incan_driver::unit::{UnitDescription, UnitKind};
+use incan_driver::unit::{UnitDescription, UnitKind, UnitLoaf};
 use incan_frontend::ast::{DecoratorArg, DecoratorArgValue, Expr, Literal};
 use incan_frontend::library_manifest::LibraryManifest;
 use incan_frontend::loaf_index::{LoafIndex, LoafNativeClosure, NativeAnchors};
@@ -705,6 +705,7 @@ fn lower_compilation_plan(
     overflow_checks: bool,
     source: &Path,
     receipt: &RefusalReceipt,
+    loaves: &[UnitLoaf],
     published_unions: &mut Vec<NativeUnionDeclaration>,
     linked_static_exports: &Arc<BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>>,
     native_products: Option<String>,
@@ -736,12 +737,14 @@ fn lower_compilation_plan(
         native_products,
         recorded_layouts,
         receipt,
+        loaves,
     };
     let completion = RuntimeCompletion {
         kind: &kind_name,
         tests: &tests,
         linked_static_exports,
         receipt,
+        loaves,
     };
     loop {
         let prepared = runtime_records.next().and_then(|requirements| {
@@ -814,6 +817,7 @@ struct LoweringRequest<'a> {
     native_products: Option<String>,
     recorded_layouts: Arc<RecordedLayouts>,
     receipt: &'a RefusalReceipt,
+    loaves: &'a [UnitLoaf],
 }
 
 /// One lowering attempt: resume a preserved continuation over the modules its runtime requirements changed, or plan
@@ -838,6 +842,7 @@ fn plan_lowering_attempt(
                 files: retry.files,
                 tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
                 record_report: request.plan_record_report.clone(),
                 linked_static_exports: Arc::clone(request.linked_static_exports),
@@ -864,6 +869,7 @@ fn plan_lowering_attempt(
                 files: std::mem::take(&mut program.files),
                 tests: program.tests.iter().map(|test| test.entry.clone()).collect(),
                 package_versions: std::mem::take(&mut program.dependencies.package_versions),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks: request.overflow_checks,
                 record_report: request.plan_record_report.clone(),
                 linked_static_exports: Arc::clone(request.linked_static_exports),
@@ -883,7 +889,10 @@ fn plan_lowering_attempt(
             planned
         }
     };
-    Ok(planned.inspect_err(|_| request.receipt.deterministic())?)
+    planned.map_err(|error| {
+        request.receipt.deterministic();
+        checked_program::executable_diagnostics::lowering_refusal(error, program, request.loaves).into()
+    })
 }
 
 /// Name each Body IR module one lowering attempt holds, with its body count, for an invocation trace.
@@ -981,6 +990,7 @@ fn census_complete(
                 files: program.files.clone(),
                 tests: Vec::new(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks,
                 record_report: None,
                 linked_static_exports: Arc::default(),
@@ -1010,6 +1020,7 @@ fn census_complete(
                 files: program.files.clone(),
                 tests: Vec::new(),
                 package_versions: program.dependencies.package_versions.clone(),
+                dependency_diagnostics: Arc::clone(&program.dependencies.diagnostics),
                 overflow_checks,
                 record_report: None,
                 linked_static_exports: Arc::default(),
