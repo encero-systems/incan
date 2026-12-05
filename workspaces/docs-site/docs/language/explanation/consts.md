@@ -74,10 +74,11 @@ For the full story, see:
 - simple unary/binary ops on const literals: `+`, `-`, `*`, `/`, `%`, comparisons, boolean ops, string concatenation
 - tuple/list/dict/set literals whose elements/keys/values are themselves const-evaluable
 - references to other `const` bindings
+- model construction with every field supplied explicitly and initialized by a const-evaluable expression
 
 *Disallowed*:
 
-- function/method calls (including builtins)
+- ordinary function and method calls, including builtins
 - comprehensions, ranges, f-strings
 - accessing non-const variables or runtime state
 

@@ -1,7 +1,7 @@
 //! Read-only observations and owned snapshots of the static frozen carriers, in baked order.
 
 use std::borrow::Borrow;
-use std::fmt::Display;
+use std::fmt::{Debug, Display};
 
 use incan_std_primitives::collections::list_get;
 use incan_std_primitives::errors::raise_key_error;
@@ -94,9 +94,12 @@ pub fn frozen_dict_text_get<K: Borrow<str> + 'static, V: Clone + 'static>(value:
     borrow_frozen_dict(&value, key.as_str()).clone()
 }
 
-/// Copy the first value whose scalar key equals `key`, or raise KeyError.
-pub fn frozen_dict_get<K: PartialEq + Display + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
-    borrow_frozen_dict(&value, &key).clone()
+/// Copy the first value matching the exact stored key, including a key with a structural Debug representation.
+pub fn frozen_dict_get<K: PartialEq + Debug + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
+    match value.get(&key) {
+        Some(item) => item.clone(),
+        None => raise_key_error(&format!("'{key:?}' not found in dict")),
+    }
 }
 
 /// Lend the first stored value matching a borrowed key, with the same missing-key error as an owned read.

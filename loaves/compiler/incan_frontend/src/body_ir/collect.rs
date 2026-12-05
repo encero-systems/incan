@@ -13,6 +13,7 @@ use super::{
 };
 use crate::typechecker::ClassLayoutInfo;
 
+mod baked_constants;
 mod callable_facts;
 mod constants_and_statics;
 mod nominal_declarations;

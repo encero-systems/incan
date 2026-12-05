@@ -33,7 +33,7 @@ use crate::hashed_collections::{
     cloned_collection, collection_place_value, collection_value, dictionary_index_read, read_dictionary_element,
 };
 use crate::list_iteration::{
-    frozen_dictionary_element, frozen_list_snapshot, frozen_list_snapshot_type, list_root_place,
+    frozen_dictionary_element, frozen_list_snapshot, frozen_list_snapshot_type, list_root_place, own_frozen_read,
 };
 use crate::list_methods::materialized_receiver;
 use crate::lists::{is_owned_list, list_element, list_shape, require_list_shape};
@@ -395,7 +395,8 @@ fn read_indexed_element(
             }
             let snapshot = frozen_list_snapshot(builder, read_place(place, false, span), span, false)?;
             let argument = list_index_operand(builder, source, slot, span)?;
-            return read_list_element(builder, snapshot, argument, span);
+            let selected = read_list_element(builder, snapshot, argument, span)?;
+            return own_frozen_read(builder, selected, span);
         }
         _ => {}
     }

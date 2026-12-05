@@ -1,0 +1,33 @@
+# behavior: Tuple fields retain exact-width integers and frozen handles in models and classes (#4027, #4029)
+# expect-stdout:
+#   7
+#   2
+#   8
+#   2
+
+const ITEMS = [10, 20]
+
+
+model Box:
+    value: tuple[FrozenList[int], int]
+
+
+class Record:
+    pub value: tuple[u8, int, bool]
+
+
+def put(value: tuple[FrozenList[int], int]) -> tuple[FrozenList[int], int]:
+    """Pass the stored tuple through its declared signature."""
+    return value
+
+
+pub def main() -> None:
+    """Read the same carriers through a field, a parameter, and a mutable list."""
+    width: u8 = 8
+    box = Box(value=put((ITEMS, 7)))
+    record = Record(value=(width, 10, true))
+    boxes: list[tuple[FrozenList[int], int]] = [box.value]
+    println(box.value[1])
+    println(len(box.value[0]))
+    println(int(record.value[0]))
+    println(len(boxes[0][0]))

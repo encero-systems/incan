@@ -9,6 +9,7 @@ use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
 
 use crate::collections::{collection_arguments, is_collection};
 use crate::frame::Builder;
+use crate::frozen_plan::frozen_read_type;
 use crate::lists::{is_list, list_element, list_shape};
 use crate::model_lists::structural_prefix;
 use crate::models::field_step_type;
@@ -135,15 +136,6 @@ pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &Place
         _ => {}
     }
     field_step_type(builder.tables(), &source, projection)
-}
-
-/// Observe ordinary static text and bytes as owned values; explicitly frozen wrappers keep their exact identity.
-fn frozen_read_type(storage: &PlanType) -> PlanType {
-    match storage {
-        PlanType::StaticText => PlanType::String,
-        PlanType::StaticBytes => PlanType::List(ListLeaf::U8, 1),
-        other => other.clone(),
-    }
 }
 
 /// A dictionary index selects its value type; a set has no indexable elements.

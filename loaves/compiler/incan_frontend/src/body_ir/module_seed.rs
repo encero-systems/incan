@@ -108,7 +108,8 @@ pub(super) fn build_module_seed_observed(
     defaults::attach_nominal_field_defaults(program, &mut nominal_declarations, &lowering_facts);
     defaults::attach_method_partial_defaults(program, &mut nominal_declarations, &lowering_facts);
     let mut bodies = lower_source_bodies(program, &lowering_facts, include_inline_tests, observer);
-    let mut static_declarations = collect_source_storage(program, &lowering_facts, &constant_declarations);
+    let mut static_declarations =
+        collect_source_storage(program, &lowering_facts, &constant_declarations, &nominal_declarations);
     let decorated_bindings =
         decorated_bindings::collect(program, &lowering_facts, &mut bodies, &mut static_declarations);
     record_built_bodies(type_info, &bodies);
@@ -221,9 +222,10 @@ pub(super) fn collect_source_storage(
     program: &ast::Program,
     facts: &BodyIrLoweringFacts<'_, '_>,
     constants: &[bir::ConstantDeclaration],
+    nominals: &[bir::NominalDeclaration],
 ) -> Vec<bir::StaticDeclaration> {
     let mut declarations = collect::collect_statics(program, facts);
-    declarations.extend(collect::collect_computed_constants(program, facts, constants));
+    declarations.extend(collect::collect_computed_constants(program, facts, constants, nominals));
     declarations
 }
 

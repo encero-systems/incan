@@ -1,9 +1,9 @@
 //! Const declaration checking, numeric expectations, and const names, expressions, identifiers and tuples.
 
 use super::{
-    CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds, NumericTypeId,
-    ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, const_float, const_int, errors, freeze_const_type,
-    integer_bounds, is_mutable_collection_const_annotation,
+    Arc, BakedConst, CompileError, ConstDecl, ConstEvalResult, ConstEvalState, ConstKind, Expr, IntegerBounds,
+    NumericTypeId, ResolvedType, Span, Spanned, SymbolKind, Type, TypeChecker, const_float, const_int, errors,
+    freeze_const_type, integer_bounds, is_mutable_collection_const_annotation,
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
@@ -50,6 +50,12 @@ impl TypeChecker {
             .insert(konst.name.clone(), result.kind);
         if let Some(val) = result.value.clone() {
             self.type_info.consts.const_values.insert(konst.name.clone(), val);
+        }
+        if let Some(value) = &result.baked {
+            self.type_info
+                .consts
+                .baked_values
+                .insert(konst.name.clone(), Arc::clone(value));
         }
 
         // If an annotation exists, require compatibility.
@@ -294,6 +300,7 @@ impl TypeChecker {
             ty: expected.cloned().unwrap_or(ty),
             kind: ConstKind::RustNative,
             value: None,
+            baked: None,
         })
     }
 
@@ -316,6 +323,7 @@ impl TypeChecker {
                 ty: expected.cloned().unwrap_or(ResolvedType::Unknown),
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             });
         }
         self.errors.push(errors::const_non_const_name(name, span));
@@ -330,9 +338,11 @@ impl TypeChecker {
         decl_span: Span,
     ) -> Option<ConstEvalResult> {
         let mut types = Vec::with_capacity(items.len());
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let mut kind = ConstKind::RustNative;
         for item in items {
-            let result = self.eval_const_expr(item, None, stack, decl_span)?;
+            let mut result = self.eval_const_expr(item, None, stack, decl_span)?;
+            result.retain_baked(&mut baked);
             types.push(result.ty);
             if result.kind == ConstKind::Frozen {
                 kind = ConstKind::Frozen;
@@ -342,6 +352,7 @@ impl TypeChecker {
             ty: ResolvedType::Tuple(types),
             kind,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 }

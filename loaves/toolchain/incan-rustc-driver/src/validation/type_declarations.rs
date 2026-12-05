@@ -1,9 +1,11 @@
 //! Model hashing, nested carrier and retained type validation, frozen values, and derive rules.
 
+use crate::plan::FrozenValue;
+
 use super::{
     BTreeSet, Carrier, CollectionTypeId, Constant, DeclarationKind, DeriveId, Function, ListLeaf, Plan, PlanError,
     PlanType, Scalar, SizedNumeric, SymbolNamespace, SymbolOrigin, callable_object_signature, collections, derives,
-    enum_declaration, identifier, invalid, list_leaf_type, native_payload_type, scalar, scalar_referent,
+    enum_declaration, identifier, invalid, list_leaf_type, native_payload_type, scalar, scalar_referent, sized_numeric,
     source_signature_type, tuple_element_type,
 };
 
@@ -447,9 +449,8 @@ pub(super) fn validate_frozen_values(
     plan: &Plan,
     function: &Function,
     ty: &PlanType,
-    values: &[crate::plan::FrozenValue],
+    values: &[FrozenValue],
 ) -> Result<(), PlanError> {
-    use crate::plan::FrozenValue;
     validate_model_type(plan, ty)?;
     let PlanType::FrozenCollection(_, elements) = ty else {
         return Err(invalid(function, "unsupported noncollection frozen data"));
@@ -457,24 +458,66 @@ pub(super) fn validate_frozen_values(
     if !values.len().is_multiple_of(elements.len()) {
         return Err(invalid(function, "unsupported incomplete frozen collection data"));
     }
-    for (index, value) in values.iter().enumerate() {
-        let element = &elements[index % elements.len()];
-        match (element, value) {
-            (PlanType::Int, FrozenValue::Scalar(Constant::Int(_)))
-            | (PlanType::Bool, FrozenValue::Scalar(Constant::Bool(_)))
-            | (PlanType::StaticText, FrozenValue::Scalar(Constant::Text(_))) => {}
-            (PlanType::FrozenStr, FrozenValue::Scalar(Constant::Text(_))) => {}
-            (PlanType::StaticBytes | PlanType::FrozenBytes, FrozenValue::Bytes(bytes))
-                if bytes.iter().all(|byte| u8::try_from(*byte).is_ok()) => {}
-            (PlanType::FrozenCollection(..), FrozenValue::Collection(child, data))
-                if scalar(element) == scalar(child) =>
-            {
-                validate_frozen_values(plan, function, child, data)?
-            }
-            _ => return Err(invalid(function, "unsupported frozen literal storage type")),
-        }
+    for (element, value) in elements.iter().cycle().zip(values) {
+        validate_frozen_value(plan, function, element, value)?;
     }
     Ok(())
+}
+
+/// Match a baked value against the same field type used for ordinary native storage.
+fn validate_frozen_value(
+    plan: &Plan,
+    function: &Function,
+    ty: &PlanType,
+    value: &FrozenValue,
+) -> Result<(), PlanError> {
+    let mismatch = || invalid(function, "frozen literal value differs from checked storage");
+    match (ty, value) {
+        (PlanType::Int, FrozenValue::Scalar(Constant::Int(_)))
+        | (PlanType::Float, FrozenValue::Scalar(Constant::Float(_)))
+        | (PlanType::Bool, FrozenValue::Scalar(Constant::Bool(_)))
+        | (PlanType::Unit, FrozenValue::Scalar(Constant::Unit))
+        | (PlanType::StaticText | PlanType::FrozenStr, FrozenValue::Scalar(Constant::Text(_))) => Ok(()),
+        (_, FrozenValue::Scalar(Constant::Numeric(_, carrier)))
+            if carrier == ty && (*ty == PlanType::Int || sized_numeric(&scalar(ty)).is_some()) =>
+        {
+            Ok(())
+        }
+        (PlanType::StaticBytes | PlanType::FrozenBytes, FrozenValue::Bytes(bytes))
+            if bytes.iter().all(|byte| u8::try_from(*byte).is_ok()) =>
+        {
+            Ok(())
+        }
+        (PlanType::FrozenCollection(..), FrozenValue::Collection(carrier, fields)) if carrier == ty => {
+            validate_frozen_values(plan, function, ty, fields)
+        }
+        (PlanType::Tuple(types), FrozenValue::Collection(carrier, fields))
+            if carrier == ty && types.len() == fields.len() =>
+        {
+            for (field, value) in types.iter().zip(fields) {
+                validate_frozen_value(plan, function, &tuple_element_type(field), value)?;
+            }
+            Ok(())
+        }
+        (PlanType::Model(index, _), FrozenValue::Collection(carrier, fields)) if carrier == ty => {
+            let declaration = model(plan, *index).ok_or_else(mismatch)?;
+            if declaration.fields.len() != fields.len() {
+                return Err(mismatch());
+            }
+            for (field, value) in declaration.fields.iter().zip(fields) {
+                validate_frozen_value(plan, function, &field.ty, value)?;
+            }
+            Ok(())
+        }
+        (PlanType::Enum(index, _), FrozenValue::Collection(carrier, fields))
+            if carrier == ty
+                && fields.is_empty()
+                && enum_declaration(plan, *index).is_some_and(|item| item.carrier == Carrier::Option) =>
+        {
+            Ok(())
+        }
+        _ => Err(mismatch()),
+    }
 }
 
 /// Validate the shape-specific derive vocabulary without accepting duplicate selections or reflection on tuples.

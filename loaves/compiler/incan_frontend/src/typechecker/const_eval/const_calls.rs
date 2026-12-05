@@ -1,9 +1,9 @@
 //! Const calls, newtype constants, model constructors and literals.
 
 use super::{
-    CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral, Literal, PartialPresetRef,
-    PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors, frozen_bytes_ty,
-    frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
+    Arc, BTreeMap, BakedConst, CallArg, CompileError, ConstEvalResult, ConstKind, ConstValue, Expr, IntLiteral,
+    Literal, PartialPresetRef, PartialProjectionTargetKind, ResolvedType, Span, Spanned, TypeChecker, TypeInfo, errors,
+    frozen_bytes_ty, frozen_str_ty, merge_named_partial_args, unsigned_int_literal_fits_numeric_target,
 };
 
 impl TypeChecker {
@@ -74,6 +74,9 @@ impl TypeChecker {
             ty: ResolvedType::Named(expected_name.clone()),
             kind: ConstKind::RustNative,
             value: None,
+            baked: self
+                .named_type_reference_identity(name)
+                .map(|owner| Arc::new(BakedConst::Newtype(owner, literal.magnitude))),
         })
     }
 
@@ -166,6 +169,7 @@ impl TypeChecker {
                 ty: ResolvedType::Named(type_name.to_string()),
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             });
         }
 
@@ -175,6 +179,7 @@ impl TypeChecker {
         };
 
         let mut provided = std::collections::HashSet::new();
+        let mut baked = Some(BTreeMap::new());
         let mut result_kind = ConstKind::RustNative;
         let mut had_error = false;
 
@@ -205,7 +210,7 @@ impl TypeChecker {
                 continue;
             }
 
-            let Some(field_result) = self.eval_const_expr(value, Some(&field_info.ty), stack, decl_span) else {
+            let Some(mut field_result) = self.eval_const_expr(value, Some(&field_info.ty), stack, decl_span) else {
                 had_error = true;
                 continue;
             };
@@ -230,6 +235,13 @@ impl TypeChecker {
                         ));
                         had_error = true;
                     }
+                }
+            }
+            if let Some(fields) = &mut baked {
+                if let Some(field_value) = field_result.take_baked() {
+                    fields.insert(canonical_name, field_value);
+                } else {
+                    baked = None;
                 }
             }
         }
@@ -262,6 +274,10 @@ impl TypeChecker {
             ty: ResolvedType::Named(type_name.to_string()),
             kind: result_kind,
             value: None,
+            baked: self
+                .named_type_reference_identity(type_name)
+                .zip(baked)
+                .map(|(owner, fields)| Arc::new(BakedConst::Model(owner, fields))),
         })
     }
 
@@ -306,10 +322,14 @@ impl TypeChecker {
                 })
                 .unwrap_or(ResolvedType::Int)
         };
+        let baked = value
+            .is_none()
+            .then(|| Arc::new(BakedConst::WideInteger(literal.magnitude, negative)));
         ConstEvalResult {
             ty,
             kind: ConstKind::RustNative,
             value,
+            baked,
         }
     }
 
@@ -327,26 +347,31 @@ impl TypeChecker {
                 ty: ResolvedType::Float,
                 kind: ConstKind::RustNative,
                 value: Some(ConstValue::Float(f.value)),
+                baked: None,
             },
             Literal::Decimal(_) => ConstEvalResult {
                 ty: ResolvedType::Unknown,
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             },
             Literal::Bool(b) => ConstEvalResult {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value: Some(ConstValue::Bool(*b)),
+                baked: None,
             },
             Literal::String(s) => ConstEvalResult {
                 ty: frozen_str_ty(),
                 kind: ConstKind::Frozen,
                 value: Some(ConstValue::FrozenStr(s.clone())),
+                baked: None,
             },
             Literal::Bytes(b) => ConstEvalResult {
                 ty: frozen_bytes_ty(),
                 kind: ConstKind::Frozen,
                 value: Some(ConstValue::FrozenBytes(b.clone())),
+                baked: None,
             },
             Literal::None => {
                 // None is ambiguous without annotation.
@@ -358,6 +383,7 @@ impl TypeChecker {
                     ty,
                     kind: ConstKind::RustNative,
                     value: None,
+                    baked: Some(Arc::new(BakedConst::None)),
                 }
             }
         }

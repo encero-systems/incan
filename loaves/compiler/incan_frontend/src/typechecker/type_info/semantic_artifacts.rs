@@ -266,6 +266,8 @@ pub struct ConstArtifacts {
     pub const_kinds: HashMap<String, const_eval::ConstKind>,
     /// Computed const values (when available), keyed by const name.
     pub const_values: HashMap<String, ConstValue>,
+    /// Evaluated aggregate initializers and their checked field bindings, keyed by local const name.
+    pub(crate) baked_values: HashMap<String, std::sync::Arc<const_eval::BakedConst>>,
     /// The digest of a dependency module's const declarations, keyed by each `pub const` it declares, as the checker
     /// collected it with the dependency's semantics. A const initializer reads only its own module's consts, so the
     /// digest changes whenever such a const's value can.

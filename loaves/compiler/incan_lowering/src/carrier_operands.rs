@@ -12,12 +12,13 @@ use incan_semantics_core::{IncanType, SemanticSourceTargetKind};
 use crate::builtin_calls::{clone_enum_reference, clone_model_reference, coerce_numeric_operand};
 use crate::callable_calls::carrier_callable_operand;
 use crate::callable_values::owned_callable_value;
+use crate::calls::instantiated_external_call;
 use crate::checked_values::{reference_read_fact, scalar_place};
 use crate::closures::function_assignment;
 use crate::compiler_record_adapters::semantic_key_matches_native;
 use crate::decls::library_enum_item;
 use crate::enums::enum_owner;
-use crate::formatting::display_plan_operand;
+use crate::formatting::{display_plan_operand, native_format_text};
 use crate::frame::{
     Builder, appended_field, bind_read_value, dereferenced_place, forget_moved_arguments, forget_owned, literal,
     place_type, read_place, temporary, track_rvalue_moves, value_type, variant_payload_place,
@@ -108,6 +109,25 @@ pub fn boundary_plan_operand(
         builder.emit(plan_assign(frozen.clone(), RvalueKind::Use(value), span));
         let storage = sequence_read_storage(builder, frozen, span)?;
         return Ok(read_place(storage, true, span));
+    }
+    if source == PlanType::StaticBytes && *target == PlanType::List(ListLeaf::U8, 1) {
+        let output = temporary(builder, target.clone(), span);
+        instantiated_external_call(
+            builder,
+            "incan_native_runtime::own_static_bytes",
+            vec![source.clone()],
+            vec![source],
+            target.clone(),
+            vec![value],
+            output.clone(),
+            span,
+        )?;
+        builder.owned.push(output.local);
+        return Ok(read_place(output, true, span));
+    }
+    if source == PlanType::StaticText && *target == PlanType::String {
+        let output = native_format_text(builder, value, false, span)?;
+        return Ok(read_place(output, true, span));
     }
     if source == PlanType::StrRef && *target == PlanType::String {
         let owned = owned_slice_text(builder, value, span);

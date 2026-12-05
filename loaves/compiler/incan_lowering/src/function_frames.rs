@@ -5,8 +5,8 @@ use incan_mir_plan_native::{
     TerminatorKind, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, CallableParam, CallableParamDefault, EntrypointEffect,
-    EnumDeclaration as SourceEnumDeclaration, LocalDecl, NominalDeclaration,
+    Body, BodyIrModule, CallableParam, EntrypointEffect, EnumDeclaration as SourceEnumDeclaration, LocalDecl,
+    NominalDeclaration,
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
 
@@ -22,7 +22,6 @@ use crate::closures::{
 };
 use crate::computed_statics::{enters_module_initialization, initialize_module_statics};
 use crate::decorator_caches::{DecoratorFrame, callable_name_profile, frame_name, validate_binding_policy};
-use crate::defaults::default_type;
 use crate::explicit_arguments::direct_view_access;
 use crate::frame::{Builder, drop_all_owned, external_call, literal, read_place, temporary};
 use crate::frame_instances::entry_result;
@@ -659,11 +658,6 @@ pub fn frame_parameters(
         let ty = frame_parameter_type(constructors, nominals, enums, body, parameter, intrinsics, file)?;
         if parameter.local.index() != parameters.len() {
             return Err("Body IR parameter order disagrees with scalar frame".into());
-        }
-        if !matches!(parameter.default, CallableParamDefault::Required) {
-            let local = &body.locals[parameter.local.index()];
-            let declared = body_frame_type(constructors, nominals, enums, body, local, intrinsics, file)?;
-            default_type(&parameter_representation(body, parameter.local.index(), declared)?)?;
         }
         let name = if parameter.name == "self" {
             "__incan_self".to_string()

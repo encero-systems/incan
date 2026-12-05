@@ -20,6 +20,7 @@ use incan_lang::lang::types::numerics::NumericTypeId;
 use incan_lang::numeric_values::{IntegerBounds, integer_bounds};
 use incan_lang::strings::{self, StringAccessError};
 use incan_lang::{NumericTy, result_numeric_type};
+use std::{collections::BTreeMap, sync::Arc};
 
 use super::{PartialProjectionTargetKind, TypeChecker, numeric_type_id_for_compat, type_info};
 use crate::typechecker::helpers::{
@@ -64,6 +65,45 @@ pub struct ConstEvalResult {
     pub kind: ConstKind,
     /// A value retained only when the limited evaluator knows it.
     pub value: Option<ConstValue>,
+    /// Checked structured data retained separately from scalar evaluation and attribute metadata.
+    pub(crate) baked: Option<Arc<BakedConst>>,
+}
+
+/// A checked initializer fragment, before its enclosing type selects a native storage carrier.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BakedConst {
+    /// The scalar evaluator's result, borrowed by the publication step.
+    Scalar(ConstValue),
+    /// Tuple or frozen collection elements in source order. Dictionary entries alternate key and value.
+    Sequence(Vec<Arc<Self>>),
+    /// A checked model construction with canonical field names. The declaration supplies storage order.
+    Model(incan_semantics_core::CanonicalSymbolId, BTreeMap<String, Arc<Self>>),
+    /// A checked numeric newtype with its one positional field.
+    Newtype(incan_semantics_core::CanonicalSymbolId, u128),
+    /// An exact integer literal outside the legacy evaluator's signed 64-bit domain.
+    WideInteger(u128, bool),
+    /// The checked empty variant of an Option.
+    None,
+}
+
+impl ConstEvalResult {
+    /// Move the checker result into an enclosing aggregate without copying its already evaluated values.
+    fn take_baked(&mut self) -> Option<Arc<BakedConst>> {
+        self.baked
+            .take()
+            .or_else(|| self.value.take().map(|value| Arc::new(BakedConst::Scalar(value))))
+    }
+
+    /// Keep a child's value when the enclosing sequence can be emitted entirely as static data.
+    fn retain_baked(&mut self, values: &mut Option<Vec<Arc<BakedConst>>>) {
+        if let Some(retained) = values {
+            if let Some(value) = self.take_baked() {
+                retained.push(value);
+            } else {
+                *values = None;
+            }
+        }
+    }
 }
 
 /// Borrow known frozen text without reconstructing or copying the value.

@@ -28,3 +28,18 @@ fn exclusive_scalar_inputs_refuse_malformed_referents() {
         assert!(!source_parameter_type(&Scalar::ScalarMutRef(elements)));
     }
 }
+
+/// A tuple admits the same exact numeric and frozen carriers as its individual fields.
+#[test]
+fn nested_tuple_signatures_retain_owned_frozen_carriers() {
+    let tuple = Scalar::Tuple(vec![
+        Scalar::U8,
+        Scalar::FrozenBytes,
+        Scalar::Tuple(vec![
+            Scalar::FrozenCollection("FrozenList".into(), vec![Scalar::Float]),
+            Scalar::Int,
+        ]),
+    ]);
+    assert!(source_parameter_type(&tuple));
+    assert!(source_return_type(&tuple));
+}

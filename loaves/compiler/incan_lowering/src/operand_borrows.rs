@@ -100,12 +100,10 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
     };
     if let Some(global) = read.place.global() {
         let owner = read_static(builder, &read.place, global, read.fact, span)?;
-        let OperandKind::Move(place) = owner.kind else {
+        let (OperandKind::Move(place) | OperandKind::Copy(place)) = owner.kind else {
             return Err("unsupported Body IR non-string static text operand".into());
         };
-        let reference = temporary(builder, PlanType::StringRef, span);
-        builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
-        return Ok(read_place(reference, false, span));
+        return borrow_text_storage(builder, place, span);
     }
     if is_element_place(builder, &read.place)? {
         return borrow_element_text(builder, value, read.fact, span);
@@ -116,6 +114,11 @@ pub fn borrow_text_operand(builder: &mut Builder, value: &SourceOperand, span: &
         OwnershipFact::Unknown => return Err("unsupported Body IR unknown String ownership".into()),
         _ => {}
     }
+    borrow_text_storage(builder, place, span)
+}
+
+/// Lend a local or a static snapshot as text using the same conversion for its checked carrier.
+fn borrow_text_storage(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
     match place_type(&builder.locals, &place) {
         PlanType::StringRef => Ok(read_place(place, false, span)),
         PlanType::StrRef => {

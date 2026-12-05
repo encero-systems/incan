@@ -18,7 +18,8 @@ use crate::enums::variant_index;
 use crate::explicit_arguments::reference_contract;
 use crate::formatting::{display_operand, lower_format};
 use crate::frame::{
-    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, terminate_call, value_type,
+    Builder, cleanup_exit, forget_owned, place_type, read_place, temporary, terminate_call, track_rvalue_moves,
+    value_type,
 };
 use crate::layout_types::{native_source_type, stored_field_type};
 use crate::list_values::value_operand;
@@ -89,6 +90,39 @@ pub fn checked_aggregate(
         AggregateKind::Range => range_value(builder, elements, expected, span),
         _ => Err("unsupported Body IR Aggregate outside plain models".into()),
     }
+}
+
+/// Construct a const model's fields through the same typed boundary as any explicit model construction.
+pub(crate) fn retained_model_constant(
+    builder: &mut Builder,
+    index: usize,
+    layout: PlanType,
+    fields: &[SourceConstant],
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    if builder
+        .nominals()
+        .get(index)
+        .is_none_or(|declaration| declaration.fields.len() != fields.len())
+    {
+        return Err("invalid Body IR retained model constant field count".into());
+    }
+    let mut operands = Vec::with_capacity(fields.len());
+    for (slot, constant) in fields.iter().enumerate() {
+        operands.push(model_field_operand(
+            builder,
+            index,
+            slot,
+            &SourceOperand::Constant(constant.clone()),
+            span,
+        )?);
+    }
+    let output = temporary(builder, layout, span);
+    let value = RvalueKind::Model(plan_index(index), operands);
+    track_rvalue_moves(builder, &value);
+    builder.emit(plan_assign(output.clone(), value, span));
+    builder.owned.push(output.local);
+    Ok(read_place(output, true, span))
 }
 
 /// Materialize a tuple's elements at the destination's checked element carriers.

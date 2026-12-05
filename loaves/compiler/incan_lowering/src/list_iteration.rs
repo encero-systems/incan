@@ -15,12 +15,11 @@ use crate::checked_values::scalar_place;
 use crate::collections::{collection_arguments, is_owned_collection};
 use crate::element_borrows::{mutable_element_place, shared_element_place, shared_list_element};
 use crate::element_places::is_element_place;
-use crate::formatting::native_format_text;
 use crate::frame::{
     Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
     value_type,
 };
-use crate::frozen_plan::frozen_collection_literal;
+use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::iterable_call;
 use crate::layout_types::collection_leaf;
@@ -37,7 +36,7 @@ use crate::plan_indices::table_position;
 use crate::sequence_builtins::argument_type;
 use crate::slice_inputs::{slice_element, slice_element_place, slice_length, slice_view};
 use crate::statements::{drop_loop_owners, is_nominal_type};
-use crate::static_storage::computed_static_root;
+use crate::static_storage::{computed_static_root, snapshot_owns};
 use crate::tuple_iterators::{zip_next, zip_shape};
 use crate::tuples::{is_tuple_type, owned_carrier, tuple_has_owners};
 
@@ -193,31 +192,32 @@ fn frozen_dictionary_value(
         raw.clone(),
         span,
     )?;
-    if value_type == PlanType::StaticText {
-        return native_format_text(builder, read_place(raw, false, span), false, span);
+    if snapshot_owns(&value_type) && !crate::frozen_plan::frozen_observation_type(&value_type) {
+        builder.owned.push(raw.local);
     }
-    if value_type == PlanType::StaticBytes {
-        let output = temporary(builder, PlanType::List(ListLeaf::U8, 1), span);
-        instantiated_external_call(
-            builder,
-            "incan_native_runtime::own_static_bytes",
-            vec![PlanType::StaticBytes],
-            vec![PlanType::StaticBytes],
-            PlanType::List(ListLeaf::U8, 1),
-            vec![read_place(raw, false, span)],
-            output.clone(),
-            span,
-        )?;
-        builder.owned.push(output.local);
-        return Ok(output);
+    own_frozen_read(builder, raw, span)
+}
+
+/// A tuple selected from frozen storage converts at the ordinary tuple boundary.
+pub(crate) fn own_frozen_read(builder: &mut Builder, raw: Place, span: &SourceSpan) -> Result<Place, String> {
+    let storage = place_type(&builder.locals, &raw);
+    let observed = frozen_read_type(&storage);
+    if storage == observed {
+        return Ok(raw);
     }
-    match value_type {
-        PlanType::FrozenCollection(..) | PlanType::Int | PlanType::Bool | PlanType::FrozenStr => Ok(raw),
-        _ => Err("unsupported Body IR frozen dictionary value read".into()),
+    let operand = crate::carrier_operands::boundary_plan_operand(
+        builder,
+        read_place(raw, tuple_has_owners(&storage), span),
+        &observed,
+        span,
+    )?;
+    match operand.kind {
+        OperandKind::Copy(place) | OperandKind::Move(place) => Ok(place),
+        _ => Err("invalid Body IR frozen read lacks a place".into()),
     }
 }
 
-/// Use text probes for static text/FrozenStr keys and exact scalar probes for the admitted numeric keys.
+/// Use text probes for static text/FrozenStr keys and the exact checked carrier for other keys.
 fn frozen_dictionary_key(
     builder: &mut Builder,
     storage: &PlanType,
@@ -227,9 +227,6 @@ fn frozen_dictionary_key(
     if matches!(storage, PlanType::StaticText | PlanType::FrozenStr) {
         let key = borrow_text_operand(builder, value, span)?;
         return Ok((key, PlanType::StringRef, true));
-    }
-    if !matches!(storage, PlanType::Int | PlanType::Bool) {
-        return Err("unsupported Body IR frozen dictionary key storage".into());
     }
     let key = value_operand(builder, value, span)?;
     if value_type(builder, &key)? != *storage {
@@ -306,18 +303,6 @@ pub fn frozen_list_snapshot_type(ty: &PlanType, text_membership: bool) -> Result
             return Err("unsupported Body IR frozen byte set or dictionary snapshot".into());
         }
         return Ok(PlanType::List(ListLeaf::U8, 2));
-    }
-    if let PlanType::Model(..) | PlanType::FrozenCollection(..) = element {
-        if name != "FrozenList" {
-            return Err("unsupported Body IR frozen nominal set or dictionary snapshot".into());
-        }
-        return Ok(PlanType::List(collection_leaf(element)?, 1));
-    }
-    if !matches!(
-        element,
-        PlanType::Int | PlanType::Float | PlanType::Bool | PlanType::FrozenStr | PlanType::FrozenBytes
-    ) {
-        return Err("unsupported Body IR frozen collection snapshot with nonprimitive elements".into());
     }
     Ok(PlanType::List(collection_leaf(element)?, 1))
 }
@@ -557,9 +542,11 @@ fn bind_item(
         borrow_iteration_item(builder, target.local);
     }
     // A bytes value's items are unsigned bytes, which legacy's loop widens to the checked `int` item.
-    let widened = element == PlanType::U8 && place_type(&builder.locals, &target) == PlanType::Int;
-    let item = if widened {
-        temporary(builder, PlanType::U8, span)
+    let target_type = place_type(&builder.locals, &target);
+    let widened = element == PlanType::U8 && target_type == PlanType::Int;
+    let frozen_read = element != target_type && frozen_read_type(&element) == target_type;
+    let item = if widened || frozen_read {
+        temporary(builder, element.clone(), span)
     } else {
         target.clone()
     };
@@ -587,6 +574,17 @@ fn bind_item(
             RvalueKind::NumericCast(byte, PlanType::U8, PlanType::Int),
             span,
         ));
+    } else if frozen_read {
+        let value = own_frozen_read(builder, item, span)?;
+        forget_owned(builder, value.local);
+        builder.emit(plan_assign(
+            target.clone(),
+            RvalueKind::Use(read_place(value, true, span)),
+            span,
+        ));
+        if snapshot_owns(&target_type) {
+            builder.owned.push(target.local);
+        }
     }
     Ok(())
 }
