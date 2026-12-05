@@ -179,7 +179,7 @@ pub class Settlement:
                     Err(reason) => return self.refuse(request, reason)
 
     def complete(mut self, request: bytes, ready: Ready) -> Result[None, Refusal]:
-        """Keep the actual store lock through the client's execution and deliver its bounded protocol replies."""
+        """Deliver the bounded replies while the scoped reader lock protects the selected result for handoff."""
         if ready.console != "":
             send(self.channel, request, Message.Event(Event(status="Console", trace_handle=ready.console)))?
         if ready.incomplete_proof != "":

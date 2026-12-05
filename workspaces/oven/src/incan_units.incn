@@ -20,7 +20,7 @@ from std.fs import Path
 from std.primitives.locking import LockGuard
 from rust::std::rc import Rc
 from pub::internal_models.executable_body_wire import EXECUTABLE_GRAPH_INPUT
-from pub::incan_platform.process_lease import ProcessLease
+from pub::incan_platform.process_lease import ProcessLease, held
 from pub::incan_platform.store import Transaction
 from bakery import (
     bakery,
@@ -600,44 +600,66 @@ pub def run_program(
     wait: bool = false,
     identity: str = "",
 ) -> Result[i32, str]:
-    """
-    Execute the compiled program with the caller's arguments, standard streams and working directory.
+    """Run a directly compiled program with its unit pinned before launch."""
+    mut launch = ProgramLaunch.prepare(binary, identity)?
+    return launch.run(arguments, argv0, wait)
 
-    By default this process is replaced by the program. A scoped engine execution sets `wait` to keep its execution
-    interest alive until the child exits. A failed requested trace also waits, so command completion can report it
-    after the program's output, retaining the shell's `128 + signal` status. A scoped execution otherwise keeps its
-    existing signal-termination status one.
 
-    The program's unit, named by `identity` when it was baked, is leased first: the program holds the lease until it
-    and every program it started have exited, so collection keeps the unit while it runs.
-    """
-    preparing = begin_work()
-    mut lease: Option[ProcessLease] = None
-    if identity != "":
-        lease = Some(lease_unit(bakery()?, identity)?)
-    program = f"{binary.0}"
-    mut command = Command.new(binary.0)
-    match argv0:
-        Some(value) => _ = command.arg0(value)
-        None => pass
-    for argument in arguments:
-        command.arg(argument)
-    trace_launch(program)
-    record_work(Operation.ProgramPrepare, program, preparing)
-    trace_failed = flush_trace()
-    if wait or trace_failed:
-        status = command.status().map_err((error) => f"cannot run {program}: {error}")?
-        # The child inherited the lease; this process's hold ends only now.
-        lease = None
-        match status.code():
-            Some(code) => return Ok(code)
-            None =>
-                if trace_failed:
-                    if let Some(signal) = status.signal():
-                        return Ok(128i32 + signal)
-                return Ok(1)
-    failure = command.exec()
-    return Err(f"cannot run {program}: {failure}")
+pub class ProgramLaunch:
+    """A native program whose baked unit is already protected independently of the build request."""
+
+    program: str
+    lease: Option[ProcessLease]
+
+    @staticmethod
+    pub def prepare(binary: Path, identity: str) -> Result[ProgramLaunch, str]:
+        """Publish the execution pin for the baked unit and its dependencies while the selection is still held."""
+        preparing = begin_work()
+        mut lease: Option[ProcessLease] = None
+        if identity != "":
+            lease = Some(lease_unit(bakery()?, identity)?)
+        program = binary.0
+        record_work(Operation.ProgramPrepare, program, preparing)
+        return Ok(ProgramLaunch(program=program, lease=lease))
+
+    pub def run(mut self, arguments: list[str], argv0: Option[str], wait: bool) -> Result[i32, str]:
+        """
+        1. Prepare the native command and flush its launch trace. A trace failure also requires us to wait.
+        2. Run the program and report its exit. A direct run may replace this process.
+        """
+        # 1. Pass the caller's arguments and inherit its streams and working directory.
+        mut command = Command.new(self.program)
+        if let Some(value) = argv0:
+            _ = command.arg0(value)
+        for argument in arguments:
+            command.arg(argument)
+        trace_launch(self.program)
+        trace_failed = flush_trace()
+        # 2. A waiting launcher ends its hold only after the child has exited.
+        if wait or trace_failed:
+            finished = command.status()
+            self.release_pin()
+            status = finished.map_err((error) => f"cannot run {self.program}: {error}")?
+            match status.code():
+                Some(code) => return Ok(code)
+                None =>
+                    if trace_failed:
+                        if let Some(signal) = status.signal():
+                            return Ok(128i32 + signal)
+                    return Ok(1)
+        failure = command.exec()
+        self.release_pin()
+        return Err(f"cannot run {self.program}: {failure}")
+
+    def release_pin(mut self) -> None:
+        """Drop this launcher's hold and remove the pin if no descendant still holds it."""
+        path = match self.lease:
+            Some(pin) => pin.path
+            None => return
+        self.lease = None
+        # A concurrent reclaim may already have removed it. A later one can retry an I/O failure.
+        if let Err(reason) = held(path):
+            trace(f"execution pin cleanup: {reason}")
 
 
 pub def program_binary(unit: UnitDescription) -> Path:
