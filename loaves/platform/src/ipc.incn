@@ -4,8 +4,9 @@ Bounded IPC over Unix sockets: length-framed byte payloads, per-direction data c
 It carries bytes and the OS identity of the peer, nothing else: what a payload encodes belongs to its protocol.
 """
 
+from rust::libc import EMFILE, ENFILE
 from rust::std::fs import File, Permissions, remove_file, set_permissions, symlink_metadata
-from rust::std::io import ErrorKind, Read, Write
+from rust::std::io import Error, ErrorKind, Read, Write
 from rust::std::net import Shutdown
 from rust::std::os::fd import AsRawFd
 from rust::std::os::unix::fs import MetadataExt, PermissionsExt
@@ -93,7 +94,10 @@ pub class Connection:
                 Some(open) =>
                     mut limited = Read.by_ref(open).take(remaining)
                     match limited.read_to_end(payload):
-                        Ok(0) => return Err(f"cannot read frame: failed to fill whole buffer ({len(payload)} of {count} bytes)")
+                        Ok(0) =>
+                            return Err(
+                                f"cannot read frame: failed to fill whole buffer ({len(payload)} of {count} bytes)",
+                            )
                         Ok(_) => pass
                         Err(error) =>
                             if error.kind() == ErrorKind.Interrupted:
@@ -250,6 +254,19 @@ def connection(stream: UnixStream) -> Connection:
     return Connection.from_stream(stream)
 
 
+pub enum AcceptError:
+    """Distinguish a listener that must wait for descriptors from a failed accept."""
+
+    DescriptorsExhausted
+    Failed(str)
+
+    pub def message(self) -> str:
+        """Describe the failure for callers that cannot wait for descriptors."""
+        match self:
+            AcceptError.DescriptorsExhausted => return "cannot accept: no file descriptors available"
+            AcceptError.Failed(detail) => return detail
+
+
 pub class Listener:
     """A listening Unix socket."""
 
@@ -264,26 +281,33 @@ pub class Listener:
             Err(error) => return Err(f"cannot accept: {error}")
 
     pub def poll(mut self) -> Result[Option[Connection], str]:
+        """Take a waiting client, reporting any failure as transport text."""
+        return self.poll_connection().map_err((error) => error.message())
+
+    pub def poll_connection(mut self) -> Result[Option[Connection], AcceptError]:
         """
         The next client if one is waiting, without waiting for one; the listener must be non-blocking. The client's
         connection blocks, with the bounds its caller sets, as an accepted one does: some systems, macOS among them,
-        hand it the listener's non-blocking mode, so a frame still on its way would read as an error.
+        hand it the listener's non-blocking mode, so a frame still on its way would read as an error. On descriptor
+        exhaustion the pending caller stays with the operating system.
         """
-        match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.accept():
+        socket = self.socket.lock().map_err((_) => AcceptError.Failed("the listener lock is poisoned"))?
+        if not wait_for_reads([int(socket.as_raw_fd())], 0).map_err((error) => AcceptError.Failed(error))?:
+            return Ok(None)
+        check_accept_capacity()?
+        match socket.accept():
             Ok(accepted) =>
                 stream, peer = accepted
                 match stream.set_nonblocking(false):
                     Ok(_) => return Ok(Some(connection(stream)))
-                    Err(error) => return Err(f"cannot accept: {error}")
+                    Err(error) => return Err(AcceptError.Failed(f"cannot accept: {error}"))
             Err(error) =>
                 if error.kind() == ErrorKind.WouldBlock:
                     return Ok(None)
-                return Err(f"cannot accept: {error}")
+                return Err(accept_error(error))
 
     pub def descriptor(self) -> int:
-        """
-        The OS descriptor number of this listener, for a wait that only observes it; ownership stays with the listener.
-        """
+        """The OS descriptor number of this listener, for a wait that only observes it; ownership stays with the listener."""
         match self.socket.lock():
             Err(_) => return -1
             Ok(held) => return int(held.as_raw_fd())
@@ -293,6 +317,24 @@ pub class Listener:
         match self.socket.lock().map_err((_) => "the listener lock is poisoned")?.set_nonblocking(true):
             Ok(_) => return Ok(None)
             Err(error) => return Err(f"cannot poll {path}: {error}")
+
+
+def check_accept_capacity() -> Result[None, AcceptError]:
+    """
+    Probe for a descriptor before touching a waiting caller. macOS can dequeue and close the caller when accept
+    runs out of descriptors. Release the probe descriptor before the single accept so the socket can use it.
+    """
+    match File.open("/dev/null"):
+        Ok(_) => return Ok(None)
+        Err(error) => return Err(accept_error(error))
+
+
+def accept_error(error: Error) -> AcceptError:
+    """Keep process and system descriptor exhaustion distinct from other listener errors."""
+    code = error.raw_os_error()
+    if code == Some(EMFILE) or code == Some(ENFILE):
+        return AcceptError.DescriptorsExhausted
+    return AcceptError.Failed(f"cannot accept: {error}")
 
 
 pub def wait_for_reads(descriptors: list[int], milliseconds: int) -> Result[bool, str]:
@@ -334,9 +376,12 @@ def bind(path: str) -> Result[UnixListener, str]:
 
 pub def dial(path: str) -> Result[Connection, str]:
     """Connect to a socket path; the error says why the connection failed."""
-    match UnixStream.connect(path):
-        Ok(stream) => return Ok(connection(stream))
-        Err(error) => return Err(f"cannot connect to {path}: {error}")
+    return dial_socket(path).map_err((error) => f"cannot connect to {path}: {error}")
+
+
+pub def dial_socket(path: str) -> Result[Connection, Error]:
+    """Connect to a socket path and preserve the OS error so its caller can decide whether to retry."""
+    return UnixStream.connect(path).map(connection)
 
 
 pub def dial_live(path: str) -> Result[Option[Connection], str]:
@@ -344,8 +389,8 @@ pub def dial_live(path: str) -> Result[Option[Connection], str]:
     Connect to a socket path. `None` when nothing is alive there, with no listener or no socket any more; any other
     failure, such as a listener that refuses this user, is an error.
     """
-    match UnixStream.connect(path):
-        Ok(stream) => return Ok(Some(connection(stream)))
+    match dial_socket(path):
+        Ok(connected) => return Ok(Some(connected))
         Err(error) =>
             if error.kind() == ErrorKind.ConnectionRefused or error.kind() == ErrorKind.NotFound:
                 return Ok(None)
@@ -409,8 +454,18 @@ pub def withdraw(socket: SocketFile) -> None:
 
 
 pub def session_id() -> Result[bytes, str]:
-    """Obtain a fresh 128-bit connection identity from the OS entropy source, never from a clock or PID."""
-    mut source = File.open("/dev/urandom").map_err((error) => f"cannot open OS entropy source: {error}")?
+    """Obtain one fresh 128-bit identity from the OS entropy source."""
+    mut source = open_entropy()?
+    return read_session_id(source)
+
+
+pub def open_entropy() -> Result[File, str]:
+    """Open the OS entropy source so greetings need no additional descriptor after accept."""
+    return File.open("/dev/urandom").map_err((error) => f"cannot open OS entropy source: {error}")
+
+
+pub def read_session_id(mut source: BorrowedMut[File]) -> Result[bytes, str]:
+    """Read exactly one identity from an open OS entropy source."""
     mut result: bytes = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
     source.read_exact(result).map_err((error) => f"cannot read OS entropy: {error}")?
     return Ok(result)

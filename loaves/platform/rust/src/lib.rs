@@ -5,7 +5,7 @@
 //! nanoseconds, host memory readings and process resource readings, the storage barrier a store publication orders its
 //! graph with, the call that returns freed heap pages to the system and the signal that ends a started child's process
 //! group, beside the threads that reap the children a long-lived process starts and does not wait on, as they exit,
-//! and the wait for one of a set of sockets to become readable;
+//! the wait for one of a set of sockets to become readable, and the read and raise of the process's open-file limit;
 //! observation, process-tree policy, grant enforcement, publication, release policy and encoding stay in Incan. Neither
 //! supported clock advances during suspend or follows wall-clock adjustments. Values compare across processes on the
 //! same host boot.
@@ -64,6 +64,32 @@ pub fn release_free_heap() {
 /// Other systems have no heap release; the call returns nothing to the system.
 #[cfg(not(any(target_os = "macos", all(target_os = "linux", target_env = "gnu"))))]
 pub fn release_free_heap() {}
+
+/// Read both descriptor limits in one call. Incan interprets the returned limits and the kernel's infinity sentinel.
+pub fn read_nofile() -> io::Result<(u64, u64)> {
+    let mut limits = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: limits is an exclusively borrowed, writable record with the layout required by getrlimit.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((limits.rlim_cur, limits.rlim_max))
+}
+
+/// Ask the kernel to set the descriptor soft limit while carrying the observed hard limit through unchanged.
+pub fn set_nofile(soft: u64, hard: u64) -> io::Result<()> {
+    let limits = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: hard,
+    };
+    // SAFETY: limits is an initialized record of the layout setrlimit reads for RLIMIT_NOFILE.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const limits) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
 
 /// Read the shared raw monotonic host clock in nanoseconds, excluding time suspended.
 ///

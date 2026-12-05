@@ -311,8 +311,10 @@ pub def matching_plan_evaluation(
         Lookup.Found(value) => value
         _ => return Err("selected compiler evaluation is incomplete")
     mut verified: Dict[str, tuple[RecordRequest, str]] = {}
+    # Outside a transaction, no read is left to another writer.
+    written: set[str] = set()
     if cutoff.revalidates(evaluation.output) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, verified,
+        selected, evaluation.receipt_root, receipt, verified, written,
     )?:
         return Ok(None)
     if mapped.len() != len(expected) or not mapped.0.as_bytes().starts_with(expected):
@@ -389,8 +391,10 @@ def select_evaluation(
         # this frame when both were published in one transaction, so the value is hashed once, there.
         note_graph_demand("evaluation-value", selected, value_key)
         value = required_value(selected, value_key)?
+    # Outside a transaction, no read is left to another writer.
+    written: set[str] = set()
     if cutoff.revalidates(value_key) and not witnesses_validate(
-        selected, evaluation.receipt_root, receipt, selected_witnesses,
+        selected, evaluation.receipt_root, receipt, selected_witnesses, written,
     )?:
         return Ok(None)
     # A checked row is already authenticated by this snapshot and the evaluation digest. Its complete
@@ -1178,16 +1182,15 @@ pub def witnesses_validate(
     receipt_root: str,
     receipt: ReadReceipt,
     mut verified: Dict[str, tuple[RecordRequest, str]],
-    outside: Option[set[str]] = None,
+    outside: Borrowed[set[str]],
 ) -> Result[bool, str]:
     """
-    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. With `outside`,
-    a read of a record whose key it holds is left to the transaction that writes that record.
+    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. A read of a
+    record whose key `outside` holds is left to the transaction that writes that record; a validation outside any
+    transaction passes an empty set. The set is read where it is, never copied, since one transaction validates each
+    of its evaluations against the same set.
     """
     scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
-    mut skipped: set[str] = set()
-    if let Some(keys) = outside:
-        skipped = keys
     mut roots: list[str] = []
     for witness in receipt.witnesses:
         roots.append(encode_record_key(witness_request(witness).key)?)
@@ -1196,7 +1199,7 @@ pub def witnesses_validate(
         witness = receipt.witnesses[index]
         request = witness_request(witness)
         key = roots[index]
-        if key in skipped:
+        if key in outside:
             continue
         if let ReadWitness.Found(expected, _) = witness:
             if key in verified:
