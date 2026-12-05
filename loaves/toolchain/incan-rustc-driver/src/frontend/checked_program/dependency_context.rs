@@ -8,6 +8,8 @@ pub(super) struct RuntimeDependencyContext {
     pub(super) checked_local: BTreeSet<CanonicalSymbolId>,
     /// Exact selected versions from the authenticated executable-resolution closure.
     pub(super) package_versions: BTreeMap<String, String>,
+    /// Diagnostics belong to this selection, outside the body and native product keys.
+    pub(super) diagnostics: std::sync::Arc<incan_semantics_core::executable_representation::ExecutableDiagnosticFacts>,
     /// Authenticated provider layouts shared by the checked request's dependency passes.
     pub(super) layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
     pub(super) package: String,
@@ -60,7 +62,8 @@ pub(super) fn complete_dependency_context_in_place(
             &requested,
             checked_local,
             &program.dependencies.layout_admissions,
-        )?;
+        )
+        .map_err(|error| executable_diagnostics::retained_requirement(error, program))?;
         install_dependency_modules(program, resolved);
     }
     program.dependencies.requested = requested;
@@ -206,10 +209,12 @@ pub(super) fn prepare_runtime_requirements(
     let mut resolved = None;
     if next != program.dependencies.requested {
         resolved = Some(load_runtime_modules(
+            program,
             loaves,
             &program.dependencies.checked_local,
             &next,
             requirements,
+            &identities,
             &program.dependencies.layout_admissions,
         )?);
     }
@@ -224,25 +229,16 @@ pub(super) fn prepare_runtime_requirements(
 
 /// Load the grown authenticated closure, retaining the requesting source sites in a refusal.
 fn load_runtime_modules(
+    program: &CheckedProgram,
     loaves: &LoafIndex,
     checked_local: &BTreeSet<CanonicalSymbolId>,
     next: &BTreeSet<CanonicalSymbolId>,
     requirements: &[RuntimeRequirement],
+    identities: &[Option<CanonicalSymbolId>],
     layout_admissions: &incan_frontend::executable_resolution::LinkedLayoutAdmissions,
 ) -> Result<incan_frontend::executable_resolution::ResolvedExecutableModules, String> {
-    load_loaf_modules(loaves, next, checked_local, layout_admissions).map_err(|error| {
-        let sites = requirements
-            .iter()
-            .map(|requirement| {
-                format!(
-                    "{} at {}:{}:{}",
-                    requirement.path, requirement.span.file, requirement.span.line, requirement.span.column
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{error}; selected runtime operations: {sites}")
-    })
+    load_loaf_modules(loaves, next, checked_local, layout_admissions)
+        .map_err(|error| executable_diagnostics::runtime_requirement(error, requirements, identities, program))
 }
 
 /// Install only the batch lowering selected, with its current requesting source sites.
@@ -368,7 +364,8 @@ pub(super) fn prepare_runtime_layouts(
         &requested,
         &program.dependencies.checked_local,
         &program.dependencies.layout_admissions,
-    )?;
+    )
+    .map_err(|error| executable_diagnostics::retained_requirement(error, program))?;
     program
         .dependencies
         .layout_admissions
@@ -388,7 +385,8 @@ pub(super) fn prepare_runtime_layouts(
         &program.dependencies.requested,
         &program.dependencies.checked_local,
         &program.dependencies.layout_admissions,
-    )?;
+    )
+    .map_err(|error| executable_diagnostics::retained_requirement(error, program))?;
     install_dependency_modules(program, resolved);
     prepare_dependency_context(program)
 }
@@ -405,6 +403,7 @@ fn install_dependency_modules(
         .layout_admissions
         .extend(resolved.layout_admissions);
     program.dependencies.package_versions.extend(resolved.package_versions);
+    program.dependencies.diagnostics = std::sync::Arc::new(resolved.diagnostics);
     let original_own = program.own;
     let authored_entry = program.entry - original_own;
     let mut previous = std::mem::take(&mut program.modules);

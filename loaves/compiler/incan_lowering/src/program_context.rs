@@ -7,6 +7,7 @@ use incan_mir_plan_native::CalleeKind;
 use incan_semantics_core::body_ir::{
     BodyIrModule, DecoratedBinding, EnumDeclaration, NominalDeclaration, StaticDeclaration, ValueEnumDeclaration,
 };
+use incan_semantics_core::executable_representation::ExecutableDiagnosticFacts;
 use incan_semantics_core::{CanonicalSymbolId, IncanType};
 
 use crate::body_index::{BodyIndex, empty_body_index};
@@ -46,6 +47,8 @@ pub struct ProgramContext {
     pub described: Arc<DescribedNominals>,
     /// The layout witnesses the program's namespaces recorded, which describe their declarations without a digest.
     pub recorded: Arc<RecordedLayouts>,
+    /// Authenticated positions and coverage reasons for the dependencies of this request.
+    pub dependency_diagnostics: Arc<ExecutableDiagnosticFacts>,
 }
 
 /// Module storage but no dispatch mappings for external-only synthetic frames.
@@ -66,6 +69,7 @@ pub fn synthetic_program_context(module: &BodyIrModule, constructors: Arc<Constr
         observe_work: std::env::var_os("INCAN_NATIVE_TIMING").is_some(),
         described: Arc::default(),
         recorded: Arc::default(),
+        dependency_diagnostics: Arc::default(),
     }
 }
 

@@ -73,7 +73,7 @@ pub fn lower_function(
     intrinsics: &mut Vec<EnumDeclaration>,
     type_arguments: &[IncanType],
     role: DecoratorFrame,
-) -> Result<LoweredFrame, String> {
+) -> Result<LoweredFrame, crate::method_refusals::FrameRefusal> {
     // 1. Validate the source role and declared ABI before creating executable storage.
     let constructors: &ConstructorIndex = &program.constructors;
     let nominals = &module.nominal_declarations;
@@ -99,7 +99,7 @@ pub fn lower_function(
             if let Some(parameter) = body.params.first() {
                 frame += &format!(" on {}", body.locals[parameter.local.index()].ty);
             }
-            return Err(format!("{reason} in {frame} return ABI"));
+            return Err(format!("{reason} in {frame} return ABI").into());
         }
     };
     let declared_type = return_representation(body, declared_carrier)?;
@@ -138,7 +138,7 @@ pub fn lower_function(
             view.access != IncanInputAccess::Owned && (view.carried.is_some() || !view.component.is_empty());
     }
     initialize_body_frame(module, body, &mut builder, &parameters, &declared_type, &span)?;
-    lower_block(module, &mut builder, &body.block)?;
+    lower_frame_block(module, &mut builder, body)?;
     if !builder.closed[builder.current] {
         if return_type != PlanType::Unit {
             return Err("Body IR non-unit body has no retained Return".into());
@@ -181,6 +181,19 @@ pub fn lower_function(
         builder.synthesized.push(entry);
     }
     Ok((function, builder.externals, builder.instances, builder.synthesized))
+}
+
+/// Keep the innermost refusing statement's original offset through the native-frame boundary.
+fn lower_frame_block(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    body: &Body,
+) -> Result<(), crate::method_refusals::FrameRefusal> {
+    lower_block(module, builder, &body.block).map_err(|reason| {
+        let authored = builder.refusal_span.unwrap_or(body.span);
+        let site = builder_location(builder, &authored);
+        crate::method_refusals::FrameRefusal::at(reason, authored, site)
+    })
 }
 
 /// A program entry returns unit, an integer exit status or a supported entry result, and an entry with a result or an
@@ -281,6 +294,7 @@ fn body_builder(
         source: source.to_string(),
         file: file.to_string(),
         line_starts: line_starts(source),
+        refusal_span: None,
         module_identity,
         callable_identity: body.canonical.clone(),
         loops: Vec::new(),

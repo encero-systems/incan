@@ -43,6 +43,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
     let overflow_checks = unit.profile != "release";
     let rust = dependencies.rust_facts(&unit, Path::new(sysroot));
     let receipt = RefusalReceipt(None);
+    let loaves = unit.loaves.clone();
     let mut program = check_compilation_source(
         unit,
         rust,
@@ -60,6 +61,7 @@ pub fn dependency_report(arguments: &[String]) -> Result<(), Box<dyn std::error:
         overflow_checks,
         &source,
         &receipt,
+        &loaves,
         &mut Vec::new(),
         &linked_static_exports,
         None,

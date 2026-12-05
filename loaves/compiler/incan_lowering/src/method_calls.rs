@@ -33,7 +33,7 @@ use crate::iterator_methods::standard_protocol as standard_iterator_protocol;
 use crate::layout_types::native_source_type;
 use crate::library_methods::{lower_library_method, lower_standard_slot};
 use crate::list_methods::materialized_receiver;
-use crate::method_refusals::owner_method_refusal;
+use crate::method_refusals::missing_loaf_callable;
 use crate::model_values::is_json_serialize_method;
 use crate::models::model_place;
 use crate::operators::lower_numeric_operator_slot;
@@ -504,8 +504,7 @@ fn lower_retained_method_call(
     destination: &Option<SourcePlace>,
     span: &SourceSpan,
 ) -> Result<(), String> {
-    let index = method_index(module, target, builder, &arguments[0], span)
-        .map_err(|error| format!("{error} for {} in {}", target.name, builder.name))?;
+    let index = method_index(module, target, builder, &arguments[0], span)?;
     let (receiver_type, borrow) = method_receiver(module, builder, index, &arguments[0], span)?;
     let reference = temporary(builder, receiver_type, span);
     builder.emit(plan_assign(reference.clone(), borrow, span));
@@ -536,7 +535,6 @@ pub fn owner_method_index(
     owner: &PlanType,
     builder: &Builder,
 ) -> Result<usize, String> {
-    let identity = owner_identity(module, owner)?;
     let selected = owner_method_implementation(module, target, owner)?;
     let selected_identity = selected.identity;
     let candidates = builder.program.body_indices.candidates(&selected_identity);
@@ -576,15 +574,14 @@ pub fn owner_method_index(
     if let Some(index) = selected_index {
         return Ok(index);
     }
-    Err(owner_method_refusal(
-        module,
-        builder,
-        target,
-        owner,
-        &identity,
-        &selected_identity,
-        &candidates,
-    ))
+    Err(
+        missing_loaf_callable(&builder.program, &selected_identity).unwrap_or_else(|| {
+            format!(
+                "cannot execute method `{}`: no executable body matches its checked receiver",
+                target.name
+            )
+        }),
+    )
 }
 
 /// Match the declared receiver frame against the caller's checked concrete model or enum carrier.

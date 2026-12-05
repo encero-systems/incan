@@ -9,7 +9,7 @@ use incan_semantics_core::body_ir::{
     DecoratedBinding, EnumDeclaration as SourceEnumDeclaration, LocalId, NominalDeclaration, TraitDefaultInstantiation,
     ValueEnumDeclaration,
 };
-use incan_semantics_core::{CanonicalSymbolId, IncanInputAccess, IncanType};
+use incan_semantics_core::{CanonicalSymbolId, HirSourceSpan, IncanInputAccess, IncanType};
 
 use crate::models::PlaceTables;
 use crate::native_type_identity::ConstructorIndex;
@@ -41,6 +41,8 @@ pub struct Builder {
     pub file: String,
     /// Each line's starting byte offset in `source`, read once per frame so each span maps by binary search.
     pub line_starts: Vec<i64>,
+    /// The innermost refusing statement, in checked source coordinates rather than native plan positions.
+    pub refusal_span: Option<HirSourceSpan>,
     pub module_identity: String,
     pub callable_identity: Option<CanonicalSymbolId>,
     pub loops: Vec<(i64, i64)>,

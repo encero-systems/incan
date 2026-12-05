@@ -575,6 +575,7 @@ pub fn lifted_frame(
         source: builder.source.clone(),
         file: builder.file.clone(),
         line_starts: builder.line_starts.clone(),
+        refusal_span: None,
         module_identity: builder.module_identity.clone(),
         callable_identity: None,
         loops: Vec::new(),
