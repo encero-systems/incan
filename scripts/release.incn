@@ -32,7 +32,6 @@ from native_build import (
     publish_support,
     readmit_build_home,
     require_unique_runtime_root,
-    share_seed_generations,
     start_conductor,
     standard_profiles,
 )
@@ -74,6 +73,7 @@ from release_support import (
 from reference_cache import CensusInputs, CensusOrigin, census_inputs, reference_cache_root, store_census, stored_census
 from relocated_sysroot import RelocatedRust, shared_relocated_sysroot
 from registry_checksums import REGISTRY_CHECKSUMS, write_checksummed_registry
+from relink_source import record_oven_source, require_oven_sources
 from release_helpers import (
     SEED_GENERATION_SOURCES,
     command_text,
@@ -103,7 +103,7 @@ from release_run import (
 from release_receipts import REFERENCE_ORIGIN, phase, refused, write_receipt
 from release_signer import adopt_signed_bundle, stamp_release_signer
 from release_verification import remove_passing_work_trees, verified_installation
-from relink_driver import DriverBuild, Relink, release_seed_manifest, run as relink
+from relink_driver import DriverBuild, Relink, run as relink, seed_candidate_toolchain, withdraw_seed_providers
 from verify_fixed_point import prove_fixed_point
 
 const SEED_BRIDGE_SOURCES: FrozenList[str] = [
@@ -464,13 +464,8 @@ def prepare_candidate_home(run: ReleaseRun) -> Result[None, str]:
     if seed_directory != TOOLCHAIN_DIRECTORY:
         alias = run.paths.home.joinpath(seed_directory)
         io_result(alias.symlink_to(Path(run.paths.toolchain.name())))?
-    mut manifest = json_result(JsonValue.parse(read(seed.joinpath("toolchain.json"))?))?
-    # The seed's admitted compiler records describe the seed's Loaves; the candidate builds its own from source.
-    _ = json_result(manifest.remove("compiler_records"))?
-    write(run.paths.toolchain.joinpath("toolchain.json"), release_seed_manifest(manifest, seed, run.paths.toolchain)?)?
+    seed_candidate_toolchain(seed, run.paths.toolchain)?
     apply_release_trust(run.paths.source, run.paths.toolchain)?
-    share_seed_tree(seed, run.paths.toolchain, "loaves")?
-    share_seed_generations(seed, run.paths.toolchain, "native")?
     # The candidate ships its own registry closure, each unit with the source checksum the release pins.
     write_checksummed_registry(run.paths.toolchain, run.paths.source.joinpath(REGISTRY_CHECKSUMS))?
     preserve_registry_lock(run.paths.toolchain)?
@@ -534,7 +529,7 @@ def source_providers_beside(run: ReleaseRun, seed_context: NativeContext, conduc
 
 def source_providers(run: ReleaseRun, context: NativeContext, helper: Path) -> Result[None, str]:
     """Replace the seed's providers in the candidate home with the support closure and the standard Loaves."""
-    withdraw_seed_providers(run)?
+    withdraw_seed_providers(run.paths.home)?
     readmit_build_home(context, helper, "source-home-readmit")?
     publish_support(context, helper)?
     require_unique_runtime_root(context)?
@@ -720,11 +715,13 @@ def build_bundle(run: ReleaseRun, candidate: Candidate) -> Result[Candidate, str
 
 
 def pack_bundle(run: ReleaseRun, oven: Path, lsp: Path) -> Result[tuple[Path, Path], str]:
-    """Copy the shipped tools into the bundle and pack the candidate toolchain beside them."""
+    """Copy the shipped tools, record the shipped Oven's source identity, and pack the candidate beside them."""
     bundle_oven = run.paths.bundle.joinpath("incan")
     _ = io_result(oven.copy(bundle_oven, true, true))?
     bundle_lsp = run.paths.bundle.joinpath("incan-lsp")
     _ = io_result(lsp.copy(bundle_lsp, true, true))?
+    context = native_context(run, bundle_oven, run.paths.home)
+    record_oven_source(context, require_oven_sources(context, bundle_oven)?)?
     require_release_step(
         run,
         release_step(
@@ -1059,27 +1056,6 @@ def build_environment(run: ReleaseRun, home: Path, oven: Path) -> Dict[str, str]
         "SELFBUILD_OVEN": oven.0,
         "SELFBUILD_STDLIB": stdlib,
     }
-
-
-def withdraw_seed_providers(run: ReleaseRun) -> Result[None, str]:
-    """Remove the borrowed Loaf selection before publishing candidate support, runtime, and standard providers."""
-    loaves = run.paths.toolchain.joinpath("loaves")
-    if not loaves.is_symlink():
-        return Err("expected the disposable seed Loaf link")
-    io_result(loaves.unlink())?
-    path = run.paths.toolchain.joinpath("toolchain.json")
-    mut fields = json_result(read_json(path)?.expect_object())?
-    fields["externs"] = JsonValue.array([])
-    fields["search"] = JsonValue.array([])
-    return replace_json(path, JsonValue.object(fields))
-
-
-def share_seed_tree(seed: Path, destination: Path, name: str) -> Result[None, str]:
-    """Link one immutable seed tree into the candidate home when the seed publishes it."""
-    source = seed.joinpath(name)
-    if source.exists():
-        io_result(destination.joinpath(name).symlink_to(source))?
-    return Ok(None)
 
 
 def preserve_registry_lock(toolchain: Path) -> Result[None, str]:
