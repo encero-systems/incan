@@ -1,0 +1,36 @@
+# behavior: A generic caller chains written comparison, arithmetic and hash bounds through its own type parameters (#3916)
+# expect-stdout:
+#   true
+
+from operations import combined, count, precedes, Number
+
+
+def same[T with PartialEq](value: T) -> bool:
+    return value == value
+
+
+def forward[U](value: U) -> bool:
+    return same(value)
+
+
+def ordered[U](left: U, right: U) -> bool:
+    return precedes(left, right)
+
+
+def arithmetic[U](left: U, right: U) -> U:
+    return combined[U](left, right)
+
+
+def forwarded_arithmetic[V](left: V, right: V) -> V:
+    return arithmetic(left, right)
+
+
+def hashed[U](value: U) -> int:
+    return count(value)
+
+
+def main() -> None:
+    println(forward(7))
+    assert ordered(2, 3)
+    assert forwarded_arithmetic(Number(value=4), Number(value=2)).value == 4
+    assert hashed("seven") == 1

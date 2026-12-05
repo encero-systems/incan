@@ -97,9 +97,11 @@ impl TypeChecker {
         self.type_satisfies_explicit_bound_info(ty, bound, bindings)
     }
 
+    /// Return whether a type satisfies one checked bound, including generic trait arguments.
     ///
-    /// An `Eq` or `Hash` bound the checker inferred from a callable's body (#1758) holds unless the derive relation
-    /// knows the type lacks the derive.
+    /// An open caller parameter must carry an inferred requirement in its checking frame. A concrete argument to
+    /// a `Clone` or `Debug` operation uses the same conformance relation whether the requirement was written or
+    /// inferred. The inferred hash-key requirement keeps the derive check's treatment of unknown metadata (#1758).
     pub fn type_satisfies_explicit_bound_info(
         &self,
         ty: &ResolvedType,
@@ -112,19 +114,22 @@ impl TypeChecker {
         if let Some(satisfies) = self.ownership_view_satisfies_explicit_bound_info(ty, bound, bindings) {
             return satisfies;
         }
-        // An inferred `Eq` or `Hash` bound (#1758) holds unless the type is known to lack the derive.
+        if let Some(placeholder_name) = self.active_type_param_name(ty)
+            && bound.inferred
+        {
+            return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
+        }
         if bound.inferred
             && let Some(derive) = derives::from_str(&bound.name)
+            && matches!(derive, DeriveId::Eq | DeriveId::Hash)
         {
             return !matches!(self.derive_support(ty, derive), DeriveSupport::Missing(_));
         }
         if let Some(defer) = self.foreign_trait_bound_requires_native_check(&bound.name) {
             return defer;
         }
-        if let Some(placeholder_name) = self.active_type_param_name(ty)
-            && self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings)
-        {
-            return true;
+        if let Some(placeholder_name) = self.active_type_param_name(ty) {
+            return self.active_type_param_satisfies_bound_info(placeholder_name, bound, bindings);
         }
         if self.trait_self_satisfies_own_bound(ty, bound, bindings) {
             return true;

@@ -212,8 +212,12 @@ impl TypeChecker {
             }
             return None;
         }
+        let project_source = self
+            .type_info
+            .resolved_identity(partial.target.span)
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            &target.callee,
+            (&target.callee, project_source),
             &target.bounds,
             &target.bound_details,
             bindings,

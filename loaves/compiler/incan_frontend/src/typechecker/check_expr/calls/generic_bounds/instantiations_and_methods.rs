@@ -446,8 +446,12 @@ impl TypeChecker {
         }
         self.check_capturing_call_arguments(method_info.identity.as_ref(), method, &method_info.params, args);
 
+        let project_source = method_info
+            .identity
+            .as_ref()
+            .is_some_and(|identity| self.callable_source_is_in_current_project(identity));
         self.emit_explicit_bound_errors(
-            method,
+            (method, project_source),
             &method_info.type_param_bounds,
             &method_info.type_param_bound_details,
             &instantiation,

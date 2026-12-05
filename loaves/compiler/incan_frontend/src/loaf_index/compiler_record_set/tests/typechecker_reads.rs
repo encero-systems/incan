@@ -337,9 +337,8 @@ const TYPECHECKER_READS_PRICES_READS_CASES: &[SourceRow<Vec<String>>] = &[
             Ok(())
         },
     },
-    // A program that calls a generic function of an installed Loaf's module, whose type parameters have no bounds and
-    // whose signature otherwise names built-in types only, is checked from the function's own records: it reads
-    // `money::first`'s signature by name and never the Loaf's contract metadata.
+    // The function's own signature names builtin types and publishes the compiler-supplied `Clone` bound. Checking a
+    // call reads `money::first`'s signature by name and never the Loaf's contract metadata.
     SourceRow {
         name: "a_program_checks_an_imported_generic_function_from_its_declaration_records",
         source: "from pub::prices import money\n\ndef main() -> int:\n    return money.first([1, 2])\n",
