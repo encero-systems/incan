@@ -1,0 +1,16 @@
+"""Own the temporary endpoint directory for a test's local listener."""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from pub::incan_platform.error_text import io_result
+from resident_endpoints import socket_prefix
+
+
+pub def socket_directory(scratch: Path) -> Result[TemporaryDirectory, str]:
+    """
+    Use the resident endpoint root and the scratch directory's digest. The test owns the resulting directory, so
+    dropping it removes its socket even on an early return. The shared per-user endpoint directory stays available
+    to other residents.
+    """
+    prefix = Path(socket_prefix(scratch.0)?)
+    return io_result(TemporaryDirectory.try_new_with(prefix.name(), "", Some(prefix.parent())))

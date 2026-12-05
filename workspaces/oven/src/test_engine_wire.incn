@@ -29,6 +29,7 @@ from engine_messages import (
 )
 from engine_wire import Header, Refusal, RefusalKind, zero_id, decode_header, encode_header, joined, scalar
 from engine_settlement import Settlement
+from engine_socket_fixtures import socket_directory
 from scratch import scratch_directory
 
 
@@ -64,7 +65,8 @@ pub def test_header_round_trip_and_malformed_frames() -> Result[None, str]:
 pub def test_credit_back_pressure_and_control_lane() -> Result[None, str]:
     """The ninth data frame stays with its caller; cancellation and exact acknowledgments still pass."""
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("e.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("e.sock").0
     mut listener = listen(path, true)?
     mut client = Channel(transport=dial(path)?)
     mut server = Channel(transport=listener.accept()?)
@@ -205,7 +207,8 @@ def refused_body(decoded: Result[Message, Refusal]) -> bool:
 def check_short_transport() -> Result[None, str]:
     """A peer disconnecting during the fixed header yields ShortRead and retires only its connection."""
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("short.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("short.sock").0
     mut listener = listen(path, true)?
     mut broken = dial(path)?
     broken.write_part("INCENG01".encode(), "truncated header")?
@@ -231,7 +234,8 @@ pub def test_a_settlement_worker_ends_only_on_a_closed_stream() -> Result[None, 
     4. A command out of order is returned as its refusal, never taken as the end of the stream.
     """
     scratch = scratch_directory()?
-    path = scratch.path().joinpath("settlement.sock").0
+    endpoints = socket_directory(scratch.path())?
+    path = endpoints.path().joinpath("settlement.sock").0
     mut listener = listen(path, true)?
     # 1. The coordinator closes the stream.
     mut closing = dial(path)?

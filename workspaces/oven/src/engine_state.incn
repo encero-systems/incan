@@ -7,8 +7,6 @@ from retained_readings import installed_digest
 from unit_freshness import fingerprint
 
 pub const IDLE_SECONDS: int = 600
-const MAX_INTERESTS: int = 16
-const MAX_PINS: int = 16
 
 
 pub model Identity:
@@ -42,7 +40,7 @@ pub model Interest:
 
 
 pub class ServiceState:
-    """Bounded volatile control state; no semantic facts or durable request log live here."""
+    """Volatile control state for live requests and readers."""
 
     pub identity: Identity
     pub store: Path = Path("")
@@ -83,7 +81,7 @@ pub class ServiceState:
         )
 
     pub def accept(mut self, request: bytes, work: str, token: str) -> Result[None, Refusal]:
-        """Accept at most sixteen control interests; drained services never accept another submit."""
+        """Record one distinct request interest while the service admits work."""
         if self.draining or self.stopping:
             return Err(Refusal(kind=RefusalKind.Draining, detail="engine is draining"))
         if len(request) != 16 or request == zero_id() or token == "":
@@ -91,8 +89,6 @@ pub class ServiceState:
         for interest in self.interests:
             if interest.request == request or interest.token == token:
                 return Err(Refusal(kind=RefusalKind.Identity, detail="duplicate request or interest"))
-        if len(self.interests) == MAX_INTERESTS:
-            return Err(Refusal(kind=RefusalKind.Busy, detail="engine admission window is full"))
         self.interests.append(Interest(request=request, token=token, work=work))
         return Ok(None)
 
@@ -105,11 +101,9 @@ pub class ServiceState:
         return Err(Refusal(kind=RefusalKind.Identity, detail="unknown request interest"))
 
     pub def pin(mut self, lease: str) -> Result[None, Refusal]:
-        """Retain one scoped reader interest; this stage does not issue durable execution leases."""
+        """Retain a distinct scoped reader lease until its matching release."""
         if lease == "" or lease in self.pins:
             return Err(Refusal(kind=RefusalKind.Identity, detail="invalid or duplicate reader lease"))
-        if len(self.pins) == MAX_PINS:
-            return Err(Refusal(kind=RefusalKind.Busy, detail="engine reader window is full"))
         self.pins.append(lease)
         return Ok(None)
 
