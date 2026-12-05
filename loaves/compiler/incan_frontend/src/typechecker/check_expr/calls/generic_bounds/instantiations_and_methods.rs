@@ -229,7 +229,8 @@ impl TypeChecker {
     ///
     /// # Returns
     ///
-    /// The method’s return type after substituting inferred bindings into `return_type` (post–`Self` substitution).
+    /// The selected owner's return template stays open until argument and bound inference have settled. In a call
+    /// followed by `?`, context may supply an open error channel that an argument's trait adoption later closes.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::typechecker::check_expr) fn check_generic_method_call(
         &mut self,
@@ -266,7 +267,6 @@ impl TypeChecker {
             &method_info.type_param_bound_details,
             &type_bindings,
         );
-        let return_type = substitute_resolved_type(&return_type, &type_bindings);
         let arg_types = self.check_call_arg_types_binding_closures_last(args, &contextual_params, &type_bindings);
         let arg_types = self
             .view_argument_types(method_info.identity.as_ref(), &contextual_params, args, &arg_types)

@@ -1,0 +1,32 @@
+# behavior: an installed TypedCellSource keeps its checked layout and reads a boolean through direct and bound calls (#3912, #3906)
+# expect-stdout:
+#   true
+#   true
+
+from std.primitives.crumb import Budget, CrumbError
+from std.primitives.crumb.description_dictionary import Dictionary
+from std.primitives.crumb.typed_cells import TypedCellSource
+from std.primitives.crumb.types import ScalarKind, TypeNode
+from std.primitives.reflection import Source
+from std.primitives.views import MappedFile
+
+
+def read_bool[S with Source[CrumbError]](mut source: S) -> Result[bool, CrumbError]:
+    """Read the boolean through the checked Source implementation."""
+    return source.bool()
+
+
+def main() -> Result[None, str]:
+    """Read one canonical boolean with each call form."""
+    budget = Budget.create(100, 10, 5).map_err((error) => error.message())?
+    file = MappedFile.owned(b"\x01")?
+    match file.view(0, 1):
+        Some(view) =>
+            node = TypeNode.Scalar(ScalarKind.Boolean)
+            dictionary = Dictionary(entries=[], slots={})
+            mut direct = TypedCellSource.create(node, view, 0, dictionary, budget)
+            println(direct.bool().map_err((error) => error.message())?)
+            mut bounded = TypedCellSource.create(node, view, 0, dictionary, budget)
+            println(read_bool(bounded).map_err((error) => error.message())?)
+        None => return Err("missing cell")
+    return Ok(None)

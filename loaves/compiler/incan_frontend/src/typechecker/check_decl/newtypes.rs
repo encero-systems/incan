@@ -298,6 +298,7 @@ impl TypeChecker {
                         &boundary_ty,
                         &rusttype_ty,
                         adapter_sig.receiver.is_some(),
+                        adapter_sig.identity,
                     );
                 }
             }

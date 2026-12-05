@@ -4,13 +4,13 @@ use super::{RustPathMethodCall, TypeChecker};
 use crate::ast::{CallArg, Expr, InteropAdapterKind, InteropDirection, InteropEdgeDecl, NewtypeDecl, Spanned};
 use crate::symbols::ResolvedType;
 use crate::typechecker::type_info::RustDeclaredConversion;
+use incan_semantics_core::CanonicalSymbolId;
 
 impl TypeChecker {
     /// Validate a nongeneric native adapter against inspected Rust metadata after its authored edge passes shape
     /// checking. Instance adapters receive the converted value as their receiver; associated adapters receive it as
-    /// their sole argument. Infallible edges retain the exact conversion call; fallible edges retain declaration
-    /// admission only until automatic fallible boundary conversion has an explicit lowering contract. Executable
-    /// source methods keep their own contract and cannot become native calls by name.
+    /// their sole argument. Both retain the checked callee for explicit calls, while only infallible edges can
+    /// convert arguments automatically. Executable source methods keep their own contract.
     pub(in crate::typechecker) fn retain_declared_rusttype_edge(
         &mut self,
         declaration: &NewtypeDecl,
@@ -18,6 +18,7 @@ impl TypeChecker {
         boundary: &ResolvedType,
         owner: &ResolvedType,
         adapter_has_receiver: bool,
+        adapter: Option<CanonicalSymbolId>,
     ) {
         if !declaration.is_rusttype || !declaration.type_params.is_empty() {
             return;
@@ -82,15 +83,32 @@ impl TypeChecker {
             return;
         };
         self.type_info.rust.validated_rusttype_edges.insert(edge.span);
-        if edge.node.adapter_kind == InteropAdapterKind::Try {
-            return;
-        }
         self.type_info.rust.declared_conversions.push(RustDeclaredConversion {
             source: input.clone(),
             destination: output.clone(),
             span: edge.span,
+            adapter,
+            infallible: edge.node.adapter_kind != InteropAdapterKind::Try,
             call,
         });
+    }
+
+    /// Give an explicit call the exact native adapter of the source method the checker selected.
+    /// Receiver-free and receiver-bearing methods use the same call facts as a direct Rust method call.
+    pub(super) fn retain_declared_rusttype_call(&mut self, span: crate::ast::Span) {
+        let Some(identity) = self.type_info.resolved_identity(span) else {
+            return;
+        };
+        let Some(edge) = self
+            .type_info
+            .rust
+            .declared_conversions
+            .iter()
+            .find(|edge| edge.adapter.as_ref() == Some(identity))
+        else {
+            return;
+        };
+        self.type_info.rust.checked_calls.insert(span, edge.call.clone());
     }
 
     /// Resolve a body-less rusttype adapter through an inherent method when one exists, otherwise through the one
@@ -139,7 +157,7 @@ impl TypeChecker {
             .rust
             .declared_conversions
             .iter()
-            .find(|edge| edge.source == *source && edge.destination == *destination)
+            .find(|edge| edge.infallible && edge.source == *source && edge.destination == *destination)
             .cloned()
         else {
             return source.clone();

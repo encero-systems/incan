@@ -154,6 +154,8 @@ fn method_info_callable_type(info: &MethodInfo, receiver: CallableParam) -> Reso
 #[derive(Debug, Clone)]
 struct InteropAdapterSig {
     name: String,
+    /// Checked source method when the edge names an authored adapter rather than a backing Rust method directly.
+    identity: Option<incan_semantics_core::CanonicalSymbolId>,
     receiver: Option<Receiver>,
     params: Vec<ResolvedType>,
     return_type: ResolvedType,
