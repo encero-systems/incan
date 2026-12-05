@@ -264,9 +264,7 @@ enum MemberBindingKind {
 /// Type-owned methods have no instance receiver and are selected only through a type expression. Fields, properties,
 /// and receiver-bearing methods are selected through an instance. Keeping those surfaces distinct lets a model expose
 /// `TimeDelta.days(value)` while retaining `delta.days` as ordinary stored data without weakening collision checks
-/// within either surface. Within the instance surface, Rust and Incan also distinguish a stored field selection
-/// (`value.name`) from an authored method call (`value.name()`); the collision registry preserves that distinction
-/// explicitly when it encounters those two declaration kinds.
+/// within either surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MemberBindingSurface {
     Type,

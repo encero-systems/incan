@@ -87,12 +87,12 @@ impl TypeChecker {
                 .declarations
                 .enum_derives
                 .insert(en.name.clone(), native_derives);
-            let method_spans = Self::method_decl_spans_by_name(&en.methods);
             self.validate_multi_instantiation_trait_surface(
                 &en.name,
                 &resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &[],
+                &en.methods,
             );
         }
         let member_spans = en

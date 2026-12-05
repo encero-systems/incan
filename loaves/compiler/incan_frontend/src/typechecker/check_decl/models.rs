@@ -96,12 +96,12 @@ impl TypeChecker {
             }
         }
         if let Some(TypeInfo::Model(info)) = self.lookup_type_info(&model.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&model.methods);
             self.validate_multi_instantiation_trait_surface(
                 &model.name,
                 &resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &model.fields,
+                &model.methods,
             );
         }
 
