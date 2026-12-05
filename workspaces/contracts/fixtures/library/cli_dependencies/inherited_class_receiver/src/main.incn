@@ -1,0 +1,20 @@
+# behavior: A compiled ancestor's inherited methods and getter call private helpers and dispatch on the child's receiver (#4021)
+# expect-stdout:
+#   17
+#   18
+#   18
+
+from pub::parents import Parent
+
+class Child extends Parent:
+    pub tag: int
+
+    pub def hook(self) -> int:
+        return self.value + self.tag
+
+
+def main() -> None:
+    println(Parent(value=7).read())
+    child = Child(value=7, tag=1)
+    println(child.reported)
+    println(child.read())

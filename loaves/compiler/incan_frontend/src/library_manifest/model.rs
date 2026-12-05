@@ -63,9 +63,9 @@ pub use identity_graph::{
     LibraryRustAbi,
 };
 pub use provider_metadata::{
-    CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata, ProviderDependencyKind,
-    ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement, ProviderFeatureMetadata,
-    ProviderModuleClaim, ProviderOperationMetadata,
+    ClassReceiverSectionExport, CompiledProviderMetadata, ExecutableRepresentationExport, LibraryContractMetadata,
+    ProviderDependencyKind, ProviderDependencyMetadata, ProviderFactKind, ProviderFactRequirement,
+    ProviderFeatureMetadata, ProviderModuleClaim, ProviderOperationMetadata,
 };
 pub use type_exports::{
     FieldExport, ImplementationAssociatedTypeExport, ImplementationTraitBoundExport,

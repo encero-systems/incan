@@ -244,6 +244,7 @@ fn digests_with_bodies(version: u32, content_digest: &str) -> Result<FactDigests
         Some(crate::library_manifest::ExecutableRepresentationExport {
             representation_version: version,
             content_digest: content_digest.to_owned(),
+            receiver_section: None,
         });
     Ok(manifest
         .compiler_records(FIRST_FILE)

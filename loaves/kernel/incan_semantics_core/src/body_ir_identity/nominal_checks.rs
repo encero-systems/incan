@@ -28,6 +28,7 @@ fn class_receiver_members<'a>(
     module
         .bodies
         .iter()
+        .chain(module.inherited_receiver_bodies.iter().map(std::sync::Arc::as_ref))
         .filter_map(class_receiver_member)
         .filter(|member| member.origin == owner.canonical.origin && declares_member(&owner.canonical, member))
 }

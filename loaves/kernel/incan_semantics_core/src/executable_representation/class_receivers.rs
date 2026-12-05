@@ -1,0 +1,116 @@
+//! Governed frames selected only when another unit inherits a class's receiver members.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::body_ir::{Body, BodyIrModule, LoafCallable, LocalOrigin};
+use crate::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolNamespace};
+
+use super::{AdmittedDeclaration, ExecutableDeclaration, publication};
+
+/// The exact checked receiver frames one public class lets a downstream class instantiate. Private helpers travel
+/// under their original identities so the inherited bodies can reach them without widening the package API.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ClassReceiverBodies {
+    /// The public class that authorizes access to these governed bodies.
+    pub owner: CanonicalSymbolId,
+    /// Checked bodies that retain the declaring receiver and original member identities.
+    pub bodies: Vec<Body>,
+    /// Provider-linked call selections used from within the inherited bodies.
+    pub callables: Vec<LoafCallable>,
+}
+
+impl ClassReceiverBodies {
+    /// Validate the bundle's authority before the resolver makes any contained body available to lowering.
+    pub(super) fn identity(&self) -> Option<&CanonicalSymbolId> {
+        (self.owner.kind == SemanticSourceTargetKind::Class
+            && self.bodies.iter().all(|body| declares_receiver(&self.owner, body))
+            && super::valid_native_calls(&self.callables))
+        .then_some(&self.owner)
+    }
+}
+
+/// Project the class's receiver members with the same checked publication audit as other caller-instantiable bodies.
+/// A compiled declaration frame does not authorize reconstruction when its original body cannot be projected.
+pub(super) fn project_receivers(
+    modules: &[BodyIrModule],
+    library: &str,
+    public: &BTreeSet<CanonicalSymbolId>,
+    candidates: &BTreeSet<CanonicalSymbolId>,
+    unrepresentable: &BTreeSet<CanonicalSymbolId>,
+) -> BTreeMap<CanonicalSymbolId, AdmittedDeclaration> {
+    let mut admitted = BTreeMap::new();
+    for module in modules {
+        let native_callables = module.loaf_callables.iter().collect::<Vec<_>>();
+        for owner in &module.nominal_declarations {
+            if owner.canonical.kind != SemanticSourceTargetKind::Class || !public.contains(&owner.canonical) {
+                continue;
+            }
+            let mut collected = ClassReceiverBodies {
+                owner: owner.canonical.clone(),
+                bodies: Vec::new(),
+                callables: Vec::new(),
+            };
+            let mut requirements = BTreeSet::from([owner.canonical.clone()]);
+            for source in module
+                .bodies
+                .iter()
+                .filter(|body| declares_receiver(&owner.canonical, body))
+            {
+                let Some(identity) = &source.canonical else { continue };
+                if unrepresentable.contains(identity) {
+                    continue;
+                }
+                let Ok((projected, required)) =
+                    publication::project_callable(source, module, library, candidates, &native_callables, &mut None)
+                else {
+                    continue;
+                };
+                match projected {
+                    ExecutableDeclaration::Body(body) => collected.bodies.push(*body),
+                    ExecutableDeclaration::NativeBody { body, callables } => {
+                        collected.bodies.push(*body);
+                        for callable in callables {
+                            if !collected.callables.contains(&callable) {
+                                collected.callables.push(callable);
+                            }
+                        }
+                    }
+                    _ => continue,
+                }
+                requirements.extend(required);
+            }
+            let receiver_members: BTreeSet<_> = collected
+                .bodies
+                .iter()
+                .filter_map(|body| body.canonical.as_ref())
+                .collect();
+            requirements.retain(|identity| !receiver_members.contains(identity));
+            let identity = owner.canonical.clone();
+            admitted.insert(
+                identity.clone(),
+                AdmittedDeclaration {
+                    declaration: ExecutableDeclaration::ClassReceiverBodies(collected),
+                    requirements,
+                },
+            );
+        }
+    }
+    admitted
+}
+
+/// A getter or instance method is in the physical declaration of the owner whose receiver its frame takes.
+fn declares_receiver(owner: &CanonicalSymbolId, body: &Body) -> bool {
+    body.locals
+        .first()
+        .is_some_and(|local| matches!(local.origin, LocalOrigin::Receiver { .. }))
+        && body.canonical.as_ref().is_some_and(|identity| {
+            matches!(
+                identity.kind,
+                SemanticSourceTargetKind::Method | SemanticSourceTargetKind::Property
+            ) && identity.namespace == SymbolNamespace::Member
+                && identity.scope_discriminant.is_none()
+                && identity.origin == owner.origin
+                && owner.declaration_span.start <= identity.declaration_span.start
+                && identity.declaration_span.end <= owner.declaration_span.end
+        })
+}

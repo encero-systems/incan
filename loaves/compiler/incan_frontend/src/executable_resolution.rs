@@ -30,6 +30,8 @@ use crate::library_manifest::executable_ranges::{RangeHead, RangeRecord};
 use crate::library_manifest::executable_surface::ExecutableSurface;
 use crate::loaf_index::{LoafIdentity, LoafIndex, LoafIndexError};
 
+mod inheritance;
+
 /// Bound temporary storage while verifying the selected executable artifact's content digest.
 const CONTENT_DIGEST_BUFFER_BYTES: usize = 64 * 1024;
 /// Bound the layout buffers retained across the resolution passes of a single compiler request.
@@ -243,7 +245,7 @@ pub fn resolve_loaf_declarations(
     requested: &BTreeSet<CanonicalSymbolId>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
 ) -> Result<ResolvedExecutableModules, ExecutableResolutionError> {
-    resolve_selected(loaves, requested, checked_local, None)
+    resolve_selected(loaves, requested, &BTreeSet::new(), checked_local, None)
 }
 
 /// Resolve a checked request while borrowing its previously authenticated layout frames. Any newly read ranges
@@ -254,20 +256,32 @@ pub fn resolve_loaf_declarations_with_layouts(
     checked_local: &BTreeSet<CanonicalSymbolId>,
     earlier: &LinkedLayoutAdmissions,
 ) -> Result<ResolvedExecutableModules, ExecutableResolutionError> {
-    resolve_selected(loaves, requested, checked_local, Some(earlier))
+    resolve_selected(loaves, requested, &BTreeSet::new(), checked_local, Some(earlier))
+}
+
+/// Admit the same ordinary declaration closure with extra governed bodies demanded by checked parent edges.
+pub fn resolve_loaf_declarations_for_inheritance(
+    loaves: &LoafIndex,
+    requested: &BTreeSet<CanonicalSymbolId>,
+    inherited: &BTreeSet<CanonicalSymbolId>,
+    checked_local: &BTreeSet<CanonicalSymbolId>,
+    earlier: &LinkedLayoutAdmissions,
+) -> Result<ResolvedExecutableModules, ExecutableResolutionError> {
+    resolve_selected(loaves, requested, inherited, checked_local, Some(earlier))
 }
 
 /// Resolve one exact checked closure and commit its admission only after every selected demand validates.
 fn resolve_selected(
     loaves: &LoafIndex,
     requested: &BTreeSet<CanonicalSymbolId>,
+    inherited: &BTreeSet<CanonicalSymbolId>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
     earlier: Option<&LinkedLayoutAdmissions>,
 ) -> Result<ResolvedExecutableModules, ExecutableResolutionError> {
-    if requested.is_empty() {
+    if requested.is_empty() && inherited.is_empty() {
         return Ok(ResolvedExecutableModules::default());
     }
-    let resolved = resolve_from_catalog(loaves, &catalog(loaves)?, requested, checked_local, true, earlier)?;
+    let resolved = resolve_from_catalog(loaves, &catalog(loaves)?, requested, inherited, checked_local, earlier)?;
     loaves.validate_demands()?;
     Ok(resolved)
 }
@@ -334,8 +348,8 @@ fn resolve_from_catalog(
     loaves: &LoafIndex,
     catalog: &BTreeMap<String, String>,
     required: &BTreeSet<CanonicalSymbolId>,
+    inherited: &BTreeSet<CanonicalSymbolId>,
     checked_local: &BTreeSet<CanonicalSymbolId>,
-    optional_roots: bool,
     earlier: Option<&LinkedLayoutAdmissions>,
 ) -> Result<ResolvedExecutableModules, ExecutableResolutionError> {
     let mut opened = BTreeMap::new();
@@ -343,12 +357,20 @@ fn resolve_from_catalog(
     let mut pending: BTreeSet<_> = required
         .iter()
         .cloned()
-        .map(|identity| (identity, false, optional_roots))
+        .map(|identity| (identity, false, true))
         .collect();
     let mut parents = BTreeMap::new();
     let mut visited = BTreeSet::new();
     let mut modules: BTreeMap<String, BodyIrModule> = BTreeMap::new();
     let mut resolved = ResolvedExecutableModules::default();
+    if !inherited.is_empty() {
+        let selected = inheritance::load(loaves, catalog, &mut packages, inherited)?;
+        pending.extend(selected.dependencies);
+        modules = selected.modules;
+        resolved.payload_bytes_read = selected.decoded_bytes;
+        resolved.content_bytes_verified = selected.verified_bytes;
+        resolved.decoded_declarations = inherited.len();
+    }
     while let Some((identity, implementation_allowed, optional_root)) = pending.pop_first() {
         // A native identity, such as a Rust trait's method or provided default, has no Incan fragment to load.
         if checked_local.contains(&identity) || matches!(identity.origin, SymbolOrigin::RustCrate(_)) {
@@ -645,6 +667,7 @@ fn retain_declaration(module: &mut BodyIrModule, declaration: ExecutableDeclarat
             module.trait_implementations.extend(implementations);
             retain_native_callables(module, callables);
         }
+        ExecutableDeclaration::ClassReceiverBodies(_) => {}
     }
 }
 /// Merge authenticated native call selections without duplicating an already-retained ABI declaration.
@@ -684,6 +707,9 @@ impl OpenSurface {
             earlier,
             &mut resolved.layout_admissions,
         )?;
+        if matches!(&declaration, ExecutableDeclaration::ClassReceiverBodies(_)) {
+            return Err(package.unusable(malformed("receiver body selected as an ordinary declaration")));
+        }
         package.require_producer_storage(&declaration)?;
         if range_read {
             resolved.payload_bytes_read += length;
@@ -763,8 +789,11 @@ impl OpenSurface {
             .metadata()
             .map_err(|error| package.unreadable(path.clone(), error))?
             .len();
+        let (declaration_end, declaration_digest) = descriptor
+            .declarations(file_length)
+            .map_err(|error| package.unusable(malformed(error)))?;
         if index_length > incan_semantics_core::executable_representation::MAX_SURFACE_INDEX_BYTES
-            || payload_offset > file_length
+            || payload_offset > declaration_end
         {
             return Err(package.unusable(malformed("index length exceeds its bounded envelope")));
         }
@@ -776,7 +805,7 @@ impl OpenSurface {
         file.read_exact(&mut bytes)
             .map_err(|error| package.unreadable(path.clone(), error))?;
         let index =
-            SurfaceIndex::decode(&bytes, file_length - payload_offset).map_err(|error| package.unusable(error))?;
+            SurfaceIndex::decode(&bytes, declaration_end - payload_offset).map_err(|error| package.unusable(error))?;
         if index.library != package.surface.name || index.package_version != package.surface.version {
             return Err(package.unusable(malformed(
                 "representation package identity/version differs from manifest",
@@ -791,7 +820,7 @@ impl OpenSurface {
             )));
         }
         let content_bytes_verified =
-            Self::verify_content_digest(&mut file, &path, package, &descriptor.content_digest)?;
+            Self::verify_content_digest(&mut file, &path, package, declaration_end, declaration_digest)?;
         tracing::trace!(
             target: "incan::invocation", phase = "body_surface_open", path = %path.display(),
             loaf = %package.surface.name, digest = %descriptor.content_digest,
@@ -844,14 +873,15 @@ impl OpenSurface {
         })
     }
 
-    /// Verify immutable publication content on the handle later used for range reads, without decoding payloads.
+    /// Verify the selected ordinary section on the handle later used for range reads, without decoding payloads.
     ///
     /// The digest binds the manifest-selected bytes; it does not authenticate the package. Successful verification
-    /// leaves the handle at EOF and reports the number of bytes read for the resolution evidence.
+    /// leaves the handle at the section end and reports the number of verified bytes.
     fn verify_content_digest(
         file: &mut File,
         path: &Path,
         package: &PackageArtifact,
+        extent: u64,
         expected_digest: &str,
     ) -> Result<u64, ExecutableResolutionError> {
         file.seek(SeekFrom::Start(0))
@@ -859,8 +889,9 @@ impl OpenSurface {
         let mut digest = Sha256::new();
         let mut buffer = [0u8; CONTENT_DIGEST_BUFFER_BYTES];
         let mut content_bytes_verified = 0;
+        let mut reader = file.take(extent);
         loop {
-            let length = file
+            let length = reader
                 .read(&mut buffer)
                 .map_err(|error| package.unreadable(path.to_path_buf(), error))?;
             if length == 0 {
@@ -870,7 +901,7 @@ impl OpenSurface {
             content_bytes_verified +=
                 u64::try_from(length).map_err(|_| package.unusable(malformed("read length exceeds wire range")))?;
         }
-        if hex::encode(digest.finalize()) != expected_digest {
+        if content_bytes_verified != extent || hex::encode(digest.finalize()) != expected_digest {
             return Err(package.unusable(malformed(
                 "executable content differs from its manifest-selected digest",
             )));
@@ -1010,6 +1041,7 @@ fn validate_range(
     identity: &CanonicalSymbolId,
     record: &RangeRecord,
 ) -> Result<(), ExecutableRepresentationError> {
+    let (declaration_end, _) = head.descriptor.declarations(head.file_bytes).map_err(malformed)?;
     if record.identity != *identity || record.surface_digest != head.descriptor.content_digest {
         return Err(malformed(
             "selected range names another declaration or executable surface",
@@ -1023,7 +1055,7 @@ fn validate_range(
                     .payload_offset
                     .checked_add(*offset)
                     .and_then(|start| start.checked_add(*length))
-                    .is_some_and(|end| end <= head.file_bytes) =>
+                    .is_some_and(|end| end <= declaration_end) =>
         {
             Ok(())
         }

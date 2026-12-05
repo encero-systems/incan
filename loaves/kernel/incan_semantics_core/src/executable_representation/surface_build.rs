@@ -38,6 +38,8 @@ pub type LinkedLayoutProducer<'a> = &'a dyn Fn(&mut ExecutableDeclaration) -> Op
 pub struct PreparedSurface {
     /// The indexed, encoded declaration fragments.
     pub bytes: Vec<u8>,
+    /// Independent checked receiver section. Ordinary declaration reads never open this section.
+    pub receiver_bytes: Vec<u8>,
     /// One native binding per selected static or decorated replacement, in canonical order.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
     /// Public declarations the publisher could not cover, with the original failing form when known.
@@ -61,6 +63,7 @@ pub struct SurfaceFragments {
     admitted: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     declarations: BTreeMap<CanonicalSymbolId, DeclarationCoverage>,
     refusal_sites: BTreeMap<CanonicalSymbolId, (HirSourceSpan, Option<String>)>,
+    receivers: BTreeMap<CanonicalSymbolId, AdmittedDeclaration>,
     /// The statics the plan must define before the fragments may be published.
     pub linked_statics: BTreeMap<CanonicalSymbolId, crate::body_ir::LinkedStaticAccessors>,
 }
@@ -85,8 +88,25 @@ impl SurfaceFragments {
             sources,
             self.refusal_sites,
         )?;
+        let receiver_bytes = if self.receivers.is_empty() {
+            Vec::new()
+        } else {
+            let owners = self.receivers.keys().cloned().collect();
+            encode_surface(
+                library,
+                package_version,
+                &owners,
+                self.receivers,
+                BTreeMap::new(),
+                None,
+                sources,
+                BTreeMap::new(),
+            )?
+            .0
+        };
         Ok(PreparedSurface {
             bytes,
+            receiver_bytes,
             linked_statics: self.linked_statics,
             uncovered,
         })
@@ -123,6 +143,11 @@ pub fn prepare_surface_fragments(
     native_storage: bool,
 ) -> Result<SurfaceFragments, ExecutableRepresentationError> {
     let candidates = checked_candidates(modules, library, public);
+    let receivers = if native_storage {
+        super::class_receivers::project_receivers(modules, library, public, &candidates, unrepresentable)
+    } else {
+        BTreeMap::new()
+    };
     let mut declarations = uncovered_owned_declarations(library, &candidates);
     let mut refusal_sites = BTreeMap::new();
     let mut admitted = project_declarations(
@@ -160,6 +185,7 @@ pub fn prepare_surface_fragments(
         admitted,
         declarations,
         refusal_sites,
+        receivers,
         linked_statics,
     })
 }
@@ -726,7 +752,9 @@ pub(super) fn record_type_context_members(
             | ExecutableDeclaration::GenericDecoratedBody { .. }
             | ExecutableDeclaration::Trait(_)
             | ExecutableDeclaration::Constant(_) => Vec::new(),
-            ExecutableDeclaration::TypeAlias(_) | ExecutableDeclaration::Static(_) => Vec::new(),
+            ExecutableDeclaration::TypeAlias(_)
+            | ExecutableDeclaration::Static(_)
+            | ExecutableDeclaration::ClassReceiverBodies(_) => Vec::new(),
         };
         for member in members {
             declarations.insert(

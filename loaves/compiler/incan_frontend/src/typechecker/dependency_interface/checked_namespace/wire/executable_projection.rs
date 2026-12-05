@@ -107,7 +107,7 @@ model_with_omissions! { BodyIrModule {
     trait_declarations: 0x8a47a875cd2e,
     trait_implementations: 0xfaa7a4a577c9,
     bodies: 0x29a71163aa38,
-} default [runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables] }
+} default [runtime_callable_bindings, runtime_binding_scopes, program_entrypoints, published_callables, inherited_receiver_bodies] }
 
 model! { BoundArgument {
     slot: 0x6558838331b7,

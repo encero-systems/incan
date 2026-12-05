@@ -6,7 +6,6 @@ use super::TypeChecker;
 use super::type_info::BodyIrClassInheritance;
 use crate::ast::{Declaration, Program};
 use crate::symbols::{ClassInfo, TypeInfo};
-use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::{ClassInheritance, ClassMethodImplementation};
 
 impl TypeChecker {
@@ -34,11 +33,6 @@ impl TypeChecker {
             return None;
         };
         let parent = self.symbols.module_type_identity(parent_name)?.clone();
-        if matches!(&parent.origin, SymbolOrigin::Package { library, .. }
-            if self.loaves.package_names().any(|(_, name)| name == library))
-        {
-            return None;
-        }
         let field_identities = info
             .field_order
             .iter()

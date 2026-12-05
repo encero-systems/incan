@@ -413,6 +413,7 @@ fn install_dependency_modules(
     // Consume only the layouts this pass actually received; earlier empty passes cannot suppress them.
     prepared.append(&mut program.dependencies.layout_modules);
     let mut modules = resolved.modules;
+    inheritance::retain_provider_receivers(&mut previous, &mut modules);
     let dependency_modules = modules.len();
     for module in prepared {
         let owner = module.module_id.path().to_owned();

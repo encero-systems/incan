@@ -214,6 +214,7 @@ pub(super) fn module(bodies: Vec<Body>) -> BodyIrModule {
         fieldless_enum_declarations: Vec::new(),
         value_enum_declarations: Vec::new(),
         bodies,
+        inherited_receiver_bodies: Vec::new(),
     }
 }
 

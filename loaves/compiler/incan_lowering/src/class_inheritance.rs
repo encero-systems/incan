@@ -16,7 +16,11 @@ pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclarat
         return Ok(Vec::new());
     }
     let mut frames = BTreeMap::<_, Vec<_>>::new();
-    for body in &module.bodies {
+    for body in module
+        .bodies
+        .iter()
+        .chain(module.inherited_receiver_bodies.iter().map(std::sync::Arc::as_ref))
+    {
         if let Some(identity) = body.canonical.as_ref() {
             frames.entry(identity).or_default().push(body);
         }

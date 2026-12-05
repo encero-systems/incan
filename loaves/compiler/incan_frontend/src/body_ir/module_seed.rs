@@ -58,6 +58,7 @@ pub(super) fn build_module_seed_observed(
         fieldless_enum_declarations,
         value_enum_declarations,
     } = collect_declaration_skeletons(program, &module_identity, type_info);
+    super::class_inheritance::include_provider_members(&mut nominal_declarations, context);
     let local_enum_declarations = collect_visible_enum_declarations(&enum_declarations, context);
     let local_receiver_methods = collect_local_receiver_methods(program, type_info);
     // Immutable values bind to retained layout skeletons before deferred defaults are attached.
@@ -118,6 +119,7 @@ pub(super) fn build_module_seed_observed(
     registry_effects::collect(program, &lowering_facts, &mut static_declarations);
     let published_callables = published_callables::collect(program, &bodies);
     bir::BodyIrModule {
+        inherited_receiver_bodies: Vec::new(),
         published_callables,
         runtime_callable_bindings: Vec::new(),
         runtime_binding_scopes: Vec::new(),
