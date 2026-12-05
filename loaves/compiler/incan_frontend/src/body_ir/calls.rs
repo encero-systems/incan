@@ -86,7 +86,7 @@ fn slot_ordered_pair(elements: Vec<bir::ArgumentElement>, binding: &bir::Argumen
 
 /// Read receiver exclusivity from the checker-selected builtin operation.
 fn collection_method_changes_receiver(operation: BuiltinMethodId) -> bool {
-    operation.changes_receiver()
+    operation.changes_receiver() || operation == BuiltinMethodId::Option(OptionMethodId::AsMut)
 }
 
 /// The type a `Type.member(..)` call is made on, when its receiver identifier names a type rather than a value.

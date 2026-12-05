@@ -635,6 +635,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
         let target = bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
             receiver_type: self.checked_nominal_factory_owner(callee_span, span),
+            trait_arguments: None,
             name: bound.name,
             direct_call_id: bound.direct_call_id,
             canonical: bound.canonical,

@@ -35,7 +35,7 @@ use crate::list_values::list_borrow;
 use crate::lists::require_list_shape;
 use crate::numerics::{integer_carrier, numeric_carrier};
 use crate::operand_borrows::{borrow_text_operand, lower_text_helper};
-use crate::options::{assign_carrier, carrier_layout, replace_owned_destination};
+use crate::options::{assign_carrier, carrier_layout, lower_option_as_mut, replace_owned_destination};
 use crate::plan_indices::table_position;
 use crate::resize::emit_resize;
 use crate::sequence_builtins::{argument_type, text_argument};
@@ -99,10 +99,11 @@ fn lower_typed_builtin_method(
         return lower_iterator_method(builder, method, arguments, destination, span);
     }
     if let Some(method) = target.builtin_option() {
-        if method == OptionMethodId::Clone {
-            return lower_derived_clone(builder, arguments, destination, span);
-        }
-        return refuse_remaining_builtin_method(target);
+        return match method {
+            OptionMethodId::Clone => lower_derived_clone(builder, arguments, destination, span),
+            OptionMethodId::AsMut => lower_option_as_mut(builder, arguments, destination, span),
+            _ => refuse_remaining_builtin_method(target),
+        };
     }
     if target.builtin_result().is_some() {
         return refuse_remaining_builtin_method(target);

@@ -1,0 +1,21 @@
+# behavior: calls read the current function value from static storage with a closed Rust type (#3903)
+# expect-stdout:
+#   true
+
+"""Call a stored predicate over a Rust Mutex."""
+
+from rust::std::sync import Mutex
+
+
+def read(item: Mutex[int]) -> bool:
+    """Report whether the mutex is usable."""
+    return not item.is_poisoned()
+
+
+static predicate: (Mutex[int]) -> bool = read
+
+
+pub def main() -> None:
+    """Call the function value held in the cell."""
+    item = Mutex.new(7)
+    println(predicate(item))

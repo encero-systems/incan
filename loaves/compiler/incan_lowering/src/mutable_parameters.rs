@@ -27,21 +27,29 @@ pub fn mutable_argument(
     reference: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    let source = argument_source(builder, value, &exclusive_referent(reference)?, span)?;
+    let referent = exclusive_referent(reference).ok_or("invalid Body IR mutable parameter reference")?;
+    let source = argument_source(builder, value, &referent, span)?;
     let exclusive = temporary(builder, reference.clone(), span);
     builder.emit(plan_assign(exclusive.clone(), RvalueKind::MutBorrow(source), span));
     Ok(read_place(exclusive, true, span))
 }
 
-/// The value type an exclusive parameter reference names.
-pub fn exclusive_referent(reference: &PlanType) -> Result<PlanType, String> {
-    match reference {
-        PlanType::StringMutRef => Ok(PlanType::String),
-        PlanType::ModelMutRef(owner, name) => Ok(PlanType::Model(*owner, name.clone())),
-        PlanType::EnumMutRef(owner, name) => Ok(PlanType::Enum(*owner, name.clone())),
-        PlanType::TupleMutRef(elements) => Ok(PlanType::Tuple(elements.clone())),
-        _ => Err("invalid Body IR mutable parameter reference".into()),
-    }
+/// Return the referent of an exclusive reference held by a parameter or an enum payload.
+pub fn exclusive_referent(reference: &PlanType) -> Option<PlanType> {
+    Some(match reference {
+        PlanType::StringMutRef => PlanType::String,
+        PlanType::ModelMutRef(owner, name) => PlanType::Model(*owner, name.clone()),
+        PlanType::EnumMutRef(owner, name) => PlanType::Enum(*owner, name.clone()),
+        PlanType::TupleMutRef(elements) => PlanType::Tuple(elements.clone()),
+        PlanType::ListMutRef(leaf, depth) => PlanType::List(leaf.clone(), *depth),
+        PlanType::SetMutRef(leaf) => PlanType::Set(leaf.clone()),
+        PlanType::DictMutRef(key, value) => PlanType::Dict(key.clone(), value.clone()),
+        PlanType::GeneratorMutRef(leaf, depth) => PlanType::Generator(leaf.clone(), *depth),
+        PlanType::NativeArrayMutRef(elements, length) => PlanType::NativeArray(elements.clone(), *length),
+        PlanType::SliceMutRef(elements) => PlanType::NativeSlice(elements.clone()),
+        PlanType::ScalarMutRef(elements) if elements.len() == 1 => elements[0].clone(),
+        _ => return None,
+    })
 }
 
 /// Select the value to borrow: the argument itself when the caller hands it over, otherwise an owned copy.

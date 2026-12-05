@@ -270,6 +270,14 @@ pub(super) fn retain_modules_with_namespaces(
             loop_reads::retain_borrowed_loop_items(body, &signatures, &field_types, &candidates);
             retain_body_calls(body, &signatures, &field_types, &candidates);
         }
+        // A stored function value uses the same checked forwarder as an ordinary body.
+        for storage in &mut module.static_declarations {
+            if matches!(storage.ty, IncanType::Function { .. })
+                && let bir::StaticInitializer::Computed(body) = &mut storage.initial
+            {
+                retain_body_calls(body, &signatures, &field_types, &candidates);
+            }
+        }
     }
 }
 

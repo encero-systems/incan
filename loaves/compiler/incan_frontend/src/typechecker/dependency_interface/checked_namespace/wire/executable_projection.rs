@@ -547,6 +547,11 @@ sum! { HelperOp {
     RangeListFill = 0xf9670dffc3c6,
 } }
 
+model! { ImplementedTrait {
+    trait_identity: 0x24c0715f724c,
+    arguments: 0xb192017da47f,
+} }
+
 sum! { IntegerHelperFamily {
     Checked = 0x0efd92a33590,
     Wrapping = 0xbb1999072b6e,
@@ -707,6 +712,7 @@ model! { NamedCallableTarget {
     binding: 0x80f70afeef3c,
     canonical: 0x0deeb8fa1dbb,
     receiver_type: 0x58e4421134ca,
+    trait_arguments: 0xad8f795794aa,
 } }
 
 model! { NativeCallableParameter {
@@ -1064,11 +1070,6 @@ sum! { StringMethodId {
     IsEmpty = 0x93230514d1ce,
     Encode = 0x23389a1f5476,
     Slice = 0x87bd78650264,
-} }
-
-model! { ImplementedTrait {
-    trait_identity: 0x24c0715f724c,
-    arguments: 0xb192017da47f,
 } }
 
 model! { TraitAdoption {

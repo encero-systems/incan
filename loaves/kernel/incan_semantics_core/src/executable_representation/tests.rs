@@ -233,6 +233,7 @@ fn call(target: CanonicalSymbolId) -> Statement {
             destination: None,
             callee: Callee::Function(CallableTarget::Named(NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: "arbitrary_alias".into(),
                 direct_call_id: None,
                 builtin: None,

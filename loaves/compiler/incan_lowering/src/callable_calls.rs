@@ -1,9 +1,13 @@
 //! Calls through callable values, closures held by carriers, and callable objects.
 
+use std::borrow::Cow;
+
 use incan_mir_plan_native::{
     CalleeKind, Carrier, Operand, Place, PlanType, RvalueKind, SourceSpan, assign as plan_assign, carrier_position,
 };
-use incan_semantics_core::body_ir::{ArgumentElement, Body, BodyIrModule, NamedCallableTarget, Place as SourcePlace};
+use incan_semantics_core::body_ir::{
+    ArgumentElement, Body, BodyIrModule, NamedCallableTarget, Place as SourcePlace, TraitTypeArgument,
+};
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SymbolOrigin, canonical_module_identity};
 
 use crate::async_::{construct_future, is_future};
@@ -28,12 +32,12 @@ use crate::list_methods::call_destination;
 use crate::method_calls::nominal_owner;
 use crate::model_values::{is_json_deserialize_method, lower_model_from_json};
 use crate::models::model_type;
-use crate::owner_implementations::owner_callable_identity;
+use crate::owner_implementations::owner_implementation;
 use crate::plan_indices::{plan_index, table_position};
 use crate::reflection::lower_static_field_metadata;
 use crate::statements::is_nominal_type;
 use crate::string_conversion::string_conversion_callee;
-use crate::traits::{close_trait_dispatch_arguments, instantiate_type, is_lazy_method_body};
+use crate::traits::{close_trait_dispatch_arguments, instantiate_type, instantiated_for_adoption, is_lazy_method_body};
 use crate::type_parameters::{indexed_static_type_arguments, instantiate, request_instance, substitute};
 use crate::validated_constructors::lower_validated_constructor;
 use crate::value_enum_methods::{lower_value_enum_from_value, lower_value_enum_ordinal_encoding};
@@ -139,15 +143,12 @@ pub fn lower_named_target(
     if let Some(owner) = value_enum_from_value_owner(module, target)? {
         return lower_value_enum_from_value(builder, owner, arguments, destination, span);
     }
-    let selected = static_receiver_target(module, builder, target)?;
-    let target = &selected;
+    let (selected, associated_body) = static_receiver_target(module, builder, target)?;
+    let target = selected.as_ref();
     let Some(identity) = &target.canonical else {
         return Err("unsupported Body IR builtin or unproven NamedCallableTarget".into());
     };
-    let candidate = match associated_body_index(module, target, builder)? {
-        Some(index) => Some(index),
-        None => builder.program.body_indices.unique(identity),
-    };
+    let candidate = associated_body.or_else(|| builder.program.body_indices.unique(identity));
     let Some(index) = candidate else {
         return lower_loaf_call(module, builder, target, arguments, destination, span);
     };
@@ -351,53 +352,57 @@ pub fn lower_callable_result(
 
 /// Select the concrete implementation of a trait associated call after closing its bounded receiver.
 ///
-/// Body IR retains the trait slot selected by checking and the receiver template independently. Lowering first closes
-/// a default's Self through its adopting trait environment, then closes the active generic frame and uses the same
-/// owner/implementation records as instance dispatch. When the selected implementation has a body in this module,
-/// lowering replaces the trait slot's local call identity with that body's exact identity, including when the trait
-/// itself came from an imported package.
-fn static_receiver_target(
+/// Close the receiver and the checked trait arguments in the caller's frame, then use the same implementation
+/// records as instance dispatch. A default is selected by both its adopter and its trait arguments.
+fn static_receiver_target<'a>(
     module: &BodyIrModule,
     builder: &Builder,
-    target: &NamedCallableTarget,
-) -> Result<NamedCallableTarget, String> {
-    if !is_trait_associated_target(module, target) {
-        return Ok(target.clone());
+    target: &'a NamedCallableTarget,
+) -> Result<(Cow<'a, NamedCallableTarget>, Option<usize>), String> {
+    if target.receiver_type.is_none()
+        || (target.trait_arguments.is_none() && !is_trait_associated_target(module, target))
+    {
+        return Ok((Cow::Borrowed(target), None));
     }
     let Some(owner) = static_receiver_owner(builder, module, target)? else {
-        return Ok(target.clone());
+        return Ok((Cow::Borrowed(target), None));
     };
-    let selected_identity = owner_callable_identity(module, target.canonical.as_ref(), &target.name, None, &owner)?;
-    if Some(&selected_identity) == target.canonical.as_ref() {
-        return Ok(target.clone());
+    let arguments = target
+        .trait_arguments
+        .as_deref()
+        .map(|arguments| checked_type_arguments(builder, arguments))
+        .transpose()?;
+    let selected = owner_implementation(module, target.canonical.as_ref(), None, arguments.as_deref(), &owner)?;
+    let body_index = associated_default_body(
+        module,
+        builder,
+        &selected.identity,
+        &owner,
+        selected.adoption.as_deref(),
+    )?;
+    if Some(&selected.identity) == target.canonical.as_ref() {
+        return Ok((Cow::Borrowed(target), body_index));
     }
-    let mut selected = target.clone();
-    selected.direct_call_id = module
-        .bodies
-        .iter()
-        .find(|body| body.canonical.as_ref() == Some(&selected_identity))
-        .map(|body| body.direct_call_id.clone());
-    selected.canonical = Some(selected_identity);
-    Ok(selected)
+    let mut resolved = target.clone();
+    resolved.direct_call_id = body_index
+        .or_else(|| builder.program.body_indices.unique(&selected.identity))
+        .map(|index| module.bodies[index].direct_call_id.clone());
+    resolved.canonical = Some(selected.identity);
+    Ok((Cow::Owned(resolved), body_index))
 }
 
-/// Select the adopter-specific body only for a receiver-free trait default with a shared canonical identity.
-fn associated_body_index(
+/// Find the associated default specialized to the selected owner and adoption of the shared trait slot.
+fn associated_default_body(
     module: &BodyIrModule,
-    target: &NamedCallableTarget,
     builder: &Builder,
+    identity: &CanonicalSymbolId,
+    owner: &PlanType,
+    adoption: Option<&[TraitTypeArgument]>,
 ) -> Result<Option<usize>, String> {
-    if !is_trait_associated_target(module, target) {
-        return Ok(None);
-    }
-    let Some(owner) = static_receiver_owner(builder, module, target)? else {
-        return Ok(None);
-    };
-    let selected_identity = owner_callable_identity(module, target.canonical.as_ref(), &target.name, None, &owner)?;
     let mut selected: Option<usize> = None;
-    for index in builder.program.body_indices.candidates(&selected_identity) {
+    for index in builder.program.body_indices.candidates(identity) {
         let body = &module.bodies[index];
-        if body.canonical.as_ref() != Some(&selected_identity) {
+        if body.canonical.as_ref() != Some(identity) || !instantiated_for_adoption(body, adoption) {
             continue;
         }
         let Some(instantiation) = &body.trait_default_instantiation else {
@@ -415,7 +420,7 @@ fn associated_body_index(
                 )?,
             ),
         };
-        if concrete.as_ref() != Some(&owner) {
+        if concrete.as_ref() != Some(owner) {
             continue;
         }
         if let Some(previous) = selected
