@@ -1,0 +1,11 @@
+# behavior: A native array slice iterator can borrow a tuple containing exact-width values (#3408)
+# pending: A Rust slice iterator with a tuple element is refused after type checking (#3408)
+# expect-stdout:
+#   true
+
+from rust::defect_probe import inventory
+
+def main() -> None:
+    values = inventory()
+    mut rows = values.iter()
+    println(rows.next() is not None)
