@@ -15,9 +15,11 @@ from unit import UnitDescription
 from unit_freshness import Key, fingerprint
 
 # Version 2 admits the witness's frozen loader generations when the native unit is recorded instead of on each use.
-# Version 3 links carriers from the bakery's shared native store through bakery-absolute search paths only, so an
-# executable linked in one home runs in every home that shares the bakery.
-const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/3"
+# Version 3 links carriers from the bakery's shared native store through bakery-absolute search paths only.
+# Version 4 names the linking home: the link writes the home's runtime and carrier directories into the executable's
+# search paths, and the carriers' names derive from that runtime's path, so two homes that share a bakery link two
+# outputs and each is its own unit. Every library below the executable stays shared.
+const LINKAGE_SCHEMA: str = "incan.native-shared-linkage/4"
 
 
 pub def development_link(unit: UnitDescription, requested: bool) -> bool:
@@ -31,13 +33,21 @@ pub def development_link(unit: UnitDescription, requested: bool) -> bool:
 
 
 pub def linkage_key(key: Key, shared: bool) -> Result[Key, str]:
-    """Keep source and artifact evidence while separating shared development outputs from ordinary build outputs."""
+    """
+    Keep source and artifact evidence while separating shared development outputs from ordinary build outputs. The
+    home the link names (`shared_arguments`) is an input of the identity, as it is of the executable's bytes.
+    """
     if not shared or key.refusal != "":
         return Ok(key)
+    return linked_in(key, installed_home()?)
+
+
+pub def linked_in(key: Key, linking: Path) -> Result[Key, str]:
+    """The shared linkage identity of `key` for a link that writes the home `linking` into the executable."""
     return Ok(
         Key(
-            digest="sha256:" + fingerprint([LINKAGE_SCHEMA, key.digest])?,
-            parts=key.parts + [f"linkage {LINKAGE_SCHEMA}"],
+            digest="sha256:" + fingerprint([LINKAGE_SCHEMA, key.digest, linking.0])?,
+            parts=key.parts + [f"linkage {LINKAGE_SCHEMA}", f"installed-home {fingerprint([linking.0])?}"],
             codegen=key.codegen,
             provenance=key.provenance,
             descriptor=key.descriptor,
@@ -64,7 +74,7 @@ pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested:
         (error) => f"cannot {error.message()}",
     )?
     # 2. Installed carriers.
-    installed = home()?.absolute().map_err((error) => f"cannot {error.message()}")?
+    installed = installed_home()?
     mut arguments = ["--shared-native", directory.0]
     arguments += ["--installed-native", installed.joinpath("cache").joinpath("native-shared").0]
     arguments += ["--installed-home", installed.0]
@@ -75,6 +85,11 @@ pub def shared_arguments(unit: UnitDescription, toolchain: Toolchain, requested:
         if let Some(linker) = search_path_program("cc"):
             arguments += ["--link-tool", linker]
     return Ok(arguments)
+
+
+def installed_home() -> Result[Path, str]:
+    """The home whose installed runtime and carriers a development link names, in the spelling it writes them."""
+    return home()?.absolute().map_err((error) => f"cannot {error.message()}")
 
 
 def search_path_program(program: str) -> Option[str]:

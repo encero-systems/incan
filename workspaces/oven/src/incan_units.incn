@@ -28,6 +28,7 @@ from bakery import (
     find,
     bind_library_fact,
     find_executable_payload,
+    find_sole,
     view_directory,
     reached,
     seal,
@@ -347,7 +348,8 @@ pub def obtain_executable(
     register_root(store, unit.project_root, root_registration(unit), retained)?
     # 1. An admitted retry keeps its payload only for this exact executable identity.
     payload = retry_payload(retry, identity, output.name())?
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
+    pinned = retry is not None
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused")
@@ -355,7 +357,7 @@ pub def obtain_executable(
     # 2. A concurrent build waits here, and then finds the fact it needs. The claim is held until this returns.
     held = claim(store, identity)?
     # 3. A bake another command finished while this one waited is used, not repeated.
-    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile)?:
+    if let Some(fact) = reusable_executable(store, identity, output, payload, recompile, pinned)?:
         made = reuse_executable(store, fact, output, unit, toolchain, key, warnings, shared, defer_publication,
             graph_body_records, records_directory, checker_page_count, recheck_provider_callers)?
         trace(f"{label}: reused (built meanwhile by another command)")
@@ -514,14 +516,25 @@ def retry_payload(retry: Option[NativeUnit], identity: str, name: str) -> Result
     return Ok(None)
 
 
-def current_executable(store: Path, identity: str, output: Path, payload: Option[str]) -> Result[Option[Fact], str]:
+def current_executable(
+    store: Path, identity: str, output: Path, payload: Option[str], pinned: bool,
+) -> Result[Option[Fact], str]:
     """
     The sealed fact of `identity`, while its executable can still start. Its linkage key already binds the loader
     generations admitted at link time; a shared carrier the executable loads that is gone since means linking again.
+
+    Without a `payload` the identity alone selects. A request that pins nothing builds its own output when the
+    identity holds several (`find_sole`); one that pins a payload of another identity is refused while they are
+    present, as RFC 124 refuses a lookup by unit identity alone.
     """
-    selected = match payload:
-        Some(digest) => find_executable_payload(store, identity, output.name(), digest)?
-        None => find(store, identity)?
+    mut selected: Option[Fact] = None
+    match payload:
+        Some(digest) => selected = find_executable_payload(store, identity, output.name(), digest)?
+        None =>
+            if pinned:
+                selected = find(store, identity)?
+            else:
+                selected = find_sole(store, identity)?
     match selected:
         None => return Ok(None)
         Some(fact) =>
@@ -532,12 +545,12 @@ def current_executable(store: Path, identity: str, output: Path, payload: Option
 
 
 def reusable_executable(
-    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool,
+    store: Path, identity: str, output: Path, payload: Option[str], recompile: bool, pinned: bool,
 ) -> Result[Option[Fact], str]:
     """The current executable of `identity`, unless the capture changed what the retained plans were made from."""
     if recompile:
         return Ok(None)
-    return current_executable(store, identity, output, payload)
+    return current_executable(store, identity, output, payload, pinned)
 
 
 def compile_staged(

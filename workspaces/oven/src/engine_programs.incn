@@ -1243,11 +1243,12 @@ def standalone_selector(epoch: BuildEpoch, producer: str) -> Result[Option[str],
 
 
 def program_retry(view: Option[NativeUnit], indexed: Option[NativeUnit], identity: str) -> Option[NativeUnit]:
-    """Keep the held view's payload for the final Unit, then consider the independently admitted index."""
-    if let Some(selected) = view:
-        if selected.identity == identity:
-            return Some(selected)
-    return indexed
+    """Pin the held view's payload, else the admitted index's, each only while it names this Unit (`find_sole`)."""
+    for selected in [view, indexed]:
+        if let Some(unit) = selected:
+            if unit.identity == identity:
+                return Some(unit)
+    return None
 
 
 def indexed_program(

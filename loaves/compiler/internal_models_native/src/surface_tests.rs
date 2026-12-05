@@ -92,6 +92,7 @@ fn compiled_outputs_carry_every_reference_field() {
         name: "n".into(),
         identity: None,
         reason: "r".into(),
+        dependency_reads: vec![],
     };
     let outputs = CompiledBodyOutputs {
         namespaces: vec![namespace.clone()],

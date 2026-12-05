@@ -22,7 +22,7 @@ from engine_programs import (
 from incan_units import Made, obtain_executable
 from pub::incan_platform.store import SnapshotAdmission, Transaction, commit_group, get, keys_with_prefix
 from scratch import scratch_directory
-from shared_link import shared_arguments
+from shared_link import linkage_key, linked_in, shared_arguments
 from store_path_conversion import snapshot, store_path
 from toolchain import Toolchain, load_toolchain
 from toolchain_types import NativeCrate
@@ -540,3 +540,58 @@ def indexed_payload(store: Path) -> Result[str, str]:
             unit = decode_program(selector, data)?
             assert Path(unit.binary).name() == unit.binary
             return Ok(unit.payload)
+
+
+pub def test_a_development_executable_is_its_own_unit_in_each_home_that_links_it() -> Result[None, str]:
+    """
+    A development link writes its home's runtime and carrier directories into the executable, so the home is an input
+    of the executable's identity: two homes that share a bakery get two units, never one unit with two outputs (#3929).
+
+    1. One unit linked in two homes has two identities, and each names the home among its changed-input dimensions.
+    2. The same home always gives the same identity, so every tree of one home shares the executable.
+    3. The production selector is the current home's, and a static link names no home.
+    """
+    key = Key(digest="sha256:" + fingerprint(["a program"])?, parts=["sources a"], codegen="codegen")
+    first = linked_in(key, Path("/homes/a"))?
+    second = linked_in(key, Path("/homes/b"))?
+    # 1. Two homes, two units, each naming its home's dimension.
+    assert first.digest != second.digest, first.digest
+    assert first.parts[:-1] == second.parts[:-1] and first.parts[-1] != second.parts[-1], f"{first.parts}"
+    assert first.parts[-1].startswith("installed-home "), first.parts[-1]
+    assert first.codegen == key.codegen
+    # 2. One home, one unit.
+    assert linked_in(key, Path("/homes/a"))?.digest == first.digest
+    # 3. The current home selects; static linkage keeps the ordinary identity.
+    current = home()?.absolute().map_err((error) => error.message())?
+    assert linkage_key(key, true)?.digest == linked_in(key, current)?.digest
+    assert linkage_key(key, false)?.digest == key.digest
+    return Ok(None)
+
+
+pub def test_a_build_that_pins_no_payload_builds_its_own_beside_several() -> Result[None, str]:
+    """
+    One unit identity that holds two executables refuses a lookup by identity alone. A build that pins no payload
+    selects neither: it links its own and pins it, and a build that pins it reuses it (#3870).
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    store = root.joinpath("home").joinpath("bakery")
+    carrier = root.joinpath("native-shared").joinpath("libincan_debug_shared_0123456789abcdef.dylib")
+    toolchain = carrier_toolchain(root, carrier)?
+    unit = program_unit(root.joinpath("app"))?
+    output = root.joinpath("app").joinpath("target").joinpath("incan").joinpath("debug").joinpath("bin").joinpath("app")
+    key = Key(digest="sha256:" + fingerprint(["a development executable with two outputs"])?, parts=["compiler c"])
+    first = linked_unit(store, obtain_executable(unit, toolchain, output, key, true, Some(store))?)?
+    # A carrier the executable loads is gone, so the next build links it again, to other bytes: two variants.
+    io_result(carrier.unlink())?
+    second = linked_unit(store, obtain_executable(unit, toolchain, output, key, true, Some(store))?)?
+    assert second.identity == first.identity and second.payload != first.payload
+    assert lookup_ambiguity(store, first, second) == "ambiguous"
+    made = obtain_executable(unit, toolchain, output, key, true, Some(store))?
+    assert made.native_bakes == 1 and read(root.joinpath("attempts"))? == "xxx", "the build did not link its own"
+    own = linked_unit(store, made)?
+    assert own.identity == first.identity and own.payload != first.payload and own.payload != second.payload
+    reused = obtain_executable(unit, toolchain, output, key, true, Some(store), retry=Some(own))?
+    assert reused.native_bakes == 0 and read(root.joinpath("attempts"))? == "xxx", "the pinned build linked again"
+    assert linked_unit(store, reused)?.payload == own.payload
+    return Ok(None)
