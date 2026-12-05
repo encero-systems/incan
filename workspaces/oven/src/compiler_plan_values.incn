@@ -1,6 +1,6 @@
 """Select Bakery-admitted lowering products for one graph-record compiler activation."""
 
-from pub::incan_platform.store import Snapshot, get, locate_value
+from pub::incan_platform.store import Snapshot, Transaction, get, locate_value, stage_put
 from std.fs import Path
 from pub::internal_models.records import ReadReceipt, ReadWitness, RecordKey, encode_record_key
 from compiler_source_projection import positioned_source_key
@@ -19,6 +19,7 @@ from pub::incan_mir_plan import (
 from std.encoding.hex import hexlify
 from std.primitives.hash import sha256
 from pub::incan_platform.error_text import store_result
+from record_pages import PageLane, encode_pages
 
 pub const LOWERING_PROFILE: str = "incan.lowering-records/13"
 # Where each part of a kept slot sits in its tuple of a recorded plan-module selection.
@@ -191,8 +192,9 @@ pub def admitted_plan(graph: Snapshot, module: Borrowed[AdmittedPlanModule]) -> 
 
 
 # A request's plan-module selection is recorded with it, so the next request selects again only the slots whose
-# output-index entry or evaluation changed since, or that its edit's cutoff names.
-const PLAN_SELECTION_ROW: bytes = b"plnsel\x00"
+# output-index entry or evaluation changed since, or that its edit's cutoff names. Its kept slots grow with the
+# program, so it is recorded in pages: the first under the origin's key, the next ones under their ordinals.
+const PLAN_SELECTION_PAGE: bytes = b"plnpg2\x00"
 
 
 pub model SelectedPlanFunction:
@@ -232,73 +234,121 @@ pub model SelectedPlanModule:
 
 
 pub def plan_selection_key(origin: str) -> str:
-    """Where the latest plan-module selection of a program's origin is recorded."""
-    return "incan.engine.plan-selection/1\t" + origin
+    """Where the first page of the latest plan-module selection of a program's origin is recorded."""
+    return "incan.engine.plan-selection/2\t" + origin
+
+
+def plan_selection_page_key(origin: str, ordinal: int) -> str:
+    """Where a later page of the origin's plan-module selection is recorded."""
+    return f"incan.engine.plan-selection-page/2\t{origin}\t{ordinal}"
 
 
 def plan_selection_description() -> Description:
-    """Each kept slot in index order, under the origin it was selected for."""
-    return model_description(PLAN_SELECTION_ROW, "incan.engine.plan-selection/1", [
+    """One page of kept slots in index order, its ordinal, the origin and how many slots all pages hold."""
+    return model_description(PLAN_SELECTION_PAGE, "incan.engine.plan-selection/2", [
         ModelField(identity=b"module", name="modules", storage="list<tuple<string,string,string,string,string,string,i64,string,boolean,list<tuple<string,string,string,string>>,list<string>,list<tuple<string,string>>>>"),
+        ModelField(identity=b"number", name="ordinal", storage="i64"),
         ModelField(identity=b"origin", name="origin", storage="string"),
+        ModelField(identity=b"total_", name="module_count", storage="i64"),
     ])
 
 
-pub def encode_plan_selection(origin: str, kept: list[SelectedPlanModule]) -> Result[bytes, str]:
-    """Encode a plan-module selection for its origin."""
-    mut modules: list[Value] = []
-    for entry in kept:
-        functions = Value.List([Value.Tuple([Value.Text(item.identity), Value.Text(item.symbol), Value.Text(item.function), Value.Text(item.key)]) for item in entry.functions])
-        witnessed = Value.List([Value.Text(output) for output in entry.witnessed])
-        proofs = Value.List([Value.Tuple([Value.Text(output), Value.Text(entry.proofs[output])]) for output in sorted([key for key in entry.proofs.keys()])])
-        modules.append(Value.Tuple([
-            Value.Text(entry.indexed), Value.Text(entry.slot), Value.Text(entry.output), Value.Text(entry.evaluation),
-            Value.Text(entry.module), Value.Text(entry.value_digest), integer_field(entry.namespace), Value.Text(entry.certificate),
-            Value.Boolean(entry.bound), functions, witnessed, proofs,
-        ]))
-    return encode_graph_row(PLAN_SELECTION_ROW, plan_selection_description(), [
-        crumb_field(b"module", Value.List(modules)),
-        crumb_field(b"origin", Value.Text(origin)),
+def kept_value(entry: Borrowed[SelectedPlanModule]) -> Value:
+    """One kept slot as its recorded tuple."""
+    functions = Value.List([Value.Tuple([Value.Text(item.identity), Value.Text(item.symbol), Value.Text(item.function), Value.Text(item.key)]) for item in entry.functions])
+    witnessed = Value.List([Value.Text(output) for output in entry.witnessed])
+    proofs = Value.List([Value.Tuple([Value.Text(output), Value.Text(entry.proofs[output])]) for output in sorted([key for key in entry.proofs.keys()])])
+    return Value.Tuple([
+        Value.Text(entry.indexed), Value.Text(entry.slot), Value.Text(entry.output), Value.Text(entry.evaluation),
+        Value.Text(entry.module), Value.Text(entry.value_digest), integer_field(entry.namespace), Value.Text(entry.certificate),
+        Value.Boolean(entry.bound), functions, witnessed, proofs,
     ])
+
+
+pub def encode_plan_selection(origin: str, kept: list[SelectedPlanModule]) -> Result[list[bytes], str]:
+    """Encode a plan-module selection for its origin as its pages in order; an empty selection is one empty page."""
+    lane = PageLane(identity=b"module", rows=[kept_value(entry) for entry in kept])
+    fixed = [crumb_field(b"origin", Value.Text(origin)), crumb_field(b"total_", integer_field(len(kept)))]
+    description = plan_selection_description()
+    if len(kept) == 0:
+        empty: list[Value] = []
+        fields = [crumb_field(b"module", Value.List(empty)), crumb_field(b"number", integer_field(0))] + fixed
+        return Ok([encode_graph_row(PLAN_SELECTION_PAGE, description, fields)?])
+    return encode_pages(f"the plan-module selection of {origin}", PLAN_SELECTION_PAGE, description, [lane], fixed)
+
+
+pub def stage_plan_selection(
+    mut transaction: Transaction, origin: str, kept: list[SelectedPlanModule],
+) -> Result[None, str]:
+    """
+    Stage a plan-module selection's pages. A reader stops when the pages it read hold the first page's count of slots,
+    so a later page left from a larger earlier selection is never read, and the next larger one replaces it.
+    """
+    pages = encode_plan_selection(origin, kept)?
+    stage_put(transaction, plan_selection_key(origin), pages[0])
+    for ordinal in range(1, len(pages)):
+        stage_put(transaction, plan_selection_page_key(origin, ordinal), pages[ordinal])
+    return Ok(None)
 
 
 pub def recorded_plan_selection(selected: Snapshot, origin: str) -> Result[Dict[str, SelectedPlanModule], str]:
     """The kept slots of the origin's recorded plan-module selection, by output-index entry; none when unrecorded."""
     mut kept: Dict[str, SelectedPlanModule] = {}
-    encoded = match store_result(get(selected, plan_selection_key(origin)))?:
-        Some(value) => value
-        None => return Ok(kept)
-    fields = decode_graph_row(encoded, PLAN_SELECTION_ROW, plan_selection_description(), 2)?
-    if text(fields[1].value)? != origin:
-        return Err("a recorded plan-module selection names another origin")
-    for row in items(fields[0].value)?:
-        parts = tuple_items(row, 12)?
-        bound = match parts[KEPT_BOUND_PART]:
-            Value.Boolean(flag) => flag
-            _ => return Err(f"invalid recorded plan-module selection for origin {origin}")
-        mut functions: list[SelectedPlanFunction] = []
-        for item in items(parts[KEPT_FUNCTIONS_PART])?:
-            named = tuple_items(item, 4)?
-            functions.append(SelectedPlanFunction(
-                identity=text(named[KEPT_FUNCTION_IDENTITY_PART])?, symbol=text(named[KEPT_FUNCTION_SYMBOL_PART])?,
-                function=text(named[KEPT_FUNCTION_NAME_PART])?, key=text(named[KEPT_FUNCTION_KEY_PART])?,
-            ))
-        mut proofs: Dict[str, str] = {}
-        for item in items(parts[KEPT_PROOFS_PART])?:
-            pair = tuple_items(item, 2)?
-            proofs[text(pair[0])?] = text(pair[1])?
-        entry = SelectedPlanModule(
-            indexed=text(parts[KEPT_INDEXED_PART])?, slot=text(parts[KEPT_SLOT_PART])?,
-            output=text(parts[KEPT_OUTPUT_PART])?, evaluation=text(parts[KEPT_EVALUATION_PART])?,
-            module=text(parts[KEPT_MODULE_PART])?, value_digest=text(parts[KEPT_VALUE_DIGEST_PART])?,
-            namespace=number(parts[KEPT_NAMESPACE_PART])?, certificate=text(parts[KEPT_CERTIFICATE_PART])?,
-            bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[KEPT_WITNESSED_PART])?],
-            proofs=proofs,
-        )
-        if entry.indexed in kept:
-            return Err("a recorded plan-module selection names one slot twice")
-        kept[entry.indexed] = entry
+    mut total = 1
+    mut ordinal = 0
+    while len(kept) < total:
+        mut key = plan_selection_key(origin)
+        if ordinal > 0:
+            key = plan_selection_page_key(origin, ordinal)
+        encoded = match store_result(get(selected, key))?:
+            Some(value) => value
+            None =>
+                if ordinal == 0:
+                    return Ok(kept)
+                return Err(f"the recorded plan-module selection of {origin} lost its page {ordinal}")
+        fields = decode_graph_row(encoded, PLAN_SELECTION_PAGE, plan_selection_description(), 4)?
+        if number(fields[1].value)? != ordinal or text(fields[2].value)? != origin:
+            return Err(f"page {ordinal} of the recorded plan-module selection of {origin} names another page")
+        page_total = number(fields[3].value)?
+        if ordinal == 0:
+            total = page_total
+        rows = items(fields[0].value)?
+        if page_total != total or (len(rows) == 0 and total > 0) or len(kept) + len(rows) > total:
+            return Err(f"page {ordinal} of the recorded plan-module selection of {origin} disagrees with its count")
+        for row in rows:
+            entry = kept_entry(row, origin)?
+            if entry.indexed in kept:
+                return Err("a recorded plan-module selection names one slot twice")
+            kept[entry.indexed] = entry
+        ordinal += 1
     return Ok(kept)
+
+
+def kept_entry(row: Value, origin: str) -> Result[SelectedPlanModule, str]:
+    """One kept slot read back from its recorded tuple."""
+    parts = tuple_items(row, 12)?
+    bound = match parts[KEPT_BOUND_PART]:
+        Value.Boolean(flag) => flag
+        _ => return Err(f"invalid recorded plan-module selection for origin {origin}")
+    mut functions: list[SelectedPlanFunction] = []
+    for item in items(parts[KEPT_FUNCTIONS_PART])?:
+        named = tuple_items(item, 4)?
+        functions.append(SelectedPlanFunction(
+            identity=text(named[KEPT_FUNCTION_IDENTITY_PART])?, symbol=text(named[KEPT_FUNCTION_SYMBOL_PART])?,
+            function=text(named[KEPT_FUNCTION_NAME_PART])?, key=text(named[KEPT_FUNCTION_KEY_PART])?,
+        ))
+    mut proofs: Dict[str, str] = {}
+    for item in items(parts[KEPT_PROOFS_PART])?:
+        pair = tuple_items(item, 2)?
+        proofs[text(pair[0])?] = text(pair[1])?
+    return Ok(SelectedPlanModule(
+        indexed=text(parts[KEPT_INDEXED_PART])?, slot=text(parts[KEPT_SLOT_PART])?,
+        output=text(parts[KEPT_OUTPUT_PART])?, evaluation=text(parts[KEPT_EVALUATION_PART])?,
+        module=text(parts[KEPT_MODULE_PART])?, value_digest=text(parts[KEPT_VALUE_DIGEST_PART])?,
+        namespace=number(parts[KEPT_NAMESPACE_PART])?, certificate=text(parts[KEPT_CERTIFICATE_PART])?,
+        bound=bound, functions=functions, witnessed=[text(item)? for item in items(parts[KEPT_WITNESSED_PART])?],
+        proofs=proofs,
+    ))
 
 
 def kept_slot(selected: Snapshot, slot: OutputSlot, recorded: Dict[str, SelectedPlanModule], cutoff: EditCutoff) -> Result[Option[SelectedPlanModule], str]:

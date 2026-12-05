@@ -31,8 +31,8 @@ from compiler_body_values import (
     select_namespace_inventory_except,
 )
 from compiler_plan_values import (
-    AdmittedPlanModule, LOWERING_PROFILE, RetainedPlanInputs, SelectedPlanModule, encode_plan_selection,
-    plan_selection_key, select_plan_inventory_except, plan_reads_changed, select_plan_modules,
+    AdmittedPlanModule, LOWERING_PROFILE, RetainedPlanInputs, SelectedPlanModule, stage_plan_selection,
+    select_plan_inventory_except, plan_reads_changed, select_plan_modules,
 )
 from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_source_projection import SourceProjection
@@ -641,7 +641,7 @@ def settle_record_program(
         body_reuses = bodies.body_reuses
         body_ir_evaluations = bodies.body_ir_evaluations
     # The plan-module selection is recorded with the request: the next one selects again only the slots that changed.
-    stage_put(request_transaction, plan_selection_key(origin), encode_plan_selection(origin, selected.kept_plans)?)
+    stage_plan_selection(request_transaction, origin, selected.kept_plans)?
     # Each slot keeps one indexed output: the request's new evaluations retire the outputs they replace.
     retire_compiler_versions(graph, request_transaction, origin, CHECKER_PROFILE)?
     retire_executable_predecessors(graph, request_transaction, origin, CHECKER_PROFILE)?
