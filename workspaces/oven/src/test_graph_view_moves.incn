@@ -6,15 +6,20 @@ is published when every record it read still holds, and a read that no longer ho
 from std.fs import Path
 from scratch import scratch_directory
 from segment_store_fixtures import write_one
-from pub::incan_platform.store import Snapshot, Transaction, begin, begin_compared, commit, commit_group, get
+from pub::incan_platform.store import (
+    HOME_VIEW, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
+    commit, get, stage_put,
+)
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import (
     PreparationEvidence, ReadReceipt, ReadScope, RecordKey, RecordRead, RecordReads, RecordRequest, RecordSelection,
     StoreRecordSource, encode_record_key,
 )
-from store_path_conversion import snapshot
-from compiler_graph_records import output_index_key, prepare_evaluation, retire_output
+from store_path_conversion import snapshot, store_path
+from compiler_graph_records import output_index_key, prepare_evaluation, retire_output, reusable_evaluation
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_source_projection import SourceProjectionRecord, raw_source_key
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from pub::incan_platform.error_text import store_result
 
@@ -31,14 +36,51 @@ pub def test_a_move_that_changed_nothing_read_publishes_onto_the_current_view() 
     base = store_result(snapshot(root))?
     mut transaction = evaluated(base, key("body-ir", "function:main"), [read])?
     _ = store_result(write_one(root, encode_record_key(key("source", "other"))?, "after"))?
-    current = store_result(snapshot(root))?
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
+    current = store_result(order.home())?
     moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
     assert len(moved.stale) == 0, f"an unread change made {moved.stale} stale"
     assert moved.validated == 1, f"{moved.validated} evaluations were validated"
     match transaction.compared:
         Some(revision) => assert revision == current.index, "the transaction is compared against another revision"
         None => return Err("the transaction is not compared against the current view")
-    _ = store_result(commit_group([transaction]))?
+    published = store_result(order.commit([transaction], HOME_VIEW))?
+    other = encode_record_key(key("source", "other"))?
+    assert store_result(get(published.snapshot, other))? == Some(b"after"), "the earlier publication was lost"
+    return Ok(None)
+
+
+pub def test_equal_source_publications_merge_without_retiring_readers() -> Result[None, str]:
+    """Two requests stage identical bytes for a shared source. The later one can publish its own output on the move."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    steady = dependency(root, "steady", "before")?
+    shared = raw_source_key("shared", "src/lib.incn")
+    shared_key = encode_record_key(shared)?
+    base = store_result(snapshot(root))?
+    first = key("body-ir", "function:first")
+    second = key("body-ir", "function:second")
+    mut earlier = begin_compared(base)
+    mut later = evaluated(base, second, [steady])?
+    source = SourceProjectionRecord(key=shared, text="shared input", start=0, end=0).encoded()?
+    stage_put(earlier, shared_key, source)
+    stage_put(later, shared_key, source)
+    scope = ReadScope(snapshot=base.digest, profile=CHECKER_PROFILE)
+    mut staged = PreparedBodyRecordSource.open(scope)
+    staged.add(shared_key, source)
+    read = RecordRequest(key=shared, selection=RecordSelection.Field("value"))
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
+    _ = prepare_evaluation(earlier, "claim", rank, b"first", staged.receipt(scope, first, [read])?)?
+    _ = store_result(commit(earlier))?
+
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
+    current = store_result(order.home())?
+    assert current.index != base.index, "the first request did not move the shared view"
+    moved = settle_on_moved_view(base, current, later, [shared], nothing())?
+    assert len(moved.stale) == 0 and moved.retired == 0, "equal content made other work stale"
+    published = store_result(order.commit([later], HOME_VIEW))?
+    assert reusable_evaluation(published.snapshot, first, CHECKER_PROFILE)? is not None, "the first output was lost"
+    assert reusable_evaluation(published.snapshot, second, CHECKER_PROFILE)? is not None, "the second output was lost"
     return Ok(None)
 
 
@@ -77,15 +119,21 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
     _ = prepare_evaluation(transaction, "claim", rank, b"helper", receipt(base, held, [steady])?)?
     _ = store_result(write_one(root, encode_record_key(changing.key)?, "after"))?
-    current = store_result(snapshot(root))?
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
+    current = store_result(order.home())?
+    moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
+    assert moved.stale == [encode_record_key(stale)?], "only the reader of the changed input should run again"
     holding = match holding_evaluations(current, transaction)?:
         Some(found) => found
         None => return Err("the evaluation that holds on its own was not staged")
-    published = store_result(commit_group([holding]))?
+    published = store_result(order.commit([holding]))?.snapshot
     held_slot = output_index_key(CHECKER_PROFILE, encode_record_key(held)?)?
     stale_slot = output_index_key(CHECKER_PROFILE, encode_record_key(stale)?)?
     assert store_result(get(published, held_slot))? is not None, "the evaluation that holds was not published"
     assert store_result(get(published, stale_slot))? is None, "the stale evaluation was published"
+    assert reusable_evaluation(published, held, CHECKER_PROFILE)? is not None, "the independent evaluation needs work"
+    rebuilt = store_result(commit(evaluated(published, stale, [changing])?))?
+    assert reusable_evaluation(rebuilt, stale, CHECKER_PROFILE)? is not None, "the changed reader did not settle"
     return Ok(None)
 
 

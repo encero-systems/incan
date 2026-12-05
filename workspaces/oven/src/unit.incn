@@ -5,6 +5,7 @@ The compiler reads no manifest; it reads this. Its fields are the compiler's `in
 
 from std.environ import get_or
 from std.fs import Path
+from std.fs.locking import FileLock
 from std.json import JsonValue
 from bakery_records import FactFile
 from clove_units import CloveUnit, clove_unit
@@ -76,6 +77,8 @@ pub model UnitDescription:
     pub declared_features: list[str]
     pub active_features: list[str]
     pub loaves: list[UnitLoaf]
+    # Request-local holds cover native binding, keying, and the compiler's last read of mutable Loaves.
+    pub view_reads: Option[Rc[list[FileLock]]] = None
     pub rust_crates: list[str]
     pub contract_models: list[str]
     pub c_headers: list[str]

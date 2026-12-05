@@ -19,6 +19,7 @@ from rust::std::thread import sleep
 from rust::std::time import Duration
 from std.environ import get_or
 from std.fs import Path
+from view_lock import read_view_lock
 from std.json import JsonValue
 from codegen import remap_arguments, rust_incremental_arguments, rust_metadata
 from files import json_text, read
@@ -50,7 +51,7 @@ from rust_bakery import baked_rust, claim_rust, rust_store, rust_unit_name, seal
 from installed_sources import differing_crates, mismatch
 from source_security import validate_native_sources
 from compile_time_trust import combine as combine_trust, decide, decide_registry
-from bakery import bakery, fact_member, forget_view, library_binding, library_directory, rebind_refreshed_file
+from bakery import bakery, bind_library_fact, fact_member, forget_view, library_directory, rebind_refreshed_file
 from bakery_records import FactFile
 from provider_call_shapes import PROVIDER_CALL_SHAPES
 from provider_body_work import PreparedUnitCompletion, ProviderBodyWork
@@ -1224,11 +1225,12 @@ def compile_incan_library(
         return Err(f"Incan library {declared.package} failed with exit code {completed.code}")
     # 3. Rust's extern edge names the same public facade an Incan consumer receives, or the provider's own Rust facet
     #    when the edge names it by that facet's crate name.
-    stored, selected = library_binding(bakery()?, directory)?
+    mut stored = directory
     mut shapes: Option[FactFile] = None
-    if let Some(fact) = selected:
-        if fact.kind == "library":
-            shapes = fact_member(fact, PROVIDER_CALL_SHAPES)
+    if let Some(fact) = completed.library_fact:
+        stored = bind_library_fact(bakery()?, fact)?
+        shapes = fact_member(fact, PROVIDER_CALL_SHAPES)
+    held = read_view_lock(stored)?
     library = BuiltUnit(
         crate_name=compiled_name,
         artifact=stored.joinpath(artifact.name()).0,

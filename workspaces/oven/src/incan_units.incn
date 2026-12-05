@@ -26,6 +26,7 @@ from bakery import (
     bakery,
     claim,
     find,
+    bind_library_fact,
     find_executable_payload,
     view_directory,
     reached,
@@ -68,7 +69,7 @@ from unit_compiler import (
 )
 from files import discard_file, read_bytes
 from unit_freshness import Key, unit_key
-from unit_rust import compile_library_unit, prepare_native
+from unit_rust import obtain_library_unit, prepare_native
 from shared_link import carriers_present, development_link, library_witness, linkage_key
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
@@ -177,7 +178,7 @@ pub model Made:
     pub checked_output: Option[Path] = None
     # The compact Plan selection of this successful compiler dispatch, if it used one.
     pub plan_module_selection_digest: Option[str] = None
-    # The executable's fact. A deferred bake also carries its unpublished record transaction and the producer claim,
+    # The selected unit's fact. A deferred executable bake also carries its unpublished record transaction and the producer claim,
     # held until the caller commits.
     pub fact: Option[Fact] = None
     pub transaction: Option[Transaction] = None
@@ -224,7 +225,8 @@ pub def make_unit(
     ready = prepare_native(described, toolchain, provider_body_work=provider_body_work)?
     # 3. Both libraries and executables reuse their complete, unchanged artifact sets.
     if ready.kind == "library":
-        return Ok(Made(code=compile_library_unit(ready, toolchain, output)?, launch=output))
+        built = obtain_library_unit(ready, toolchain, output)?
+        return Ok(Made(code=built.code, launch=output, fact=built.library_fact))
     return obtain_executable(ready, toolchain, output, unit_key(ready, toolchain)?, development)
 
 
@@ -241,16 +243,17 @@ pub def prepare_project_library(
     if let Some(key) = unit.project_library:
         library_path = library_output(unit, key, native_crate_name(key))
         program = unit.kind == "program"
-        library_code = compile_project_library(
-            shared_library(unit, key)?, toolchain, library_path, program, provider_body_work,
-        )?
-        if library_code == 0:
-            described.loaves.append(library_loaf(unit, key, library_path))
+        built = compile_project_library(shared_library(unit, key)?, toolchain, library_path, program, provider_body_work)?
+        if built.code == 0:
+            mut loaf = library_loaf(unit, key, library_path)
+            if let Some(fact) = built.fact:
+                loaf.dir = bind_library_fact(bakery()?, fact)?.0
+            described.loaves.append(loaf)
         elif program:
             described.project_library = None
             described.excluded_sources = []
         else:
-            return Ok((described, library_code))
+            return Ok((described, built.code))
     return Ok((described, 0))
 
 
@@ -260,11 +263,10 @@ def compile_project_library(
     output: Path,
     program: bool,
     provider_body_work: Option[ProviderBodyWork],
-) -> Result[i32, str]:
+) -> Result[Made, str]:
     """Compile the shared provider. A program reports diagnostics from its own build if the provider is refused."""
     if not program:
-        built = make_unit(library, toolchain, output, provider_body_work=provider_body_work)?
-        return Ok(built.code)
+        return make_unit(library, toolchain, output, provider_body_work=provider_body_work)
     scratch = scratch_directory()?
     mut capturing = toolchain
     library_console = scratch.path().joinpath("library").0
@@ -272,7 +274,7 @@ def compile_project_library(
     built = make_unit(library, capturing, output, provider_body_work=provider_body_work)?
     if built.code == 0:
         relay_console(library_console, toolchain.console)?
-    return Ok(built.code)
+    return Ok(built)
 
 
 pub def compile_executable(

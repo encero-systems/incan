@@ -8,6 +8,7 @@ from rust::std::mem import drop, take
 from std.encoding.hex import hexlify
 from engine_channel import Channel
 from compiler_graph_records import ReceiptProjectionCache
+from compiler_owner_retirement import retire_stale_readers
 from engine_messages import BindingOutcome, Captured, Complete, CompletionStatus, Message
 from engine_overlay import is_editor_view, preparation_stop_report
 from files import write
@@ -18,15 +19,14 @@ from engine_programs import (
     program_handle, view_sealed,
 )
 from graph_view_moves import holding_evaluations, settle_on_moved_view
-from store_path_conversion import snapshot
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
 from engine_epochs import CapturedRequest, after_projection, initial_program_epoch
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
 from pub::incan_platform.store import (
-    HOME_VIEW, Publication, SnapshotAdmission, Transaction, begin as begin_selection, commit, commit_group,
-    commit_pinned, read_counts, measure_frame_reads, finish_frame_reads,
+    Publication, PublicationOrder, SnapshotAdmission, Transaction, begin as begin_selection, commit,
+    read_counts, measure_frame_reads, finish_frame_reads,
 )
 from observation import trace
 from jec import begin, record
@@ -36,12 +36,6 @@ from trace_adapter import collect_reasons, collected_reasons, count_frozen_work,
 from toolchain import toolchain_directory
 from home import standard_library_dir
 from pub::incan_platform.error_text import store_result
-
-# How many times a request runs again because a record it read changed in the shared graph view while it ran.
-const GRAPH_CONFLICT_RERUNS: int = 3
-# How many times one publication looks at a shared graph view that keeps moving before the request runs again.
-const GRAPH_VIEW_LOOKS: int = 8
-
 
 pub model Pending:
     """One transient captured request; its input observations are released when this activation settles."""
@@ -81,6 +75,14 @@ pub model Ready:
     pub console: str
     pub incomplete_proof: str = ""
     pub pin: Option[ExecutionLease] = None
+
+
+model GraphAttempts:
+    """Publication work already performed for a request, including any earlier stale attempts."""
+
+    reruns: int = 0
+    moves: int = 0
+    validations: int = 0
 
 
 pub def finish_request(
@@ -123,24 +125,27 @@ def settled_request(
     if pending.command == "check":
         announce_capture(pending, channel)?
         return settled_check(store, admission, pending, directory.joinpath(run).0)
-    mut reruns = 0
-    while reruns <= GRAPH_CONFLICT_RERUNS:
+    mut attempts = GraphAttempts()
+    # Each retry starts from at least the revision that changed an input. Unrelated or equal writes settle under the
+    # publication lock; when the other requests stop changing actual inputs there is no further retry.
+    while true:
         mut counters = pending.capture.counters
         mut produced = measured_program(
-            store, admission, pending, directory.joinpath(run).0, channel, receipts, counters, reruns == 0,
+            store, admission, pending, directory.joinpath(run).0, channel, receipts, counters, attempts.reruns == 0,
         )?
-        produced.graph_conflict_reruns = reruns
+        produced.graph_conflict_reruns = attempts.reruns
+        produced.graph_view_moves = attempts.moves
+        produced.graph_view_validations = attempts.validations
         # 2. Return library builds or failed programs without selecting a native descriptor.
         if produced.library and produced.code == 0:
             return settled_library(store, pending, run, counters, produced)
         match take(produced.unit):
             None => return settled_failure(store, run, counters, produced, pending.proofs)
             Some(unit) =>
-                if let Some(ready) = selected_program(store, admission, pending, run, counters, produced, unit)?:
+                selected = selected_program(store, admission, pending, run, counters, produced, unit, attempts)?
+                if let Some(ready) = selected:
                     return Ok(ready)
-        reruns += 1
-        trace(f"engine graph conflict: request {run} runs again on the moved graph view ({reruns})")
-    return Err("records this build read kept changing in the shared graph view while it ran; build again")
+        attempts.reruns += 1
 
 
 def measured_program(
@@ -182,7 +187,7 @@ def measured_program(
 
 def selected_program(
     store: Path, mut admission: SnapshotAdmission, pending: Borrowed[Pending], run: str, counters: CaptureCounters,
-    mut produced: ProgramOutcome, unit: NativeUnit,
+    mut produced: ProgramOutcome, unit: NativeUnit, mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Ready], str]:
     """
     Select a completed native descriptor in the caller's own view and hold an execution lease before replying, or
@@ -215,7 +220,7 @@ def selected_program(
     if len(group) == 0:
         group.append(begin_selection(selection.snapshot))
     fault_at(FaultBoundary.Publishing)
-    published = match published_program(store, admission, group, graph, pending, run, counters, produced)?:
+    published = match published_program(admission, group, graph, pending, run, counters, produced, attempts)?:
         Some(found) => found
         None => return Ok(None)
     fault_at(FaultBoundary.Committed)
@@ -245,43 +250,57 @@ def selected_program(
 
 
 def published_program(
-    store: Path, mut admission: SnapshotAdmission, group: list[Transaction], graph: int, pending: Borrowed[Pending],
-    run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
+    admission: SnapshotAdmission, group: list[Transaction], graph: int, pending: Borrowed[Pending],
+    run: str, counters: CaptureCounters,
+    mut produced: BorrowedMut[ProgramOutcome], mut attempts: BorrowedMut[GraphAttempts],
 ) -> Result[Option[Publication], str]:
     """
-    Publish the request's views under one switch. Only when the shared graph view at `group[graph]` moved on since the
-    request selected it does the publication look at it: the request's evaluations are validated against the current
-    view, and what holds is published onto it. A read that no longer holds publishes only the evaluations that hold on
-    their own, and nothing else.
+    Publish the request's views under one switch. Validate a moved graph and commit against the same revision under the
+    store's publication lock. A stale input leaves the independent evaluations available to the next attempt.
     """
+    mut order = store_result(PublicationOrder.acquire(admission))?
+    published = reconcile_publication(order, group, graph, pending, run, counters, produced, attempts)
+    order.release()
+    return published
+
+
+def reconcile_publication(
+    mut order: BorrowedMut[PublicationOrder], group: list[Transaction], graph: int, pending: Borrowed[Pending],
+    run: str, counters: CaptureCounters, mut produced: BorrowedMut[ProgramOutcome],
+    mut attempts: BorrowedMut[GraphAttempts],
+) -> Result[Option[Publication], str]:
+    """Reconcile the staged record group and publish while the store's writer lock owns its revision."""
     mut publishing = group
-    for look in range(GRAPH_VIEW_LOOKS):
-        mut attempt = publishing.clone()
-        if pending.proofs and produced.incomplete_provider_proof == "":
-            attempt.append(prepare_report(admission, run, counters, produced)?)
-        match commit_pinned(attempt, pending.view):
-            Ok(published) => return Ok(Some(published))
-            Err(error) =>
-                # Only the shared graph view moves under a request; every other view is its own.
-                if error.kind != "conflict" or error.object != HOME_VIEW or graph < 0:
-                    return Err(error.message())
-        base = match produced.graph_base:
-            Some(selected) => selected
-            None => return Err("the shared graph view moved under a request that selected no graph view")
-        current = store_result(snapshot(store, HOME_VIEW))?
-        mut transaction = publishing[graph]
-        produced.graph_view_moves += 1
-        moved = settle_on_moved_view(base, current, transaction, produced.changed_records, set(produced.kept_bodies))?
-        produced.graph_view_validations += moved.validated
-        produced.stale_readers_retired += moved.retired
-        if len(moved.stale) > 0:
-            trace(f"engine graph conflict: {len(moved.stale)} reads of request {run} no longer hold")
-            if let Some(holding) = holding_evaluations(current, transaction)?:
-                if let Err(reason) = commit_group([holding]):
-                    trace(f"engine graph conflict: holding evaluations unpublished: {reason.message()}")
-            return Ok(None)
-        publishing[graph] = transaction
-    return Ok(None)
+    if let Some(base) = produced.graph_base:
+        if graph < 0:
+            return Err(f"home graph publication for request {run} has no staged transaction. Report this error.")
+        current = store_result(order.home())?
+        # Move the graph transaction out for reconciliation, then restore its place in the group.
+        last = len(publishing) - 1
+        publishing.swap(graph, last)
+        mut transaction = publishing.pop()
+        kept = set(produced.kept_bodies)
+        if current.index == base.index:
+            unchanged_sources: set[str] = set()
+            produced.stale_readers_retired = retire_stale_readers(
+                current, transaction, produced.graph_readers, kept, unchanged_sources,
+            )?
+        else:
+            moved = settle_on_moved_view(base, current, transaction, produced.changed_records, kept)?
+            attempts.moves += 1
+            attempts.validations += moved.validated
+            if len(moved.stale) > 0:
+                if let Some(holding) = holding_evaluations(current, transaction)?:
+                    _ = store_result(order.commit([holding]))?
+                return Ok(None)
+            produced.graph_view_moves = attempts.moves
+            produced.graph_view_validations = attempts.validations
+            produced.stale_readers_retired = moved.retired
+        publishing.append(transaction)
+        publishing.swap(graph, last)
+    if pending.proofs and produced.incomplete_provider_proof == "":
+        publishing.append(prepare_report(store_result(order.home())?, run, counters, produced)?)
+    return store_result(order.commit(publishing, pending.view)).map((selected) => Some(selected))
 
 
 def settled_failure(

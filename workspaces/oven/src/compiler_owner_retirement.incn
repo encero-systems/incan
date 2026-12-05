@@ -180,6 +180,7 @@ def name_counts(names: list[str]) -> Dict[str, int]:
 
 pub def retire_stale_readers(
     selected: Snapshot, mut transaction: Transaction, direct: Borrowed[list[InputReaders]], kept: Borrowed[set[str]],
+    already_current: Borrowed[set[str]],
 ) -> Result[int, str]:
     """
     Retire every evaluation that read a record this request changed or removed and that the request neither wrote again
@@ -187,10 +188,10 @@ pub def retire_stale_readers(
     validation only while nothing it read has changed or gone since it was last validated. A stale body evaluation
     retires every output of its owner, as a removed function's are retired, so no record that follows from the owner's
     check is used before the owner is checked again; a stale lowering evaluation retires the owner's lowering outputs.
-    Returns how many evaluations were retired.
+    Returns how many evaluations were retired. Source deletions already reflected in the view need no retirement.
     """
     mut inputs = [input for input in direct]
-    removed = removed_source_records(transaction)?
+    removed = removed_source_records(transaction, already_current)?
     if len(removed) > 0:
         inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
     written = set([write.key for write in transaction.writes if write.kind != KIND_TOMBSTONE])
@@ -218,11 +219,15 @@ pub def retire_stale_readers(
     return Ok(len(retired))
 
 
-def removed_source_records(transaction: Borrowed[Transaction]) -> Result[list[RecordKey], str]:
+def removed_source_records(
+    transaction: Borrowed[Transaction], already_current: Borrowed[set[str]],
+) -> Result[list[RecordKey], str]:
     """The source records this request's transaction removes, as removing a name from a module does."""
     mut removed: list[RecordKey] = []
     for write in transaction.writes:
+        if write.kind != KIND_TOMBSTONE or write.key in already_current:
+            continue
         fields = write.key.split("\t")
-        if write.kind == KIND_TOMBSTONE and len(fields) == 6 and fields[1] == SOURCE_PROFILE:
+        if len(fields) == 6 and fields[1] == SOURCE_PROFILE:
             removed.append(decode_record_key(write.key)?)
     return Ok(removed)

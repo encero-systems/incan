@@ -38,7 +38,7 @@ from compiler_plan_modules import PlanModuleAdmissions, plan_module_admissions
 from compiler_source_projection import SourceProjection
 from compiler_refusals import replay_checked_warnings
 from compiler_graph_records import (
-    EditCutoff, EditReaders, PlanImportReach, ReceiptProjectionCache,
+    EditCutoff, EditReaders, InputReaders, PlanImportReach, ReceiptProjectionCache,
     retire_compiler_versions, retire_executable_predecessors, supersede_outputs,
 )
 from compiler_body_fallbacks import plan_module_origins
@@ -646,13 +646,17 @@ def settle_record_program(
     retire_compiler_versions(graph, request_transaction, origin, LOWERING_PROFILE)?
     supersede_outputs(graph, request_transaction)?
     kept_bodies = [body.identity for body in selected.bodies]
-    kept = set(kept_bodies)
-    retired = retire_stale_readers(graph, request_transaction, reached.direct, kept)?
+    mut retired = 0
+    mut graph_readers: list[InputReaders] = []
     mut shared_base: Option[Snapshot] = None
     if shared_graph:
-        # A publication that finds the shared view moved on validates this request against it first.
+        # Retire readers only when the ordered publication knows which source changes it is applying.
         request_transaction.compared = Some(graph.index)
         shared_base = Some(graph.clone())
+        graph_readers = reached.direct
+    else:
+        unchanged_sources: set[str] = set()
+        retired = retire_stale_readers(graph, request_transaction, reached.direct, set(kept_bodies), unchanged_sources)?
     mut validations = 0
     if unmarked:
         stage_put(request_transaction, trust_mark_key(origin, request.unit.source), b"")
@@ -705,6 +709,7 @@ def settle_record_program(
             graph_base=shared_base,
             changed_records=projected.keys.clone(),
             kept_bodies=kept_bodies,
+            graph_readers=graph_readers,
             sealed=sealed,
         ),
     )
