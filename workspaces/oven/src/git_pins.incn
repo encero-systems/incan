@@ -9,9 +9,11 @@ from std.toml import TomlValue
 from files import read
 from git_sources import GitRequest, GitRevisionKind
 from git_store import GitPin, GitStore
+from home_paths import installed
 from lock_format import LockLoaf, OvenLock
 from manifest_models import LocalDependency
 from semver_req import parse_requirement, parse_version, requirement_matches
+from workspace_inheritance import WorkspaceMembers
 from error_text import toml_result
 from pub::incan_platform.path_components import names_current_directory
 from pub::incan_platform.error_text import io_result
@@ -43,6 +45,12 @@ pub model DependencySource:
 
     pub directory: Path
     pub git: Option[GitLoaf] = None
+    # Whether it is read somewhere other than where the edge spells it: a Git tree, an admitted copy, or the directory
+    # beside the original of a project that is itself read from a copy.
+    pub relocated: bool = false
+    # Whether it is a local Loaf read by its admission that no admission answers yet: neither a member of the root's
+    # workspace, nor in a fetched tree or an installed toolchain. `directory` is then the one spelling of its directory.
+    pub awaiting_admission: bool = false
 
 
 pub class GitPins:
@@ -63,6 +71,14 @@ pub class GitPins:
     locals: Dict[str, LocalPin] = {}
     # One line for each local Loaf this preparation admitted from its directory, for the command to print.
     admissions: list[str] = []
+    # The admitted copies this preparation handed out, each with the directory its Loaf was admitted from.
+    copies: Dict[str, str] = {}
+    # The root's workspace, whose members are read in place: a member is never admitted, nor read from a copy.
+    members: Option[WorkspaceMembers] = None
+
+    pub def within(mut self, members: Option[WorkspaceMembers]) -> None:
+        """Read the members of the root's workspace in place."""
+        self.members = members
 
     pub def adopts(mut self) -> bool:
         """Whether the root's lock is still to be adopted; true once, for the first project the preparation reads."""
@@ -107,6 +123,23 @@ pub class GitPins:
         if line != "":
             self.admissions.append(line)
 
+    pub def hand_out(mut self, pin: LocalPin, copy: Path) -> None:
+        """Keep a local Loaf's pin and the admitted copy this preparation reads in place of its directory."""
+        self.locals[pin.directory] = pin
+        self.copies[copy.0] = pin.directory
+
+    pub def original_of(self, project: str) -> Option[str]:
+        """The directory a project read from an admitted copy was admitted from; `None` for any other project."""
+        if project in self.copies:
+            return Some(self.copies[project])
+        return None
+
+    pub def admitted_source(self, project: str) -> Option[LocalPin]:
+        """The pin of the local Loaf a project was read for, whether from its admitted copy or from its directory."""
+        if let Some(original) = self.original_of(project):
+            return self.local_pin(original)
+        return self.local_pin(project)
+
     pub def moves(self, name: str) -> bool:
         """Whether `oven update` admits the local Loaf `name` again, by its name or with every local Loaf."""
         return local_key(name) in self.moving or local_key(EVERY_LOCAL) in self.moving
@@ -148,7 +181,7 @@ pub class GitPins:
         1. A Git edge reads the Loaf it selects in its pinned commit's tree. With `resolve`, a revision no pin answers
            is resolved and its tree extracted; without it, as capture asks, only a pinned revision, or a commit id the
            edge names, whose tree the store already holds answers, and nothing is fetched.
-        2. A path edge reads the directory it names.
+        2. A path edge to a local Loaf whose admission is remembered reads its admitted copy (`local_source`).
         """
         # 1. A tree is read where its commit was extracted, never from the repository.
         if let Some(request) = dependency.git:
@@ -159,10 +192,82 @@ pub class GitPins:
                 if let Some(tree) = self.held_tree(request)?:
                     selected = Some(selected_loaf(tree, request)?)
             match selected:
-                Some(found) => return Ok(Some(DependencySource(directory=found.root, git=Some(found))))
+                Some(found) => return Ok(Some(DependencySource(directory=found.root, git=Some(found), relocated=true)))
                 None => return Ok(None)
-        # 2. A path edge's directory is read as the edge spells it, relative to the project that declares it.
-        return Ok(Some(DependencySource(directory=root.joinpath(dependency.path))))
+        # 2. A path edge, by the admission rule.
+        if dependency.path == "":
+            return Ok(None)
+        return Ok(Some(self.local_source(root, dependency.path)?))
+
+    pub def local_source(mut self, root: Path, path: str) -> Result[DependencySource, str]:
+        """
+        Where a path edge of the project at `root` leads: the admitted copy of a local Loaf whose admission is
+        remembered, else the directory the edge names, read from where the project was admitted when it is itself read
+        from a copy. A member of the root's workspace, a fetched tree and an installed toolchain are read in place. A
+        copy this preparation did not hand out, such as one a dependency graph names directly, is placed where the
+        store's record of its admission says it was admitted from, so its own path edges lead to their admissions too.
+        A local Loaf is one Loaf however the edge spells or reaches it: its directory is named with every link
+        resolved, so each spelling finds the same admission.
+        """
+        if self.original_of(root.0) is None:
+            if let Some(store) = GitStore.existing()?:
+                if let Some(original) = store.copy_origin(root.0)?:
+                    self.copies[root.0] = original
+        base = self.placed(root)
+        declared = base.joinpath(path)
+        directory = match declared.resolve():
+            Ok(found) => found
+            # A directory that is gone is answered by its admission alone, spelled as its lock spells it.
+            Err(_) => Path(lexical(Path("/"), declared.0))
+        mut in_place = self.tree_of(directory.0) is not None or installed(directory)
+        if let Some(members) = self.members:
+            in_place = in_place or members.holds(directory)
+        if not in_place:
+            if let Some(copy) = self.admitted_copy(directory)?:
+                return Ok(DependencySource(directory=copy, relocated=true))
+        return Ok(DependencySource(directory=directory, relocated=base.0 != root.0, awaiting_admission=not in_place))
+
+    pub def admitted_source_of(mut self, pin: LocalPin) -> Result[Path, str]:
+        """
+        The admitted copy a consumer reads for the local Loaf `pin` admits, handed out for the rest of this preparation
+        so that its own path edges are read from the directory it was admitted from.
+        """
+        match GitStore.selected()?.admitted(pin.digest)?:
+            None => return Err(f"the Bakery holds no admitted copy {pin.digest} of the local Loaf {pin.name}")
+            Some(copy) =>
+                self.hand_out(pin, copy)
+                return Ok(copy)
+
+    def admitted_copy(mut self, directory: Path) -> Result[Option[Path], str]:
+        """
+        The admitted copy a consumer reads in place of the local Loaf at `directory`: the lock's pin answers first, then
+        this Bakery's admission, unless `oven update` moves the Loaf or the store no longer holds the copy. Nothing in
+        the directory is read, so a consumer builds from its copy even with the directory gone.
+        """
+        store = match GitStore.existing()?:
+            Some(found) => found
+            None => return Ok(None)
+        mut remembered = self.local_pin(directory.0)
+        if remembered is None and not self.runs_locked():
+            if let Some(found) = store.remembered(directory.0)?:
+                name, digest = found
+                remembered = Some(LocalPin(name=name, directory=directory.0, digest=digest))
+        match remembered:
+            None => return Ok(None)
+            Some(pin) =>
+                if self.moves(pin.name):
+                    return Ok(None)
+                match store.admitted(pin.digest)?:
+                    None => return Ok(None)
+                    Some(copy) =>
+                        self.hand_out(pin, copy)
+                        return Ok(Some(copy))
+
+    pub def placed(self, root: Path) -> Path:
+        """Where a project's relative paths are read from: the directory it was admitted from when read from a copy."""
+        match self.original_of(root.0):
+            Some(original) => return Path(original)
+            None => return root
 
     def held_tree(self, request: GitRequest) -> Result[Option[Path], str]:
         """The tree of a pinned revision, or of the commit id an edge names, that the store holds; none is fetched."""

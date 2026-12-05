@@ -87,7 +87,7 @@ pub def graph_hits(ask: GraphAsk, records: list[JsonValue], overlay: str, progra
             continue
         if exported_identity_key(nested(record, "canonical_identity")) != wanted:
             continue
-        if let Some(found) = hit(record, overlay, program):
+        if let Some(found) = hit(record, overlay, program)?:
             seen.add(field(record, "id"))
             hits.append(found)
     return Ok(sorted_by_place(hits))
@@ -114,13 +114,13 @@ def calls(ask: GraphAsk, records: list[JsonValue], overlay: str, program: str) -
             other = field(record, "target_id")
         if other not in declarations:
             continue
-        if let Some(place) = range_of(record, overlay, program):
+        if let Some(place) = range_of(record, overlay, program)?:
             if other not in ranges:
                 ranges[other] = []
             ranges[other].append(place)
     mut answered: list[JsonValue] = []
     for identifier in sorted([key for key in ranges.keys()]):
-        if let Some(item) = hit(declarations[identifier], overlay, program):
+        if let Some(item) = hit(declarations[identifier], overlay, program)?:
             answered.append(JsonValue.object({"item": item, "ranges": JsonValue.array(ranges[identifier])}))
     return Ok(answered)
 
@@ -165,16 +165,16 @@ def named(name: str, records: list[JsonValue], overlay: str, program: str) -> Re
         if field(origin, "kind") != "module":
             continue
         module = joined(nested(origin, "path")).unwrap_or("").replace("::", ".")
-        if let Some(found) = hit(record, overlay, program):
+        if let Some(found) = hit(record, overlay, program)?:
             mut entry = found
             json_result(entry.set("module", JsonValue.string(module)))?
             hits.append(entry)
     return Ok(sorted_by_place(hits))
 
 
-def hit(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
+def hit(record: JsonValue, overlay: str, program: str) -> Result[Option[JsonValue], str]:
     """A record as a hit: its id, name, kind and signature, at its editor path and byte range."""
-    if let Some(place) = range_of(record, overlay, program):
+    if let Some(place) = range_of(record, overlay, program)?:
         mut fields = {"id": JsonValue.string(field(record, "id")), "name": JsonValue.string(field(record, "name"))}
         fields["kind"] = JsonValue.string(field(record, "kind"))
         signature = field(record, "signature")
@@ -183,22 +183,24 @@ def hit(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
         fields["path"] = nested(place, "path")
         fields["start"] = nested(place, "start")
         fields["end"] = nested(place, "end")
-        return Some(JsonValue.object(fields))
-    return None
+        return Ok(Some(JsonValue.object(fields)))
+    return Ok(None)
 
 
-def range_of(record: JsonValue, overlay: str, program: str) -> Option[JsonValue]:
+def range_of(record: JsonValue, overlay: str, program: str) -> Result[Option[JsonValue], str]:
     """A record's editor path and byte range, or None for a record without a source span."""
     span = nested(record, "span")
     file = field(span, "file")
     if file == "":
-        return None
-    mut path = document_path(file, overlay, program)
+        return Ok(None)
+    mut path = document_path(file, overlay, program)?
     if not file.startswith("/"):
         path = f"{program}/{file}"
-    return Some(
-        JsonValue.object(
-            {"path": JsonValue.string(path), "start": nested(span, "start"), "end": nested(span, "end")},
+    return Ok(
+        Some(
+            JsonValue.object(
+                {"path": JsonValue.string(path), "start": nested(span, "start"), "end": nested(span, "end")},
+            ),
         ),
     )
 

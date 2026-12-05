@@ -860,6 +860,8 @@ pub def test_other_sources_than_the_installed_generation_are_refused_up_front() 
     probe = scratch.path().joinpath("probe")
     write(probe.joinpath("loaf.toml"), probe_manifest())?
     write(probe.joinpath("src/main.incn"), "def main() -> None:\n    println(\"probe\")\n")?
+    # The probe and the runtime copy are members of one workspace, so the probe reads the runtime from its sources.
+    write(scratch.path().joinpath("loaf.toml"), "[workspace]\nmembers = [\"probe\", \"kernel/incan_lang\"]\n")?
     output = probe_build(probe)?
     text = decoded(output.stdout) + decoded(output.stderr)
     assert output.status.code() == Some(1i32), text

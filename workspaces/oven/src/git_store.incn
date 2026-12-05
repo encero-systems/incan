@@ -212,9 +212,91 @@ pub class GitStore:
                 return Ok(Some(target))
         return Ok(None)
 
-    pub def admit(self, origin: Path, entries: list[TarEntry]) -> Result[str, str]:
+    pub def copy_origin(self, path: str) -> Result[Option[str], str]:
+        """Where the local Loaf whose admitted copy is at `path` was admitted from; `None` for any other path."""
+        prefix = self.root.joinpath(LOCAL).0 + "/"
+        if not path.startswith(prefix):
+            return Ok(None)
+        name = path[len(prefix):]
+        if name == "" or "/" in name:
+            return Ok(None)
+        match self.record_at(self.local_record("sha256:" + name))?:
+            Some(found) => return Ok(Some(found.repository))
+            None => return Ok(None)
+
+    pub def copy_member(self, path: str) -> Result[Option[tuple[str, str]], str]:
         """
-        Admit a local Loaf's selected files by copy and return their digest.
+        Where a path inside an admitted copy belongs: its place relative to the Loaf, with `.` and `..` resolved by
+        name, and the directory the Loaf was admitted from; `None` for a path in no admitted copy.
+        """
+        prefix = self.root.joinpath(LOCAL).0 + "/"
+        if not path.startswith(prefix):
+            return Ok(None)
+        parts = path[len(prefix):].split("/")
+        if len(parts) < 2:
+            return Ok(None)
+        match self.record_at(self.local_record("sha256:" + parts[0]))?:
+            None => return Ok(None)
+            Some(found) =>
+                mut kept: list[str] = []
+                for part in parts[1:]:
+                    if part == "..":
+                        if len(kept) > 0:
+                            kept = kept[0:len(kept) - 1]
+                    elif part != "" and part != ".":
+                        kept.append(part)
+                return Ok(Some(("/".join(kept), found.repository)))
+
+    @staticmethod
+    pub def authored_path(path: str) -> Result[str, str]:
+        """
+        The file a user opens and edits for `path`, as the graph, diagnostics and editors name it: a path inside an
+        admitted copy names the same place in the directory the copy was admitted from, and any other path is kept.
+        Content is still read from the copy only.
+        """
+        if f"/{LOCAL}/" not in path:
+            return Ok(path)
+        match GitStore.existing()?:
+            Some(store) => return store.authored(path)
+            None => return Ok(path)
+
+    @staticmethod
+    pub def authored_spelling(text: str) -> Result[str, str]:
+        """`text`, such as compiler diagnostics, with each admitted copy it names spelled as its original directory."""
+        if f"/{LOCAL}/" not in text:
+            return Ok(text)
+        match GitStore.existing()?:
+            Some(store) => return store.authored_text(text)
+            None => return Ok(text)
+
+    pub def authored(self, path: str) -> Result[str, str]:
+        """`path` as a user names it: inside an admitted copy, the same place in the directory it was admitted from."""
+        if let Some(origin) = self.copy_origin(path)?:
+            return Ok(origin)
+        match self.copy_member(path)?:
+            Some(found) =>
+                relative, origin = found
+                return Ok(Path(origin).joinpath(relative).0)
+            None => return Ok(path)
+
+    pub def authored_text(self, text: str) -> Result[str, str]:
+        """`text` with every admitted copy it names spelled as the directory that copy was admitted from."""
+        prefix = self.root.joinpath(LOCAL).0 + "/"
+        mut written = str(text)
+        parts = text.split(prefix)
+        mut seen: list[str] = []
+        for part in parts[1:]:
+            name = part.split("/")[0]
+            if name == "" or name in seen:
+                continue
+            seen.append(name)
+            if let Some(origin) = self.copy_origin(prefix + name)?:
+                written = written.replace(prefix + name + "/", origin + "/")
+        return Ok(written)
+
+    pub def admit(self, origin: Path, name: str, entries: list[TarEntry]) -> Result[str, str]:
+        """
+        Admit the local Loaf `name`'s selected files by copy and return their digest.
 
         The files are placed whole as one tree under the digest of their canonical source archive, exactly as a
         fetched commit's tree is placed, then recorded with the directory they were admitted from and each copied
@@ -235,7 +317,13 @@ pub class GitStore:
             },
         )
         publish(self.local_record(digest), json_text(record)?)?
-        current = JsonValue.object({"directory": JsonValue.string(origin.0), "digest": JsonValue.string(digest)})
+        current = JsonValue.object(
+            {
+                "directory": JsonValue.string(origin.0),
+                "name": JsonValue.string(name),
+                "digest": JsonValue.string(digest),
+            },
+        )
         make_directory(self.root.joinpath(LOCAL).joinpath(CURRENT))?
         publish(self.current_record(origin.0), json_text(current)?)?
         trace(f"local Loaf admitted from {origin.0} ({digest})")
@@ -243,13 +331,19 @@ pub class GitStore:
 
     pub def current(self, directory: str) -> Result[Option[str], str]:
         """The digest this Bakery admits the local Loaf at `directory` at, for a consumer whose lock pins none."""
+        match self.remembered(directory)?:
+            Some(found) => return Ok(Some(found[1]))
+            None => return Ok(None)
+
+    pub def remembered(self, directory: str) -> Result[Option[tuple[str, str]], str]:
+        """The name and digest this Bakery admits the local Loaf at `directory` at, when it admitted one there."""
         record = self.current_record(directory)
         if not record.is_file():
             return Ok(None)
         value = read_json(record)?
         if required_text(value, "directory")? != directory:
             return Ok(None)
-        return Ok(Some(required_text(value, "digest")?))
+        return Ok(Some((required_text(value, "name")?, required_text(value, "digest")?)))
 
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""

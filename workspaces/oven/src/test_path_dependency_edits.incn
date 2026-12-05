@@ -1,6 +1,8 @@
 """
 A program that calls a path-dependency Loaf runs the Loaf's current bodies on the records engine: an edit that moves a
 dependency declaration rechecks the program bodies that name it, and an edit elsewhere in the Loaf leaves them checked.
+The Loaf is a member of the program's workspace, as edits reach a program only from members; on the admitted route an
+edit reaches it after `oven update` admits the Loaf again.
 """
 
 from rust::std::process import Command, Stdio
@@ -16,6 +18,8 @@ from json_fields import required_text
 from pub::incan_platform.error_text import io_result
 
 const LIBRARY: str = "pub def greeting() -> str:\n    return \"from the library\"\n\n\npub def other() -> str:\n    return \"unchanged\"\n"
+# The program and its path dependency are members of one workspace, so the dependency's edits reach it.
+const WORKSPACE: str = "[workspace]\nmembers = [\"app\", \"lib\"]\n"
 
 
 model FixtureRun:
@@ -87,8 +91,40 @@ pub def test_an_edit_inside_a_dependency_class_reaches_a_program_holding_it_as_a
     return stop_example_engine(binary, store)
 
 
-def class_dependency_fixture(root: Path) -> Result[Path, str]:
-    """Write the program `app` whose `Channel` holds the path-dependency Loaf `pathlib`'s `Credits` as a field default."""
+pub def test_an_admitted_dependency_class_edit_reaches_the_program_after_readmission() -> Result[None, str]:
+    """
+    The same program on the admitted route: its path dependency is no workspace member. An edit inside the dependency's
+    class leaves the program on the admitted copy, rechecking nothing; `oven update pathlib` admits the edit, and the
+    next run rechecks the bodies that depend on it and prints the edited text, with nothing kept from the old copy.
+    """
+    scratch = scratch_directory()?
+    app = class_dependency_fixture(scratch.path(), member=false)?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = scratch.path().joinpath("store")
+    cold = records_run(binary, app, store)?
+    assert cold.output == "sent\nsent\nno credit is left\n", cold.output
+    edit_library(scratch.path(), "\"no credit is left\"", "\"no data credit is left\"")?
+    unadmitted = records_run(binary, app, store)?
+    assert unadmitted.output == "sent\nsent\nno credit is left\n", unadmitted.output
+    assert proof_count(unadmitted.report, "body_evaluations")? == 0, json_text(unadmitted.report)?
+    oven = Path(binary).parent().joinpath("oven")
+    updated = Command.new(oven.0).args(["update", "pathlib"]).current_dir(app.0).env("INCAN_BAKERY", store.0).output()
+    assert updated.map_err((error) => str(error))?.status.success(), "`oven update pathlib` failed"
+    admitted = records_run(binary, app, store)?
+    assert admitted.output == "sent\nsent\nno data credit is left\n", admitted.output
+    assert proof_count(admitted.report, "body_evaluations")? >= 1, json_text(admitted.report)?
+    again = records_run(binary, app, store)?
+    assert again.output == admitted.output and proof_count(again.report, "body_evaluations")? == 0, again.output
+    return stop_example_engine(binary, store)
+
+
+def class_dependency_fixture(root: Path, member: bool = true) -> Result[Path, str]:
+    """
+    Write the program `app` whose `Channel` holds the path-dependency Loaf `pathlib`'s `Credits` as a field default,
+    in one workspace with it unless `member` is false.
+    """
+    if member:
+        write(root.joinpath("loaf.toml"), WORKSPACE)?
     library = root.joinpath("lib")
     io_result(library.joinpath("src").mkdir(true, true))?
     write(library.joinpath("loaf.toml"), "[project]\nname = \"pathlib\"\nversion = \"0.1.0\"\n")?
@@ -116,7 +152,9 @@ def path_dependency_fixture(root: Path, names: str, printed: str) -> Result[Path
 
 
 def write_path_dependency(root: Path, library_source: str, main_source: str) -> Result[Path, str]:
-    """Write the shared provider and consumer project layout with the requested source bodies."""
+    """Write the shared provider and consumer project layout with the requested source bodies, in one workspace."""
+    io_result(root.mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), WORKSPACE)?
     library = root.joinpath("lib")
     io_result(library.joinpath("src").mkdir(true, true))?
     write(library.joinpath("loaf.toml"), "[project]\nname = \"pathlib\"\nversion = \"0.1.0\"\n")?
