@@ -1,0 +1,27 @@
+# behavior: a parameter default whose type is Never is not run by a call that supplies the argument, and ends the program in a call that omits it (#3848)
+# expect-stdout:
+#   5
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def pick(code: int = exit(3)) -> int:
+    """
+    Return `code`.
+
+    Args:
+        code: The value to return; omitted, the program exits with status 3.
+
+    Returns:
+        The code.
+    """
+    return code
+
+
+def main() -> None:
+    """Call `pick` with the argument, then without it."""
+    println(pick(5))
+    println(pick())
+    println("after")

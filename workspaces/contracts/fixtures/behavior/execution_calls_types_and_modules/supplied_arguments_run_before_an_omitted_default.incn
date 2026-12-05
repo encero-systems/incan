@@ -1,0 +1,31 @@
+# behavior: a construction of a model declared in the calling module evaluates its supplied arguments in the order written, then the default of an omitted field declared before them (RFC 122, #3839)
+# expect-stdout:
+#   supplied
+#   default
+#   supplied
+
+
+def note(label: str) -> str:
+    """
+    Print `label` when called.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(label)
+    return label
+
+
+model Noted:
+    """A default with an effect, declared before a field a caller supplies."""
+
+    stamp: str = note("default")
+    label: str
+
+
+def main() -> None:
+    """Construct the model with its effectful default omitted."""
+    println(Noted(label=note("supplied")).label)

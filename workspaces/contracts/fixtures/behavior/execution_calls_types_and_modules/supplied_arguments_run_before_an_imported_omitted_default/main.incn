@@ -1,0 +1,12 @@
+# behavior: a construction of an imported model evaluates its supplied arguments in the order written, then the default of an omitted field declared before them, as for a model declared in the calling module (RFC 122, #3839)
+# expect-stdout:
+#   supplied
+#   imported default
+#   supplied
+
+from noted_types import Noted, note
+
+
+def main() -> None:
+    """Construct the imported model with its effectful default omitted."""
+    println(Noted(label=note("supplied")).label)

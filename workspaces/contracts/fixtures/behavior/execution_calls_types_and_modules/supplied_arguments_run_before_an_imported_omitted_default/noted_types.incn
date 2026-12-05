@@ -1,0 +1,22 @@
+"""An imported model whose first field's default calls a function."""
+
+
+pub def note(label: str) -> str:
+    """
+    Print `label` when called.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(label)
+    return label
+
+
+pub model Noted:
+    """A default with an effect, declared before a field a caller supplies."""
+
+    pub stamp: str = note("imported default")
+    pub label: str

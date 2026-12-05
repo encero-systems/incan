@@ -1,7 +1,7 @@
 //! Class declaration checking and native class trait adoption.
 
 use super::{
-    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, FieldInfo, Program,
+    CallableMarkerOwner, CanonicalSymbolId, ClassDecl, DerivedKind, DerivedMember, FieldDecl, Program,
     ResolvedTraitAdoption, RustItemKind, RustItemMetadata, RustTraitAssoc, ScopeKind, SemanticSourceTargetKind, Span,
     Spanned, Symbol, SymbolKind, TraitBound, TypeChecker, TypeInfo, Visibility, derives, errors,
 };
@@ -393,6 +393,9 @@ impl TypeChecker {
 
     /// Consume active class fields in source order, retaining checked types and defaults before JSON-form checks.
     /// Class field metadata refusals run first in the coordinator and do not suppress these independent checks.
+    ///
+    /// A field is a member, reached through a value of the class, never a lexical binding: a name in a default,
+    /// a method or a method's parameter default means what it means in the declaring module.
     pub(super) fn check_class_fields(&mut self, class: &ClassDecl, fields: Vec<&Spanned<FieldDecl>>) {
         let mut json_members = Vec::new();
         for field in fields {
@@ -406,41 +409,7 @@ impl TypeChecker {
                 &ty,
                 field.span,
             );
-            json_members.push((DerivedMember::Field(&field.node.name), ty.clone(), field.span));
-            self.symbols.define(Symbol {
-                name: field.node.name.clone(),
-                kind: SymbolKind::Field(FieldInfo {
-                    identity: Some(self.symbols.member_declaration_identity(
-                        &field.node.name,
-                        SemanticSourceTargetKind::Field,
-                        field.span,
-                    )),
-                    record_identity: crate::symbols::field_record_identity(&field.node),
-                    record_canonical: crate::symbols::field_record_canonical(&field.node),
-                    renamed_from: crate::symbols::field_renamed_from(&field.node),
-                    renamed_from_lifecycle: crate::symbols::field_renamed_from_lifecycle(&field.node),
-                    default_is_empty: crate::symbols::field_default_is_empty(&field.node),
-                    surface_type_name: Some(crate::symbols::field_surface_type_name(&field.node.ty.node, &ty)),
-                    ty,
-                    visibility: field.node.visibility,
-                    is_type_private: crate::symbols::field_is_type_private(
-                        &field.node,
-                        crate::symbols::members_are_type_private(true, class.visibility),
-                    ),
-                    owner: Some(class.name.clone()),
-                    has_default: field.node.default.is_some(),
-                    alias: field.node.metadata.alias.clone(),
-                    description: field.node.metadata.description.clone(),
-                    made_private: field
-                        .node
-                        .metadata
-                        .made_private
-                        .as_ref()
-                        .map(crate::symbols::MadePrivateInfo::from_field),
-                }),
-                span: field.span,
-                scope: 0,
-            });
+            json_members.push((DerivedMember::Field(&field.node.name), ty, field.span));
             if let Some(default) = &field.node.default {
                 let field_ty = self.resolve_stored_type_checked(&field.node.ty);
                 self.check_work.field_defaults += 1;

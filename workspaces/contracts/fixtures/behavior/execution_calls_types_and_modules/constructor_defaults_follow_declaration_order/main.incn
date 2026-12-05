@@ -1,0 +1,163 @@
+# behavior: a construction means the same for a model declared in the calling module and for an imported one: omitted defaults that construct models two levels deep take their values after the supplied computation on a later field, also inside a default that constructs a model declared later, and a default that calls into a third module runs once, after the supplied arguments, and a field named like the function its default calls, imported or declared beside it, calls that function in a model and in a class, as does a method parameter default of that model (#3809, #3838)
+# expect-stdout:
+#   supplied size
+#   0 0 5
+#   supplied size
+#   0 0 5
+#   0 5
+#   0 3
+#   supplied label
+#   stamp local default
+#   local local default
+#   supplied label
+#   stamp imported default
+#   imported imported default
+#   stamp local model
+#   tag local model
+#   local local model local model
+#   stamp method default
+#   method default
+#   stamp local class
+#   tag local class
+#   local local class local class
+#   stamp imported model
+#   tag imported model
+#   imported imported model imported model
+#   stamp imported class
+#   tag imported class
+#   imported imported class imported class
+
+from order_stamps import stamp
+from order_types import Named, NamedClass, Stamped, Tree
+
+
+const GROVE_SIZE: int = 3
+
+
+model LocalGrove:
+    """A default that constructs a model declared later in this module and supplies its later field."""
+
+    tree: LocalTree = LocalTree(size=GROVE_SIZE)
+
+
+model LocalLeaf:
+    """The innermost local model, with a literal default."""
+
+    value: int = 0
+
+
+model LocalBranch:
+    """A local model whose defaults construct a model and an empty list."""
+
+    leaf: LocalLeaf = LocalLeaf()
+    tags: list[str] = []
+
+
+model LocalTree:
+    """A local model default two levels deep, declared before a field a caller supplies."""
+
+    branch: LocalBranch = LocalBranch()
+    size: int = 0
+
+
+model LocalStamped:
+    """A local default that calls into another module, declared after a field a caller supplies."""
+
+    label: str
+    mark: str = stamp("local default")
+
+
+def supplied_size(value: int) -> int:
+    """
+    Print that the `size` argument is evaluated, then return it.
+
+    Args:
+        value: The size to supply.
+
+    Returns:
+        The same size.
+    """
+    println("supplied size")
+    return value
+
+
+def supplied_label(value: str) -> str:
+    """
+    Print that the `label` argument is evaluated, then return it.
+
+    Args:
+        value: The label to supply.
+
+    Returns:
+        The same label.
+    """
+    println("supplied label")
+    return value
+
+
+def tag(label: str) -> str:
+    """
+    Print `label` when called, so the caller sees that a field named `tag` calls this function.
+
+    Args:
+        label: The text to print and return.
+
+    Returns:
+        The same text.
+    """
+    println(f"tag {label}")
+    return label
+
+
+model LocalNamed:
+    """Fields named like the imported function and this module's function their defaults call."""
+
+    label: str
+    stamp: str = stamp("local model")
+    tag: str = tag("local model")
+
+    def restamp(self, note: str = stamp("method default")) -> str:
+        """
+        Return `note`, whose default calls the imported function a field of this model is named like.
+
+        Args:
+            note: The text to return.
+
+        Returns:
+            The same text.
+        """
+        return note
+
+
+class LocalNamedClass:
+    """The same fields on a class declared in this module."""
+
+    pub label: str
+    pub stamp: str = stamp("local class")
+    pub tag: str = tag("local class")
+
+
+def main() -> None:
+    """Construct each model with its defaulted fields omitted and print what each field holds."""
+    local = LocalTree(size=supplied_size(5))
+    println(f"{local.branch.leaf.value} {len(local.branch.tags)} {local.size}")
+    imported = Tree(size=supplied_size(5))
+    println(f"{imported.branch.leaf.value} {len(imported.branch.tags)} {imported.size}")
+    retained = 5
+    held = Tree(size=retained)
+    println(f"{held.branch.leaf.value} {held.size}")
+    grove = LocalGrove()
+    println(f"{grove.tree.branch.leaf.value} {grove.tree.size}")
+    local_stamped = LocalStamped(label=supplied_label("local"))
+    println(f"{local_stamped.label} {local_stamped.mark}")
+    imported_stamped = Stamped(label=supplied_label("imported"))
+    println(f"{imported_stamped.label} {imported_stamped.mark}")
+    local_named = LocalNamed(label="local")
+    println(f"{local_named.label} {local_named.stamp} {local_named.tag}")
+    println(local_named.restamp())
+    local_class = LocalNamedClass(label="local")
+    println(f"{local_class.label} {local_class.stamp} {local_class.tag}")
+    imported_named = Named(label="imported")
+    println(f"{imported_named.label} {imported_named.stamp} {imported_named.tag}")
+    imported_class = NamedClass(label="imported")
+    println(f"{imported_class.label} {imported_class.stamp} {imported_class.tag}")

@@ -61,6 +61,7 @@ def main() -> None:
 - A field declares a default with `name: Type = value`.
 - A construction may omit a field that declares a default; the field takes that default.
 - A construction that omits a field without a default is refused (`INCAN-T0001`).
+- A construction evaluates its supplied arguments first, each once, in the order written, and then the defaults of its omitted fields, each once, in declaration order.
 
 ```incan
 model Settings:
