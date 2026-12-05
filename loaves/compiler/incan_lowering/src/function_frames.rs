@@ -299,6 +299,8 @@ fn body_builder(
         callable_identity: body.canonical.clone(),
         loops: Vec::new(),
         loop_owners: Vec::new(),
+        text_positions: Vec::new(),
+        in_unsafe_region: false,
         externals: Vec::new(),
         owned: Vec::new(),
         cleanup_chains: Vec::new(),

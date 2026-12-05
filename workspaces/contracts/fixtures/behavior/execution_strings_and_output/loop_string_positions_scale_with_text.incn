@@ -1,0 +1,37 @@
+# behavior: Repeated scalar indexing and slicing take linear time while preserving Unicode position semantics (#3070)
+# expect-stdout:
+#   300000
+#   300000
+#   😀éea
+#   aaaa
+
+from rust::std::time import Instant
+
+def count_positions(text: str) -> int:
+    mut count = 0
+    mut index = 0
+    while index < len(text):
+        count += len(text[index])
+        count += len(text[index:index + 1])
+        index += 1
+    return count
+
+def changing_text() -> str:
+    mut text = "aé😀"
+    mut result = ""
+    for index in range(4):
+        result += text[index]
+        text = "a" + text
+    return result
+
+def main() -> None:
+    for unit in ["a", "é"]:
+        text = "".join(list.repeat(unit, 150000))
+        started = Instant.now()
+        println(count_positions(text))
+        assert started.elapsed().as_millis() < 10000u128
+    text = "aeé😀"
+    assert text[-1] == "😀"
+    assert text[1:-1] == "eé"
+    println(text[::-1])
+    println(changing_text())

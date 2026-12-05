@@ -1,0 +1,9 @@
+[project]
+name = "rust_borrowed_text_to_owned_infers_string"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+defect_probe = { loaf = "defect_probe", path = "rust/defect_probe" }

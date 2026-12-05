@@ -35,6 +35,7 @@ mod static_collections;
 mod statics;
 mod strings;
 mod text_codecs;
+mod text_indices;
 mod tuple_iterators;
 mod validation_errors;
 
@@ -126,9 +127,10 @@ pub use statics::{
     write_static_float_in_unit, write_static_int_in_unit, write_static_text_in_unit,
 };
 pub use strings::{
-    concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, join_text, length_text,
-    less_equal_text, less_text, lower_text, not_contains_text, replace_text, slice_text, slice_text_bounds,
-    split_default_text, split_text, split_whitespace_text, starts_text, strip_text, unequal_text, upper_text,
+    concat_text, contains_text, ends_text, equal_text, greater_equal_text, greater_text, index_text_cached, join_text,
+    length_text, length_text_cached, less_equal_text, less_text, lower_text, not_contains_text, replace_text,
+    slice_text, slice_text_bounds, slice_text_cached, split_default_text, split_text, split_whitespace_text,
+    starts_text, strip_text, unequal_text, upper_text,
 };
 pub use text_codecs::{
     decode_replacement_policy, invalid_decoder_options, invalid_utf8_error, text_codec_encoding_valid,

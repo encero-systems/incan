@@ -47,6 +47,7 @@ use crate::statements::is_nominal_type;
 use crate::static_storage::read_static;
 use crate::strings::emit_text_helper;
 use crate::text_plan::{clone_text, clone_text_reference, owned_literal};
+use crate::text_positions;
 use crate::tuple_iterators::{clone_zip, zip_shape};
 use crate::tuples::{is_tuple_type, tuple_fields};
 
@@ -446,11 +447,21 @@ fn read_native_text_array(
     })
 }
 
-/// Borrow retained String storage for the canonical Unicode-scalar index helper, preserving negative indices and
-/// IndexError behavior.
+/// Borrow retained String storage for a Unicode-scalar read, using the loop's checkpoints for invariant text.
 fn read_text_element(builder: &mut Builder, place: Place, index: Operand, span: &SourceSpan) -> Result<Place, String> {
+    let cached = text_positions::borrow(builder, &place, span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
+    if let Some(positions) = cached {
+        return Ok(emit_text_helper(
+            builder,
+            "index_text_cached",
+            PlanType::String,
+            vec![PlanType::StringRef, PlanType::Int, text_positions::reference_type()],
+            vec![read_place(reference, false, span), index, positions],
+            span,
+        ));
+    }
     let output = temporary(builder, PlanType::String, span);
     instantiated_external_call(
         builder,
@@ -512,7 +523,7 @@ fn sequence_slice_bounds(
     Ok(bounds)
 }
 
-/// Copy a typed string or list slice through its own legacy runtime boundary.
+/// Copy a typed slice, lending the loop's scalar checkpoints when its text owner is invariant.
 fn read_sequence_slice(
     builder: &mut Builder,
     place: Place,
@@ -523,24 +534,14 @@ fn read_sequence_slice(
         return read_list_slice(builder, place, projection, span);
     }
     let bounds = sequence_slice_bounds(builder, projection, span)?;
+    let cached = text_positions::borrow(builder, &place, span);
     let reference = temporary(builder, PlanType::StringRef, span);
     builder.emit(plan_assign(reference.clone(), RvalueKind::Borrow(place), span));
-    let mut operands = vec![read_place(reference, false, span)];
-    operands.extend(bounds);
-    Ok(emit_text_helper(
+    Ok(crate::strings::emit_text_slice(
         builder,
-        "slice_text",
-        PlanType::String,
-        vec![
-            PlanType::StringRef,
-            PlanType::Bool,
-            PlanType::Int,
-            PlanType::Bool,
-            PlanType::Int,
-            PlanType::Bool,
-            PlanType::Int,
-        ],
-        operands,
+        read_place(reference, false, span),
+        bounds,
+        cached,
         span,
     ))
 }

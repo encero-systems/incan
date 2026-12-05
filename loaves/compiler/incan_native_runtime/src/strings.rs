@@ -1,10 +1,15 @@
 //! Text operations on borrowed strings, through the canonical string primitives so their semantics stay the legacy
 //! ones (Unicode scalar indices, Python slices, and the retained empty pieces of a split).
 
+use incan_lang::errors::IncanError;
+use incan_lang::strings::StringAccessError;
+use incan_std_primitives::errors::raise;
 use incan_std_primitives::strings::{
     str_concat, str_contains, str_ends_with, str_eq, str_ge, str_gt, str_join, str_le, str_len, str_lower, str_lt,
     str_ne, str_replace, str_slice, str_split, str_starts_with, str_strip, str_upper,
 };
+
+use crate::text_indices::{indexed_str_char_at, indexed_str_len, indexed_str_slice};
 
 /// Decode a presence flag without treating an omitted index as zero.
 pub(crate) fn optional_index(present: bool, value: i64) -> Option<i64> {
@@ -32,6 +37,45 @@ pub fn slice_text(
 /// Copy a Unicode-scalar slice, preserving both signed endpoints.
 pub fn slice_text_bounds(value: &String, start: i64, end: i64) -> String {
     str_slice(value, Some(start), Some(end), None)
+}
+
+/// Read a scalar from an unchanged text value, filling the loop's index on its first position read.
+pub fn index_text_cached(value: &String, index: i64, positions: &mut Vec<usize>) -> String {
+    checked_position_result(indexed_str_char_at(value, index, positions))
+}
+
+/// Read a signed slice using the unchanged text value's loop-local scalar positions.
+pub fn slice_text_cached(
+    value: &String,
+    has_start: bool,
+    start: i64,
+    has_end: bool,
+    end: i64,
+    has_step: bool,
+    step: i64,
+    positions: &mut Vec<usize>,
+) -> String {
+    checked_position_result(indexed_str_slice(
+        value,
+        optional_index(has_start, start),
+        optional_index(has_end, end),
+        optional_index(has_step, step),
+        positions,
+    ))
+}
+
+/// Read the scalar count from the same index used for position reads inside the loop.
+pub fn length_text_cached(value: &String, positions: &mut Vec<usize>) -> i64 {
+    indexed_str_len(value, positions)
+}
+
+/// Translate the string core's position errors using the ordinary indexing and slicing diagnostics.
+fn checked_position_result(result: Result<String, StringAccessError>) -> String {
+    match result {
+        Ok(text) => text,
+        Err(StringAccessError::IndexOutOfRange) => raise(IncanError::string_index_out_of_range()),
+        Err(StringAccessError::SliceStepZero) => raise(IncanError::slice_step_zero()),
+    }
 }
 
 /// Match a borrowed prefix.

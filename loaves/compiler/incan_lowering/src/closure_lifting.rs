@@ -598,6 +598,8 @@ pub fn lifted_frame(
         callable_identity: None,
         loops: Vec::new(),
         loop_owners: Vec::new(),
+        text_positions: Vec::new(),
+        in_unsafe_region: builder.in_unsafe_region,
         externals: Vec::new(),
         owned: Vec::new(),
         cleanup_chains: Vec::new(),

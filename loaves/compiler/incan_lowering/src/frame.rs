@@ -47,6 +47,10 @@ pub struct Builder {
     pub callable_identity: Option<CanonicalSymbolId>,
     pub loops: Vec<(i64, i64)>,
     pub loop_owners: Vec<Vec<i64>>,
+    /// String slots and their loop-owned scalar checkpoints, scoped through nested loop lowering.
+    pub text_positions: Vec<(i64, i64)>,
+    /// An enclosing unsafe region can mutate storage without a checked exclusive lend.
+    pub in_unsafe_region: bool,
     pub externals: Vec<ExternalFunction>,
     pub owned: Vec<i64>,
     pub cleanup_chains: Vec<CleanupChain>,

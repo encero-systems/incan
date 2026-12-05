@@ -177,6 +177,7 @@ mod strings;
 mod symbols;
 mod text_ownership;
 mod text_plan;
+mod text_positions;
 mod text_primitives;
 mod trace_channel;
 mod trait_links;
