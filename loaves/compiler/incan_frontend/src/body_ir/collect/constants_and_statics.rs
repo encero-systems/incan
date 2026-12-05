@@ -6,7 +6,7 @@ use crate::numeric_conversions::{nearest_f32, nearest_f64};
 
 use super::{
     BodyIrLoweringFacts, CanonicalSymbolId, CollectionTypeId, ContextModules, HashMap, IncanPrimitiveType, IncanType,
-    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, bir, lower_constant_initializer_body,
+    LocalReceiverMethod, ResolvedType, TypeCheckInfo, ast, baked_constants, bir, lower_constant_initializer_body,
     lower_static_initializer_body, parameter_types, primitives, registry_descriptions, registry_effects,
     semantic_type_from_resolved,
 };
@@ -98,16 +98,19 @@ pub(in crate::body_ir) fn collect_constants(
                 }
                 Some(crate::typechecker::ConstValue::Bool(value)) => bir::Constant::Bool(*value),
                 Some(crate::typechecker::ConstValue::FrozenStr(value)) => bir::Constant::Str(value.clone()),
+                Some(crate::typechecker::ConstValue::FrozenBytes(value)) => bir::Constant::Bytes(value.clone()),
                 None if type_info.expr_type(item.value.span) == Some(&ResolvedType::Int) => {
                     bir::Constant::Int(literal_integer_constant(&item.value.node)?)
                 }
                 _ => checked_newtype_constant(&item.value, type_info, nominals)
                     .or_else(|| rust_item_constant(&item.value, type_info))
                     .or_else(|| {
-                        frozen_literal_constant(
-                            &item.value.node,
-                            &semantic_type_from_resolved(type_info.expr_type(item.value.span)?),
-                        )
+                        let ty = semantic_type_from_resolved(type_info.expr_type(item.value.span)?);
+                        let value = type_info.consts.baked_values.get(&item.name)?;
+                        if !matches!(value.as_ref(), crate::typechecker::BakedConst::Sequence(_)) {
+                            return None;
+                        }
+                        baked_constants::retained(value, &ty, type_info, nominals)
                     })?,
             };
             Some(bir::ConstantDeclaration { canonical, value })
@@ -385,6 +388,7 @@ pub(in crate::body_ir) fn collect_computed_constants(
     program: &ast::Program,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
     retained: &[bir::ConstantDeclaration],
+    nominals: &[bir::NominalDeclaration],
 ) -> Vec<bir::StaticDeclaration> {
     let type_info = lowering_facts.type_info;
     program
@@ -403,7 +407,16 @@ pub(in crate::body_ir) fn collect_computed_constants(
                 return None;
             }
             let ty = semantic_type_from_resolved(type_info.expr_type(item.value.span)?);
-            let body = lower_constant_initializer_body(item, declaration.span, &canonical, &ty, lowering_facts);
+            let baked = type_info.consts.baked_values.get(&item.name).and_then(|value| {
+                if matches!(value.as_ref(), crate::typechecker::BakedConst::Model(..))
+                    && type_info.consts.const_kinds.get(&item.name) == Some(&crate::typechecker::ConstKind::Frozen)
+                {
+                    baked_constants::retained(value, &ty, type_info, nominals)
+                } else {
+                    None
+                }
+            });
+            let body = lower_constant_initializer_body(item, declaration.span, &canonical, &ty, baked, lowering_facts);
             Some(bir::StaticDeclaration {
                 canonical,
                 ty,

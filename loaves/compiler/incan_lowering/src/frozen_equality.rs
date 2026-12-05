@@ -31,11 +31,12 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
                 };
             }
             // Paths outside the checked local-element classifier keep their existing fallback without evaluating them.
-            if read
-                .place
-                .projection
-                .iter()
-                .any(|projection| matches!(projection, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
+            if read.place.global().is_some()
+                && read
+                    .place
+                    .projection
+                    .iter()
+                    .any(|projection| matches!(projection, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
             {
                 return Ok(None);
             }
@@ -45,7 +46,16 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
                 _ => Ok(None),
             }
         }
-        SourceOperand::Constant(SourceConstant::FrozenAggregate(..)) => {
+        SourceOperand::Constant(SourceConstant::FrozenAggregate(ty, _))
+            if ty.collection().is_some_and(|(id, _)| {
+                matches!(
+                    id,
+                    incan_lang::lang::types::collections::CollectionTypeId::FrozenList
+                        | incan_lang::lang::types::collections::CollectionTypeId::FrozenSet
+                        | incan_lang::lang::types::collections::CollectionTypeId::FrozenDict
+                )
+            }) =>
+        {
             let operand = value_operand(builder, value, span)?;
             match operand.kind {
                 OperandKind::Copy(place) | OperandKind::Move(place) => Ok(Some(place)),

@@ -192,23 +192,34 @@ pub(super) fn lower_static_initializer_body(
 }
 
 /// Lower a computed constant's initializer as a computed static's: a body with no parameters that returns the value,
-/// under the constant's own identity and declaration-span ids. A constant's initializer has no effects and nothing
-/// writes it, so running it once where the module initializes its storage observes what every read observes.
+/// under the constant's identity and declaration span. Frozen fields use retained data, so initialization only builds
+/// the surrounding model and its handles.
 pub(super) fn lower_constant_initializer_body(
     item: &ast::ConstDecl,
     decl_span: ast::Span,
     canonical: &CanonicalSymbolId,
     ty: &IncanType,
+    baked: Option<bir::Constant>,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
 ) -> bir::Body {
     let mut builder = BodyBuilder::new(lowering_facts, ty.clone());
     builder.type_overrides.insert(item.value.span, ty.clone());
     let root_scope = builder.new_scope(None, hir_span(decl_span));
-    let source = [ast::Spanned::new(
-        ast::Statement::Return(Some(item.value.clone())),
-        item.value.span,
-    )];
-    let stmts = lower_declaration_statements(&mut builder, None, &source, root_scope, hir_span(decl_span));
+    let stmts = match baked {
+        Some(value) => vec![bir::Statement {
+            kind: bir::StatementKind::Return {
+                value: Some(bir::Operand::Constant(value)),
+            },
+            span: hir_span(item.value.span),
+        }],
+        None => {
+            let source = [ast::Spanned::new(
+                ast::Statement::Return(Some(item.value.clone())),
+                item.value.span,
+            )];
+            lower_declaration_statements(&mut builder, None, &source, root_scope, hir_span(decl_span))
+        }
+    };
     finish_static_initializer_body(builder, canonical, ty, root_scope, hir_span(decl_span), stmts)
 }
 

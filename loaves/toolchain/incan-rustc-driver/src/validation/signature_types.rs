@@ -99,36 +99,18 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
     }
     if let Scalar::Tuple(elements) = ty {
         return elements.iter().all(|element| {
-            matches!(
-                element,
-                Scalar::Int
-                    | Scalar::Float
-                    | Scalar::Bool
-                    | Scalar::Unit
-                    | Scalar::Never
-                    | Scalar::String
-                    | Scalar::FrozenStr
-                    | Scalar::List(_, _)
-                    | Scalar::Dict(_, _)
-                    | Scalar::Set(_)
-                    | Scalar::Model(_)
-                    | Scalar::Enum(_)
-            ) || (matches!(
-                element,
-                Scalar::ScalarRef(_)
-                    | Scalar::ScalarMutRef(_)
-                    | Scalar::StrRef
-                    | Scalar::StringRef
-                    | Scalar::StringMutRef
-                    | Scalar::EnumRef(_)
-                    | Scalar::EnumMutRef(_)
-                    | Scalar::ModelRef(_)
-                    | Scalar::ModelMutRef(_)
-                    | Scalar::SliceRef(_)
-                    | Scalar::SliceMutRef(_)
-            ) && external_signature_type(element))
-                || (matches!(element, Scalar::Tuple(_)) && source_signature_type(element))
-                || (matches!(element, Scalar::FunctionPointer(_)) && source_signature_type(element))
+            source_signature_type(element)
+                || (matches!(
+                    element,
+                    Scalar::ScalarRef(_)
+                        | Scalar::ScalarMutRef(_)
+                        | Scalar::StrRef
+                        | Scalar::EnumRef(_)
+                        | Scalar::ModelRef(_)
+                        | Scalar::ModelMutRef(_)
+                        | Scalar::SliceRef(_)
+                        | Scalar::SliceMutRef(_)
+                ) && external_signature_type(element))
         });
     }
     sized_numeric(ty).is_some()
