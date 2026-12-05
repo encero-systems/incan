@@ -1,9 +1,10 @@
 //! Method calls: checked receivers, selected implementations and their ordinary arguments.
 
+use incan_lang::lang::magic_methods::{self, MagicMethodId};
 use incan_lang::lang::surface::iterator_methods::{IteratorMethodId, as_str as iterator_method_name};
 use incan_mir_plan_native::{
     CalleeKind, Function, Operand, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, TerminatorKind,
-    assign as plan_assign, place as plan_place,
+    UnaryOp, assign as plan_assign, place as plan_place,
 };
 use incan_semantics_core::body_ir::{
     ArgumentBinding, ArgumentElement, Body, BodyIrModule, MethodTarget, Operand as SourceOperand, OwnershipFact,
@@ -11,6 +12,7 @@ use incan_semantics_core::body_ir::{
 };
 use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin};
 
+use crate::assignments::assignment_place;
 use crate::async_::construct_future;
 use crate::builtin_methods::lower_builtin_method;
 use crate::call_arguments::{SlotPolicy, call_parameter_type, has_defaulted_slots, ordered_slot_operands};
@@ -18,7 +20,7 @@ use crate::callable_calls::{checked_type_arguments, emit_selected_body_call};
 use crate::checked_values::scalar_place;
 use crate::classes::{frame_type, function_name, receiver_mode};
 use crate::closure_lifting::{lifted_frame, synthesize};
-use crate::comparison_methods::source_equality_value;
+use crate::comparison_methods::{source_equality_value, standard_comparison_slot};
 use crate::decls::{library_enum_item, library_item};
 use crate::defaults::{DefaultCall, default_arguments};
 use crate::element_borrows::{element_method_owner, element_method_receiver};
@@ -328,6 +330,43 @@ fn implementation_target(target: &MethodTarget, canonical: CanonicalSymbolId) ->
     }
     selected.canonical = Some(canonical);
     selected
+}
+
+/// Apply the standard inequality default to an enum that supplies its own equality body.
+///
+/// The caller has already checked for a selected inequality implementation. Use the receiver's checked
+/// equality slot through ordinary dispatch before negating its Boolean result.
+pub fn lower_authored_enum_inequality(
+    module: &BodyIrModule,
+    builder: &mut Builder,
+    target: &MethodTarget,
+    arguments: &[ArgumentElement],
+    destination: &Option<SourcePlace>,
+    span: &SourceSpan,
+) -> Result<bool, String> {
+    let Some(owner @ PlanType::Enum(..)) = receiver_owner(module, builder, &arguments[0], span)? else {
+        return Ok(false);
+    };
+    let owner = owner_identity(module, &owner)?;
+    let eq = magic_methods::as_str(MagicMethodId::Eq);
+    let Some(equality) = module.trait_implementations.iter().find(|implementation| {
+        implementation.owner == owner
+            && implementation.slot_arguments.is_empty()
+            && implementation.method != implementation.implementation
+            && standard_comparison_slot(&implementation.method, eq)
+    }) else {
+        return Ok(false);
+    };
+    let Some(output) = destination else {
+        return Err("unsupported Body IR discarded comparison dunder".into());
+    };
+    let mut equality = implementation_target(target, equality.method.clone());
+    equality.name = eq.to_string();
+    lower_checked_method_call(module, builder, &equality, arguments, destination, span)?;
+    let output = assignment_place(builder, output, span)?;
+    let equal = read_place(output.clone(), false, span);
+    builder.emit(plan_assign(output, RvalueKind::Unary(UnaryOp::Not, equal), span));
+    Ok(true)
 }
 
 /// How a method call lowers once its special routes are excluded.

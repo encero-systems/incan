@@ -14,6 +14,7 @@ These derives belong to every declaration of the kind, without `@derive(...)`:
 | `newtype` | `Debug` when the underlying type implements it; `Clone` as listed below; `Copy` as listed under [Copy](derives/copying_default.md#copy) |
 
 - An automatic derive satisfies a generic bound on the same trait.
+- An enum's authored `__eq__` supplies equality through `PartialEq` and through `Eq` when the enum has the automatic `Eq` shape. A type's authored `clone` supplies the implementation called under `Clone`.
 - Writing an automatic derive in `@derive(...)` is accepted and adds nothing.
 - A class whose name starts with `_` and whose fields contain a directly imported Rust type omits automatic `Debug`. An explicit or implied `Debug` derive still applies and requires the fields to implement it. A private class with only source fields keeps automatic `Debug`.
 - A newtype carries `Clone` when its underlying type implements `Clone` or is `Copy`. The newtype's own type parameters count as implementing `Clone`, and the newtype is then `Clone` for the type arguments that are. A newtype over a `rust::` type or a `rusttype` carries `Clone` only through `@derive(Clone)` or `@rust.derive(Clone)`.

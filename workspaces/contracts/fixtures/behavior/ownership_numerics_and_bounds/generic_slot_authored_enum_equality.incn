@@ -1,0 +1,15 @@
+# behavior: A generic collection dispatches to an enum equality implementation (#2430)
+# expect-stdout:
+
+from std.collections import Deque
+
+enum Equivalent:
+    First
+    Second
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+def main() -> None:
+    owner: Deque[Equivalent] = Deque(items=[Equivalent.First])
+    assert Equivalent.Second in owner

@@ -1,0 +1,33 @@
+# behavior: A generic comparison dispatches to authored enum equality under Eq and PartialEq (#3921)
+# expect-stdout:
+#   true
+
+enum Equivalent:
+    First
+    Second
+
+    def __eq__(self, other: Self) -> bool:
+        return true
+
+
+def same[T with Eq](left: T, right: T) -> bool:
+    return left == right
+
+
+def same_partial[T with PartialEq](left: T, right: T) -> bool:
+    return left == right
+
+
+def differs[T with Eq](left: T, right: T) -> bool:
+    return left != right
+
+
+def differs_partial[T with PartialEq](left: T, right: T) -> bool:
+    return left != right
+
+
+def main() -> None:
+    println(same(Equivalent.First, Equivalent.Second))
+    assert same_partial(Equivalent.First, Equivalent.Second)
+    assert not differs(Equivalent.First, Equivalent.Second)
+    assert not differs_partial(Equivalent.First, Equivalent.Second)

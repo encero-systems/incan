@@ -144,6 +144,7 @@ impl TypeChecker {
                 span,
                 receiver_ty,
                 expected_return_ty,
+                true,
             );
         }
         match receiver_ty {

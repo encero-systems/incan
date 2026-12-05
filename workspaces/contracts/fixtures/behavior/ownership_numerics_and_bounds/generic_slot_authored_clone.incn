@@ -1,0 +1,15 @@
+# behavior: A borrowed generic Clone slot calls the authored implementation (#2430)
+# expect-stdout:
+
+model Changed:
+    value: int
+
+    def clone(self) -> Self:
+        return Changed(value=self.value + 1)
+
+def copy_value[T with Clone](value: Borrowed[T]) -> T:
+    return value.clone()
+
+def main() -> None:
+    owner = Changed(value=1)
+    assert copy_value(owner).value == 2
