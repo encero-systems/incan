@@ -1,0 +1,66 @@
+"""Read and raise the current process's open-file limit."""
+
+from rust::libc import RLIM_INFINITY
+from rust::std::env::consts import OS
+from rust::std::fs import read_to_string
+from rust::std::primitive import u64 as RustU64
+from rust::std::str import FromStr
+from rust::incan_platform_clock import darwin_sysctl_number, read_nofile, set_nofile
+
+const DARWIN_CEILING: str = "kern.maxfilesperproc"
+const LINUX_CEILING: str = "/proc/sys/fs/nr_open"
+
+
+pub model OpenFileLimits:
+    """The kernel's soft and hard descriptor limits. An unlimited value is represented by None."""
+
+    pub soft: Option[u64]
+    pub hard: Option[u64]
+
+
+pub def open_file_limits() -> Result[OpenFileLimits, str]:
+    """Read the current process's soft and hard limits together from the kernel."""
+    soft, hard = read_nofile().map_err((error) => f"getrlimit(RLIMIT_NOFILE): {error}")?
+    return Ok(OpenFileLimits(soft=finite(soft), hard=finite(hard)))
+
+
+pub def raise_open_file_limit() -> Result[None, str]:
+    """
+    Raise the current process's soft limit to its hard limit, subject to the kernel's descriptor ceiling.
+
+    Preserve the hard limit, and leave an already sufficient soft limit alone. Return the OS error if the limits
+    cannot be read or the raise is refused.
+    """
+    limits = open_file_limits()?
+    if limits.soft == limits.hard:
+        return Ok(None)
+    if let Some(soft) = limits.soft:
+        target = raise_target(limits.hard)?
+        if target > soft:
+            hard = limits.hard.unwrap_or(RLIM_INFINITY)
+            set_nofile(target, hard).map_err((error) => f"setrlimit(RLIMIT_NOFILE): {error}")?
+    return Ok(None)
+
+
+def finite(value: u64) -> Option[u64]:
+    """Translate the OS sentinel to an unlimited descriptor count."""
+    if value == RLIM_INFINITY:
+        return None
+    return Some(value)
+
+
+def raise_target(hard: Option[u64]) -> Result[u64, str]:
+    """Resolve the finite descriptor count this process can ask for."""
+    if OS == "macos":
+        # Darwin enforces its per-process kernel ceiling even with a larger finite rlimit.
+        ceiling = darwin_sysctl_number(DARWIN_CEILING).map_err((error) => str(error))?
+        if let Some(limit) = hard:
+            if limit < ceiling:
+                return Ok(limit)
+        return Ok(ceiling)
+    if let Some(limit) = hard:
+        return Ok(limit)
+    if OS == "linux":
+        raw = read_to_string(LINUX_CEILING).map_err((error) => f"{LINUX_CEILING}: {error}")?
+        return RustU64.from_str(str(raw).strip()).map_err((error) => f"{LINUX_CEILING}: {error}")
+    return Err(f"open-file ceiling is unavailable on {OS}")
