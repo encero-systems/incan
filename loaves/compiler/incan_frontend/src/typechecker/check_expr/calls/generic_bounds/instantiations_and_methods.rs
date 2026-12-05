@@ -479,7 +479,15 @@ impl TypeChecker {
                 expected_return_ty,
                 call_site_span,
             );
-            if explicit_type_args.is_empty() {
+            // A constructor argument can also refine a generic method call. The factory has already used those
+            // same arguments to settle the owner and result together, so its result is authoritative.
+            if explicit_type_args.is_empty()
+                && !self
+                    .type_info
+                    .calls
+                    .body_ir_factory_owner_types
+                    .contains_key(&call_site_span)
+            {
                 self.retain_constructor_call_instantiation(
                     call_site_span,
                     &method_info.type_params,

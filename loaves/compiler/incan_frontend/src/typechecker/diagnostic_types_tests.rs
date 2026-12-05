@@ -102,6 +102,30 @@ def main() -> None:
     );
     assert!(error.hints().iter().any(|hint| hint.contains("() => value.doubled()")));
     assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+
+    let source = r#"type Box[T] = newtype T
+
+def main() -> None:
+    value: str = Box[int](7).0
+"#;
+    let error = one_type_error(source, &[])?;
+    assert!(error.message.contains("expected 'Str', found 'Int'"), "{error:?}");
+    Ok(())
+}
+
+/// Refuse an invalid generic newtype use at the argument or projection that violates its checked contract.
+#[test]
+fn generic_newtype_refusals_name_the_written_type() -> Result<(), Box<dyn std::error::Error>> {
+    for (expression, message) in [
+        ("Box[str](7)", "expected 'Str', found 'Int'"),
+        ("Box[int](value=7)", "requires exactly one positional underlying value"),
+        ("Box[int](7).1", "Type 'Box' has no field '1'"),
+    ] {
+        let source = format!("type Box[T] = newtype T\n\ndef main() -> None:\n    value = {expression}\n");
+        let error = one_type_error(&source, &[])?;
+        assert!(error.message.contains(message), "{error:?}");
+        assert_eq!(code_for_error(&error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    }
     Ok(())
 }
 

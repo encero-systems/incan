@@ -15,7 +15,7 @@ pub use owner_records::CheckedRecordError;
 use owner_records::checked_callable_record_outputs;
 
 /// Exact canonical checker profile carried by graph body values and any cache capable of supplying their owners.
-pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/21";
+pub const GRAPH_BODY_RECORD_PROFILE: &str = "incan.checker-free-functions/22";
 
 /// One graph-admitted body pair keyed by the compiler-owned stable declaration identity encoded in both records.
 #[derive(Debug, Clone)]

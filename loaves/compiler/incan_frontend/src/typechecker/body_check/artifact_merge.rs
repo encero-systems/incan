@@ -108,6 +108,7 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         body_ir_factory_result_conflicts,
         body_ir_factory_owner_types,
         body_ir_constructor_types,
+        body_ir_generic_newtype_constructors,
         body_ir_call_result_types,
         body_ir_native_codec_members,
         inferred_constructor_types,
@@ -157,6 +158,9 @@ pub(super) fn append_calls(target: &mut CallArtifacts, local: CallArtifacts) {
         .extend(body_ir_factory_result_conflicts);
     target.body_ir_factory_owner_types.extend(body_ir_factory_owner_types);
     target.body_ir_constructor_types.extend(body_ir_constructor_types);
+    target
+        .body_ir_generic_newtype_constructors
+        .extend(body_ir_generic_newtype_constructors);
     target.body_ir_call_result_types.extend(body_ir_call_result_types);
     target.body_ir_native_codec_members.extend(body_ir_native_codec_members);
     target.inferred_constructor_types.extend(inferred_constructor_types);

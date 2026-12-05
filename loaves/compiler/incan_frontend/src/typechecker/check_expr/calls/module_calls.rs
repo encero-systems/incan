@@ -115,10 +115,7 @@ impl TypeChecker {
                         canonical_name: &canonical,
                         type_info: info,
                     },
-                    call.type_args,
-                    call.args,
-                    call.span,
-                    callee_span,
+                    call,
                 )
             }
             SymbolKind::RustItem(info) => {

@@ -11,7 +11,8 @@ use crate::rustc_process::PlanRecordProducts;
 use incan_driver::body_ir::{load_loaf_modules, required_loaf_identities};
 use incan_driver::diagnostics::{CliDiagnosticFailure, capture_warning_output};
 use incan_driver::loaf_publication::{
-    PublicationFacts, prepare_executable_surface, prepare_loaf_publication, publish_native_unions, write_loaf,
+    LoafSurfaceFragments, PublicationFacts, prepare_executable_fragments, prepare_loaf_publication,
+    publish_native_unions, write_loaf,
 };
 use incan_driver::modules::collect_modules_detailed_with_session;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
@@ -660,11 +661,11 @@ fn check_compilation_source(
 }
 
 /// Select the same executable publication for a library build and its dependency report.
-fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<PreparedSurface>, String> {
+fn prepare_native_executable_surface(program: &CheckedProgram) -> Result<Option<LoafSurfaceFragments>, String> {
     program
         .manifest
         .as_ref()
-        .map(|manifest| prepare_executable_surface(manifest, &program.modules[program.own..], true))
+        .map(|manifest| prepare_executable_fragments(manifest, &program.modules[program.own..], true))
         .transpose()
         .map_err(|error| error.to_string())
 }

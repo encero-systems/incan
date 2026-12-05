@@ -613,7 +613,7 @@ def verify_typed_callable_owner(project: Path) -> Result[None, str]:
     root = project.joinpath("target/incan/loaves/graphlib/.products")
     mut inventories: list[Path] = []
     for context in io_result(root.iterdir())?:
-        profile = context.joinpath("incan.checker-free-functions/21")
+        profile = context.joinpath("incan.checker-free-functions/22")
         if not profile.is_dir():
             continue
         for entry in io_result(profile.iterdir())?:

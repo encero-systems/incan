@@ -5,6 +5,7 @@ use super::{
     checked_list_leaf_type, constructors, external_signature_type, identifier, invalid, scalar, source_signature_type,
     span, tuple_element_type, valid_library_item, valid_nominal_derives, valid_serde_names, validate_model_type,
 };
+use incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD;
 use incan_lang::lang::derives::{self, DeriveId};
 use std::collections::BTreeMap;
 
@@ -22,6 +23,7 @@ pub(super) fn validate_generic_models(plan: &Plan) -> Result<(), PlanError> {
         span(&model.span)?;
         let parameters = model.parameters.iter().map(String::as_str).collect::<BTreeSet<_>>();
         let mut fields = BTreeSet::new();
+        let tuple = model.fields.len() == 1 && model.fields[0].name == NEWTYPE_TUPLE_FIELD;
         if !identifier(&model.name)
             || !identifier(&model.source_name)
             || !names.insert(&model.name)
@@ -44,7 +46,9 @@ pub(super) fn validate_generic_models(plan: &Plan) -> Result<(), PlanError> {
                 ) && !(name.contains("::") && valid_library_item(name))
             })
             || model.fields.iter().any(|field| {
-                !identifier(&field.name) || !fields.insert(&field.name) || !generic_field_type(&field.ty, &parameters)
+                !(tuple || identifier(&field.name))
+                    || !fields.insert(&field.name)
+                    || !generic_field_type(&field.ty, &parameters)
             })
         {
             return Err(PlanError::Invalid {

@@ -11,7 +11,7 @@ use crate::record_protocol::{Evaluate, Prepare};
 
 const D1: &str = "0000000000000000000000000000000000000000000000000000000000000001";
 const HOME: &str = "/nonexistent-runtime-home";
-const CHECKER: &str = "incan.checker-free-functions/21";
+const CHECKER: &str = "incan.checker-free-functions/22";
 
 /// Builds a current-context record key under `incan.identity/1` whose origin is non-ASCII, so key digests cover UTF-8.
 fn key(family: &str, identity: &str, facet: &str) -> RecordKey {

@@ -113,6 +113,18 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         recv: &ast::Spanned<ast::Expr>,
         call_span: ast::Span,
     ) -> Option<IncanType> {
+        if let Some(owner) = self
+            .type_info
+            .calls
+            .body_ir_factory_owner_types
+            .get(&call_span)
+            .map(|ty| self.checked_type(ty))
+            && let IncanType::Generic { base, .. } = &owner
+            && let Some(identity) = self.type_info.resolved_identity(recv.span)
+            && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
+        {
+            return Some(owner);
+        }
         if let Some(ty) = self
             .type_info
             .body_ir_newtypes
@@ -130,17 +142,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 }
                 let identity = self.type_info.resolved_identity(recv.span)?;
                 let checked = named_static_receiver_type(name, identity)?;
-                if let Some(factory_owner) = self
-                    .type_info
-                    .calls
-                    .body_ir_factory_owner_types
-                    .get(&call_span)
-                    .map(|ty| self.checked_type(ty))
-                    && let IncanType::Generic { base, .. } = &factory_owner
-                    && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
-                {
-                    return Some(factory_owner);
-                }
                 if let Some(ty @ IncanType::Generic { base, .. }) = self.type_overrides.get(&recv.span)
                     && parameter_types::retained_nominal_identity(base, self.type_info) == Some(identity)
                 {

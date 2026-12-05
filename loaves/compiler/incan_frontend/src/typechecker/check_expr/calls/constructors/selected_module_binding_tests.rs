@@ -1,4 +1,4 @@
-use super::super::PublicModuleConstructorContext;
+use super::super::{PublicModuleConstructorContext, ResolvedCallSite};
 use super::TypeChecker;
 use crate::ast::{Declaration, Expr, Program, Statement};
 use crate::symbols::ResolvedType;
@@ -56,10 +56,13 @@ fn qualified_generic_constructor_retains_selected_owner_and_field_slots() -> Res
             canonical_name,
             type_info: &declaration,
         },
-        type_args,
-        arguments,
-        span,
-        span,
+        ResolvedCallSite {
+            callee_span: Some(span),
+            type_args,
+            args: arguments,
+            span,
+            expected_return_ty: None,
+        },
     );
     assert!(checker.errors.is_empty(), "{:?}", checker.errors);
     assert_eq!(result, ResolvedType::Generic(carrier, vec![ResolvedType::Int]));

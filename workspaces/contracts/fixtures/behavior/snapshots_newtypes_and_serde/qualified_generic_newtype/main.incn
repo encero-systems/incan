@@ -1,0 +1,10 @@
+# behavior: A module-qualified bounded newtype constructor infers its type argument (#3914)
+# expect-stdout:
+#   constructed
+
+import wrappers
+
+
+def main() -> None:
+    _wrapped = wrappers.Wrapper(wrappers.Payload(number=7))
+    println("constructed")

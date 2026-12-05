@@ -139,7 +139,7 @@ impl TypeChecker {
 
     /// Admit only fixed leaves and type parameters declared by the active frame, recursively through storage.
     /// Unknown placeholders and callee-owned binders cannot create an executable owner fact.
-    fn factory_type_is_bound(&self, ty: &ResolvedType) -> bool {
+    pub(super) fn factory_type_is_bound(&self, ty: &ResolvedType) -> bool {
         if factory_type_is_fixed(ty) {
             return true;
         }

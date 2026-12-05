@@ -381,9 +381,16 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         // neither fact and is refused without guessing from `name`.
         let (direct_declaration_id, canonical_field_layout) =
             self.nominal_constructor_layout(canonical.as_ref(), field_count);
-        if let Some(checked) =
-            self.checked_newtype_construction(name, canonical.as_ref(), &operands, &ty, scope, hir_span_value, out)
-        {
+        if let Some(checked) = self.checked_newtype_construction(
+            name,
+            canonical.as_ref(),
+            &operands,
+            &ty,
+            span,
+            scope,
+            hir_span_value,
+            out,
+        ) {
             return checked;
         }
         let operands = self.constrain_nominal_arguments(name, canonical.as_ref(), operands, scope, hir_span_value, out);

@@ -4,62 +4,7 @@ use super::{
     CollectionTypeId, IncanPrimitiveType, IncanType, SemanticSourceTargetKind, TypeCheckInfo, ast, bodies,
     parameter_types,
 };
-use incan_semantics_core::{
-    CanonicalSymbolId, CompilerNodeId, RuntimeBuiltinType, SymbolNamespace, body_ir::NewtypeDeserialize,
-    canonical_module_identity,
-};
-
-/// Authorize only the payload of an already checked source-local string instance of the selected serde owner.
-///
-/// This profile is independent of raw generic inference. It neither repairs shared field-reference facts nor
-/// substitutes an open owner argument; the exact retained binder, layout, and hook selection must already agree.
-pub(super) fn has_checked_string_payload(
-    declaration: &incan_semantics_core::body_ir::NominalDeclaration,
-    arguments: &[IncanType],
-    info: &TypeCheckInfo,
-    module_identity: &str,
-) -> bool {
-    let owner = &declaration.canonical;
-    let [binder] = declaration.type_parameters.as_slice() else {
-        return false;
-    };
-    let NewtypeDeserialize::Checked(hook) = &declaration.newtype_deserialize else {
-        return false;
-    };
-    let Some(facts) = info.declarations.newtype_construction.get(owner) else {
-        return false;
-    };
-    arguments == [IncanType::Primitive(IncanPrimitiveType::Str)]
-        && owner.kind == SemanticSourceTargetKind::Newtype
-        && owner.namespace == SymbolNamespace::OrdinaryLexical
-        && owner.scope_discriminant.is_none()
-        && owner.declaration_name == declaration.name
-        && canonical_module_identity(owner).as_deref() == Some(module_identity)
-        && info.declarations.named_type_identities.get(&declaration.name) == Some(owner)
-        && declaration.direct_declaration_id == CompilerNodeId::declaration_at(module_identity, owner.declaration_span)
-        && !binder.is_empty()
-        && declaration.type_parameter_count == 1
-        && declaration.fields == ["0"]
-        && declaration.field_identities == [owner.clone()]
-        && declaration.field_types == [IncanType::TypeVar(binder.clone())]
-        && declaration.field_public == [true]
-        && declaration.field_aliases.iter().all(Option::is_none)
-        && !declaration.has_field_defaults
-        && declaration.field_default_body.is_none()
-        && declaration.derives.iter().any(|value| value == "serde::Deserialize")
-        && facts.type_params == declaration.type_parameters
-        && facts.constraints.is_empty()
-        && parameter_types::checked_parameter_type(&facts.underlying, info, &facts.type_params)
-            == IncanType::TypeVar(binder.clone())
-        && facts.checked_constructor_identity.as_ref() == Some(hook)
-        && facts.checked_constructor.as_deref() == Some(hook.declaration_name.as_str())
-        && hook.kind == SemanticSourceTargetKind::Method
-        && hook.namespace == SymbolNamespace::Member
-        && hook.origin == owner.origin
-        && canonical_module_identity(hook).as_deref() == Some(module_identity)
-        && hook.declaration_span.start >= owner.declaration_span.start
-        && hook.declaration_span.end <= owner.declaration_span.end
-}
+use incan_semantics_core::{CanonicalSymbolId, RuntimeBuiltinType, SymbolNamespace, canonical_module_identity};
 
 /// Retain a canonical local string hook or an unbounded identity-binder hook without changing legacy facts.
 ///
