@@ -29,14 +29,9 @@ impl StaticObservation {
     /// Resolve a static place once, without initializing it or acquiring its guard. Indexed operations retain
     /// their separate collection lowering so index evaluation never runs under the guard.
     pub(crate) fn for_place(builder: &Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Option<Self>, String> {
-        let Some(global) = value.global() else {
-            return Ok(None);
-        };
-        if global.identity.kind != SemanticSourceTargetKind::Static {
-            return Ok(None);
-        }
-        let slot = static_slot(&builder.program.statics, global)?;
-        if !has_native_static_cell(&builder.program.statics[slot])
+        if !value
+            .global()
+            .is_some_and(|global| global.identity.kind == SemanticSourceTargetKind::Static)
             || value
                 .projection
                 .iter()
@@ -44,14 +39,40 @@ impl StaticObservation {
         {
             return Ok(None);
         }
+        Self::for_fields(builder, value, &value.projection, span)
+    }
+
+    /// Begin an indexed observation at a static or computed constant's root. The caller evaluates dynamic indices
+    /// outside the guard. A baked literal has no cell and remains an ordinary local observation.
+    pub(crate) fn for_root(builder: &Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Option<Self>, String> {
+        if !value.global().is_some_and(|global| {
+            matches!(
+                global.identity.kind,
+                SemanticSourceTargetKind::Static | SemanticSourceTargetKind::Const
+            )
+        }) {
+            return Ok(None);
+        }
+        Self::for_fields(builder, value, &[], span)
+    }
+
+    /// Resolve only structural fields of a checked native static cell into its observer frame.
+    fn for_fields(
+        builder: &Builder,
+        value: &SourcePlace,
+        fields: &[PlaceElem],
+        span: &SourceSpan,
+    ) -> Result<Option<Self>, String> {
+        let Some(global) = value.global() else {
+            return Ok(None);
+        };
+        let slot = static_slot(&builder.program.statics, global)?;
+        if !has_native_static_cell(&builder.program.statics[slot]) {
+            return Ok(None);
+        }
         let root = static_carrier(builder, global)?;
         let receiver = shared_receiver_type(root.clone())?;
-        let fields = field_path(
-            builder.tables(),
-            root.clone(),
-            &value.projection,
-            value.projection.len(),
-        )?;
+        let fields = field_path(builder.tables(), root.clone(), fields, fields.len())?;
         let selected = fields.last().map_or_else(|| root.clone(), |field| field.ty.clone());
         let projection = if fields.is_empty() {
             Projection::Deref(root)

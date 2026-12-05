@@ -3,6 +3,7 @@
 use std::borrow::Borrow;
 use std::fmt::Display;
 
+use incan_std_primitives::collections::list_get;
 use incan_std_primitives::errors::raise_key_error;
 use incan_std_primitives::frozen::{FrozenDict, FrozenList, FrozenSet};
 
@@ -21,6 +22,11 @@ pub fn frozen_list_length<T: 'static>(value: FrozenList<T>) -> i64 {
 /// Measure borrowed static list storage.
 pub fn frozen_list_length_ref<T: 'static>(value: &FrozenList<T>) -> i64 {
     int_length(value.len())
+}
+
+/// Lend the selected element of a frozen list, keeping the ordinary signed-index and bounds behavior.
+pub fn borrow_frozen_list<T: 'static>(value: &FrozenList<T>, index: i64) -> &'static T {
+    list_get(value.as_slice(), index)
 }
 
 /// Measure borrowed static set storage.
@@ -85,16 +91,23 @@ pub fn frozen_dict_text_keys<K: Display + 'static, V: 'static>(value: FrozenDict
 
 /// Find a value by borrowed text identity, cloning only the selected result, or raise KeyError.
 pub fn frozen_dict_text_get<K: Borrow<str> + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: &String) -> V {
-    match value.get::<str>(key.as_str()) {
-        Some(item) => item.clone(),
-        None => raise_key_error(&format!("'{key}' not found in dict")),
-    }
+    borrow_frozen_dict(&value, key.as_str()).clone()
 }
 
 /// Copy the first value whose scalar key equals `key`, or raise KeyError.
 pub fn frozen_dict_get<K: PartialEq + Display + 'static, V: Clone + 'static>(value: FrozenDict<K, V>, key: K) -> V {
-    match value.as_slice().iter().find(|(stored, _)| *stored == key) {
-        Some((_, item)) => item.clone(),
+    borrow_frozen_dict(&value, &key).clone()
+}
+
+/// Lend the first stored value matching a borrowed key, with the same missing-key error as an owned read.
+pub fn borrow_frozen_dict<K, Q, V>(value: &FrozenDict<K, V>, key: &Q) -> &'static V
+where
+    K: Borrow<Q> + 'static,
+    Q: PartialEq + Display + ?Sized,
+    V: 'static,
+{
+    match value.get(key) {
+        Some(item) => item,
         None => raise_key_error(&format!("'{key}' not found in dict")),
     }
 }

@@ -54,6 +54,7 @@ mod defaults;
 mod derived_defaults;
 mod derived_methods;
 mod display_methods;
+mod display_projections;
 mod element_borrows;
 mod element_places;
 mod enum_display;

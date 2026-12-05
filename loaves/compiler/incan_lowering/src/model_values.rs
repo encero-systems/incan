@@ -182,27 +182,20 @@ pub fn compare_models(
 
 /// Prefer a source carrier's checked string method across Loaf boundaries; native carriers use their Rust
 /// implementation.
-pub fn display_model_operand(
-    builder: &mut Builder,
-    value: &SourceOperand,
-    span: &SourceSpan,
-) -> Result<Option<Place>, String> {
-    let Some(place) = nominal_place(builder, value, span)? else {
-        return Ok(None);
-    };
+pub fn display_model_place(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &place);
     let PlanType::Model(owner, _) = &ty else {
         return Err("unsupported Body IR model display carrier".into());
     };
     let declaration = &builder.nominals()[table_position(*owner)];
     if declaration.display_method.is_some() {
-        return Ok(Some(display_checked_model(builder, *owner, place, span)?));
+        return display_checked_model(builder, *owner, place, span);
     }
     if library_item(declaration).is_empty() && !has_derive(&declaration.derives, DeriveId::Display) {
         return Err("unsupported Body IR model display without derived Display".into());
     }
     let argument = borrow_model(builder, place, &ty, span)?;
-    Ok(Some(native_format_text(builder, argument, false, span)?))
+    native_format_text(builder, argument, false, span)
 }
 
 /// Call the exact validated source body or SDK item; a crate call keeps its metadata-checked shared signature.
