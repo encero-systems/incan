@@ -5,17 +5,32 @@ inputs: one canonical spelling of a request's unit options names one engine unit
 
 from rust::std::process import Command
 from rust::std::str import from_utf8
+from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
+from std.hash import sha256
 from std.json import JsonValue
+from std.vocab import VocabRegistration, registration_metadata
 from pub::internal_models import NamespaceAtom, NamespaceField, decode_callable_inventory, decode_executable_owner_frame
+from checked_vocabulary import project_vocabulary
+from driver_command import driver_command
+from features import FeatureRequest
+from graph_dependencies import prepare_metadata_inputs
 from unit_options import parse_options
 from engine_unit_options import decode_unit_options, unit_options_text
 from engine_client import project_view_name
-from files import json_text, read_bytes, write
+from engine_protocol_fixtures import json_text_is
+from files import json_text, make_directory, parse_json, read, read_bytes, read_json, write
+from json_fields import required_items, required_text
+from toolchain import Toolchain, toolchain_directory
+from unit import describe
+from unit_compiler import crate_name, write_unit
+from unit_freshness import fingerprint
+from unit_rust import toolchain_for
 from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
 from scratch import scratch_directory
 from pub::incan_platform.error_text import io_result
+from error_text import json_result
 
 
 pub def test_unit_options_name_one_unit_whichever_spelling() -> Result[None, str]:
@@ -54,7 +69,10 @@ pub def test_an_unchanged_whole_unit_rerun_does_no_work() -> Result[None, str]:
         "[project]\nname = \"entries\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
     )?
     # A program entry is one of the program's modules, so the first entry imports it.
-    write(source.joinpath("main.incn"), "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n")?
+    write(
+        source.joinpath("main.incn"),
+        "from second import main as second_main\n\n\ndef main() -> None:\n    println(\"first\")\n",
+    )?
     write(source.joinpath("second.incn"), "pub def main() -> None:\n    println(\"second\")\n")?
     binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
     store = scratch.path().joinpath("store")
@@ -90,7 +108,9 @@ def whole_unit_build(binary: str, project: Path, store: Path) -> Result[JsonValu
 pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, str]:
     """
     A library built whole by the records engine with `--codegraph` has its checked graph exported beside its native
-    publication.
+    publication. Metadata documents the checked vocabulary with no native work, cold or after publication.
+    A dependent library checks the imported grammar from a cold local provider. A declared Rust-only alias
+    that the source never imports leaves the checked API unchanged.
     """
     scratch = scratch_directory()?
     project = scratch.path().joinpath("graphlib")
@@ -115,7 +135,477 @@ pub def test_a_library_build_asked_for_its_graph_publishes_it() -> Result[None, 
     graph = project.joinpath("target/incan/loaves/graphlib/debug/graphlib.incngraph")
     assert graph.is_file(), f"no graph at {graph.0}; stderr={errors}"
     stop_example_engine(binary, store)?
-    return verify_typed_callable_owner(project)
+    verify_typed_callable_owner(project)?
+    mut failures: list[str] = []
+    if let Err(error) = verify_vocabulary_metadata(binary, scratch.path()):
+        failures.append(error)
+    if let Err(error) = verify_unused_rust_metadata(binary, scratch.path().joinpath("unused-rust")):
+        failures.append(error)
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def verify_unused_rust_metadata(binary: str, project: Path) -> Result[None, str]:
+    """Compare the ordinary checked API with and without the fixture's unused local Rust alias."""
+    # Full-suite workers link the source checkout's loaves, which locate the committed contract fixture.
+    checkout = io_result(Path("../../loaves").resolve())?.parent()
+    fixture = checkout.joinpath("workspaces/contracts/fixtures/project/dependencies/scoped_path_rust_loaf")
+    manifest = read(fixture.joinpath("loaf.toml"))?
+    sections = manifest.split("\n[dependencies]\n")
+    assert len(sections) == 2, "the scoped fixture must declare its local dependency"
+    provider = project.joinpath("leafy")
+    make_directory(provider.joinpath("src"))?
+    for path in ["loaf.toml", "src/lib.rs"]:
+        write(provider.joinpath(path), read(fixture.joinpath("leafy").joinpath(path))?)?
+
+    source = project.joinpath("src/main.incn")
+    make_directory(source.parent())?
+    write(source, "pub def marker() -> int:\n    return 7\n")?
+    mut reports: list[str] = []
+    mut failures: list[str] = []
+    for label, declaration in [("without-leafy", sections[0]), ("with-leafy", manifest)]:
+        write(project.joinpath("loaf.toml"), declaration)?
+        selected = describe(source, "debug", FeatureRequest())?
+        assert ("leafy" in selected.rust_crates) == (label == "with-leafy"), label
+        match unused_rust_report(binary, project, source, label):
+            Ok(report) => reports.append(report)
+            Err(error) => failures.append(f"{label}: {error}")
+    if len(reports) == 2 and reports[0] != reports[1]:
+        failures.append("the unused Rust alias changed the checked API")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def unused_rust_report(binary: str, project: Path, source: Path, label: str) -> Result[str, str]:
+    """Return one cold checked API, or its failure, before the selected Rust seed runs."""
+    trace = project.joinpath(label).joinpath("trace")
+    store = project.joinpath(label).joinpath("bakery")
+    make_directory(trace)?
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"ordinary checked metadata refused: {errors}")
+    native = metadata_native_starts(trace, source, require_source_check=true)?
+    if len(native) != 0:
+        return Err(f"metadata prepared native code: {native}")
+    # The Rust producer creates this view before its first rustc invocation.
+    if project.joinpath("target/incan/rust").exists():
+        return Err("metadata created a Rust build view")
+    output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    if "pub def marker() -> int" not in output:
+        return Err("metadata omitted the checked function")
+    return Ok(output)
+
+
+def verify_vocabulary_metadata(binary: str, root: Path) -> Result[None, str]:
+    """Check each cold provider and a warm provider restored from its Bakery."""
+    fixture = Path("tests/fixtures/cold-metadata-vocabulary")
+    mut failures: list[str] = []
+    for variant in ["source-expression", "string-expression", "user-clause"]:
+        match vocabulary_metadata(binary, fixture, root.joinpath(variant), variant):
+            Ok(_) => pass
+            Err(error) => failures.append(f"{variant}: {error}")
+    match vocabulary_metadata(binary, fixture, root.joinpath("restored"), "source-expression", warm=true):
+        Ok(_) => pass
+        Err(error) => failures.append(f"warm source-expression: {error}")
+    match verify_dependency_vocabulary(binary, fixture, root.joinpath("dependency")):
+        Ok(_) => pass
+        Err(error) => failures.append(f"cold dependency: {error}")
+    match verify_installed_interop_vocabulary(binary, root.joinpath("installed-interop")):
+        Ok(_) => pass
+        Err(error) => failures.append(f"installed std.interop: {error}")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def vocabulary_metadata(
+    binary: str,
+    fixture: Path,
+    sandbox: Path,
+    variant: str,
+    warm: bool = false,
+) -> Result[None, str]:
+    """Run the provider's ordinary metadata command with isolated sources, trace, and Bakery."""
+    project = sandbox.joinpath("project")
+    source = project.joinpath("src")
+    store = sandbox.joinpath("bakery")
+    make_directory(source)?
+    manifest = read(fixture.joinpath("loaf.toml"))?
+    registration = match variant:
+        "string-expression" => "vocabulary/registration.incn"
+        _ => "src/vocab.incn"
+
+    write(project.joinpath("loaf.toml"), manifest.replace("src/vocab.incn", registration))?
+    write(source.joinpath("lib.incn"), read(fixture.joinpath("lib.incn"))?)?
+    entry = project.joinpath(registration)
+    make_directory(entry.parent())?
+    write(entry, read(fixture.joinpath(variant + ".incn"))?)?
+    if warm:
+        seed_vocabulary(binary, project, "queries", store, sandbox.joinpath("seed-target"))?
+    output = vocabulary_markdown(binary, project, store, sandbox.joinpath("trace"), warm)?
+    for expected in [
+        "pub def marker() -> int",
+        "Supply the expression inside the query.",
+        "pub def library_vocab() -> VocabRegistration",
+        f"Register the query grammar for the {variant} fixture.",
+    ]:
+        if expected not in output:
+            return Err(f"checked metadata omitted {expected}")
+    if len(output.split("Register the query grammar for the ")) != 2:
+        return Err("checked metadata included another provider's registration")
+    grammar = "## Vocabulary\n\n"
+    if variant == "user-clause":
+        if grammar in output:
+            return Err("checked metadata projected the user model's same-spelled methods")
+    elif grammar not in output or "  - `FROM` (expression, required)\n" not in output:
+        return Err("checked metadata omitted the selected required FROM clause")
+    if variant == "string-expression" and "- `markup`\n" not in output:
+        return Err("checked metadata omitted the embedded markup declaration")
+    if variant == "string-expression" and not warm:
+        operators = "- `+` (scoped glyph `query.join`)\n- `->` (scoped glyph `query.map`)\n"
+        scoped_grammar = operators + "- `.name` (scoped path `query.field`, 1 or more segments)\n"
+        fragment_grammar = "- embedded fragment `query.markup` (mode `Markup`)\n"
+        if fragment_grammar + scoped_grammar not in output:
+            return Err("checked metadata omitted or reordered the embedded fragment and scoped syntax")
+        seed_vocabulary(binary, project, "queries", store, sandbox.joinpath("seed-target"))?
+        restored = vocabulary_markdown(binary, project, store, sandbox.joinpath("warm-trace"), true)?
+        if restored != output:
+            return Err("warm string-expression metadata changed the checked API or grammar")
+    if variant == "source-expression":
+        if "- `query`\n  - `FROM` (expression, required)\n  - `guard`\n" not in output:
+            return Err("checked metadata omitted the nested guard declaration")
+        if "- `note`\n  - `WITH FIELDS` (fieldset, optional)\n" not in output:
+            return Err("checked metadata omitted the compound field clause")
+    return Ok(None)
+
+
+def verify_installed_interop_vocabulary(binary: str, sandbox: Path) -> Result[None, str]:
+    """Check the shipped std.interop registration cold and after an ordinary published build."""
+    installed = toolchain_directory()?.joinpath("stdlib/interop")
+    project = sandbox.joinpath("project")
+    # The metadata and seed commands write under the scratch project. Copy the packed source byte for byte.
+    for relative in ["loaf.toml", "src/lib.incn", "src/interop.incn", "vocabulary/registration.incn"]:
+        target = project.joinpath(relative)
+        source = io_result(installed.joinpath(relative).read_bytes())?
+        make_directory(target.parent())?
+        io_result(target.write_bytes(source))?
+
+    store = sandbox.joinpath("bakery")
+    bindings = "- `binding`\n  - `symbol`\n    - `outcome`\n  - `resource`\n  - `enum`\n  - `struct`\n\n"
+    grammar = "## Vocabulary\n\n" + bindings
+    cold = vocabulary_markdown(binary, project, store, sandbox.joinpath("cold"), false)?
+    seed_vocabulary(binary, project, "incan_stdlib_interop", store, sandbox.joinpath("seed-target"))?
+    warm = vocabulary_markdown(binary, project, store, sandbox.joinpath("warm"), true)?
+
+    for state, output in [("cold", cold), ("warm", warm)]:
+        assert "pub class BindingDeclaration" in output, f"{state}: std.interop metadata omitted its API\n{output}"
+        assert output.endswith(grammar), f"{state}: std.interop metadata omitted or reordered its grammar\n{output}"
+    assert warm == cold, f"warm std.interop metadata changed the checked API or grammar\n{warm}"
+    return Ok(None)
+
+
+def vocabulary_markdown(binary: str, project: Path, store: Path, trace: Path, warm: bool) -> Result[str, str]:
+    """Read ordinary metadata and require zero native starts and worker outputs."""
+    make_directory(trace)?
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["tools", "metadata", "api", "src/lib.incn", "--format", "markdown"])
+        .env("INCAN_BAKERY", store.0)
+        .env("INCAN_ENGINE_TRACE", trace.0)
+        .output()
+        .map_err((error) => str(error))?
+    native = metadata_native_starts(trace, project.joinpath("src/lib.incn"), require_source_check=not warm)?
+    if len(native) > 0:
+        return Err(f"metadata prepared native code before returning its checked API: {native}")
+    worker = project.joinpath("target/incan/vocabulary")
+    for artifact in ["register", "desugar", "registration.json"]:
+        if worker.joinpath(artifact).is_file():
+            return Err(f"metadata created a local vocabulary artifact: {artifact}")
+    if not outcome.status.success():
+        return Err(f"metadata stderr={from_utf8(outcome.stderr).map_err((error) => str(error))?}")
+    return from_utf8(outcome.stdout).map_err((error) => str(error))
+
+
+def verify_dependency_vocabulary(binary: str, fixture: Path, sandbox: Path) -> Result[None, str]:
+    """
+    Check the grammar a cold local dependency contributes to an ordinary metadata command.
+
+    1. Place the aliased registration outside the provider's source root.
+    2. Check the dependent's valid query, then edit only the clause name and require a syntax diagnostic.
+    3. Require both metadata requests to reach source checking without preparing a native provider or worker.
+    """
+    # 1. The consumer reaches this provider only through its declared Loaf dependency.
+    project = sandbox.joinpath("consumer")
+    provider = project.joinpath("deps/queries")
+    make_directory(project.joinpath("src"))?
+    make_directory(provider.joinpath("src"))?
+    make_directory(provider.joinpath("vocabulary"))?
+    write(project.joinpath("loaf.toml"), read(fixture.joinpath("dependent.toml"))?)?
+    manifest = read(fixture.joinpath("loaf.toml"))?
+    write(provider.joinpath("loaf.toml"), manifest.replace("src/vocab.incn", "vocabulary/registration.incn"))?
+    write(provider.joinpath("src/lib.incn"), read(fixture.joinpath("lib.incn"))?)?
+    write(provider.joinpath("vocabulary/registration.incn"), read(fixture.joinpath("string-expression.incn"))?)?
+    source = project.joinpath("src/lib.incn")
+    store = sandbox.joinpath("bakery")
+    accepted = read(fixture.joinpath("dependent.incn"))?
+    refused = accepted.replace("FROM marker()", "UNDECLARED marker()")
+    assert refused != accepted, "the dependency grammar control must change the FROM clause"
+
+    # 2. The cold request needs the inline FROM grammar to parse. The edit retains the same provider and import.
+    for label, text in [("accepted", accepted), ("refused", refused)]:
+        trace = sandbox.joinpath(label)
+        make_directory(trace)?
+        write(source, text)?
+        readback = read(source)?
+        assert readback == text, f"{label}: source on disk differs before metadata invocation\n{readback}"
+        outcome = Command
+            .new(binary)
+            .current_dir(project.0)
+            .args(["tools", "metadata", "api", "src/lib.incn", "--format", "markdown"])
+            .env("INCAN_BAKERY", store.0)
+            .env("INCAN_ENGINE_TRACE", trace.0)
+            .output()
+            .map_err((error) => str(error))?
+        output = from_utf8(outcome.stdout).map_err((error) => str(error))?
+        errors = from_utf8(outcome.stderr).map_err((error) => str(error))?
+
+        # 3. The command must check the consumer's source without compiling or restoring its local provider.
+        native = metadata_native_starts(trace, source, require_source_check=true)?
+        assert len(native) == 0, f"{label}: dependency metadata prepared native code: {native}"
+        worker = provider.joinpath("target/incan/vocabulary")
+        for artifact in ["register", "desugar", "registration.json"]:
+            assert not worker.joinpath(artifact).is_file(), f"{label}: dependency metadata restored {artifact}"
+        if label == "accepted":
+            assert outcome.status.success(), f"cold dependency did not admit its FROM grammar: {errors}"
+            assert "pub def order_query() -> int" in output, "dependency grammar check omitted the consumer API"
+        else:
+            report = f"exit {outcome.status.code()}\nsource before child:\n{readback}\nchild stderr:\n{errors}"
+            assert not outcome.status.success(), f"the dependency grammar accepted an undeclared clause\n{report}"
+            assert "Expected a clause in `query`" in errors and "UNDECLARED marker()" in errors, report
+    return verify_checked_vocabulary_report_binding(provider, sandbox.joinpath("report-binding"))
+
+
+def verify_checked_vocabulary_report_binding(provider: Path, sandbox: Path) -> Result[None, str]:
+    """Bind the projection to the selected report, export claim and unit before changing its manifest."""
+    mut unit = describe(provider.joinpath("src/lib.incn"), "debug", FeatureRequest())?
+    unit.kind = "library"
+    toolchain = toolchain_for(unit)?
+    mut ready = prepare_metadata_inputs(unit, toolchain)?
+    description = write_unit(ready, crate_name(ready), Some(sandbox), typed=toolchain.unit_descriptor_crumb)?
+    first = sandbox.joinpath("first")
+    second = sandbox.joinpath("second")
+    first_claim = fingerprint(["checked-report-first"])?
+    second_claim = fingerprint(["checked-report-second"])?
+    first_payload = checked_vocabulary_report_payload(toolchain, description, first, first_claim)?
+    second_payload = checked_vocabulary_report_payload(toolchain, description, second, second_claim)?
+    ready.profile = "release"
+    other_owner = sandbox.joinpath("other-unit")
+    other_unit = write_unit(ready, crate_name(ready), Some(other_owner), typed=toolchain.unit_descriptor_crumb)?
+    original_unit_bytes = io_result(description.read_bytes())?
+    assert io_result(other_unit.read_bytes())? != original_unit_bytes
+
+    # Change one operand at a time. All three refusals must leave the private manifest intact.
+    manifest = first.joinpath("queries.incnlib")
+    before = io_result(manifest.read_bytes())?
+    wrong_report = "checked vocabulary projection belongs to a different source report"
+    wrong_export = "checked vocabulary report belongs to a different export"
+    for selected, claim, payload, diagnostic in [
+        (description, first_claim, second_payload, wrong_report),
+        (description, second_claim, first_payload, wrong_export),
+        (other_unit, first_claim, first_payload, wrong_export),
+    ]:
+        mut wrong = driver_command(toolchain)?
+        arguments = ["--source-interface", selected.0, toolchain.sysroot, first.0, "--finalize-checked-metadata"]
+        wrong.args(arguments + [claim, payload.0])
+        refused = wrong.output().map_err((error) => str(error))?
+        errors = from_utf8(refused.stderr).map_err((error) => str(error))?
+        assert not refused.status.success(), f"checked writer accepted mismatched report inputs: {diagnostic}"
+        assert diagnostic in errors, errors
+        assert io_result(manifest.read_bytes())? == before
+
+    mut matched = driver_command(toolchain)?
+    arguments = ["--source-interface", description.0, toolchain.sysroot, first.0, "--finalize-checked-metadata"]
+    matched.args(arguments + [first_claim, first_payload.0])
+    attached = matched.output().map_err((error) => str(error))?
+    attached_errors = from_utf8(attached.stderr).map_err((error) => str(error))?
+    assert attached.status.success(), attached_errors
+    finalized = read_json(manifest)?
+    vocabulary = json_result(finalized.require("vocab"))?
+    checked = json_result(vocabulary.require("checked_source"))?
+    assert required_text(checked, "export_digest")? == first_claim
+    assert required_text(vocabulary, "package_name")? == "queries"
+    assert required_text(vocabulary, "crate_path")? == "vocabulary/registration.incn"
+    assert vocabulary.get("unit_identity") is None
+    worker = json_result(vocabulary.require("desugarer_artifact"))?
+    assert worker.is_null()
+    surfaces = required_items(vocabulary, "dsl_surfaces")?
+    assert len(surfaces) == 1, "the provider declares one checked surface"
+    fragments = required_items(surfaces[0], "embedded_fragments")?
+    assert len(fragments) == 1, "the checked surface omitted its embedded fragment"
+    fragment = fragments[0]
+    assert required_text(fragment, "key")? == "query.markup"
+    assert required_text(fragment, "submode")? == "Markup"
+    assert required_text(fragment, "artifact_key")? == "markup_tree"
+    positions = required_items(fragment, "eligible_in")?
+    assert len(positions) == 1, "the embedded fragment must bind to one declaration body"
+    assert required_text(positions[0], "declaration")? == "markup"
+    assert required_text(positions[0], "position")? == "DeclarationBody"
+    return verify_checked_scoped_syntax(surfaces[0])
+
+
+def verify_checked_scoped_syntax(surface: JsonValue) -> Result[None, str]:
+    """Keep both glyphs and the leading-dot path in authored order with their syntax and positions."""
+    descriptors = required_items(surface, "scoped_surfaces")?
+    assert len(descriptors) == 3, "the checked surface omitted its ordered scoped descriptors"
+    expected = [("query.join", "+", "Pairwise"), ("query.map", "->", "None")]
+    for index, descriptor in enumerate(expected):
+        key, spelling, chain_mode = descriptor
+        operator = descriptors[index]
+        assert required_text(operator, "key")? == key
+        assert required_text(operator, "family")? == "OperatorLike"
+        syntax = json_result(operator.require("syntax"))?
+        glyph = json_result(syntax.require("Glyph"))?
+        assert required_text(glyph, "spelling")? == spelling
+        hint = json_result(operator.require("format_hint"))?
+        assert required_text(hint, "chain_mode")? == chain_mode
+        verify_markup_scope(operator)?
+    path = descriptors[2]
+    assert required_text(path, "key")? == "query.field"
+    assert required_text(path, "family")? == "ExpressionForm"
+    syntax = json_result(path.require("syntax"))?
+    bounds = json_result(syntax.require("LeadingDotPath"))?
+    minimum = json_result(bounds.require("min_segments"))?
+    assert json_result(minimum.expect_int())? == 1
+    assert json_result(bounds.require("max_segments"))?.is_null()
+    return verify_markup_scope(path)
+
+
+def verify_markup_scope(descriptor: JsonValue) -> Result[None, str]:
+    """Require one eligible declaration body at the original source position."""
+    positions = required_items(descriptor, "eligible_in")?
+    assert len(positions) == 1
+    assert required_text(positions[0], "declaration")? == "markup"
+    assert required_text(positions[0], "position")? == "DeclarationBody"
+    return Ok(None)
+
+
+def checked_vocabulary_report_payload(
+    toolchain: Toolchain,
+    description: Path,
+    directory: Path,
+    claim: str,
+) -> Result[Path, str]:
+    """Check one isolated provider report and serialize a projection of its exact registration bytes."""
+    mut command = driver_command(toolchain)?
+    command.args(
+        [
+            "--source-interface",
+            description.0,
+            toolchain.sysroot,
+            directory.0,
+            "--checked-metadata",
+            "--export-digest",
+            claim,
+        ],
+    )
+    checked = command.output().map_err((error) => str(error))?
+    errors = from_utf8(checked.stderr).map_err((error) => str(error))?
+    assert checked.status.success(), errors
+    report = io_result(directory.joinpath("checked-vocabulary.json").read_bytes())?
+    text = match report.decode("utf-8", "strict"):
+        Ok(decoded) => decoded
+        Err(error) => return Err(f"{directory.0}: {error}")
+
+    document = match parse_json(text):
+        Ok(parsed) => parsed
+        Err(error) => return Err(f"{directory.0}: {error}")
+
+    registration = json_result(document.require("registration"))?
+    surfaces = project_vocabulary(registration)?
+    assert len(surfaces) > 0, "private checked report has no parser surfaces"
+    metadata = registration_metadata(VocabRegistration.new().with_surfaces(surfaces))
+    report_digest = JsonValue.string(hexlify(sha256.digest(report)))
+    payload = JsonValue.object({"report_sha256": report_digest, "metadata": metadata})
+    path = directory.joinpath("checked-vocabulary-projection.json")
+    write(path, json_text(payload)?)?
+    return Ok(path)
+
+
+def seed_vocabulary(binary: str, project: Path, package: str, store: Path, parked: Path) -> Result[None, str]:
+    """Publish a real vocabulary and move its local outputs aside while leaving the Bakery warm."""
+    outcome = Command
+        .new(binary)
+        .current_dir(project.0)
+        .args(["build", "src/lib.incn", "--codegraph"])
+        .env("INCAN_ENGINE", "records")
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(f"vocabulary seed stderr={from_utf8(outcome.stderr).map_err((error) => str(error))?}")
+    stop_example_engine(binary, store)?
+    target = project.joinpath("target")
+    graph = target.joinpath(f"incan/loaves/{package}/debug/{package}.incngraph")
+    registration = target.joinpath("incan/vocabulary/registration.json")
+    if not graph.is_file() or not registration.is_file():
+        return Err("vocabulary seed did not publish its graph and registration")
+    _ = io_result(target.rename(parked))?
+    return Ok(None)
+
+
+def metadata_native_starts(trace: Path, source: Path, require_source_check: bool) -> Result[list[str], str]:
+    """Name native work for one ordinary metadata command, including one that restores its checked result."""
+    physical = io_result(source.resolve())?
+    mut tools = false
+    mut checked = false
+    mut native: list[str] = []
+    for record in engine_trace_records(trace)?:
+        if json_text_is(record, "operation", "cli_start") and json_text_is(record, "key", "tools"):
+            tools = true
+        if json_text_is(record, "operation", "vocab_runtime"):
+            native.append("vocab_runtime")
+        if rust_facts_extraction(record)?:
+            native.append("rust_facts extraction")
+        if not json_text_is(record, "operation", "invocation") or not json_text_is(record, "kind", "begin"):
+            continue
+        function = required_text(record, "function")?
+        if function.endswith("::checked_modules"):
+            if let Some(fields) = record.get("fields"):
+                checked = checked or json_text_is(fields, "input", physical.0)
+        if (function.endswith("::compile_unit") or "::native_compile" in function or function.endswith("::run_linker")):
+            native.append(function)
+    if not tools or (require_source_check and not checked):
+        return Err(f"metadata trace did not reach the ordinary command and its required source check: {native}")
+    return Ok(native)
+
+
+def rust_facts_extraction(record: JsonValue) -> Result[bool, str]:
+    """Recognize the driver's completion line, which also covers extraction without a facts cache."""
+    if json_text_is(record, "operation", "rust_facts") and json_text_is(record, "kind", "line"):
+        return Ok(required_text(record, "key")?.startswith("rust facts: "))
+    return Ok(false)
+
+
+def engine_trace_records(trace: Path) -> Result[list[JsonValue], str]:
+    """Read the JSON Lines written by the command and its compiler processes into this fixture's trace."""
+    mut records: list[JsonValue] = []
+    for file in io_result(trace.glob("engine-*.jsonl"))?:
+        for line in read(file)?.split("\n"):
+            if line != "":
+                records.append(parse_json(line)?)
+    return Ok(records)
 
 
 def verify_typed_callable_owner(project: Path) -> Result[None, str]:

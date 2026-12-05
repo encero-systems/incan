@@ -1,0 +1,252 @@
+"""Project vocabulary grammar from the source interface's authenticated standard call facts."""
+
+from std.json import JsonValue
+from std.vocab import (
+    ClauseSurface,
+    DeclarationSurface,
+    DslSurface,
+    EmbeddedFragmentDescriptor,
+    EmbeddedFragmentSubmode,
+    ExpressionItemModifierSurface,
+    ScopedSurfaceDescriptor,
+    ScopedSurfaceReceiver,
+    VocabRegistration,
+)
+from json_fields import required_items, required_text
+from error_text import json_result
+
+
+enum Part:
+    """Only the inert values these standard descriptor builders exchange."""
+
+    Text(str)
+    ItemModifier(ExpressionItemModifierSurface)
+    Clause(ClauseSurface)
+    Declaration(DeclarationSurface)
+    Surface(DslSurface)
+    Registration(VocabRegistration)
+    # A list a builder takes whole, in its source order: a surface's declarations or its scoped surfaces.
+    Items(list[Part])
+    Submode(EmbeddedFragmentSubmode)
+    Fragment(EmbeddedFragmentDescriptor)
+    Scoped(ScopedSurfaceDescriptor)
+    Receiver(ScopedSurfaceReceiver)
+
+
+pub def project_vocabulary(checked: JsonValue) -> Result[list[DslSurface], str]:
+    """
+    Recover the grammar from eligible standard calls in an invocation's authenticated checker output.
+
+    1. Retain the builder values of immutable local bindings in checked source order.
+    2. Read the selected registration's surfaces in that same order.
+
+    An ineligible expression contributes no grammar. A malformed checked result is an error.
+    """
+    # 1. A binding can only refer to a value already checked and projected.
+    bindings = required_items(checked, "bindings")?
+    mut local: list[Part] = []
+    for binding in bindings:
+        match project_value(binding, local)?:
+            Some(value) => local.append(value)
+            None => return Ok([])
+    # 2. Only a complete registration can supply grammar.
+    result = json_result(checked.require("result"))?
+    match project_value(result, local)?:
+        Some(Part.Registration(registration)) => return Ok(registration.dsl_surfaces)
+        _ => return Ok([])
+
+
+def project_value(node: JsonValue, local: list[Part]) -> Result[Option[Part], str]:
+    """Read one literal, retained local, or selected standard call from the checked result."""
+    match required_text(node, "kind")?:
+        "text" => return Ok(Some(Part.Text(required_text(node, "value")?)))
+        "binding" =>
+            index_field = json_result(node.require("index"))?
+            index = json_result(index_field.expect_int())?
+            if index < 0 or index >= len(local):
+                return Err("checked vocabulary names an unavailable binding")
+            return Ok(Some(local[index]))
+        "list" =>
+            mut items: list[Part] = []
+            for item in required_items(node, "items")?:
+                match project_value(item, local)?:
+                    Some(part) => items.append(part)
+                    None => return Ok(None)
+            return Ok(Some(Part.Items(items)))
+        "member" => return Ok(submode(required_text(node, "owner")?, required_text(node, "member")?))
+        "call" => return project_call(node, local)
+        _ => return Err("unknown checked vocabulary value")
+
+
+def project_call(node: JsonValue, local: list[Part]) -> Result[Option[Part], str]:
+    """Project operands before applying the fixed standard builder policy."""
+    mut receiver: Option[Part] = None
+    receiver_node = json_result(node.require("receiver"))?
+    if not receiver_node.is_null():
+        receiver = project_value(receiver_node, local)?
+        if receiver is None:
+            return Ok(None)
+    mut operands: list[Part] = []
+    for argument in required_items(node, "arguments")?:
+        match project_value(argument, local)?:
+            Some(part) => operands.append(part)
+            None => return Ok(None)
+    owner = required_text(node, "owner")?
+    member = required_text(node, "member")?
+    if len(operands) > 1:
+        return Ok(apply_builder_with(owner, member, receiver, operands))
+    mut argument: Option[Part] = None
+    if len(operands) == 1:
+        argument = Some(operands[0])
+    return Ok(apply_builder(owner, member, receiver, argument))
+
+
+def apply_builder(owner: str, member: str, receiver: Option[Part], arg: Option[Part]) -> Option[Part]:
+    """Use std.vocab's original builder methods for the eligible checked declaration IDs."""
+    match (owner, member, receiver, arg):
+        ("ClauseSurface", constructor, None, Some(Part.Text(spelling))) =>
+            return clause_from_spelling(constructor, spelling)
+        ("ClauseSurface", "required", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.required()))
+        ("ClauseSurface", "optional", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.optional()))
+        ("ClauseSurface", "repeating", Some(Part.Clause(clause)), None) => return Some(Part.Clause(clause.repeating()))
+        ("ClauseSurface", "before", Some(Part.Clause(clause)), Some(Part.Text(keyword))) =>
+            return Some(Part.Clause(clause.before(keyword)))
+        ("ClauseSurface", "after", Some(Part.Clause(clause)), Some(Part.Text(keyword))) =>
+            return Some(Part.Clause(clause.after(keyword)))
+        ("ClauseSurface", "with_expression_item_modifier", Some(Part.Clause(clause)), Some(Part.ItemModifier(item))) =>
+            return Some(Part.Clause(clause.with_expression_item_modifier(item)))
+        ("ExpressionItemModifierSurface", "alias", None, Some(Part.Text(keyword))) =>
+            return Some(Part.ItemModifier(ExpressionItemModifierSurface.alias(keyword)))
+        ("ExpressionItemModifierSurface", "expr", None, Some(Part.Text(keyword))) =>
+            return Some(Part.ItemModifier(ExpressionItemModifierSurface.expr(keyword)))
+        ("DeclarationSurface", "named", None, Some(Part.Text(spelling))) =>
+            if spelling.strip() == "":
+                return None
+            return Some(Part.Declaration(DeclarationSurface.named(spelling)))
+        ("DeclarationSurface", "new", None, Some(Part.Text(keyword))) =>
+            return Some(Part.Declaration(DeclarationSurface.new(keyword)))
+        ("DeclarationSurface", "with_header_args", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_header_args()))
+        ("DeclarationSurface", "with_signature_head", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_signature_head()))
+        ("DeclarationSurface", "with_clause_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_clause_body()))
+        ("DeclarationSurface", "with_statement_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_statement_body()))
+        ("DeclarationSurface", "with_mixed_body", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.with_mixed_body()))
+        ("DeclarationSurface", "desugars_to_expression", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_expression()))
+        ("DeclarationSurface", "desugars_to_statements", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_statements()))
+        ("DeclarationSurface", "desugars_to_declarations", Some(Part.Declaration(declaration)), None) =>
+            return Some(Part.Declaration(declaration.desugars_to_declarations()))
+        ("DeclarationSurface", "in_block", Some(Part.Declaration(declaration)), Some(Part.Text(parent))) =>
+            return Some(Part.Declaration(declaration.in_block(parent)))
+        ("DeclarationSurface", "with_clause", Some(Part.Declaration(declaration)), Some(Part.Clause(clause))) =>
+            return Some(Part.Declaration(declaration.with_clause(clause)))
+        ("DeclarationSurface", "with_declaration", Some(Part.Declaration(parent)), Some(Part.Declaration(child))) =>
+            return Some(Part.Declaration(parent.with_declaration(child)))
+        ("DslSurface", "on_import", None, Some(Part.Text(namespace))) =>
+            if namespace.strip() == "":
+                return None
+            return Some(Part.Surface(DslSurface.on_import(namespace)))
+        ("DslSurface", "always_on", None, None) => return Some(Part.Surface(DslSurface.always_on()))
+        ("DslSurface", "with_declaration", Some(Part.Surface(surface)), Some(Part.Declaration(declaration))) =>
+            return Some(Part.Surface(surface.with_declaration(declaration)))
+        ("DslSurface", "with_declarations", Some(Part.Surface(surface)), Some(Part.Items(items))) =>
+            match declarations_of(items):
+                Some(declarations) => return Some(Part.Surface(surface.with_declarations(declarations)))
+                None => return None
+        ("DslSurface", "with_embedded_fragment", Some(Part.Surface(surface)), Some(Part.Fragment(fragment))) =>
+            return Some(Part.Surface(surface.with_embedded_fragment(fragment)))
+        ("DslSurface", "with_scoped_surface", Some(Part.Surface(surface)), Some(Part.Scoped(scoped))) =>
+            return Some(Part.Surface(surface.with_scoped_surface(scoped)))
+        ("DslSurface", "with_scoped_surfaces", Some(Part.Surface(surface)), Some(Part.Items(items))) =>
+            match scoped_of(items):
+                Some(scoped) => return Some(Part.Surface(surface.with_scoped_surfaces(scoped)))
+                None => return None
+        ("EmbeddedFragmentDescriptor", "in_declaration_body", Some(Part.Fragment(fragment)), Some(Part.Text(name))) =>
+            return Some(Part.Fragment(fragment.in_declaration_body(name)))
+        ("ScopedSurfaceDescriptor", "leading_dot_path", None, Some(Part.Text(key))) =>
+            return Some(Part.Scoped(ScopedSurfaceDescriptor.leading_dot_path(key)))
+        ("ScopedSurfaceDescriptor", "in_declaration_body", Some(Part.Scoped(scoped)), Some(Part.Text(name))) =>
+            return Some(Part.Scoped(scoped.in_declaration_body(name)))
+        ("ScopedSurfaceDescriptor", "pairwise_chain", Some(Part.Scoped(scoped)), None) =>
+            return Some(Part.Scoped(scoped.pairwise_chain()))
+        ("ScopedSurfaceDescriptor", "with_receiver", Some(Part.Scoped(scoped)), Some(Part.Receiver(receiver))) =>
+            return Some(Part.Scoped(scoped.with_receiver(receiver)))
+        ("VocabRegistration", "new", None, None) => return Some(Part.Registration(VocabRegistration.new()))
+        ("VocabRegistration", "with_surface", Some(Part.Registration(registration)), Some(Part.Surface(surface))) =>
+            return Some(Part.Registration(registration.with_surface(surface)))
+        ("VocabRegistration", "with_desugarer", Some(Part.Registration(registration)), None) =>
+            return Some(Part.Registration(registration.with_desugarer()))
+        _ => return None
+
+
+def apply_builder_with(owner: str, member: str, receiver: Option[Part], operands: list[Part]) -> Option[Part]:
+    """The standard builders that take more than one operand, each from its exact operand kinds."""
+    if receiver is not None:
+        return None
+    if owner == "EmbeddedFragmentDescriptor" and member == "new" and len(operands) == 3:
+        match (operands[0], operands[1], operands[2]):
+            (Part.Text(key), Part.Submode(mode), Part.Text(artifact)) =>
+                return Some(Part.Fragment(EmbeddedFragmentDescriptor.new(key, mode, artifact)))
+            _ => return None
+    if owner == "ScopedSurfaceDescriptor" and len(operands) == 2:
+        match (member, operands[0], operands[1]):
+            ("operator", Part.Text(key), Part.Text(glyph)) =>
+                return Some(Part.Scoped(ScopedSurfaceDescriptor.operator(key, glyph)))
+            ("binding", Part.Text(key), Part.Text(glyph)) =>
+                return Some(Part.Scoped(ScopedSurfaceDescriptor.binding(key, glyph)))
+            _ => return None
+    return None
+
+
+def submode(owner: str, member: str) -> Option[Part]:
+    """An embedded fragment's submode or a scoped surface's receiver: the standard enum members a registration names."""
+    if owner == "ScopedSurfaceReceiver" and member == "OwningDeclaration":
+        return Some(Part.Receiver(ScopedSurfaceReceiver.OwningDeclaration))
+    if owner != "EmbeddedFragmentSubmode":
+        return None
+    match member:
+        "Markup" => return Some(Part.Submode(EmbeddedFragmentSubmode.Markup))
+        "Style" => return Some(Part.Submode(EmbeddedFragmentSubmode.Style))
+        "RawText" => return Some(Part.Submode(EmbeddedFragmentSubmode.RawText))
+        "RegexTemplate" => return Some(Part.Submode(EmbeddedFragmentSubmode.RegexTemplate))
+        "SelectorDeclarationValue" => return Some(Part.Submode(EmbeddedFragmentSubmode.SelectorDeclarationValue))
+        "TypePosition" => return Some(Part.Submode(EmbeddedFragmentSubmode.TypePosition))
+        _ => return None
+
+
+def declarations_of(items: list[Part]) -> Option[list[DeclarationSurface]]:
+    """The list's declarations in order, or None when an item is anything else."""
+    mut declarations: list[DeclarationSurface] = []
+    for item in items:
+        match item:
+            Part.Declaration(declaration) => declarations.append(declaration)
+            _ => return None
+    return Some(declarations)
+
+
+def scoped_of(items: list[Part]) -> Option[list[ScopedSurfaceDescriptor]]:
+    """The list's scoped surfaces in order, or None when an item is anything else."""
+    mut scoped: list[ScopedSurfaceDescriptor] = []
+    for item in items:
+        match item:
+            Part.Scoped(surface) => scoped.append(surface)
+            _ => return None
+    return Some(scoped)
+
+
+def clause_from_spelling(constructor: str, spelling: str) -> Option[Part]:
+    """Recover the clause's body kind and any compound tokens through its standard constructor."""
+    if spelling.strip() == "":
+        return None
+    match constructor:
+        "expr" => return Some(Part.Clause(ClauseSurface.expr(spelling)))
+        "expr_list" => return Some(Part.Clause(ClauseSurface.expr_list(spelling)))
+        "fields" => return Some(Part.Clause(ClauseSurface.fields(spelling)))
+        "type_ref" => return Some(Part.Clause(ClauseSurface.type_ref(spelling)))
+        "nested_items" => return Some(Part.Clause(ClauseSurface.nested_items(spelling)))
+        _ => return None

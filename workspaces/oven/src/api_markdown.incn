@@ -1,15 +1,23 @@
 """
 The compact Markdown reference `incan tools metadata api --format markdown` prints from checked API metadata: a
 title, the package version, then each module's declarations as signatures. Functions keep their type parameters,
-bounds, and docstrings, and partials name their target and presets.
+bounds, and docstrings, and partials name their target and presets. Checked vocabulary surfaces supply an optional
+grammar section.
 """
 
 from std.json import JsonValue
 from json_fields import array_value
+from std.vocab import DeclarationSurface, DslSurface, ScopedSurfaceDescriptor, ScopedSurfaceSyntax
 
 
-pub def api_markdown(api: JsonValue) -> Result[str, str]:
-    """Render one checked API metadata package (`contract_metadata.api`) as Markdown."""
+pub def api_markdown(api: JsonValue, vocabulary: list[DslSurface]) -> Result[str, str]:
+    """
+    Render one checked API metadata package as Markdown.
+
+    1. Document the package and its declarations from `contract_metadata.api`.
+    2. Append the grammar from any vocabulary surfaces projected from checked metadata.
+    """
+    # 1. Preserve the checked API schema and declaration order.
     mut title = "Checked API"
     mut version = ""
     if let Some(package) = api.get("package"):
@@ -22,7 +30,60 @@ pub def api_markdown(api: JsonValue) -> Result[str, str]:
         output += f"## Module `{"::".join(texts(module.get("module_path"))?)}`\n\n"
         for declaration in items(module.get("declarations"))?:
             output += declaration_markdown(declaration)?
+    # 2. Keep the checked surface and the authored order of each descriptor list.
+    mut grammar = ""
+    for surface in vocabulary:
+        for declaration in surface.declarations:
+            grammar += declaration_grammar(declaration, "")
+        for fragment in surface.embedded_fragments:
+            key = grammar_code(fragment.key)
+            mode = grammar_code(fragment.submode.value())
+            grammar += f"- embedded fragment {key} (mode {mode})\n"
+        for descriptor in surface.scoped_surfaces:
+            grammar += scoped_syntax_grammar(descriptor)
+    if grammar != "":
+        output += "## Vocabulary\n\n" + grammar + "\n"
     return Ok(output)
+
+
+def scoped_syntax_grammar(descriptor: ScopedSurfaceDescriptor) -> str:
+    """Render a registered glyph or leading-dot path with its stable key."""
+    key = grammar_code(descriptor.key)
+    match descriptor.syntax:
+        ScopedSurfaceSyntax.Glyph(spelling) =>
+            glyph = grammar_code(spelling)
+            return f"- {glyph} (scoped glyph {key})\n"
+        ScopedSurfaceSyntax.LeadingDotPath(minimum, maximum) =>
+            count = match maximum:
+                Some(limit) => f"{minimum} to {limit}"
+                None => f"{minimum} or more"
+
+            return f"- `.name` (scoped path {key}, {count} segments)\n"
+
+
+def grammar_code(text: str) -> str:
+    """Quote a grammar spelling or descriptor name as a Markdown code span."""
+    if "`" not in text and not (text.startswith(" ") and text.endswith(" ")):
+        return f"`{text}`"
+    mut delimiter = "`"
+    while delimiter in text:
+        delimiter += "`"
+    # Padding separates a boundary backtick from its delimiter.
+    return f"{delimiter} {text} {delimiter}"
+
+
+def declaration_grammar(declaration: DeclarationSurface, indent: str) -> str:
+    """Render a declaration, then its clauses and nested declarations in source order."""
+    spelling = " ".join([declaration.keyword] + declaration.compound_tokens)
+    mut grammar = f"{indent}- `{spelling}`\n"
+    for clause in declaration.clauses:
+        clause_spelling = " ".join([clause.keyword] + clause.compound_tokens)
+        kind = clause.body_kind.value().lower()
+        cardinality = clause.cardinality.value().lower()
+        grammar += f"{indent}  - `{clause_spelling}` ({kind}, {cardinality})\n"
+    for nested in declaration.declarations:
+        grammar += declaration_grammar(nested, indent + "  ")
+    return grammar
 
 
 def declaration_markdown(declaration: JsonValue) -> Result[str, str]:
