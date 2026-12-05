@@ -29,7 +29,7 @@ from publication import publish
 from observation import trace
 from rust_activation import DependencyDomain
 from rust_units import build_dependencies, compile_rust_library, stored_library
-from rust_metadata_admission import admitted_rust_libraries
+from rust_metadata_admission import RustAdmissions, RustMetadataInputs, admitted_rust_libraries
 from rust_unit_receipts import read_receipt, receipt_document
 from source_security import validate_native_sources
 from rust_build import BuiltUnit, RustBuild, facet_bindings, ordered, rust_output
@@ -177,7 +177,7 @@ pub model MetadataUnit:
     """A metadata request's unit and the local Rust libraries it admitted, whose facts it reads."""
 
     pub unit: UnitDescription
-    pub admitted: list[BuiltUnit] = []
+    pub reads_rust_facts: bool = false
 
 
 pub def prepare_metadata_inputs(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -201,20 +201,22 @@ pub def prepare_metadata_unit(unit: UnitDescription, toolchain: Toolchain) -> Re
         registry=registry,
         features=unit.active_features,
         default_features=false,
+        toolchain_search=toolchain.search,
         toolchain=Some(toolchain),
         manifests=unit.manifests,
     )
     admissions = admitted_rust_libraries(request, facets)?
     built = admissions.built
-    _, interfaces = checked_units(facets, built, request, toolchain, true, true, registry, metadata_only=true)?
+    _, interfaces = checked_units(facets, built, request, toolchain, true, true, registry, Some(admissions))?
     purpose = root_purpose(facets, unit.project_root)
     for facet in facets:
         if facet.is_root(unit.project_root, purpose):
             loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
             natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
-            mut ready = prepared_unit(unit, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)?
-            ready.unadmitted_rust = admissions.unadmitted
-            return Ok(MetadataUnit(unit=ready, admitted=[library for library in built.values()]))
+            inputs = admissions.for_unit(facet, root=true)?
+            selected = inputs.bind(unit)
+            ready = prepared_unit(selected, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)?
+            return Ok(MetadataUnit(unit=ready, reads_rust_facts=inputs.reads_facts))
     return Err(f"no selected metadata source facet for {unit.package}")
 
 
@@ -446,15 +448,20 @@ pub def unit_natives(
     Bind exact native libraries under their crate names and this unit's declared local aliases. A metadata check builds
     no local Rust library, so it binds only those built; a Rust alias the source never imports changes nothing.
 
-    1. Every built library, under its crate name.
+    1. Every built library for ordinary graph work. Checked metadata binds its own facet and uses the other
+       libraries only through the same aliases and search directories as the build that admitted its Rust facts.
     2. Every local edge, under the alias this unit names it by.
     3. Every registry edge, under its alias.
     """
     mut natives: Dict[str, NativeCrate] = {}
-    # 1. Every library built is available to the unit by its own crate name.
-    for key in sorted([key for key in built.keys()]):
-        library = built[key]
-        natives[library.crate_name] = NativeCrate(name=library.crate_name, path=library.artifact)
+    # 1. Metadata must match the ordinary build's exact set of native bindings.
+    if metadata_only:
+        if let Some(own) = built.get(facet.key()):
+            natives[own.crate_name] = NativeCrate(name=own.crate_name, path=own.artifact)
+    else:
+        for key in sorted([key for key in built.keys()]):
+            library = built[key]
+            natives[library.crate_name] = NativeCrate(name=library.crate_name, path=library.artifact)
     # 2. A local edge's library is also known by the alias this unit writes it as.
     mut native_facet = facet
     checked_aliases = [loaf.key for loaf in checking_loaves]
@@ -611,7 +618,7 @@ def checked_units(
     inspect_root: bool,
     published_only: bool,
     registry: RegistryUnits,
-    metadata_only: bool = false,
+    rust_admissions: Option[RustAdmissions] = None,
 ) -> Result[Tuple[list[GraphUnit], Dict[str, Path]], str]:
     """
     Read dependency publications, checking legacy and own Incan units after their dependencies for usable interfaces.
@@ -623,6 +630,7 @@ def checked_units(
     """
     mut paths: list[GraphUnit] = []
     mut interfaces: Dict[str, Path] = {}
+    metadata_only = rust_admissions is not None
     purpose = root_purpose(facets, request.project)
     for facet in facets:
         declared = rust_facet(facet.project, false, request.manifests)?
@@ -668,12 +676,15 @@ def checked_units(
                 return Err(f"{package}: no published graph or source; publish the library with --codegraph")
             continue
         loaves = unit_loaves(facet, interfaces, request.manifests)?
-        natives = unit_natives(facet, built, request, loaves)?
+        natives = unit_natives(facet, built, request, loaves, metadata_only=metadata_only)?
         trace(f"graph checking {package}")
         started = Instant.now()
         mut selected: list[LocalFacet] = []
         if facet.domain == DependencyDomain.Target:
             selected = facets
+        mut metadata: Option[RustMetadataInputs] = None
+        if let Some(admissions) = rust_admissions:
+            metadata = Some(admissions.for_unit(facet, root=false)?)
         path, ready = inspect_incan_with_unit(
             source,
             request.profile,
@@ -686,7 +697,7 @@ def checked_units(
             registry=Some(registry),
             reader=request.manifests,
             facets=selected,
-            metadata_only=metadata_only,
+            metadata=metadata,
         )?
         trace(f"graph checked {package}: {started.elapsed().as_millis()} ms")
         mut selected_path = path

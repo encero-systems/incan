@@ -8,7 +8,7 @@ from rust::std::process import Command
 from rust::std::str import from_utf8
 from std.environ import get_or
 from std.fs import Path
-from files import make_directory, write
+from files import make_directory, read, write
 from lowering_record_fixtures import lowering_example_run, proof_count, stop_example_engine
 from scratch import scratch_directory
 from test_whole_unit_records import metadata_native_starts
@@ -50,6 +50,130 @@ pub def test_metadata_names_the_inputs_that_changed_since_the_crate_was_built() 
     assert not stale.succeeded, "metadata checked an item whose crate changed since it was built"
     assert "the crate's sources changed since crate `leafy` was built" in stale.errors, stale.errors
     assert len(stale.native) == 0, f"metadata prepared native code for a stale crate: {stale.native}"
+    return Ok(None)
+
+
+pub def test_metadata_checks_changes_at_the_imported_rust_library() -> Result[None, str]:
+    """A direct import reads after a build and names the actual source, edition or ambient environment change."""
+    scratch = scratch_directory()?
+    return verify_metadata_inputs(scratch.path(), [])
+
+
+pub def test_metadata_checks_changes_two_rust_links_away() -> Result[None, str]:
+    """A refusal carries the leaf and its changed input through both Rust links to each of the app's imports."""
+    scratch = scratch_directory()?
+    return verify_metadata_inputs(scratch.path(), ["bridge", "middle"])
+
+
+pub def test_metadata_keeps_current_rust_facts_beside_a_stale_dependency() -> Result[None, str]:
+    """Keep reading the current crate's facts when the same build also bound an unavailable crate."""
+    scratch = scratch_directory()?
+    for imported in [false, true]:
+        mut name = "unused"
+        if imported:
+            name = "named"
+        scenario = scratch.path().joinpath(name)
+        app = mixed_workspace(scenario, imported)?
+        store = scenario.joinpath("bakery")
+        build(app, store)?
+        fresh = metadata(app, store, scenario.joinpath("current"))?
+        assert fresh.succeeded and "marker" in fresh.output, fresh.errors
+        assert len(fresh.native) == 0, f"metadata started native work: {fresh.native}"
+        write(app.parent().joinpath("leaf/src/lib.rs"), "pub fn value() -> i64 { 8 }\n")?
+        stale = metadata(app, store, scenario.joinpath("stale"))?
+        if imported:
+            assert_refused(stale, "library `leaf`, which crate `bridge` links", 1)?
+            assert "crate `side`" not in stale.errors, stale.errors
+        else:
+            assert stale.succeeded and "marker" in stale.output, stale.errors
+            assert len(stale.native) == 0, f"metadata started native work: {stale.native}"
+    return Ok(None)
+
+
+pub def test_metadata_reads_rust_facts_from_a_built_incan_dependency() -> Result[None, str]:
+    """A checked source interface for a dependency uses the same Rust admission and refusal as the root."""
+    scratch = scratch_directory()?
+    app = incan_dependency_workspace(scratch.path().joinpath("project"))?
+    store = scratch.path().joinpath("bakery")
+    build(app, store)?
+    fresh = metadata(app, store, scratch.path().joinpath("current"))?
+    assert fresh.succeeded and "marker" in fresh.output, fresh.errors
+    assert len(fresh.native) == 0, f"metadata started native work: {fresh.native}"
+    write(app.parent().joinpath("leaf/src/lib.rs"), "pub fn value() -> i64 { 8 }\n")?
+    stale = metadata(app, store, scratch.path().joinpath("stale"))?
+    return assert_refused(stale, "library `leaf`, which crate `bridge` links", 1, source_file="lib.incn")
+
+
+pub def test_metadata_reads_rust_facts_with_registry_and_source_dependencies() -> Result[None, str]:
+    """Keep the build's Rust facts when a source-only interface replaces a native Loaf or search is already indexed."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("project")
+    app = incan_dependency_workspace(root)?
+    add_independent_rust_library(root, app)?
+    members = "[workspace]\nmembers = ['app', 'bridge', 'leaf', 'wrapper', 'side']\n"
+    write(root.joinpath("loaf.toml"), members)?
+    manifest = read(app.joinpath("loaf.toml"))? + "serde = { loaf = 'crates-io/serde', version = '1' }\n"
+    write(app.joinpath("loaf.toml"), manifest)?
+    imports = "from pub::wrapper import wrapped\nfrom rust::side import keep\n"
+    program = "\npub def marker() -> int:\n    return wrapped() + keep()\n\ndef main() -> None:\n    println(marker())\n"
+    write(app.joinpath("src/main.incn"), imports + program)?
+    store = scratch.path().joinpath("bakery")
+    build(app, store)?
+    for format in ["json", "markdown"]:
+        checked = metadata(app, store, scratch.path().joinpath(format), format)?
+        assert checked.succeeded and "marker" in checked.output, checked.errors
+        assert len(checked.native) == 0, f"metadata started native work: {checked.native}"
+    return Ok(None)
+
+
+def verify_metadata_inputs(root: Path, links: list[str]) -> Result[None, str]:
+    """Exercise reads in both formats and refuse each changed dimension without a build between metadata calls."""
+    app = linked_workspace(root.joinpath("project"), links)?
+    store = root.joinpath("bakery")
+    provider = app.parent().joinpath("leaf")
+    source = provider.joinpath("src/lib.rs")
+    manifest = provider.joinpath("loaf.toml")
+    original = read(source)?
+    declared = read(manifest)?
+    mut missing = "no build admitted facts for crate `leaf`"
+    mut cause = ""
+    mut count = 1
+    if len(links) > 0:
+        cause = "library `leaf`, which crate `bridge` links through `middle`"
+        missing = f"no build admitted {cause}"
+        count = 2
+    assert_refused(metadata(app, store, root.joinpath("unbuilt"))?, missing, count)?
+    build(app, store)?
+    for format in ["json", "markdown"]:
+        checked = metadata(app, store, root.joinpath(format), format)?
+        assert checked.succeeded and "marker" in checked.output, checked.errors
+        assert len(checked.native) == 0, f"metadata started native work: {checked.native}"
+    write(source, original.replace(" + 7", " + 8"))?
+    assert_refused(metadata(app, store, root.joinpath("source"))?, "the crate's sources", count, cause)?
+    write(source, original)?
+    write(manifest, declared.replace("2024", "2021"))?
+    assert_refused(metadata(app, store, root.joinpath("edition"))?, "the compile command", count, cause)?
+    write(manifest, declared)?
+    edited = metadata(app, store, root.joinpath("environment"), reading="8")?
+    assert_refused(edited, "the build environment", count, cause)?
+    return Ok(None)
+
+
+def assert_refused(
+    run: Metadata, detail: str, count: int, cause: str = "", source_file: str = "main.incn",
+) -> Result[None, str]:
+    """A refusal has one labeled source site and build hint per import, with no unrelated raw refusal or color."""
+    assert not run.succeeded, "metadata checked unavailable Rust facts"
+    assert len(run.errors.split("error[INCAN-T0138]")) == count + 1, run.errors
+    assert len(run.errors.split("this import needs checked Rust facts")) == count + 1, run.errors
+    assert len(run.errors.split("Build the project once")) == count + 1, run.errors
+    assert f"{source_file}:1:1" in run.errors and detail in run.errors, run.errors
+    if count > 1:
+        assert f"{source_file}:2:1" in run.errors, run.errors
+    if cause != "":
+        assert cause in run.errors, run.errors
+    assert "INCAN-T0139" not in run.errors and "which has no compiled library" not in run.errors, run.errors
+    assert len(run.native) == 0, f"metadata started native work: {run.native}"
     return Ok(None)
 
 
@@ -109,6 +233,83 @@ def workspace(root: Path) -> Result[Path, str]:
     return Ok(root.joinpath("app"))
 
 
+def linked_workspace(root: Path, links: list[str]) -> Result[Path, str]:
+    """Create one app with a direct or linked Rust import, observing an ambient value at the leaf."""
+    app = root.joinpath("app")
+    make_directory(app.joinpath("src"))?
+    chain = links + ["leaf"]
+    members = ", ".join([f"\"{name}\"" for name in ["app"] + chain])
+    write(root.joinpath("loaf.toml"), f"[workspace]\nmembers = [{members}]\n")?
+    for index in range(len(chain)):
+        name = chain[index]
+        provider = root.joinpath(name)
+        make_directory(provider.joinpath("src"))?
+        manifest = f"[project]\nname = 'crates-io/{name}'\nversion = '0.1.0'\n"
+        facet = f"[rust]\nname = '{name}'\ntype = 'lib'\nedition = '2024'\nbuild-script = false\n"
+        mut deps = ""
+        mut expression = 'env!("RUN24_READING").len() as i64 + 7'
+        if index + 1 < len(chain):
+            dependency = chain[index + 1]
+            deps = rust_dependency(dependency)
+            expression = f"{dependency}::value()"
+        write(provider.joinpath("loaf.toml"), manifest + facet + deps)?
+        write(provider.joinpath("src/lib.rs"), f"pub fn value() -> i64 {{ {expression} }}\n")?
+    manifest = "[project]\nname = 'linked_rust_api'\nversion = '0.1.0'\n[project.scripts]\nmain = 'src/main.incn'\n"
+    write(app.joinpath("loaf.toml"), manifest + rust_dependency(chain[0]))?
+    mut imports = f"from rust::{chain[0]} import value\n"
+    if len(links) > 0:
+        imports += f"from rust::{chain[0]} import value as second_value\n"
+    program = "\npub def marker() -> int:\n    return value()\n\ndef main() -> None:\n    println(marker())\n"
+    write(app.joinpath("src/main.incn"), imports + program)?
+    return Ok(app)
+
+
+def rust_dependency(name: str) -> str:
+    """A path dependency between workspace siblings, as a Loaf manifest spells it."""
+    return f"[dependencies]\n{name} = {{ loaf = 'crates-io/{name}', path = '../{name}' }}\n"
+
+
+def mixed_workspace(root: Path, imported: bool) -> Result[Path, str]:
+    """Bind the same independent Rust libraries even when only one is named by an import."""
+    app = linked_workspace(root, ["bridge"])?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = ['app', 'bridge', 'leaf', 'side']\n")?
+    add_independent_rust_library(root, app)?
+    mut imports = "from rust::side import keep\n"
+    mut expression = "keep()"
+    if imported:
+        imports = "from rust::bridge import value\n" + imports
+        expression = "value() + keep()"
+    program = f"\npub def marker() -> int:\n    return {expression}\n\ndef main() -> None:\n    println(marker())\n"
+    write(app.joinpath("src/main.incn"), imports + program)?
+    return Ok(app)
+
+
+def add_independent_rust_library(root: Path, app: Path) -> Result[None, str]:
+    """Declare one Rust library independently of the linked chain in the fixture."""
+    make_directory(root.joinpath("side/src"))?
+    side = "[project]\nname = 'crates-io/side'\nversion = '0.1.0'\n[rust]\nname = 'side'\ntype = 'lib'\n"
+    write(root.joinpath("side/loaf.toml"), side)?
+    write(root.joinpath("side/src/lib.rs"), "pub fn keep() -> i64 { 71 }\n")?
+    manifest = read(app.joinpath("loaf.toml"))? + "side = { loaf = 'crates-io/side', path = '../side' }\n"
+    return write(app.joinpath("loaf.toml"), manifest)
+
+
+def incan_dependency_workspace(root: Path) -> Result[Path, str]:
+    """Give the app an Incan dependency that imports a local Rust crate backed by a second Rust library."""
+    app = linked_workspace(root, ["bridge"])?
+    make_directory(root.joinpath("wrapper/src"))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = ['app', 'bridge', 'leaf', 'wrapper']\n")?
+    wrapper = "[project]\nname = 'wrapper'\nversion = '0.1.0'\n"
+    write(root.joinpath("wrapper/loaf.toml"), wrapper + rust_dependency("bridge"))?
+    wrapped = "from rust::bridge import value\n\npub def wrapped() -> int:\n    return value()\n"
+    write(root.joinpath("wrapper/src/lib.incn"), wrapped)?
+    manifest = "[project]\nname = 'linked_rust_api'\nversion = '0.1.0'\n[project.scripts]\nmain = 'src/main.incn'\n"
+    write(app.joinpath("loaf.toml"), manifest + "[dependencies]\nwrapper = { path = '../wrapper' }\n")?
+    program = "from pub::wrapper import wrapped\n\npub def marker() -> int:\n    return wrapped()\n"
+    write(app.joinpath("src/main.incn"), program + "\ndef main() -> None:\n    println(marker())\n")?
+    return Ok(app)
+
+
 model Metadata:
     """One checked metadata run: whether it succeeded, what it printed and refused, and the native work it started."""
 
@@ -118,9 +319,9 @@ model Metadata:
     pub native: list[str]
 
 
-def metadata(app: Path, store: Path, run: Path) -> Result[Metadata, str]:
+def metadata(app: Path, store: Path, run: Path, format: str = "markdown", reading: str = "7") -> Result[Metadata, str]:
     """
-    Ask for the app's checked API in markdown with the run's own trace and temporary directory, and require that the
+    Ask for the app's checked API with the run's own trace and temporary directory, and require that the
     temporary directory is empty once the command returns.
     """
     trace = run.joinpath("trace")
@@ -130,20 +331,25 @@ def metadata(app: Path, store: Path, run: Path) -> Result[Metadata, str]:
     outcome = Command
         .new(binary())
         .current_dir(app.0)
-        .args(["tools", "metadata", "api", "src/main.incn", "--format", "markdown"])
+        .args(["tools", "metadata", "api", "src/main.incn", "--format", format])
         .env("INCAN_BAKERY", store.0)
         .env("INCAN_ENGINE_TRACE", trace.0)
         .env("TMPDIR", temporary.0)
+        .env("RUN24_READING", reading)
+        .env("NO_COLOR", "1")
         .output()
         .map_err((error) => str(error))?
     left = [entry.name() for entry in io_result(temporary.iterdir())?]
     assert len(left) == 0, f"metadata left {left} in its temporary directory"
+    escape = str(from_utf8(b"\x1b").map_err((error) => str(error))?)
+    errors = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    assert escape not in errors, "metadata sent a terminal escape to captured stderr"
     native = metadata_native_starts(trace, app.joinpath("src/main.incn"), require_source_check=false)?
     return Ok(
         Metadata(
             succeeded=outcome.status.success(),
             output=str(from_utf8(outcome.stdout).map_err((error) => str(error))?),
-            errors=str(from_utf8(outcome.stderr).map_err((error) => str(error))?),
+            errors=errors,
             native=native,
         ),
     )
@@ -156,6 +362,7 @@ def build(app: Path, store: Path) -> Result[None, str]:
         .current_dir(app.0)
         .args(["build", "src/main.incn"])
         .env("INCAN_BAKERY", store.0)
+        .env("RUN24_READING", "7")
         .env_remove("INCAN_ENGINE_TRACE")
         .output()
         .map_err((error) => str(error))?

@@ -191,6 +191,16 @@ def removed_input(paths: list[str]) -> Result[Option[str], str]:
     return Ok(None)
 
 
+pub def recorded_rust_source_removed(project: Path, dependencies: Path, arguments: list[str]) -> Result[bool, str]:
+    """Distinguish a missing source named by a retained dependency scan from a library with no scan."""
+    if not dependencies.is_file():
+        return Ok(false)
+    paths, _ = dependency_inputs(read(dependencies)?)?
+    match source_paths(project, dependencies, arguments, paths):
+        Ok(selected) => return Ok(removed_input(selected)? is not None)
+        Err(_) => return Ok(false)
+
+
 def extern_identities(arguments: list[str]) -> Result[list[str], str]:
     """Bind each extern alias to its selected producer identity so swapping providers cannot preserve a key."""
     mut identities: list[str] = []

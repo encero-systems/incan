@@ -288,9 +288,9 @@ fn made_private_import_refusal_keeps_code_and_explanation() -> Result<(), Box<dy
 /// A Rust item checked metadata has no admitted facts for keeps its stable code, explanation and stated cure.
 #[test]
 fn rust_item_without_admitted_facts_keeps_code_and_explanation() -> Result<(), Box<dyn std::error::Error>> {
-    let missing = errors::rust_item_without_admitted_facts("leafy", "leafy::value", "", Span::new(4, 13));
+    let missing = errors::rust_item_without_admitted_facts("leafy", "leafy::value", "", &[], Span::new(4, 13));
     let changed = "the crate's sources";
-    let stale = errors::rust_item_without_admitted_facts("leafy", "leafy::value", changed, Span::new(4, 13));
+    let stale = errors::rust_item_without_admitted_facts("leafy", "leafy::value", changed, &[], Span::new(4, 13));
     assert_eq!(code_for_error(&missing, DiagnosticPhase::Typecheck), "INCAN-T0138");
     assert_eq!(code_for_error(&stale, DiagnosticPhase::Typecheck), "INCAN-T0138");
     assert!(
