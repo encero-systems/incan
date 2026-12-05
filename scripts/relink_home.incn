@@ -1,0 +1,145 @@
+"""
+A home relink leaves the home holding what a release install holds, its Oven and compiler of one generation: a
+toolchain installed from an archive the release's own pack wrote, so the standard Loaves' native closures are relocated
+into it and its standard sources are this tree's, and an Oven that reads the relinked compiler's unit schema.
+"""
+
+from std.fs import Path
+from std.tempfile import TemporaryDirectory
+from check_support import io_result, write
+from native_build import NativeContext, build_tool, common_environment, require_native_step, step
+from release_support import digest
+
+# The program the round trip builds and runs through the home's Oven and compiler.
+const ROUND_TRIP_PROGRAM: str = "def main() -> None:\n    println(\"one generation\")\n"
+
+
+pub def build_conductor(context: NativeContext, schema: str) -> Result[Path, str]:
+    """
+    Build this tree's Oven with the home's own Oven and compiler before the driver changes, as a release's seed builds
+    its first Oven: the relinked compiler reads the unit schema `schema`, which the home's Oven does not write. A home
+    whose Oven and compiler are of different generations cannot build it, and the refusal says so; the home is
+    unchanged.
+    """
+    match build_tool(context, "oven", false, "relink-conductor-build"):
+        Ok(oven) => return Ok(oven)
+        Err(reason) =>
+            stopped = "relink stopped before the driver changed, and the home is unchanged: "
+            moved = f"the relinked compiler reads the unit schema `{schema}`, "
+            replaced = "so this tree's Oven must replace the home's, "
+            failed = "and the home's Oven and compiler could not build it. "
+            generations = "An Oven and a compiler of different generations cannot; "
+            cure = "relink a home installed from a release bundle."
+            return Err(stopped + moved + replaced + failed + generations + cure + f"\n{reason}")
+
+
+pub def stopped_after_driver(reason: str, conductor: Option[Path]) -> str:
+    """
+    A home relink that stopped after the driver changed. The home's Oven reads the relinked compiler's unit schema
+    either way: it is this tree's when the schema moved, and the one it had when it did not. Relinking the home again
+    finishes it.
+    """
+    mut state = "The home's Oven is the one it had, and the relinked compiler reads the same unit schema"
+    if conductor is not None:
+        built = "The home's Oven is this tree's, built before the driver changed,"
+        state = f"{built} so it reads the relinked compiler's units"
+    return f"relink stopped after the driver changed: {reason}\n{state}; relink the home again to finish it."
+
+
+pub def place_tool(built: Path, destination: Path) -> Result[None, str]:
+    """Copy a built tool beside its place in the home, then move it there, so a running copy keeps the bytes it has."""
+    staged = destination.parent().joinpath(f".{destination.name()}.next")
+    if staged.exists() or staged.is_symlink():
+        io_result(staged.unlink())?
+    _ = io_result(built.copy(staged, true, true))?
+    _ = io_result(staged.replace(destination))?
+    return Ok(None)
+
+
+pub def install_release_home(context: NativeContext) -> Result[None, str]:
+    """
+    Install the home from the release's own archive of it, as a release installs its bundle: the home's Oven packs the
+    home's toolchain, which relocates the standard Loaves' native closures into the archive with this tree's standard
+    sources beside them, and installs the archive into the home.
+    """
+    oven = context.home.joinpath("bin/incan")
+    # The archive is the relink's own and is gone when the relink returns.
+    temporary = io_result(TemporaryDirectory.try_new_with(".relink-pack-", "", Some(context.lane)))?
+    archive = temporary.path().joinpath("toolchain.tar.zst")
+    packing = step(
+        context,
+        "relink-pack",
+        oven.0,
+        ["toolchain", "pack", archive.0],
+        tool_environment(context, oven),
+        context.repo,
+        context.evidence.joinpath("relink-pack.log"),
+    )
+    require_native_step(context, packing)?
+    mut install = step(
+        context,
+        "relink-install",
+        oven.0,
+        ["toolchain", "install", archive.0],
+        tool_environment(context, oven),
+        context.repo,
+        context.evidence.joinpath("relink-install.log"),
+    )
+    # As a release's verification install does, the installation selects its own Rust runtime.
+    install.remove_environment.append("INCAN_SYSROOT")
+    return require_native_step(context, install)
+
+
+pub def require_one_generation(context: NativeContext, commit: str, driver: str, oven_origin: str) -> Result[None, str]:
+    """
+    Build and run one program through the home's Oven and compiler, with the installed standard library and a Bakery of
+    its own, so each reads what the other wrote. A refusal names both generations and the step that makes them one.
+    """
+    temporary = io_result(TemporaryDirectory.try_new_with(".relink-round-trip-", "", Some(context.lane)))?
+    program = temporary.path().joinpath("round_trip.incn")
+    write(program, ROUND_TRIP_PROGRAM)?
+    oven = context.home.joinpath("bin/incan")
+    mut environment: Dict[str, str] = {}
+    environment["INCAN_HOME"] = context.home.0
+    environment["INCAN_BAKERY"] = temporary.path().joinpath("bakery").0
+    environment["INCAN_NO_BANNER"] = "1"
+    environment["OVEN_OWNER"] = "off"
+    environment["OVEN_ENGINE_BINARY"] = oven.0
+    environment["RUSTUP_TOOLCHAIN"] = "1.98.0"
+    mut child = step(
+        context,
+        "relink-round-trip",
+        oven.0,
+        ["run", program.0],
+        environment,
+        temporary.path(),
+        context.evidence.joinpath("relink-round-trip.log"),
+    )
+    for name in ["INCAN_STDLIB", "INCAN_SYSROOT", "INCAN_TARGET"]:
+        child.remove_environment.append(name)
+    match require_native_step(context, child):
+        Ok(_) => return Ok(None)
+        Err(reason) => return Err(generations_refused(oven, oven_origin, driver, commit, reason))
+
+
+pub def generations_refused(oven: Path, oven_origin: str, driver: str, commit: str, reason: str) -> str:
+    """
+    The round trip's refusal: the home's Oven by its bytes and where it came from, the compiler by the driver
+    generation the home's manifest selects and the commit it was relinked from, then the build's own reason.
+    """
+    identity = match digest(oven):
+        Ok(found) => f"sha256 {found[:12]}"
+        Err(failure) => f"unreadable: {failure}"
+    head = "relink refused the home it made: its Oven and its compiler do not read each other's units"
+    oven_line = f"  Oven: {oven.0} ({identity}), {oven_origin}"
+    compiler_line = f"  compiler: {driver}, relinked from {commit}"
+    cure = "Relink the home again; until a relink passes, build nothing with it."
+    return f"{head}, so they are not of one generation.\n{oven_line}\n{compiler_line}\n{reason}\n{cure}"
+
+
+def tool_environment(context: NativeContext, oven: Path) -> Dict[str, str]:
+    """The release environment of the context's home, with `oven` as its Oven."""
+    mut environment = common_environment(context)
+    environment["OVEN_ENGINE_BINARY"] = oven.0
+    environment["SELFBUILD_OVEN"] = oven.0
+    return environment

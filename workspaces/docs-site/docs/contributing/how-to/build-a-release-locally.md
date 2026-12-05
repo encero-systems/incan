@@ -44,7 +44,7 @@ Everything is written below the output directory:
 | Path | Content |
 | --- | --- |
 | `bundle/incan`, `bundle/incan-lsp`, `bundle/toolchain.tar.zst` | The release for your host |
-| `receipt.json` | The outcome, counts and digests; a failed phase leaves a refused receipt |
+| `receipt.json` | The outcome, counts and digests; it says `running` while a phase works, and a failed phase leaves a refused receipt |
 | `timings.tsv`, `memory.tsv` | Time and memory per phase |
 | Per-phase logs | The complete output of each phase |
 | `ci/run.*/` | Evidence from verifying the installed archive |

@@ -55,7 +55,6 @@ from release_support import (
     release_process_tree,
     reclaim_paths,
     record_tree_sample,
-    release_receipt,
     release_rust_cache_root,
     reserved_admitted,
     require_candidate_census,
@@ -80,6 +79,7 @@ from verify_installation import (
 )
 from relink_driver import absolute_manifest
 from release import validate_seed_bridge
+from release_receipts import release_receipt
 from registry_checksums import REGISTRY_CHECKSUMS, checksummed_closure, is_sha256, write_checksummed_registry
 from check_support import (
     io_result,
@@ -595,13 +595,16 @@ def test_one_installed_candidate_census_keeps_seed_inventory_and_passes() -> Res
 
 
 def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, str]:
-    """The stable receipt carries exact phase, compiler mode, artifacts, counts, and parity state."""
+    """
+    The stable receipt carries exact phase, compiler mode, artifacts, counts, and parity state. A running receipt has
+    no exit code, so it never reads as a refusal.
+    """
     receipt = release_receipt(
         SHA,
         "aarch64-apple-darwin",
         "passed",
         "complete",
-        0,
+        Some(0),
         42,
         JsonValue.object({"total": JsonValue.int(99)}),
         {"incan": JsonValue.string("abc")},
@@ -620,6 +623,12 @@ def test_receipt_keeps_refusal_evidence_distinct_from_success() -> Result[None, 
     total_bytes = json_result(total.expect_int())?
     assert total_bytes == 99
     assert required_flag(receipt, "baseline_parity")?
+    running = release_receipt(
+        SHA, "aarch64-apple-darwin", "running", "source-closure", None, 1, JsonValue.null(), {}, "native",
+        JsonValue.null(), JsonValue.null(), JsonValue.null(),
+    )
+    assert required_text(running, "outcome")? == "running"
+    assert json_result(running.require("exit_code"))?.is_null()
     return Ok(None)
 
 
