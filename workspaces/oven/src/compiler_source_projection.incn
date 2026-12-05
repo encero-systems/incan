@@ -467,16 +467,8 @@ pub def compiled_owner_source(
     A stable identity that names a declaration kind selects that kind's owner of the name first, so a field or
     default that shares a type's name never stands in for the type.
     """
-    if identity.startswith("member/method:"):
-        enclosing = stable_member_declaration(identity)
-        context = identity.split("#in(")
-        if len(context) == 2 and enclosing != "":
-            kind = context[1].split(":")[0]
-            if nominal_kind(kind):
-                for owner in projection.owners:
-                    if owner.key.facet == kind + ":" + enclosing:
-                        return Ok(owner)
-        return Err(f"compiled method has no enclosing declaration source: {module}:{name}; identity={identity}")
+    if identity.startswith("member/"):
+        return compiled_member_source(projection, module, name, identity)
     kind = identity.split(":")[0]
     if nominal_kind(kind) or kind in ["type_alias", "const", "static", "capability"]:
         for owner in projection.owners:
@@ -520,19 +512,35 @@ pub def compiled_owner_source(
     return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
 
 
+def compiled_member_source(
+    projection: Borrowed[SourceProjection], module: str, name: str, identity: str,
+) -> Result[SourceProjectionRecord, str]:
+    """Resolve the compiler's enclosing declaration and select its most specific projected source facet."""
+    context = identity.split("#in(")
+    if len(context) == 2:
+        enclosing = context[1].split(")")[0]
+        kind = enclosing.split(":")[0]
+        path = enclosing.split("::")
+        if nominal_kind(kind) and len(path) >= 2:
+            facet = kind + ":" + path[len(path) - 1]
+            mut facets = [facet]
+            if identity.startswith("member/field:"):
+                field = facet + ":" + name
+                facets = ["default:" + field, "field:" + field, facet]
+            for candidate in facets:
+                for owner in projection.owners:
+                    if owner.key.facet == candidate:
+                        return Ok(owner)
+    return Err(f"compiled body output has no matching owner source: {module}:{name}; identity={identity}")
+
+
 def nominal_kind(kind: str) -> bool:
     """Whether a stable identity's kind names a declaration that can enclose members, as a member's `#in(...)` does."""
     return kind in ["model", "class", "trait", "enum", "newtype", "rusttype"]
 
 
 def stable_member_declaration(identity: str) -> str:
-    """Recover the enclosing nominal declaration name from one compiler-owned stable identity."""
-    nested = identity.split("#in(")
-    if len(nested) >= 2:
-        owner = nested[len(nested) - 1].split(")")[0]
-        parts = owner.split(":")
-        if len(parts) >= 2 and parts[len(parts) - 1] != "":
-            return parts[len(parts) - 1]
+    """Recover the enclosing nominal from an older declaration-qualified field or default identity."""
     compact = identity.split("|")[0].split("::")
     if len(compact) >= 2:
         return compact[len(compact) - 2]
