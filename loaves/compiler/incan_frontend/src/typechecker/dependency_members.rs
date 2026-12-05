@@ -572,12 +572,15 @@ impl TypeChecker {
         module: &ImportPath,
         entries: &'a HashMap<String, T>,
     ) -> Option<&'a T> {
+        if Self::is_standard_path(module) && !self.owns_standard_module(&module.segments) {
+            return None;
+        }
         for candidate in self.dependency_source_import_candidates(base_module_path, module) {
             if let Some(entry) = entries.get(&candidate.join("_")) {
                 return Some(entry);
             }
         }
-        if module.is_absolute || module.parent_levels > 0 {
+        if module.is_absolute || module.parent_levels > 0 || Self::is_standard_path(module) {
             return None;
         }
 

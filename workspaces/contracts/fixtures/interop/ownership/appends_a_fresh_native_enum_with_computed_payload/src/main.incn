@@ -1,0 +1,15 @@
+# behavior: Appending a fresh native enum variant may compute its payload from a named input (#2251)
+# expect-stdout:
+#   node
+
+from rust::defect_probe import Attribute, describe
+
+def copy_text(text: str) -> str:
+    return f"{text}"
+
+def main() -> None:
+    names = ["node"]
+    mut values: list[Attribute] = []
+    for name in names:
+        values.append(Attribute.Text(copy_text(name)))
+    println(describe(Attribute.List(values)))
