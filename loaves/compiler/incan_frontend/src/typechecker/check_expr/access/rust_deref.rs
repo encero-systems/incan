@@ -111,7 +111,8 @@ impl TypeChecker {
             owner = *inner;
         }
         self.rust_canonical_path_for_receiver_type(&owner)?;
-        let output = self.rust_associated_type_for(&owner, INDEX_TRAIT, std::slice::from_ref(index_ty), "Output")?;
+        let (index_ty, output) = self.rust_index_output(&owner, index_ty)?;
+        let index_ty = &index_ty;
         self.type_info.rust.checked_calls.insert(
             span,
             RustCheckedCall {
@@ -131,6 +132,23 @@ impl TypeChecker {
             },
         );
         Some(output)
+    }
+
+    /// Select the `Index` implementation Rust would select for `index_ty` on `owner` and return the index type it takes
+    /// with its `Output`. An Incan `int` that no implementation takes meets one that takes Rust's integer position
+    /// `usize`, such as `VecDeque[T]`'s, as an `int` argument meets a Rust method's integer parameter (#3918).
+    fn rust_index_output(&self, owner: &ResolvedType, index_ty: &ResolvedType) -> Option<(ResolvedType, ResolvedType)> {
+        if let Some(output) =
+            self.rust_associated_type_for(owner, INDEX_TRAIT, std::slice::from_ref(index_ty), "Output")
+        {
+            return Some((index_ty.clone(), output));
+        }
+        if *index_ty != ResolvedType::Int {
+            return None;
+        }
+        let position = ResolvedType::Numeric(NumericTypeId::USize);
+        let output = self.rust_associated_type_for(owner, INDEX_TRAIT, std::slice::from_ref(&position), "Output")?;
+        Some((position, output))
     }
 
     /// Classify an index (`index` is `Some`) or a slice (`None`) of a Rust value whose `Index` implementation

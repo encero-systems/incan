@@ -209,9 +209,18 @@ fn a_rust_value_is_refused_an_index_rust_declares_no_implementation_for() -> Res
 
 #[test]
 fn a_rust_index_the_facts_cannot_answer_is_admitted() -> Result<(), Box<dyn std::error::Error>> {
-    for expression in ["rows()[0]", "rows()[0:1]", "table()[0]", "table()[0usize]"] {
+    for expression in ["rows()[0]", "rows()[0:1]"] {
         let errors = native_check(&native_program(expression))?;
         assert!(errors.is_empty(), "`{expression}` is admitted: {errors:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_int_index_meets_a_declared_integer_index_as_a_rust_method_argument_does() -> Result<(), Box<dyn std::error::Error>> {
+    for expression in ["table()[0]", "table()[0usize]"] {
+        let errors = native_check(&native_program(expression))?;
+        assert!(errors.is_empty(), "`{expression}` is typed by the declared `Output`: {errors:?}");
     }
     Ok(())
 }
