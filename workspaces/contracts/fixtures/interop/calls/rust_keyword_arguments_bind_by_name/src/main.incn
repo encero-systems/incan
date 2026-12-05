@@ -1,0 +1,23 @@
+# behavior: Rust keyword arguments bind by name and evaluate once in source order (#718)
+# expect-stdout:
+#   fifth
+#   first
+#   fourth
+#   second
+#   third
+#   12345
+
+from rust::defect_probe import combine
+
+def mark(label: str, value: u32) -> u32:
+    println(label)
+    return value
+
+def main() -> None:
+    println(combine(
+        fifth=mark("fifth", 5u32),
+        first=mark("first", 1u32),
+        fourth=mark("fourth", 4u32),
+        second=mark("second", 2u32),
+        third=mark("third", 3u32),
+    ))
