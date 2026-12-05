@@ -11,7 +11,7 @@ use incan_semantics_core::body_ir::{
 pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclaration]) -> Result<Vec<Body>, String> {
     if !declarations
         .iter()
-        .any(|declaration| declaration.class_inheritance.is_some())
+        .any(|declaration| declaration.class_inheritance.is_some() && declaration.native_item.is_empty())
     {
         return Ok(Vec::new());
     }
@@ -27,6 +27,9 @@ pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclarat
     }
     let mut result = Vec::new();
     for declaration in declarations {
+        if !declaration.native_item.is_empty() {
+            continue;
+        }
         let Some(inheritance) = &declaration.class_inheritance else {
             continue;
         };

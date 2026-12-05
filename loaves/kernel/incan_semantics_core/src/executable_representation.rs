@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+mod class_callable_frames;
 mod class_receivers;
 mod linked_layout_codec;
 mod module_codec;

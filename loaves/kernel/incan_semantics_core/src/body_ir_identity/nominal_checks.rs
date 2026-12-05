@@ -342,6 +342,19 @@ impl BodyIrModule {
         {
             return None;
         }
+        if !declaration.native_item.is_empty() {
+            let valid = inheritance.methods.iter().all(|edge| {
+                edge.method.kind == edge.implementation.kind
+                    && chain[1..].iter().any(|(_, owner)| {
+                        edge.method.origin == owner.canonical.origin && declares_member(&owner.canonical, &edge.method)
+                    })
+                    && chain.iter().any(|(_, owner)| {
+                        edge.implementation.origin == owner.canonical.origin
+                            && declares_member(&owner.canonical, &edge.implementation)
+                    })
+            });
+            return valid.then_some(parent);
+        }
         let slots: BTreeSet<_> = chain[1..]
             .iter()
             .flat_map(|(module, owner)| class_receiver_members(module, owner))

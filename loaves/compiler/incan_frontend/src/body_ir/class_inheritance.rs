@@ -44,9 +44,17 @@ pub(super) fn include_provider_members(declarations: &mut [NominalDeclaration], 
                             continue;
                         };
                         if owns(parent, member) && !existing.contains(member) {
+                            let implementation = edge
+                                .methods
+                                .iter()
+                                .find(|candidate| {
+                                    candidate.method.kind == member.kind
+                                        && candidate.method.declaration_name == member.declaration_name
+                                })
+                                .map_or(member, |candidate| &candidate.implementation);
                             missing.push(ClassMethodImplementation {
                                 method: member.clone(),
-                                implementation: member.clone(),
+                                implementation: implementation.clone(),
                             });
                         }
                     }

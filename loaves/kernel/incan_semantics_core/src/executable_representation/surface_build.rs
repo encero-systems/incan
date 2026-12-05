@@ -91,7 +91,12 @@ impl SurfaceFragments {
         let receiver_bytes = if self.receivers.is_empty() {
             Vec::new()
         } else {
-            let owners = self.receivers.keys().cloned().collect();
+            let owners = self
+                .receivers
+                .keys()
+                .filter(|owner| public.contains(*owner))
+                .cloned()
+                .collect();
             encode_surface(
                 library,
                 package_version,
@@ -160,6 +165,15 @@ pub fn prepare_surface_fragments(
     )?;
     record_trait_slots(&admitted, &mut declarations);
     record_type_context_members(&admitted, &mut declarations);
+    if native_storage {
+        super::class_callable_frames::project_class_callables(
+            modules,
+            library,
+            &candidates,
+            &mut admitted,
+            &mut declarations,
+        );
+    }
     retain_only_satisfiable(library, &mut admitted, &mut declarations);
     retain_reachable(library, public, &mut admitted, &mut declarations);
     for coverage in declarations.values_mut() {
@@ -733,6 +747,12 @@ pub(super) fn record_type_context_members(
             | ExecutableDeclaration::NominalWithCallables { nominal: value, .. } => value
                 .field_identities
                 .iter()
+                .filter(|field| {
+                    value.class_inheritance.is_none()
+                        || field.origin == identity.origin
+                            && identity.declaration_span.start <= field.declaration_span.start
+                            && field.declaration_span.end <= identity.declaration_span.end
+                })
                 .chain(value.validated_constructor.iter().map(|contract| &contract.constructor))
                 .collect(),
             ExecutableDeclaration::FieldlessEnum(value) => {

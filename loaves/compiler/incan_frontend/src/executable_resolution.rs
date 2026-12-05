@@ -363,15 +363,20 @@ fn resolve_from_catalog(
     let mut visited = BTreeSet::new();
     let mut modules: BTreeMap<String, BodyIrModule> = BTreeMap::new();
     let mut resolved = ResolvedExecutableModules::default();
-    if !inherited.is_empty() {
-        let selected = inheritance::load(loaves, catalog, &mut packages, inherited)?;
-        pending.extend(selected.dependencies);
-        modules = selected.modules;
-        resolved.payload_bytes_read = selected.decoded_bytes;
-        resolved.content_bytes_verified = selected.verified_bytes;
-        resolved.decoded_declarations = inherited.len();
-    }
-    while let Some((identity, implementation_allowed, optional_root)) = pending.pop_first() {
+    pending.extend(inherited.iter().cloned().map(|identity| (identity, false, false)));
+    let mut receiver_roots = (!inherited.is_empty()).then_some(inherited);
+    loop {
+        let Some((identity, implementation_allowed, optional_root)) = pending.pop_first() else {
+            let Some(roots) = receiver_roots.take() else { break };
+            let owners = inheritance::receiver_owners(&modules, roots)?;
+            let selected = inheritance::load(loaves, catalog, &mut packages, &owners)?;
+            pending.extend(selected.dependencies);
+            inheritance::retain_receivers(&mut modules, selected.modules);
+            resolved.payload_bytes_read += selected.decoded_bytes;
+            resolved.content_bytes_verified += selected.verified_bytes;
+            resolved.decoded_declarations += owners.len();
+            continue;
+        };
         // A native identity, such as a Rust trait's method or provided default, has no Incan fragment to load.
         if checked_local.contains(&identity) || matches!(identity.origin, SymbolOrigin::RustCrate(_)) {
             continue;

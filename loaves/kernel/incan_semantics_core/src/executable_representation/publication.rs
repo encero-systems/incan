@@ -409,14 +409,10 @@ pub(super) fn project_nominal(
     eligible: &BTreeSet<CanonicalSymbolId>,
     native_callables: &[&crate::body_ir::LoafCallable],
 ) -> Result<ProjectedNominal, CoverageReason> {
-    // Local inheritance is executable only with the validated full source module; package closure is not admitted.
-    if source.class_inheritance.is_some() {
-        return Err(CoverageReason::UnsupportedConstruct);
-    }
     if source.fields.len() != source.field_types.len() || source.fields.len() != source.field_identities.len() {
         return Err(CoverageReason::UnresolvedReference);
     }
-    if !source.field_identities.iter().all(|field| eligible.contains(field)) {
+    if source.class_inheritance.is_none() && !source.field_identities.iter().all(|field| eligible.contains(field)) {
         return Err(CoverageReason::UnresolvedReference);
     }
     let mut nominal = source.clone();
@@ -426,6 +422,13 @@ pub(super) fn project_nominal(
     audit.type_parameters.extend(source.type_parameters.iter().cloned());
     audit.identity(&mut nominal.canonical, false)?;
     nominal.direct_declaration_id = declaration_id(&nominal.canonical)?;
+    if let Some(inheritance) = &mut nominal.class_inheritance {
+        audit.identity(&mut inheritance.parent, true)?;
+        for member in &mut inheritance.methods {
+            audit.rebase(&mut member.method);
+            audit.rebase(&mut member.implementation);
+        }
+    }
     if let Some(contract) = &mut nominal.validated_constructor {
         if contract.constructor
             != source.canonical.generated_member(

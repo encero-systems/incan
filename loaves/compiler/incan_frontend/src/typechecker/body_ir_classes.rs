@@ -6,6 +6,7 @@ use super::TypeChecker;
 use super::type_info::BodyIrClassInheritance;
 use crate::ast::{Declaration, Program};
 use crate::symbols::{ClassInfo, TypeInfo};
+use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::{ClassInheritance, ClassMethodImplementation};
 
 impl TypeChecker {
@@ -88,6 +89,11 @@ impl TypeChecker {
                     property.identity.as_ref()?,
                     info.properties.get(slot)?.identity.as_ref()?,
                 );
+            }
+            if matches!(self.symbols.module_type_identity(ancestor_name).map(|id| &id.origin),
+                Some(SymbolOrigin::Package { library, .. }) if self.loaves.package_names().any(|(_, name)| name == library))
+            {
+                break;
             }
             current = ancestor.extends.as_deref();
         }
