@@ -15,6 +15,7 @@ use crate::collections::{borrow_collection, collection_arguments, is_collection}
 use crate::element_borrows::shared_list_element;
 use crate::explicit_arguments::reference_contract;
 use crate::frame::{Builder, appended_field, dereferenced_place, place_type, read_place, temporary, value_type};
+use crate::frozen_key_probes::{borrow_dictionary_value, borrow_frozen_receiver, needs_key_predicate};
 use crate::layout_types::shared_receiver_type;
 use crate::list_values::value_operand;
 use crate::lists::{is_list, list_element, require_list_shape};
@@ -270,14 +271,6 @@ fn dictionary_probe(
     Ok((value_type(builder, &operand)?, operand))
 }
 
-/// Borrow the original frozen storage, or reuse an existing shared reference to it.
-fn frozen_receiver(builder: &mut Builder, place: Place, span: &SourceSpan) -> Result<Operand, String> {
-    if matches!(place_type(&builder.locals, &place), PlanType::FrozenCollectionRef(..)) {
-        return Ok(read_place(place, false, span));
-    }
-    borrow_observed_place(builder, place, span)
-}
-
 /// Select a borrowed list element through the existing signed-index behavior, including baked lists.
 fn list_element_place(
     builder: &mut Builder,
@@ -291,7 +284,7 @@ fn list_element_place(
     };
     let reference = shared_receiver_type(element.clone())?;
     let output = temporary(builder, reference.clone(), span);
-    let receiver = frozen_receiver(builder, container, span)?;
+    let receiver = borrow_frozen_receiver(builder, container, span)?;
     let receiver_type = value_type(builder, &receiver)?;
     instantiated_external_call(
         builder,
@@ -316,6 +309,10 @@ fn dictionary_element(
     let ty = place_type(&builder.locals, &container);
     let [key, value] = dictionary_types(&ty)?;
     let frozen = frozen_elements(&ty, CollectionTypeId::FrozenDict).is_some();
+    if frozen && needs_key_predicate(&key) {
+        let receiver = borrow_frozen_receiver(builder, container, span)?;
+        return borrow_dictionary_value(builder, receiver, &[key, value], probe, span);
+    }
     if frozen && value_type(builder, &probe)? == PlanType::StringRef {
         probe = string_reference_slice(builder, probe, span);
     }
@@ -330,7 +327,7 @@ fn dictionary_element(
     let (path, receiver) = if frozen {
         (
             "incan_native_runtime::borrow_frozen_dict",
-            frozen_receiver(builder, container, span)?,
+            borrow_frozen_receiver(builder, container, span)?,
         )
     } else {
         (

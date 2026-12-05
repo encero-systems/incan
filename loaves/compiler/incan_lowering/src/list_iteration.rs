@@ -19,6 +19,9 @@ use crate::frame::{
     Builder, drop_owned, exhaust_loop, external_call, forget_owned, literal, place_type, read_place, temporary,
     value_type,
 };
+use crate::frozen_key_probes::{
+    borrow_dictionary_value, borrow_frozen_receiver, borrow_key_probe, contains_dictionary_key, needs_key_predicate,
+};
 use crate::frozen_plan::{frozen_collection_literal, frozen_read_type};
 use crate::generators::{generator_collect, generator_next, generator_shape};
 use crate::hashed_collections::iterable_call;
@@ -161,6 +164,13 @@ pub fn frozen_dictionary_element(
     let PlaceElem::Index(value) = &source.projection[slot] else {
         return Err("unsupported Body IR frozen dictionary nonindex projection".into());
     };
+    if needs_key_predicate(&elements[0]) {
+        let key = borrow_key_probe(builder, value, &elements[0], span)?;
+        let receiver = borrow_frozen_receiver(builder, receiver, span)?;
+        let borrowed = borrow_dictionary_value(builder, receiver, &elements, key, span)?;
+        let raw = owned_slice_element(builder, borrowed, span)?;
+        return own_frozen_read(builder, raw, span);
+    }
     let key = frozen_dictionary_key(builder, &elements[0], value, span)?;
     frozen_dictionary_value(builder, receiver, elements, key, span)
 }
@@ -192,7 +202,7 @@ fn frozen_dictionary_value(
         raw.clone(),
         span,
     )?;
-    if snapshot_owns(&value_type) && !crate::frozen_plan::frozen_observation_type(&value_type) {
+    if snapshot_owns(&value_type) {
         builder.owned.push(raw.local);
     }
     own_frozen_read(builder, raw, span)
@@ -256,6 +266,21 @@ pub fn frozen_dictionary_contains(
     let Some(value) = arguments[1].as_one() else {
         return Err("unsupported Body IR spread frozen dictionary membership".into());
     };
+    if needs_key_predicate(&elements[0]) {
+        let key = borrow_key_probe(builder, value, &elements[0], span)?;
+        let (OperandKind::Copy(receiver) | OperandKind::Move(receiver)) =
+            argument_value(builder, arguments, 0, span)?.kind
+        else {
+            return Err("invalid frozen dictionary receiver storage".into());
+        };
+        let receiver = borrow_frozen_receiver(builder, receiver, span)?;
+        let output = call_destination(builder, destination, PlanType::Bool, span)?;
+        contains_dictionary_key(builder, receiver, elements, key, output.clone(), span)?;
+        if negated {
+            negate(builder, output, span);
+        }
+        return Ok(());
+    }
     let (key, key_type, text) = frozen_dictionary_key(builder, &elements[0], value, span)?;
     let path = if text {
         "incan_native_runtime::frozen_dict_text_contains"
@@ -299,9 +324,6 @@ pub fn frozen_list_snapshot_type(ty: &PlanType, text_membership: bool) -> Result
         return Ok(PlanType::List(ListLeaf::Str, 1));
     }
     if *element == PlanType::StaticBytes {
-        if name != "FrozenList" {
-            return Err("unsupported Body IR frozen byte set or dictionary snapshot".into());
-        }
         return Ok(PlanType::List(ListLeaf::U8, 2));
     }
     Ok(PlanType::List(collection_leaf(element)?, 1))
@@ -324,6 +346,8 @@ pub fn frozen_list_snapshot(
         ("FrozenSet", true) => "incan_native_runtime::frozen_set_text_items",
         ("FrozenDict", true) => "incan_native_runtime::frozen_dict_text_keys",
         (_, true) => "incan_native_runtime::frozen_list_text_items",
+        ("FrozenSet", false) if elements[0] == PlanType::StaticBytes => "incan_native_runtime::frozen_set_byte_items",
+        ("FrozenDict", false) if elements[0] == PlanType::StaticBytes => "incan_native_runtime::frozen_dict_byte_keys",
         _ if elements[0] == PlanType::StaticBytes => "incan_native_runtime::frozen_list_byte_items",
         ("FrozenSet", false) => "incan_native_runtime::frozen_set_items",
         ("FrozenDict", false) => "incan_native_runtime::frozen_dict_keys",

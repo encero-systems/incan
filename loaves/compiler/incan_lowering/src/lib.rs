@@ -70,6 +70,7 @@ mod formatting;
 mod frame;
 mod frame_instances;
 mod frozen_equality;
+mod frozen_key_probes;
 mod frozen_list_equality;
 mod frozen_plan;
 mod function_frames;

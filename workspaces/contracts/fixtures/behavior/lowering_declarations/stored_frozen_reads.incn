@@ -1,0 +1,29 @@
+# behavior: Frozen lookups read byte and tuple keys by value, including through static collection storage (#4027)
+# expect-stdout:
+#   3
+#   7
+#   abc
+#   8
+#   true
+#   2
+#   7
+
+const FLAGS: FrozenSet[bytes] = {b"abc"}
+const BYTES: FrozenDict[bytes, int] = {b"abc": 7}
+const LABELS: FrozenDict[tuple[str, int], int] = {("abc", 9): 8}
+const NESTED: FrozenList[FrozenList[int]] = [[7, 8]]
+static CELL: FrozenList[FrozenList[int]] = NESTED
+
+
+pub def main() -> None:
+    """Read the selected element or value from each collection."""
+    for flag in FLAGS:
+        println(len(flag))
+    for key in BYTES:
+        println(BYTES[key])
+    for label in LABELS:
+        println(label[0])
+        println(LABELS[label])
+        println(label in LABELS)
+    println(len(CELL[0]))
+    println(CELL[0][0])
