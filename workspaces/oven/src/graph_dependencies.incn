@@ -8,12 +8,18 @@ from std.toml import TomlValue
 from features import FeatureRequest
 from files import json_text, parse_json, read
 from graph_cache import GraphUnit, cache_file, is_unchecked, tree_inputs
-from graph_incan import inspect_incan, inspect_incan_with_unit, interface_directory, publish_prepared_graph
+from graph_incan import (
+    inspect_incan,
+    inspect_incan_with_unit,
+    interface_directory,
+    prepared_unit,
+    publish_prepared_graph,
+)
 from graph_queries import nested, text
 from bakery import bakery, find, reached, restore_recorded_view, viewed_fact
 from home import dependency_artifact_dir
 from intake import ManifestReader, library_source, read_project
-from loaf_local_graph import LocalDemand, LocalFacet, local_facets
+from loaf_local_graph import LocalDemand, LocalFacet, local_facets, root_purpose
 from publication import publish
 from observation import trace
 from rust_activation import DependencyDomain
@@ -27,8 +33,8 @@ from registry_units import RegistryUnits
 from rust_target import target_configuration
 from toml_fields import optional_strings, read_manifest
 from toolchain import NativeCrate, Toolchain, rust_compiler
-from unit import UnitLoaf
-from unit_rust import compile_incan_library
+from unit import UnitDescription, UnitLoaf
+from unit_rust import compile_incan_library, prepare_linked_inputs, selected_dependencies
 from unit_freshness import artifact_identity, compiler_fingerprint, fingerprint, native_identities
 from compile_time_trust import combine as combine_trust, decide, decide_registry
 from error_text import intake_result
@@ -159,6 +165,33 @@ def native_inputs(
     for name in sorted([key for key in previous.keys()]):
         inputs = inputs + [name, previous[name].artifact, artifact_identity(Path(previous[name].artifact))?]
     return Ok(inputs + native_identities(toolchain.externs)?)
+
+
+pub def prepare_metadata_inputs(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
+    """Bind the selected local source interfaces and admitted native facts for one metadata request."""
+    if not Path(unit.project_root).joinpath("loaf.toml").is_file():
+        return prepare_linked_inputs(unit, toolchain, metadata_only=true)
+    rustc, active, registry = selected_dependencies(unit, toolchain)?
+    facets = ordered(active)?
+    request = RustBuild(
+        project=unit.project_root,
+        profile=unit.profile,
+        rustc=rustc,
+        registry=registry,
+        features=unit.active_features,
+        default_features=false,
+        toolchain=Some(toolchain),
+        manifests=unit.manifests,
+    )
+    built: Dict[str, BuiltUnit] = {}
+    _, interfaces = checked_units(facets, built, request, toolchain, true, true, registry, metadata_only=true)?
+    purpose = root_purpose(facets, unit.project_root)
+    for facet in facets:
+        if facet.is_root(unit.project_root, purpose):
+            loaves = [loaf for loaf in unit.loaves if loaf.is_dependency() and loaf.name in interfaces]
+            natives = unit_natives(facet, built, request, loaves, metadata_only=true)?
+            return prepared_unit(unit, toolchain, natives, interfaces, loaves, Some(registry), metadata_only=true)
+    return Err(f"no selected metadata source facet for {unit.package}")
 
 
 pub def prepare_graph(
@@ -383,9 +416,11 @@ pub def unit_natives(
     built: Dict[str, BuiltUnit],
     request: RustBuild,
     checking_loaves: list[UnitLoaf] = [],
+    metadata_only: bool = false,
 ) -> Result[Dict[str, NativeCrate], str]:
     """
-    Bind exact native libraries under their crate names and this unit's declared local aliases.
+    Bind exact native libraries under their crate names and this unit's declared local aliases. A metadata check builds
+    no local Rust library, so it binds only those built; a Rust alias the source never imports changes nothing.
 
     1. Every built library, under its crate name.
     2. Every local edge, under the alias this unit names it by.
@@ -399,7 +434,9 @@ pub def unit_natives(
     # 2. A local edge's library is also known by the alias this unit writes it as.
     mut native_facet = facet
     checked_aliases = [loaf.key for loaf in checking_loaves]
-    native_facet.local = [edge for edge in facet.local if edge.key() in built or edge.alias not in checked_aliases]
+    native_facet.local = [
+        edge for edge in facet.local if edge.key() in built or (not metadata_only and edge.alias not in checked_aliases)
+    ]
     for native in facet_bindings(native_facet, built, request.registry)?:
         natives[native.name] = native
     return Ok(natives)
@@ -506,6 +543,7 @@ def checked_units(
     inspect_root: bool,
     published_only: bool,
     registry: RegistryUnits,
+    metadata_only: bool = false,
 ) -> Result[Tuple[list[GraphUnit], Dict[str, Path]], str]:
     """
     Read dependency publications, checking legacy and own Incan units after their dependencies for usable interfaces.
@@ -517,13 +555,16 @@ def checked_units(
     """
     mut paths: list[GraphUnit] = []
     mut interfaces: Dict[str, Path] = {}
+    purpose = root_purpose(facets, request.project)
     for facet in facets:
         declared = rust_facet(facet.project, false, request.manifests)?
         package = declared.package
-        own = inspect_root and facet.project == request.project and facet.domain == DependencyDomain.Target
+        mut own = inspect_root and facet.project == request.project and facet.domain == DependencyDomain.Target
+        if metadata_only:
+            own = inspect_root and facet.is_root(request.project, purpose)
         mut native_directory: Option[Path] = None
         # 1. A dependency with a compiled Loaf contributes the graph it published, and its interface joins the others.
-        if not own:
+        if not own and not metadata_only:
             published = compiled_directory(
                 facet.project,
                 package,
@@ -570,6 +611,7 @@ def checked_units(
             registry=Some(registry),
             reader=request.manifests,
             facets=selected,
+            metadata_only=metadata_only,
         )?
         trace(f"graph checked {package}: {started.elapsed().as_millis()} ms")
         mut selected_path = path

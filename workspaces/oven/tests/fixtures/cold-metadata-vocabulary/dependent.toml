@@ -1,0 +1,6 @@
+[project]
+name = "query_consumer"
+version = "0.1.0"
+
+[dependencies]
+queries = { path = "deps/queries" }
