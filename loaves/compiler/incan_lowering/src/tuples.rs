@@ -56,7 +56,7 @@ pub fn generic_tuple_type(ty: &IncanType) -> Result<PlanType, String> {
     Err(format!("unsupported Body IR type {}", type_name(ty)))
 }
 
-/// Admit only tuple elements whose native scalar layout is already supported.
+/// Admit the primitive and uninhabited elements of an annotation-shaped tuple.
 pub fn tuple_type(elements: &[IncanType]) -> Result<PlanType, String> {
     // Legacy emits a singleton literal as a parenthesized scalar; do not admit a different native layout.
     if elements.len() == 1 {
@@ -65,6 +65,10 @@ pub fn tuple_type(elements: &[IncanType]) -> Result<PlanType, String> {
     let mut types = Vec::with_capacity(elements.len());
     for element in elements {
         let refused = || format!("unsupported Body IR tuple element type {}", type_name(element));
+        if matches!(element, IncanType::Never) {
+            types.push(TupleElement::Never);
+            continue;
+        }
         let IncanType::Primitive(primitive) = element else {
             return Err(refused());
         };
@@ -85,7 +89,7 @@ pub fn tuple_type(elements: &[IncanType]) -> Result<PlanType, String> {
     Ok(PlanType::Tuple(types))
 }
 
-/// A resolved tuple element's scalar, text, collection, nominal, function-pointer or nested tuple layout.
+/// Retain a resolved tuple element's exact layout, including an uninhabited owned slot.
 pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, String> {
     if let Some(kind) = sized_numeric(ty) {
         return Ok(TupleElement::Numeric(kind));
@@ -95,6 +99,7 @@ pub fn tuple_element(ty: &PlanType, source: &IncanType) -> Result<TupleElement, 
         PlanType::Float => TupleElement::Float,
         PlanType::Bool => TupleElement::Bool,
         PlanType::Unit => TupleElement::Unit,
+        PlanType::Never => TupleElement::Never,
         PlanType::String => TupleElement::String,
         PlanType::StrRef => TupleElement::Reference(false, vec![PlanType::NativeStr]),
         PlanType::StringRef => TupleElement::Reference(false, vec![PlanType::String]),

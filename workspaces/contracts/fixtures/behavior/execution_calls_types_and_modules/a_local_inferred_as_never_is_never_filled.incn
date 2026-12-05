@@ -1,0 +1,13 @@
+# behavior: an inferred local whose initializer diverges is never filled (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit while evaluating an inferred local's initializer."""
+    println("first")
+    value = exit(3)
+    println(value)
