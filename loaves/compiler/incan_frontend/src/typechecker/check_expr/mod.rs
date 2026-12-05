@@ -34,6 +34,7 @@ mod body_ir_nominals;
 mod body_ir_reexports;
 mod body_ir_string_slices;
 mod body_ir_values;
+mod bracket_calls;
 mod builtin_method_args;
 mod calls;
 mod collections;

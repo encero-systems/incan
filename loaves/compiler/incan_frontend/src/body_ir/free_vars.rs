@@ -1,12 +1,22 @@
 //! Free-variable analysis for closure and generator bodies: which names a deferred body captures.
 
 use super::{HashSet, ast};
+use crate::typechecker::{CheckedCallTarget, TypeCheckInfo};
+
+/// Captures in first-read order. Before checking, the walk retains both authored possibilities.
+struct FreeVariables<'a> {
+    names: Vec<String>,
+    checked: Option<&'a TypeCheckInfo>,
+}
 
 /// Determine every lexical free variable used after a generator expression's first source, in first-occurrence
 /// order. The initial source is evaluated before constructing [`bir::Rvalue::Generator`] and therefore is not a
 /// deferred capture. Each `for` pattern becomes bound only after its own source expression has been visited, so a
 /// later source/filter/element sees every preceding clause binding but not a name it introduces itself.
-pub(super) fn free_vars_in_generator_deferred_body(generator: &ast::GeneratorExpr) -> Vec<String> {
+pub(super) fn free_vars_in_generator_deferred_body(
+    generator: &ast::GeneratorExpr,
+    checked: &TypeCheckInfo,
+) -> Vec<String> {
     let Some((first, remaining)) = generator.clauses.split_first() else {
         return Vec::new();
     };
@@ -14,7 +24,10 @@ pub(super) fn free_vars_in_generator_deferred_body(generator: &ast::GeneratorExp
     if let ast::ComprehensionClause::For { pattern, .. } = first {
         bind_pattern_names(&pattern.node, &mut bound);
     }
-    let mut free = Vec::new();
+    let mut free = FreeVariables {
+        names: Vec::new(),
+        checked: Some(checked),
+    };
     for clause in remaining {
         match clause {
             ast::ComprehensionClause::For { pattern, iter } => {
@@ -27,7 +40,7 @@ pub(super) fn free_vars_in_generator_deferred_body(generator: &ast::GeneratorExp
         }
     }
     collect_free_vars_in_expr(&generator.expr.node, &mut bound, &mut free);
-    free
+    free.names
 }
 /// Determine every free variable a closure literal's body reads from its enclosing scope, in first-occurrence
 /// source order, given the closure's own declared parameters as the initial bound set. A "free variable" is any
@@ -38,16 +51,20 @@ pub(super) fn free_vars_in_generator_deferred_body(generator: &ast::GeneratorExp
 pub(crate) fn free_vars_in_closure_body(
     params: &[ast::Spanned<ast::Param>],
     body: &ast::Spanned<ast::Expr>,
+    checked: Option<&TypeCheckInfo>,
 ) -> Vec<String> {
     let mut bound: HashSet<String> = params.iter().map(|p| p.node.name.clone()).collect();
-    let mut free = Vec::new();
+    let mut free = FreeVariables {
+        names: Vec::new(),
+        checked,
+    };
     collect_free_vars_in_expr(&body.node, &mut bound, &mut free);
-    free
+    free.names
 }
 /// Record `name` in `free` (in first-occurrence order, deduplicated) unless it is already in `bound`.
-pub(super) fn push_free(name: &str, bound: &HashSet<String>, free: &mut Vec<String>) {
-    if !bound.contains(name) && !free.iter().any(|existing| existing == name) {
-        free.push(name.to_string());
+fn push_free(name: &str, bound: &HashSet<String>, free: &mut FreeVariables<'_>) {
+    if !bound.contains(name) && !free.names.iter().any(|existing| existing == name) {
+        free.names.push(name.to_string());
     }
 }
 /// Collect every name `pattern` binds into `bound`, recursing into every sub-pattern shape.
@@ -94,7 +111,7 @@ pub(crate) fn bind_pattern_names(pattern: &ast::Pattern, bound: &mut HashSet<Str
 /// Expressions that introduce bindings delegate to [`collect_free_vars_in_scoped_expr`], which keeps their bound names
 /// private. This analysis is independent of [`BodyBuilder`]'s binding map; [`free_vars_in_closure_body`] uses its
 /// result to construct explicit capture locals.
-pub(super) fn collect_free_vars_in_expr(expr: &ast::Expr, bound: &mut HashSet<String>, free: &mut Vec<String>) {
+fn collect_free_vars_in_expr(expr: &ast::Expr, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match expr {
         ast::Expr::Ident(name) => push_free(name, bound, free),
         ast::Expr::SelfExpr => push_free("self", bound, free),
@@ -102,10 +119,18 @@ pub(super) fn collect_free_vars_in_expr(expr: &ast::Expr, bound: &mut HashSet<St
             collect_free_vars_in_expr(&l.node, bound, free);
             collect_free_vars_in_expr(&r.node, bound, free);
         }
-        ast::Expr::Unary(_, e) | ast::Expr::Paren(e) | ast::Expr::Try(e) => {
+        ast::Expr::Unary(_, e) | ast::Expr::Paren(e) | ast::Expr::Try(e) | ast::Expr::BracketCallee(e) => {
             collect_free_vars_in_expr(&e.node, bound, free)
         }
         ast::Expr::Call(callee, _, args) => {
+            let callee = match free.checked.map(|facts| facts.checked_call_target(callee)) {
+                Some(
+                    CheckedCallTarget::Direct(head)
+                    | CheckedCallTarget::Indexed(head)
+                    | CheckedCallTarget::Method(head, _),
+                ) => head,
+                None => callee,
+            };
             collect_free_vars_in_expr(&callee.node, bound, free);
             for arg in args {
                 collect_free_vars_in_call_arg(arg, bound, free);
@@ -178,7 +203,7 @@ pub(super) fn collect_free_vars_in_expr(expr: &ast::Expr, bound: &mut HashSet<St
 /// A match reads its subject in the enclosing scope, then walks each guard and body with that arm's own pattern-bound
 /// names. A yielded value is an ordinary nested read and still contributes captures. The caller handles simple
 /// expression forms.
-fn collect_free_vars_in_scoped_expr(expr: &ast::Expr, bound: &mut HashSet<String>, free: &mut Vec<String>) {
+fn collect_free_vars_in_scoped_expr(expr: &ast::Expr, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match expr {
         ast::Expr::If(if_expr) => {
             collect_free_vars_in_expr(&if_expr.condition.node, bound, free);
@@ -259,7 +284,7 @@ fn collect_free_vars_in_scoped_expr(expr: &ast::Expr, bound: &mut HashSet<String
 /// Collect free variables from one call argument's expression, regardless of whether it is positional, named, or an
 /// unpack -- matching [`count_reads_in_call_arg`]'s own "count the expression either way" stance, even though
 /// [`BodyBuilder::lower_positional_args`] itself rejects named/unpack arguments during real lowering.
-pub(super) fn collect_free_vars_in_call_arg(arg: &ast::CallArg, bound: &mut HashSet<String>, free: &mut Vec<String>) {
+fn collect_free_vars_in_call_arg(arg: &ast::CallArg, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match arg {
         ast::CallArg::Positional(e)
         | ast::CallArg::Named(_, e)
@@ -272,11 +297,7 @@ pub(super) fn collect_free_vars_in_call_arg(arg: &ast::CallArg, bound: &mut Hash
 /// [`BodyBuilder::lower_if`]/[`BodyBuilder::lower_while`]) -- a pattern-bound name still shadows an outer name of
 /// the same spelling for anything nested inside the branch this condition gates, so it is bound defensively here
 /// even though the branch itself lowers to `Unsupported`.
-pub(super) fn collect_free_vars_in_condition(
-    cond: &ast::Condition,
-    bound: &mut HashSet<String>,
-    free: &mut Vec<String>,
-) {
+fn collect_free_vars_in_condition(cond: &ast::Condition, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match cond {
         ast::Condition::Expr(e) => collect_free_vars_in_expr(&e.node, bound, free),
         ast::Condition::Let { pattern, value } => {
@@ -291,10 +312,10 @@ pub(super) fn collect_free_vars_in_condition(
 /// every later statement in the *same* block, matching ordinary lexical scoping -- and, symmetrically, does not
 /// leak into a sibling block (an `if`'s `else` body, for instance), since callers always pass a freshly cloned
 /// `bound` per block (see [`collect_free_vars_in_expr`]'s `If`/`Loop` arms).
-pub(super) fn collect_free_vars_in_stmts(
+fn collect_free_vars_in_stmts(
     stmts: &[ast::Spanned<ast::Statement>],
     bound: &mut HashSet<String>,
-    free: &mut Vec<String>,
+    free: &mut FreeVariables<'_>,
 ) {
     for stmt in stmts {
         collect_free_vars_in_stmt(&stmt.node, bound, free);
@@ -304,7 +325,7 @@ pub(super) fn collect_free_vars_in_stmts(
 /// walks (see this module's module-level docs for the covered subset) and extending `bound` wherever that statement
 /// introduces a new binding for the remainder of its enclosing block. Statement kinds outside v0's lowered subset
 /// are not walked and neither read nor bind anything this analysis needs to know about.
-pub(super) fn collect_free_vars_in_stmt(stmt: &ast::Statement, bound: &mut HashSet<String>, free: &mut Vec<String>) {
+fn collect_free_vars_in_stmt(stmt: &ast::Statement, bound: &mut HashSet<String>, free: &mut FreeVariables<'_>) {
     match stmt {
         ast::Statement::Assignment(a) => {
             collect_free_vars_in_expr(&a.value.node, bound, free);

@@ -282,7 +282,7 @@ pub(super) fn local_signature_in_expr(
             .or_else(|| local_signature_in_call_args(args, ast, source, offset)),
         Expr::Binary(left, _, right) => local_signature_in_expr(left, ast, source, offset)
             .or_else(|| local_signature_in_expr(right, ast, source, offset)),
-        Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) => {
+        Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) | Expr::BracketCallee(inner) => {
             local_signature_in_expr(inner, ast, source, offset)
         }
         Expr::Index(base, index) => local_signature_in_expr(base, ast, source, offset)

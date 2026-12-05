@@ -1,4 +1,4 @@
-# behavior: Annotations, operators, parameters and strings receive canonical spacing; wrapped builder lists put each element on its own line.
+# behavior: Annotations, operators, parameters and strings receive canonical spacing; wrapped builder lists put each element on its own line. A bracket call keeps the written operand (#3880).
 # expect-formatted:
 #   const ITEMS: list[int] = [1, 2, 3]
 #   const TEXT: str = "hello"
@@ -24,6 +24,12 @@
 #               ],
 #           )
 #           .finish()
+#
+#
+#   def brackets() -> None:
+#       apply[slot + 1](3)
+#       provider.select[int | str](3)
+#       (apply[slot])(3)
 
 const ITEMS:list[int]=[1,2,3]
 const TEXT:str='hello'
@@ -36,3 +42,7 @@ def greet()->None:
 def descriptors()->None:
     """Keep each long descriptor on its own list line."""
     registry.with_descriptors([Descriptor.named("query.field").in_declaration_body("query").with_receiver("owning-declaration"),Descriptor.named("query.pipe").in_declaration_body("query").with_receiver("owning-declaration")]).finish()
+def brackets()->None:
+    apply[ slot+1 ] (3)
+    provider.select[ int|str ] (3)
+    (apply[ slot ]) (3)

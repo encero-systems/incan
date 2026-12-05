@@ -247,6 +247,7 @@ impl TypeChecker {
             | Expr::Embedded(_)
             | Expr::Try(_)
             | Expr::Paren(_)
+            | Expr::BracketCallee(_)
             | Expr::Constructor(_, _)
             | Expr::FString(_) => {
                 self.errors.push(errors::const_expression_not_allowed(expr.span));

@@ -284,7 +284,7 @@ impl TypeChecker {
     ///
     /// Called before the closure's parameters are defined, so each name resolves in the scope the closure is built in.
     pub(super) fn note_closure_captures(&mut self, params: &[Spanned<Param>], body: &Spanned<Expr>, span: Span) {
-        let captures = free_vars_in_closure_body(params, body)
+        let captures: Vec<_> = free_vars_in_closure_body(params, body, None)
             .iter()
             .filter_map(|name| {
                 let binding = self.check_environment().lookup(name)?;
@@ -299,14 +299,30 @@ impl TypeChecker {
                 })
             })
             .collect();
-        self.capturing_callables.captures.insert(span, captures);
         let reads_self = any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::SelfExpr));
-        let captures_local = free_vars_in_closure_body(params, body).iter().any(|name| {
-            self.lookup_symbol(name)
-                .is_some_and(|symbol| matches!(symbol.kind, SymbolKind::Variable(_)))
-        });
-        if reads_self || captures_local {
+        if reads_self || !captures.is_empty() {
             self.capturing_callables.capturing_closures.insert(span);
+        }
+        self.capturing_callables.captures.insert(span, captures);
+    }
+
+    /// Discard apparent captures from an unused type-argument reading once a bracket call has been checked.
+    /// A capture recorded in the body retains its read or write classification.
+    pub(super) fn retain_checked_bracket_captures(
+        &mut self,
+        params: &[Spanned<Param>],
+        body: &Spanned<Expr>,
+        span: Span,
+    ) {
+        if !any_expr_in_expr(&body.node, |expr| matches!(expr, Expr::BracketCallee(_))) {
+            return;
+        }
+        let free = free_vars_in_closure_body(params, body, Some(&self.type_info));
+        if let Some(captures) = self.capturing_callables.captures.get_mut(&span) {
+            captures.retain(|capture| free.contains(&capture.name));
+            if captures.is_empty() && !free.iter().any(|name| name == "self") {
+                self.capturing_callables.capturing_closures.remove(&span);
+            }
         }
     }
 
@@ -776,7 +792,7 @@ fn returns_capturing_closure(value: &Spanned<Expr>, candidate: &CallableCandidat
                 .map(|param| param.node.name.clone())
                 .collect::<HashSet<_>>();
             collect_local_names(candidate.body, &mut locals);
-            free_vars_in_closure_body(params, body)
+            free_vars_in_closure_body(params, body, None)
                 .iter()
                 .any(|name| locals.contains(name))
         }

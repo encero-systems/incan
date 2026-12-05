@@ -111,6 +111,7 @@ mod trait_bound_relations;
 mod transitive_layouts;
 pub use transitive_layouts::TransitiveLayout;
 mod type_info;
+pub(crate) use type_info::CheckedCallTarget;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;
@@ -263,9 +264,7 @@ enum MemberBindingKind {
 /// Type-owned methods have no instance receiver and are selected only through a type expression. Fields, properties,
 /// and receiver-bearing methods are selected through an instance. Keeping those surfaces distinct lets a model expose
 /// `TimeDelta.days(value)` while retaining `delta.days` as ordinary stored data without weakening collision checks
-/// within either surface. Within the instance surface, Rust and Incan also distinguish a stored field selection
-/// (`value.name`) from an authored method call (`value.name()`); the collision registry preserves that distinction
-/// explicitly when it encounters those two declaration kinds.
+/// within either surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum MemberBindingSurface {
     Type,
@@ -728,6 +727,8 @@ pub struct TypeChecker {
     pub unsafe_depth: usize,
     /// Expression spans where type-like identifiers are valid namespace/type owners.
     pub type_receiver_spans: Vec<crate::ast::Span>,
+    /// Receiver already checked while selecting a bracketed member. Consumed on the ordinary subscript path.
+    prepared_bracket_receiver: Option<(crate::ast::Span, ResolvedType)>,
     /// Expression spans where type-like identifiers are valid value-level `Type[T]` tokens.
     pub type_token_value_spans: Vec<crate::ast::Span>,
     /// The target span of the local partial expression being checked, where a generic function may be named as a value

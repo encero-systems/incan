@@ -446,11 +446,23 @@ impl<'a> Parser<'a> {
     /// Split the final call in a local partial template into a callable target plus keyword presets.
     fn partial_expr_from_call_template(&mut self, template: Spanned<Expr>) -> Result<PartialExpr, CompileError> {
         match template.node {
-            Expr::Call(target, type_args, args) => Ok(PartialExpr {
-                target,
-                type_args,
-                args: self.partial_args_from_call_args(args, template.span)?,
-            }),
+            Expr::Call(mut target, type_args, args) => {
+                if let Expr::BracketCallee(subscript) = target.node {
+                    target = if type_args.is_empty() {
+                        subscript
+                    } else {
+                        match subscript.node {
+                            Expr::Index(base, _) | Expr::Slice(base, _) => base,
+                            _ => subscript,
+                        }
+                    };
+                }
+                Ok(PartialExpr {
+                    target,
+                    type_args,
+                    args: self.partial_args_from_call_args(args, template.span)?,
+                })
+            }
             Expr::MethodCall(receiver, method, type_args, args) => {
                 let target_span = Span::new(receiver.span.start, template.span.end);
                 Ok(PartialExpr {
