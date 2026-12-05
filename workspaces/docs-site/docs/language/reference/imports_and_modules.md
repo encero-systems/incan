@@ -300,9 +300,9 @@ from rust::CRATE [@ "VERSION"] [with ["FEATURE", ...]] import ITEMS
 These refusals are reported when the project builds (`INCAN-C0001`). `rust::core` and `rust::alloc` are refused (`INCAN-I0001`).
 
 ```incan
-import rust::my_crate @ "1.0"
-import rust::tokio @ "1.0" with ["full"]
-from rust::sqlx @ "0.7" with ["runtime-tokio", "postgres"] import Pool
+import rust::regex @ "1.0"
+import rust::serde @ "1" with ["derive"]
+from rust::semver @ "1.0.27" import Version
 ```
 
 ## `import python`
