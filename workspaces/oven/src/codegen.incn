@@ -2,7 +2,7 @@
 
 from rust::std::process import id
 from target_link import cross_link
-from target_selection import cross_target, targets_apple
+from target_selection import build_host, cross_target, targets_apple
 from std.environ import get_or
 from std.fs import Path
 from request_directory import working_directory
@@ -130,10 +130,35 @@ pub def remap_arguments(
         mappings.append((root, f"{SOURCE_PREFIX}/loaves/{name}"))
     if sysroot != "":
         mappings.append((sysroot, str(TOOLCHAIN_PREFIX)))
+        # rustc names the standard library's sources by the sysroot's resolved path. An installed toolchain's sysroot
+        # links into its home's cache, so that path would put the home into every library that inlines them.
+        match Path(sysroot).resolve():
+            Ok(resolved) => mappings.append((resolved.0, str(TOOLCHAIN_PREFIX)))
+            Err(_) => pass
     mut arguments: list[str] = []
     for root, logical in mappings:
         arguments.extend(["--remap-path-prefix", f"{root}={logical}"])
     return Ok(arguments)
+
+
+pub def macro_link_arguments(kind: str, stem: str, linked: list[str]) -> list[str]:
+    """
+    Link a procedural macro library so that nothing in it names where it was linked. Apple's linker writes two
+    paths into a shared library, and its UUID and signature follow from them: the path the library is linked at, as
+    its install name, and the path of every archive it took objects from, the toolchain's standard library inside a
+    home, as its debug map. rustc loads a macro by the path it is given and nothing links against one, so the install
+    name is never followed and is given as `@rpath/<file name>`; a macro is never debugged from that map, so the
+    linker writes none (`-S`).
+    """
+    if kind != "proc-macro":
+        return []
+    mut triple = build_host()
+    for index in range(0, len(linked) - 1):
+        if linked[index] == "--target":
+            triple = linked[index + 1]
+    if "-apple-" not in triple:
+        return []
+    return ["-C", f"link-arg=-Wl,-install_name,@rpath/{stem}.dylib", "-C", "link-arg=-Wl,-S"]
 
 
 pub def compiled_arguments(

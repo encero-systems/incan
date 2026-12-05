@@ -4,7 +4,6 @@ toolchain's libraries, and rustc invocation.
 """
 
 from rust::std::env::consts import OS
-from rust::std::process import Command
 from std.environ import get_or
 from apple_sdk import sdk_paths, selected_sdk
 from compiler_facts import admit_fact, fact_identity
@@ -17,6 +16,7 @@ from std.encoding.hex import hexlify
 from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
+from request_directory import compiler_command
 from git_store import GitStore
 from intake import ManifestReader
 from local_admission import unselected_reads
@@ -814,7 +814,7 @@ pub def invoke_rustc(
     compiler does by itself for the units it compiles (`cross_target.rs`), so the unit records the target's builds.
     """
     held = read_view_locks(project_view_paths(extern_artifacts(arguments)))?
-    mut command = Command.new(rustc)
+    mut command = compiler_command(rustc)?
     mut dual = false
     match driver:
         Some(toolchain) => command = driver_command(toolchain)?

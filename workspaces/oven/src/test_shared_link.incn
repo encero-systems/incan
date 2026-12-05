@@ -6,7 +6,7 @@ from rust::std::string import String as RustString
 from std.encoding.hex import hexlify
 from std.environ import get_or
 from std.fs import Path
-from std.hash import file_digest
+from std.hash import file_digest, sha256
 from bakery import find, find_executable_payload
 from compiler_facts import admit_fact
 from compiler_graph_records import ReceiptProjectionCache
@@ -91,15 +91,20 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
     """
     driver = scratch.joinpath("toolchain").joinpath("driver")
     attempts = scratch.joinpath("attempts")
+    different = scratch.joinpath("different-witness")
     directory = carrier.parent()
-    listed = "{\"schema\":\"incan.native-shared/1\",\"libraries\":[{\"path\":\""
-    witness = listed + carrier.0 + "\",\"identity\":\"stub\"}]}"
+    legacy = "{\"schema\":\"incan.native-shared/1\",\"libraries\":[{\"path\":\""
+    mut witness = legacy + carrier.0 + "\",\"identity\":\"stub\"}]}"
     mut script = "#!/bin/sh\n[ \"${3:-}\" = --source-graph ] && exit 2\n[ \"$1\" = --resident ] && exit 1\n"
     script += f"printf x >> '{attempts.0}'\n"
     if len(programs) == 0:
         script += f"printf 'compiled program ' > \"$4\"\ncat '{attempts.0}' >> \"$4\"\n"
     else:
         assert len(programs) == 2
+        canonical = "{\"schema\":\"incan.native-shared/2\",\"libraries\":[{\"path\":\""
+        digest = hexlify(sha256.digest(b"carrier"))
+        witness = canonical + carrier.0 + "\",\"name\":\"@rpath/" + carrier.name()
+        witness += "\",\"sha256\":\"" + digest + "\"}]}"
         script += f"if [ \"$(cat '{attempts.0}')\" = x ]; then\n"
         script += f"  cp '{programs[0].0}' \"$4\" || exit 1\nelse\n  cp '{programs[1].0}' \"$4\" || exit 1\nfi\n"
         # The ordinary producer associates its successful, silent checker result with the linked descriptor.
@@ -108,7 +113,9 @@ def carrier_toolchain(scratch: Path, carrier: Path, programs: list[Path] = []) -
         script += "  previous=\"$argument\"\ndone\n"
     script += "chmod +x \"$4\"\n"
     script += f"mkdir -p '{directory.0}'\nprintf carrier > '{carrier.0}'\n"
-    script += "printf '%s' '" + witness + "' > \"$4.native-shared.json\"\nexit 0\n"
+    script += f"if [ -f '{different.0}' ]; then\n"
+    script += "  printf '%s\\n' '" + witness + "' > \"$4.native-shared.json\"\n"
+    script += "else\n  printf '%s' '" + witness + "' > \"$4.native-shared.json\"\nfi\nexit 0\n"
     make_directory(driver.parent())?
     write(driver, script)?
     mut chmod = Command.new("/bin/chmod")
@@ -313,6 +320,13 @@ pub def test_a_standalone_unit_linked_again_to_different_bytes_replaces_its_inde
             assert reason.startswith(f"ambiguous unit {retried.identity}:"), reason
             assert first.payload in reason and retried.payload in reason, reason
     assert read(root.joinpath("attempts"))? == "xxx", "a foreign retry started another link"
+    # Even a byte difference with the same JSON value is a different companion under the retained executable.
+    write(root.joinpath("different-witness"), "\n")?
+    io_result(carrier.unlink())?
+    match captured_link(store, unit, toolchain):
+        Ok(_) => return Err("a changed companion was accepted under the same retained executable")
+        Err(reason) => assert "names different unit payload members" in reason, reason
+    assert read(root.joinpath("attempts"))? == "xxxx"
     verify_project_view_retry(root, launcher, test_runner, launcher_payload, test_payload)?
     return Ok(None)
 

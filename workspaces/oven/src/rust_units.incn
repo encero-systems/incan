@@ -21,7 +21,7 @@ from std.environ import get_or
 from std.fs import Path
 from view_lock import read_view_lock
 from std.json import JsonValue
-from codegen import remap_arguments, rust_incremental_arguments, rust_metadata
+from codegen import macro_link_arguments, remap_arguments, rust_incremental_arguments, rust_metadata
 from files import json_text, read
 from home import dependency_artifact_dir, standard_artifact_dir, standard_packages
 from json_fields import field, strings
@@ -790,7 +790,8 @@ pub def library_compile_arguments(
             unit_options = unit_options + link.arguments
     return Ok(
         arguments + outputs + ["--emit", f"link,dep-info={dependencies.0}"] + linked + unit_options
-        + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?,
+        + remap_arguments(facet.project, [], Path(request.rustc).parent().parent().0)?
+        + macro_link_arguments(declared.kind, f"lib{declared.crate_name}-{unit}", linked),
     )
 
 

@@ -93,7 +93,7 @@ def search_path_program(program: str) -> Option[str]:
 
 
 pub def library_witness(binary: Path) -> Path:
-    """The native compiler's exact dynamic-library generations beside a completed development executable."""
+    """The native compiler's file-backed loader members beside a completed development executable."""
     return Path(f"{binary.0}.native-shared.json")
 
 
@@ -101,13 +101,19 @@ pub def carriers_present(store: Path, fact: Fact, binary: Path) -> Result[bool, 
     """
     Whether every library the development executable `binary` of `fact` loads is still in place. The executable loads
     them by path when it starts, so a carrier removed from the shared native store since the link means linking it
-    again. An executable without a loader witness was linked statically and loads none.
+    again. Both witness formats record their launch paths in `libraries[].path`. An executable with no witness
+    was linked without this development linkage policy.
     """
     match fact_file(store, fact, library_witness(Path(binary.name())).0):
         None => return Ok(true)
         Some(witness) =>
             text = witness.read_text("utf-8", "strict").map_err((error) => f"{witness.0}: {error.message()}")?
             document = parse(text).map_err((error) => f"{witness.0}: {error.message()}")?
+            schema = document.require("schema").and_then((value) => value.expect_str()).map_err(
+                (error) => f"{witness.0}: {error.message()}",
+            )?
+            if schema not in ["incan.native-shared/1", "incan.native-shared/2"]:
+                return Err(f"{witness.0}: unsupported native shared-library witness {schema}")
             listed = document.require("libraries").map_err((error) => f"{witness.0}: {error.message()}")?
             for library in listed.expect_array().map_err((error) => f"{witness.0}: {error.message()}")?:
                 loaded = library.require("path").map_err((error) => f"{witness.0}: {error.message()}")?
