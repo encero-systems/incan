@@ -329,7 +329,8 @@ impl TypeChecker {
     /// instantiated receiver.
     ///
     /// [`MethodInfo`] in the symbol table stores `Self` literally. At a call site, `Self` means the concrete receiver
-    /// type (for example the `T` of `List[T]` when calling on a `List[int]` value). Both inherent and trait dispatch
+    /// type (for example the `T` of `List[T]` when calling on a `List[int]` value). A receiverless inherited
+    /// method keeps the declaring type. Both inherent and trait dispatch
     /// use this before [`Self::validate_method_call_args`] and before RFC 054 explicit type-argument substitution and
     /// inference (`check_generic_method_call` in the `calls` submodule).
     ///
@@ -340,6 +341,11 @@ impl TypeChecker {
         method_info: &MethodInfo,
         receiver_ty: &ResolvedType,
     ) -> (Vec<CallableParam>, ResolvedType) {
+        let declaring_receiver = match (&method_info.identity, method_info.receiver) {
+            (Some(member), None) => self.inherited_associated_receiver(receiver_ty, member),
+            _ => None,
+        };
+        let receiver_ty = declaring_receiver.as_ref().unwrap_or(receiver_ty);
         let params = method_info
             .params
             .iter()

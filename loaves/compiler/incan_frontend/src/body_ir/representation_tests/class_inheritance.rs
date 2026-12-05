@@ -38,6 +38,14 @@ fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::
             .iter()
             .all(|entry| entry.method.declaration_name != "increment")
     );
+    assert!(facts.references.resolved_identities.iter().any(|(span, member)| {
+        member.declaration_name == "readings"
+            && facts
+                .references
+                .stable_declaration_contexts
+                .get(span)
+                .is_some_and(|context| context.owner.declaration_name == "Parent")
+    }));
     Ok(())
 }
 
@@ -49,7 +57,8 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
 
     let source = include_str!(
         "../../../../../../workspaces/contracts/fixtures/library/cli_dependencies/inherited_class_receiver/deps/parents/src/lib.incn"
-    );
+    )
+    .replace("add_offset(self.hook())", "add_offset(self.hook() + 0)");
     let publish = |source| -> Result<_, Box<dyn std::error::Error>> {
         let tokens = crate::lexer::lex(source).map_err(|error| format!("{error:?}"))?;
         let program = crate::parser::parse(&tokens).map_err(|error| format!("{error:?}"))?;
@@ -84,8 +93,8 @@ fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(),
         let prepared = prepare_surface(&[module], "parents", "0.1.0", &public, &BTreeSet::new(), true, None)?;
         Ok((owner, read, prepared))
     };
-    let changed = source.replace("+ 10", "+ 20");
-    let (parent, read, initial) = publish(source)?;
+    let changed = source.replace("self.hook() + 0", "self.hook() + 1");
+    let (parent, read, initial) = publish(&source)?;
     let (_, _, edited) = publish(&changed)?;
     let visible = SurfaceReader::open(&initial.bytes)?;
     assert!(matches!(

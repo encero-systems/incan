@@ -8,6 +8,13 @@ use super::{
 };
 use crate::typechecker::ResolvedNamespaceMemberKind;
 
+/// A checked instance member belongs to the class that physically declares it, even when a child exposes it.
+fn class_owns_member(owner: &CanonicalSymbolId, member: &CanonicalSymbolId) -> bool {
+    owner.origin == member.origin
+        && owner.declaration_span.start <= member.declaration_span.start
+        && member.declaration_span.end <= owner.declaration_span.end
+}
+
 impl TypeChecker {
     /// Resolve a declared field on a nominal user-defined type, applying generic substitutions when available.
     ///
@@ -125,17 +132,8 @@ impl TypeChecker {
         identity: CanonicalSymbolId,
     ) {
         let owner = self
-            .type_info
-            .declarations
-            .named_type_identities
-            .get(type_name)
-            .or_else(|| {
-                self.symbols
-                    .lookup(type_name)
-                    .and_then(|symbol| self.symbols.identity_of(symbol))
-            })
-            .or_else(|| self.public_library_type_identities.get(type_name)?.canonical.as_ref())
-            .cloned();
+            .declaring_nominal_member(type_name, &identity)
+            .map(|(_, owner)| owner.clone());
         self.type_info.record_resolved_identity(span, identity);
         if let Some(owner) = owner {
             self.type_info.references.stable_declaration_contexts.insert(
@@ -145,6 +143,106 @@ impl TypeChecker {
                     binding_ordinal: 0,
                 },
             );
+        }
+    }
+
+    /// Retain the declaring source of an inherited callable or constructor field. Ordinary references keep the
+    /// existing declaration and call-shape records for their own receiver.
+    pub(in crate::typechecker::check_expr) fn record_inherited_class_member(
+        &mut self,
+        receiver: &ResolvedType,
+        span: Span,
+        identity: CanonicalSymbolId,
+    ) {
+        match receiver {
+            ResolvedType::Named(name) | ResolvedType::Generic(name, _)
+                if self.inherited_class_parent(name, &identity).is_some() =>
+            {
+                self.record_nominal_member_identity(name, span, identity);
+            }
+            ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) => {
+                self.record_inherited_class_member(inner, span, identity);
+            }
+            _ => self.type_info.record_resolved_identity(span, identity),
+        }
+    }
+
+    /// Select the visible nominal identity without assuming its source spelling is a qualified carrier.
+    fn nominal_member_receiver(&self, type_name: &str) -> Option<&CanonicalSymbolId> {
+        self.type_info
+            .declarations
+            .named_type_identities
+            .get(type_name)
+            .or_else(|| {
+                self.symbols
+                    .lookup(type_name)
+                    .and_then(|symbol| self.symbols.identity_of(symbol))
+            })
+            .or_else(|| self.public_library_type_identities.get(type_name)?.canonical.as_ref())
+    }
+
+    /// A class table contains inherited members. Their canonical declaration site authorizes the next checked
+    /// ancestor lookup when the current receiver's source range does not enclose the member.
+    fn inherited_class_parent(&self, type_name: &str, member: &CanonicalSymbolId) -> Option<&str> {
+        let owner = self.nominal_member_receiver(type_name)?;
+        if class_owns_member(owner, member) {
+            return None;
+        }
+        let TypeInfo::Class(class) = self.lookup_semantic_type_info(type_name)? else {
+            return None;
+        };
+        class.extends.as_deref()
+    }
+
+    /// An inherited associated callable has no instance receiver to specialize. Its `Self` and `cls` stay bound
+    /// to the class that declares it, with the type arguments the checked parent edge supplies.
+    pub(in crate::typechecker::check_expr) fn inherited_associated_receiver(
+        &self,
+        receiver: &ResolvedType,
+        member: &CanonicalSymbolId,
+    ) -> Option<ResolvedType> {
+        let (receiver_name, arguments) = match receiver {
+            ResolvedType::Named(name) => (name, &[][..]),
+            ResolvedType::Generic(name, args) => (name, args.as_slice()),
+            _ => return None,
+        };
+        let (owner, _) = self.declaring_nominal_member(receiver_name, member)?;
+        if owner == receiver_name {
+            return None;
+        }
+        let TypeInfo::Class(parent) = self.lookup_semantic_type_info(owner)? else {
+            return None;
+        };
+        Some(
+            if parent.type_params.is_empty() || parent.type_params.len() != arguments.len() {
+                ResolvedType::Named(owner.to_owned())
+            } else {
+                ResolvedType::Generic(owner.to_owned(), arguments.to_vec())
+            },
+        )
+    }
+
+    /// Follow the checked class chain to the original source owner. A same-named member in another declaration
+    /// cannot authorize a body dependency.
+    fn declaring_nominal_member<'a>(
+        &'a self,
+        type_name: &'a str,
+        member: &CanonicalSymbolId,
+    ) -> Option<(&'a str, &'a CanonicalSymbolId)> {
+        let receiver = self.nominal_member_receiver(type_name)?;
+        let Some(mut ancestor) = self.inherited_class_parent(type_name, member) else {
+            return Some((type_name, receiver));
+        };
+        let mut visited = std::collections::BTreeSet::from([receiver]);
+        loop {
+            let owner = self.nominal_member_receiver(ancestor)?;
+            if !visited.insert(owner) {
+                return None;
+            }
+            if class_owns_member(owner, member) {
+                return Some((ancestor, owner));
+            }
+            ancestor = self.inherited_class_parent(ancestor, member)?;
         }
     }
 
