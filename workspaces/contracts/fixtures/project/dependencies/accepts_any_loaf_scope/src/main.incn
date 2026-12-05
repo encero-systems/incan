@@ -1,13 +1,13 @@
-# behavior: Intake accepts any valid Loaf scope and leaves an unavailable package to resolution.
+# behavior: Intake accepts a Loaf scope outside the well-known scopes and reaches the registry supply check.
 # cli-commands:
 #   oven build .
 # expect-stdout:
 # expect-stderr-contains:
 #   acme/widgets
-#   not published
+#   outside the toolchain's declared registry supply
 # expect-exit: 1
 
 
 def main() -> None:
-    """Remain unbuilt because the accepted dependency has no published version."""
+    """Remain unbuilt because the toolchain does not declare this dependency."""
     pass

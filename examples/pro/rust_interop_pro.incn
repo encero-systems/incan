@@ -13,19 +13,18 @@ If you are new to Rust, use this mental model:
 - `interop:` defines automatic boundary conversions the compiler inserts for you.
 - you usually only need the Rust path, method names, and desired conversion edges.
 
-In this file we demonstrate the full rust interop surface (as introduced by RFC 041) in one file:
+This example combines a Rust-backed type, an interop conversion, capability bounds, and asynchronous calls.
 
 1. rusttype declaration
     Type aliases over opaque Rust types with Incan-visible method surfaces.
     Methods use `pass` as a placeholder for the implementation on the underlying Rust type.
 
 2. interop: edges
-    `from str try <adapter>` — fallible construction from a Rust boundary type.
     `into str via <adapter>` — lossless projection to a Rust boundary type.
     The compiler inserts the adapter call automatically at coercion sites.
 
 3. std.rust capability bounds
-    `T with Send, Sync, Static` — Rust marker traits used as generic bounds.
+    `T with (Send, Sync, Static)` — Rust marker traits used as generic bounds.
     These are compile-time constraints only; no runtime cost, nor glue code.
 
 4. async runtime wrappers
@@ -34,47 +33,26 @@ In this file we demonstrate the full rust interop surface (as introduced by RFC 
 
 **Design note** — str vs &str at rusttype method boundaries:
 Incan's `str` maps to Rust `String`. Rust method signatures come from checked ABI metadata. This example uses
-`Uuid::to_string() -> String` so its declared `str` result matches the Rust method's owned string result.
+`Ipv4Addr::to_string() -> String` so its declared `str` result matches the Rust method's owned string result.
 """
 
 from rust::std::time import Instant
 from rust::std::string import ToString
-from rust::uuid @ "1.0" with ["v4"] import Uuid
+from rust::std::net import Ipv4Addr
 from std.async.task import spawn_blocking
 from std.async.time import sleep, timeout
 from std.rust import Send, Sync, Static
-# ---- RequestId rusttype ----
+# ---- EndpointAddress rusttype ----
 
 
-type RequestId = rusttype Uuid:
-    """
-    Wraps `uuid::Uuid` as an opaque, RFC 4122-compliant request identifier.
+type EndpointAddress = rusttype Ipv4Addr:
+    """Expose Rust's IPv4 address as an opaque Incan type with a string conversion."""
 
-    The interop: block provides safe boundary conversions without glue code:
-
-    - from str: parse a hyphenated UUID string (fallible, via try adapter)
-    - into str: format back to canonical hyphenated form (infallible, via adapter)
-
-    `to_string` is used over `as_str` because Uuid::to_string returns String directly, matching Incan's str = String
-    contract through the checked Rust method signature.
-    """
-
-    # The `pass` bodies mark the methods supplied by Rust.
-    # Implementations are provided by the underlying Rust type (`uuid::Uuid`).
-
-    # Here we declare the interop edges for the RequestId rusttype.
     interop:
-        # We route the incoming str values through our `parse_str` method,
-        # and outgoing str values through our `to_string` method.
-        from str try RequestId.parse_str
-        into str via RequestId.to_string
-
-    def parse_str(raw: str) -> Result[RequestId, str]:
-        """Parse request ID text through the fallible UUID adapter."""
-        pass
+        into str via EndpointAddress.to_string
 
     def to_string(self) -> str:
-        """Return the UUID's owned, hyphenated string representation."""
+        """Return the address in dotted-decimal notation through Rust's ToString implementation."""
         pass
 
 
@@ -82,50 +60,43 @@ type RequestId = rusttype Uuid:
 
 
 # T must be Send + Sync + 'static so it can cross async/thread boundaries.
-def make_tag[T with Send, Sync, Static](label: str, _value: T) -> str:
-    """Build a UUID-tagged label for a value that satisfies all three Rust capability bounds."""
-    return f"{label}/{Uuid.new_v4().to_string()}"
+def make_tag[T with (Send, Sync, Static)](label: str, address: EndpointAddress, _value: T) -> str:
+    """Label an endpoint for a value that satisfies all three Rust capability bounds."""
+    return f"{label}/{address.to_string()}"
 
 
-# ---- Functions that use RequestId ----
+# ---- Functions that use EndpointAddress ----
 
-def describe(req_id: RequestId) -> str:
-    """Render a single typed request ID through its Rust-backed string method."""
-    return req_id.to_string()
+def describe(address: EndpointAddress) -> str:
+    """Return a typed address through its declared string conversion."""
+    return address
 
 
-def format_ids(ids: List[RequestId]) -> str:
-    """Render typed request IDs in input order as a comma-separated list."""
-    mut parts = []
-    for id in ids:
-        parts.append(id.to_string())
-    return ", ".join(parts)
+def endpoint(last_octet: u8) -> EndpointAddress:
+    """Construct a loopback address using Rust's associated constructor."""
+    return Ipv4Addr.new(127u8, 0u8, 0u8, last_octet)
 
 
 # ---- Blocking and async work ----
 
 def blocking_work() -> str:
-    """Generate a synchronous work tag for the blocking thread pool."""
-    rid = Uuid.new_v4()
-    return make_tag("sync", rid)
+    """Generate a tag for work on the blocking thread pool."""
+    return make_tag("sync", endpoint(1u8), 1)
 
 
 async def async_work() -> str:
-    """Suspend briefly before generating an async work tag."""
+    """Suspend briefly before generating a tag for asynchronous work."""
     await sleep(0.01)
-    rid = Uuid.new_v4()
-    return make_tag("async", rid)
+    return make_tag("async", endpoint(2u8), 2)
 
 
 # ---- Entry point ----
 
 async def main() -> None:
-    """Print typed IDs and report the outcomes of blocking work and a time-bounded async task."""
+    """Print an endpoint and report the outcomes of blocking work and a time-bounded async task."""
     started = Instant.now()
 
-    # Demonstrate list of rusttypes + interop-aware formatting
-    ids = [Uuid.new_v4(), Uuid.new_v4(), Uuid.new_v4()]
-    println(f"generated ids: {format_ids(ids)}")
+    println(f"endpoint: {describe(endpoint(1u8))}")
 
     # spawn_blocking: run sync work on the blocking thread-pool
     match await spawn_blocking(blocking_work):
