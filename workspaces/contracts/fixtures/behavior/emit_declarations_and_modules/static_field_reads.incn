@@ -1,0 +1,60 @@
+# behavior: Guarded static reads preserve ordinary values and inspect the selected storage (#4006)
+# expect-stdout:
+#   true
+#   3 2
+#   true true
+#   true
+#   old
+#   Some("new")
+#   7
+#   7
+#   7
+
+from rust::std::sync import Arc
+
+model State:
+    handle: Option[Arc[list[int]]] = None
+    names: Option[str] = Some("old")
+    items: list[int] = [1, 2]
+    outcome: Result[int, str] = Ok(7)
+    record: tuple[Option[int], int] = (Some(7), 7)
+
+    def selected(self) -> tuple[Option[int], int]:
+        return self.record
+
+static STATE: State = State()
+
+def handle() -> Option[Arc[list[int]]]:
+    """Return the current optional handle."""
+    return STATE.handle
+
+def read_outcome(value: Result[int, str]) -> bool:
+    """Inspect an ordinary result argument."""
+    return value.is_ok()
+
+def main() -> None:
+    """Read the statics through value, pattern, comparison and formatting operations."""
+    println(handle() is None)
+    mut local_items = STATE.items
+    local_items.append(3)
+    println(len(local_items), len(STATE.items))
+
+    let alias = STATE
+    println(alias.handle is None, read_outcome(STATE.outcome))
+    println(STATE.items == [1, 2])
+    match STATE.names:
+        case Some(name):
+            STATE.names = Some("new")
+            println(name)
+        case None:
+            println("empty")
+    println(f"{STATE.names}")
+
+    if let Ok(number) = alias.outcome:
+        println(number)
+    match STATE.record:
+        case (Some(number), _):
+            println(number)
+        case (_, _):
+            println("empty")
+    println(STATE.selected()[1])

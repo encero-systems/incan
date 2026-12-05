@@ -134,6 +134,9 @@ impl TypeChecker {
     ) -> ResolvedType {
         let subject_ty = self.check_expr(subject);
         let mut subject_ty = self.settle_open_constructor_sides_in_place(subject, subject_ty);
+        if arms.iter().any(|arm| arm.node.guard.is_some()) {
+            self.require_copyable_static_value(subject, &subject_ty);
+        }
         if matches!(subject_ty, ResolvedType::TypeToken(_)) {
             self.errors.push(errors::type_token_operation_not_supported(
                 "pattern matching",

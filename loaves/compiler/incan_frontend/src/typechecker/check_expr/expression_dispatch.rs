@@ -35,6 +35,7 @@ impl TypeChecker {
                 let ty = self.check_call(callee, type_args, args, expr.span);
                 self.retain_body_ir_reexport_call(expr, errors_before, &ty);
                 self.record_mut_arguments(MutArgumentCallee::Function(callee), expr.span, args);
+                self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_list_use(expr, errors_before);
                 ty
             }
@@ -45,6 +46,7 @@ impl TypeChecker {
                 let errors_before = self.errors.len();
                 let ty = self.check_method_call(base, method, type_args, args, expr.span);
                 self.record_mut_arguments(MutArgumentCallee::Method { receiver: base, method }, expr.span, args);
+                self.require_copyable_static_arguments(args, expr.span);
                 self.retain_body_ir_empty_list_use(expr, errors_before);
                 ty
             }

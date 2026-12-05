@@ -44,9 +44,7 @@ use crate::options::none_operand;
 use crate::plan_indices::plan_index;
 use crate::program_context::ProgramContext;
 use crate::statements::is_nominal_type;
-use crate::static_guards::{
-    FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert, uncloned_enum,
-};
+use crate::static_guards::{FieldCopy, field_copier, field_copy, guarded_dictionary_static, guarded_insert};
 use crate::string_input::{SyntheticFrame, synthetic_builder};
 use crate::type_parameters::merge_instance_requests;
 
@@ -410,10 +408,8 @@ fn read_computed_static(
         _ => {}
     }
     if projected {
-        match guarded_field(builder, value, slot, &ty, span)? {
-            GuardedField::Read(field, owned) => return Ok(read_place(field, owned, span)),
-            GuardedField::Uncloned => return Err("unsupported Body IR static enum field without retained Clone".into()),
-            GuardedField::Unread => {}
+        if let Some((field, owned)) = guarded_field(builder, value, slot, &ty, span)? {
+            return Ok(read_place(field, owned, span));
         }
         // A keyed read borrows the stored dictionary under its guard instead of copying it into a snapshot.
         if let Some(entry) = read_guarded_dictionary_entry(builder, value, slot, &ty, span)? {
@@ -438,16 +434,6 @@ fn read_computed_static(
     target_read(builder, selected, fact, span)
 }
 
-/// What a guarded field read found for one projection.
-enum GuardedField {
-    /// The field copied out under the guard into this frame-owned local, and whether that local owns resources.
-    Read(Place, bool),
-    /// An enum field whose declaration retains no Clone.
-    Uncloned,
-    /// A projection this route does not read: a payload, an index, or a carrier it cannot copy.
-    Unread,
-}
-
 /// Copy one selected field of a model static under its actual shared storage guard, never its unrelated fields: a
 /// plain value is copied and an owned one cloned, into a local of this frame made before any later write.
 fn guarded_field(
@@ -456,9 +442,9 @@ fn guarded_field(
     slot: usize,
     owner: &PlanType,
     span: &SourceSpan,
-) -> Result<GuardedField, String> {
+) -> Result<Option<(Place, bool)>, String> {
     let PlanType::Model(index, name) = owner else {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     };
     let receiver = PlanType::ModelRef(*index, name.clone());
     let fields = field_path(
@@ -468,17 +454,14 @@ fn guarded_field(
         value.projection.len(),
     )?;
     let Some(last) = fields.last() else {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     };
     if fields.iter().any(|field| field.variant >= 0) {
-        return Ok(GuardedField::Unread);
+        return Ok(None);
     }
     let result = last.ty.clone();
-    if uncloned_enum(builder, &result) {
-        return Ok(GuardedField::Uncloned);
-    }
     let Some(copy) = field_copy(builder, &result, span)? else {
-        return Ok(GuardedField::Unread);
+        return Err(format!("invalid checked static field copy for {result:?}"));
     };
     let owned = matches!(copy, FieldCopy::Clone { .. });
     let name = format!(
@@ -497,7 +480,7 @@ fn guarded_field(
     if owned {
         builder.owned.push(output.local);
     }
-    Ok(GuardedField::Read(output, owned))
+    Ok(Some((output, owned)))
 }
 
 /// One synthesized StaticMethod accessor: its name, borrowed receiver, result and the call it makes.
@@ -672,7 +655,7 @@ pub fn computed_static_root(
     }
     let ty = static_carrier(builder, global)?;
     if !value.projection.is_empty()
-        && let GuardedField::Read(field, _) = guarded_field(builder, value, slot, &ty, span)?
+        && let Some((field, _)) = guarded_field(builder, value, slot, &ty, span)?
     {
         return Ok(Some(field));
     }

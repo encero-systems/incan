@@ -1,0 +1,166 @@
+//! Lower an observation of a checked static place inside its existing storage guard.
+
+use incan_mir_plan_native::{
+    Function, Local, Operand, Parameter, Place, PlanType, Projection, RvalueKind, SourceSpan, assign as plan_assign,
+    place as plan_place,
+};
+use incan_semantics_core::SemanticSourceTargetKind;
+use incan_semantics_core::body_ir::{Place as SourcePlace, PlaceElem};
+
+use crate::computed_statics::{guarded_static_call, has_native_static_cell, initialize_module_statics, static_owner};
+use crate::decls::static_slot;
+use crate::frame::{Builder, place_type, read_place, temporary, terminate_call, track_rvalue_moves};
+use crate::layout_types::shared_receiver_type;
+use crate::models::field_path;
+use crate::plan_indices::plan_index;
+use crate::statements::finish_return;
+use crate::static_storage::{snapshot_owns, static_carrier};
+use crate::string_input::{SyntheticFrame, synthetic_builder};
+
+/// A checked cell and a projection that can be observed through a shared loan of that cell.
+pub(crate) struct StaticObservation {
+    slot: usize,
+    receiver: PlanType,
+    place: Place,
+    pub(crate) selected: PlanType,
+}
+
+impl StaticObservation {
+    /// Resolve a static place once, without initializing it or acquiring its guard. Indexed operations retain
+    /// their separate collection lowering so index evaluation never runs under the guard.
+    pub(crate) fn for_place(builder: &Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Option<Self>, String> {
+        let Some(global) = value.global() else {
+            return Ok(None);
+        };
+        if global.identity.kind != SemanticSourceTargetKind::Static {
+            return Ok(None);
+        }
+        let slot = static_slot(&builder.program.statics, global)?;
+        if !has_native_static_cell(&builder.program.statics[slot])
+            || value
+                .projection
+                .iter()
+                .any(|step| matches!(step, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
+        {
+            return Ok(None);
+        }
+        let root = static_carrier(builder, global)?;
+        let receiver = shared_receiver_type(root.clone())?;
+        let fields = field_path(
+            builder.tables(),
+            root.clone(),
+            &value.projection,
+            value.projection.len(),
+        )?;
+        let selected = fields.last().map_or_else(|| root.clone(), |field| field.ty.clone());
+        let projection = if fields.is_empty() {
+            Projection::Deref(root)
+        } else {
+            Projection::DerefFields(fields)
+        };
+        Ok(Some(Self {
+            slot,
+            receiver,
+            place: Place {
+                local: 1,
+                projection,
+                span: span.clone(),
+            },
+            selected,
+        }))
+    }
+
+    /// Run one operation on the selected place. The caller evaluates inputs before locking. The helper borrows
+    /// the static and returns an owned result, so the guard ends before the caller can run any further source code.
+    pub(crate) fn emit(
+        self,
+        builder: &mut Builder,
+        result: PlanType,
+        inputs: Vec<(PlanType, Operand)>,
+        span: &SourceSpan,
+        observe: impl FnOnce(&mut Builder, Place) -> Result<Operand, String>,
+    ) -> Result<Place, String> {
+        let name = format!(
+            "{}__incan_static_observation_{}",
+            builder.name,
+            builder.synthesized.len()
+        );
+        let callee = guarded_static_call(builder, self.slot, name.clone(), false)?;
+        let parameters: Vec<_> = std::iter::once(self.receiver)
+            .chain(inputs.iter().map(|(ty, _)| ty.clone()))
+            .enumerate()
+            .map(|(index, ty)| Parameter {
+                name: format!("__incan_input_{index}"),
+                ty,
+                span: span.clone(),
+            })
+            .collect();
+        let locals = std::iter::once(&result)
+            .chain(parameters.iter().map(|parameter| &parameter.ty))
+            .map(|ty| Local {
+                ty: ty.clone(),
+                span: span.clone(),
+            })
+            .collect();
+        let frame = SyntheticFrame {
+            locals,
+            parameter_count: plan_index(parameters.len()),
+            file: builder.file.clone(),
+            module_identity: builder.module_identity.clone(),
+            unions: std::mem::take(&mut builder.unions),
+            intrinsics: std::mem::take(&mut builder.intrinsics),
+            name: name.clone(),
+            owned: Vec::new(),
+        };
+        let mut observer = synthetic_builder(builder.program.clone(), frame);
+        observer.new_block(span);
+        let emitted = observe(&mut observer, self.place).and_then(|value| {
+            track_rvalue_moves(&mut observer, &RvalueKind::Use(value.clone()));
+            finish_return(&mut observer, value, span)
+        });
+        builder.unions = std::mem::take(&mut observer.unions);
+        builder.intrinsics = std::mem::take(&mut observer.intrinsics);
+        emitted?;
+        builder.externals.append(&mut observer.externals);
+        builder.synthesized.append(&mut observer.synthesized);
+        builder.synthesized.push(Function::new(
+            name,
+            parameters,
+            result.clone(),
+            observer.locals,
+            observer.blocks,
+            span.clone(),
+        ));
+        let owner = static_owner(&builder.program.statics[self.slot]);
+        initialize_module_statics(builder, &owner, span);
+        let output = temporary(builder, result.clone(), span);
+        terminate_call(
+            builder,
+            callee,
+            inputs.into_iter().map(|(_, operand)| operand).collect(),
+            output.clone(),
+            span,
+        );
+        if snapshot_owns(&result) {
+            builder.owned.push(output.local);
+        }
+        Ok(output)
+    }
+}
+
+/// The first ordinary argument borrows storage from the caller for the duration of a guarded observation.
+pub(crate) fn observed_argument(span: &SourceSpan) -> Place {
+    plan_place(2, span)
+}
+
+/// Borrow an observed place exactly once to pass it to a read-only native operation.
+pub(crate) fn borrow_observed_place(
+    builder: &mut Builder,
+    source: Place,
+    span: &SourceSpan,
+) -> Result<Operand, String> {
+    let reference = shared_receiver_type(place_type(&builder.locals, &source))?;
+    let target = temporary(builder, reference, span);
+    builder.emit(plan_assign(target.clone(), RvalueKind::Borrow(source), span));
+    Ok(read_place(target, false, span))
+}

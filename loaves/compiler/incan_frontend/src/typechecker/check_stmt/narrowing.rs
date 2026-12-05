@@ -47,6 +47,9 @@ impl TypeChecker {
             ));
         }
         if let (Some(e), Some(expected)) = (expr, self.symbols.current_return_type().cloned()) {
+            if !matches!(expected, ResolvedType::Ref(_) | ResolvedType::RefMut(_)) {
+                self.require_copyable_static_value(e, &return_ty);
+            }
             self.allow_body_ir_empty_list_return(e, &expected);
             self.record_value_destination_if_compatible(e.span, &return_ty, &expected);
             if matches!(expected, ResolvedType::Function(..)) {

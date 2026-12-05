@@ -164,7 +164,9 @@ mod slice_inputs;
 mod statements;
 mod static_guards;
 mod static_link_exports;
+mod static_matches;
 mod static_methods;
+mod static_observations;
 mod static_storage;
 mod stored_types;
 mod string_conversion;
@@ -189,6 +191,7 @@ mod validation_errors;
 mod value_enum_methods;
 mod value_enums;
 
+pub use explicit_arguments::reference_contract;
 pub use incan_mir_plan_native::{Plan, PlanType, SourceSpan};
 pub use lowering::{UnitContinuation, UnitPlanning};
 pub use method_refusals::{LoafDiagnosticSite, LoafLoweringRefusal, LoafProducerSite};
