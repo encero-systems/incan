@@ -214,7 +214,7 @@ impl TypeChecker {
             self.record_module_namespace_reference(base.span, &module_path);
             // Ensure lowering marks the receiver identifier as a module-path binding.
             if let Some((head, head_span)) = Self::dotted_namespace_head(base) {
-                let _ = self.check_ident(head, head_span);
+                self.check_namespace_head(head, head_span);
             }
             let resolved = match self.resolve_module_namespace_member(&module_path, method) {
                 Ok(resolved) => resolved,

@@ -392,7 +392,7 @@ impl TypeChecker {
             self.record_module_namespace_reference(base.span, &module_path);
         }
         if let Some((head, head_span)) = Self::dotted_namespace_head(base) {
-            let _ = self.check_ident(head, head_span);
+            self.check_namespace_head(head, head_span);
         }
         let resolved = match resolved {
             Ok(resolved) => resolved,
@@ -457,6 +457,11 @@ impl TypeChecker {
             }
             ResolvedNamespaceMemberKind::Symbol(SymbolKind::Module(_)) => {
                 self.type_info.expressions.ident_kinds.insert(span, IdentKind::Module);
+                if !self.is_namespace_position_span(span) {
+                    self.errors.push(errors::module_used_as_value(&callable, span));
+                } else {
+                    self.namespace_name_spans.insert(span);
+                }
                 Some(ResolvedType::Unknown)
             }
             ResolvedNamespaceMemberKind::Method(info) => {

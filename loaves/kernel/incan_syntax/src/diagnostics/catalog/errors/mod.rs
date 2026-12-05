@@ -96,6 +96,7 @@ pub use syntax::{
     unterminated_byte_string_newline, unterminated_escape_sequence, unterminated_fstring, unterminated_fstring_escape,
     unterminated_string, unterminated_string_newline,
 };
+pub use types::module_used_as_value;
 pub use types::{
     AmbiguousMethodBound, AmbiguousMethodFixes, CallableMarkerRefusal, DisplayPosition, GenericBoundTarget,
     MutArgumentPlace, MutParameterChange, MutParameterCopy, MutParameterLabel, NativeCalleeGap, ReadOnlyScrutinee,

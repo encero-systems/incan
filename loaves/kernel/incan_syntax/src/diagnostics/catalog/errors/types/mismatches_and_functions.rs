@@ -341,6 +341,13 @@ pub fn module_not_callable(module: &str, span: Span) -> CompileError {
         .with_hint(format!("Call a function the module declares: {module}.name(...)"))
 }
 
+/// Type error for a name that denotes a module read as a value: a module is a namespace, which cannot be bound, passed,
+/// returned or stored (#3918).
+pub fn module_used_as_value(module: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("'{module}' is a module, which is not a value"), span)
+        .with_hint(format!("Use a member the module declares: {module}.name"))
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

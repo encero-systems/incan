@@ -67,6 +67,8 @@ The source position applies its operation after resolution. A call calls a funct
 
 Refused (`INCAN-T0001`): a namespace does not expose the requested member, including when that member is private, or the head does not provide a namespace for the remaining path. The diagnostic names the namespace and member once. The name `c` bound by `from std.interop import c` is not a module binding; its members, such as `c.i32`, are specified in [`std.interop`](stdlib/interop.md).
 
+A module is a namespace, not a value: it is read only as the head of a qualified name or as a callee. Refused (`INCAN-T0001`): a module named anywhere else, such as `m = math`, `show(math)` or `return math`.
+
 Refused (`INCAN-I0104`): following name links returns to a link already on the active lookup walk. The diagnostic lists the loop in order and identifies where each link is written. A cycle between modules remains accepted when resolving the requested name does not repeat a name link.
 
 ```incan

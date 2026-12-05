@@ -59,6 +59,7 @@ pub use fields_and_aliases::{
     rusttype_foreign_trait_impl_orphan, rusttype_forwarding_generic_trait_blocked,
     rusttype_forwarding_requires_metadata, rusttype_forwarding_trait_not_implemented, rusttype_requires_rust_backing,
 };
+pub use mismatches_and_functions::module_used_as_value;
 pub use mismatches_and_functions::{
     assignment_type_mismatch, async_call_without_await, async_fixture_invalid_yield_shape,
     async_fixture_requires_yield, async_fixture_yield_requires_value, await_outside_async,
