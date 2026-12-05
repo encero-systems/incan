@@ -714,10 +714,8 @@ impl TypeChecker {
                 let value_ty = self
                     .explicit_ownership_value_type(&param_ty)
                     .unwrap_or_else(|| param_ty.clone());
-                let previous_callable_default_context = std::mem::replace(&mut self.checking_callable_default, true);
                 self.check_work.callable_defaults += 1;
                 let default_ty = self.check_expr_with_expected(default, Some(&value_ty));
-                self.checking_callable_default = previous_callable_default_context;
                 if !self.types_compatible(&default_ty, &value_ty)
                     && !self.record_validated_newtype_coercion_if_possible(&default_ty, &value_ty, default.span)
                 {

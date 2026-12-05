@@ -179,13 +179,19 @@ impl TypeChecker {
     ///
     /// This is deliberately stricter than ordinary compatibility: an empty `Set()` or `Dict()` can adopt a
     /// destination's arguments only when the canonical collection identity and arity already agree. Other calls retain
-    /// their existing argument-derived inference so a contextual type never reclassifies the constructor.
+    /// their existing argument-derived inference so a contextual type never reclassifies the constructor. A borrowed
+    /// destination is matched by its referent, as for a collection literal: the call builds the referent and the use
+    /// site takes the borrow.
     fn matching_collection_constructor_args(
         expected_return_ty: Option<&ResolvedType>,
         collection: CollectionTypeId,
         arity: usize,
     ) -> Option<&[ResolvedType]> {
-        let Some(ResolvedType::Generic(name, type_args)) = expected_return_ty else {
+        let referent = match expected_return_ty {
+            Some(ResolvedType::Ref(inner) | ResolvedType::RefMut(inner)) => Some(inner.as_ref()),
+            other => other,
+        };
+        let Some(ResolvedType::Generic(name, type_args)) = referent else {
             return None;
         };
         (collection_type_id(name) == Some(collection) && type_args.len() == arity).then_some(type_args)
@@ -954,5 +960,64 @@ impl TypeChecker {
         };
         self.type_info.record_resolved_collection_constructor(call_span, cid);
         set_ty(elem_ty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TypeChecker;
+    use crate::symbols::ResolvedType;
+    use crate::typechecker::helpers::{dict_ty, list_ty, set_ty};
+
+    /// A function that counts the items it takes as `parameter`, and a `main` that passes it `constructor`.
+    fn counting(parameter: &str, constructor: &str) -> String {
+        format!(
+            "def count(items: {parameter}) -> int:\n    return len(items)\n\n\ndef main() -> None:\n    \
+             println(count({constructor}))\n"
+        )
+    }
+
+    /// The type the checker publishes for the last `constructor` call of `source`, which it must accept.
+    fn published_type(source: &str, constructor: &str) -> Result<Option<ResolvedType>, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|errors| format!("{errors:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+        let mut checker = TypeChecker::new();
+        checker
+            .check_program(&program)
+            .map_err(|errors| format!("{errors:?}"))?;
+        let start = source
+            .rfind(constructor)
+            .ok_or_else(|| format!("the source has no `{constructor}` call"))?;
+        let published = &checker.type_info.expressions.expr_types;
+        Ok(published
+            .iter()
+            .find(|(span, _)| span.start == start && span.end == start + constructor.len())
+            .map(|(_, ty)| ty.clone()))
+    }
+
+    /// An empty constructor passed to a borrowed parameter takes its type arguments from the referent, as for an
+    /// owned parameter.
+    #[test]
+    fn an_empty_constructor_passed_to_a_borrowed_parameter_takes_the_referent_s_type_arguments()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            ("set()", "set[str]", set_ty(ResolvedType::Str)),
+            ("list()", "list[str]", list_ty(ResolvedType::Str)),
+            (
+                "dict()",
+                "dict[str, int]",
+                dict_ty(ResolvedType::Str, ResolvedType::Int),
+            ),
+        ];
+        for (constructor, owned, expected) in cases {
+            for parameter in [owned.to_string(), format!("Borrowed[{owned}]")] {
+                assert_eq!(
+                    published_type(&counting(&parameter, constructor), constructor)?,
+                    Some(expected.clone()),
+                    "`{constructor}` passed as `{parameter}`"
+                );
+            }
+        }
+        Ok(())
     }
 }

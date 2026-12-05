@@ -828,12 +828,6 @@ pub struct TypeChecker {
     /// RFC 113 admits `Registry.entry(...)` only in this declaration context. Keeping the context explicit prevents a
     /// runtime call from masquerading as a complete compiler-checked catalog entry.
     pub checking_registry_entry_static_initializer: bool,
-    /// Whether the active expression is a callable parameter default before an invocation frame exists.
-    ///
-    /// Method defaults are checked inside their enclosing nominal declaration scope, where fields and properties are
-    /// otherwise visible as bare names. The flag keeps those instance-only symbols out of default lookup while
-    /// preserving module declarations and active generic type parameters.
-    pub checking_callable_default: bool,
     /// Const evaluation state machine.
     pub const_eval_state: HashMap<String, const_eval::ConstEvalState>,
     /// Cached const evaluation results.
