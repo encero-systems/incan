@@ -78,15 +78,16 @@ def test_installed_tests_reuse_build_units_only_while_the_installation_has_their
     build = root.joinpath("build-home")
     installed = root.joinpath("verification-home")
     built = build.joinpath(TOOLCHAIN_DIRECTORY).joinpath("native")
-    carried = installed.joinpath(TOOLCHAIN_DIRECTORY).joinpath("native")
+    generation_directory = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    carried = generation_directory.joinpath("native")
     for generation in ["runtime-a", "std-b"]:
         make_directory(built.joinpath(generation))?
     for generation in ["runtime-a", "std-b", "std-c"]:
         make_directory(carried.joinpath(generation))?
     selected = root.joinpath("release-bakery")
-    assert installed_builder_bakery(selected.0, build, installed)? == selected.0
+    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == selected.0
     make_directory(built.joinpath("seed-runtime"))?
-    assert installed_builder_bakery(selected.0, build, installed)? == installed.joinpath("bakery").0
+    assert installed_builder_bakery(selected.0, build, installed, generation_directory)? == installed.joinpath("bakery").0
     return Ok(None)
 
 

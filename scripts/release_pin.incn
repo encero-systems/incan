@@ -1,0 +1,209 @@
+"""
+The bundle `build-toolchain.comic` pins for this host, verified on a clean machine in place of a build from source.
+
+A line's boundary builds its toolchain from source on every host, qualifies it, publishes the bundle and pins it by
+manifest digest. Until the toolchain source changes, that bundle stands in for a build: the release installs it and
+verifies it. The pinned manifest names the commit the bundle was built from, so a checkout whose toolchain source
+differs from that commit is refused instead of being verified with a bundle built from other source.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from build_toolchain_pin import PIN_FILE, BuildToolchainPin, read_pin
+from check_support import json_result, read, required_items, required_text
+from publish_build_toolchain import valid_digest
+from registry_checksums import REGISTRY_CHECKSUMS
+from release_archive_writer import PROJECT as ARCHIVE_WRITER_PROJECT
+from release_helpers import command_text, require_commit
+from release_pin_graph import collect_changed_graphs, graph_refusals, place_changes, program_graph_record
+from release_programs import ReleaseProgram, bundle_programs
+from release_signer import SIGNED_ASSETS
+from release_support import digest, full_sha, write_json
+
+# The pin, the commit it was built from and the checked-out commit, kept beside the release evidence.
+pub const PIN_RECORD: str = "pinned-bundle.json"
+const TOOLCHAIN_ARTIFACT: str = "application/vnd.incan.toolchain.v1"
+const COMMIT_ANNOTATION: str = "dev.incan.toolchain.commit"
+const TARGET_ANNOTATION: str = "dev.incan.toolchain.target"
+const TITLE_ANNOTATION: str = "org.opencontainers.image.title"
+# The committed policy files the release reads into a toolchain from outside its roots: the default trusted publishers
+# it writes into `toolchain.json`, and the pinned Clang it unpacks into the Linux bundle.
+pub const RELEASE_TRUST: str = "scripts/release-trust.json"
+pub const C_TOOLCHAIN_PINS: str = "scripts/c-toolchain.json"
+# Count the compiler, its dependencies and every packed standard Loaf source by path.
+const WHOLE_SOURCE_TREE: str = "loaves/"
+# How many changed paths a refusal names before it counts the rest.
+const NAMED_CHANGES: int = 20
+
+
+pub def bundle_inputs() -> list[str]:
+    """The committed files outside the source trees and program projects that the release reads into a toolchain."""
+    return [REGISTRY_CHECKSUMS, RELEASE_TRUST, C_TOOLCHAIN_PINS, ARCHIVE_WRITER_PROJECT, "loaf.toml"]
+
+
+pub def toolchain_source(path: str, programs: list[ReleaseProgram]) -> bool:
+    """Whether a path is a complete bundle input or belongs to one of the release's program projects."""
+    if whole_source(path):
+        return true
+    for program in programs:
+        if program.contains(path):
+            return true
+    return false
+
+
+def whole_source(path: str) -> bool:
+    """A source tree or committed input that counts independently of every program graph."""
+    return path.startswith(WHOLE_SOURCE_TREE) or path in bundle_inputs()
+
+
+pub def pinned_reference(pin: BuildToolchainPin, target: str) -> Result[str, str]:
+    """This host's reference in the checked-in pin, which must name its manifest by digest."""
+    reference = pin.reference(target)?
+    parts = reference.split("@")
+    if len(parts) != 2 or not valid_digest(parts[1]):
+        return Err(f"{PIN_FILE} must pin {target} by its manifest digest: {reference}")
+    return Ok(reference)
+
+
+pub def manifest_name(reference: str) -> str:
+    """The `repository@digest` form of a pinned `repository:tag@digest`, which fetches the manifest by digest alone."""
+    parts = reference.split("@")
+    mut repository = parts[0]
+    segments = repository.split("/")
+    tag = segments[len(segments) - 1].split(":")
+    if len(tag) == 2:
+        repository = repository[0:len(repository) - len(tag[1]) - 1]
+    return f"{repository}@{parts[1]}"
+
+
+pub def pinned_revision(manifest: JsonValue, target: str, bundle: Path) -> Result[str, str]:
+    """
+    The commit a pinned manifest says its bundle was built from, once the manifest is this host's toolchain and each
+    released asset in `bundle` is the manifest's layer of that name, byte for byte.
+    """
+    artifact = required_text(manifest, "artifactType")?
+    if artifact != TOOLCHAIN_ARTIFACT:
+        return Err(f"the pinned manifest is a {artifact}, not a toolchain bundle")
+    annotations = json_result(manifest.require("annotations"))?
+    pinned_target = required_text(annotations, TARGET_ANNOTATION)?
+    if pinned_target != target:
+        return Err(f"the pinned manifest is the {pinned_target} toolchain, not the {target} one")
+    revision = required_text(annotations, COMMIT_ANNOTATION)?
+    if not full_sha(revision):
+        return Err(f"the pinned manifest names no full source commit: {revision}")
+    layers = required_items(manifest, "layers")?
+    for asset in SIGNED_ASSETS:
+        expected = layer_digest(layers, asset)?
+        actual = "sha256:" + digest(bundle.joinpath(asset))?
+        if actual != expected:
+            return Err(f"the bundle's {asset} is {actual}, but the pinned manifest names {expected}")
+    return Ok(revision)
+
+
+def layer_digest(layers: list[JsonValue], title: str) -> Result[str, str]:
+    """The digest of the manifest layer titled `title`."""
+    for layer in layers:
+        match layer.get("annotations"):
+            Some(annotations) =>
+                match annotations.get(TITLE_ANNOTATION):
+                    Some(name) =>
+                        if json_result(name.expect_str())? == title:
+                            return required_text(layer, "digest")
+                    None => pass
+            None => pass
+    return Err(f"the pinned manifest has no {title} layer")
+
+
+pub def changed_toolchain_sources(
+    repository: Path,
+    revision: str,
+    sha: str,
+    programs: list[ReleaseProgram],
+) -> Result[list[str], str]:
+    """The toolchain source paths whose content differs between the pinned bundle's commit and the checkout."""
+    _ = require_commit(repository, revision, "the pinned bundle's source")?
+    changed = command_text("git", ["-C", repository.0, "diff", "--no-renames", "--name-only", "-z", revision, sha, "--"])?
+    return Ok([path for path in changed.split("\u{0}") if path != "" and toolchain_source(path, programs)])
+
+
+pub def graph_candidates(changed: list[str]) -> list[str]:
+    """Changed program-project sources that may be placed outside the bundle by their source graphs."""
+    return [path for path in changed if path.endswith(".incn") and not whole_source(path)]
+
+
+pub def pinned_source_refusal(revision: str, sha: str, changed: list[str], rules: list[str] = []) -> str:
+    """Name the first changed toolchain source paths, count the rest, and include each graph collection refusal."""
+    mut named: list[str] = []
+    for path in changed:
+        if len(named) < NAMED_CHANGES:
+            named.append(path)
+    mut noun = "paths"
+    if len(changed) == 1:
+        noun = "path"
+    mut text = f"the pinned bundle was built from {revision}, and {sha} differs from it in {len(changed)} toolchain "
+    text += f"source {noun}: {", ".join(named)}"
+    if len(changed) > len(named):
+        text += f" and {len(changed) - len(named)} more"
+    if len(rules) > 0:
+        text += "; " + "; ".join(rules)
+    return text + "; only a build from source at the line's boundary, pinned again, verifies this source"
+
+
+pub def require_pinned_source(
+    repository: Path,
+    source: Path,
+    sha: str,
+    target: str,
+    bundle: Path,
+    output: Path,
+    seed_home: Path,
+) -> Result[str, str]:
+    """
+    Refuse a pinned bundle that does not stand for the checked-out toolchain source, and record the one that does.
+
+    1. Read this host's pin from the checkout and fetch its manifest by digest.
+    2. Require the bundle on disk to be the manifest's layers, and read the commit the manifest names.
+    3. Place changed project sources with the release programs' graphs, then refuse any remaining differences.
+    """
+    # 1. The pin is reviewed with the checkout, and its digest fixes the manifest and so the manifest's annotations.
+    reference = pinned_reference(read_pin(read(source.joinpath(PIN_FILE))?)?, target)?
+    manifest = json_result(JsonValue.parse(command_text("oras", ["manifest", "fetch", manifest_name(reference)])?))?
+
+    # 2. The bundle the workflow pulled must be the one the pin names, whatever directory it was given in.
+    revision = pinned_revision(manifest, target, bundle)?
+
+    # 3. Whole source inputs and non-Incan paths count by path. The rest can be placed by a program graph.
+    programs = bundle_programs().all()
+    changed = changed_toolchain_sources(repository, revision, sha, programs)?
+    candidates = graph_candidates(changed)
+    collections = collect_changed_graphs(candidates, programs, seed_home, source, output)
+    placement = place_changes(changed, candidates, collections)
+    if len(placement.sources) > 0:
+        return Err(pinned_source_refusal(revision, sha, placement.sources, graph_refusals(placement)))
+    record = JsonValue.object(
+        {"reference": JsonValue.string(reference), "revision": JsonValue.string(revision), "source_sha": JsonValue.string(
+            sha,
+        ), "target": JsonValue.string(target), "program_graphs": program_graph_record(placement)},
+    )
+    write_json(output.joinpath(PIN_RECORD), record)?
+    mut other = ""
+    if len(placement.outside_graph) > 0:
+        println(
+            "pinned bundle: changed files outside the built programs' source graphs: " + ", ".join(
+                placement.outside_graph,
+            ),
+        )
+        other = "other "
+    println(f"pinned bundle: {reference}, built from {revision}; no {other}toolchain source differs in {sha}")
+    return Ok(revision)
+
+
+pub def adopt_pinned_bundle(pinned: Path, bundle: Path) -> Result[int, str]:
+    """Copy the pinned bundle's released assets, which carry no signatures, into the release's own bundle directory."""
+    for asset in SIGNED_ASSETS:
+        source = pinned.joinpath(asset)
+        if not source.is_file():
+            return Err(f"the pinned bundle {pinned.0} has no {asset}")
+        _ = source.copy(bundle.joinpath(asset), true, true).map_err((error) => f"cannot {error.message()}")?
+    println(f"pinned bundle: {len(SIGNED_ASSETS)} unsigned assets from {pinned.0}")
+    return Ok(len(SIGNED_ASSETS))

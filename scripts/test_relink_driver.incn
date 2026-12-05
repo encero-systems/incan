@@ -738,8 +738,9 @@ elsif entry == "loaves/toolchain/incan-rustc-driver"
   record(["driver", File.binread("loaves/kernel/incan_lang/relink-marker")])
   puts "binary: #{driver}"
   puts "binary: #{File.join(built, "incan-link")}"
-elsif entry.end_with?("/workspaces/oven")
-  record(["oven", File.binread(File.join(entry, "../../loaves/kernel/incan_lang/relink-marker"))])
+elsif entry.end_with?("/workspaces/oven/src/main.incn")
+  project = File.dirname(File.dirname(entry))
+  record(["oven", File.binread(File.join(project, "../../loaves/kernel/incan_lang/relink-marker"))])
   abort "the fixture builds no Oven"
 else
   abort "unexpected home Oven entry: #{entry}"

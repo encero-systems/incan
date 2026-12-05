@@ -43,12 +43,12 @@ from release_support import (
     counts_json,
     digest,
     finish_step_trace,
-    parse_verification_options,
     require_step,
     run_reserved_steps,
     run_step,
     write_json,
 )
+from verification_options import parse_verification_options
 
 const GIB: int = 1073741824
 const FACET_RESERVATION_BYTES: int = 2 * GIB

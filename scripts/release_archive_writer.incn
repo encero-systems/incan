@@ -28,7 +28,7 @@ from check_support import io_result, json_result, make_directory, read, write
 const INDEX_REPOSITORY: str = "https://github.com/encero-systems/loaves.pub.git"
 # Source archives are OCI blobs of `<SOURCE_REGISTRY>/<scope>/<name>`, addressed by the digest the index pins.
 const SOURCE_REGISTRY: str = "ghcr.io/encero-systems/loaves.pub"
-const PROJECT: str = "scripts/archive-writer-bootstrap.toml"
+pub const PROJECT: str = "scripts/archive-writer-bootstrap.toml"
 # Oven's staged binding requires this transaction directory name and these member names inside it.
 const TRANSACTION: str = "archive-writer-bootstrap"
 
