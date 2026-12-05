@@ -950,6 +950,15 @@ mod frozen {
         let pairs = incan_std_primitives::frozen::FrozenDict::new(&PAIRS);
         assert_eq!(frozen_dict_get(pairs, (3, true)), "first");
         assert!(frozen_dict_contains(pairs, (3, true)));
+
+        static TEXT_KEYS: [((&str, u8), i64); 2] = [(("first", 3), 10), (("first", 3), 20)];
+        let keys = incan_std_primitives::frozen::FrozenDict::new(&TEXT_KEYS);
+        let probe = (text("first"), 3);
+        let same = |stored: &(&'static str, u8), probe: &(String, u8)| {
+            super::super::frozen_key_text_equal(stored.0, &probe.0) && stored.1 == probe.1
+        };
+        assert_eq!(*super::super::borrow_frozen_dict_by(&keys, &probe, same), 10);
+        assert!(super::super::frozen_dict_contains_by(&keys, &probe, same));
     }
 
     static NUMBERS: [(i64, &str); 2] = [(1, "one"), (2, "two")];

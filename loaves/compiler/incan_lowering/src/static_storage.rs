@@ -28,17 +28,19 @@ use crate::computed_statics::{
 use crate::decls::{static_accessors, static_slot};
 use crate::decorator_caches::DecoratorFrame;
 use crate::element_borrows::borrow_element_mut;
+use crate::element_places::has_element_steps;
 use crate::frame::{Builder, external_call, forget_owned, literal, place_type, read_place, temporary, terminate_call};
 use crate::frame_instances::{FunctionNames, append_synthesized, function_names, merge_externals, named_functions};
+use crate::frozen_plan::frozen_observation_type;
 use crate::function_frames::lower_function;
 use crate::hashed_collections::dictionary_value_read;
 use crate::layout_types::{mutable_receiver_type, native_source_type};
 use crate::list_methods::set_list_element;
 use crate::list_values::{list_assignment, list_base_place, list_index_operand, projected_element_read, value_operand};
-use crate::lists::{is_list, is_owned_list, list_element, require_list_shape};
+use crate::lists::{is_owned_list, list_element};
 use crate::lowering::Inventories;
 use crate::matches::read_generic_decorator;
-use crate::models::{field_path, field_step_type, model_type};
+use crate::models::{field_path, model_type};
 use crate::numerics::numeric_carrier;
 use crate::options::none_operand;
 use crate::plan_indices::plan_index;
@@ -279,7 +281,7 @@ fn lower_literal_static(
 
 /// Whether a loaded static value owns resources its frame must drop, rather than being a plain copy.
 pub fn snapshot_owns(ty: &PlanType) -> bool {
-    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit | PlanType::FrozenStr) {
+    if numeric_carrier(ty) || matches!(ty, PlanType::Bool | PlanType::Unit) || frozen_observation_type(ty) {
         return false;
     }
     !callable_copy_type(ty)
@@ -407,8 +409,9 @@ fn read_computed_static(
         }
         _ => {}
     }
+    let indexed = projected && has_element_steps(builder, ty.clone(), &value.projection)?;
     if projected {
-        if let Some((field, owned)) = guarded_field(builder, value, slot, &ty, span)? {
+        if !indexed && let Some((field, owned)) = guarded_field(builder, value, slot, &ty, span)? {
             return Ok(read_place(field, owned, span));
         }
         // A keyed read borrows the stored dictionary under its guard instead of copying it into a snapshot.
@@ -423,7 +426,7 @@ fn read_computed_static(
     if is_collection(&ty) {
         return dictionary_value_read(builder, value, snapshot, span);
     }
-    if is_owned_collection(&ty) {
+    if indexed || is_owned_collection(&ty) {
         return projected_element_read(builder, value, snapshot, 0, span);
     }
     let selected = snapshot_projection(builder, value, snapshot, span)?;
@@ -654,7 +657,9 @@ pub fn computed_static_root(
         return Ok(None);
     }
     let ty = static_carrier(builder, global)?;
+    let indexed = has_element_steps(builder, ty.clone(), &value.projection)?;
     if !value.projection.is_empty()
+        && !indexed
         && let Some((field, _)) = guarded_field(builder, value, slot, &ty, span)?
     {
         return Ok(Some(field));
@@ -669,7 +674,7 @@ pub fn computed_static_root(
     if value.projection.is_empty() {
         return Ok(Some(snapshot));
     }
-    if is_owned_collection(&ty) {
+    if indexed || is_owned_collection(&ty) {
         let selected = projected_element_read(builder, value, snapshot, 0, span)?;
         return Ok(Some(selected_place(selected)?));
     }
@@ -678,32 +683,10 @@ pub fn computed_static_root(
 
 /// The checked carrier a static place selects, without reading the static.
 pub fn computed_static_type(builder: &Builder, value: &SourcePlace, global: &GlobalPlace) -> Result<PlanType, String> {
-    let mut ty = static_carrier(builder, global)?;
-    for projection in &value.projection {
-        match projection {
-            PlaceElem::Index(_) if is_collection(&ty) => {
-                let types = collection_arguments(&ty);
-                if types.len() != 2 {
-                    return Err("unsupported Body IR computed static set indexing".into());
-                }
-                ty = types[1].clone();
-                continue;
-            }
-            PlaceElem::Index(_) if is_list(&ty) => {
-                let (leaf, depth) = require_list_shape(&ty, "unsupported Body IR computed static list indexing")?;
-                ty = list_element(&leaf, depth);
-                continue;
-            }
-            PlaceElem::Index(_) if matches!(ty, PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)) => {
-                ty = crate::element_places::projected_type(builder, ty, projection)?;
-                continue;
-            }
-            PlaceElem::Slice { .. } if is_list(&ty) => continue,
-            _ => {}
-        }
-        ty = field_step_type(builder.tables(), &ty, projection)?;
-    }
-    Ok(ty)
+    let root = static_carrier(builder, global)?;
+    value.projection.iter().try_fold(root, |ty, projection| {
+        crate::element_places::projected_type(builder, ty, projection)
+    })
 }
 
 /// Select a static place's checked field and payload path inside its loaded copy.

@@ -74,6 +74,11 @@ pub fn frozen_set_text_items<T: Display + 'static>(value: FrozenSet<T>) -> Vec<S
     value.as_slice().iter().map(ToString::to_string).collect()
 }
 
+/// Read byte elements as independent buffers in baked order.
+pub fn frozen_set_byte_items<T: Copy + Into<Vec<u8>> + 'static>(value: FrozenSet<T>) -> Vec<Vec<u8>> {
+    value.as_slice().iter().copied().map(Into::into).collect()
+}
+
 /// Measure baked entries, including duplicate-key storage.
 pub fn frozen_dict_length<K: 'static, V: 'static>(value: FrozenDict<K, V>) -> i64 {
     int_length(value.len())
@@ -87,6 +92,11 @@ pub fn frozen_dict_keys<K: Clone + 'static, V: 'static>(value: FrozenDict<K, V>)
 /// Keys' display text in baked order.
 pub fn frozen_dict_text_keys<K: Display + 'static, V: 'static>(value: FrozenDict<K, V>) -> Vec<String> {
     value.as_slice().iter().map(|(key, _)| key.to_string()).collect()
+}
+
+/// Read byte keys as independent buffers without cloning any values.
+pub fn frozen_dict_byte_keys<K: Copy + Into<Vec<u8>> + 'static, V: 'static>(value: FrozenDict<K, V>) -> Vec<Vec<u8>> {
+    value.as_slice().iter().map(|(key, _)| (*key).into()).collect()
 }
 
 /// Find a value by borrowed text identity, cloning only the selected result, or raise KeyError.
@@ -113,6 +123,37 @@ where
         Some(item) => item,
         None => raise_key_error(&format!("'{key}' not found in dict")),
     }
+}
+
+/// Lend the first matching value when baked and observed key carriers need a field-wise comparison.
+pub fn borrow_frozen_dict_by<K: 'static, Q: Debug, V: 'static>(
+    value: &FrozenDict<K, V>,
+    key: &Q,
+    matches: fn(&K, &Q) -> bool,
+) -> &'static V {
+    match value.iter().find(|(stored, _)| matches(stored, key)) {
+        Some((_, value)) => value,
+        None => raise_key_error(&format!("'{key:?}' not found in dict")),
+    }
+}
+
+/// Test a key with the same borrowed field comparisons as a value lookup.
+pub fn frozen_dict_contains_by<K: 'static, Q, V: 'static>(
+    value: &FrozenDict<K, V>,
+    key: &Q,
+    matches: fn(&K, &Q) -> bool,
+) -> bool {
+    value.iter().any(|(stored, _)| matches(stored, key))
+}
+
+/// Compare baked text against an ordinary borrowed string without allocating.
+pub fn frozen_key_text_equal(stored: &'static str, probe: &String) -> bool {
+    stored == probe.as_str()
+}
+
+/// Compare baked bytes against an ordinary borrowed buffer without allocating.
+pub fn frozen_key_bytes_equal(stored: &'static [u8], probe: &Vec<u8>) -> bool {
+    stored == probe.as_slice()
 }
 
 /// Test a borrowed text key.

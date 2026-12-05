@@ -28,6 +28,7 @@ use crate::typechecker::helpers::{
     is_mutable_collection_const_annotation, is_str_like,
 };
 
+mod baked_operators;
 mod const_calls;
 mod const_expressions;
 mod const_operators;
@@ -87,6 +88,14 @@ pub(crate) enum BakedConst {
 }
 
 impl ConstEvalResult {
+    /// Read a folded scalar for aggregate storage without changing scalar publication.
+    fn baked_scalar(&self) -> Option<&ConstValue> {
+        self.value.as_ref().or_else(|| match self.baked.as_deref() {
+            Some(BakedConst::Scalar(value)) => Some(value),
+            _ => None,
+        })
+    }
+
     /// Move the checker result into an enclosing aggregate without copying its already evaluated values.
     fn take_baked(&mut self) -> Option<Arc<BakedConst>> {
         self.baked

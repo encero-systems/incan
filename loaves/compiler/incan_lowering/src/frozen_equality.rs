@@ -10,7 +10,7 @@ use crate::checked_values::scalar_place;
 use crate::element_places::{element_place_type, is_element_place};
 use crate::frame::{Builder, place_type, read_place, temporary};
 use crate::list_values::value_operand;
-use crate::static_storage::computed_static_root;
+use crate::static_storage::{computed_static_root, computed_static_type};
 
 /// Keep a frozen owner or field; a bare baked aggregate gets its existing typed temporary.
 pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Option<Place>, String> {
@@ -30,13 +30,17 @@ pub fn frozen_place(builder: &mut Builder, value: &SourceOperand, span: &SourceS
                     _ => Err("unsupported Body IR frozen element storage".into()),
                 };
             }
-            // Paths outside the checked local-element classifier keep their existing fallback without evaluating them.
-            if read.place.global().is_some()
+            // A tuple index into a static can select a frozen field without being a collection element read.
+            if let Some(global) = read.place.global()
                 && read
                     .place
                     .projection
                     .iter()
                     .any(|projection| matches!(projection, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
+                && !matches!(
+                    computed_static_type(builder, &read.place, global),
+                    Ok(PlanType::FrozenCollection(..))
+                )
             {
                 return Ok(None);
             }

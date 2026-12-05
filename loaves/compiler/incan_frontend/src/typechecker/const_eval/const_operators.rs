@@ -2,9 +2,9 @@
 
 use super::{
     Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
-    ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, const_int, const_str, errors,
-    frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
-    pow_exponent_kind_from_ast, result_numeric_type, strings,
+    ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, baked_operators, const_int,
+    const_str, errors, frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast,
+    numeric_ty_from_resolved, pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
 impl TypeChecker {
@@ -144,7 +144,7 @@ impl TypeChecker {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value: None,
-                baked: None,
+                baked: baked_operators::comparison(op, &left, &right).map(|value| Arc::new(BakedConst::Scalar(value))),
             });
         }
         if matches!(op, BinaryOp::In | BinaryOp::NotIn) && is_str_like(&left.ty) && is_str_like(&right.ty) {
@@ -348,7 +348,7 @@ impl TypeChecker {
                 self.eval_const_bitwise_binary(op, left, right, span)
             }
             BinaryOp::Eq | BinaryOp::NotEq | BinaryOp::Lt | BinaryOp::Gt | BinaryOp::LtEq | BinaryOp::GtEq => {
-                self.eval_const_comparison(left, right, span)
+                self.eval_const_comparison(op, left, right, span)
             }
             BinaryOp::And | BinaryOp::Or => self.eval_const_logical_binary(op, left, right, span),
             BinaryOp::MatMul
@@ -365,7 +365,7 @@ impl TypeChecker {
         }
     }
 
-    /// Select an arithmetic constant's numeric type without taking evaluation away from rustc.
+    /// Select an arithmetic constant's type and retain a known result for enclosing baked data.
     pub(super) fn eval_const_numeric_binary(
         &mut self,
         op: &BinaryOp,
@@ -392,7 +392,8 @@ impl TypeChecker {
                 } else {
                     None
                 };
-                let ty = match result_numeric_type(numeric_op, lhs, rhs, exponent) {
+                let result = result_numeric_type(numeric_op, lhs, rhs, exponent);
+                let ty = match result {
                     NumericTy::Int => ResolvedType::Int,
                     NumericTy::Float => ResolvedType::Float,
                 };
@@ -400,7 +401,8 @@ impl TypeChecker {
                     ty,
                     kind: ConstKind::RustNative,
                     value: None,
-                    baked: None,
+                    baked: baked_operators::arithmetic(op, result, left, right)
+                        .map(|value| Arc::new(BakedConst::Scalar(value))),
                 })
             }
             _ => {
@@ -460,9 +462,10 @@ impl TypeChecker {
         })
     }
 
-    /// Validate comparison compatibility, admitting mixed numeric types and leaving the value to rustc.
+    /// Validate comparison compatibility and retain a known result for aggregate storage.
     pub(super) fn eval_const_comparison(
         &mut self,
+        op: &BinaryOp,
         left: &ConstEvalResult,
         right: &ConstEvalResult,
         span: Span,
@@ -481,7 +484,7 @@ impl TypeChecker {
             ty: ResolvedType::Bool,
             kind: ConstKind::RustNative,
             value: None,
-            baked: None,
+            baked: baked_operators::comparison(op, left, right).map(|value| Arc::new(BakedConst::Scalar(value))),
         })
     }
 
