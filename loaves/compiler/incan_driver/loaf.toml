@@ -7,7 +7,7 @@ incan_lang = { loaf = "incan_lang", path = "../../kernel/incan_lang" }
 internal_models = { loaf = "internal_models", path = "../internal_models" }
 incan_platform = { loaf = "incan_platform", path = "../../platform" }
 incan_semantics_core = { loaf = "incan_semantics_core", path = "../../kernel/incan_semantics_core" }
-incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab", version = "0.6.0-dev.13" }
+incan_vocab = { loaf = "incan_vocab", path = "../../kernel/incan_vocab", version = "0.6.0-dev.14" }
 proc-macro2 = { loaf = "crates-io/proc-macro2", version = "1.0" }
 rustix = { features = ["fs"], loaf = "crates-io/rustix", version = "1.1.4" }
 semver = { loaf = "crates-io/semver", version = "1.0.27" }
@@ -26,7 +26,7 @@ description = "The Incan compiler driver: sessions, checking, Loaf publication a
 license = "Apache-2.0"
 name = "incan_driver"
 private = true
-version = "0.6.0-dev.13"
+version = "0.6.0-dev.14"
 
 [rust]
 edition = "2024"

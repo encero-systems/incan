@@ -10,7 +10,7 @@ from run import Outcome
 # What an expected output line writes for a duration the run prints in seconds, such as the native test harness's
 # `finished in 0.00s`.
 const DURATION: str = "<duration>"
-# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.13`, so a case holds
+# What an expected output line writes for the release version a run prints, such as `0.6.0-dev.14`, so a case holds
 # for the seed of a release as well as for its candidate.
 const VERSION: str = "<version>"
 
@@ -191,7 +191,7 @@ def line_matches(expected: str, actual: str) -> bool:
     """
     Whether a printed line is the expected one. An expected line may hold one placeholder and matches a line with the
     same text around it: `<duration>` stands for a number of seconds such as `0.00s`, and `<version>` for a release
-    version such as `0.6.0-dev.13`.
+    version such as `0.6.0-dev.14`.
     """
     for placeholder in [DURATION, VERSION]:
         parts = expected.split(placeholder)

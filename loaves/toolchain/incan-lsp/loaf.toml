@@ -1,6 +1,6 @@
 [project]
 name = "incan_lsp"
-version = "0.6.0-dev.13"
+version = "0.6.0-dev.14"
 private = true
 license = "Apache-2.0"
 description = "The Incan language server: diagnostics, hover, definitions and semantic tokens over stdio"
