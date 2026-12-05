@@ -131,6 +131,28 @@ def main() -> None:
     Ok(())
 }
 
+/// A None receiver is shown as written and the repair refers to slicing a different value.
+#[test]
+fn a_none_slice_diagnostic_names_none() -> Result<(), Box<dyn std::error::Error>> {
+    let error = one_type_error("def main() -> None:\n    part = None[0:1]\n", &[])?;
+    assert_eq!(error.message, "Type 'None' has no method '__getslice__(...)'");
+    assert_eq!(error.hints(), ["Slice a value whose type supports slicing"]);
+    Ok(())
+}
+
+/// A nested installed nominal carrier is displayed by its source name in either diagnostic style.
+#[test]
+fn a_frozen_list_diagnostic_names_the_reflection_declaration() {
+    use crate::symbols::ResolvedType;
+    use crate::typechecker::canonical_public_library_type_name;
+
+    let field = canonical_public_library_type_name("incan_stdlib_primitives", "primitives::reflection::FieldInfo");
+    let ty = ResolvedType::FrozenList(Box::new(ResolvedType::Named(field)));
+    let checker = TypeChecker::new();
+    assert_eq!(checker.diagnostic_type(&ty), "FrozenList[FieldInfo]");
+    assert_eq!(checker.diagnostic_source_type(&ty), "FrozenList[FieldInfo]");
+}
+
 /// Compare a bound argument's diagnostic to the ordinary annotation diagnostic for the same spelling.
 fn assert_unknown_bound_argument(declaration: &str) -> Result<(), Box<dyn std::error::Error>> {
     let paths = parse("pub type Path = newtype str\n")?;

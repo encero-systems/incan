@@ -412,7 +412,7 @@ impl TypeChecker {
     /// scalar, `None` or a function value. The refusal is the one a model without `__getslice__` already receives,
     /// so a passing check never leaves a slice untyped.
     fn refuse_unsliceable(&mut self, ty: ResolvedType, span: Span) -> ResolvedType {
-        self.errors.push(errors::missing_method(
+        self.errors.push(errors::unsliceable_type(
             &self.diagnostic_source_type(&ty),
             SLICE_HOOK,
             span,
