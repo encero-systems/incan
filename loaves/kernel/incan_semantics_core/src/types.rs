@@ -311,6 +311,16 @@ impl IncanType {
         self.union_members().is_some()
     }
 
+    /// Whether this value type can use inferred shared parameter passing. A nominal's checked Copy derive is
+    /// resolved by the caller, which has its declaration. Open types use the decision of their closed instance.
+    pub fn can_infer_shared_input(&self) -> bool {
+        !self.abi_v0_ownership().is_trivially_copy()
+            && !matches!(
+                self,
+                Self::Ref(_) | Self::RefMut(_) | Self::Function { .. } | Self::TypeVar(_) | Self::SelfType
+            )
+    }
+
     /// Whether MIR lowering gives an inferred shared input of this checked type a shared executable form: a named
     /// model, class, enum or native nominal, and an instantiated native item such as `Mutex[int]`, borrow as a nominal
     /// reference, text as a string reference, and bytes or a list as a list reference.
@@ -513,7 +523,7 @@ pub enum IncanInputAccess {
     Exclusive,
     /// Ownership transfer, or a checked Copy value; never an implicit repair clone.
     Owned,
-    /// Shared access inferred from the complete checked body and published for every caller.
+    /// Shared access inferred from a declaration body or fixed by the input of an ordinary function type.
     ///
     /// Unlike [`Self::Shared`], this is not an explicit source obligation and therefore requires no explicit-input
     /// body profile. Its distinct wire value preserves the authored difference between plain `T` and `Borrowed[T]`.
@@ -580,6 +590,34 @@ impl fmt::Display for IncanCallableParam {
 }
 
 impl IncanCallableParam {
+    /// Select the fixed access of a function-type input, with Copy evidence from the checked nominal layout
+    /// when applicable. Explicit access, native ownership, mutation, and rest positions retain their own ABI.
+    pub fn function_type_access(&self, copy_nominal: bool) -> IncanInputAccess {
+        use incan_lang::lang::types::ownership::{self, OwnershipMode};
+        if self.input_access.is_inferred()
+            && let IncanType::Generic { base, args } = &self.ty
+            && args.len() == 1
+            && let Some(mode) = ownership::from_str(base)
+        {
+            return match mode {
+                OwnershipMode::Owned => IncanInputAccess::Owned,
+                _ => self.input_access,
+            };
+        }
+        if self.input_access == IncanInputAccess::Inferred
+            && self.kind == IncanCallableParamKind::Normal
+            && !self.is_mut
+            && !self.native_owned
+            && !self.has_default
+            && !copy_nominal
+            && self.ty.can_infer_shared_input()
+        {
+            IncanInputAccess::InferredShared
+        } else {
+            self.input_access
+        }
+    }
+
     /// Preserve the source parameter shape while spelling nested types like the enclosing callable.
     fn fmt_with_names<'a>(
         &'a self,

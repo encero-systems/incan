@@ -738,6 +738,17 @@ impl Builder<'_> {
             None if self.uses_ordinary_iteration_access(expression.span) => {
                 self.ordinary_iteration_call(Some(receiver), arguments, incoming)
             }
+            None if self
+                .checker
+                .type_info
+                .protocols
+                .explicit_input_calls
+                .get(&expression.span)
+                .is_some_and(|call| call.kind == super::InputCallKind::Indirect) =>
+            {
+                let incoming = self.expression(receiver, incoming, false)?;
+                self.apply_call(None, arguments, expression.span, incoming)
+            }
             None => self.apply_call(Some(receiver), arguments, expression.span, incoming),
         }
     }

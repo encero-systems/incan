@@ -105,12 +105,14 @@ use crate::body_ir::{
 /// signature built under version 57 takes a reference to a vector where this one takes a slice.
 /// Version 59 records on each method body the trait instantiations it implements. A body built under version 58
 /// records none, so two methods of one signature that implement two instantiations of one trait could not differ.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 59;
+/// Version 60 gives ordinary function-type inputs inferred shared passing. Older callable types embedded in
+/// fields, parameters and other owners can have by-value inputs where this version lends the caller's value.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 60;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
 /// views, conditional profiles or the component carrying a view.
-const OLDEST_SUPPORTED_VERSION: u32 = 58;
+const OLDEST_SUPPORTED_VERSION: u32 = 60;
 
 /// Required-field witnesses transported separately from the legacy positional nominal layout.
 #[derive(Serialize, Deserialize)]

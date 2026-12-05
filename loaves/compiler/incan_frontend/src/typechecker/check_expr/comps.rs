@@ -271,12 +271,13 @@ impl TypeChecker {
             .zip(expected_params.iter())
             .map(|(param, expected)| {
                 let ty = expected.ty.clone();
+                let value = self.callable_owned_input(&ty).unwrap_or(&ty);
                 self.validate_protected_builtin_binding(&param.node.name, param.span);
                 self.symbols.define_with_target_kind(
                     Symbol {
                         name: param.node.name.clone(),
                         kind: SymbolKind::Variable(VariableInfo {
-                            ty: ty.clone(),
+                            ty: value.clone(),
                             is_mutable: false,
                             is_used: false,
                         }),

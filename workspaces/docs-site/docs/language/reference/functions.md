@@ -30,6 +30,8 @@ g: (int) -> int = (x) => x + 1    # accepted
 h: (str) -> int = double          # refused: INCAN-T0001
 ```
 
+A function type determines how each argument is passed. A plain immutable input gives read access. A Copy argument passes by value. For a non-Copy argument the call lends the value, and the caller can use it again after the call. `Owned[T]` transfers a non-Copy argument. `mut` and explicit access modes retain their declared contracts. See [Explicit ownership](explicit_ownership.md#closures).
+
 A closure's parameters take their types from the function type the closure is checked against: the annotated type of the binding, field, element or return it is assigned to; the function type of the parameter it is passed to, with the callee's type parameters that the other arguments fix substituted; and the callback of an `Iterator[T]` method, whose parameter is `T`, a `fold` or `reduce` callback also taking the type of the first argument as its accumulator. An operation on a parameter that its type does not provide is refused (`INCAN-T0001`).
 
 ```incan

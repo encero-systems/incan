@@ -17,6 +17,7 @@ use crate::lists::{is_exclusive_borrow, is_list, parameter_storage_type};
 use crate::native_type_identity::constructor_index;
 use crate::numerics::numeric_carrier;
 use crate::plan_indices::plan_index;
+use crate::slice_inputs::read_only_list_slot;
 use crate::types::primitive_type;
 
 /// The native signature: checked input order and loans, then the owned return contract.
@@ -29,13 +30,9 @@ pub fn function_pointer_type(parameters: &[IncanCallableParam], result: &IncanTy
         } else {
             callable_parameter_type(&constructors, &[], &[], &[], parameter, &[])?
         };
-        signature.push(packed_input(
-            input,
-            parameter.kind,
-            parameter.is_mut,
-            parameter.native_owned,
-            parameter.input_access,
-        )?);
+        let access = parameter.function_type_access(false);
+        let input = packed_input(input, parameter.kind, parameter.is_mut, parameter.native_owned, access)?;
+        signature.push(function_type_list_input(access, result, input));
     }
     signature.push(callable_result(result)?);
     Ok(PlanType::FunctionPointer(signature))
@@ -57,6 +54,15 @@ fn callable_result(ty: &IncanType) -> Result<PlanType, String> {
         return Ok(result);
     }
     callable_component(ty)
+}
+
+/// Use the same slice convention as a required immutable declaration input. Returning a reference
+/// keeps the list's reference carrier so the result can retain the caller's storage.
+pub(crate) fn function_type_list_input(access: IncanInputAccess, result: &IncanType, input: PlanType) -> PlanType {
+    if access == IncanInputAccess::InferredShared && !crate::call_arguments::holds_reference(result) {
+        return read_only_list_slot(input);
+    }
+    input
 }
 
 /// A callable's input as its declaration's frame receives it.
@@ -275,7 +281,7 @@ pub fn return_representation(body: &Body, ty: PlanType) -> Result<PlanType, Stri
 
 /// Validate a closure's retained input and result storage, including shared native model references.
 ///
-/// 1. Validate scalar/text inputs, owned nominals, shared model and collection views, and exclusive `mut` borrows.
+/// 1. Validate scalar/text inputs, owned nominals and the reference carriers this call can pass.
 /// 2. Validate the result's scalar or owned transfer carrier.
 /// 3. Return input types in their checked call order.
 pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String> {
@@ -284,26 +290,8 @@ pub fn closure_arguments(signature: &[PlanType]) -> Result<Vec<PlanType>, String
         return Err("invalid Body IR callable signature without return type".into());
     };
     for input in inputs {
-        if !closure_value_type(input) && !owned_nominal_input(input) {
-            match input {
-                PlanType::ListRef(..)
-                | PlanType::SetRef(_)
-                | PlanType::DictRef(..)
-                | PlanType::ListMutRef(..)
-                | PlanType::SetMutRef(_)
-                | PlanType::DictMutRef(..)
-                | PlanType::StringMutRef
-                | PlanType::Model(..)
-                | PlanType::ModelMutRef(..)
-                | PlanType::ModelRef(..)
-                | PlanType::EnumMutRef(..) => {}
-                _ => {
-                    return Err(
-                        "unsupported Body IR closure input outside scalars, text, models, collection views and borrows"
-                            .into(),
-                    );
-                }
-            }
+        if !closure_value_type(input) && !owned_nominal_input(input) && !borrowed_capture(input) {
+            return Err(format!("unsupported closure input carrier {input:?}"));
         }
     }
     // 2. Validate the result's owned transfer representation.
@@ -480,6 +468,11 @@ pub fn closure_constructor(
 
 /// Read a retained function or callable-object signature; inputs come first and the result is last.
 pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
+    callable_signature_types(ty).map(<[PlanType]>::to_vec)
+}
+
+/// Borrow the argument and result carriers when comparing a callable contract.
+pub(crate) fn callable_signature_types(ty: &PlanType) -> Result<&[PlanType], String> {
     match ty {
         PlanType::FunctionPointer(signature)
         | PlanType::FunctionItem(_, signature)
@@ -490,7 +483,7 @@ pub fn callable_signature(ty: &PlanType) -> Result<Vec<PlanType>, String> {
         | PlanType::BorrowingClosure(signature)
         | PlanType::BorrowingClosureRef(signature)
         | PlanType::ExclusiveClosure(signature)
-        | PlanType::ExclusiveClosureRef(signature) => Ok(signature.clone()),
+        | PlanType::ExclusiveClosureRef(signature) => Ok(signature),
         _ => Err("unsupported Body IR local callable representation".into()),
     }
 }

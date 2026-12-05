@@ -1,4 +1,4 @@
-# behavior: 10 former emit calls and builtins cases run in order, each program from its own module: iterator_adapters, iterator_terminals, logical_operator_precedence, match_arms_and_loop_values_share_one_type, model_argument_beside_rest_parameter, open_result_sides_of_match_subjects_and_loop_iterables, open_result_sides_take_the_enclosing_function_side, ordinal_map_bytes_round_trip, reflection_omits_private_fields, result_combinator_closures_return_constructors
+# behavior: 10 former emit calls and builtins cases run in order from their own modules. Iterator adapters and find lend non-Clone items to ordinary predicates (#3895).
 # expect-stdout:
 #  2 4 6
 #  2
@@ -11,6 +11,10 @@
 #  1 2 3 10 20
 #  1 1 2 2
 #  2 1
+#  true
+#  true
+#  true
+#  true
 #  3
 #  3
 #  6

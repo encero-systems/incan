@@ -106,6 +106,7 @@ pub fn call_callable_place(
             let parameters = &signature[..signature.len() - 1];
             let policy = SlotPolicy {
                 offset: first,
+                accesses: parameters.iter().map(held_argument_access).collect(),
                 ..SlotPolicy::default()
             };
             ordered_slot_operands(builder, binding, arguments, parameters, span, &policy)?
@@ -137,6 +138,16 @@ pub fn call_callable_place(
     }
     let value = place_read(builder, &held.place, held.fact, span)?;
     lower_callable_result(builder, CalleeKind::Value(value), operands, output, result, span)
+}
+
+/// Feed the held signature's shared slots through the declaration call's lending route.
+fn held_argument_access(parameter: &PlanType) -> incan_semantics_core::IncanInputAccess {
+    use incan_semantics_core::IncanInputAccess::{Inferred, InferredShared};
+    if crate::explicit_arguments::reference_contract(parameter).is_ok_and(|(_, writable)| !writable) {
+        InferredShared
+    } else {
+        Inferred
+    }
 }
 
 /// Transfer an owned callable environment once, preserving packed argument and result ownership.

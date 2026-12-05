@@ -111,6 +111,7 @@ mod trait_bound_relations;
 mod transitive_layouts;
 pub use transitive_layouts::TransitiveLayout;
 mod type_info;
+pub(crate) use type_info::semantic_callable_param_from_resolved;
 pub(crate) use type_info::{ClassLayoutInfo, RustCheckedCall, rust_field_default_function};
 mod undetermined_type_params;
 mod union_member_identity;

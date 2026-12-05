@@ -112,7 +112,7 @@ fn float_sum(
     )
 }
 
-/// Drain text until a by-value callable accepts one item, preserving legacy short-circuit behavior.
+/// Lend each text item until the predicate accepts one, leaving the rest unpolled.
 fn text_any(
     builder: &mut Builder,
     source: Operand,
@@ -125,7 +125,7 @@ fn text_any(
         return Err("invalid Body IR generator any arguments".into());
     };
     require_result(builder, &output, &PlanType::Bool)?;
-    let signature = vec![PlanType::String, PlanType::Bool];
+    let signature = vec![PlanType::StringRef, PlanType::Bool];
     let callable = adapter_callable(builder, predicate, signature.clone(), span)?;
     let pointer = PlanType::FunctionPointer(signature);
     let path = "incan_native_runtime::any_text_callable_generator";

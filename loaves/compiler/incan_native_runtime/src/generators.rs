@@ -199,26 +199,26 @@ pub fn flat_map_int_set_generator(values: Generator<i64>, expand: fn(i64) -> Has
     Generator::new(values.flat_map(expand))
 }
 
-/// Transform owned text through a callable taking each item by value.
-pub fn map_text_callable_generator<U: 'static, F: Fn(String) -> U + 'static>(
-    values: Generator<String>,
+/// Lend each polled item to a mapper, holding the item through the invocation.
+pub fn map_shared_callable_generator<T: 'static, U: 'static, F: Fn(&T) -> U + 'static>(
+    values: Generator<T>,
     transform: F,
 ) -> Generator<U> {
-    Generator::new(values.map(transform))
+    Generator::new(values.map(move |value| transform(&value)))
 }
 
 /// Expand owned text lazily through a list-returning callable.
-pub fn flat_map_text_callable_generator<U: 'static, F: Fn(String) -> Vec<U> + 'static>(
+pub fn flat_map_text_callable_generator<U: 'static, F: Fn(&String) -> Vec<U> + 'static>(
     values: Generator<String>,
     expand: F,
 ) -> Generator<U> {
-    Generator::new(values.flat_map(expand))
+    Generator::new(values.flat_map(move |value| expand(&value)))
 }
 
 /// Stop at the first accepted text item, leaving later items unpolled.
-pub fn any_text_callable_generator<F: Fn(String) -> bool>(values: Generator<String>, predicate: F) -> bool {
+pub fn any_text_callable_generator<F: Fn(&String) -> bool>(values: Generator<String>, predicate: F) -> bool {
     let mut values = values;
-    values.any(predicate)
+    values.any(|value| predicate(&value))
 }
 
 /// Pair source items with signed positions lazily.

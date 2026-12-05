@@ -9,6 +9,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 
 mod admission;
 mod builtins;
+mod callable_inputs;
 mod checked;
 mod copy;
 pub(super) mod defaults;
@@ -231,7 +232,12 @@ impl TypeChecker {
         let requires_explicit_flow = requires_declared_flow
             || self.type_info.protocols.explicit_input_calls.values().any(|call| {
                 call.owner.as_ref() == Some(&identity)
-                    && call.kind == InputCallKind::Explicit
+                    && (call.kind == InputCallKind::Explicit
+                        || call.kind == InputCallKind::Indirect
+                            && call
+                                .parameters
+                                .iter()
+                                .any(|parameter| self.callable_owned_input(&parameter.ty).is_some()))
                     && !self.refused_ownership_authorities.contains(&call.callee)
             });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
@@ -534,7 +540,16 @@ impl TypeChecker {
             }
             Type::Function(parameters, result) => {
                 for parameter in parameters {
-                    self.refuse_unimplemented_ownership_annotation(parameter);
+                    // An Owned input belongs to the function type's invocation, not to the storage that holds the
+                    // callable.
+                    if let Type::Generic(name, arguments) = &parameter.node
+                        && self.explicit_ownership_mode(name) == Some(OwnershipMode::Owned)
+                        && let [value] = arguments.as_slice()
+                    {
+                        self.refuse_unimplemented_ownership_annotation(value);
+                    } else {
+                        self.refuse_unimplemented_ownership_annotation(parameter);
+                    }
                 }
                 self.refuse_unimplemented_ownership_annotation(result);
             }

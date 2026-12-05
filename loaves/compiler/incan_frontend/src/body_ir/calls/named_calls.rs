@@ -1,5 +1,9 @@
 //! Call lowering entry points and named, intrinsic, local-callable and declared calls, and display arguments.
 
+use incan_semantics_core::CanonicalSymbolId;
+
+use crate::typechecker::semantic_callable_param_from_resolved;
+
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BoundNamedCall, BuiltinFnId, CallLoweringSite, CollectionTypeId,
     DeclaredSlot, DirectCallDeclaration, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind,
@@ -425,7 +429,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         };
-        let slots: Vec<DeclaredSlot> = params.iter().map(DeclaredSlot::from_semantic_param).collect();
+        let slots = self.function_value_slots(&params);
 
         // Source evaluation observes the callable value before its arguments. The target read also performs the
         // one ownership/last-use decision for that lexical environment, which `CallableTarget::Local` preserves
@@ -435,7 +439,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let (fact, last_use) = self.ownership_fact_for_place(&place, &self.locals[local.index()].ty.clone());
         let target = self.type_info.resolved_identity(callee.span).cloned();
         let explicit = self.bind_explicit_input_args(target.as_ref(), args, span, scope, out);
-        let (mut operands, binding) = match explicit.unwrap_or_else(|| {
+        let (operands, binding) = match explicit.unwrap_or_else(|| {
             self.bind_declared_args(&format!("local callable `{name}`"), Some(slots), args, scope, out)
         }) {
             Ok(bound) => bound,
@@ -443,12 +447,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 return self.unsupported_operand(description, scope, hir_span_value, out);
             }
         };
-        let shared = params
-            .iter()
-            .enumerate()
-            .filter_map(|(index, parameter)| matches!(parameter.ty, IncanType::Ref(_)).then_some(index))
-            .collect::<Vec<_>>();
-        self.share_argument_slots(&mut operands, &binding, &shared);
         let callee = bir::Callee::Function(bir::CallableTarget::Local(bir::LocalCallableTarget {
             operand: bir::PlaceOperand { place, fact, last_use },
             binding,
@@ -787,6 +785,17 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
 }
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
+    /// Bind an evaluated callable's source parameters using the same input convention as its frame.
+    pub(super) fn function_value_slots(
+        &self,
+        params: &[incan_semantics_core::IncanCallableParam],
+    ) -> Vec<DeclaredSlot> {
+        params
+            .iter()
+            .map(|parameter| DeclaredSlot::from_function_value_param(parameter, self.reads_as_copy(&parameter.ty)))
+            .collect()
+    }
+
     /// Call the callable a receiver's field holds, `self.callback(value)`, when the checker marked the call with that
     /// field's identity because the receiver's type declares no method of the name (#2948). The field is read in place
     /// and the value it holds is called; its arguments bind to the callable's checked parameters.
@@ -798,20 +807,26 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> Option<bir::Operand> {
         let (args, span, scope) = (call.args, call.span, call.scope);
-        self.type_info
+        let identity = self
+            .type_info
             .resolved_identity(span)
             .filter(|identity| identity.kind == SemanticSourceTargetKind::Field)?;
         let slots = self
             .type_info
             .body_ir_call_site_callable_params(span)?
             .iter()
-            .map(DeclaredSlot::from_checked_param)
+            .map(|parameter| {
+                let mut semantic = semantic_callable_param_from_resolved(parameter);
+                semantic.ty = self.checked_type(&parameter.ty);
+                semantic
+            })
             .collect::<Vec<_>>();
+        let slots = self.function_value_slots(&slots);
         let mut place = self.lower_checked_field_base(recv, span, scope, out);
         place
             .projection
             .extend(self.lower_checked_field_projections(recv, name, span));
-        Some(self.call_stored_callable(place, slots, args, span, scope, out))
+        Some(self.call_stored_callable(place, slots, Some(identity), args, span, scope, out))
     }
 
     /// Call a stored instance field in place. A property or module storage read is evaluated by the ordinary
@@ -839,12 +854,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return None;
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = self.function_value_slots(&params);
         let mut place = self.lower_checked_field_base(base, expression.span, scope, out);
         place
             .projection
             .extend(self.lower_checked_field_projections(base, name, expression.span));
-        Some(self.call_stored_callable(place, slots, args, span, scope, out))
+        let identity = self.type_info.resolved_identity(expression.span);
+        Some(self.call_stored_callable(place, slots, identity, args, span, scope, out))
     }
 
     /// Bind a stored callable's arguments and call the value its place holds, borrowing that place for the call.
@@ -852,22 +868,20 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         &mut self,
         place: bir::Place,
         slots: Vec<DeclaredSlot>,
+        identity: Option<&CanonicalSymbolId>,
         args: &[ast::CallArg],
         span: ast::Span,
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         let hir_span_value = hir_span(span);
-        let shared = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| matches!(slot.ty, IncanType::Ref(_)).then_some(index))
-            .collect::<Vec<_>>();
-        let (mut operands, binding) = match self.bind_declared_args("stored callable", Some(slots), args, scope, out) {
+        let checked = self.bind_explicit_input_args(identity, args, span, scope, out);
+        let (operands, binding) = match checked
+            .unwrap_or_else(|| self.bind_declared_args("stored callable", Some(slots), args, scope, out))
+        {
             Ok(bound) => bound,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
         };
-        self.share_argument_slots(&mut operands, &binding, &shared);
         let callee = bir::Callee::Function(bir::CallableTarget::Local(bir::LocalCallableTarget {
             operand: bir::PlaceOperand {
                 place,

@@ -359,7 +359,7 @@ def label_width(name: Borrowed[str], pad: int) -> int:
     return width(1) + width(2)
 ```
 
-A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit modes and result sources of the callables it describes. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
+A closure that would outlive a place it borrows, by being returned from the body, stored in a value that outlives that place or passed to a callee that keeps it, is refused with `INCAN-T0123`. A callable type preserves the explicit modes and result sources of the callables it describes. A plain immutable input of a callable type gives read access. A non-Copy argument is lent for the call, and a Copy argument passes by value. An `Owned[T]` input transfers a non-Copy argument. Callable assignment preserves explicit input modes, including when both input types name the same underlying value type. An explicitly written callable annotation that cannot express a dependency of the closure it receives is refused with `INCAN-T0123`, naming the missing source relationship.
 
 ## Native calls
 

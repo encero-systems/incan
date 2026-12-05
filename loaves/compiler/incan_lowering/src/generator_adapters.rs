@@ -181,24 +181,24 @@ fn map_adapter(
     let result = builder.locals[table_position(output.local)].ty.clone();
     let mapped = source_element(&result)?;
     let element = source_element(&source_type)?;
-    let signature = vec![element.clone(), mapped.clone()];
+    let slot = shared_mapper_slot(builder, &transform, &element)?;
+    let signature = vec![slot.clone(), mapped.clone()];
     let pointer = adapter_callable(builder, transform, signature.clone(), span)?;
-    if let PlanType::Model(..) = element {
-        return map_model_adapter(builder, source, pointer, &element, &mapped, result, output, span);
-    }
-    if element == PlanType::String {
-        let name = "map_text_callable_generator";
-        return text_callable_adapter(
+    if slot != element {
+        return generator_with_callable(
             builder,
-            name,
+            "map_shared_callable_generator",
             source,
             source_type,
             pointer,
-            mapped,
+            vec![element, mapped],
             result,
             output,
             span,
         );
+    }
+    if let PlanType::Model(..) = element {
+        return map_model_adapter(builder, source, pointer, &element, &mapped, result, output, span);
     }
     let name = format!("map_{}_generator", element_family(&element)?);
     generator_runtime_call(
@@ -212,6 +212,23 @@ fn map_adapter(
         span,
     );
     Ok(())
+}
+
+/// Recover the mapper's shared slot from the checked callable. Scalar and Copy-model slots keep their
+/// by-value representation.
+fn shared_mapper_slot(builder: &Builder, transform: &Operand, element: &PlanType) -> Result<PlanType, String> {
+    match element {
+        PlanType::String => Ok(PlanType::StringRef),
+        PlanType::Model(index, name) => {
+            let shared = PlanType::ModelRef(*index, name.clone());
+            let callable = value_type(builder, transform)?;
+            if callable_signature(&callable).and_then(|signature| signature.first()) == Some(&shared) {
+                return Ok(shared);
+            }
+            Ok(element.clone())
+        }
+        _ => Ok(element.clone()),
+    }
 }
 
 /// Keep a model mapper lazy by forwarding each polled owned element through the existing generic step chain.
@@ -318,16 +335,16 @@ fn flat_map_adapter(
     let (leaf, depth) = require_generator(&result)?;
     let mapped = generator_element(&leaf, depth);
     if source_type == PlanType::Generator(ListLeaf::Str, 0) {
-        let signature = vec![PlanType::String, PlanType::List(leaf, depth + 1)];
+        let signature = vec![PlanType::StringRef, PlanType::List(leaf, depth + 1)];
         let pointer = adapter_callable(builder, expand, signature, span)?;
         let name = "flat_map_text_callable_generator";
-        return text_callable_adapter(
+        return generator_with_callable(
             builder,
             name,
             source,
             source_type,
             pointer,
-            mapped,
+            vec![mapped],
             result,
             output,
             span,
@@ -391,22 +408,22 @@ fn expansion_result(builder: &Builder, expand: &Operand) -> Result<PlanType, Str
     }
 }
 
-/// Instantiate the runtime's by-value text callable boundary with the checked result and function-pointer types.
+/// Instantiate a generator that lends each element through the checked function pointer.
 #[allow(clippy::too_many_arguments)] // The adapter's runtime name, both inputs with their types, result and output.
-fn text_callable_adapter(
+fn generator_with_callable(
     builder: &mut Builder,
     name: &str,
     source: Operand,
     source_type: PlanType,
     callable: Operand,
-    element: PlanType,
+    mut types: Vec<PlanType>,
     result: PlanType,
     output: Place,
     span: &SourceSpan,
 ) -> Result<(), String> {
     let pointer = value_type(builder, &callable)?;
     let path = format!("incan_native_runtime::{name}");
-    let types = vec![element, pointer.clone()];
+    types.push(pointer.clone());
     builder.externals.push(ExternalFunction {
         path: path.clone(),
         type_arguments: types.clone(),

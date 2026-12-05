@@ -77,7 +77,7 @@ pub use semantic_artifacts::{
     ConstArtifacts, DerivationArtifacts, ExpressionArtifacts, ReferenceArtifacts, TraitArtifacts,
 };
 use semantic_facts::callable_param_needs_boundary_snapshot;
-pub(in crate::typechecker) use semantic_facts::semantic_callable_param_from_resolved;
+pub(crate) use semantic_facts::semantic_callable_param_from_resolved;
 pub use semantic_facts::semantic_type_from_resolved;
 
 /// Capture reusable typechecking output for later compiler stages.

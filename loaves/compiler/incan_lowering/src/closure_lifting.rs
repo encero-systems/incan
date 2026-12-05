@@ -15,7 +15,7 @@ use crate::callable_values::{callable_object, owned_callable_value};
 use crate::checked_values::{partial_flags, scalar_place, target_read};
 use crate::closures::{
     borrowed_capture, callable_signature, closure_arguments, closure_capture_type, closure_constructor,
-    exclusive_capture, function_assignment, packed_input, reference_capture,
+    exclusive_capture, function_assignment, reference_capture,
 };
 use crate::collections::is_owned_collection;
 use crate::element_places::is_element_place;
@@ -33,7 +33,7 @@ use crate::layout_types::shared_receiver_type;
 use crate::list_iteration::frozen_list_snapshot;
 use crate::list_methods::borrowed_list_generator_call;
 use crate::list_values::{list_borrow, value_operand};
-use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape, parameter_storage_type};
+use crate::lists::{is_exclusive_borrow, is_owned_list, list_element, list_shape};
 use crate::partial_callables::{bind_defaulted_parameter, default_flags, record_partial, with_supplied_flags};
 use crate::plan_indices::{plan_index, table_position};
 use crate::shared_callables::{record_scalar_closure, scalar_capture};
@@ -487,21 +487,9 @@ fn bind_closure_parameters(
     for parameter in parameters {
         let destination = i64::from(parameter.local.0) + 1 + count;
         if let CallableParamDefault::Required = parameter.default {
-            let declared = lifted.locals[table_position(destination)].ty.clone();
-            // A closure checked against a callable type whose input is `mut` takes that input as the borrow too.
-            let mutable = parameter.mutable || parameter_storage_type(&declared, true) == arguments[position];
-            let mut storage = parameter_storage_type(&declared, mutable);
-            if parameter.native_owned || parameter.input_access != IncanInputAccess::Inferred {
-                storage = packed_input(
-                    declared,
-                    parameter.kind,
-                    parameter.mutable,
-                    parameter.native_owned,
-                    parameter.input_access,
-                )?;
-            }
             let argument = plan_index(position) + 1;
-            bind_closure_input(lifted, destination, argument, &arguments[position], &storage, span)?;
+            let storage = &arguments[position];
+            bind_closure_input(lifted, destination, argument, storage, storage, span)?;
             position += 1;
         } else {
             // The supplied flag comes first, then the value it describes.

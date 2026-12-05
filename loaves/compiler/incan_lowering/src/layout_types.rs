@@ -253,13 +253,9 @@ fn source_function_type(
     let mut signature = Vec::with_capacity(parameters.len() + 1);
     for parameter in parameters {
         let input = native_source_type(constructors, nominals, enums, unions, &parameter.ty, intrinsics, "")?;
-        signature.push(semantic_input(
-            input,
-            parameter.kind,
-            parameter.is_mut,
-            parameter.native_owned,
-            parameter.input_access,
-        )?);
+        let access = parameter.function_type_access(callable_input_is_copy(&input, nominals, enums));
+        let input = semantic_input(input, parameter.kind, parameter.is_mut, parameter.native_owned, access)?;
+        signature.push(crate::closures::function_type_list_input(access, result, input));
     }
     signature.push(native_source_type(
         constructors,
@@ -271,6 +267,21 @@ fn source_function_type(
         "",
     )?);
     Ok(PlanType::FunctionPointer(signature))
+}
+
+/// Use exactly the Copy derive of the nominal selected by native layout. Structural Copy values use the
+/// scalar decision made before layout.
+fn callable_input_is_copy(input: &PlanType, nominals: &[NominalDeclaration], enums: &[SourceEnumDeclaration]) -> bool {
+    use incan_lang::lang::derives::DeriveId::Copy;
+    match input {
+        PlanType::Model(index, _) => nominals
+            .get(table_position(*index))
+            .is_some_and(|nominal| crate::decls::has_derive(&nominal.derives, Copy)),
+        PlanType::Enum(index, _) => enums
+            .get(table_position(*index))
+            .is_some_and(|nominal| crate::decls::has_derive(&nominal.derives, Copy)),
+        _ => false,
+    }
 }
 
 /// Lower one canonical ownership wrapper to the physical reference mode selected by its registry identity.

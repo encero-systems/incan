@@ -150,7 +150,10 @@ pub fn lower_local_assignment(
     if in_place_iteration_binding(builder, &target, value, span)? {
         return Ok(());
     }
-    if let Some((name, ty, declaration_name)) = source_function_item(module, builder, value, span)? {
+    if let Some((name, ty, declaration_name)) = source_function_item(module, builder, value, span)?
+        && crate::closures::callable_signature_types(&ty)?
+            == crate::closures::callable_signature_types(&builder.locals[table_position(target.local)].ty)?
+    {
         return assign_function_item(builder, target, (name, ty, declaration_name), span);
     }
     match value {

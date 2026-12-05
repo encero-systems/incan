@@ -323,6 +323,23 @@ fn explicit_call_arguments_use_selected_value_types() -> Result<(), Box<dyn std:
         checker.type_info.protocols.explicit_input_calls.is_empty(),
         "failed overload selection must discard candidate ownership facts"
     );
+    let unchanged_call = "    take(value)\n    return value\n";
+    let direct =
+        format!("def take(value: Owned[str]) -> None:\n    pass\ndef transfer(value: str) -> str:\n{unchanged_call}");
+    let held = format!("def transfer(take: (Owned[str]) -> None, value: str) -> str:\n{unchanged_call}");
+    let mut messages = Vec::new();
+    for source in [&direct, &held] {
+        let checker = checked(source)?;
+        assert_eq!(checker.errors.len(), 1, "{source}\n{:?}", checker.errors);
+        let conflict = checker.errors.first().ok_or("missing transfer diagnostic")?;
+        assert_eq!(conflict.stable_code(), Some("INCAN-T0126"));
+        assert_eq!(source.get(conflict.span.start..conflict.span.end), Some("value"));
+        assert_eq!(conflict.related_spans().len(), 1);
+        assert!(conflict.related_spans()[0].span.start < conflict.span.start);
+        messages.push(conflict.message.clone());
+    }
+    assert_eq!(messages[0], messages[1]);
+
     Ok(())
 }
 

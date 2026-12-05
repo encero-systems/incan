@@ -221,7 +221,7 @@ fn loaf_item_signature(
         )?;
         match frame {
             Some(frame) => {
-                if parameter.input_access != frame.params[index].input_access {
+                if !same_explicit_access(parameter.input_access, frame.params[index].input_access) {
                     return Err("invalid Body IR Loaf function-item input access contract".into());
                 }
                 input = call_parameter_type(builder, frame, &frame.params[index])?;
@@ -314,7 +314,7 @@ fn item_signature(
     let mut signature = Vec::with_capacity(parameters.len() + 1);
     for (index, parameter) in parameters.iter().enumerate() {
         let declared = &body.params[index];
-        if parameter.input_access != declared.input_access {
+        if !same_explicit_access(parameter.input_access, declared.input_access) {
             return Err("invalid Body IR function-item input access contract".into());
         }
         if parameter.kind != declared.kind {
@@ -324,10 +324,10 @@ fn item_signature(
         let component = item_input(builder, &parameter.ty)?;
         let mut input = packed_input(
             component.clone(),
-            parameter.kind,
-            parameter.mutable,
-            parameter.native_owned,
-            parameter.input_access,
+            declared.kind,
+            declared.mutable,
+            declared.native_owned,
+            declared.input_access,
         )?;
         // The item names the frame itself, which lends a read-only list as a slice.
         if lends_list_slice(body, declared) {
@@ -359,6 +359,12 @@ fn item_signature(
     signature.push(result);
     // Generator entrypoints retain their ordinary constructor symbol beside the separately named producer.
     Ok((name.clone(), PlanType::FunctionItem(name, signature)))
+}
+
+/// Compare the source contract before comparing fixed native input passing. A direct declaration
+/// may settle ordinary inferred access from its implementation. Explicit access must agree.
+fn same_explicit_access(left: IncanInputAccess, right: IncanInputAccess) -> bool {
+    left == right || left.is_inferred() && right.is_inferred()
 }
 
 /// A receiver parameter keeps its checked passing contract; any other parameter keeps its exact checked type.

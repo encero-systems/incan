@@ -87,6 +87,28 @@ impl Builder<'_> {
         if self.checker.type_info.resolved_collection_constructor(span).is_some() {
             return self.collection_construction(arguments, incoming);
         }
+        if self
+            .checker
+            .type_info
+            .protocols
+            .explicit_input_calls
+            .get(&span)
+            .is_some_and(|call| {
+                call.kind == super::super::InputCallKind::Indirect
+                    && call
+                        .parameters
+                        .iter()
+                        .any(|parameter| self.checker.callable_owned_input(&parameter.ty).is_some())
+            })
+        {
+            let incoming = match &callee.node {
+                Expr::Paren(inner) => self.expression(inner, incoming, false)?,
+                Expr::Field(receiver, _) => self.expression(receiver, incoming, false)?,
+                _ => incoming,
+            };
+            return self.apply_call(None, arguments, span, incoming);
+        }
+
         if !matches!(callee.node, Expr::Ident(_)) {
             return Err(Unavailable {
                 span,

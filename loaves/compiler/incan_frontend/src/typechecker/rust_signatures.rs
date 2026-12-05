@@ -243,7 +243,9 @@ impl TypeChecker {
         let args_inner = &after_name[1..args_end];
         let params = Self::split_top_level_generic_args(args_inner)
             .into_iter()
-            .map(|arg| CallableParam::positional(self.resolved_param_type_from_rust_display(arg)))
+            .map(|arg| {
+                CallableParam::positional(self.rust_callable_input(self.resolved_param_type_from_rust_display(arg)))
+            })
             .collect::<Vec<_>>();
         let after_args = after_name[args_end + 1..].trim_start();
         let ret = if let Some(ret_display) = after_args.strip_prefix("->") {
@@ -253,6 +255,19 @@ impl TypeChecker {
             ResolvedType::Unit
         };
         Some(ResolvedType::Function(params, Box::new(ret)))
+    }
+
+    /// Keep a native callback's value inputs owned. Rust source signatures supply this access independently
+    /// of the inference Incan uses for plain function-type inputs. Existing references keep their exact access.
+    pub(in crate::typechecker) fn rust_callable_input(&self, ty: ResolvedType) -> ResolvedType {
+        use incan_lang::lang::types::ownership::OwnershipMode;
+        if self.is_copy_type(&ty)
+            || matches!(ty, ResolvedType::Unknown | ResolvedType::CallSiteInfer)
+            || self.callable_owned_input(&ty).is_some()
+        {
+            return ty;
+        }
+        ResolvedType::Generic(OwnershipMode::Owned.as_str().to_owned(), vec![ty])
     }
 
     /// Remove Rust lifetime labels that decorate borrowed display types.

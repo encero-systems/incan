@@ -189,8 +189,13 @@ impl TypeCheckInfo {
             }
             InputCallKind::Ordinary => self.ordinary_input_contract(call, contract),
             InputCallKind::Indirect => {
-                if call.callee.kind != SemanticSourceTargetKind::Parameter
-                    || contract.is_some()
+                if !matches!(
+                    call.callee.kind,
+                    SemanticSourceTargetKind::Parameter
+                        | SemanticSourceTargetKind::Local
+                        | SemanticSourceTargetKind::Field
+                        | SemanticSourceTargetKind::Static
+                ) || contract.is_some()
                     || call.receiver.is_some()
                     || call.owner.is_none()
                 {
@@ -400,6 +405,9 @@ impl TypeCheckInfo {
         slot: usize,
     ) -> Result<IncanInputAccess, &'static str> {
         let parameter = call.parameters.get(slot).ok_or("invocation parameter is absent")?;
+        if call.kind == InputCallKind::Indirect && self.is_owned_function_input(&parameter.ty) {
+            return Ok(IncanInputAccess::Owned);
+        }
         let access = crate::ownership_metadata::slot_input_access(contract, slot, &parameter.ty)?;
         if access == IncanInputAccess::Inferred
             && call.kind == InputCallKind::Ordinary
@@ -557,7 +565,11 @@ impl TypeCheckInfo {
                             .iter()
                             .find(|argument| argument.slot == slot)
                             .is_some_and(|argument| closure_argument(graph, argument));
-                    if parameter.is_mut || !(closure || self.checked_input_copy_value(owner, &parameter.ty)?) {
+                    if parameter.is_mut
+                        || !(closure
+                            || self.is_owned_function_input(&parameter.ty)
+                            || self.checked_input_copy_value(owner, &parameter.ty)?)
+                    {
                         return Err("indirect invocation needs checked immutable Copy inputs");
                     }
                 }

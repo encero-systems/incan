@@ -44,14 +44,19 @@ pub(super) struct DeclaredSlot {
     pub(super) is_mut: bool,
 }
 impl DeclaredSlot {
-    /// Narrow a semantic callable parameter (a local callable value's signature) to its binding-relevant facts.
-    pub(super) fn from_semantic_param(param: &IncanCallableParam) -> Self {
+    /// Project a held callable's fixed input access before binding so a lent argument keeps its source owner.
+    pub(super) fn from_function_value_param(param: &IncanCallableParam, copy: bool) -> Self {
+        use incan_semantics_core::IncanInputAccess;
+        let ty = match param.function_type_access(copy) {
+            IncanInputAccess::InferredShared => IncanType::Ref(Box::new(param.ty.clone())),
+            _ => param.ty.clone(),
+        };
         Self {
             name: param.name.clone(),
             has_default: param.has_default,
             is_partial_preset: param.is_partial_preset,
             kind: param.kind,
-            ty: param.ty.clone(),
+            ty,
             is_mut: param.is_mut,
         }
     }

@@ -811,6 +811,11 @@ impl TypeChecker {
     /// by Rust with a fixed argument ABI. A function that takes `T` or `&T` is not a valid substitute for one that Rust
     /// will call as `FnMut(&mut T)`.
     pub(super) fn callable_param_types_compatible(&self, actual: &ResolvedType, expected: &ResolvedType) -> bool {
+        match (self.callable_owned_input(actual), self.callable_owned_input(expected)) {
+            (Some(actual), Some(expected)) => return self.nested_types_compatible(actual, expected),
+            (Some(_), None) | (None, Some(_)) => return false,
+            (None, None) => {}
+        }
         let actual = self.callable_view_parameter_type(actual);
         let expected = self.callable_view_parameter_type(expected);
         match (actual.as_ref(), expected.as_ref()) {

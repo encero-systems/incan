@@ -10,26 +10,28 @@ use incan_mir_plan_native::{
     CalleeKind, Carrier, EnumDeclaration, Operand, OperandKind, Place, PlanType, Projection, RvalueKind, SourceSpan,
     TerminatorKind, assign as plan_assign,
 };
+use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
     ArgumentElement, BodyIrModule, Operand as SourceOperand, OwnershipFact, Place as SourcePlace,
 };
 
+use crate::call_arguments::call_parameter_type;
 use crate::callable_calls::lower_callable_result;
 use crate::callable_values::call_closure;
 use crate::carrier_operands::boundary_plan_operand;
 use crate::checked_values::scalar_place;
-use crate::classes::{frame_type, function_name, parameter_local_index};
+use crate::classes::{frame_type, function_name};
 use crate::closures::callable_signature;
-use crate::collections::{collection_owned, collection_reference, is_collection};
+use crate::explicit_arguments::{explicit_place_argument, reference_contract};
 use crate::frame::{
     Builder, drop_owned, forget_owned, place_type, read_place, temporary, track_rvalue_moves, value_type,
 };
 use crate::layout_types::native_source_type;
-use crate::list_values::list_borrow;
 use crate::options::{
     assign_carrier, carrier_layout, carrier_payload_value, replace_owned_destination, variant_condition,
 };
 use crate::plan_indices::table_position;
+use crate::slice_inputs::{shared_list_view, slice_element, slice_list_type};
 use crate::trait_links::contains;
 
 /// What a combinator does with the selected payload's callback result.
@@ -337,7 +339,8 @@ fn call_callback(
     Ok(())
 }
 
-/// Borrow an owned builtin collection for a view parameter, keeping consumed payload storage alive until return.
+/// Lend a matching payload to the callback. A consumed payload moves into invocation-owned storage that stays
+/// live through the call and its unwind. An observer lends the payload in place.
 fn callback_argument(
     builder: &mut Builder,
     argument: Operand,
@@ -348,29 +351,37 @@ fn callback_argument(
     if parameter == payload {
         return Ok((argument, None));
     }
-    if !shared_callback_parameter(payload, parameter) {
+    let slice = slice_element(parameter);
+    let exact = match &slice {
+        Some(element) => slice_list_type(element).is_ok_and(|list| list == *payload),
+        None => reference_contract(parameter).is_ok_and(|(owner, writable)| !writable && owner == *payload),
+    };
+    if !exact {
         return Err("unsupported Body IR Result combinator callback signature".into());
     }
-    match &argument.kind {
-        OperandKind::Copy(source) => Ok((list_borrow(builder, source.clone(), false, span)?, None)),
+    let (source, owner) = match &argument.kind {
+        OperandKind::Copy(source) => (source.clone(), None),
         OperandKind::Move(_) => {
             let held = temporary(builder, payload.clone(), span);
             replace_owned_destination(builder, held.clone(), RvalueKind::Use(argument), span);
             let local = held.local;
-            Ok((list_borrow(builder, held, false, span)?, Some(local)))
+            (held, Some(local))
         }
-        _ => Err("unsupported Body IR borrowed Result callback payload without storage".into()),
-    }
-}
-
-/// Require an exact implicit shared list, set or dictionary view, never a new element layout or exclusive loan.
-fn shared_callback_parameter(payload: &PlanType, parameter: &PlanType) -> bool {
-    if let PlanType::List(leaf, depth) = payload {
-        return *parameter == PlanType::ListRef(leaf.clone(), *depth);
-    }
-    is_collection(payload)
-        && collection_owned(payload) == *payload
-        && *parameter == collection_reference(payload, false)
+        _ => return Err("unsupported Body IR borrowed Result callback payload without storage".into()),
+    };
+    let borrowed = if slice.is_some() {
+        shared_list_view(builder, source, span)?.0
+    } else {
+        explicit_place_argument(
+            builder,
+            source,
+            OwnershipFact::Borrow,
+            parameter,
+            IncanInputAccess::InferredShared,
+            span,
+        )?
+    };
+    Ok((borrowed, owner))
 }
 
 /// Release the consumed payload after the callback returns; its call's unwind cleanup retains the same owner.
@@ -417,14 +428,7 @@ fn call_callable_model(
     let PlanType::ModelRef(..) = receiver_type else {
         return Err("unsupported Body IR Result combinator callback __call__ receiver".into());
     };
-    let parameter = frame_type(
-        builder.constructors(),
-        builder.nominals(),
-        builder.enums(),
-        &body.locals[parameter_local_index(body, 1)],
-        &builder.intrinsics,
-        "",
-    )?;
+    let parameter = call_parameter_type(builder, body, &body.params[1])?;
     let returned = native_source_type(
         builder.constructors(),
         builder.nominals(),

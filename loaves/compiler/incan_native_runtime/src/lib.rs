@@ -72,7 +72,7 @@ pub use generators::{
     flat_map_int_generators, flat_map_int_set_generator, flat_map_text_callable_generator,
     float_callable_step_generator, float_step_generator, fold_int_generator, for_each_int_generator,
     int_callable_step_generator, int_step_generator, item_callable_step_generator, list_generator, map_bool_generator,
-    map_float_generator, map_int_generator, map_text_callable_generator, once_generator, poll_generator,
+    map_float_generator, map_int_generator, map_shared_callable_generator, once_generator, poll_generator,
     range_generator, reduce_int_generator, set_generator, skip_generator, skip_while_int_generator,
     str_callable_step_generator, sum_int_generator, take_generator, take_while_int_generator, zip_generators,
 };

@@ -633,7 +633,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 out,
             );
         }
-        let slots = params.iter().map(DeclaredSlot::from_semantic_param).collect::<Vec<_>>();
+        let slots = self.function_value_slots(params);
         let planned = match plan_declared_args("callable expression", &slots, args) {
             Ok(planned) => planned,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
@@ -652,24 +652,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
 
         // ---- Context: bind the physical arguments and invoke that evaluated value ----
-        let (arguments, binding) = match self.lower_planned_args(
-            &planned,
-            slots.len(),
-            &slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>(),
-            &slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>(),
-            scope,
-            out,
-        ) {
+        let identity = self.type_info.resolved_identity(value_span);
+        let explicit = self.bind_explicit_input_args(identity, args, span, scope, out);
+        let (arguments, binding) = match explicit.unwrap_or_else(|| {
+            self.lower_planned_args(
+                &planned,
+                slots.len(),
+                &slots.iter().map(|slot| slot.is_mut).collect::<Vec<_>>(),
+                &slots.iter().map(|slot| slot.ty.clone()).collect::<Vec<_>>(),
+                scope,
+                out,
+            )
+            .map(|(arguments, binding)| (fixed_elements(arguments), binding))
+        }) {
             Ok(bound) => bound,
             Err(description) => return self.unsupported_operand(description, scope, hir_span_value, out),
         };
-        let mut arguments = fixed_elements(arguments);
-        let shared = slots
-            .iter()
-            .enumerate()
-            .filter_map(|(index, slot)| matches!(slot.ty, IncanType::Ref(_)).then_some(index))
-            .collect::<Vec<_>>();
-        self.share_argument_slots(&mut arguments, &binding, &shared);
         let callee = bir::Callee::Function(bir::CallableTarget::Local(bir::LocalCallableTarget {
             operand,
             binding,

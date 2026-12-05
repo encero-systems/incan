@@ -81,15 +81,24 @@ impl TypeChecker {
     ) -> Option<ResolvedType> {
         let declared = self.rust_bound_callable_type(signature, parameter)?;
         let instantiated = self.instantiate_rust_signature_type(&declared, &signature.type_params, bindings);
-        if !contextual {
-            return Some(instantiated);
+        let callable = if contextual {
+            map_resolved_type_leaves(&instantiated, &|leaf| match leaf {
+                ResolvedType::TypeVar(name) if signature.type_params.contains(name) && !bindings.contains_key(name) => {
+                    Some(ResolvedType::Unknown)
+                }
+                _ => None,
+            })
+        } else {
+            instantiated
+        };
+        let ResolvedType::Function(mut parameters, result) = callable else {
+            return None;
+        };
+        for parameter in &mut parameters {
+            let value = std::mem::replace(&mut parameter.ty, ResolvedType::Unknown);
+            parameter.ty = self.rust_callable_input(value);
         }
-        Some(map_resolved_type_leaves(&instantiated, &|leaf| match leaf {
-            ResolvedType::TypeVar(name) if signature.type_params.contains(name) && !bindings.contains_key(name) => {
-                Some(ResolvedType::Unknown)
-            }
-            _ => None,
-        }))
+        Some(ResolvedType::Function(parameters, result))
     }
 
     /// Recheck deferred closures after other arguments constrain native callback binders, retaining proven capture

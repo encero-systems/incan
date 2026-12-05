@@ -485,7 +485,11 @@ impl TypeChecker {
                     Expr::Ident(name) => name.as_str(),
                     _ => "the called value",
                 };
-                self.check_function_value_call(name, &params, &ret, call.selected())
+                let selected = ResolvedCallSite {
+                    callee_span: Some(value.span),
+                    ..call.selected()
+                };
+                self.check_function_value_call(name, &params, &ret, selected)
             }
             ty if self.is_user_operator_receiver(&ty)
                 && !matches!(
@@ -528,13 +532,14 @@ impl TypeChecker {
             self.infer_type_param_bindings(result, expected, &mut type_bindings);
         }
         let resolved_params = Self::substitute_callable_params(params, &type_bindings);
-        let arg_types = self.check_call_arg_types_for_params(call.args, &resolved_params);
+        let value_params = self.callable_value_parameters(&resolved_params);
+        let arg_types = self.check_call_arg_types_for_params(call.args, &value_params);
         if let Some(never) = Self::never_after_operands(&arg_types) {
             return never;
         }
         self.validate_callable_arg_bindings(
-            "<callable>",
-            &resolved_params,
+            name,
+            &value_params,
             call.args,
             &arg_types,
             &mut type_bindings,
@@ -550,10 +555,8 @@ impl TypeChecker {
                 .record_call_site_callable_params_exact(call.span, &final_params);
         }
         self.check_capturing_value_call_arguments(name, params, call.args);
-        if self.errors.len() == first_error
-            && let Some(callee_span) = call.callee_span
-        {
-            self.record_indirect_input_call(callee_span, &final_params, call.span);
+        if self.errors.len() == first_error {
+            self.record_indirect_input_call(call.callee_span.unwrap_or(call.span), &final_params, call.span);
         }
         substitute_resolved_type(result, &type_bindings)
     }

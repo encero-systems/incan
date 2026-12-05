@@ -91,7 +91,7 @@ pub(super) fn assert_shared_loans() -> Result<(), Box<dyn std::error::Error>> {
     );
     assert_forwarded_inputs_are_shared(&candidate)?;
     assert_escaping_inputs_stay_owned(&candidate)?;
-    assert_function_item_adapter_lends(&candidate)
+    assert_function_item_keeps_named_target(&candidate)
 }
 
 /// Give the leaf a checked input profile and retain only it: the selected body survives both the representation and
@@ -283,52 +283,20 @@ fn assert_escaping_inputs_stay_owned(candidate: &bir::BodyIrModule) -> Result<()
     Ok(())
 }
 
-/// A function item stored as a callback is adapted by a closure that keeps a by-value input and lends it to the
-/// forwarding call.
-fn assert_function_item_adapter_lends(candidate: &bir::BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
+/// Keep a read-only named function eligible for direct reification after its shared ABI settles.
+fn assert_function_item_keeps_named_target(candidate: &bir::BodyIrModule) -> Result<(), Box<dyn std::error::Error>> {
     let use_body = candidate
         .bodies
         .iter()
         .find(|body| body.name == "use")
         .ok_or("missing function item body")?;
-    let adapter = use_body.block.stmts.iter().find_map(|statement| {
-        let bir::StatementKind::Assign {
-            rvalue: bir::Rvalue::Closure { params, body, .. },
+    assert!(use_body.block.stmts.iter().any(|statement| matches!(
+        &statement.kind,
+        bir::StatementKind::Assign {
+            rvalue: bir::Rvalue::Closure { body, .. },
             ..
-        } = &statement.kind
-        else {
-            return None;
-        };
-        matches!(
-            body.stmts.as_slice(),
-            [bir::Statement {
-                kind: bir::StatementKind::Call {
-                    callee: bir::Callee::Function(bir::CallableTarget::Named(_)),
-                    ..
-                },
-                ..
-            }]
-        )
-        .then_some((params, body))
-    });
-    let (parameters, body) = adapter.ok_or("missing function item adapter")?;
-    assert!(!body.function_item);
-    assert_eq!(
-        parameters[0].input_access,
-        incan_semantics_core::IncanInputAccess::Inferred
-    );
-    let Some(bir::Statement {
-        kind: bir::StatementKind::Call { args, .. },
-        ..
-    }) = body.stmts.first()
-    else {
-        return Err("function item adapter has no forwarding call".into());
-    };
-    assert!(matches!(
-        args.first(),
-        Some(bir::ArgumentElement::One(bir::Operand::Place(read)))
-            if read.fact == bir::OwnershipFact::Borrow && !read.last_use
-    ));
+        } if body.function_item
+    )));
     Ok(())
 }
 

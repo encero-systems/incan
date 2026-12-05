@@ -32,7 +32,7 @@ use crate::{
     keys_dict, length_dict, length_frozen_bytes, length_list, length_set, length_text, less_decimal,
     less_equal_decimal, less_equal_model, less_equal_text, less_model, less_text, list_generator, lower_text,
     make_coded_validation_error, make_validation_error, map_bool_generator, map_float_generator, map_int_generator,
-    map_text_callable_generator, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
+    map_shared_callable_generator, maximum_bool, maximum_float, maximum_int, maximum_text, minimum_bool, minimum_float,
     minimum_int, minimum_text, missing_err, missing_ok, missing_some, missing_some_with, negate_i8, negate_i128,
     negate_isize, not_contains_text, nth_dict, nth_set, once_generator, optional_dict, own_static_bytes, parse_float,
     parse_int, parse_newtype_int, poll_generator, poll_zip, pop_list, power_f32, power_f64, power_i8, power_i32,
@@ -959,7 +959,7 @@ mod generator_chains {
         flat_map_int_generator, flat_map_int_generators, flat_map_int_set_generator, flat_map_text_callable_generator,
         float_callable_step_generator, float_step_generator, fold_int_generator, for_each_int_generator,
         int_callable_step_generator, int_step_generator, item_callable_step_generator, list_generator,
-        map_bool_generator, map_float_generator, map_int_generator, map_text_callable_generator, once_generator,
+        map_bool_generator, map_float_generator, map_int_generator, map_shared_callable_generator, once_generator,
         poll_generator, range_generator, read_static_int_in_unit, reduce_int_generator, set_generator, skip_generator,
         skip_while_int_generator, str_callable_step_generator, sum_int_generator, take_generator,
         take_while_int_generator, text, write_static_int_in_unit, zip_generators,
@@ -1092,12 +1092,12 @@ mod generator_chains {
             collect(item_callable_step_generator(list_generator(vec![(1, 2)]), item_step)),
             vec![3]
         );
-        let map: fn(String) -> usize = |v| v.len();
+        let map: fn(&String) -> usize = |v| v.len();
         assert_eq!(
-            collect(map_text_callable_generator(list_generator(vec![text("abc")]), map)),
+            collect(map_shared_callable_generator(list_generator(vec![text("abc")]), map)),
             vec![3]
         );
-        let expand: fn(String) -> Vec<char> = |v| v.chars().collect();
+        let expand: fn(&String) -> Vec<char> = |v| v.chars().collect();
         assert_eq!(
             collect(flat_map_text_callable_generator(
                 list_generator(vec![text("ab")]),
@@ -1118,7 +1118,7 @@ mod generator_chains {
         assert!(!all_int_generator(ints(vec![1, 2]), |v| v == 2));
         assert_eq!(find_int_generator(ints(vec![1, 2, 3]), |v| v > 1), Some(2));
         assert_eq!(find_int_generator(ints(vec![1]), |v| v > 1), None);
-        let check: fn(String) -> bool = |v| v == "b";
+        let check: fn(&String) -> bool = |v| v == "b";
         assert!(any_text_callable_generator(
             list_generator(vec![text("a"), text("b")]),
             check

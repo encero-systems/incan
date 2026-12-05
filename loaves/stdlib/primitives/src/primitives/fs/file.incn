@@ -14,14 +14,14 @@ pub class FileHandle:
 
 pub def open_read(path: PrimitivePath) -> Result[FileHandle, str]:
     """Open an owned read-only handle for a primitive path."""
-    return NativeFile.open_read(path.value).map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    file = NativeFile.open_read(path.value)?
+    return Ok(FileHandle(handle=Rc.new(RefCell.new(file))))
 
 
 pub def open_write(path: PrimitivePath) -> Result[FileHandle, str]:
     """Open an owned write handle, creating the file and truncating an existing file."""
-    return NativeFile
-        .open_options(path.value, false, true, false, true, true, false)
-        .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    file = NativeFile.open_options(path.value, false, true, false, true, true, false)?
+    return Ok(FileHandle(handle=Rc.new(RefCell.new(file))))
 
 
 pub def open_options(
@@ -34,9 +34,8 @@ pub def open_options(
     creating_new: bool,
 ) -> Result[FileHandle, str]:
     """Open an owned handle with explicit host flags and no higher-level mode policy."""
-    return NativeFile
-        .open_options(path.value, readable, writable, appendable, truncating, creating, creating_new)
-        .map((file) => FileHandle(handle=Rc.new(RefCell.new(file))))
+    file = NativeFile.open_options(path.value, readable, writable, appendable, truncating, creating, creating_new)?
+    return Ok(FileHandle(handle=Rc.new(RefCell.new(file))))
 
 
 pub def read_chunk(file: FileHandle, max_bytes: int) -> Result[bytes, str]:

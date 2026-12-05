@@ -152,7 +152,18 @@ impl TypeChecker {
         let Some(callee) = self.type_info.resolved_identity(callee_span).cloned() else {
             return;
         };
-        if callee.kind != SemanticSourceTargetKind::Parameter {
+        let transfers = parameters
+            .iter()
+            .any(|parameter| self.callable_owned_input(&parameter.ty).is_some());
+        if callee.kind != SemanticSourceTargetKind::Parameter
+            && !(transfers
+                && matches!(
+                    callee.kind,
+                    SemanticSourceTargetKind::Local
+                        | SemanticSourceTargetKind::Field
+                        | SemanticSourceTargetKind::Static
+                ))
+        {
             return;
         }
         self.type_info.protocols.explicit_input_calls.insert(
@@ -294,14 +305,7 @@ impl TypeChecker {
         };
         let mut aliases = BTreeMap::new();
         self.ownership_alias_identities(annotation, &mut aliases);
-        let mode = match aliases.get(name) {
-            Some(identity) if identity.origin == SymbolOrigin::Builtin => {
-                ownership::from_str(&identity.declaration_name)
-            }
-            Some(_) => None,
-            None => self.explicit_ownership_mode(name),
-        };
-        let mode = mode?;
+        let mode = self.checked_ownership_mode(name, &aliases)?;
         Some(AccessMode {
             mode,
             component: TypeComponent {
@@ -941,6 +945,21 @@ impl TypeChecker {
         }
     }
 
+    /// Resolve a checked type's mode through the aliases captured before leaving its declaration.
+    fn checked_ownership_mode(
+        &self,
+        name: &str,
+        aliases: &BTreeMap<String, CanonicalSymbolId>,
+    ) -> Option<ownership::OwnershipMode> {
+        match aliases.get(name) {
+            Some(identity) if identity.origin == SymbolOrigin::Builtin => {
+                ownership::from_str(&identity.declaration_name)
+            }
+            Some(_) => None,
+            None => self.explicit_ownership_mode(name),
+        }
+    }
+
     /// Visit checked type components in declaration order, preserving mode identity independently of presentation.
     fn collect_ownership_modes(
         &self,
@@ -951,13 +970,7 @@ impl TypeChecker {
     ) {
         let children: Vec<&ResolvedType> = match ty {
             ResolvedType::Generic(name, arguments) => {
-                let mode = match aliases.get(name) {
-                    Some(identity) if identity.origin == SymbolOrigin::Builtin => {
-                        ownership::from_str(&identity.declaration_name)
-                    }
-                    Some(_) => None,
-                    None => self.explicit_ownership_mode(name),
-                };
+                let mode = self.checked_ownership_mode(name, aliases);
                 if let Some(mode) = mode
                     && let [underlying] = arguments.as_slice()
                 {
@@ -986,7 +999,17 @@ impl TypeChecker {
         for (slot, child) in children.into_iter().enumerate() {
             let mut nested = component.clone();
             nested.children.push(slot);
-            self.collect_ownership_modes(child, nested, aliases, contract);
+            if matches!(ty, ResolvedType::Function(parameters, _) if slot < parameters.len())
+                && let ResolvedType::Generic(name, arguments) = child
+                && self.checked_ownership_mode(name, aliases) == Some(ownership::OwnershipMode::Owned)
+                && let [value] = arguments.as_slice()
+            {
+                // The callable type keeps this access. The outer declaration owns no obligation for calling it.
+                nested.children.push(0);
+                self.collect_ownership_modes(value, nested, aliases, contract);
+            } else {
+                self.collect_ownership_modes(child, nested, aliases, contract);
+            }
         }
     }
 

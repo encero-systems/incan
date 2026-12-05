@@ -1,5 +1,49 @@
 # Former case iterator_adapters: the map, filter, enumerate, zip, take, skip, take_while, skip_while, chain, flat_map and batch adapters over a list iterator each yield the expected items
 
+from rust::std::sync import Mutex
+from std.derives.collection import Iterator
+
+
+model Mutexes with Iterator[Mutex[int]]:
+    """Construct an independent mutex for each yielded item."""
+
+    remaining: int = 2
+
+    def __next__(mut self) -> Option[Mutex[int]]:
+        if self.remaining == 0:
+            return None
+        self.remaining -= 1
+        return Some(Mutex.new(self.remaining))
+
+
+def unlocked(item: Mutex[int]) -> bool:
+    """Read the item while the adapter still owns it."""
+    return not item.is_poisoned()
+
+
+def poisoned(item: Mutex[int]) -> bool:
+    """Read the item while the skip adapter decides whether to yield it."""
+    return item.is_poisoned()
+
+
+def report_item(item: Option[Mutex[int]]) -> None:
+    """Observe the original mutex that the adapter yielded."""
+    match item:
+        Some(value) => println(unlocked(value))
+        None => println(false)
+
+
+def read_noncopy_items() -> None:
+    """Exercise predicates that could not receive a cloned iterator item."""
+    mut filtered = Mutexes().filter(unlocked)
+    report_item(filtered.__next__())
+    mut taken = Mutexes().take_while(unlocked)
+    report_item(taken.__next__())
+    mut skipped = Mutexes().skip_while(poisoned)
+    report_item(skipped.__next__())
+    mut remaining = Mutexes()
+    report_item(remaining.find(unlocked))
+
 def double(n: int) -> int:
     return n * 2
 
@@ -41,3 +85,4 @@ pub def main() -> None:
     println(render(xs.iter().take(2).flat_map(twice).collect()))
     batches: list[list[int]] = xs.iter().batch(2).collect()
     println(f"{len(batches)} {len(batches[1])}")
+    read_noncopy_items()

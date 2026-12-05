@@ -561,7 +561,7 @@ pub fn semantic_type_from_resolved(ty: &ResolvedType) -> IncanType {
 }
 
 /// Convert typechecker callable parameter metadata into semantic callable parameter metadata.
-pub(in crate::typechecker) fn semantic_callable_param_from_resolved(param: &CallableParam) -> IncanCallableParam {
+pub(crate) fn semantic_callable_param_from_resolved(param: &CallableParam) -> IncanCallableParam {
     IncanCallableParam {
         name: param.name.clone(),
         ty: semantic_type_from_resolved(&param.ty),
