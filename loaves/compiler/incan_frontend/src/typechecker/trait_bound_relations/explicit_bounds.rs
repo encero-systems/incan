@@ -7,6 +7,7 @@ use super::{
     is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib,
     substitute_resolved_type,
 };
+use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
 
 impl TypeChecker {
     /// Render a type-parameter bound with call-site substitutions applied.
@@ -181,6 +182,9 @@ impl TypeChecker {
             .iter()
             .map(|arg| substitute_resolved_type(arg, bindings))
             .collect::<Vec<_>>();
+        if self.numeric_type_satisfies_operator_bound(ty, bound, &expected_args) {
+            return true;
+        }
         // RFC 088 gives builtin collections and generators the `Iterable[T]` protocol without a source-level
         // adoption entry. Reuse the assignment relation that owns those protocol conversions so a generic bound sees
         // the same iterable set as a parameter or return annotation.
@@ -189,6 +193,36 @@ impl TypeChecker {
             return self.types_compatible(ty, &expected);
         }
         self.type_satisfies_nominal_trait_bound_with_args(ty, bound, &expected_args)
+    }
+
+    /// Apply the scalar arithmetic rules to a homogeneous standard operator bound.
+    ///
+    /// The bound carries the operator's operand and result types. This is the same concrete instantiation as the
+    /// operation on two occurrences of an open parameter, so it has no literal-specific coercion.
+    fn numeric_type_satisfies_operator_bound(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+        expected_args: &[ResolvedType],
+    ) -> bool {
+        let [rhs, output] = expected_args else {
+            return false;
+        };
+        let Some(numeric_id) = numeric_type_id_for_compat(ty) else {
+            return false;
+        };
+        if numeric_type_id_for_compat(rhs) != Some(numeric_id) {
+            return false;
+        }
+        let Some(op) = self
+            .callable_arithmetic_bound_operator(bound)
+            .and_then(|op| numeric_op_from_ast(&op))
+        else {
+            return false;
+        };
+        Self::typed_numeric_arithmetic_result(ty, op, rhs, None)
+            .and_then(|result| numeric_type_id_for_compat(&result))
+            .is_some_and(|result| numeric_type_id_for_compat(output) == Some(result))
     }
 
     /// Return whether an open `Self` inside a trait default satisfies that trait with the same type arguments.
