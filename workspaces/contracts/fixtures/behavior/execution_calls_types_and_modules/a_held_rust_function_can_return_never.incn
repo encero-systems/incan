@@ -1,0 +1,14 @@
+# behavior: a held Rust function preserves its nonreturning output (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Call a held process exit function and observe its exit status."""
+    stopped = exit
+    println("first")
+    value: str = stopped(3)
+    println(value)

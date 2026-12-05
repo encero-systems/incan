@@ -126,7 +126,7 @@ pub(super) fn scalar_reference_ast(elements: &[PlanType], mutable: bool, span: S
     )
 }
 
-/// Construct an admitted native AST type without generating or parsing Rust source.
+/// Construct an admitted native AST value type without generating or parsing Rust source.
 pub(crate) fn ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
     if let Some(ty) = static_reference_ty(kind, span) {
         return ty;
@@ -240,7 +240,7 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
             reference_ast(ty(&PlanType::ListIntoIter(leaf.clone(), *depth), span), true)
         }
         PlanType::Unit => ast::TyKind::Tup(ThinVec::new()),
-        PlanType::Never => ast::TyKind::Never,
+        PlanType::Never => never_value_type(span),
         PlanType::UnitFunction => unit_function_ast(span),
         PlanType::ModelRef(index, name) | PlanType::ModelMutRef(index, name) => reference_ast(
             ty(&PlanType::Model(*index, name.clone()), span),
@@ -286,6 +286,45 @@ pub(super) fn admitted_value_ty_kind(kind: &PlanType, span: Span) -> ast::TyKind
         PlanType::CheckedInt => ast::TyKind::Tup(thin_vec![ty(&PlanType::Int, span), ty(&PlanType::Bool, span)]),
         other => primitive_or_nominal_ty(other, span),
     }
+}
+
+/// Use Rust's direct `!` spelling in function and function-pointer returns, where it is stable.
+pub(super) fn return_ty(kind: &PlanType, span: Span) -> Box<ast::Ty> {
+    if matches!(kind, PlanType::Never) {
+        Box::new(ast::Ty {
+            id: ast::DUMMY_NODE_ID,
+            kind: ast::TyKind::Never,
+            span,
+            tokens: None,
+        })
+    } else {
+        ty(kind, span)
+    }
+}
+
+/// Spell the same uninhabited Rust type in value positions through `OnceWith`'s item type.
+/// `<::std::iter::OnceWith<fn() -> !> as ::std::iter::Iterator>::Item` uses `!` only as a function-pointer return.
+/// The projection has the exact type used by native MIR and Rust callees, including `Fn` trait outputs.
+fn never_value_type(span: Span) -> ast::TyKind {
+    let pointer = crate::ast_build::function_pointer(ThinVec::new(), return_ty(&PlanType::Never, span), span);
+    let mut carrier = standard_path(&["iter"], span);
+    let mut once_with = ast::PathSegment::from_ident(ident("OnceWith", span));
+    once_with.args = Some(Box::new(ast::GenericArgs::AngleBracketed(ast::AngleBracketedArgs {
+        span,
+        args: thin_vec![ast::AngleBracketedArg::Arg(ast::GenericArg::Type(pointer))],
+    })));
+    carrier.segments.push(once_with);
+
+    let mut iterator = standard_path(&["iter", "Iterator"], span);
+    let projection = ast::QSelf {
+        ty: crate::ast_build::path_ty(carrier, span),
+        path_span: span,
+        position: iterator.segments.len(),
+    };
+    iterator
+        .segments
+        .push(ast::PathSegment::from_ident(ident("Item", span)));
+    ast::TyKind::Path(Some(Box::new(projection)), iterator)
 }
 
 /// Preserve the supplied referent's span and tokens while declaring its exact reference mutability.
@@ -672,7 +711,7 @@ pub(super) fn function_pointer_ast(signature: &[PlanType], span: Span) -> ast::T
         unreachable!("preflight rejects empty function-pointer signatures");
     };
     let inputs = parameters.iter().map(|parameter| ty(parameter, span)).collect();
-    crate::ast_build::function_pointer(inputs, ty(result, span), span).kind
+    crate::ast_build::function_pointer(inputs, return_ty(result, span), span).kind
 }
 
 /// A diverging placeholder satisfies every admitted signature; `mir_built` replaces its body.

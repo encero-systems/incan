@@ -1,0 +1,13 @@
+# behavior: a diverging Result payload fits the annotated result (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit before Err can hold a payload."""
+    println("first")
+    value: Result[int, str] = Err(exit(3))
+    println(value)

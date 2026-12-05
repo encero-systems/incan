@@ -105,6 +105,7 @@ pub(super) fn source_signature_type(ty: &Scalar) -> bool {
                     | Scalar::Float
                     | Scalar::Bool
                     | Scalar::Unit
+                    | Scalar::Never
                     | Scalar::String
                     | Scalar::FrozenStr
                     | Scalar::List(_, _)
@@ -290,7 +291,7 @@ pub(super) fn callable_object_signature(signature: &[Scalar]) -> bool {
         })
 }
 
-/// Report whether a value crosses a boxed closure's call boundary by value: a scalar of any numeric carrier, or text.
+/// Admit numeric carriers, bool, unit, text and uninhabited slots at a boxed closure's by-value boundary.
 pub(super) fn callable_object_value(ty: &Scalar) -> bool {
     matches!(
         ty,
@@ -312,5 +313,6 @@ pub(super) fn callable_object_value(ty: &Scalar) -> bool {
             | Scalar::Bool
             | Scalar::Unit
             | Scalar::String
+            | Scalar::Never
     )
 }

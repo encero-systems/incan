@@ -1,0 +1,13 @@
+# behavior: a diverging initializer can appear in a local with a concrete annotation (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit while evaluating an annotated local's initializer."""
+    println("first")
+    value: str = exit(3)
+    println(value)

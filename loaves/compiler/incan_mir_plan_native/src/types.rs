@@ -38,6 +38,8 @@ pub enum TupleElement {
     StaticBytes,
     FrozenBytes,
     FrozenCollection(String, Vec<PlanType>),
+    /// An owned, uninhabited field retains the checked type even in a tuple no expression can construct.
+    Never,
 }
 
 /// One-based location retaining a shared file handle, so copying a span never copies its path text. The handle
@@ -86,6 +88,8 @@ pub enum ListLeaf {
     Numeric(SizedNumeric),
     /// A local collection may hold an exact shared or exclusive reference without copying its referent.
     Reference(Vec<PlanType>),
+    /// An uninhabited element type still gives an empty collection an exact layout.
+    Never,
 }
 
 /// Exact sized carrier retained by an overflow pair.
@@ -270,6 +274,7 @@ pub fn list_leaf_type(leaf: &ListLeaf) -> PlanType {
         ListLeaf::USize => PlanType::USize,
         ListLeaf::Numeric(kind) => sized_plan_type(kind),
         ListLeaf::Unit => PlanType::Unit,
+        ListLeaf::Never => PlanType::Never,
         ListLeaf::Decimal => PlanType::Decimal,
         ListLeaf::FrozenStr => PlanType::FrozenStr,
         ListLeaf::FrozenBytes => PlanType::FrozenBytes,
@@ -327,6 +332,7 @@ pub fn tuple_element_type(element: &TupleElement) -> PlanType {
         TupleElement::Numeric(kind) => sized_plan_type(kind),
         TupleElement::Bool => PlanType::Bool,
         TupleElement::Unit => PlanType::Unit,
+        TupleElement::Never => PlanType::Never,
         TupleElement::String => PlanType::String,
         TupleElement::List(leaf, depth) => PlanType::List(leaf.clone(), *depth),
         TupleElement::Dict(key, value) => PlanType::Dict(key.clone(), value.clone()),

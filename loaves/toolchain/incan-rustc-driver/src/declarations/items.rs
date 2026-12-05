@@ -1,5 +1,6 @@
 //! Function, partition module, external crate and model items, and name and keyword tokens.
 
+use super::type_asts::return_ty;
 use super::{
     DeriveId, Function, PlanType, Span, Symbol, ThinVec, ast, carried_output_ty, derive_attribute, derives, ident,
     placeholder, thin_vec, tuple_element_type, ty, type_tokens, visibility,
@@ -37,7 +38,7 @@ pub fn function(
             .or_else(|| {
                 crate::validation::carried_output(plan, function).map(|carrier| carried_output_ty(carrier, span))
             })
-            .unwrap_or_else(|| ty(&function.return_type, span)),
+            .unwrap_or_else(|| return_ty(&function.return_type, span)),
     );
     let mut declaration = ast::FnDecl { inputs, output };
     crate::signature_lifetimes::prepare_model_lifetimes(plan, &mut declaration, span)?;

@@ -1,0 +1,17 @@
+# behavior: a list literal stops evaluating elements when an element diverges (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def note(label: str) -> int:
+    """Print the argument label and return a value for its slot."""
+    println(label)
+    return 7
+
+def main() -> None:
+    """Exit before evaluating the last list element."""
+    value = [note("first"), exit(3), note("last")]
+    println(value)

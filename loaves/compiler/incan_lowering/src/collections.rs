@@ -14,7 +14,8 @@ use crate::plan_indices::table_position;
 use crate::text_plan::clone_text_reference;
 use crate::tuples::{generic_tuple_type, tuple_type};
 
-/// Admit primitive leaves, owned byte buffers and flat scalar tuple keys; floating point keys lack Eq and Hash.
+/// Admit primitive and uninhabited leaves, owned byte buffers and flat scalar tuple keys.
+/// Floating-point keys lack Eq and Hash.
 pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> {
     if let Some(PlanType::Decimal) = runtime_storage_marker(ty) {
         return Ok(ListLeaf::Decimal);
@@ -24,6 +25,7 @@ pub fn primitive_leaf(ty: &IncanType, hashed: bool) -> Result<ListLeaf, String> 
     }
     match ty {
         IncanType::Decimal { .. } => return Ok(ListLeaf::Decimal),
+        IncanType::Never => return Ok(ListLeaf::Never),
         IncanType::Primitive(primitive) => match primitive {
             IncanPrimitiveType::Int => return Ok(ListLeaf::Int),
             IncanPrimitiveType::Bool => return Ok(ListLeaf::Bool),

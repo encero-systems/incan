@@ -1,0 +1,14 @@
+# behavior: a captured name may have an inferred Never type (#3987)
+# expect-stdout:
+#   first
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+def main() -> None:
+    """Exit while evaluating the local that the closure captures."""
+    println("first")
+    stopped = exit(3)
+    held = () => stopped
+    println(held())
