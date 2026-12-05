@@ -54,6 +54,8 @@ def verify_borrow_transitions(binary: str, root: Path, store: Path) -> Result[No
     provider = root.joinpath("provider")
     for directory in [app.joinpath("src"), provider.joinpath("src"), provider.joinpath("rust/src")]:
         io_result(directory.mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
     write(provider.joinpath("loaf.toml"), PROVIDER_MANIFEST)?
     write(provider.joinpath("src/lib.incn"), PROVIDER_SOURCE)?
     write(provider.joinpath("src/second.incn"), FANOUT_PROVIDER_SECOND)?
@@ -571,6 +573,8 @@ pub def verify_rust_source_edit_rebuild(binary: str, root: Path) -> Result[None,
     io_result(provider.joinpath("src").mkdir(true, true))?
     io_result(provider.joinpath("rust/src").mkdir(true, true))?
     io_result(app.joinpath("src").mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"rust_edit_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"rust_edit_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",

@@ -1,0 +1,206 @@
+"""
+The files a local Loaf's source archive holds, as RFC 125 has a source Loaf hold them: its manifest, the sources its
+facets select, its lock, and a license and README at its root when present. Nothing else rides along.
+
+Each facet's sources are named by the routine its own build uses: an Incan unit's files as the unit's freshness names
+them (`unit_source_files`), the Rust tree as membership capture names it (`rust_source_tree`), and a C facet's sources
+as its Clove expands them. A build that learns a new kind of source teaches admission with it. A C include directory
+is taken whole, every header under it, since only a compiler's dependency output says which of them a compile reads.
+"""
+
+from rust::std::fs import symlink_metadata
+from rust::std::os::unix::fs import MetadataExt
+from std.fs import Path
+from std.toml import TomlValue
+from clove_units import expanded
+from manifest_models import ProjectIntent
+from observation import Ledger, load_ledger
+from source_archive_codec import TarEntry, checked_paths
+
+
+pub model LoafSelection:
+    """A Loaf's directory, its manifest intent, and where the manifest places its Incan and Rust sources."""
+
+    pub root: Path
+    pub intent: ProjectIntent
+    # The Incan source root as intake decides it: declared, else `src`, else the project root.
+    pub source_root: str
+    # The Rust source root `[rust] source.root` declares, empty when it declares none.
+    pub rust_root: str = ""
+    # The license file and README the manifest names, project-relative.
+    pub documents: list[str] = []
+
+
+pub def unit_source_files(
+    source: str,
+    source_root: str,
+    project_root: str,
+    declared: list[str],
+    mut ledger: Ledger,
+) -> Result[list[str], str]:
+    """
+    The source files and metadata inputs one unit's compilation reads; manifest facts already reach its invocation.
+
+    Modules resolve from the source root and from the entry's own directory, so an entry outside the source root (a
+    test beside `src`) brings its directory with it; an entry in the project root brings only its own siblings.
+    `declared` names the unit's contract model bundles and C headers, project-relative.
+    """
+    root = Path(project_root)
+    mut paths = [source]
+    paths = paths + ledger.sources(Path(source_root), true)?
+    entry_directory = Path(source).parent()
+    if not source.startswith(source_root + "/"):
+        paths = paths + ledger.sources(entry_directory, entry_directory.0 != project_root)?
+    for extra in declared:
+        paths.append(root.joinpath(extra).0)
+    return Ok(sorted(distinct(paths)))
+
+
+pub def source_root_for(root: Path, intent: ProjectIntent) -> str:
+    """A Loaf's Incan source root: the one `[build] source-root` declares, else `src` when present, else the Loaf."""
+    if let Some(declared) = intent.source_root:
+        return root.joinpath(declared).0
+    if root.joinpath("src").is_dir():
+        return root.joinpath("src").0
+    return root.0
+
+
+pub def rust_source_tree(root: Path, declared: str) -> Option[Path]:
+    """A Loaf's Rust source tree: the root `[rust] source.root` declares, else `src` when `src/lib.rs` exists."""
+    if declared != "":
+        return Some(root.joinpath(declared))
+    if root.joinpath("src/lib.rs").is_file():
+        return Some(root.joinpath("src"))
+    return None
+
+
+pub def named_documents(parsed: TomlValue) -> list[str]:
+    """The license file and README a manifest names by path; a boolean `readme` names none."""
+    mut named: list[str] = []
+    for key in ["project.license-file", "project.readme"]:
+        match parsed.get_optional[str](key):
+            Ok(Some(path)) => named.append(path)
+            _ => pass
+    return named
+
+
+pub def loaf_sources(selection: LoafSelection) -> Result[list[str], str]:
+    """
+    The files of a Loaf its source archive holds, absolute, sorted and each once.
+
+    1. Its manifest and lock, and its license and README when present.
+    2. Each Incan unit's files: the library, every script and the vocabulary entry.
+    3. Its Rust source tree.
+    4. Its C facet's and C interop's declared files, with every header under their include directories.
+    """
+    root = selection.root
+    intent = selection.intent
+    # 1. The manifest is always there; the lock, license and README travel when the Loaf has them.
+    mut files = [root.joinpath("loaf.toml").0]
+    for document in ["oven.lock"] + selection.documents + root_documents(root)?:
+        if root.joinpath(document).is_file():
+            files.append(root.joinpath(document).0)
+    # 2. A unit's files are what its freshness reads, under the same walk with the same skips.
+    mut entries: list[str] = []
+    library = Path(selection.source_root).joinpath("lib.incn")
+    if library.is_file():
+        entries.append(library.0)
+    for script in sorted([value for value in intent.scripts.values()]):
+        entries.append(root.joinpath(script).0)
+    if let Some(entry) = intent.vocab_entry:
+        entries.append(root.joinpath(entry).0)
+    mut incan = load_ledger(Path(""), 0)
+    for entry in entries:
+        declared = intent.contract_models + intent.c_headers
+        files.extend(unit_source_files(entry, selection.source_root, root.0, declared, incan)?)
+    # 3. The Rust tree is what membership capture watches.
+    if let Some(tree) = rust_source_tree(root, selection.rust_root):
+        mut crate_ledger = load_ledger(Path(""), 0, ".rs")
+        files.extend(crate_ledger.sources(tree, true)?)
+    # 4. C sources as the Clove expands them, for every target and configuration.
+    files.extend(c_sources(selection)?)
+    return Ok(sorted(distinct(files)))
+
+
+def c_sources(selection: LoafSelection) -> Result[list[str], str]:
+    """A C facet's and C interop's declared files, absolute, with every header under their include directories."""
+    root = selection.root
+    intent = selection.intent
+    mut relative: list[str] = []
+    mut include: list[str] = []
+    if let Some(facet) = intent.c_facet:
+        relative.extend(facet.public_headers)
+        include.extend(facet.include)
+        for compile in facet.compiles:
+            include.extend(compile.include)
+            for pattern in compile.sources:
+                relative.extend(expanded(intent.name, root.0, pattern)?)
+        for name in sorted([key for key in facet.configurations.keys()]):
+            for pattern in facet.configurations[name].sources:
+                relative.extend(expanded(intent.name, root.0, pattern)?)
+    for target in intent.c_targets:
+        relative.extend(target.headers)
+        for artifact in target.artifacts:
+            if artifact.path != "":
+                relative.append(artifact.path)
+    mut files = [root.joinpath(path).0 for path in relative]
+    mut headers = load_ledger(Path(""), 0, "")
+    for directory in distinct(include):
+        if root.joinpath(directory).is_dir():
+            for file in headers.sources(root.joinpath(directory), true)?:
+                if header_file(file):
+                    files.append(file)
+    return Ok(files)
+
+
+pub def loaf_archive_entries(root: Path, files: list[str]) -> Result[list[TarEntry], str]:
+    """
+    The selected files as archive entries, each relative to the Loaf's directory. A file outside that directory, a
+    link and any entry that is not a regular file are refused by name, and so is a name a case-folding file system
+    takes for another (`checked_paths`), as the archive reader refuses them.
+    """
+    mut entries: list[TarEntry] = []
+    for file in files:
+        if not file.startswith(root.0 + "/"):
+            return Err(f"{file}: lies outside the Loaf at {root.0}; its source archive holds only the Loaf's own files")
+        relative = file[len(root.0) + 1:]
+        info = symlink_metadata(file).map_err((error) => f"{root.0}: {relative}: {error}")?
+        if info.file_type().is_symlink():
+            return Err(f"{root.0}: {relative} is a link; a Loaf's source archive holds regular files only")
+        if not info.is_file():
+            return Err(f"{root.0}: {relative} is not a regular file; a Loaf's source archive holds regular files only")
+        data = Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
+        entries.append(TarEntry(path=relative, executable=(int(info.mode()) & 73) != 0, data=data))
+    return checked_paths(entries).map_err((reason) => f"{root.0}: {reason}")
+
+
+def root_documents(root: Path) -> Result[list[str], str]:
+    """The license and README files at a Loaf's root, matched by name prefix without regard to case (RFC 125)."""
+    mut found: list[str] = []
+    for entry in root.iterdir().map_err((error) => f"cannot list {root.0}: {error.message()}")?:
+        name = entry.name()
+        lowered = name.lower()
+        for prefix in ["license", "licence", "copying", "unlicense", "readme"]:
+            if lowered.startswith(prefix) and entry.is_file():
+                found.append(name)
+                break
+    return Ok(sorted(found))
+
+
+def header_file(path: str) -> bool:
+    """Whether a file is a C or C++ header."""
+    for suffix in [".h", ".hh", ".hpp", ".hxx"]:
+        if path.endswith(suffix):
+            return true
+    return false
+
+
+def distinct(values: list[str]) -> list[str]:
+    """The values in their first order, each once."""
+    mut seen: set[str] = set()
+    mut kept: list[str] = []
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            kept.append(value)
+    return kept

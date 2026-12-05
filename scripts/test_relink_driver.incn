@@ -566,6 +566,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     oven = repo.joinpath("workspaces/oven")
     sources = oven.joinpath("src")
     make_directory(sources)?
+    write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"workspaces/oven\"]\n")?
     io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
     io_result(sources.joinpath("toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
     _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?

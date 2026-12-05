@@ -12,6 +12,7 @@ from git_store import GitPin, GitStore
 from lock_format import LockLoaf, OvenLock
 from semver_req import parse_requirement, parse_version, requirement_matches
 from error_text import toml_result
+from pub::incan_platform.path_components import names_current_directory
 from pub::incan_platform.error_text import io_result
 
 # The characters that make a workspace member a glob pattern.
@@ -50,6 +51,10 @@ pub class GitPins:
     moving: list[str] = []
     # Whether the preparation runs locked: a revision the root's lock does not pin is refused, never resolved.
     locked: bool = false
+    # The local Loaves admitted by copy that the root's lock pins or this preparation admitted, by their directory.
+    locals: Dict[str, LocalPin] = {}
+    # One line for each local Loaf this preparation admitted from its directory, for the command to print.
+    admissions: list[str] = []
 
     pub def adopts(mut self) -> bool:
         """Whether the root's lock is still to be adopted; true once, for the first project the preparation reads."""
@@ -63,15 +68,44 @@ pub class GitPins:
         self.locked = locked
         self.moving = moving
 
-    pub def adopt(mut self, lock: OvenLock) -> None:
+    pub def adopt(mut self, lock: OvenLock, root: Path) -> None:
         """
-        Pin every repository revision the root's lock records, keeping the pins this preparation already holds and
-        leaving out the revisions `oven update` moves.
+        Pin every repository revision and every admitted local Loaf the root's lock records, keeping the pins this
+        preparation already holds and leaving out what `oven update` moves. A local Loaf's pin is keyed by its
+        directory, which the lock records relative to `root`.
         """
         for entry in lock.loaves:
             if let Some(pin) = locked_pin(entry):
                 if pin.key() not in self.pins and pin.key() not in self.moving:
                     self.pins[pin.key()] = pin
+            if entry.origin == "path" and entry.checksum != "" and not self.moves(entry.name):
+                directory = lexical(root, entry.path)
+                if directory not in self.locals:
+                    self.locals[directory] = LocalPin(name=entry.name, directory=directory, digest=entry.checksum)
+
+    pub def runs_locked(self) -> bool:
+        """Whether this preparation refuses to admit or resolve anything the root's lock does not pin."""
+        return self.locked
+
+    pub def local_pin(self, directory: str) -> Option[LocalPin]:
+        """The pin of the local Loaf admitted from `directory`, when the lock or this preparation holds one."""
+        if directory in self.locals:
+            return Some(self.locals[directory])
+        return None
+
+    pub def pin_local(mut self, pin: LocalPin, line: str) -> None:
+        """Keep a local Loaf's pin for the rest of this preparation, with the line telling the user it was admitted."""
+        self.locals[pin.directory] = pin
+        if line != "":
+            self.admissions.append(line)
+
+    pub def moves(self, name: str) -> bool:
+        """Whether `oven update` admits the local Loaf `name` again, by its name or with every local Loaf."""
+        return local_key(name) in self.moving or local_key(EVERY_LOCAL) in self.moving
+
+    pub def admitted_lines(self) -> list[str]:
+        """The lines of the local Loaves this preparation admitted, in admission order."""
+        return self.admissions
 
     pub def selected(mut self, request: GitRequest) -> Result[GitLoaf, str]:
         """
@@ -112,6 +146,40 @@ pub class GitPins:
                 if project != tree:
                     location = project[len(tree) + 1:]
                 return Some(GitSource(pin=self.pins[self.trees[tree]], location=location))
+
+
+pub model LocalPin:
+    """A local Loaf admitted by copy: its name, the directory it was admitted from and its copy's archive digest."""
+
+    pub name: str
+    pub directory: str
+    pub digest: str
+
+
+pub def local_key(name: str) -> str:
+    """The key `oven update NAME` moves for an admitted local Loaf, beside the Git revisions it moves."""
+    return f"local {name}"
+
+
+# The name `oven update` without a NAME moves, so that every local Loaf the project reaches is admitted again.
+pub const EVERY_LOCAL: str = "*"
+
+
+pub def lexical(root: Path, path: str) -> str:
+    """`path` under `root` with `.` and `..` resolved by name, as a lock's relative path spells a directory."""
+    mut parts: list[str] = []
+    mut joined = path
+    if not path.startswith("/"):
+        joined = root.0 + "/" + path
+    for part in joined.split("/"):
+        if names_current_directory(part):
+            continue
+        if part == "..":
+            if len(parts) > 0:
+                parts = parts[0:len(parts) - 1]
+            continue
+        parts.append(part)
+    return "/" + "/".join(parts)
 
 
 def locked_pin(entry: LockLoaf) -> Option[GitPin]:

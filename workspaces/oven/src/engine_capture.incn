@@ -33,6 +33,7 @@ from engine_capture_identity import capture_identity
 from home import StandardPackage, configured_stdlib, home, standard_library_dir, standard_packages
 from manifest_intent import parse_document
 from loaf_local_graph import unique
+from loaf_sources import rust_source_tree
 from observation import SETTLE_SECONDS, FileMetadata, SourceReading, children, file_metadata, source_reading
 from project_library import selects_shared_executable
 from pub::incan_platform.trace import Operation
@@ -634,12 +635,12 @@ model Capture:
         if project_library:
             incan_role = InputRole.ProjectMember
         mut sources = [SourceMembership(root=self.source_root(project)?, extension=".incn", role=incan_role)]
-        if manifest in self.declared and self.declared[manifest].rust_source_root != "":
-            sources.append(
-                SourceMembership(root=root.joinpath(self.declared[manifest].rust_source_root).0, extension=".rs"),
-            )
-        elif root.joinpath("src/lib.rs").is_file():
-            sources.append(SourceMembership(root=root.joinpath("src").0, extension=".rs"))
+        mut declared = ""
+        if manifest in self.declared:
+            declared = self.declared[manifest].rust_source_root
+        # The Rust tree admission copies is the one capture watches.
+        if let Some(tree) = rust_source_tree(root, declared):
+            sources.append(SourceMembership(root=tree.0, extension=".rs"))
         return Ok(sources)
 
     def members(mut self, source: SourceMembership) -> Result[None, str]:

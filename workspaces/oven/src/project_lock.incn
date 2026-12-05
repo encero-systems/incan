@@ -10,6 +10,8 @@ from git_sources import GitRevisionKind
 from home_paths import TOOLCHAIN
 from intake import (
     ManifestReader,
+    admission_lines,
+    admitted_digest,
     git_source_of,
     read_digests,
     read_manifest_snapshot,
@@ -74,19 +76,22 @@ pub model LockResult:
     # A changed resolution's closure and the first lock dimension it changed, when this command did not publish it.
     pub resolved: Option[OvenLock] = None
     pub difference: str = ""
+    # One line for each local Loaf this lock admitted by copy from its directory.
+    pub admitted: list[str] = []
 
 
 pub def locked_report(result: LockResult) -> list[str]:
-    """What `oven lock` prints: `locked NAME VERSION (MODE)`, then each untested lower bound."""
-    return [f"locked {result.name} {result.version} ({result.mode})"] + result.untested
+    """What `oven lock` prints: each local Loaf it admitted, `locked NAME VERSION (MODE)`, then untested bounds."""
+    return result.admitted + [f"locked {result.name} {result.version} ({result.mode})"] + result.untested
 
 
 pub model LockCommand:
-    """The path and optional version mode accepted by `oven lock`, and the Git revisions `oven update` moves."""
+    """The path and optional version mode accepted by `oven lock`, and the pins `oven update` moves."""
 
     pub path: str
     pub mode: str = ""
-    # The Git revisions, keyed as `GitRequest.key` keys them, that resolve again instead of keeping their lock pins.
+    # The Git revisions, keyed as `GitRequest.key` keys them, and the admitted local Loaves, keyed by `local_key`,
+    # that resolve or are admitted again instead of keeping their lock pins.
     pub moving: list[str] = []
 
 
@@ -121,7 +126,9 @@ pub def lock_project(command: LockCommand) -> Result[LockResult, str]:
         Some(root) =>
             reader = ManifestReader()
             restrict_git_pins(reader, false, command.moving)
-            return reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)
+            mut result = reconcile(root, "debug", FeatureRequest(), {}, reader, command.mode, false, true, admission)?
+            result.admitted = admission_lines(reader)
+            return Ok(result)
 
 
 pub def ensure_project_lock(
@@ -512,8 +519,12 @@ def resolved_lock(
     for facet in facets:
         mut entry = local_entry(root, facet, facets, registry, target)?
         if entry.origin == "path":
-            if let Some(source) = git_source_of(reader, facet.project):
-                entry = git_entry(entry, source)
+            # A Loaf from a Git tree is pinned by its commit; a local Loaf admitted by copy, by its copy's digest.
+            match git_source_of(reader, facet.project):
+                Some(source) => entry = git_entry(entry, source)
+                None =>
+                    if let Some(digest) = admitted_digest(reader, facet.project):
+                        entry.checksum = digest
         loaves.append(entry)
     refuse_two_commits(loaves)?
     for unit in registry.units:

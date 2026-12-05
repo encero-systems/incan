@@ -25,6 +25,7 @@ from release_support import (
     start_background_step,
 )
 from check_support import io_result, json_result, make_directory, read, write
+from repository_workspace import oven_copy_workspace
 
 const GIB: int = 1073741824
 pub const LOWERING_RESERVATION_BYTES: int = 6 * GIB
@@ -856,8 +857,7 @@ def support_build_plan(context: NativeContext, builder_home: Path) -> Result[Nat
     """Plan the support helper in a private Oven project so it may build beside the release conductor."""
     programs = bundle_programs()
     program = programs.native_support
-    root = prepare_support_project(context, program)?
-    project = root.joinpath(program.project)
+    project = prepare_support_project(context, program)?
     output = project.joinpath(f"target/incan/{program.profile}/bin/{programs.shipped.name}")
     mut environment = common_environment(context)
     environment["INCAN_HOME"] = builder_home.0
@@ -881,7 +881,7 @@ def support_build_plan(context: NativeContext, builder_home: Path) -> Result[Nat
 
 
 def prepare_support_project(context: NativeContext, program: ReleaseProgram) -> Result[Path, str]:
-    """Stage an isolated copy of the support project and return its private repository root."""
+    """Stage the support project as an isolated workspace member and return the member directory."""
     root = context.lane.joinpath("support-build")
     project = root.joinpath(program.project)
     authored = context.repo.joinpath(program.project)
@@ -890,7 +890,10 @@ def prepare_support_project(context: NativeContext, program: ReleaseProgram) -> 
     _ = io_result(authored.joinpath("src").copy(project.joinpath("src"), true, false))?
     # A lane relinks into one home many times and prepares this project again over its previous one.
     replace_symlink(context.repo.joinpath("loaves"), root.joinpath("loaves"))?
-    return Ok(root)
+    # The copy is a member of a workspace of its own over the same Loaves, so it builds them from their sources as the
+    # repository's Oven does.
+    write(root.joinpath("loaf.toml"), oven_copy_workspace(context.repo)?)?
+    return Ok(project)
 
 
 def run_build_plans(context: NativeContext, plans: list[NativeBuildPlan]) -> Result[None, str]:

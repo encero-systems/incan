@@ -19,7 +19,7 @@ from storage_admission import take_decision
 from store_status import parse_status, status_command
 from store_path_conversion import ClientStoreAdmission
 from home import dependency_artifact_dir
-from intake import read_project, source_root_of, entry_source
+from intake import admission_lines, read_project, source_root_of, entry_source
 from files import read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
@@ -722,9 +722,12 @@ def prepared_lock_with_admission(command: str, options: Options, mut admission: 
     ):
         Err(reason) => fail(f"{invoked()} {command}: {reason}", 1)
         Ok(notice) =>
-            if let Some(stale) = notice:
-                mut err = stderr()
+            mut err = stderr()
+            # A local Loaf admitted by copy says so once, where the command resolved it.
+            for line in admission_lines(options.manifests):
                 # A closed standard error cannot be told about, so a failed write is ignored.
+                _ = err.write_all(RustString.from(f"{invoked()} {command}: {line}\n").into_bytes())
+            if let Some(stale) = notice:
                 _ = err.write_all(RustString.from(f"{invoked()} {command}: warning: {stale}\n").into_bytes())
             warn_tolerated_entries(command, Path(options.path))
 

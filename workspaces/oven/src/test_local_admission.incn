@@ -1,0 +1,335 @@
+"""
+A path dependency that is no workspace member is admitted by copy, as a registry user would receive it: the
+files its facets select, as its own build names them, placed in the Bakery's Git store under the digest of their
+canonical source archive and pinned by the root's lock.
+"""
+
+from rust::incan_stdlib::testing import TestEnv
+from std.fs import Path
+from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
+from features import FeatureRequest
+from files import make_directory, read, read_json, write
+from json_fields import required_items, required_text, string_value
+from git_store import GitStore
+from intake import ManifestReader, admission_lines, admitted_digest
+from local_admission import loaf_entries
+from loaf_sources import rust_source_tree, unit_source_files
+from clove_units import expanded
+from lock_format import LockLoaf, lock_path, read_lock
+from observation import load_ledger
+from project_lock import LockCommand, ensure_project_lock, lock_project
+from scratch import scratch_directory
+from source_archive_codec import TarEntry, archive_digest, checked_paths
+from pub::incan_platform.error_text import io_result
+
+
+pub def test_admission_through_the_lock(mut env: TestEnv) -> Result[None, str]:
+    """
+    Admission as `oven lock`, `oven update` and a build's lock check run it, against a Bakery of the test's own: board
+    check 7.2, a pin whose copy the Bakery lost, a workspace member beside a local Loaf with a path dependency of its
+    own, and a consumer without a lock.
+    """
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    mut failures: list[str] = []
+    if let Err(error) = verify_admission(scratch.path().joinpath("admission")):
+        failures.append(f"board check 7.2: {error}")
+    if let Err(error) = verify_lost_copy(scratch.path().joinpath("lost-copy")):
+        failures.append(f"a pin without its copy: {error}")
+    if let Err(error) = verify_members_and_nesting(scratch.path().joinpath("members")):
+        failures.append(f"members and nesting: {error}")
+    if let Err(error) = verify_lockless_consumer(scratch.path().joinpath("lockless")):
+        failures.append(f"a consumer without a lock: {error}")
+    if len(failures) > 0:
+        return Err("\n".join(failures))
+    return Ok(None)
+
+
+def verify_admission(sandbox: Path) -> Result[None, str]:
+    """
+    Board check 7.2: just before admission the Loaf's digest is absent from the configured Bakery. After it, the same
+    bytes are there under that digest, its record names it and each copied file, and the lock pins it. One line says
+    what was admitted from where, with its file count, size and digest.
+    """
+    leaf_root = sandbox.joinpath("leaf")
+    leaf(leaf_root, "7")?
+    app_root = sandbox.joinpath("app")
+    consumer(app_root, "../leaf")?
+    entries = loaf_entries(leaf_root)?
+    digest = archive_digest(entries)?
+    store = GitStore.selected()?
+    assert store.admitted(digest)? is None, "the Loaf's digest was in the Bakery before admission"
+    locked = lock_project(LockCommand(path=app_root.0))?
+    assert len(locked.admitted) == 1, f"one admission line, not {locked.admitted}"
+    line = locked.admitted[0]
+    physical = io_result(leaf_root.resolve())?
+    assert f"admitted the local Loaf leaf from {physical.0} by copy ({len(entries)} files, " in line, line
+    assert line.endswith(f"{digest})"), line
+    assert local_entry(app_root, "leaf")?.checksum == digest, read(lock_path(app_root))?
+    # The copy holds exactly the selected files, and reading it as admission reads a Loaf gives back the same digest.
+    match store.admitted(digest)?:
+        None => return Err("the admitted copy is not in the Bakery")
+        Some(copy) =>
+            copied = loaf_entries(copy)?
+            assert names(copied) == ["LICENSE", "README.md", "loaf.toml", "src/lib.incn"], f"{names(copied)}"
+            assert archive_digest(copied)? == digest, "the copy's bytes are not the admitted ones"
+            # The record beside the copy names each copied file's place in the directory it was admitted from.
+            record = read_json(Path(copy.0 + ".json"))?
+            mut listed: list[str] = []
+            for item in required_items(record, "files")?:
+                listed.append(string_value(item)?)
+            assert sorted(listed) == names(copied) and required_text(record, "repository")? == physical.0, f"{listed}"
+    return Ok(None)
+
+
+pub def test_the_digest_follows_the_selected_bytes_only() -> Result[None, str]:
+    """
+    Byte-identical Loaves in two places share a digest; a file no facet selects is not in the archive and editing it
+    leaves the digest alone; one changed byte of a selected file changes it.
+    """
+    scratch = scratch_directory()?
+    first = scratch.path().joinpath("one/leaf")
+    second = scratch.path().joinpath("two/elsewhere")
+    leaf(first, "7")?
+    leaf(second, "7")?
+    digest = archive_digest(loaf_entries(first)?)?
+    assert archive_digest(loaf_entries(second)?)? == digest, "identical Loaves in two places differ"
+    assert "docs/notes.md" not in names(loaf_entries(first)?), "a file no facet selects was archived"
+    write(first.joinpath("docs/notes.md"), "edited notes\n")?
+    assert archive_digest(loaf_entries(first)?)? == digest, "an unselected file changed the digest"
+    write(first.joinpath("src/lib.incn"), library("8"))?
+    assert archive_digest(loaf_entries(first)?)? != digest, "a changed source left the digest alone"
+    return Ok(None)
+
+
+pub def test_the_archive_holds_what_the_build_routines_name() -> Result[None, str]:
+    """
+    A Loaf with an Incan, a Rust and a C part is archived as the union of what each part's build routine names: the
+    Incan unit's files, the Rust tree membership capture watches, the Clove's expanded sources and the headers under
+    its include directory, with the manifest and README. Nothing else rides along.
+    """
+    scratch = scratch_directory()?
+    root = io_result(mixed(scratch.path().joinpath("mixed"))?.resolve())?
+    selected = names(loaf_entries(root)?)
+    expected = [
+        "README.md",
+        "csrc/m.c",
+        "csrc/n.c",
+        "include/m.h",
+        "include/sub/deep.h",
+        "loaf.toml",
+        "src/inner.rs",
+        "src/lib.incn",
+        "src/lib.rs",
+        "src/util.incn",
+    ]
+    assert selected == expected, f"{selected}"
+    # Each part's own routine names nothing the archive leaves out.
+    mut incan = load_ledger(Path(""), 0)
+    library_files = unit_source_files(root.joinpath("src/lib.incn").0, root.joinpath("src").0, root.0, [], incan)?
+    mut named = [relative(root, path) for path in library_files]
+    match rust_source_tree(root, ""):
+        None => return Err("the Rust tree is not named")
+        Some(tree) =>
+            mut crate_ledger = load_ledger(Path(""), 0, ".rs")
+            named.extend([relative(root, path) for path in crate_ledger.sources(tree, true)?])
+    named.extend(expanded("mixed", root.0, "csrc/*.c")?)
+    for path in named:
+        assert path in selected, f"{path} is named by a build routine but not archived"
+    return Ok(None)
+
+
+pub def test_links_and_case_collisions_are_refused_by_name() -> Result[None, str]:
+    """A selected link is refused by its name, and so are two names a case-folding file system takes for one file."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("leaf")
+    leaf(root, "7")?
+    io_result(root.joinpath("src/linked.incn").symlink_to(root.joinpath("docs/notes.md")))?
+    match loaf_entries(root):
+        Ok(_) => return Err("a link was archived")
+        Err(reason) => assert "src/linked.incn is a link" in reason, reason
+    upper = TarEntry(path="src/A.incn", executable=false, data=b"")
+    lower = TarEntry(path="src/a.incn", executable=false, data=b"")
+    match checked_paths([upper, lower]):
+        Ok(_) => return Err("two names one file system folds together were accepted")
+        Err(reason) => assert "src/a.incn" in reason and "case folds" in reason, reason
+    return Ok(None)
+
+
+def verify_lost_copy(sandbox: Path) -> Result[None, str]:
+    """
+    With the copy gone from the Bakery, a directory still holding the pinned files is admitted again without a line
+    and the lock is unchanged; a changed directory is refused, naming `oven update NAME`, which admits it again.
+    """
+    leaf_root = sandbox.joinpath("leaf")
+    leaf(leaf_root, "11")?
+    app_root = sandbox.joinpath("app")
+    consumer(app_root, "../leaf")?
+    _ = lock_project(LockCommand(path=app_root.0))?
+    before = read(lock_path(app_root))?
+    digest = local_entry(app_root, "leaf")?.checksum
+    store = GitStore.selected()?
+    lose_copy(store, digest, sandbox.joinpath("lost-1"))?
+    again = lock_project(LockCommand(path=app_root.0))?
+    assert len(again.admitted) == 0, f"re-placing the pinned files printed {again.admitted}"
+    assert read(lock_path(app_root))? == before, "re-placing the pinned files changed the lock"
+    assert store.admitted(digest)? is not None, "the pinned files were not placed again"
+    lose_copy(store, digest, sandbox.joinpath("lost-2"))?
+    write(leaf_root.joinpath("src/lib.incn"), library("8"))?
+    match lock_project(LockCommand(path=app_root.0)):
+        Ok(_) => return Err("a changed directory was admitted under its old pin")
+        Err(reason) => assert "run `oven update leaf` to admit it again" in reason, reason
+    request = DependencyRequest(verb=DependencyVerb.Update, name="leaf", project=app_root.0)
+    report = "\n".join(dependency_command(request)?)
+    assert "leaf: admitted again from ../leaf" in report and "admitted the local Loaf leaf from" in report, report
+    assert local_entry(app_root, "leaf")?.checksum not in ["", digest], read(lock_path(app_root))?
+    return Ok(None)
+
+
+def verify_members_and_nesting(sandbox: Path) -> Result[None, str]:
+    """
+    A member of the root's workspace is not admitted. A local Loaf outside it is, and so is that Loaf's own path
+    dependency, under its own digest, its relative path read from the Loaf's original place.
+    """
+    workspace = sandbox.joinpath("workspace")
+    make_directory(workspace)?
+    write(workspace.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"lib\"]\n")?
+    library_loaf(workspace.joinpath("lib"), "lib", "")?
+    library_loaf(sandbox.joinpath("outer"), "outer", "inner = { path = \"../inner\" }\n")?
+    library_loaf(sandbox.joinpath("inner"), "inner", "")?
+    app_root = workspace.joinpath("app")
+    dependencies = "lib = { path = \"../lib\" }\nouter = { path = \"../../outer\" }\n"
+    library_loaf(app_root, "app", dependencies)?
+    locked = lock_project(LockCommand(path=app_root.0))?
+    admitted = "\n".join(locked.admitted)
+    assert len(locked.admitted) == 2 and "Loaf outer from" in admitted and "Loaf inner from" in admitted, admitted
+    assert local_entry(app_root, "lib")?.checksum == "", "a workspace member was admitted"
+    outer = local_entry(app_root, "outer")?.checksum
+    inner = local_entry(app_root, "inner")?.checksum
+    assert outer.startswith("sha256:") and inner.startswith("sha256:") and outer != inner, read(lock_path(app_root))?
+    return Ok(None)
+
+
+def verify_lockless_consumer(sandbox: Path) -> Result[None, str]:
+    """
+    A consumer without `oven.lock` admits on its first resolve, and its builds never admit again on their own: after an
+    edit to the Loaf, a build's lock check admits nothing, says nothing and keeps the digest the Bakery admitted, and
+    no lock is written. `oven update NAME` admits the edit.
+    """
+    leaf_root = sandbox.joinpath("leaf")
+    leaf(leaf_root, "13")?
+    app_root = sandbox.joinpath("app")
+    consumer(app_root, "../leaf")?
+    physical = io_result(leaf_root.resolve())?.0
+    store = GitStore.selected()?
+    first = ManifestReader()
+    _ = ensure_project_lock(app_root, "debug", FeatureRequest(), {}, first, false)?
+    assert len(admission_lines(first)) == 1, f"the first resolve did not admit once: {admission_lines(first)}"
+    admitted = match store.current(physical)?:
+        Some(digest) => digest
+        None => return Err("the Bakery does not remember the admission")
+    write(leaf_root.joinpath("src/lib.incn"), library("14"))?
+    later = ManifestReader()
+    _ = ensure_project_lock(app_root, "debug", FeatureRequest(), {}, later, false)?
+    assert len(admission_lines(later)) == 0, f"a build admitted again on its own: {admission_lines(later)}"
+    assert store.current(physical)? == Some(admitted), "a build moved the Bakery's admission"
+    if let Some(seen) = admitted_digest(later, physical):
+        assert seen == admitted, "a build saw the edit before `oven update`"
+    assert not lock_path(app_root).is_file(), "a build wrote oven.lock"
+    request = DependencyRequest(verb=DependencyVerb.Update, name="leaf", project=app_root.0)
+    report = "\n".join(dependency_command(request)?)
+    assert "admitted the local Loaf leaf from" in report, report
+    match store.current(physical)?:
+        Some(updated) => assert updated != admitted, "`oven update leaf` kept the old admission"
+        None => return Err("`oven update leaf` left the Bakery without an admission")
+    return Ok(None)
+
+
+def leaf(root: Path, value: str) -> Result[None, str]:
+    """A library Loaf `leaf` with a README and a license, and notes and a test that no facet selects."""
+    make_directory(root.joinpath("src"))?
+    make_directory(root.joinpath("docs"))?
+    make_directory(root.joinpath("tests"))?
+    write(root.joinpath("loaf.toml"), "[project]\nname = \"leaf\"\nversion = \"0.1.0\"\n")?
+    write(root.joinpath("src/lib.incn"), library(value))?
+    write(root.joinpath("README.md"), "# leaf\n")?
+    write(root.joinpath("LICENSE"), "MIT\n")?
+    write(root.joinpath("docs/notes.md"), "notes\n")?
+    return write(root.joinpath("tests/test_leaf.incn"), "def test_value() -> None:\n    pass\n")
+
+
+def library(value: str) -> str:
+    """A library whose `value` returns `value`."""
+    return f"pub def value() -> int:\n    \"\"\"The Loaf's value.\"\"\"\n    return {value}\n"
+
+
+def consumer(root: Path, dependency: str) -> Result[None, str]:
+    """A program that depends on `leaf` at `dependency` and prints its value."""
+    make_directory(root.joinpath("src"))?
+    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    write(root.joinpath("loaf.toml"), manifest + f"leaf = {{ path = \"{dependency}\" }}\n")?
+    program = "from pub::leaf import value\n\n\ndef main() -> None:\n    println(value())\n"
+    return write(root.joinpath("src/main.incn"), program)
+
+
+def library_loaf(root: Path, name: str, dependencies: str) -> Result[None, str]:
+    """A library Loaf `name` with the given `[dependencies]` lines."""
+    make_directory(root.joinpath("src"))?
+    manifest = f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    write(root.joinpath("loaf.toml"), manifest + dependencies)?
+    return write(root.joinpath("src/lib.incn"), library("1"))
+
+
+def mixed(root: Path) -> Result[Path, str]:
+    """A Loaf with Incan, Rust and C parts, and files beside them that none of its facets select."""
+    for directory in ["src/node_modules", "csrc", "include/sub", "docs", "target", ".hidden"]:
+        make_directory(root.joinpath(directory))?
+    manifest = "[project]\nname = \"mixed\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"mixed_rs\"\ntype = \"lib\"\n"
+    clove = "\n[c]\nlibrary = \"m\"\npublic-headers = [\"include/m.h\"]\ninclude = [\"include\"]\n\n"
+    write(root.joinpath("loaf.toml"), manifest + clove + "[[c.compile]]\nsources = [\"csrc/*.c\"]\n")?
+    for path, text in [
+        ("src/lib.incn", library("1")),
+        ("src/util.incn", library("2")),
+        ("src/lib.rs", "mod inner;\n"),
+        ("src/inner.rs", "pub fn inner() {}\n"),
+        ("csrc/m.c", "int m(void) { return 1; }\n"),
+        ("csrc/n.c", "int n(void) { return 2; }\n"),
+        ("include/m.h", "int m(void);\n"),
+        ("include/sub/deep.h", "int n(void);\n"),
+        ("README.md", "# mixed\n"),
+        ("csrc/notes.txt", "not a source\n"),
+        ("include/readme.txt", "not a header\n"),
+        ("docs/notes.md", "notes\n"),
+        ("src/node_modules/vendored.incn", library("3")),
+        ("target/out.txt", "build output\n"),
+        (".hidden/hidden.incn", library("4")),
+    ]:
+        write(root.joinpath(path), text)?
+    return Ok(root)
+
+
+def lose_copy(store: GitStore, digest: str, away: Path) -> Result[None, str]:
+    """Move an admitted copy out of the Bakery, as a cleared store would have lost it."""
+    match store.admitted(digest)?:
+        None => return Err("the admitted copy is not in the Bakery")
+        Some(copy) =>
+            _ = io_result(copy.rename(away))?
+            return Ok(None)
+
+
+def local_entry(root: Path, name: str) -> Result[LockLoaf, str]:
+    """The path entry the root's lock records for the local Loaf `name`."""
+    for entry in read_lock(lock_path(root))?.loaves:
+        if entry.name == name and entry.origin == "path":
+            return Ok(entry)
+    return Err(f"the lock records no path entry for {name}")
+
+
+def names(entries: list[TarEntry]) -> list[str]:
+    """The archive paths of `entries`, sorted."""
+    return sorted([entry.path for entry in entries])
+
+
+def relative(root: Path, path: str) -> str:
+    """`path` relative to `root`."""
+    return path[len(root.0) + 1:]

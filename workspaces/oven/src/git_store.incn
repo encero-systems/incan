@@ -1,6 +1,9 @@
 """
 Fetch Git sources with the system `git`, and keep each fetched commit's tree in the bakery under its repository and
 commit, with the digest it was extracted with, so a locked build reads only what it pinned and fetches nothing it has.
+
+A local Loaf admitted by copy is kept the same way: its selected files placed whole as one tree, under the digest of
+their canonical source archive, with a record of the directory it was admitted from.
 """
 
 from rust::std::process import Command, Stdio
@@ -15,7 +18,7 @@ from home_paths import bakery
 from json_fields import required_text
 from observation import trace
 from publication import publish
-from source_archive_codec import TarEntry, read_archive, write_archive
+from source_archive_codec import TarEntry, archive_digest, read_archive
 from unix_source_mode import set_unix_source_mode
 from pub::incan_platform.error_text import io_result
 
@@ -23,6 +26,10 @@ from pub::incan_platform.error_text import io_result
 const MIRRORS: str = "mirrors"
 const TREES: str = "trees"
 const STAGES: str = "stages"
+# Local Loaves admitted by copy, one tree per archive digest.
+const LOCAL: str = "local"
+# Which digest each admitted local Loaf's directory is admitted at, for consumers no lock pins.
+const CURRENT: str = "current"
 # Where a path below `trees` names its repository key and its commit; the rest is its place in the tree.
 const REPOSITORY_PART: int = 0
 const COMMIT_PART: int = 1
@@ -149,7 +156,7 @@ pub class GitStore:
         reading = f"cannot read {pin.commit} of {pin.repository}"
         archive = git(["--git-dir", mirror.0, "archive", "--format=tar", pin.commit], reading)?
         entries = read_archive(archive).map_err((reason) => f"{pin.repository} at {pin.commit}: {reason}")?
-        digest = "sha256:" + hexlify(sha256.digest(write_archive(entries)?))
+        digest = archive_digest(entries)?
         # 3. The repository answered a commit whose tree is not the one the lock pinned.
         if pin.digest != "" and digest != pin.digest:
             return Err(digest_refusal(pin, digest))
@@ -167,6 +174,53 @@ pub class GitStore:
         publish(self.record_path(pin.repository, pin.commit), json_text(origin)?)?
         trace(f"git extracted {pin.repository} at {pin.commit} ({digest})")
         return Ok(digest)
+
+    pub def admitted(self, digest: str) -> Result[Option[Path], str]:
+        """The copy of a local Loaf admitted under `digest`, when the store holds it and its record names it."""
+        target = self.local_path(digest)
+        if let Some(found) = self.record_at(self.local_record(digest))?:
+            if found.digest == digest and target.is_dir():
+                return Ok(Some(target))
+        return Ok(None)
+
+    pub def admit(self, origin: Path, entries: list[TarEntry]) -> Result[str, str]:
+        """
+        Admit a local Loaf's selected files by copy and return their digest.
+
+        The files are placed whole as one tree under the digest of their canonical source archive, exactly as a
+        fetched commit's tree is placed, then recorded with the directory they were admitted from and each copied
+        file's place in it, so the file a user edits is named for every file the build reads. A copy the store already
+        holds is kept as it is. The directory is then admitted at this digest for every consumer on this Bakery that no
+        lock pins, until the next admission replaces it.
+        """
+        digest = archive_digest(entries)?
+        target = self.local_path(digest)
+        if not target.is_dir():
+            self.place(target, entries)?
+        record = JsonValue.object(
+            {
+                "repository": JsonValue.string(origin.0),
+                "commit": JsonValue.string(""),
+                "digest": JsonValue.string(digest),
+                "files": JsonValue.array([JsonValue.string(entry.path) for entry in entries]),
+            },
+        )
+        publish(self.local_record(digest), json_text(record)?)?
+        current = JsonValue.object({"directory": JsonValue.string(origin.0), "digest": JsonValue.string(digest)})
+        make_directory(self.root.joinpath(LOCAL).joinpath(CURRENT))?
+        publish(self.current_record(origin.0), json_text(current)?)?
+        trace(f"local Loaf admitted from {origin.0} ({digest})")
+        return Ok(digest)
+
+    pub def current(self, directory: str) -> Result[Option[str], str]:
+        """The digest this Bakery admits the local Loaf at `directory` at, for a consumer whose lock pins none."""
+        record = self.current_record(directory)
+        if not record.is_file():
+            return Ok(None)
+        value = read_json(record)?
+        if required_text(value, "directory")? != directory:
+            return Ok(None)
+        return Ok(Some(required_text(value, "digest")?))
 
     def place(self, target: Path, entries: list[TarEntry]) -> Result[None, str]:
         """Write a tree's files into a private stage, then move the whole stage to `target` in one rename."""
@@ -226,6 +280,19 @@ pub class GitStore:
     def record_path(self, repository: str, commit: str) -> Path:
         """Where the record of an extracted tree lives, beside the tree."""
         return self.root.joinpath(TREES).joinpath(repository_key(repository)).joinpath(f"{commit}.json")
+
+    def local_path(self, digest: str) -> Path:
+        """Where the copy of a local Loaf admitted under `digest` lives."""
+        return self.root.joinpath(LOCAL).joinpath(digest.replace("sha256:", ""))
+
+    def local_record(self, digest: str) -> Path:
+        """Where the record of an admitted local Loaf lives, beside its copy."""
+        return self.root.joinpath(LOCAL).joinpath(digest.replace("sha256:", "") + ".json")
+
+    def current_record(self, directory: str) -> Path:
+        """Where the digest a local Loaf's directory is admitted at is recorded, keyed by that directory."""
+        key = hexlify(sha256.digest(directory.encode()))
+        return self.root.joinpath(LOCAL).joinpath(CURRENT).joinpath(key + ".json")
 
 
 def repository_key(repository: str) -> str:
