@@ -1,4 +1,4 @@
-# behavior: Frozen defaults in functions, models, and classes retain the constant's values and construction order (#4027, #4028)
+# behavior: Frozen defaults preserve values and construction order in models, classes, and functions (#4027, #4028)
 # expect-stdout:
 #   1
 #   2

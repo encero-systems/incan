@@ -77,6 +77,33 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
     Ok(ty)
 }
 
+/// Distinguish structural tuple indices from indexed or sliced storage that requires an accessor.
+pub(crate) fn has_element_steps(
+    builder: &Builder,
+    mut ty: PlanType,
+    projections: &[PlaceElem],
+) -> Result<bool, String> {
+    if !projections
+        .iter()
+        .any(|step| matches!(step, PlaceElem::Index(_) | PlaceElem::Slice { .. }))
+    {
+        return Ok(false);
+    }
+    for step in projections {
+        if matches!(step, PlaceElem::Slice { .. })
+            || (matches!(step, PlaceElem::Index(_))
+                && !matches!(
+                    ty,
+                    PlanType::Tuple(_) | PlanType::TupleRef(_) | PlanType::TupleMutRef(_)
+                ))
+        {
+            return Ok(true);
+        }
+        ty = projected_type(builder, ty, step)?;
+    }
+    Ok(false)
+}
+
 /// Select one step's carrier: an indexed Unicode scalar string, collection element, slice, field or tuple element.
 pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Result<PlanType, String> {
     let source = match ty {

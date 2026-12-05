@@ -4,8 +4,11 @@
 #   2
 #   8
 #   2
+#   2
 
 const ITEMS = [10, 20]
+const PAIR: tuple[FrozenList[int], int] = (ITEMS, 7)
+static PAIR_CELL: tuple[FrozenList[int], int] = PAIR
 
 
 model Box:
@@ -31,3 +34,4 @@ pub def main() -> None:
     println(len(box.value[0]))
     println(int(record.value[0]))
     println(len(boxes[0][0]))
+    println(len(PAIR_CELL[0]))

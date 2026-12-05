@@ -60,10 +60,12 @@ pub use decimals::{
 };
 pub use diverging_errors::raise_value_error;
 pub use frozen_collections::{
-    borrow_frozen_dict, borrow_frozen_list, freeze_list, frozen_dict_contains, frozen_dict_get, frozen_dict_keys,
-    frozen_dict_length, frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
-    frozen_list_byte_items, frozen_list_items, frozen_list_length, frozen_list_length_ref, frozen_list_text_items,
-    frozen_set_items, frozen_set_length, frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
+    borrow_frozen_dict, borrow_frozen_dict_by, borrow_frozen_list, freeze_list, frozen_dict_byte_keys,
+    frozen_dict_contains, frozen_dict_contains_by, frozen_dict_get, frozen_dict_keys, frozen_dict_length,
+    frozen_dict_length_ref, frozen_dict_text_contains, frozen_dict_text_get, frozen_dict_text_keys,
+    frozen_key_bytes_equal, frozen_key_text_equal, frozen_list_byte_items, frozen_list_items, frozen_list_length,
+    frozen_list_length_ref, frozen_list_text_items, frozen_set_byte_items, frozen_set_items, frozen_set_length,
+    frozen_set_length_ref, frozen_set_text_items, own_static_bytes,
 };
 pub use frozen_text::{copy_frozen_bytes, format_frozen, length_frozen_bytes};
 pub use generators::{
