@@ -135,6 +135,21 @@ pub fn slice_list<T: Clone>(
     has_step: bool,
     step: i64,
 ) -> Vec<T> {
+    slice_list_view(values, has_start, start, has_end, end, has_step, step)
+}
+
+/// Copy a slice of a slice view, such as a read-only list parameter lent as its caller's elements, with the bounds,
+/// steps and errors of [`slice_list`]: only the selected elements are copied, never the whole view first. Lowering
+/// can call it only once the runtime of every seed that builds a release has it, so it has no caller yet.
+pub fn slice_list_view<T: Clone>(
+    values: &[T],
+    has_start: bool,
+    start: i64,
+    has_end: bool,
+    end: i64,
+    has_step: bool,
+    step: i64,
+) -> Vec<T> {
     list_slice(
         values,
         optional_index(has_start, start),

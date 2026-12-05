@@ -589,11 +589,17 @@ fn assign_function_item(
         let held = temporary(builder, ty, span);
         let callee = function_item_callee(builder, &name, span);
         builder.emit(plan_assign(held.clone(), RvalueKind::FunctionItem(callee), span));
-        register_callable_item(builder, read_place(held.clone(), false, span), &declaration_name, span)?;
+        register_callable_item(
+            builder,
+            read_place(held.clone(), false, span),
+            &name,
+            &declaration_name,
+            span,
+        )?;
         return assign_callable(builder, target, read_place(held, false, span), false, span);
     }
     builder.locals[table_position(target.local)].ty = ty;
     let callee = function_item_callee(builder, &name, span);
     builder.emit(plan_assign(target.clone(), RvalueKind::FunctionItem(callee), span));
-    register_callable_item(builder, read_place(target, false, span), &declaration_name, span)
+    register_callable_item(builder, read_place(target, false, span), &name, &declaration_name, span)
 }
