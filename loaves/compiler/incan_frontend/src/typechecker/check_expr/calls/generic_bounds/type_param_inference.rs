@@ -4,6 +4,7 @@ use super::{
     CallArg, CallableParam, CompileError, ParamKind, ResolvedType, Span, Spanned, TraitId, Type, TypeArgumentOrigin,
     TypeChecker, builtin_traits, callables, derives, errors, is_hash_key_bound, substitute_resolved_type,
 };
+use crate::typechecker::hash_key_inference::{inferred_operator, operator_requirement_refusal};
 
 impl TypeChecker {
     /// Project a generic `CallableN` bound into the contextual function type used to check a callback argument.
@@ -457,6 +458,17 @@ impl TypeChecker {
                         self.type_argument_satisfies_declared_bound_info(actual_ty, bound, bindings)
                     };
                     if !satisfies {
+                        if let Some(operator) = inferred_operator(bound) {
+                            let error = operator_requirement_refusal(
+                                func_name,
+                                type_param,
+                                &self.diagnostic_type(actual_ty),
+                                operator,
+                                call_span,
+                            );
+                            self.errors.push(error);
+                            continue;
+                        }
                         let error = self
                             .unsatisfied_display_bound(func_name, type_param, &bound.name, actual_ty, call_span)
                             .unwrap_or_else(|| {

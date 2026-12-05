@@ -5,7 +5,8 @@ use incan_lang::numeric_values::common_lossless_integer_type;
 
 use super::args::fixed_elements;
 use super::primitives::{
-    collection_equality_borrows, collection_helper_for_binop, is_string_like, lower_binary_op, string_helper_for_binop,
+    collection_comparison_borrows, collection_helper_for_binop, is_string_like, lower_binary_op,
+    string_helper_for_binop,
 };
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, CollectionTypeId, CompoundIndexRead, HirSourceSpan, IncanPrimitiveType,
@@ -196,10 +197,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 self.lower_expr_to_operand(lhs, scope, out),
                 self.lower_binary_operand(rhs, scope, out),
             )
-        } else if collection_equality_borrows(op, &lhs_ty, &rhs_ty) {
+        } else if collection_comparison_borrows(op, &lhs_ty, &rhs_ty) {
             (
-                self.lower_collection_equality_operand(lhs, scope, out),
-                self.lower_collection_equality_operand(rhs, scope, out),
+                self.lower_collection_comparison_operand(lhs, scope, out),
+                self.lower_collection_comparison_operand(rhs, scope, out),
             )
         } else if is_string_like(&lhs_ty)
             && is_string_like(&rhs_ty)
@@ -253,7 +254,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ///
     /// Both bare and projected comparisons count as source reads, so a subsequent final owner use can move.
     /// The comparison itself stays shared and cannot move a field out of its owner.
-    fn lower_collection_equality_operand(
+    fn lower_collection_comparison_operand(
         &mut self,
         expr: &ast::Spanned<ast::Expr>,
         scope: bir::ScopeId,
