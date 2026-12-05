@@ -144,13 +144,20 @@ pub fn verify(sysroot: &Path) -> Result<DriverIdentity, IdentityError> {
 /// Use the compiler that actually loaded this test process to verify a native request.
 #[cfg(test)]
 pub(crate) fn verify_loaded_test_sysroot() -> Result<DriverIdentity, IdentityError> {
+    verify(&loaded_test_sysroot()?)
+}
+
+/// The sysroot of the compiler that actually loaded this test process: the pinned one the test was built with, whatever
+/// `rustc` the environment selects.
+#[cfg(test)]
+pub(crate) fn loaded_test_sysroot() -> Result<PathBuf, IdentityError> {
     let relative = option_env!("INCAN_DRIVER_LIBRARY").ok_or(IdentityError::Missing("INCAN_DRIVER_LIBRARY"))?;
     let library = loaded_library()?;
-    let root = library
+    library
         .ancestors()
         .nth(Path::new(relative).components().count())
-        .ok_or_else(|| IdentityError::Mismatch("test compiler library has no sysroot".into()))?;
-    verify(root)
+        .map(Path::to_path_buf)
+        .ok_or_else(|| IdentityError::Mismatch("test compiler library has no sysroot".into()))
 }
 
 /// Keep the optional proof beside the installed toolchain manifest, independent of ambient home overrides.

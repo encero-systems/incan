@@ -124,6 +124,8 @@ pub model Invocation:
     pub observe_timing: bool = false
     # Stores and homes whose residents every invocation shares, which no single invocation's end stops.
     pub shared: list[str] = []
+    # For a Loaf's own tests, the Loaf they build in place; empty for any other invocation.
+    pub loaf: str = ""
 
 
 pub model Summary:
@@ -185,6 +187,39 @@ model Admission:
     active: list[Running]
     waiting: list[int]
     errors: list[str]
+
+
+pub model LoafBuilds:
+    """
+    Which Loaf test invocations may start. Each invocation of a Loaf builds it in its own `target` folder, so the
+    first one in admission order leads, and the Loaf's others wait until it has finished and only read what it built.
+    """
+
+    # The leading invocation's position for each Loaf.
+    leads: Dict[str, int]
+    # The Loaves whose leading invocation has finished, passed or not.
+    built: set[str] = set()
+
+    @staticmethod
+    pub def of(planned: list[Invocation], order: list[int]) -> LoafBuilds:
+        """The first invocation of each Loaf in `order` leads that Loaf's build."""
+        mut leads: Dict[str, int] = {}
+        for index in order:
+            if planned[index].loaf != "" and planned[index].loaf not in leads:
+                leads[planned[index].loaf] = index
+        return LoafBuilds(leads=leads)
+
+    pub def ready(self, planned: Invocation, index: int) -> bool:
+        """Whether `planned`, at `index`, may start: a Loaf test once its Loaf is built, any other at once."""
+        if planned.loaf == "":
+            return true
+        root = planned.loaf
+        return root in self.built or (root in self.leads and self.leads[root] == index)
+
+    pub def finish(mut self, planned: Invocation) -> None:
+        """Record that `planned` finished, so the rest of its Loaf may start."""
+        if planned.loaf != "":
+            self.built.add(planned.loaf)
 
 
 def main() -> None:
@@ -352,6 +387,7 @@ pub def invocations(
         mut planned_loaf = invocation(arguments, loaf.0, reservation_of(source, compiler), logs, len(planned), source)
         planned_loaf.environment = shared
         planned_loaf.shared = residents
+        planned_loaf.loaf = loaf.0
         planned.append(planned_loaf)
     return Ok(planned)
 
@@ -631,12 +667,14 @@ def run_pool(
 ) -> Result[PoolOutcome, str]:
     """
     Keep the positions this run admitted so earlier logs cannot stand in for unscheduled work. `order` is the order
-    positions are admitted in; empty admits them in position order.
+    positions are admitted in; empty admits them in position order. A Loaf's tests wait for its first one to finish
+    (`LoafBuilds`).
     """
     reservations = [item.reservation for item in planned]
     mut waiting = order
     if len(waiting) == 0:
         waiting = [index for index in range(len(planned))]
+    mut builds = LoafBuilds.of(planned, waiting)
     mut active: list[Running] = []
     mut failed: list[int] = []
     mut started_count = 0
@@ -649,14 +687,20 @@ def run_pool(
             return Err("; ".join(settled.errors))
         if settled.stopped:
             break
+        still = [item.position for item in settled.running]
+        for item in active:
+            if item.position not in still:
+                builds.finish(planned[item.position])
 
+        ready = [index for index in waiting if builds.ready(planned[index], index)]
         admission = start_waiting(
-            oven, planned, reservations, waiting, settled.running, jobs, memory, trace, started_count, pool_started,
+            oven, planned, reservations, ready, settled.running, jobs, memory, trace, started_count, pool_started,
         )
         if len(admission.errors) > 0:
             return Err("; ".join(admission.errors))
-        started_count += len(waiting) - len(admission.waiting)
-        waiting = admission.waiting
+        started = [index for index in ready if index not in admission.waiting]
+        started_count += len(started)
+        waiting = [index for index in waiting if index not in started]
         active = admission.active
         if len(active) > 0:
             sleep(Duration.from_millis(20))
