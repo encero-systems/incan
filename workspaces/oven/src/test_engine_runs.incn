@@ -1,0 +1,328 @@
+"""Exercise the handoff from a settled build to a running program through the installed Oven."""
+
+from rust::std::process import Command, Stdio
+from rust::std::os::unix::process import CommandExt
+from rust::std::str import from_utf8
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+from core_process import Process
+from engine_client import service_generation, service_identity
+from engine_channel import Channel
+from engine_messages import Drain, Message
+from engine_protocol_fixtures import await_service, detail, launch_service
+from engine_wire import zero_id
+from engine_state import Identity
+from scratch import scratch_directory
+from bakery import find
+from files import read, write
+from pub::incan_platform.error_text import io_result
+
+const START_MS: u64 = 90000
+const RETIRE_MS: u64 = 5000
+const TICK_MS: u64 = 20
+const QUIET_DRAIN: str = "engine drained: clients=0 workers=0 readers=0 requests=0"
+
+const WAITING_PROGRAM: str = """from rust::std::process import exit, id
+from rust::std::thread import sleep
+from rust::std::time import Duration, Instant
+from std.environ import get_or
+from std.fs import Path
+
+def main() -> None:
+    if Path(get_or("RUN_READY", "")).write_text(str(id()), "utf-8", "strict", None).is_err():
+        exit(2)
+    release = Path(get_or("RUN_RELEASE", ""))
+    started = Instant.now()
+    while not release.exists():
+        if started.elapsed() > Duration.from_secs(120):
+            exit(3)
+        sleep(Duration.from_millis(20))
+"""
+
+const NESTED_PROGRAM: str = """    mut command = Command.new(get_or("RUN_OVEN", "incan"))
+    command.arg("run").arg(get_or("RUN_NESTED", ""))
+    match command.status():
+        Ok(status) =>
+            if not status.success():
+                exit(4)
+        Err(_) => exit(5)
+"""
+
+
+enum RunCase:
+    """The three ways a settled build and its execution pin are observed."""
+
+    Concurrent
+    Nested
+    OrphanReclaim
+
+
+pub def test_running_programs_allow_another_build_and_engine_drain() -> Result[None, str]:
+    """
+    1. Start twenty programs and hold them at a barrier.
+    2. Serve another caller and drain that same engine before releasing any program.
+    3. Observe normal exits and the removal of all twenty durable pins.
+    """
+    scratch = scratch_directory()?
+    return RunFixture.exercise(scratch.path(), RunCase.Concurrent)
+
+
+pub def test_sixteen_parents_can_wait_for_nested_runs_on_their_engine() -> Result[None, str]:
+    """Release sixteen waiting parents together and require all of their nested runs to succeed on one engine."""
+    scratch = scratch_directory()?
+    return RunFixture.exercise(scratch.path(), RunCase.Nested)
+
+
+pub def test_killing_a_launcher_keeps_its_unit_until_recovery_after_program_exit() -> Result[None, str]:
+    """Kill Oven, supersede the orphan's unit, and reclaim it only after the inherited OS lock ends."""
+    scratch = scratch_directory()?
+    return RunFixture.exercise(scratch.path(), RunCase.OrphanReclaim)
+
+
+class RunFixture:
+    """Owns the engine identity, the native CLI children and the barrier for any orphan they leave."""
+
+    root: Path
+    store: Path
+    trace: Path
+    release: Path
+    binary: str
+    identity: Identity
+    callers: list[Process] = []
+
+    @staticmethod
+    pub def exercise(root: Path, scenario: RunCase) -> Result[None, str]:
+        """Run one lifecycle proof against one coordinator and reap its processes on success or failure."""
+        mut fixture = RunFixture.create(root)?
+        mut engine = fixture.engine()?
+        outcome = match scenario:
+            RunCase.Concurrent => fixture.concurrent_runs(engine)
+            RunCase.Nested => fixture.nested_runs(engine)
+            RunCase.OrphanReclaim => fixture.orphan_reclaim(engine)
+        fixture.finish(engine)
+        return outcome
+
+    @staticmethod
+    def create(root: Path) -> Result[RunFixture, str]:
+        """Create a fresh Bakery and a trace directory used only by this engine."""
+        store = root.joinpath("bakery")
+        trace = root.joinpath("trace")
+        io_result(store.mkdir(true, true))?
+        io_result(trace.mkdir(true, true))?
+        binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+        mut identity = service_identity(store)?
+        identity.service_generation = service_generation(binary)?
+        return Ok(
+            RunFixture(
+                root=root, store=store, trace=trace, release=root.joinpath("go"), binary=binary, identity=identity,
+            ),
+        )
+
+    def engine(self) -> Result[Process, str]:
+        """Start the one coordinator whose handle lets the test observe graceful retirement."""
+        return launch_service(self.binary, self.store, self.identity, {"INCAN_ENGINE_TRACE": self.trace.0})
+
+    def command(self, arguments: list[str]) -> Command:
+        """Use the installed CLI, the fixture's Bakery and no persistent owner."""
+        mut command = Command.new(self.binary)
+        command.args(arguments).env("INCAN_BAKERY", self.store.0).env("OVEN_OWNER", "off")
+        return command
+
+    def project(self, name: str, text: str) -> Result[Path, str]:
+        """Write a named project so rebuilding its entry supersedes the same registration."""
+        project = self.root.joinpath(name)
+        io_result(project.joinpath("src").mkdir(true, true))?
+        write(
+            project.joinpath("loaf.toml"),
+            f"[project]\nname = \"{name}\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n",
+        )?
+        source = project.joinpath("src/main.incn")
+        write(source, text)?
+        return Ok(source)
+
+    def start(mut self, source: Path, index: int, nested: str = "") -> Result[Path, str]:
+        """Start a caller whose native child reports its PID at the fixture's barrier."""
+        ready = self.root.joinpath(f"ready-{index}")
+        mut command = self.command(["run", source.0])
+        command.env("RUN_READY", ready.0).env("RUN_RELEASE", self.release.0)
+        command.env("RUN_OVEN", self.binary).env("RUN_NESTED", nested)
+        command.stdout(Stdio.null())
+        child = command.spawn().map_err((error) => str(error))?
+        self.callers.append(Process.from_child(child))
+        return Ok(ready)
+
+    def call(self, arguments: list[str], invoked: str = "incan") -> Result[None, str]:
+        """Run a bounded child of the test with its real exit status."""
+        mut command = self.command(arguments)
+        _ = command.arg0(invoked)
+        command.stdout(Stdio.null())
+        child = command.spawn().map_err((error) => str(error))?
+        return wait_for_exit(Process.from_child(child), START_MS, str(arguments))
+
+    def pins(self) -> Result[list[Path], str]:
+        """List published pin paths without opening their locks or triggering recovery."""
+        directory = self.store.joinpath("unit-leases")
+        if not directory.is_dir():
+            return Ok([])
+        paths = io_result(directory.iterdir())?
+        return Ok([path for path in paths if not path.name().startswith(".")])
+
+    def concurrent_runs(mut self, mut engine: Process) -> Result[None, str]:
+        """A cold probe and Drain complete while all twenty native children still hold their pins."""
+        mut channel = await_service(self.store, self.identity)?
+        source = self.project("sleepers", WAITING_PROGRAM)?
+        probe = self.project("probe", "def main() -> None:\n    println(\"probe while twenty programs run\")\n")?
+        mut ready: list[Path] = []
+        for index in range(20):
+            ready.append(self.start(source, index)?)
+        wait_for_ready(ready)?
+        self.call(["run", probe.0])?
+        if engine.poll()? is not None:
+            return Err("the original engine retired before the probe")
+        drain(channel)?
+        wait_for_exit(engine, RETIRE_MS, "engine drain while programs still run")?
+        live = self.pins()?
+        if len(live) != len(ready):
+            return Err(f"only {len(live)} of {len(ready)} execution pins remained while the engine drained")
+        self.check_drained_trace()?
+        write(self.release, "go")?
+        self.wait_for_callers()?
+        if len(self.pins()?) != 0:
+            return Err("normal program completion left published execution pins")
+        return Ok(None)
+
+    def check_drained_trace(self) -> Result[None, str]:
+        """Check the coordinator's own client, active worker, reader and request counts at retirement."""
+        for path in io_result(self.trace.iterdir())?:
+            if QUIET_DRAIN in read(path)?:
+                println(QUIET_DRAIN)
+                return Ok(None)
+        return Err("the engine did not report a drain with no client, worker, reader or request")
+
+    def nested_runs(mut self, mut engine: Process) -> Result[None, str]:
+        """Use one engine for the parents and their nested builds, then drain it."""
+        mut channel = await_service(self.store, self.identity)?
+        source = self.project("parents", "from rust::std::process import Command\n" + WAITING_PROGRAM + NESTED_PROGRAM)?
+        mut ready: list[Path] = []
+        for index in range(16):
+            child = self.project(f"nested{index}", f"def main() -> None:\n    println(\"nested {index}\")\n")?
+            ready.append(self.start(source, index, child.0)?)
+        wait_for_ready(ready)?
+        write(self.release, "go")?
+        self.wait_for_callers()?
+        drain(channel)?
+        return wait_for_exit(engine, RETIRE_MS, "engine drain after nested runs")
+
+    def orphan_reclaim(mut self, mut engine: Process) -> Result[None, str]:
+        """Keep the original unit during reclaim, then reclaim it and its pin after the orphan exits."""
+        mut channel = await_service(self.store, self.identity)?
+        source = self.project("orphaned", WAITING_PROGRAM)?
+        ready = self.start(source, 0)?
+        wait_for_ready([ready])?
+        pid = read(ready)?
+        pins = self.pins()?
+        if len(pins) != 1:
+            return Err(f"expected one durable execution pin, found {len(pins)}")
+        pin = pins[0]
+        unit = pin.name().split(".")[0]
+        if find(self.store, unit)? is None:
+            return Err("the published pin does not name a baked unit")
+        mut launcher = self.callers[0]
+        launcher.terminate()?
+        write(source, "def main() -> None:\n    println(\"supersedes the orphan's unit\")\n")?
+        self.call(["build", source.0])?
+        self.call(["bakery", "gc"], "oven")?
+        if not pin.is_file() or find(self.store, unit)? is None or not is_alive(pid)?:
+            return Err("reclaim did not keep the live orphan's pin and unit")
+        write(self.release, "go")?
+        wait_for_program_exit(pid)?
+        if not pin.is_file():
+            return Err("the orphan's pin disappeared before recovery observed the lock")
+        self.call(["bakery", "gc"], "oven")?
+        if pin.exists() or find(self.store, unit)? is not None:
+            return Err("recovery left the exited orphan's pin or superseded unit")
+        drain(channel)?
+        return wait_for_exit(engine, RETIRE_MS, "engine drain after recovery")
+
+    def wait_for_callers(mut self) -> Result[None, str]:
+        """Require all CLI children to finish successfully within one shared bound."""
+        started = Instant.now()
+        mut callers = self.callers
+        while started.elapsed() < Duration.from_millis(START_MS):
+            mut pending = 0
+            for index in range(len(callers)):
+                mut caller = callers[index]
+                match caller.poll()?:
+                    None => pending += 1
+                    Some(success) =>
+                        if not success:
+                            return Err(f"incan run caller {index} failed")
+            if pending == 0:
+                return Ok(None)
+            sleep(Duration.from_millis(TICK_MS))
+        return Err("incan run callers did not finish")
+
+    def finish(mut self, mut engine: Process) -> None:
+        """Release programs on failures too, then reap every directly owned process."""
+        _ = write(self.release, "go")
+        for index in range(len(self.callers)):
+            mut caller = self.callers[index]
+            _ = caller.terminate()
+        _ = engine.terminate()
+
+
+def drain(mut channel: Channel) -> Result[None, str]:
+    """Ask the existing engine to retire after all interests and readers leave, then drop the control connection."""
+    channel.send(zero_id(), Message.Drain(Drain(reason="execution handoff proof"))).map_err(detail)?
+    reply = channel.receive().map_err(detail)?
+    match reply.message:
+        Message.Event(value) =>
+            if value.status != "Draining":
+                return Err(f"engine answered Drain with {value.status}")
+        _ => return Err("engine did not acknowledge Drain")
+    channel.acknowledge(reply).map_err(detail)?
+    return channel.transport.close()
+
+
+def wait_for_ready(paths: list[Path]) -> Result[None, str]:
+    """Wait for all native programs to enter their barrier with a PID in each marker."""
+    started = Instant.now()
+    while started.elapsed() < Duration.from_millis(START_MS):
+        if len([path for path in paths if path.is_file() and read(path).unwrap_or("") != ""]) == len(paths):
+            return Ok(None)
+        sleep(Duration.from_millis(TICK_MS))
+    return Err("not all native programs entered the barrier")
+
+
+def wait_for_exit(mut process: Process, timeout: u64, description: str) -> Result[None, str]:
+    """Wait for a specific child with a deadline, reaping it even on timeout."""
+    started = Instant.now()
+    while started.elapsed() < Duration.from_millis(timeout):
+        if let Some(success) = process.poll()?:
+            if success:
+                return Ok(None)
+            return Err(f"{description} failed")
+        sleep(Duration.from_millis(TICK_MS))
+    process.terminate()?
+    return Err(f"{description} timed out")
+
+
+def is_alive(pid: str) -> Result[bool, str]:
+    """Wait for execution to end even if the system has yet to reap the orphan's process table entry."""
+    outcome = Command.new("ps").args(["-p", pid, "-o", "stat="]).output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Ok(false)
+    state = from_utf8(outcome.stdout).map_err((error) => str(error))?
+    return Ok(not state.strip().startswith("Z"))
+
+
+def wait_for_program_exit(pid: str) -> Result[None, str]:
+    """Give the orphan time to exit normally after its barrier opens."""
+    started = Instant.now()
+    while started.elapsed() < Duration.from_millis(RETIRE_MS):
+        if not is_alive(pid)?:
+            return Ok(None)
+        sleep(Duration.from_millis(TICK_MS))
+    return Err("the released orphan did not exit")
