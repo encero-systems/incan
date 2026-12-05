@@ -393,6 +393,7 @@ pub(super) fn retain_module_representations(
     selected: &HashSet<CanonicalSymbolId>,
 ) {
     source_comparison::retain_equality_borrows(module, selected);
+    retain_authored_standard_dispatch(module, type_info);
     let opaque_carriers = opaque_returns::collect(module, type_info);
     // Retain source trait annotations before local opaque propagation replaces return types with model witnesses.
     trait_values::retain_inputs(module, program, type_info, context, selected);
@@ -401,6 +402,30 @@ pub(super) fn retain_module_representations(
     nominal_carriers::retain(module, type_info, context, selected);
     primitive_adapters::retain(module);
     union_layouts::retain(module);
+}
+
+/// Publish implicit standard implementations after selecting native comparison bridges. These slots dispatch through
+/// their source bodies with the original input contract. A written adoption already has its own checked record.
+fn retain_authored_standard_dispatch(module: &mut bir::BodyIrModule, type_info: &TypeCheckInfo) {
+    for checked in &type_info.declarations.authored_standard_implementations {
+        let owner_retained = module
+            .nominal_declarations
+            .iter()
+            .any(|declaration| declaration.canonical == checked.owner)
+            || module
+                .enum_declarations
+                .iter()
+                .any(|declaration| declaration.canonical == checked.owner);
+        if owner_retained
+            && !module.trait_implementations.iter().any(|record| {
+                record.owner == checked.owner
+                    && record.method == checked.method
+                    && record.slot_arguments == checked.slot_arguments
+            })
+        {
+            module.trait_implementations.push(checked.clone());
+        }
+    }
 }
 
 /// Collect the identity-bearing leaves of `ty` with their structural paths below `path`, through generic arguments and
