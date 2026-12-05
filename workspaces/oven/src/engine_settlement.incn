@@ -14,8 +14,9 @@ from core_process import Process, executable
 from compiler_graph_records import ReceiptProjectionCache
 from engine_actions import ExecutionLease, Pending, Ready, finish_request
 from engine_channel import Channel, Envelope
-from engine_endpoint import transport
-from engine_epochs import prepare_admitted_submit
+from engine_endpoint import HANDSHAKE_SECONDS, transport
+from engine_environment import receive_environment
+from engine_epochs import CapturedRequest, observe_submit, required_capture
 from engine_faults import FaultBoundary, fault_at
 from engine_messages import Event, Message, Submit
 from engine_replies import send, send_request_refusal
@@ -130,7 +131,6 @@ pub class Settlement:
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """Select the caller's transient environment through capture and compilation."""
-        begin_environment(submit.environment)
         settled = self.settle_with_environment(request, submit)
         end_environment()
         return settled
@@ -145,10 +145,7 @@ pub class Settlement:
         # 1. Capture is ordered with production, so a queued edit sees the preceding request's publication.
         capturing = begin_work()
         mut admission = SnapshotAdmission.for_store(store_path(self.store))
-        captured = prepare_admitted_submit(
-            admission, submit, discover_standalone=true, canonical_source=Some(Path(submit.requested_roots)),
-            defer_compiler_inputs=true,
-        )
+        captured = self.capture_request(admission, request, submit)
         record_work(Operation.EngineCapture, submit.requested_roots, capturing)
         match captured:
             Err(reason) =>
@@ -186,6 +183,25 @@ pub class Settlement:
                 match finished:
                     Ok(ready) => return self.complete(request, ready)
                     Err(reason) => return self.refuse(request, reason)
+
+    def capture_request(
+        mut self, mut admission: SnapshotAdmission, request: bytes, submit: Submit,
+    ) -> Result[CapturedRequest, str]:
+        """Check source reach once, then settle named witnesses with the caller's transient values."""
+        observed = observe_submit(
+            admission, submit, discover_standalone=true, canonical_source=Some(Path(submit.requested_roots)),
+            defer_compiler_inputs=true,
+        )?
+        if let Some(found) = observed:
+            if found.needs_environment():
+                self.channel.transport.wait_at_most(HANDSHAKE_SECONDS)
+                received = receive_environment(self.channel, request)
+                self.channel.transport.wait_at_most(0)
+                entries = received.map_err((reason) => reason.detail)?
+                if entries is None:
+                    return Err("caller withdrew before Rust preparation")
+                begin_environment(entries)
+        return required_capture(observed)
 
     def complete(mut self, request: bytes, ready: Ready) -> Result[None, Refusal]:
         """Deliver the bounded replies while the scoped reader lock protects the selected result for handoff."""

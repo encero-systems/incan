@@ -51,7 +51,7 @@ from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from workspace_inheritance import root_members
 from error_text import intake_result
-from rust_freshness import environment_observation
+from rust_freshness import refresh_environment
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -330,6 +330,8 @@ pub model CaptureRequest:
     pub reach: Option[SourceGraph] = None
     # A project build or run also reaches the authored inputs of its possible shared library.
     pub project_library: bool = false
+    # A settlement receives invocation values only after it has observed the request's native reach.
+    pub defer_environment: bool = false
 
 
 pub model AdmittedHome:
@@ -461,7 +463,7 @@ pub def capture_with(
         state.members(source)?
     # 4. Recorded graph lookups and compiler-only reads are checked by name.
     state.lookups(request.witnesses)?
-    state.compiler_inputs(previous)?
+    state.compiler_inputs(previous, request.defer_environment)?
     # 5. The previous epoch is returned unchanged when nothing differs.
     return state.result(request, previous)
 
@@ -652,9 +654,9 @@ model Capture:
     def capture_pinned_dependency(mut self, directory: str) -> Result[bool, str]:
         """
         Take a dependency read from a pinned Git tree or an admitted copy as the home's installed sources are taken: as
-        one input, the store record that names the tree's digest. The tree's files are never checked, and its manifest
-        is read once per pin. A file altered inside the Bakery's copy is the store's to catch, not capture's to trust or
-        repair; body selection confirms the tree's projection by the same record (`SourceStaging.pinned`).
+        one input, the store record that names the tree's digest. Its manifest is read once per pin. Source placement
+        distinguishes a Rust facet without opening its files. The store verifies the admitted contents, and body
+        selection confirms the tree's projection by the same record (`SourceStaging.pinned`).
         """
         if not self.store_selected:
             self.store_selected = true
@@ -672,12 +674,13 @@ model Capture:
                     _ => pass
                 if root not in self.frozen:
                     self.frozen.append(root)
-                # The pinned tree can still carry a Rust producer with caller-dependent environment values.
-                self.rust_reach = true
                 self.counters.frozen.inputs += 1
                 manifest = Path(directory).joinpath("loaf.toml").0
                 if manifest not in self.declared:
                     self.declared[manifest] = self.pinned_declarations(manifest, record)?
+                    if not self.rust_reach:
+                        tree = rust_source_tree(Path(directory), self.declared[manifest].rust_source_root)
+                        self.rust_reach = tree is not None
                     self.walk_dependencies(manifest)?
                 return Ok(true)
 
@@ -826,11 +829,14 @@ model Capture:
             _ = self.editable(path, InputRole.Resolved)?
         return Ok(None)
 
-    def compiler_inputs(mut self, previous: Option[BuildEpoch]) -> Result[None, str]:
+    def compiler_inputs(mut self, previous: Option[BuildEpoch], defer_environment: bool) -> Result[None, str]:
         """Reconcile the same settled dependency witnesses in both caller and engine capture."""
         if let Some(epoch) = previous:
             if let Some(environment) = epoch.compiler_environment:
-                self.compiler_environment = Some([(name, environment_observation(name)?) for name, _ in environment])
+                if defer_environment:
+                    self.compiler_environment = Some(environment)
+                else:
+                    self.compiler_environment = Some(refresh_environment(environment)?)
                 for item in epoch.inputs:
                     if item.role == InputRole.Compiler and not self.is_frozen(item.path):
                         _ = self.editable(item.path, InputRole.Compiler)?

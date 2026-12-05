@@ -2,7 +2,7 @@
 
 from rust::std::env import VarError, var as env_var, vars_os
 from rust::std::ffi import OsString
-from rust::std::os::unix::ffi import OsStrExt, OsStringExt
+from rust::std::os::unix::ffi import OsStringExt
 from rust::std::process import Command
 
 
@@ -27,7 +27,9 @@ model RequestEnvironment:
         let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
         if let Some(entries) = context:
             command.env_clear()
-            for entry in entries:
+            # The first matching entry is what getenv observes. Command replaces a previous entry for the same key.
+            for index in range(len(entries) - 1, -1, -1):
+                entry = entries[index]
                 command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
 
     pub def value(self, name: str) -> Result[Option[str], str]:
@@ -46,14 +48,13 @@ model RequestEnvironment:
             Err(VarError.NotPresent) => return Ok(None)
             Err(_) => return Err("Rust environment dependency is not Unicode")
 
-
 static REQUEST: RequestEnvironment = RequestEnvironment()
 
 
 pub def caller_environment() -> list[EnvironmentEntry]:
     """Supply the invocation environment even when the next compiler discovers a new name."""
     return [
-        EnvironmentEntry(name=name.as_os_str().as_bytes().to_vec(), value=value.as_os_str().as_bytes().to_vec())
+        EnvironmentEntry(name=name.into_vec(), value=value.into_vec())
         for name, value in vars_os()
     ]
 
