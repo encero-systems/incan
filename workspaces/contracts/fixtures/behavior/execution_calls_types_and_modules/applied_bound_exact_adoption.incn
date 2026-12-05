@@ -1,0 +1,21 @@
+# behavior: An adopter of the required trait instantiation can be constructed inside its bounded holder (#3884)
+# expect-stdout:
+#   1
+
+import std.fs as fs
+
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[fs.Path]]:
+    pub value: T
+
+pub model Adopts with Payload[fs.Path]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+
+def main() -> None:
+    value = Holder[Adopts](value=Adopts(value=1))
+    println(value.value.value)

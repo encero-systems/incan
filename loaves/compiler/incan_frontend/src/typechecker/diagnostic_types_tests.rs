@@ -228,6 +228,75 @@ fn abstract_method_bound_names_are_checked() -> Result<(), Box<dyn std::error::E
     assert_unknown_bound_name("trait Holder:\n    def item[T with MISSING](self, value: T) -> None\n")
 }
 
+/// Verify that the checked argument must prove the full applied bound, with a source-spelled refusal.
+fn assert_applied_bound(check: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let header = "model Path:\n    value: int\n\ntrait Payload[T]:\n    def marker(self) -> int\n\nmodel Holder[T with Payload[Path]]:\n    value: T\n\n";
+    let source = format!("{header}{check}");
+    let program = parse(&source)?;
+    let mut checker = TypeChecker::new();
+    let errors = checker
+        .check_test_program(&program)
+        .err()
+        .ok_or("expected an unsatisfied bound")?;
+    let error = errors
+        .iter()
+        .find(|error| error.message.contains("requires 'Payload[Path]'"))
+        .ok_or_else(|| format!("no applied-bound diagnostic: {errors:?}"))?;
+    assert_eq!(code_for_error(error, DiagnosticPhase::Typecheck), "INCAN-T0001");
+    if check.contains("[DoesNotAdopt]") {
+        assert_eq!(source.get(error.span.start..error.span.end), Some("DoesNotAdopt"));
+    }
+    Ok(())
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_inferred_class() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub class Boxed[T with Payload[Path]]:
+    pub value: T
+
+def main() -> None:
+    value = Boxed(value=DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_inferred_enum() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub enum Choice[T with Payload[Path]]:
+    Value(T)
+
+def main() -> None:
+    value = Choice.Value(DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_inferred_model() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+def main() -> None:
+    value = Holder(value=DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
 /// An imported builtin bound and its ambient spelling prove the same requirement across declaration scopes.
 #[test]
 fn ambient_and_imported_clone_prove_the_same_bound() -> Result<(), Box<dyn std::error::Error>> {
@@ -242,5 +311,173 @@ fn ambient_and_imported_clone_prove_the_same_bound() -> Result<(), Box<dyn std::
     imported.module_path = Some(path.iter().map(|component| (*component).to_string()).collect());
 
     assert!(TypeChecker::new().type_bound_names_match(&ambient, &imported));
+    Ok(())
+}
+
+/// A trait annotation provides its declared instantiation as a generic bound (#3884).
+#[test]
+fn a_trait_argument_proves_its_own_instantiation() -> Result<(), Box<dyn std::error::Error>> {
+    let source = r#"
+trait Payload[T]:
+    def item(self) -> T
+
+model Holder[T with Payload[int]]:
+    value: T
+
+def keep(value: Payload[int]) -> None:
+    holder = Holder[Payload[int]](value=value)
+"#;
+    let program = parse(source)?;
+    TypeChecker::new()
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}").into())
+}
+
+/// A generic callable can obtain a requirement from a trait used in its signature (#196).
+#[test]
+fn trait_type_in_a_generic_callable_signature_supplies_its_bound() -> Result<(), Box<dyn std::error::Error>> {
+    let program = parse(
+        r#"
+"""Issue #196: infer generic bounds required by trait return types."""
+
+
+pub trait DataSet[T with Clone]:
+    def tag(self) -> T: ...
+
+
+pub trait BoundedDataSet[T with Clone] with DataSet[T]:
+    def bound(self) -> T: ...
+
+
+pub def upcast_bounded_to_dataset[T](value: BoundedDataSet[T]) -> DataSet[T]:
+    return value
+
+
+pub def upcast_bounded_to_bounded[T](value: BoundedDataSet[T]) -> BoundedDataSet[T]:
+    return value
+
+
+model Holder[T with Clone] with BoundedDataSet:
+    value: T
+
+    def tag(self) -> T:
+        return self.value
+
+    def bound(self) -> T:
+        return self.value
+
+
+pub def main() -> None:
+    holder = Holder(value=5)
+    println(upcast_bounded_to_dataset(holder).tag())
+    println(upcast_bounded_to_bounded(Holder(value=5)).bound())
+"#,
+    )?;
+    TypeChecker::new()
+        .check_test_program(&program)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    assert_trait_signature_bounds_are_published_and_checked()?;
+
+    let sibling_binders = parse(
+        r#"
+trait Mark[Item]:
+    def mark(self) -> Item
+
+trait Paired[Source, Target with Mark[Source]]:
+    def target(self) -> Target
+
+def keep[Target, Source](pair: Paired[Target, Source]) -> Paired[Target, Source]:
+    return pair
+"#,
+    )?;
+    TypeChecker::new()
+        .check_test_program(&sibling_binders)
+        .map_err(|errors| format!("{errors:?}").into())
+}
+
+/// Verify that checked API metadata and consumers agree on the signature's inferred trait obligations.
+fn assert_trait_signature_bounds_are_published_and_checked() -> Result<(), Box<dyn std::error::Error>> {
+    let provider_source = r#"
+pub trait Mark:
+    def mark(self) -> int
+
+pub trait DataSet[T with Mark]:
+    def tag(self) -> int
+
+pub model Row[T with Mark] with DataSet[T]:
+    pub value: T
+
+    def tag(self) -> int:
+        return 1
+
+pub def from_return[T](value: T) -> DataSet[T]:
+    return Row(value=value)
+
+pub model Projector:
+    pub def from_return[T](self, value: T) -> DataSet[T]:
+        return Row(value=value)
+"#;
+    let provider = parse(provider_source)?;
+    let mut checker = TypeChecker::new();
+    let module = vec!["provider".to_owned()];
+    checker.set_current_module_path(Some(module.clone()));
+    checker
+        .check_test_program(&provider)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    use crate::api_metadata::{ApiDeclaration, collect_checked_api_metadata};
+    let api = collect_checked_api_metadata(&provider, &checker, module);
+    let params = api
+        .declarations
+        .iter()
+        .filter_map(|declaration| match declaration {
+            ApiDeclaration::Function(function) if function.name == "from_return" => Some(&function.type_params),
+            ApiDeclaration::Model(model) if model.name == "Projector" => model
+                .methods
+                .iter()
+                .find(|method| method.name == "from_return")
+                .map(|method| &method.type_params),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(params.len(), 2);
+    for declaration_params in params {
+        let [binder] = declaration_params.as_slice() else {
+            return Err("expected one generic binder".into());
+        };
+        let [bound] = binder.bounds.as_slice() else {
+            return Err("expected one checked bound".into());
+        };
+        assert_eq!(binder.name, "T");
+        assert_eq!(bound.name, "Mark");
+        assert!(!bound.inferred, "the bound participates in ordinary call conformance");
+    }
+
+    for (imports, call) in [
+        ("", "from_return(Plain(value=1))"),
+        ("", "Projector().from_return(Plain(value=1))"),
+        ("from provider import from_return\n", "from_return(Plain(value=1))"),
+        (
+            "from provider import Projector\n",
+            "Projector().from_return(Plain(value=1))",
+        ),
+    ] {
+        let own_declarations = if imports.is_empty() { provider_source } else { "" };
+        let source =
+            format!("{imports}{own_declarations}\nmodel Plain:\n    value: int\n\ndef main() -> None:\n    {call}\n");
+        let external = [("provider", &provider)];
+        let dependencies = if imports.is_empty() {
+            &[][..]
+        } else {
+            external.as_slice()
+        };
+        let error = one_type_error(&source, dependencies)?;
+        assert!(
+            error.message.contains("requires 'Mark' but got 'Plain'"),
+            "{}",
+            error.message
+        );
+    }
     Ok(())
 }

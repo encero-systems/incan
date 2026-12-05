@@ -8,7 +8,7 @@ use super::{
 };
 use crate::library_manifest::CanonicalIdentityExport;
 use crate::library_manifest::compiler_records::RecordFamily;
-use crate::library_manifest::install_record::{InstallDeclarationKind, InstallExportKind, LoafInstallRecord};
+use crate::library_manifest::install_record::{InstallExportKind, LoafInstallRecord};
 use crate::typechecker::TransitiveLayout;
 use crate::typechecker::transitive_layouts::{LayoutDeclaration, LayoutRecipe};
 
@@ -61,10 +61,15 @@ impl TypeChecker {
         let manifest = std::sync::Arc::clone(&self.loaves.entry(library)?.artifact.manifest);
         self.cache_transitive_pub_export_semantics(library);
         let remapping = self.public_library_canonical_type_remapping(library);
+        let canonical = manifest
+            .contract_metadata
+            .identity_graph
+            .canonical_for_public_name(member);
         let mut kind = if let Some(kind) = self.pub_library_function_symbol(&manifest, member) {
             kind
         } else {
             let export = Self::find_manifest_export(&manifest, member)?;
+            self.record_declared_type_param_bounds(Self::manifest_nominal_type_params(&export), || canonical.clone());
             match export {
                 ManifestExportRef::Model(export) => {
                     SymbolKind::Type(TypeInfo::Model(self.model_info_from_manifest(export)))
@@ -115,10 +120,6 @@ impl TypeChecker {
                     })?,
             }
         };
-        let canonical = manifest
-            .contract_metadata
-            .identity_graph
-            .canonical_for_public_name(member);
         self.remap_symbol_kind_through_declaring_module(library, &manifest, canonical.as_ref(), &mut kind);
         self.remap_symbol_kind_with_import_aliases(&mut kind, &remapping);
         Self::mark_compiled_class_field_provider(&mut kind, library);
@@ -289,14 +290,9 @@ impl TypeChecker {
 
         self.register_recorded_declarations(library, &record, &canonical_remapping);
         for declared in record.modules.iter().flat_map(|module| &module.declarations) {
-            if matches!(
-                declared.kind,
-                InstallDeclarationKind::Model | InstallDeclarationKind::Class
-            ) {
-                self.record_declared_type_param_bounds(&declared.type_params, || {
-                    declared.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate)
-                });
-            }
+            self.record_declared_type_param_bounds(&declared.type_params, || {
+                declared.canonical.as_ref().and_then(CanonicalIdentityExport::hydrate)
+            });
         }
         self.cache_canonical_type_layouts(library, &record, &canonical_remapping);
     }
