@@ -1,0 +1,7 @@
+# behavior: calling by name a magic method that the receiver's type does not have is refused at the call as a missing method, as any other method name is (#3893)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    values = [1, 2]
+    text = values.__str__()
+    println("after")

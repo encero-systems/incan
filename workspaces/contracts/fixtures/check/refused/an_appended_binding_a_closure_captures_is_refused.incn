@@ -1,0 +1,16 @@
+# behavior: list.append of a binding a closure captures copies it, wherever the closure is written, so a type without Clone is refused: the closure may run after the append (#3894)
+# expect-diagnostic: INCAN-T0001
+
+from rust::std::sync import Mutex
+
+
+def make() -> Mutex[int]:
+    return Mutex.new(1)
+
+
+def main() -> None:
+    mut guards: list[Mutex[int]] = []
+    guard = make()
+    check = () => guard.is_poisoned()
+    guards.append(guard)
+    println(check())

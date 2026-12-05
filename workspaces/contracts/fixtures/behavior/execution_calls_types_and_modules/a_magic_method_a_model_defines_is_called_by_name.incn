@@ -1,0 +1,23 @@
+# behavior: a magic method that a model defines, called by name, is typed by its declaration (#3893)
+# expect-stdout:
+#   shown 1
+#   2
+
+model Counter:
+    value: int
+
+    def __str__(self) -> str:
+        return f"shown {self.value}"
+
+    def __next__(mut self) -> Option[int]:
+        self.value += 1
+        return Some(self.value)
+
+
+def main() -> None:
+    mut counter = Counter(value=1)
+    text: str = counter.__str__()
+    println(text)
+    match counter.__next__():
+        Some(item) => println(item)
+        None => println("none")
