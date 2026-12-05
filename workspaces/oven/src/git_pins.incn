@@ -232,7 +232,7 @@ pub class GitPins:
         The admitted copy a consumer reads for the local Loaf `pin` admits, handed out for the rest of this preparation
         so that its own path edges are read from the directory it was admitted from.
         """
-        match GitStore.selected()?.admitted(pin.digest)?:
+        match GitStore.selected()?.admitted(pin.directory, pin.digest)?:
             None => return Err(f"the Bakery holds no admitted copy {pin.digest} of the local Loaf {pin.name}")
             Some(copy) =>
                 self.hand_out(pin, copy)
@@ -257,7 +257,7 @@ pub class GitPins:
             Some(pin) =>
                 if self.moves(pin.name):
                     return Ok(None)
-                match store.admitted(pin.digest)?:
+                match store.admitted(pin.directory, pin.digest)?:
                     None => return Ok(None)
                     Some(copy) =>
                         self.hand_out(pin, copy)

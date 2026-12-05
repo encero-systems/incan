@@ -6,7 +6,12 @@ canonical source archive and pinned by the root's lock.
 
 from rust::incan_stdlib::testing import TestEnv
 from std.fs import Path
+from std.json import JsonValue
+from compiler_graph_records import ReceiptProjectionCache
 from dependency_commands import DependencyRequest, DependencyVerb, dependency_command
+from engine_epochs import prepare_admitted_submit
+from engine_messages import Submit
+from engine_programs import obtain, program_handle
 from features import FeatureRequest
 from files import make_directory, read, read_json, write
 from json_fields import required_items, required_text, string_value
@@ -17,17 +22,73 @@ from loaf_sources import rust_source_tree, unit_source_files
 from clove_units import expanded
 from lock_format import LockLoaf, lock_path, read_lock
 from observation import load_ledger
-from project_lock import LockCommand, ensure_project_lock, lock_project
+from project_lock import LockCommand, ensure_project_lock, lock_project, resolve_source_lock
+from project_source_identity import source_lock_digest
 from scratch import scratch_directory
 from source_archive_codec import TarEntry, archive_digest, checked_paths
+from source_identity_inputs import LIBRARY_SOURCES, SourceReads
+from store_path_conversion import store_path
 from pub::incan_platform.error_text import io_result
+from pub::incan_platform.store import SnapshotAdmission
+from toolchain_source_identity import installed_source_records
+from unit_options import Options
+
+
+pub def test_project_source_identity_follows_the_selected_loaves(mut env: TestEnv) -> Result[None, str]:
+    """Relocation and copy admission preserve sources; an entry, dependency source or edge edit changes them."""
+    scratch = scratch_directory()?
+    env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
+    first = scratch.path().joinpath("first")
+    second = scratch.path().joinpath("second")
+    for root in [first, second]:
+        leaf(root.joinpath("leaf"), "41")?
+        consumer(root.joinpath("app"), "../leaf")?
+    write(first.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"leaf\"]\n")?
+    before = project_digest(first)?
+    assert project_digest(second)? == before, "the admitted copy and the live member name different sources"
+    write(first.joinpath("leaf/src/lib.incn"), library("42"))?
+    dependency = project_digest(first)?
+    assert dependency != before, "a dependency edit kept the same identity"
+    main = first.joinpath("app/src/main.incn")
+    write(main, read(main)? + "\n# A different entry body.\n")?
+    entry = project_digest(first)?
+    assert entry != dependency, "an entry edit kept the same identity"
+    manifest = first.joinpath("app/loaf.toml")
+    write(manifest, read(manifest)?.replace("leaf = ", "other = "))?
+    assert project_digest(first)? != entry, "a dependency declaration edit kept the same identity"
+    assert not lock_path(first.joinpath("app")).is_file(), "the source question published a lock"
+    return Ok(None)
+
+
+def project_digest(root: Path) -> Result[str, str]:
+    """Resolve the same lock as the build source question and seal its declared graph."""
+    app = root.joinpath("app")
+    options = Options(path=app.0)
+    lock = resolve_source_lock(app, options.profile, options.request, {}, options.manifests, false)?
+    mut reads = SourceReads()
+    return source_lock_digest(lock, options, [], reads)
+
+
+pub def test_installed_source_identity_needs_the_archive_record() -> Result[None, str]:
+    """An old toolchain's native fingerprint cannot answer the canonical source question."""
+    digest = JsonValue.string("sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    legacy = JsonValue.object(
+        {"sources": digest, "path": JsonValue.string("native/libcore.rlib")},
+    )
+    missing = installed_source_records(legacy, ["core"], [])?
+    assert missing.unavailable == "core" and len(missing.facts) == 0
+    record = JsonValue.object({"rule": JsonValue.string("library.portable-inputs"), "digest": digest})
+    wrong = JsonValue.object({LIBRARY_SOURCES: JsonValue.object({"native:core": record})})
+    incompatible = installed_source_records(wrong, ["core"], [])?
+    assert incompatible.unavailable == "core" and len(incompatible.facts) == 0
+    return Ok(None)
 
 
 pub def test_admission_through_the_lock(mut env: TestEnv) -> Result[None, str]:
     """
     Admission as `oven lock`, `oven update` and a build's lock check run it, against a Bakery of the test's own: board
     check 7.2, a pin whose copy the Bakery lost, a workspace member beside a local Loaf with a path dependency of its
-    own, and a consumer without a lock.
+    own, two projects admitting byte-identical Loaves, and a consumer without a lock.
     """
     scratch = scratch_directory()?
     env.set("INCAN_BAKERY", scratch.path().joinpath("bakery").0)
@@ -38,10 +99,60 @@ pub def test_admission_through_the_lock(mut env: TestEnv) -> Result[None, str]:
         failures.append(f"a pin without its copy: {error}")
     if let Err(error) = verify_members_and_nesting(scratch.path().joinpath("members")):
         failures.append(f"members and nesting: {error}")
+    if let Err(error) = verify_independent_admissions(scratch.path().joinpath("independent")):
+        failures.append(f"independent admissions: {error}")
     if let Err(error) = verify_lockless_consumer(scratch.path().joinpath("lockless")):
         failures.append(f"a consumer without a lock: {error}")
     if len(failures) > 0:
         return Err("\n".join(failures))
+    return Ok(None)
+
+
+def verify_independent_admissions(sandbox: Path) -> Result[None, str]:
+    """Lock a peer with identical dependency bytes between the first consumer's capture and native selection."""
+    first = sandbox.joinpath("first/app")
+    peer = sandbox.joinpath("peer/app")
+    for application in [first, peer]:
+        leaf(application.parent().joinpath("leaf"), "23519")?
+        consumer(application, "../leaf")?
+    _ = lock_project(LockCommand(path=first.0))?
+
+    store = sandbox.joinpath("records")
+    view = "local-admission-interleaving"
+    producer = "local-admission-proof"
+    mut admission = SnapshotAdmission.for_store(store_path(store))
+    captured = prepare_admitted_submit(
+        admission,
+        Submit(
+            command="build",
+            view=view,
+            input_selection="debug",
+            requested_roots=first.joinpath("src/main.incn").0,
+            options="",
+            observation_policy="",
+        ),
+    )?
+    handle = program_handle(captured.identity, producer, view)?
+    _ = lock_project(LockCommand(path=peer.0))?
+    assert local_entry(first, "leaf")?.checksum == local_entry(peer, "leaf")?.checksum, "the two source archives differ"
+
+    mut receipts = ReceiptProjectionCache.empty()
+    console = sandbox.joinpath("console")
+    produced = obtain(
+        store,
+        admission,
+        captured.revision,
+        handle,
+        console.0,
+        receipts,
+        Some(captured.epoch),
+        producer,
+        Some(captured.selected),
+        source_readings=captured.readings,
+    )?
+    if produced.code != 0:
+        return Err(read(sandbox.joinpath("console.err"))?)
+    assert produced.unit is not None, "no native unit was selected"
     return Ok(None)
 
 
@@ -57,25 +168,29 @@ def verify_admission(sandbox: Path) -> Result[None, str]:
     consumer(app_root, "../leaf")?
     entries = loaf_entries(leaf_root)?
     digest = archive_digest(entries)?
+    physical = io_result(leaf_root.resolve())?
     store = GitStore.selected()?
-    assert store.admitted(digest)? is None, "the Loaf's digest was in the Bakery before admission"
+    assert store.admitted(physical.0, digest)? is None, "the Loaf's digest was in the Bakery before admission"
     locked = lock_project(LockCommand(path=app_root.0))?
     assert len(locked.admitted) == 1, f"one admission line, not {locked.admitted}"
     line = locked.admitted[0]
-    physical = io_result(leaf_root.resolve())?
     assert f"admitted the local Loaf leaf from {physical.0} by copy ({len(entries)} files, " in line, line
     assert f"{digest}); later edits to it reach consumers after `oven update leaf`" in line, line
     assert line.endswith("while a workspace member builds from its sources"), line
     assert local_entry(app_root, "leaf")?.checksum == digest, read(lock_path(app_root))?
     # The copy holds exactly the selected files, and reading it as admission reads a Loaf gives back the same digest.
-    match store.admitted(digest)?:
+    match store.admitted(physical.0, digest)?:
         None => return Err("the admitted copy is not in the Bakery")
         Some(copy) =>
             copied = loaf_entries(copy)?
             assert names(copied) == ["LICENSE", "README.md", "loaf.toml", "src/lib.incn"], f"{names(copied)}"
             assert archive_digest(copied)? == digest, "the copy's bytes are not the admitted ones"
             # The record beside the copy names each copied file's place in the directory it was admitted from.
-            record = read_json(Path(copy.0 + ".json"))?
+            record_path = match store.pinned_root(copy.0):
+                Some(pin) => pin[1]
+                None => return Err("the copy has no captured input record")
+
+            record = read_json(Path(record_path))?
             mut listed: list[str] = []
             for item in required_items(record, "files")?:
                 listed.append(string_value(item)?)
@@ -169,13 +284,14 @@ def verify_lost_copy(sandbox: Path) -> Result[None, str]:
     _ = lock_project(LockCommand(path=app_root.0))?
     before = read(lock_path(app_root))?
     digest = local_entry(app_root, "leaf")?.checksum
+    directory = io_result(leaf_root.resolve())?.0
     store = GitStore.selected()?
-    lose_copy(store, digest, sandbox.joinpath("lost-1"))?
+    lose_copy(store, directory, digest, sandbox.joinpath("lost-1"))?
     again = lock_project(LockCommand(path=app_root.0))?
     assert len(again.admitted) == 0, f"re-placing the pinned files printed {again.admitted}"
     assert read(lock_path(app_root))? == before, "re-placing the pinned files changed the lock"
-    assert store.admitted(digest)? is not None, "the pinned files were not placed again"
-    lose_copy(store, digest, sandbox.joinpath("lost-2"))?
+    assert store.admitted(directory, digest)? is not None, "the pinned files were not placed again"
+    lose_copy(store, directory, digest, sandbox.joinpath("lost-2"))?
     write(leaf_root.joinpath("src/lib.incn"), library("8"))?
     match lock_project(LockCommand(path=app_root.0)):
         Ok(_) => return Err("a changed directory was admitted under its old pin")
@@ -267,7 +383,10 @@ def library(value: str) -> str:
 def consumer(root: Path, dependency: str) -> Result[None, str]:
     """A program that depends on `leaf` at `dependency` and prints its value."""
     make_directory(root.joinpath("src"))?
-    manifest = "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\n"
+    manifest = (
+        "[project]\nname = \"app\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n\n"
+        + "[dependencies]\n"
+    )
     write(root.joinpath("loaf.toml"), manifest + f"leaf = {{ path = \"{dependency}\" }}\n")?
     program = "from pub::leaf import value\n\n\ndef main() -> None:\n    println(value())\n"
     return write(root.joinpath("src/main.incn"), program)
@@ -309,9 +428,9 @@ def mixed(root: Path) -> Result[Path, str]:
     return Ok(root)
 
 
-def lose_copy(store: GitStore, digest: str, away: Path) -> Result[None, str]:
+def lose_copy(store: GitStore, directory: str, digest: str, away: Path) -> Result[None, str]:
     """Move an admitted copy out of the Bakery, as a cleared store would have lost it."""
-    match store.admitted(digest)?:
+    match store.admitted(directory, digest)?:
         None => return Err("the admitted copy is not in the Bakery")
         Some(copy) =>
             _ = io_result(copy.rename(away))?

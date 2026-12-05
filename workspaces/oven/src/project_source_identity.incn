@@ -1,0 +1,96 @@
+"""Name a build's selected sources before preparing any compilation unit."""
+
+from std.encoding.hex import hexlify
+from std.fs import Path
+from std.hash import sha256
+from std.json import JsonValue
+from files import json_text
+from interop_lock import interop_fact
+from lock_format import LockLoaf
+from observation import reasoning_traced, trace
+from project_lock import SourceLock, resolve_source_lock
+from rust_fact_values import fact_digest
+from source_identity_inputs import ARCHIVE_RULE, REGISTRY_RULE, SourceReads, identity_record
+from toolchain import load_toolchain
+from toolchain_source_identity import toolchain_sources
+from unit_options import Options
+
+pub const PROJECT_SOURCE_RULE: str = "incan.project.sources/1"
+
+
+pub enum ProjectSourceIdentity:
+    """The build's named source closure, or the Loaf for which comparable evidence is unavailable."""
+
+    Available(JsonValue)
+    Unavailable(str)
+
+
+pub def project_source_identity(options: Options) -> Result[ProjectSourceIdentity, str]:
+    """
+    1. Resolve the project's lock as a build does, without publishing it.
+    2. Add the source archive identities of its selected Loaves and the toolchain's supplied libraries.
+    3. Seal the logical selection without toolchain, profile, directory or artifact identity.
+    """
+    # 1. The lock resolver keeps the actual source directories, including admitted copies.
+    selected = resolve_source_lock(
+        Path(options.path), options.profile, options.request, options.substitutes, options.manifests, options.locked,
+    )?
+    # 2. Share archive reads across domains and across local and supplied Loaves.
+    mut reads = SourceReads()
+    providers = toolchain_sources(load_toolchain()?, reads)?
+    if providers.unavailable != "":
+        return Ok(ProjectSourceIdentity.Unavailable(providers.unavailable))
+    for entry in selected.lock.loaves:
+        if entry.origin == "toolchain" and not fact_digest(entry.checksum):
+            return Ok(ProjectSourceIdentity.Unavailable(entry.name))
+    digest = source_lock_digest(selected, options, providers.facts, reads)?
+    # 3. Report the archive work on the existing tracing channel, and the identity on the command channel.
+    trace(f"project sources: {reads.files} files, {reads.size} bytes")
+    return Ok(ProjectSourceIdentity.Available(identity_record(PROJECT_SOURCE_RULE, digest)))
+
+
+pub def source_lock_digest(
+    selected: SourceLock, options: Options, providers: list[str], mut reads: SourceReads,
+) -> Result[str, str]:
+    """Seal the resolved logical edges, their source digests and the supplied libraries in stable order."""
+    mut facts: list[str] = []
+    for index in range(len(selected.lock.loaves)):
+        entry = selected.lock.loaves[index]
+        mut rule = REGISTRY_RULE
+        mut digest = entry.checksum
+        if entry.origin != "toolchain":
+            rule = ARCHIVE_RULE
+            digest = reads.digest(selected.local[index], options.manifests)?
+        facts.append(source_fact(entry, rule, digest)?)
+    declared = texts([interop_fact(selected.lock.interop)] + sorted(facts))
+    supplied = texts(providers)
+    if reasoning_traced():
+        trace(f"project source selection declared={json_digest(declared)?} supplied={json_digest(supplied)?}")
+    return json_digest(JsonValue.array([JsonValue.string(PROJECT_SOURCE_RULE), declared, supplied]))
+
+
+def source_fact(entry: LockLoaf, rule: str, digest: str) -> Result[str, str]:
+    """Project one authenticated lock entry onto the source inputs its producer reads."""
+    mut features: list[str] = []
+    for selection in entry.features:
+        fields = [selection.domain] + sorted(selection.enabled)
+        features.append(json_text(texts(fields))?)
+    mut edges: list[str] = []
+    for edge in entry.dependencies:
+        fields = [edge.key, edge.loaf, edge.version, edge.domain]
+        edges.append(json_text(texts(fields))?)
+    mut role = entry.registry
+    if entry.origin == "root":
+        role = "root"
+    fields = [role, entry.name, entry.version, rule, digest]
+    return json_text(JsonValue.array([texts(fields), texts(sorted(features)), texts(sorted(edges))]))
+
+
+def texts(values: list[str]) -> JsonValue:
+    """Encode an ordered tuple of strings with unambiguous element boundaries."""
+    return JsonValue.array([JsonValue.string(value) for value in values])
+
+
+def json_digest(document: JsonValue) -> Result[str, str]:
+    """Hash the exact UTF-8 bytes of the ordered source facts."""
+    return Ok("sha256:" + hexlify(sha256.digest(json_text(document)?.encode("utf-8"))))
