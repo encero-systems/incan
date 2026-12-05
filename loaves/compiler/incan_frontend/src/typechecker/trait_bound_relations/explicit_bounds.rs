@@ -563,7 +563,17 @@ impl TypeChecker {
                     path.push(trait_name.to_string());
                     path
                 }
-                None => return derives::from_str(bound).filter(|_| names_builtin_trait(bound)),
+                None => {
+                    if let Some(id @ (TraitId::PartialEq | TraitId::PartialOrd)) = builtin_traits::from_str(bound) {
+                        let builtin = self
+                            .symbols
+                            .lookup(bound)
+                            .and_then(|symbol| self.symbols.identity_of(symbol))
+                            .is_some_and(|identity| identity.origin == incan_semantics_core::SymbolOrigin::Builtin);
+                        return builtin.then(|| derives::from_str(builtin_traits::as_str(id))).flatten();
+                    }
+                    return derives::from_str(bound).filter(|_| names_builtin_trait(bound));
+                }
             },
         };
         let (trait_name, module_path) = path.split_last()?;

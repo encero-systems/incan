@@ -6,6 +6,9 @@ use super::{
     Spanned, SymbolKind, SymbolOrigin, TraitId, Type, TypeBoundInfo, TypeChecker, TypeInfo, core_traits, errors,
     is_frozen_bytes, is_frozen_str,
 };
+use crate::ast::BinaryOp;
+use crate::typechecker::check_decl::TraitMethodEntry;
+use crate::typechecker::check_expr::ops::binary_operator_dunder;
 
 impl TypeChecker {
     /// Resolve a method on a type's own methods or trait-adopted methods.
@@ -713,6 +716,7 @@ impl TypeChecker {
         call_site_span: Span,
         receiver_ty: &ResolvedType,
         expected_return_ty: Option<&ResolvedType>,
+        operator_syntax: bool,
     ) -> Option<ResolvedType> {
         let active_bounds = self
             .innermost_type_param_bounds(placeholder_name)
@@ -735,9 +739,36 @@ impl TypeChecker {
             shared |= matches!(receiver, ResolvedType::Ref(_));
             receiver = inner.as_ref();
         }
+        let project_partial_equality = operator_syntax
+            && [BinaryOp::Eq, BinaryOp::NotEq]
+                .into_iter()
+                .any(|op| binary_operator_dunder(op) == Some(method))
+            && !active_bounds.iter().any(|bound| {
+                self.bound_is_builtin_trait(bound, TraitId::Eq) || self.bound_is_builtin_trait(bound, TraitId::Ord)
+            });
+        let mut projected = false;
         let mut candidates = Vec::new();
         for (position, bound) in active_bounds.iter().enumerate() {
-            if let Some(entry) = self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span) {
+            // PartialEq has no source method inventory. Equality syntax uses the shared comparison slot while
+            // explicit method calls still see only the members their written bounds declare.
+            let entry = if project_partial_equality && self.bound_is_builtin_trait(bound, TraitId::PartialEq) {
+                if projected {
+                    continue;
+                }
+                projected = true;
+                let eq = core_traits::as_str(TraitId::Eq);
+                self.standard_trait_method(eq, method).map(|info| TraitMethodEntry {
+                    method_name: method.to_string(),
+                    origin_trait: eq.to_string(),
+                    origin_type_args: Vec::new(),
+                    origin_module_path: incan_lang::lang::stdlib::trait_method_module_segments(eq),
+                    implementation_type_params: Vec::new(),
+                    info,
+                })
+            } else {
+                self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span)
+            };
+            if let Some(entry) = entry {
                 if shared && entry.info.receiver == Some(Receiver::Mutable) {
                     continue;
                 }
