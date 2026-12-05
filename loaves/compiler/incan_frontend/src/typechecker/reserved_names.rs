@@ -518,7 +518,11 @@ impl ReservedNameWalk {
                 self.expr(start);
                 self.expr(end);
             }
-            Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) | Expr::Field(inner, _) => self.expr(inner),
+            Expr::Unary(_, inner)
+            | Expr::Try(inner)
+            | Expr::Paren(inner)
+            | Expr::Field(inner, _)
+            | Expr::BracketCallee(inner) => self.expr(inner),
             Expr::Yield(inner) => {
                 if let Some(inner) = inner {
                     self.expr(inner);

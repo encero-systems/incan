@@ -1,9 +1,11 @@
 //! Trait abstract-member obligations, default overrides, and cross-trait method collisions.
 
+use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
+
 use super::{
-    BindingRegistration, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
-    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TypeChecker, builtin_traits,
-    errors, method_infos_identical, property_infos_identical, register_binding, substitute_method_info,
+    BindingRegistration, FieldDecl, HashMap, HashSet, MemberBindingSurface, MethodDecl, MethodInfo, MethodPartialDecl,
+    PropertyInfo, ResolvedTraitAdoption, ResolvedType, Span, Spanned, TraitId, TraitInfo, TypeChecker, TypeInfo,
+    builtin_traits, errors, method_infos_identical, property_infos_identical, register_binding, substitute_method_info,
     substitute_property_info, type_param_subst_map,
 };
 
@@ -487,11 +489,14 @@ impl TypeChecker {
         }
     }
 
-    /// Reject same-name method obligations that come from unrelated adopted trait families.
-    pub(super) fn validate_cross_trait_method_collisions(
+    /// Reject competing instance members at adoption and same-name method obligations from unrelated traits.
+    fn validate_cross_trait_method_collisions(
         &mut self,
+        owner: &str,
         adoptions: &[ResolvedTraitAdoption],
         method_overloads: &HashMap<String, Vec<MethodInfo>>,
+        fields: &[Spanned<FieldDecl>],
+        declared: &[Spanned<MethodDecl>],
     ) {
         let mut by_method: HashMap<String, Vec<(String, MethodInfo, Span)>> = HashMap::new();
         for adoption in adoptions {
@@ -502,6 +507,24 @@ impl TypeChecker {
                     .push((entry.origin_trait, entry.info, adoption.span));
             }
         }
+        let clone_method = clone_methods::as_str(CloneMethodId::Clone);
+        let clone_trait = builtin_traits::as_str(TraitId::Clone);
+        if let Some(entries) = by_method.get_mut(clone_method)
+            && let Some((_, _, span)) = entries
+                .iter()
+                .find(|(_, info, _)| info.has_body && MemberBindingSurface::Instance.accepts_method(info))
+            && !entries.iter().any(|(origin, _, _)| origin == clone_trait)
+            && !method_overloads.get(clone_method).is_some_and(|overloads| {
+                overloads
+                    .iter()
+                    .any(|method| MemberBindingSurface::Instance.accepts_method(method))
+            })
+            && self.owner_has_automatic_clone(owner)
+            && let Some(method) = self.trait_method_info_resolved(clone_trait, clone_method, *span)
+        {
+            // The automatic implementation has no source span. Point at the adoption that introduced the conflict.
+            entries.push((clone_trait.to_owned(), method, *span));
+        }
         for (method, entries) in by_method {
             let filtered_entries = self.filter_supertrait_dominated_entries(
                 entries
@@ -509,6 +532,18 @@ impl TypeChecker {
                     .map(|(origin, info, _)| (origin.clone(), info.clone()))
                     .collect(),
             );
+            if let Some(field) = fields.iter().find(|field| field.node.name == method)
+                && !declared.iter().any(|written| {
+                    written.node.name == method
+                        && MemberBindingSurface::for_method(&written.node) == MemberBindingSurface::Instance
+                })
+                && let Some((origin, _)) = filtered_entries
+                    .iter()
+                    .find(|(_, info)| info.has_body && MemberBindingSurface::Instance.accepts_method(info))
+                && let Some((_, _, span)) = entries.iter().find(|(candidate, _, _)| candidate == origin)
+            {
+                self.validate_provided_field_collision(owner, field, *span);
+            }
             let mut origins: Vec<(String, Span)> = Vec::new();
             for (origin, _) in filtered_entries {
                 if origins.iter().any(|(existing, _)| existing == &origin) {
@@ -542,6 +577,15 @@ impl TypeChecker {
         }
     }
 
+    /// Check the same automatic Clone exposure that nominal method lookup uses for this owner.
+    fn owner_has_automatic_clone(&self, owner: &str) -> bool {
+        match self.lookup_semantic_type_info(owner) {
+            Some(TypeInfo::Model(_) | TypeInfo::Class(_) | TypeInfo::Enum(_)) => true,
+            Some(TypeInfo::Newtype(info)) => self.newtype_has_automatic_clone(owner, info),
+            _ => false,
+        }
+    }
+
     /// Return whether a collected method may satisfy the named trait target.
     pub(super) fn method_trait_target_matches(method_info: &MethodInfo, trait_name: &str) -> bool {
         method_info
@@ -551,7 +595,7 @@ impl TypeChecker {
     }
 
     /// Group source spans by method name so overload diagnostics can point at the matching declaration.
-    pub(super) fn method_decl_spans_by_name(methods: &[Spanned<MethodDecl>]) -> HashMap<String, Vec<Span>> {
+    fn method_decl_spans_by_name(methods: &[Spanned<MethodDecl>]) -> HashMap<String, Vec<Span>> {
         let mut spans: HashMap<String, Vec<Span>> = HashMap::new();
         for method in methods {
             spans.entry(method.node.name.clone()).or_default().push(method.span);
@@ -641,17 +685,19 @@ impl TypeChecker {
         }
     }
 
-    /// Run RFC 025 validation for generic trait adoptions and same-name concrete methods.
+    /// Check adopted method names on the instance surface and validate RFC 025 trait overloads.
     pub(super) fn validate_multi_instantiation_trait_surface(
         &mut self,
         type_name: &str,
         adoptions: &[ResolvedTraitAdoption],
         method_overloads: &HashMap<String, Vec<MethodInfo>>,
-        method_spans: &HashMap<String, Vec<Span>>,
+        fields: &[Spanned<FieldDecl>],
+        declared: &[Spanned<MethodDecl>],
     ) {
         self.validate_duplicate_trait_instantiations(adoptions);
-        self.validate_cross_trait_method_collisions(adoptions, method_overloads);
-        self.validate_method_overload_distinctness(type_name, adoptions, method_overloads, method_spans);
+        self.validate_cross_trait_method_collisions(type_name, adoptions, method_overloads, fields, declared);
+        let method_spans = Self::method_decl_spans_by_name(declared);
+        self.validate_method_overload_distinctness(type_name, adoptions, method_overloads, &method_spans);
     }
 
     /// Refuse every explicit `Awaitable[T]` adoption on a source-declared nominal type: a model, class, enum or
