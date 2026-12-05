@@ -27,6 +27,7 @@ from unit_rust import compile_incan_library, describe_native, prepare_native, to
 from incan_units import make_unit, program_binary, report_dependencies, run_program
 from unit_compiler import crate_name, run_compiler
 from rust_units import build_rust, scheduled_unit
+from rust_worker_reply import publish_worker_reply
 from rust_lint import lint_rust
 from rust_build import RustBuild
 from rust_registry import read_registry_units
@@ -432,18 +433,21 @@ def require_no_arguments(command: str, arguments: list[str]) -> None:
 
 
 def scheduled_unit_command(arguments: list[str]) -> None:
-    """Run one parent-admitted Rust facet without exposing the scheduler protocol as a public command."""
+    """Deliver one parent-admitted Rust facet's result through the scheduler's private reply."""
     if len(arguments) < 4:
-        fail("oven internal Rust unit request is incomplete", 2)
+        exit(2)
+        return
     facet = arguments[FACET_OPERAND]
     inputs = Path(arguments[INPUTS_OPERAND])
     output = Path(arguments[OUTPUT_OPERAND])
-    match parse_options(arguments[FIRST_OPTION_OPERAND:]):
-        Err(reason) => fail(f"oven internal Rust unit request: {reason}", 2)
-        Ok(options) => finish(
-            "internal Rust unit",
-            rust_request(options).and_then((request) => scheduled_unit(request, facet, inputs, output)),
-        )
+    outcome = parse_options(arguments[FIRST_OPTION_OPERAND:]).and_then(rust_request).and_then(
+        (request) => scheduled_unit(request, facet, inputs, output),
+    )
+    delivered = publish_worker_reply(output, facet, outcome)
+    finish_trace()
+    if delivered.is_ok():
+        exit(0)
+    exit(1)
 
 
 def explain(arguments: list[str]) -> None:
