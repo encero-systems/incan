@@ -307,21 +307,29 @@ impl TypeChecker {
                 .push(errors::rust_crate_root_used_as_type(name.as_str(), &info.path, ty.span));
             return ResolvedType::Unknown;
         }
+        let resolved = self.resolve_known_annotation(&ty.node);
+        // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
+        if self.validate_source_type_names {
+            self.refuse_unhashable_collection_keys(ty, &resolved);
+        }
+        resolved
+    }
+
+    /// Resolve an annotation against the declaring checker's established bindings and module-member proofs.
+    ///
+    /// Checking prepares the proofs and validates the annotation before calling this resolver. An API projection
+    /// that has no retained composite type can use the same proofs without reopening source or checking again.
+    pub(crate) fn resolve_known_annotation(&self, annotation: &Type) -> ResolvedType {
         let resolved = resolve_type_with_rust_arg_renderer(
-            &ty.node,
+            annotation,
             &self.symbols,
             &|arg| self.render_provider_aware_rust_arg(arg),
             &|arg| self.qualify_native_source_argument(arg),
             &|segments| self.qualified_type_annotation_resolved_type(segments),
         );
         let resolved = self.normalize_union_member_identity(resolved);
-        let resolved = self.retain_qualified_annotation_nominals(&ty.node, resolved);
-        let resolved = self.expand_type_aliases(resolved);
-        // Only the checking pass sees every declaration's derives; collection may resolve a name declared further on.
-        if self.validate_source_type_names {
-            self.refuse_unhashable_collection_keys(ty, &resolved);
-        }
-        resolved
+        let resolved = self.retain_qualified_annotation_nominals(annotation, resolved);
+        self.expand_type_aliases(resolved)
     }
 
     /// Defer the first supported result mode at any aggregate depth while refusing every other ownership wrapper.

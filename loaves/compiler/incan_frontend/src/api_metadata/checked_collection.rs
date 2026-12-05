@@ -8,6 +8,7 @@ use super::{
     api_type_alias, callable_from_function, checked_api_aliases_for_declaration, checked_kind,
     collect_checked_public_exports, public, type_ref_from_resolved,
 };
+use crate::typechecker::FunctionBindingInfo;
 
 /// Collect checked public API metadata for one parsed and typechecked module.
 pub fn collect_checked_api_metadata(
@@ -30,11 +31,12 @@ pub fn collect_checked_api_metadata(
         }
         match &decl.node {
             Declaration::Function(function) if public(function.visibility) => {
-                if let Some(export) = checked_source_function(&checked_exports, checker, decl.span) {
+                if let Some((export, signature)) = checked_source_function(&checked_exports, checker, decl.span) {
                     declarations.push(ApiDeclaration::Function(api_function(
                         function,
                         decl.span,
                         export,
+                        signature,
                         checker,
                         &module_path,
                     )));
@@ -136,16 +138,11 @@ pub fn collect_checked_api_metadata(
 /// its target's canonical identity but must never rename the authored declaration in checked API metadata.
 pub(super) fn checked_source_function<'a>(
     exports: &'a [CheckedNamedExport],
-    checker: &TypeChecker,
+    checker: &'a TypeChecker,
     span: Span,
-) -> Option<&'a CheckedFunctionExport> {
-    let identity = checker
-        .type_info()
-        .declarations
-        .function_bindings_by_span
-        .get(&span)?
-        .identity
-        .as_ref()?;
+) -> Option<(&'a CheckedFunctionExport, &'a FunctionBindingInfo)> {
+    let signature = checker.declaration_view().function(span)?;
+    let identity = signature.identity.as_ref()?;
     exports.iter().find_map(|export| {
         if export.identity.projection != CheckedExportProjection::Direct
             || export.identity.canonical.as_ref() != Some(identity)
@@ -153,7 +150,7 @@ pub(super) fn checked_source_function<'a>(
             return None;
         }
         match &export.kind {
-            CheckedExportKind::Function(function) => Some(function),
+            CheckedExportKind::Function(function) => Some((function, signature)),
             _ => None,
         }
     })
