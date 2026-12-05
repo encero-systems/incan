@@ -310,13 +310,12 @@ fn frozen_collection_type(
     let native = constructor.starts_with('$');
     let mut elements = Vec::with_capacity(arguments.len());
     for argument in arguments {
-        let mut element = native_source_type(constructors, nominals, enums, unions, argument, intrinsics, "")?;
-        if !native && element == PlanType::String {
-            element = PlanType::StaticText;
-        } else if !native && element == PlanType::List(ListLeaf::U8, 1) {
-            element = PlanType::StaticBytes;
-        }
-        elements.push(element);
+        let element = native_source_type(constructors, nominals, enums, unions, argument, intrinsics, "")?;
+        elements.push(if native {
+            element
+        } else {
+            crate::frozen_plan::frozen_storage_type(element)
+        });
     }
     if native {
         return Ok(PlanType::FrozenCollection(constructor[1..].to_owned(), elements));

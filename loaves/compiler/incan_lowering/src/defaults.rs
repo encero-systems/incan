@@ -13,22 +13,8 @@ use crate::frame::{Builder, drop_owned, literal, read_place, temporary};
 use crate::layout_types::native_source_type;
 use crate::list_iteration::list_root_place;
 use crate::lists::is_list;
-use crate::numerics::numeric_carrier;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
-
-/// Admit default representations a call slot owns or borrows: scalars of any numeric carrier, text, borrowed lists and
-/// hashed collections, and owned models, enums (including `Option`, `Result` and unions) and tuples.
-pub fn default_type(ty: &PlanType) -> Result<(), String> {
-    if is_list(ty) || is_collection(ty) || numeric_carrier(ty) {
-        return Ok(());
-    }
-    match ty {
-        // Models, Option, Result, source enum and tuple values move out of the default's frame like any owned result.
-        PlanType::Bool | PlanType::String | PlanType::Model(..) | PlanType::Enum(..) | PlanType::Tuple(_) => Ok(()),
-        _ => Err("unsupported Body IR defaulted parameter type".into()),
-    }
-}
 
 /// Use the retained constructor frame only when checked field slots are omitted.
 pub fn model_default_arguments(
@@ -222,7 +208,6 @@ fn library_default(
     ty: &PlanType,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
-    default_type(ty)?;
     match default {
         CallableParamDefault::Source(computation) => {
             if !computation.stmts.is_empty() {
@@ -268,7 +253,6 @@ pub fn evaluate_default(
     ) {
         return Err("unsupported Body IR borrowed default requires retained invocation owner".into());
     }
-    default_type(ty)?;
     let computation = match &body.params[index].default {
         CallableParamDefault::Source(computation) => computation,
         CallableParamDefault::Unsupported { description, .. } => {

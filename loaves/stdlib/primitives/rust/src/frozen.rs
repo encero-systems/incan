@@ -336,9 +336,19 @@ mod tests {
 /// const S: FrozenSet<i64> = FrozenSet::new(&DATA);
 /// assert!(S.contains(&3));
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct FrozenSet<T: 'static> {
     data: &'static [T],
+}
+
+// Copying a frozen handle copies only the reference to its immutable slice.
+impl<T: 'static> Copy for FrozenSet<T> {}
+
+impl<T: 'static> Clone for FrozenSet<T> {
+    /// Return another handle to the same static elements.
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<T: 'static> FrozenSet<T> {
@@ -404,9 +414,19 @@ impl<T: fmt::Debug> fmt::Display for FrozenSet<T> {
 /// const D: FrozenDict<FrozenStr, i64> = FrozenDict::new(&DATA);
 /// assert_eq!(D.get(&FrozenStr::new("b")), Some(&2));
 /// ```
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub struct FrozenDict<K: 'static, V: 'static> {
     data: &'static [(K, V)],
+}
+
+// A frozen dictionary never copies an entry unless an owned read requests it.
+impl<K: 'static, V: 'static> Copy for FrozenDict<K, V> {}
+
+impl<K: 'static, V: 'static> Clone for FrozenDict<K, V> {
+    /// Return another handle to the same static entries.
+    fn clone(&self) -> Self {
+        *self
+    }
 }
 
 impl<K: 'static, V: 'static> FrozenDict<K, V> {

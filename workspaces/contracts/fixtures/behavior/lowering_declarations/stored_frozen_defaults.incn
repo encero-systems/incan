@@ -1,0 +1,48 @@
+# behavior: Frozen defaults in functions, models, and classes retain the constant's values and construction order (#4027, #4028)
+# expect-stdout:
+#   1
+#   2
+#   3
+#   4
+#   [7, 8]
+#   [7, 8]
+#   2
+#   3
+
+const ITEMS: FrozenList[int] = [7, 8]
+const FLAGS: FrozenSet[int] = {2, 4}
+const LABELS: FrozenDict[str, int] = {"height": 3}
+
+
+def announce(value: int) -> int:
+    """Report each argument or default as it evaluates."""
+    println(value)
+    return value
+
+
+model Box:
+    first: int = announce(3)
+    items: FrozenList[int] = ITEMS
+    second: int = announce(4)
+    left: int
+    right: int
+
+
+class Labels:
+    pub flags: FrozenSet[int] = FLAGS
+    pub sizes: FrozenDict[str, int] = LABELS
+
+
+def retain(items: FrozenList[int] = ITEMS) -> FrozenList[int]:
+    """Return the checked value supplied by the default."""
+    return items
+
+
+pub def main() -> None:
+    """Read the fields omitted from each construction."""
+    box = Box(right=announce(1), left=announce(2))
+    labels = Labels()
+    println(box.items)
+    println(retain())
+    println(len(labels.flags))
+    println(labels.sizes["height"])

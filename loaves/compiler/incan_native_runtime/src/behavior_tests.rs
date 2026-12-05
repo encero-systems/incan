@@ -946,6 +946,10 @@ mod frozen {
             panic_message(|| frozen_dict_text_get(dict, &text("zz"))).as_deref(),
             Some("KeyError: 'zz' not found in dict")
         );
+        static PAIRS: [((u8, bool), &str); 2] = [((3, true), "first"), ((3, true), "second")];
+        let pairs = incan_std_primitives::frozen::FrozenDict::new(&PAIRS);
+        assert_eq!(frozen_dict_get(pairs, (3, true)), "first");
+        assert!(frozen_dict_contains(pairs, (3, true)));
     }
 
     static NUMBERS: [(i64, &str); 2] = [(1, "one"), (2, "two")];

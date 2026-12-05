@@ -120,6 +120,7 @@ mod untyped_expressions;
 mod web_routes;
 
 pub use const_eval::ConstValue;
+pub(crate) use const_eval::{BakedConst, ConstKind};
 pub use native_call_state::{
     CAbiRawCallResult, CAbiSpanLocal, OpenRustGenericBinding, OpenRustGenericCall, OpenRustPassiveUse,
     PendingCAbiOutputSlot,

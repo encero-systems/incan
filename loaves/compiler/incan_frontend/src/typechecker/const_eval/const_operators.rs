@@ -1,9 +1,9 @@
 //! Const unary, binary, numeric, bitwise, comparison and logical operators, collections, indexing and slicing.
 
 use super::{
-    BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy, ResolvedType,
-    SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, const_int, const_str, errors, frozen_str_ty,
-    is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
+    Arc, BakedConst, BinaryOp, ConstEvalResult, ConstKind, ConstValue, DictEntry, Expr, ListEntry, Literal, NumericTy,
+    ResolvedType, SliceExpr, Span, Spanned, StringAccessError, TypeChecker, UnaryOp, const_int, const_str, errors,
+    frozen_str_ty, is_frozen_str, is_intlike_for_index, is_str_like, numeric_op_from_ast, numeric_ty_from_resolved,
     pow_exponent_kind_from_ast, result_numeric_type, strings,
 };
 
@@ -36,6 +36,7 @@ impl TypeChecker {
                         ty: result.ty,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
                     self.errors.push(errors::const_unary_op_not_supported(
@@ -56,6 +57,7 @@ impl TypeChecker {
                         ty: ResolvedType::Bool,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
                     self.errors.push(errors::const_unary_op_not_supported(
@@ -76,6 +78,7 @@ impl TypeChecker {
                         ty: ResolvedType::Int,
                         kind: result.kind,
                         value,
+                        baked: None,
                     })
                 } else {
                     self.errors.push(errors::const_unary_op_not_supported(
@@ -128,6 +131,7 @@ impl TypeChecker {
                 ty: frozen_str_ty(),
                 kind: ConstKind::Frozen,
                 value,
+                baked: None,
             });
         }
         if matches!(
@@ -140,6 +144,7 @@ impl TypeChecker {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value: None,
+                baked: None,
             });
         }
         if matches!(op, BinaryOp::In | BinaryOp::NotIn) && is_str_like(&left.ty) && is_str_like(&right.ty) {
@@ -162,6 +167,7 @@ impl TypeChecker {
                 ty: ResolvedType::Bool,
                 kind: ConstKind::RustNative,
                 value,
+                baked: None,
             });
         }
         self.eval_const_binary_operands(op, &left, &right, right_expr, span)
@@ -191,18 +197,21 @@ impl TypeChecker {
             }
             _ => None,
         });
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let elem_ty = if items.is_empty() {
             elem_expected.cloned().unwrap_or(ResolvedType::Unknown)
         } else {
             let ListEntry::Element(first) = &items[0] else {
                 unreachable!("list spreads were rejected before const list evaluation");
             };
-            let first = self.eval_const_expr(first, elem_expected, stack, decl_span)?;
+            let mut first = self.eval_const_expr(first, elem_expected, stack, decl_span)?;
+            first.retain_baked(&mut baked);
             for item in items.iter().skip(1) {
                 let ListEntry::Element(value) = item else {
                     unreachable!("list spreads were rejected before const list evaluation");
                 };
-                self.eval_const_expr(value, elem_expected, stack, decl_span)?;
+                self.eval_const_expr(value, elem_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             first.ty
         };
@@ -213,6 +222,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenList(Box::new(elem_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -236,12 +246,15 @@ impl TypeChecker {
             }
             _ => None,
         });
+        let mut baked = Some(Vec::with_capacity(items.len()));
         let elem_ty = if items.is_empty() {
             elem_expected.cloned().unwrap_or(ResolvedType::Unknown)
         } else {
-            let first = self.eval_const_expr(&items[0], elem_expected, stack, decl_span)?;
+            let mut first = self.eval_const_expr(&items[0], elem_expected, stack, decl_span)?;
+            first.retain_baked(&mut baked);
             for item in items.iter().skip(1) {
-                self.eval_const_expr(item, elem_expected, stack, decl_span)?;
+                self.eval_const_expr(item, elem_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             first.ty
         };
@@ -252,6 +265,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenSet(Box::new(elem_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -275,6 +289,7 @@ impl TypeChecker {
             }
             _ => (None, None),
         };
+        let mut baked = Some(Vec::with_capacity(pairs.len().saturating_mul(2)));
         let (key_ty, value_ty) = if pairs.is_empty() {
             (
                 key_expected.cloned().unwrap_or(ResolvedType::Unknown),
@@ -285,15 +300,19 @@ impl TypeChecker {
                 self.errors.push(errors::const_expression_not_allowed(span));
                 return None;
             };
-            let key = self.eval_const_expr(first_key, key_expected, stack, decl_span)?;
-            let value = self.eval_const_expr(first_value, value_expected, stack, decl_span)?;
+            let mut key = self.eval_const_expr(first_key, key_expected, stack, decl_span)?;
+            key.retain_baked(&mut baked);
+            let mut value = self.eval_const_expr(first_value, value_expected, stack, decl_span)?;
+            value.retain_baked(&mut baked);
             for entry in pairs.iter().skip(1) {
                 let DictEntry::Pair(key, value) = entry else {
                     self.errors.push(errors::const_expression_not_allowed(span));
                     return None;
                 };
-                self.eval_const_expr(key, key_expected, stack, decl_span)?;
-                self.eval_const_expr(value, value_expected, stack, decl_span)?;
+                self.eval_const_expr(key, key_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
+                self.eval_const_expr(value, value_expected, stack, decl_span)?
+                    .retain_baked(&mut baked);
             }
             (key.ty, value.ty)
         };
@@ -304,6 +323,7 @@ impl TypeChecker {
             ty: ResolvedType::FrozenDict(Box::new(key_ty), Box::new(value_ty)),
             kind: ConstKind::Frozen,
             value: None,
+            baked: baked.map(|values| Arc::new(BakedConst::Sequence(values))),
         })
     }
 
@@ -380,6 +400,7 @@ impl TypeChecker {
                     ty,
                     kind: ConstKind::RustNative,
                     value: None,
+                    baked: None,
                 })
             }
             _ => {
@@ -435,6 +456,7 @@ impl TypeChecker {
             ty: ResolvedType::Int,
             kind: ConstKind::RustNative,
             value,
+            baked: None,
         })
     }
 
@@ -459,6 +481,7 @@ impl TypeChecker {
             ty: ResolvedType::Bool,
             kind: ConstKind::RustNative,
             value: None,
+            baked: None,
         })
     }
 
@@ -493,6 +516,7 @@ impl TypeChecker {
             ty: ResolvedType::Bool,
             kind: ConstKind::RustNative,
             value,
+            baked: None,
         })
     }
 
@@ -536,6 +560,7 @@ impl TypeChecker {
             ty: frozen_str_ty(),
             kind: ConstKind::Frozen,
             value,
+            baked: None,
         })
     }
 
@@ -611,6 +636,7 @@ impl TypeChecker {
             ty: frozen_str_ty(),
             kind: ConstKind::Frozen,
             value,
+            baked: None,
         })
     }
 }
