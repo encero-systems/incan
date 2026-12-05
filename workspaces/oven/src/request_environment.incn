@@ -1,0 +1,78 @@
+"""Pass caller environment to Rust invocations for the lifetime of a settlement."""
+
+from rust::std::env import VarError, var as env_var, vars_os
+from rust::std::ffi import OsString
+from rust::std::os::unix::ffi import OsStrExt, OsStringExt
+from rust::std::process import Command
+
+
+pub model EnvironmentEntry:
+    """A Unix environment entry, preserving bytes rustc may receive outside Unicode."""
+
+    pub name: bytes
+    pub value: bytes
+
+
+model RequestEnvironment:
+    """The one request a settlement process is handling."""
+
+    entries: Option[list[EnvironmentEntry]] = None
+
+    def select(mut self, entries: Option[list[EnvironmentEntry]]) -> None:
+        """Replace the transient environment at the request boundary."""
+        self.entries = entries
+
+    pub def apply(self, mut command: BorrowedMut[Command]) -> None:
+        """Start rustc with this invocation's environment, including values removed since settlement started."""
+        let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
+        if let Some(entries) = context:
+            command.env_clear()
+            for entry in entries:
+                command.env(OsString.from_vec(entry.name), OsString.from_vec(entry.value))
+
+    pub def value(self, name: str) -> Result[Option[str], str]:
+        """Read one name from this invocation, distinguishing unset, empty and invalid Unicode."""
+        let context: Borrowed[Option[list[EnvironmentEntry]]] = self.entries
+        if let Some(entries) = context:
+            key = name.encode("utf-8")
+            for entry in entries:
+                if entry.name == key:
+                    return entry.value.decode("utf-8", "strict").map((value) => Some(value)).map_err(
+                        (_) => "Rust environment dependency is not Unicode",
+                    )
+            return Ok(None)
+        match env_var(name):
+            Ok(value) => return Ok(Some(str(value)))
+            Err(VarError.NotPresent) => return Ok(None)
+            Err(_) => return Err("Rust environment dependency is not Unicode")
+
+
+static REQUEST: RequestEnvironment = RequestEnvironment()
+
+
+pub def caller_environment() -> list[EnvironmentEntry]:
+    """Supply the invocation environment even when the next compiler discovers a new name."""
+    return [
+        EnvironmentEntry(name=name.as_os_str().as_bytes().to_vec(), value=value.as_os_str().as_bytes().to_vec())
+        for name, value in vars_os()
+    ]
+
+
+pub def begin_environment(entries: Option[list[EnvironmentEntry]]) -> None:
+    """Select the environment before capture and keep it through native preparation."""
+    REQUEST.select(entries)
+
+
+pub def end_environment() -> None:
+    """Release the caller's values before the settlement accepts another request."""
+    REQUEST.select(None)
+
+
+pub def rust_environment(mut command: BorrowedMut[Command]) -> None:
+    """Start rustc with the caller's environment, including removals since the settlement started."""
+    REQUEST.apply(command)
+
+
+pub def environment_value(name: str) -> Result[Option[str], str]:
+    """Read the caller's value, distinguishing unset, empty and invalid Unicode."""
+    return REQUEST.value(name)

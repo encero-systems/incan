@@ -29,6 +29,7 @@ from engine_messages import (
 )
 from engine_wire import Header, Refusal, RefusalKind, zero_id, decode_header, encode_header, joined, scalar
 from engine_settlement import Settlement
+from request_environment import EnvironmentEntry
 from engine_socket_fixtures import socket_directory
 from scratch import scratch_directory
 
@@ -150,6 +151,10 @@ def check_bodies() -> Result[None, str]:
                 requested_roots="descriptor",
                 options="descriptor",
                 observation_policy="descriptor",
+                environment=Some([
+                    EnvironmentEntry(name=b"EMPTY", value=b""),
+                    EnvironmentEntry(name=b"BYTES", value=b"\xff"),
+                ]),
             ),
         ),
         Message.Accepted(Accepted(capture_token="descriptor", interest_token="descriptor")),
@@ -193,6 +198,7 @@ def check_bodies() -> Result[None, str]:
         assert refused_body(Message.decode(worker_record_tag, scalar(1, 2)))
     assert refused_body(Message.decode(65535, scalar(1, 2)))
     assert refused_body(Message.decode(1, scalar(2, 2)))
+    assert refused_body(Message.decode(3, scalar(1, 2)))
     assert refused_body(Message.decode(1, joined([scalar(1, 2), scalar(4294967295, 4)])))
     return Ok(None)
 

@@ -2,7 +2,7 @@
 
 from rust::std::str import from_utf8
 from std.primitives.crumb.descriptions import Description
-from std.primitives.crumb.values import Value
+from std.primitives.crumb.values import Value, ValueField
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
 from pub::internal_models.graph_crumb_fields import (
     decode_graph_row,
@@ -39,9 +39,9 @@ from engine_capture import (
     Declarations,
     InputPath,
     InputSelection,
-    decoded_epoch,
     role_of,
 )
+from engine_legacy_epoch import decoded_epoch
 from observation import FileMetadata
 
 const EPOCH: bytes = b"bldepo\x00"
@@ -56,6 +56,7 @@ const EPOCH_INPUTS_FIELD: int = 3
 const EPOCH_LISTINGS_FIELD: int = 4
 const EPOCH_ROOTS_FIELD: int = 5
 const EPOCH_SELECTION_FIELD: int = 6
+const EPOCH_ENVIRONMENT_FIELD: int = 7
 # Where each part of what a manifest declares sits in its encoded tuple.
 const DECLARED_MANIFEST_PART: int = 0
 const DECLARED_FILES_PART: int = 1
@@ -65,30 +66,29 @@ const DECLARED_DEPENDENCIES_PART: int = 4
 const DECLARED_SCRIPTS_PART: int = 5
 
 
-def epoch_description(scripted: bool = false) -> Description:
-    """Select the capture format that retains declared script paths when a manifest can select a provider."""
+def epoch_description(version: int) -> Description:
+    """Describe each retained epoch format, including v5's compiler environment witnesses."""
     mut profile = "incan.engine.build-epoch/3"
     mut declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>>>"
-    if scripted:
-        profile = "incan.engine.build-epoch/4"
+    if version >= 4:
+        profile = f"incan.engine.build-epoch/{version}"
         declarations = "list<tuple<string,list<tuple<string,string>>,string,string,list<string>,list<string>>>"
-    return model_description(
-        EPOCH,
-        profile,
-        [
-            ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
-            ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
-            ModelField(identity=b"declar", name="declarations", storage=declarations),
-            ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META},string,boolean>>"),
-            ModelField(
-                identity=b"listin",
-                name="listings",
-                storage=f"list<tuple<string,{META},boolean,list<string>,list<string>>>",
-            ),
-            ModelField(identity=b"roots_", name="roots", storage="list<string>"),
-            ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
-        ],
-    )
+    mut fields = [
+        ModelField(identity=b"absent", name="absent", storage="list<tuple<string,string>>"),
+        ModelField(identity=b"admitt", name="admitted", storage="list<string>"),
+        ModelField(identity=b"declar", name="declarations", storage=declarations),
+        ModelField(identity=b"inputs", name="inputs", storage=f"list<tuple<string,string,{META},string,boolean>>"),
+        ModelField(
+            identity=b"listin",
+            name="listings",
+            storage=f"list<tuple<string,{META},boolean,list<string>,list<string>>>",
+        ),
+        ModelField(identity=b"roots_", name="roots", storage="list<string>"),
+        ModelField(identity=b"select", name="selection", storage="tuple<string,string,list<string>>"),
+    ]
+    if version == 5:
+        fields.append(ModelField(identity=b"witenv", name="compiler_environment", storage="list<tuple<string,string>>"))
+    return model_description(EPOCH, profile, fields)
 
 
 def head_description(key: bytes = HEAD, profile: str = "incan.engine.capture-head/3") -> Description:
@@ -201,7 +201,12 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
                 ],
             ),
         )
-    scripted = len([true for decl in epoch.declarations if len(decl.scripts) > 0]) > 0
+    mut version = 3
+    for decl in epoch.declarations:
+        if len(decl.scripts) > 0:
+            version = 4
+    if epoch.compiler_environment is not None:
+        version = 5
     mut declarations: list[Value] = []
     for decl in epoch.declarations:
         mut fields = [
@@ -211,31 +216,29 @@ pub def encode_epoch(epoch: BuildEpoch) -> Result[bytes, str]:
             Value.Text(decl.rust_source_root),
             texts(decl.dependencies),
         ]
-        if scripted:
+        if version >= 4:
             fields.append(texts(decl.scripts))
         declarations.append(Value.Tuple(fields))
-    return encode_graph_row(
-        EPOCH,
-        epoch_description(scripted),
-        [
-            required_value(b"absent", paths(epoch.absent)),
-            required_value(b"admitt", texts(epoch.admitted)),
-            required_value(b"declar", Value.List(declarations)),
-            required_value(b"inputs", Value.List(inputs)),
-            required_value(b"listin", Value.List(listings)),
-            required_value(b"roots_", texts(epoch.roots)),
-            required_value(b"select", selection),
-        ],
-    )
+    mut fields = [
+        required_value(b"absent", paths(epoch.absent)),
+        required_value(b"admitt", texts(epoch.admitted)),
+        required_value(b"declar", Value.List(declarations)),
+        required_value(b"inputs", Value.List(inputs)),
+        required_value(b"listin", Value.List(listings)),
+        required_value(b"roots_", texts(epoch.roots)),
+        required_value(b"select", selection),
+    ]
+    if let Some(environment) = epoch.compiler_environment:
+        witnesses = [Value.Tuple([Value.Text(name), Value.Text(digest)]) for name, digest in environment]
+        fields.append(required_value(b"witenv", Value.List(witnesses)))
+    return encode_graph_row(EPOCH, epoch_description(version), fields)
 
 
 pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
     """Reopen the exact captured revision through its versioned record encoding."""
     if data[:4] != b"CRMB":
         return decoded_epoch(str(from_utf8(data).map_err((error) => str(error))?))
-    f, declaration_fields = match decode_graph_row(data, EPOCH, epoch_description(), 7):
-        Ok(previous) => (previous, 5)
-        Err(_) => (decode_graph_row(data, EPOCH, epoch_description(true), 7)?, 6)
+    f, declaration_fields = epoch_fields(data)?
     mut declarations: list[Declarations] = []
     for item in items(f[EPOCH_DECLARATIONS_FIELD].value)?:
         p = tuple_items(item, declaration_fields)?
@@ -282,6 +285,9 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
         profile=text(selected[SELECTION_PROFILE_PART])?,
         features=read_texts(selected[SELECTION_FEATURES_PART])?,
     )
+    mut environment: Option[list[tuple[str, str]]] = None
+    if len(f) > EPOCH_ENVIRONMENT_FIELD:
+        environment = Some(read_environment(f[EPOCH_ENVIRONMENT_FIELD].value)?)
     return Ok(
         BuildEpoch(
             roots=read_texts(f[EPOCH_ROOTS_FIELD].value)?,
@@ -291,8 +297,27 @@ pub def read_epoch(data: bytes) -> Result[BuildEpoch, str]:
             listings=listings,
             declarations=declarations,
             admitted=read_texts(f[EPOCH_ADMITTED_FIELD].value)?,
+            compiler_environment=environment,
         ),
     )
+
+
+def epoch_fields(data: bytes) -> Result[tuple[list[ValueField], int], str]:
+    """Admit an exact epoch schema and return the width of its declaration tuples."""
+    if let Ok(plain) = decode_graph_row(data, EPOCH, epoch_description(3), 7):
+        return Ok((plain, 5))
+    if let Ok(scripted) = decode_graph_row(data, EPOCH, epoch_description(4), 7):
+        return Ok((scripted, 6))
+    return Ok((decode_graph_row(data, EPOCH, epoch_description(5), 8)?, 6))
+
+
+def read_environment(value: Value) -> Result[list[tuple[str, str]], str]:
+    """Read the compiler-observed environment names and value digests in capture order."""
+    mut found: list[tuple[str, str]] = []
+    for item in items(value)?:
+        pair = tuple_items(item, 2)?
+        found.append((text(pair[0])?, text(pair[1])?))
+    return Ok(found)
 
 
 pub def encode_head(revision: str, identity: str) -> Result[bytes, str]:

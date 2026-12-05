@@ -38,6 +38,7 @@ from source_identity import absent_inputs, entry_scope, source_inputs
 from standard_producers import stale_standard_refusal
 from unit_sources import SourceGraph, recorded_imports, source_graph
 from compiler_facts import admit_fact, fact_identity
+from compiler_observations import CompilerObservations
 from rust_target import compiler_version, deployment_target, inherited_deployment_selection
 from apple_sdk import selected_sdk
 from std.environ import get_or
@@ -159,6 +160,8 @@ pub model Key:
     pub replay: str = ""
     # Project-relative modules of an exact source-only program graph. This is request evidence outside its identity.
     pub source_modules: Option[list[str]] = None
+    # In a capture-producing activation, the Rust key can attest the actual inputs used for this result.
+    pub compiler_observations: Option[CompilerObservations] = None
 
     pub def replayed(self) -> str:
         """The identity of an outcome that renders source: the raw identity, or `digest` when they agree."""

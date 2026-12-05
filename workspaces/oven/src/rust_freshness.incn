@@ -1,6 +1,6 @@
 """Validate Rust library reuse against rustc's recorded file and environment dependencies."""
 
-from rust::std::env import VarError, var as env_var
+from rust::std::mem import take
 from std.fs import Path
 from files import read, write
 from observation import Ledger, file_metadata, load_ledger, note_variable, observe, skipped_directory, SETTLE_SECONDS
@@ -10,6 +10,8 @@ from unit_publication import published_identity, source_origins
 from invocation_identity import invocation_facts
 from lock_format import LOCK_NAME
 from source_identity import source_inputs
+from compiler_observations import CompilerObservations, captured_compiler_inputs, collecting_compiler_observations
+from request_environment import environment_value
 
 # A unit whose dependency scan is absent, or lists a file that no longer exists, as after a module is removed, has no
 # current scan. That is not an error: the scan names no identity, and the unit is scanned again before anything is
@@ -140,6 +142,9 @@ pub def reconciled_rust_key(
     3. Keep the input dimensions and publication provenance beside the completed identity.
     """
     # 1. Naming a linked artifact never hashes its bytes.
+    collecting = collecting_compiler_observations()
+    ledger.retain_file_digests = collecting
+    ledger.captured_file_digests = captured_compiler_inputs()
     sources = recorded_sources(paths, project, ledger)?
     mut artifacts: list[str] = []
     for path in sorted(linked + extern_paths(arguments)):
@@ -149,7 +154,19 @@ pub def reconciled_rust_key(
     command = fingerprint(invocation_facts(arguments, project, directory))?
     authored = fingerprint(sorted(sources))?
     native = fingerprint(sorted(artifacts))?
-    ambient = fingerprint(environment_inputs(variables, environment, project)?)?
+    mut reported: Dict[str, str] = {}
+    settings = environment_inputs(variables, environment, project, collecting, reported)
+    mut observed: Option[CompilerObservations] = None
+    if collecting:
+        observed = Some(CompilerObservations(files=take(ledger.file_digests), environment=reported))
+    ambient = match settings:
+        Ok(values) => fingerprint(values)?
+        Err(reason) =>
+            if "unit identity refused:" in reason:
+                return Ok(Key(
+                    digest="", parts=[], provenance=[project.0], refusal=reason, compiler_observations=observed,
+                ))
+            return Err(reason)
     digest = "sha256:" + fingerprint(["incan.oven.rust-unit/2", compiler, command, authored, native, ambient])?
     codegen = "sha256:" + fingerprint([CODEGEN_DOMAIN, command, authored, ambient])?
     # 3. Provenance is recorded but deliberately absent from the digest above.
@@ -165,6 +182,7 @@ pub def reconciled_rust_key(
                 f"environment {ambient}",
             ],
             provenance=[project.0],
+            compiler_observations=observed,
         ),
     )
 
@@ -393,7 +411,9 @@ pub def extern_paths(arguments: list[str]) -> list[str]:
     return paths
 
 
-def environment_inputs(names: list[str], environment: Dict[str, str], project: Path) -> Result[list[str], str]:
+def environment_inputs(
+    names: list[str], environment: Dict[str, str], project: Path, collecting: bool, mut reported: Dict[str, str],
+) -> Result[list[str], str]:
     """
     Observe tracked variables with package overrides, distinguishing unset from empty Unicode values. A watching request
     also records each variable it read from the process environment, by `environment_observation`. A value naming a
@@ -401,29 +421,39 @@ def environment_inputs(names: list[str], environment: Dict[str, str], project: P
     observed relative to that root, like the unit's sources.
     """
     mut inputs: list[str] = []
+    mut refused = ""
     for name in sorted(names):
         inputs.append(name)
+        mut value: Option[str] = None
         if name in environment:
-            inputs.extend(observed_environment_value(name, environment[name], project)?)
-            continue
-        note_variable(name, environment_observation(name)?)
-        match env_var(name):
-            Ok(value) => inputs.extend(observed_environment_value(name, str(value), project)?)
-            Err(error) =>
-                match error:
-                    VarError.NotPresent => inputs.append("unset")
-                    _ => return Err("Rust environment dependency is not Unicode")
+            value = Some(environment[name])
+        else:
+            value = environment_value(name)?
+            digest = environment_digest(value)?
+            note_variable(name, digest)
+            if collecting:
+                reported[name] = digest
+        match value:
+            None => inputs.append("unset")
+            Some(found) =>
+                match observed_environment_value(name, found, project):
+                    Ok(fields) => inputs.extend(fields)
+                    Err(reason) => refused = reason
+    if refused != "":
+        return Err(refused)
     return Ok(inputs)
 
 
 pub def environment_observation(name: str) -> Result[str, str]:
-    """A process environment variable as a check compares it: unset, or a digest of its value, which it never names."""
-    match env_var(name):
-        Ok(value) => return fingerprint(["incan.environment-observation/1", str(value)])
-        Err(error) =>
-            match error:
-                VarError.NotPresent => return Ok("unset")
-                _ => return Err("Rust environment dependency is not Unicode")
+    """Reconcile a reported environment name for either request replay or diagnostic input validation."""
+    return environment_digest(environment_value(name)?)
+
+
+def environment_digest(value: Option[str]) -> Result[str, str]:
+    """Keep the original diagnostic-witness format and distinguish absence from an empty value."""
+    match value:
+        Some(text) => return fingerprint(["incan.environment-observation/1", text])
+        None => return Ok("unset")
 
 
 pub def relocate_dependencies(dependencies: Path, project: Path) -> Result[None, str]:
