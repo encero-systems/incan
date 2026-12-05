@@ -1,6 +1,9 @@
 """A home installed from a pack keys each unit as the home it was packed from, so it reuses what that home compiled."""
 
 from rust::std::fs import rename
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
 from std.fs import Path
 from std.json import JsonValue
 from compiler_record_admission import CompilerRecordPin
@@ -11,6 +14,7 @@ from files import json_text, read_bytes, read_json
 from freshness_fixtures import compiler_fingerprint, fixture, unit_key, write
 from observation import file_digest, observe
 from frozen_inputs import Document, admit_observations, clear, select
+from lowering_record_fixtures import stop_example_engine
 from scratch import scratch_directory
 from unit_freshness import artifact_identity, fingerprint
 from unit_publication import (
@@ -197,3 +201,30 @@ def write_portable_producer(path: Path, identity: str, digest: str) -> Result[No
         "observation": JsonValue.string(""),
     })
     return write(record_path(path), json_text(record)?)
+
+
+pub def test_a_home_whose_toolchains_directory_is_a_link_runs_a_program() -> Result[None, str]:
+    """
+    A home whose `toolchains` directory is a link to an installed home's reads the installation under one spelling,
+    the directory the link leads to, and runs a program as the installed home does.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    installed = Path(get_or("INCAN_HOME", ""))
+    binary = get_or("OVEN_ENGINE_BINARY", installed.joinpath("bin/incan").0)
+    home = root.joinpath("home")
+    io_result(home.joinpath("owners").mkdir(true, true))?
+    io_result(home.joinpath("toolchains").symlink_to(installed.joinpath("toolchains")))?
+    store = root.joinpath("bakery")
+    source = root.joinpath("main.incn")
+    io_result(source.write_text("def main() -> None:\n    println(\"linked\")\n", "utf-8", "strict", None))?
+    mut command = Command.new(binary)
+    command.arg("run").arg(source.0).env("INCAN_HOME", home.0).env("INCAN_BAKERY", store.0)
+    command.env_remove("INCAN_ENGINE_TRACE")
+    outcome = command.output().map_err((error) => str(error))?
+    refusal = str(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    assert outcome.status.success(), f"a run through a linked toolchains directory failed: {refusal}"
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    assert printed == "linked\n", f"the run through a linked toolchains directory printed {printed}"
+    stop_example_engine(binary, store)?
+    return Ok(None)
