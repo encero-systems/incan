@@ -102,9 +102,19 @@ pub fn property_called_as_method(property: &str, span: Span) -> CompileError {
 
 /// Report a method call on a receiver type that has no method of that name.
 pub fn missing_method(type_name: &str, method: &str, span: Span) -> CompileError {
-    CompileError::type_error(format!("Type '{}' has no method '{}(...)'", type_name, method), span)
+    missing_method_diagnostic(type_name, method, span)
         .with_hint("Check the method name spelling and receiver type")
         .with_hint("If this is your type, implement the method on the class/model/newtype")
+}
+
+/// Report a slice of a value whose type cannot declare a slicing hook.
+pub fn unsliceable_type(type_name: &str, method: &str, span: Span) -> CompileError {
+    missing_method_diagnostic(type_name, method, span).with_hint("Slice a value whose type supports slicing")
+}
+
+/// Keep missing method wording consistent for explicit calls and syntax that selects a hook.
+fn missing_method_diagnostic(type_name: &str, method: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("Type '{type_name}' has no method '{method}(...)'"), span)
 }
 
 /// The imported Rust item shape is known but currently unsupported in this language surface.

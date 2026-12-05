@@ -4,9 +4,11 @@ use std::collections::BTreeMap;
 
 use super::{
     BuiltinTypeName, CallableParam, CanonicalSymbolId, CollectionTypeId, Hash, NumericTypeId, ParamKind, StringLikeId,
-    SurfaceTypeId, TraitId, UNION_TYPE_NAME, builtin_type_name, collections, conventions, numerics,
+    SurfaceTypeId, TraitId, UNION_TYPE_NAME, builtin_type_name, collections, constructors, conventions, numerics,
     split_module_qualified_nominal_name, stringlike, surface_types, traits,
 };
+use crate::typechecker::split_canonical_public_library_type_name;
+use incan_lang::lang::standard_packages::standard_package_namespace_policy;
 use incan_lang::lang::types::ownership::OwnershipMode;
 use incan_semantics_core::write_rust_type_with_nominal_names;
 
@@ -39,12 +41,21 @@ pub(super) fn write_type_name(
     }
 }
 
-/// Spell a checked carrier by its declaration's name. Other names keep their existing spelling.
+/// Spell a checked carrier by its declaration's name. Standard packages also encode their export name in provider
+/// keys. The standard-package registry identifies those keys even when there is no local declaration entry.
 pub(crate) fn diagnostic_nominal_name<'a>(
     name: &'a str,
     identities: &'a BTreeMap<String, CanonicalSymbolId>,
 ) -> &'a str {
-    identities.get(name).map_or(name, |identity| &identity.declaration_name)
+    identities
+        .get(name)
+        .map(|identity| identity.declaration_name.as_str())
+        .or_else(|| {
+            let (provider, export) = split_canonical_public_library_type_name(name)?;
+            standard_package_namespace_policy(provider)?;
+            export.rsplit("::").next()
+        })
+        .unwrap_or(name)
 }
 
 /// How a diagnostic names a nominal type: a provider-owned spelling for one private Loaf type key, when the caller
@@ -486,6 +497,17 @@ impl std::fmt::Display for DisplayType<'_> {
             ResolvedType::Unit => write!(f, "Unit"),
             ResolvedType::Named(name) => write_type_name(f, name, self.style),
             ResolvedType::Trait(identity) => write_type_name(f, &identity.declaration_name, self.style),
+            // A bare None has no selected Option payload. Diagnostic text can name that value without exposing
+            // the inference hole; descriptor and source serialization retain their original representation.
+            ResolvedType::Generic(name, args)
+                if matches!(
+                    self.style,
+                    TypeNameStyle::Diagnostic(_) | TypeNameStyle::SourceDiagnostic(_)
+                ) && collections::from_str(name) == Some(CollectionTypeId::Option)
+                    && matches!(args.as_slice(), [ResolvedType::Unknown]) =>
+            {
+                f.write_str(constructors::as_str(constructors::ConstructorId::None))
+            }
             ResolvedType::Generic(name, args) => {
                 write_type_name(f, name, self.style)?;
                 write!(f, "[")?;
