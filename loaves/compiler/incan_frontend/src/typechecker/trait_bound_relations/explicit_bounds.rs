@@ -7,6 +7,7 @@ use super::{
     is_rust_callable_capability_bound, is_rust_capability_bound, is_rust_future_capability_bound, resolve_type, stdlib,
     substitute_resolved_type,
 };
+use crate::typechecker::hash_key_inference::inferred_operator;
 use crate::{numeric_adapters::numeric_op_from_ast, typechecker::numeric_type_id_for_compat};
 
 impl TypeChecker {
@@ -115,6 +116,10 @@ impl TypeChecker {
         if let Some(satisfies) = self.ownership_view_satisfies_explicit_bound_info(ty, bound, bindings) {
             return satisfies;
         }
+        if let Some(operator) = inferred_operator(bound) {
+            // The body signature forwards the symbolic operation. Conformance depends on the eventual carrier.
+            return self.active_type_param_name(ty).is_some() || self.supports_inferred_operator(ty, operator);
+        }
         if let Some(placeholder_name) = self.active_type_param_name(ty)
             && bound.inferred
         {
@@ -220,9 +225,7 @@ impl TypeChecker {
         else {
             return false;
         };
-        Self::typed_numeric_arithmetic_result(ty, op, rhs, None)
-            .and_then(|result| numeric_type_id_for_compat(&result))
-            .is_some_and(|result| numeric_type_id_for_compat(output) == Some(result))
+        Self::numeric_operator_returns(ty, op, rhs, output)
     }
 
     /// Return whether an open `Self` inside a trait default satisfies that trait with the same type arguments.

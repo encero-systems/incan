@@ -6,6 +6,7 @@ use incan_lang::lang::surface::clone_methods;
 use incan_lang::lang::traits::{self, TraitId};
 use incan_semantics_core::CanonicalSymbolId;
 
+use super::operators::{inferred_operator, operator_requirement_bound, scanned_operator};
 use super::{HashKeyCallable, ScanTarget, TypeChecker, collection_type_id};
 use crate::ast::{CallArg, Expr, FStringFormat, FStringPart, ImportPath, ParamKind, Spanned, Type};
 use crate::symbols::{FunctionInfo, ResolvedType, SymbolKind, TypeBoundInfo, resolve_type};
@@ -21,6 +22,7 @@ enum Capability {
     Eq,
     Hash,
     Arithmetic(usize),
+    SameTypeOperator(&'static str),
 }
 
 impl Capability {
@@ -46,6 +48,7 @@ impl Capability {
             Self::PartialOrd => TraitId::PartialOrd,
             Self::Eq => TraitId::Eq,
             Self::Hash => TraitId::Hash,
+            Self::SameTypeOperator(name) => return operator_requirement_bound(name),
             Self::Arithmetic(index) => {
                 let mut bound = arithmetic[index].clone();
                 bound.type_args = vec![
@@ -128,6 +131,9 @@ impl BodyBounds {
         bound: &TypeBoundInfo,
     ) -> Option<Capability> {
         if bound.type_args.is_empty() {
+            if let Some(operator) = inferred_operator(bound) {
+                return Some(Self::operator_capability(operator));
+            }
             return checker
                 .callable_body_bound_trait(bound)
                 .and_then(Capability::from_builtin);
@@ -152,6 +158,11 @@ impl BodyBounds {
         declaration.module_path.clone_from(&bound.module_path);
         self.arithmetic.push(declaration);
         Some(Capability::Arithmetic(index))
+    }
+
+    /// Keep a deterministic graph key using the same registry spelling as the checked signature.
+    fn operator_capability(operator: incan_lang::lang::operators::OperatorId) -> Capability {
+        Capability::SameTypeOperator(incan_lang::lang::operators::info_for(operator).spellings[0])
     }
 
     /// Bind one scan to the callable whose body the influence walker is visiting.
@@ -223,6 +234,7 @@ impl BodyScan<'_, '_> {
     /// Observe operations and calls whose receiver and argument types are available to the influence walk.
     pub(super) fn observe(&mut self, expr: &Expr, env: &HashMap<String, ResolvedType>, owner: Option<&str>) {
         match expr {
+            Expr::Binary(left, op, right) => self.observe_operator(left, *op, right, env),
             Expr::Call(callee, explicit, args) => {
                 let head = match callee.bracket_callee() {
                     Some(_) if explicit.is_empty() => return,
@@ -270,8 +282,35 @@ impl BodyScan<'_, '_> {
         }
     }
 
-    /// Forward only through a project declaration visible at the named head. A value in the local environment
-    /// shadows that declaration and keeps call brackets on the value path.
+    /// Record one implicit operation when both operands are supplied by the same binder.
+    fn observe_operator(
+        &mut self,
+        left: &Spanned<Expr>,
+        op: crate::ast::BinaryOp,
+        right: &Spanned<Expr>,
+        env: &HashMap<String, ResolvedType>,
+    ) {
+        let Some(operator) = scanned_operator(op) else {
+            return;
+        };
+        let operand_binder = |expr| {
+            let ty = TypeChecker::scan_type(expr, env)?;
+            let ty = crate::typechecker::helpers::borrowed_value_type(ty);
+            self.binder(&ty)
+        };
+        if let Some(binder) = operand_binder(left)
+            && Some(binder) == operand_binder(right)
+        {
+            let parameter = &self.targets[self.index].generic_params[binder.1];
+            if !self.checker.operator_has_declared_bound(parameter, op, operator) {
+                self.bounds
+                    .direct
+                    .insert((binder, BodyBounds::operator_capability(operator)));
+            }
+        }
+    }
+
+    /// Resolve the declaration behind a named head. A local value keeps call brackets on the value path.
     fn observe_named_call(
         &mut self,
         name: &str,
@@ -285,15 +324,11 @@ impl BodyScan<'_, '_> {
             return;
         }
         if let Some(id) = self.checker.symbols.lookup(name)
-            && self
-                .checker
-                .symbols
-                .identity_of(id)
-                .is_some_and(|identity| self.checker.callable_source_is_in_current_project(identity))
+            && let Some(identity) = self.checker.symbols.identity_of(id)
             && let Some(symbol) = self.checker.symbols.get(id)
             && let SymbolKind::Function(info) = &symbol.kind
         {
-            self.forward_import(info, explicit, args, env);
+            self.forward_import(identity, info, explicit, args, env);
         }
     }
 
@@ -330,15 +365,10 @@ impl BodyScan<'_, '_> {
             && let Some(path) = self.checker.module_path_for_imported_name(module)
         {
             let path = ImportPath::simple(path);
-            if self.checker.resolved_source_module_path(&path).is_some()
-                && self
-                    .checker
-                    .dependency_member_identity(&path, method)
-                    .as_ref()
-                    .is_some_and(|identity| self.checker.callable_source_is_in_current_project(identity))
+            if let Some(identity) = self.checker.dependency_member_identity(&path, method)
                 && let Some(SymbolKind::Function(info)) = self.checker.dependency_member_symbol_for_path(&path, method)
             {
-                self.forward_import(&info, explicit, args, env);
+                self.forward_import(&identity, &info, explicit, args, env);
             }
         }
     }
@@ -390,14 +420,17 @@ impl BodyScan<'_, '_> {
         true
     }
 
-    /// A source module has already settled its requirements. A compiled package is excluded before this step.
+    /// Forward source obligations within this project. Compiled signatures also retain implicit operator
+    /// requirements, which describe the concrete operation of the forwarded type argument.
     fn forward_import(
         &mut self,
+        identity: &CanonicalSymbolId,
         info: &FunctionInfo,
         explicit: &[Spanned<Type>],
         args: &[CallArg],
         env: &HashMap<String, ResolvedType>,
     ) {
+        let project_source = self.checker.callable_source_is_in_current_project(identity);
         let params = || {
             info.params
                 .iter()
@@ -411,7 +444,9 @@ impl BodyScan<'_, '_> {
                 continue;
             };
             for bound in bounds {
-                if let Some(capability) = self.bounds.capability_for_bound(self.checker, parameter, bound) {
+                if (project_source || inferred_operator(bound).is_some())
+                    && let Some(capability) = self.bounds.capability_for_bound(self.checker, parameter, bound)
+                {
                     self.bounds.direct.insert((reader, capability));
                 }
             }

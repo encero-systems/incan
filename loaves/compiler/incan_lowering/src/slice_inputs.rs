@@ -11,10 +11,10 @@
 use incan_lang::lang::surface::list_methods::ListMethodId;
 use incan_mir_plan_native::{
     Callee, CalleeKind, ExternalFunction, Function, ListLeaf, Local, Operand, Parameter, Place, PlanType, Projection,
-    RvalueKind, SourceSpan, TerminatorKind, UnaryOp, Unwind, assign, block, place,
+    RvalueKind, SourceSpan, TerminatorKind, Unwind, assign, block, place,
 };
 use incan_semantics_core::IncanInputAccess;
-use incan_semantics_core::body_ir::{ArgumentElement, Operand as SourceOperand, Place as SourcePlace};
+use incan_semantics_core::body_ir::{ArgumentElement, BinOp, Operand as SourceOperand, Place as SourcePlace};
 
 use crate::call_arguments::call_argument_operand;
 use crate::calls::instantiated_external_call;
@@ -26,6 +26,7 @@ use crate::list_methods::call_destination;
 use crate::list_values::list_borrow;
 use crate::lists::{list_element, list_shape, require_list_shape};
 use crate::operand_borrows::list_slice_view;
+use crate::operators::comparison_trait_path;
 use crate::plan_indices::plan_index;
 
 /// The element carrier of a shared native slice view, when `ty` is one.
@@ -99,13 +100,12 @@ pub fn shared_list_view(builder: &mut Builder, place: Place, span: &SourceSpan) 
     Ok((view, element))
 }
 
-/// Compare two list or slice views element by element through the slice's own equality, the comparison a vector's
-/// equality makes.
-pub fn slice_equality(
+/// Compare two list or slice views lexicographically through the slice's comparison trait, as vectors do.
+pub fn slice_comparison(
     builder: &mut Builder,
     left: Place,
     right: Place,
-    unequal: bool,
+    operator: BinOp,
     span: &SourceSpan,
 ) -> Result<Operand, String> {
     let (left_view, element) = shared_list_view(builder, left, span)?;
@@ -118,7 +118,7 @@ pub fn slice_equality(
     let output = temporary(builder, PlanType::Bool, span);
     instantiated_external_call(
         builder,
-        "core::cmp::PartialEq::eq",
+        comparison_trait_path(operator),
         vec![slice.clone(), slice],
         vec![view.clone(), view],
         PlanType::Bool,
@@ -126,16 +126,7 @@ pub fn slice_equality(
         output.clone(),
         span,
     )?;
-    if !unequal {
-        return Ok(read_place(output, false, span));
-    }
-    let negated = temporary(builder, PlanType::Bool, span);
-    builder.emit(assign(
-        negated.clone(),
-        RvalueKind::Unary(UnaryOp::Not, read_place(output, false, span)),
-        span,
-    ));
-    Ok(read_place(negated, false, span))
+    Ok(read_place(output, false, span))
 }
 
 /// The frame place argument `index` reads when it reads a whole lent slice, found before any other route evaluates
