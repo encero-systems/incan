@@ -798,7 +798,7 @@ impl TypeChecker {
             }
         }
         self.errors.push(errors::missing_method(
-            &self.diagnostic_method_receiver_type(base_ty),
+            &self.diagnostic_type(base_ty),
             call.method,
             call.span,
         ));
