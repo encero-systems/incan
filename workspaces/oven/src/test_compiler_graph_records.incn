@@ -74,7 +74,7 @@ from compiler_graph_records import (
 from compiler_prepared_records import PreparedBodyRecordSource
 from compiler_ranked_build import RankedBuildInputs, contextual_ranked_pages
 from compiler_body_keys import body_key, namespace_header_key, namespace_key
-from compiler_plan_values import LOWERING_PROFILE, encode_plan_selection, plan_selection_key, select_plan_modules
+from compiler_plan_values import LOWERING_PROFILE, select_plan_modules, stage_plan_selection
 from compiler_plan_modules import plan_module_key
 from pub::incan_mir_plan import PlanModuleFunction, PlanModuleValue, decode_plan_module_selection, encode_plan_module
 from compiler_owner_records import encode_body_frame, read_body_frame
@@ -379,9 +379,9 @@ pub def test_a_plan_module_selection_reads_again_only_the_slots_that_changed() -
     assert len(first.pages) == 2 and len(first.records) == 2 and first.authority is None
     capable = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged, compact_authority=true)?
     assert capable.authority is not None, "the capable selector produced 0 authority pages, expected 1"
-    graph = store_result(
-        commit(put(begin(graph), plan_selection_key(origin), encode_plan_selection(origin, first.kept)?)),
-    )?
+    mut recording = begin(graph)
+    stage_plan_selection(recording, origin, first.kept)?
+    graph = store_result(commit(recording))?
     measure_frame_reads(true)
     kept = select_plan_modules(graph, origin, [], [], nothing, nothing, unchanged)
     mut reads = finish_frame_reads()
