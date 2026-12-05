@@ -30,7 +30,7 @@ from engine_lowering_evidence import BodyRootAuthority, LoweredFunction, Lowerin
 from engine_messages import Submit
 from engine_programs import ProgramOutcome
 from engine_proofs import retain as retain_report, report as read_report
-from engine_proof_pages import PAGE_ROWS
+from record_pages import PAGE_ROWS
 from observation import observe
 from trace_adapter import count_frozen_work, finish_frozen_counting
 from unit_sources import SourceGraph

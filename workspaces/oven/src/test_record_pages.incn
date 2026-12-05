@@ -1,0 +1,122 @@
+"""A record whose content grows with the program is written in pages and read back whole, whatever its size."""
+
+from std.primitives.crumb.descriptions import Description
+from std.primitives.crumb.values import Value
+from pub::incan_platform.store import begin, commit, snapshot as store_snapshot
+from pub::incan_platform.store.memory import root as memory_root
+from pub::incan_platform.error_text import store_result
+from pub::internal_models.crumb_rows import ModelField, model_description
+from pub::internal_models.graph_crumb_fields import decode_graph_row, items, number, text
+from compiler_plan_values import SelectedPlanFunction, SelectedPlanModule, recorded_plan_selection, stage_plan_selection
+from record_pages import PAGE_ROWS, PageLane, encode_pages
+
+const ROWS: bytes = b"tstpg1\x00"
+const MEBIBYTE: int = 1048576
+
+
+def row_description() -> Description:
+    """A page of text rows and its ordinal."""
+    return model_description(ROWS, "incan.test.record-pages/1", [
+        ModelField(identity=b"lines_", name="lines", storage="list<string>"),
+        ModelField(identity=b"number", name="ordinal", storage="i64"),
+    ])
+
+
+def filler(size: int) -> str:
+    """Text of at least `size` bytes, doubled from one character."""
+    mut filled = "x"
+    while len(filled) < size:
+        filled = filled + filled
+    return filled
+
+
+def read_back(pages: list[bytes]) -> Result[list[str], str]:
+    """Every page's rows in order, checking each page's ordinal."""
+    mut rows: list[str] = []
+    for ordinal in range(len(pages)):
+        fields = decode_graph_row(pages[ordinal], ROWS, row_description(), 2)?
+        assert number(fields[1].value)? == ordinal, f"page {ordinal} names another ordinal"
+        for row in items(fields[0].value)?:
+            rows.append(text(row)?)
+    return Ok(rows)
+
+
+pub def test_rows_beyond_one_page_are_encoded_in_order_and_read_back_whole() -> Result[None, str]:
+    """More rows than a page holds take several pages, and their rows read back are the rows written."""
+    written = [f"row {index}" for index in range(PAGE_ROWS * 2 + 5)]
+    pages = encode_pages("the test rows", ROWS, row_description(), [
+        PageLane(identity=b"lines_", rows=[Value.Text(line) for line in written]),
+    ])?
+    assert len(pages) == 3, f"{len(written)} rows took {len(pages)} pages, expected 3"
+    assert read_back(pages)? == written
+    return Ok(None)
+
+
+pub def test_a_page_larger_than_the_record_limit_is_split_and_read_back_whole() -> Result[None, str]:
+    """Rows whose page would pass the record's byte limit are written in smaller pages, and all read back."""
+    line = filler(MEBIBYTE)
+    written = [f"{index}:{line}" for index in range(100)]
+    pages = encode_pages("the test rows", ROWS, row_description(), [
+        PageLane(identity=b"lines_", rows=[Value.Text(row) for row in written]),
+    ])?
+    assert len(pages) > 1, "100 MiB of rows were encoded in one page"
+    assert read_back(pages)? == written
+    return Ok(None)
+
+
+pub def test_a_row_alone_over_the_record_limit_is_refused_with_its_request() -> Result[None, str]:
+    """Only a row that alone passes the record's limit is refused, and the refusal names the request and the row."""
+    written = ["small", filler(80 * MEBIBYTE)]
+    match encode_pages("the test rows", ROWS, row_description(), [
+        PageLane(identity=b"lines_", rows=[Value.Text(row) for row in written]),
+    ]):
+        Ok(_) => return Err("a row of 80 MiB was encoded")
+        Err(reason) =>
+            assert reason.startswith("the test rows: row 1 of 2 alone exceeds the record limit"), reason
+    return Ok(None)
+
+
+def kept_module(index: int) -> SelectedPlanModule:
+    """One kept slot with a few functions, its text unique to its index."""
+    return SelectedPlanModule(
+        indexed=f"indexed-{index}", slot=f"slot-{index}", output=f"output-{index}", evaluation=f"evaluation-{index}",
+        module=f"module_{index}", value_digest=f"digest-{index}", namespace=index, certificate=f"certificate-{index}",
+        bound=index % 2 == 0,
+        functions=[
+            SelectedPlanFunction(
+                identity=f"function:{index}:{item}", symbol=f"symbol_{index}_{item}",
+                function=f"f{item}", key=f"key-{item}",
+            )
+            for item in range(3)
+        ],
+        witnessed=[f"witness-{index}"],
+        proofs={f"output-{index}": f"proof-{index}"},
+    )
+
+
+pub def test_a_plan_selection_larger_than_one_page_is_recorded_and_read_back_whole() -> Result[None, str]:
+    """A plan-module selection of more slots than a page holds reads back every slot as it was kept."""
+    origin = "origin:large"
+    kept = [kept_module(index) for index in range(PAGE_ROWS * 3 + 7)]
+    mut recording = begin(store_result(store_snapshot(memory_root()))?)
+    stage_plan_selection(recording, origin, kept)?
+    selected = store_result(commit(recording))?
+    recorded = recorded_plan_selection(selected, origin)?
+    assert len(recorded) == len(kept), f"{len(recorded)} of {len(kept)} kept slots read back"
+    for entry in kept:
+        assert entry.indexed in recorded, f"{entry.indexed} was not read back"
+        back = recorded[entry.indexed]
+        assert back.output == entry.output and back.namespace == entry.namespace and back.bound == entry.bound
+        assert [item.symbol for item in back.functions] == [item.symbol for item in entry.functions]
+        assert back.witnessed == entry.witnessed and back.proofs == entry.proofs
+
+    # A smaller selection after it reads back only its own slots, though the larger one's later pages remain.
+    mut shrinking = begin(selected)
+    stage_plan_selection(shrinking, origin, kept[:2])?
+    smaller = recorded_plan_selection(store_result(commit(shrinking))?, origin)?
+    assert sorted([key for key in smaller.keys()]) == ["indexed-0", "indexed-1"]
+    empty: list[SelectedPlanModule] = []
+    mut clearing = begin(selected)
+    stage_plan_selection(clearing, origin, empty)?
+    assert len(recorded_plan_selection(store_result(commit(clearing))?, origin)?) == 0
+    return Ok(None)
