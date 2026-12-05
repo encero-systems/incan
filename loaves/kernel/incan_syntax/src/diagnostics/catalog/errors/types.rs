@@ -41,6 +41,7 @@ pub use display_and_capabilities::{
     tuple_unpack_expects_tuple_value, tuple_unpack_rust_shape_unverified, type_param_not_determined,
     type_parameter_method_not_declared, value_has_no_debug_form, value_has_no_printed_form,
 };
+pub use fields_and_aliases::unsliceable_type;
 pub use fields_and_aliases::{
     NativeCalleeGap, alias_collides_with_builtin, alias_collides_with_canonical, alias_collides_with_method,
     alias_not_supported_on_class, ambiguous_interop_adapter_short_name, awaitable_future_bridge_blocked,
