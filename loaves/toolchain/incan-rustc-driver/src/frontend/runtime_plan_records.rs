@@ -33,6 +33,7 @@ pub(super) struct RuntimeCompletion<'a> {
     pub tests: &'a [String],
     pub linked_static_exports: &'a BTreeMap<CanonicalSymbolId, LinkedStaticAccessors>,
     pub receipt: &'a RefusalReceipt,
+    pub loaves: &'a [incan_driver::unit::UnitLoaf],
 }
 
 impl RuntimePlanRecords {
@@ -89,9 +90,12 @@ impl RuntimePlanRecords {
                 tests: options.tests,
                 package_versions: &program.dependencies.package_versions,
                 linked_static_exports: options.linked_static_exports,
+                dependency_diagnostics: &program.dependencies.diagnostics,
             };
-            let planning = complete_recorded_runtime_plan(preserved, &inputs, published)
-                .inspect_err(|_| options.receipt.deterministic())?;
+            let planning = complete_recorded_runtime_plan(preserved, &inputs, published).map_err(|error| {
+                options.receipt.deterministic();
+                super::checked_program::executable_diagnostics::lowering_refusal(error, program, options.loaves)
+            })?;
             let UnitPlanning::NeedsRuntime(next, live) = planning else {
                 return Ok(planning);
             };

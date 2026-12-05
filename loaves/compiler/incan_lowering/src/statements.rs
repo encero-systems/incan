@@ -125,8 +125,8 @@ pub fn lower_block(module: &BodyIrModule, builder: &mut Builder, block: &Block) 
     // Borrow each statement: a copied statement would copy every block nested inside it.
     for statement in &block.stmts {
         if let Err(reason) = lower_statement(module, builder, statement) {
-            let site = builder_location(builder, &statement.span);
-            return Err(format!("{reason} at {}:{}:{}", site.file, site.line, site.column));
+            builder.refusal_span.get_or_insert(statement.span);
+            return Err(reason);
         }
         if builder.closed[builder.current] {
             return Ok(());

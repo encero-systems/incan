@@ -79,7 +79,7 @@ fn candidate(implementation: &CanonicalSymbolId, locals: Vec<LocalDecl>) -> inca
 }
 
 #[test]
-fn a_method_without_a_receiver_frame_names_its_candidates() {
+fn a_method_without_a_receiver_frame_names_the_method() {
     let owner_identity = app_symbol(
         "Point",
         SemanticSourceTargetKind::Model,
@@ -134,10 +134,110 @@ fn a_method_without_a_receiver_frame_names_its_candidates() {
     };
     let owner = PlanType::Model(0, "Point".into());
     let refusal = owner_method_index(&module, &target, &owner, &builder).expect_err("no candidate has a receiver");
-    let expected = format!(
-        "unsupported Body IR nonlocal or trait-object Method; target={target:?}; owner=Model(0, \"Point\"); owner_identity={owner_identity:?}; implementation={implementation:?}; canonical_candidates=2; candidates_limit=6; candidates=[render(params=0, receiver=<no locals>); render(params=0, raw_receiver=int, frame=Int); ]",
-        target = Some(&implementation),
-        implementation = Some(&implementation),
+    assert_eq!(
+        refusal,
+        "cannot execute method `render`: no executable body matches its checked receiver",
     );
-    assert_eq!(refusal, expected);
+}
+
+/// A producer-recorded coverage reason is used when the call needs an unavailable implementation.
+#[test]
+fn unavailable_loaf_method_uses_its_recorded_coverage_reason() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use incan_mir_plan_native::source_span;
+    use incan_semantics_core::executable_representation::{CoverageReason, ExecutableDiagnosticFacts};
+
+    let mut identity = app_symbol(
+        "pick",
+        SemanticSourceTargetKind::Method,
+        SymbolNamespace::Member,
+        (14, 33),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    let module = BodyIrModule::declarations_only("consumer".into());
+    let mut constructors = ConstructorIndex::default();
+    constructors.package_versions.insert("provider".into(), "1.2.3".into());
+    let mut program = synthetic_program_context(&module, Arc::new(constructors));
+    program.dependency_diagnostics = Arc::new(ExecutableDiagnosticFacts {
+        uncovered: BTreeMap::from([(identity.clone(), CoverageReason::RequiredDeclarationUnavailable)]),
+        ..Default::default()
+    });
+    let reason = crate::method_refusals::missing_loaf_callable(&program, &identity)
+        .ok_or("expected a refusal for the selected package")?;
+    let refusal = crate::method_refusals::FrameRefusal::at(
+        reason,
+        HirSourceSpan::new(40, 50),
+        source_span("src/main.incn", 5, 9),
+    )
+    .in_frame("main", "src/main.incn")
+    .to_string();
+    assert!(refusal.contains("error[INCAN-N0102]: Loaf `provider` version 1.2.3 cannot execute `pick`"));
+    assert!(refusal.contains("its body requires another unpublished declaration"));
+    assert!(refusal.contains("src/main.incn:5:9: needs this declaration"));
+    assert!(refusal.ends_with("Rebuild the Loaf with this declaration available or change this call."));
+    Ok(())
+}
+
+/// Diagnose a synthetic instance refusal at its Loaf form and at the exact planned call that needed it.
+#[test]
+fn refused_loaf_instance_names_both_sites() -> Result<(), Box<dyn std::error::Error>> {
+    use std::collections::BTreeMap;
+
+    use incan_mir_plan_native::{Callee, CalleeKind, Function, TerminatorKind, Unwind, block, place, source_span};
+    use incan_semantics_core::executable_representation::{ExecutableDiagnosticFacts, PublishedSource};
+
+    let mut identity = app_symbol(
+        "first_or",
+        SemanticSourceTargetKind::Function,
+        SymbolNamespace::OrdinaryLexical,
+        (14, 33),
+    );
+    identity.origin = SymbolOrigin::Package {
+        library: "provider".into(),
+        module_path: vec!["lib".into()],
+    };
+    let module = BodyIrModule::declarations_only("consumer".into());
+    let mut constructors = ConstructorIndex::default();
+    constructors.package_versions.insert("provider".into(), "1.2.3".into());
+    let mut program = synthetic_program_context(&module, Arc::new(constructors));
+    let source = PublishedSource::from_index("src/lib.incn", &[0, 10, 20], identity.declaration_span);
+    program.dependency_diagnostics = Arc::new(ExecutableDiagnosticFacts {
+        sources: BTreeMap::from([(identity.clone(), source)]),
+        ..Default::default()
+    });
+    let consumer = source_span("src/main.incn", 5, 13);
+    let instance = "first_or_3_105_110_116";
+    let callee = Callee {
+        kind: CalleeKind::Planned(instance.into()),
+        span: consumer.clone(),
+    };
+    let caller = Function::new(
+        "main".into(),
+        Vec::new(),
+        PlanType::Unit,
+        Vec::new(),
+        vec![block(
+            Vec::new(),
+            TerminatorKind::Call(callee, Vec::new(), place(0, &consumer), 1, Unwind::Continue),
+            &consumer,
+        )],
+        consumer,
+    );
+    let refusal = crate::method_refusals::FrameRefusal::at(
+        "unsupported Body IR test-only refusal".into(),
+        HirSourceSpan::new(24, 31),
+        source_span("pub::provider::lib", 2, 1),
+    );
+    let message = crate::method_refusals::instance_refusal(&program, &identity, instance, &[caller.into()], &refusal)
+        .ok_or("expected a refusal for the imported instance")?
+        .to_string();
+    assert!(message.contains("error[INCAN-N0103]: Loaf `provider` version 1.2.3 could not compile `first_or`"));
+    assert!(message.contains("src/lib.incn:3:5: form refused in the Loaf"));
+    assert!(message.contains("src/main.incn:5:13: this call needs the declaration"));
+    assert!(!message.contains(instance));
+    Ok(())
 }

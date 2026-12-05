@@ -224,6 +224,7 @@ fn inputs(corpus: &Corpus, step: &Step, directories: &StepDirectories) -> Result
             .as_ref()
             .map(|_| directories.report.to_string_lossy().into_owned()),
         recorded_layouts: Default::default(),
+        dependency_diagnostics: Default::default(),
     })
 }
 

@@ -73,7 +73,8 @@ pub(super) fn checked_attempt(
     let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
     let checked_local = checked_local_identities(manifest.as_ref());
     let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &Default::default())?;
+    let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &Default::default())
+        .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
     drop(body_ir_inputs_invocation);
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
@@ -493,6 +494,7 @@ struct ProgramBodies {
     loaf_modules: usize,
     entry: usize,
     package_versions: BTreeMap<String, String>,
+    diagnostics: incan_semantics_core::executable_representation::ExecutableDiagnosticFacts,
     layout_admissions: incan_frontend::executable_resolution::LinkedLayoutAdmissions,
     reached_loaves: BTreeMap<String, Vec<Vec<CanonicalSymbolId>>>,
 }
@@ -520,6 +522,7 @@ impl ProgramBodies {
             loaf_modules,
             entry: entry + loaf_modules,
             package_versions,
+            diagnostics: resolved.diagnostics,
             layout_admissions: resolved.layout_admissions,
             reached_loaves: resolved.entries,
         }
@@ -550,9 +553,21 @@ impl ProgramBodies {
             return Ok(());
         }
         requested.extend(retained_requirements);
-        let resolved = load_loaf_modules(session.loaves(), requested, checked_local, &self.layout_admissions)?;
+        let authored = &self.bodies[self.loaf_modules..];
+        let resolved = load_loaf_modules(session.loaves(), requested, checked_local, &self.layout_admissions).map_err(
+            |error| {
+                super::executable_diagnostics::checked_requirement(
+                    error,
+                    modules,
+                    analysis,
+                    authored,
+                    self.entry - self.loaf_modules,
+                )
+            },
+        )?;
         self.layout_admissions.extend(resolved.layout_admissions);
         self.package_versions.extend(resolved.package_versions);
+        self.diagnostics = resolved.diagnostics;
         self.reached_loaves = resolved.entries;
         let mut authored = self.bodies.split_off(self.loaf_modules);
         let authored_files = self.files.split_off(self.loaf_modules);
@@ -787,6 +802,7 @@ impl AttemptProducts {
                         .collect(),
                     checked_local: checked_local.clone(),
                     package_versions: program.package_versions,
+                    diagnostics: std::sync::Arc::new(program.diagnostics),
                     layout_admissions: program.layout_admissions,
                     package: package_identity.to_owned(),
                     layout_modules: Vec::new(),
