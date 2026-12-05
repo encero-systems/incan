@@ -3,7 +3,7 @@
 use incan_lang::lang::derives::{self, DeriveId};
 use incan_lang::lang::types::collections::{CollectionTypeId, from_str as collection_type};
 use incan_mir_plan_native::{GenericLayoutField, GenericLayoutType, GenericModelDeclaration, source_span as plan_span};
-use incan_semantics_core::body_ir::{Body, BodyIrModule, NominalDeclaration, StaticInitializer};
+use incan_semantics_core::body_ir::{Body, BodyIrModule, NewtypeDeserialize, NominalDeclaration, StaticInitializer};
 use incan_semantics_core::{
     IncanCallableParam, IncanCallableParamKind, IncanInputAccess, IncanType, SemanticSourceTargetKind,
 };
@@ -14,7 +14,8 @@ use crate::layout_types::native_source_type;
 use crate::native_type_identity::ConstructorIndex;
 use crate::nominal_instances::NominalInstance;
 
-/// Retain source model/class templates needed by consumers; linked Loaves own their existing ADTs.
+/// Retain source model, class and newtype templates needed by consumers. A newtype's governed storage stays
+/// local to its users until the producer itself needs an instance in its compiled layout or code.
 ///
 /// 1. Inventory template references in checked frame and field types.
 /// 2. Select public, instantiated or referenced source templates.
@@ -38,11 +39,11 @@ pub fn generic_models(
         if !declaration.public && !instantiated && !referenced.contains(&declaration.name) {
             continue;
         }
-        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype {
-            if !instantiated {
-                continue;
-            }
-            return Err("unsupported Body IR generic Loaf newtype layout".into());
+        if declaration.canonical.kind == SemanticSourceTargetKind::Newtype && !instantiated {
+            continue;
+        }
+        if matches!(declaration.newtype_deserialize, NewtypeDeserialize::Checked(_)) {
+            return Err("unsupported Body IR checked Deserialize for a compiled generic newtype".into());
         }
         // 3. Validate native layout and derive requirements before publishing this declaration.
         let mut fields = Vec::with_capacity(declaration.fields.len());

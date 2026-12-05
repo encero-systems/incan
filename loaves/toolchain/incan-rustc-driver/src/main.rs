@@ -307,7 +307,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/2\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/21\n"
+                "incan.checker-free-functions/22\n"
             )
         );
         let [sysroot, capability, _] = arguments;
@@ -324,7 +324,7 @@ mod identity_reply_tests {
                 "incan.driver-capabilities/3\naarch64-apple-darwin\n",
                 "incan.plan-module-selection-sha256/1\n",
                 "incan.library-local-compiled-body-rows/1\n",
-                "incan.checker-free-functions/21\n",
+                "incan.checker-free-functions/22\n",
                 "incan.checked-body-counts/2\n"
             )
         );

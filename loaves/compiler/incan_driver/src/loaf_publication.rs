@@ -47,12 +47,12 @@ use incan_frontend::registry_metadata::{
 };
 use incan_frontend::typechecker::{TypeCheckInfo, TypeChecker};
 use incan_lang::interop::{RustItemKind, RustItemMetadata};
-use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::BodyIrModule;
 use incan_semantics_core::body_ir::NativeUnionDeclaration;
 use incan_semantics_core::executable_representation::{
-    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, SurfaceReader, prepare_surface,
+    EXECUTABLE_REPRESENTATION_VERSION, PreparedSurface, SurfaceFragments, SurfaceReader, prepare_surface_fragments,
 };
+use incan_semantics_core::{CanonicalSymbolId, IncanType, SemanticSourceTargetKind};
 
 /// Encoded Loaf artifacts retained across native compilation without retaining checked modules or Body IR.
 ///
@@ -434,6 +434,64 @@ pub fn prepare_executable_surface(
     bodies: &[BodyIrModule],
     native_storage: bool,
 ) -> CliResult<PreparedSurface> {
+    let surface = prepare_executable_fragments(manifest, bodies, native_storage)?;
+    surface.encode(manifest, native_storage, |_| false)
+}
+
+/// Checked Loaf fragments and the exact public identities used to select them.
+pub struct LoafSurfaceFragments {
+    public: BTreeSet<CanonicalSymbolId>,
+    /// Checked declarations that remain owned by the producer until its plan is ready.
+    pub fragments: SurfaceFragments,
+}
+
+impl LoafSurfaceFragments {
+    /// Encode checked fragments and bind a generic newtype to its native item only when the plan exports it.
+    pub fn encode(
+        self,
+        manifest: &LibraryManifest,
+        native_storage: bool,
+        native_export: impl Fn(&CanonicalSymbolId) -> bool,
+    ) -> CliResult<PreparedSurface> {
+        let linked_layout = |fragment: &mut incan_semantics_core::executable_representation::ExecutableDeclaration| {
+            if let Some(model) = fragment.nominal_mut()
+                && model.canonical.kind == SemanticSourceTargetKind::Newtype
+                && !model.type_parameters.is_empty()
+                && native_export(&model.canonical)
+                && let Some(path) = incan_semantics_core::body_ir::loaf_item_path(&model.canonical)
+            {
+                model.native_item = path;
+            }
+            incan_frontend::body_ir::publish_linked_layout(fragment)
+        };
+        let surface = self
+            .fragments
+            .encode(
+                &manifest.name,
+                &manifest.version,
+                &self.public,
+                native_storage.then_some(&linked_layout),
+            )
+            .map_err(|error| {
+                CliError::failure(format!(
+                    "failed to encode the executable representation of {}: {error}",
+                    manifest.name
+                ))
+            })?;
+        if tracing::enabled!(target: "incan::invocation", tracing::Level::DEBUG) {
+            let reader = SurfaceReader::open(&surface.bytes).map_err(|error| CliError::failure(error.to_string()))?;
+            tracing::debug!(target: "incan::invocation", package = %manifest.name, coverage = ?reader.index().declarations, "published governed coverage");
+        }
+        Ok(surface)
+    }
+}
+
+/// Select the checked fragments and native static bindings before the Loaf's plan is built.
+pub fn prepare_executable_fragments(
+    manifest: &LibraryManifest,
+    bodies: &[BodyIrModule],
+    native_storage: bool,
+) -> CliResult<LoafSurfaceFragments> {
     // A Body IR gap refuses publication of that executable body. A compiled export can independently publish its
     // declaration frame, because consumers call its rlib item rather than instantiate its implementation.
     let public = public_executable_identities(manifest);
@@ -443,26 +501,14 @@ pub fn prepare_executable_surface(
         .filter(|body| body.first_representation_gap().is_some())
         .filter_map(|body| body.canonical.clone())
         .collect::<BTreeSet<_>>();
-    let surface = prepare_surface(
-        bodies,
-        &manifest.name,
-        &manifest.version,
-        &public,
-        &unrepresentable,
-        native_storage,
-        native_storage.then_some(incan_frontend::body_ir::publish_linked_layout),
-    )
-    .map_err(|error| {
-        CliError::failure(format!(
-            "failed to produce the executable representation of {}: {error}",
-            manifest.name
-        ))
-    })?;
-    if tracing::enabled!(target: "incan::invocation", tracing::Level::DEBUG) {
-        let reader = SurfaceReader::open(&surface.bytes).map_err(|error| CliError::failure(error.to_string()))?;
-        tracing::debug!(target: "incan::invocation", package = %manifest.name, coverage = ?reader.index().declarations, "published governed coverage");
-    }
-    Ok(surface)
+    let fragments = prepare_surface_fragments(bodies, &manifest.name, &public, &unrepresentable, native_storage)
+        .map_err(|error| {
+            CliError::failure(format!(
+                "failed to produce the executable representation of {}: {error}",
+                manifest.name
+            ))
+        })?;
+    Ok(LoafSurfaceFragments { public, fragments })
 }
 
 /// Prepare a Loaf's artifact set using the same executable surface that selected its native bindings.

@@ -1,0 +1,9 @@
+pub trait Marker:
+    pass
+
+
+pub model Payload with Marker:
+    pub number: int
+
+
+pub type Wrapper[T with Marker] = newtype T

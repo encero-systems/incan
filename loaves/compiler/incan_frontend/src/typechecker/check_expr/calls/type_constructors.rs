@@ -1,8 +1,8 @@
 //! Public module type constructors, Rust struct constructors, Rust import calls and graph constructors.
 
 use super::{
-    CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedType, RustFieldInfo,
-    RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
+    CallArg, DeriveId, Expr, HashSet, IdentKind, PublicModuleConstructorContext, ResolvedCallSite, ResolvedType,
+    RustFieldInfo, RustFunctionSig, RustTypeInfo, Span, Spanned, TraitId, Type, TypeChecker, TypeInfo, derives, errors,
     substitute_resolved_type, traits,
 };
 
@@ -12,11 +12,16 @@ impl TypeChecker {
     pub(in crate::typechecker::check_expr) fn check_public_module_type_constructor_call(
         &mut self,
         context: PublicModuleConstructorContext<'_>,
-        type_args: &[Spanned<Type>],
-        args: &[CallArg],
-        span: Span,
-        callee_span: Span,
+        call: ResolvedCallSite<'_>,
     ) -> ResolvedType {
+        let ResolvedCallSite {
+            callee_span,
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+        } = call;
+        let callee_span = callee_span.unwrap_or(span);
         self.type_info.calls.body_ir_module_constructor_bindings.remove(&span);
         let PublicModuleConstructorContext {
             display_name,
@@ -30,6 +35,20 @@ impl TypeChecker {
         }
 
         let explicit_context = self.explicit_constructor_type_context(type_name, type_info, type_args, span);
+        if let TypeInfo::Newtype(newtype) = type_info {
+            if callee_span != span
+                && let Some(owner) = self.type_info.resolved_identity(callee_span).cloned()
+            {
+                self.type_info.record_resolved_identity(span, owner);
+            }
+            let context = explicit_context
+                .or_else(|| self.expected_constructor_type_context(type_name, type_info, expected_return_ty));
+            let result = self.check_newtype_constructor_call(display_name, type_name, newtype, call, context);
+            let result = self.retain_module_constructor_owner(span, result);
+            self.refuse_module_constructor_type_arguments(&result, type_args, span);
+            self.record_module_constructor_callee(span, callee_span, &result);
+            return result;
+        }
         let explicit_ty = explicit_context.as_ref().map(|(ty, _)| ty.clone());
         if let TypeInfo::Model(model) = type_info
             && model
@@ -45,9 +64,6 @@ impl TypeChecker {
 
         let errors_before_constructor = self.errors.len();
         let constructor_ty = match type_info {
-            TypeInfo::Newtype(newtype) => {
-                self.check_newtype_constructor_call(display_name, type_name, newtype, args, span)
-            }
             TypeInfo::Model(model) => {
                 let mut fields = model.fields.clone();
                 if let Some((_, type_bindings)) = &explicit_context {

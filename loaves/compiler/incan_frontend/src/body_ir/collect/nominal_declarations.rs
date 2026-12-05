@@ -455,10 +455,8 @@ pub(super) fn checked_trait_adoptions(
 
 /// Retain a newtype's checked carrier as one canonical tuple slot, with declaration-owned placeholders that only
 /// checked concrete uses may specialize. Integer primitive constraints retain a raw carrier layout while construction
-/// sites retain their validation; the layout alone does not authorize unchecked construction. Nongeneric source hooks
-/// retain canonical checked ingress. String Deserialize hooks retain an explicit reconstruction selection, including
-/// an unbounded identity-binder template that only exact checked str uses may close. Other generic hooks and
-/// noninteger constraints remain refused.
+/// sites retain their validation. Source hooks retain canonical checked ingress, including on generic owners.
+/// String Deserialize hooks retain a separate reconstruction selection. Noninteger constraints remain refused.
 pub(super) fn collect_plain_newtype(
     span: ast::Span,
     newtype: &ast::NewtypeDecl,
@@ -471,10 +469,7 @@ pub(super) fn collect_plain_newtype(
     let canonical = type_info.declarations.declaration_identities.get(&span)?.clone();
     let facts = type_info.declarations.newtype_construction.get(&canonical)?;
     let checked_deserialize = checked_json::checked_deserialize_selection(newtype, &canonical, type_info);
-    if facts.checked_constructor.is_some()
-        && ((!facts.type_params.is_empty() && checked_deserialize.is_none())
-            || facts.checked_constructor_identity.is_none())
-    {
+    if facts.checked_constructor.is_some() && facts.checked_constructor_identity.is_none() {
         return None;
     }
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, type_info, &facts.type_params);
@@ -517,7 +512,7 @@ pub(super) fn collect_plain_newtype(
         field_identities: vec![canonical.clone()],
         canonical,
         name: newtype.name.clone(),
-        fields: vec!["0".to_owned()],
+        fields: vec![incan_lang::lang::conventions::NEWTYPE_TUPLE_FIELD.to_owned()],
         field_types: vec![underlying],
         owned_callable_fields: Vec::new(),
         field_public: vec![true],

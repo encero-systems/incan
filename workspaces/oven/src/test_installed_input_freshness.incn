@@ -280,7 +280,7 @@ def verify_admitted_library_local_reply(scratch: Path, original: Path) -> Result
     write_installation(stage, original, "temporary compiler", "Local capability fixture")?
     driver = stage.joinpath("driver")
     require_envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/2 ] || exit 98\n"
-    reply = "printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/21'\n"
+    reply = "printf '%s\n' 'incan.driver-capabilities/2' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/22'\n"
     write_identity_fixture(driver, unsupported_provider_count_reply() + require_envelope + reply)?
     _, original_admission = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
@@ -310,7 +310,7 @@ def verify_admitted_provider_count_reply(scratch: Path, original: Path) -> Resul
     write_installation(stage, original, "temporary compiler", "provider count capability fixture")?
     driver = stage.joinpath("driver")
     envelope = "[ \"$#\" = 4 ] && [ \"$3\" = --capabilities ] && [ \"$4\" = incan.driver-capabilities/3 ] || exit 98\n"
-    reply = "printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/21' 'incan.checked-body-counts/2'\n"
+    reply = "printf '%s\\n' 'incan.driver-capabilities/3' 'x86_64-unknown-linux-gnu' 'incan.plan-module-selection-sha256/1' 'incan.library-local-compiled-body-rows/1' 'incan.checker-free-functions/22' 'incan.checked-body-counts/2'\n"
     write_identity_fixture(driver, envelope + reply)?
     _, prepared = prepare_installation(stage)?
     proof = probe_driver_capability(driver.0, stage.joinpath("sysroot").0)?
@@ -388,7 +388,7 @@ def library_local_capability(
             "driver_sha256": JsonValue.string(digest),
             "plan_selection_profile": JsonValue.string("incan.plan-module-selection-sha256/1"),
             "library_local_profile": JsonValue.string(rows),
-            "checker_profile": JsonValue.string("incan.checker-free-functions/21"),
+            "checker_profile": JsonValue.string("incan.checker-free-functions/22"),
         },
     )
 
