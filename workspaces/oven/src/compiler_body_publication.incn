@@ -647,7 +647,7 @@ def stage_compiled_body_sources(
     scope = ReadScope(snapshot=transaction.id, profile=CHECKER_PROFILE)
     mut source = PreparedBodyRecordSource.open(scope)
     mut prepared = transaction
-    generation = compiler_generation_record(origin, compiler)
+    generation = compiler_generation_record(origin, compiler, unit.rust_facts_context)
     stage_source_record(prepared, source, generation)?
     source.bind_compiler(generation.key)
     mut lookup_modules: set[str] = set()

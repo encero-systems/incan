@@ -158,8 +158,8 @@ model SourceStaging:
     moved: list[Tuple[str, str]] = []
 
     def generation(mut self, compiler: str) -> Result[None, str]:
-        """Stage the unit's compiler generation, which every checked record reads."""
-        generation = compiler_generation_record(self.origin, compiler)
+        """Stage the compiler and Rust inputs for the generation every checked record reads."""
+        generation = compiler_generation_record(self.origin, compiler, self.unit.rust_facts_context)
         slot = encode_record_key(generation.key)?
         if stage_changed_projection(self.selected, self.prepared, slot, generation, self.positioned)?:
             self.changed.append(generation.key)

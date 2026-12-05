@@ -149,4 +149,6 @@ pub def test_a_changed_loaf_rust_facet_changes_the_lowering_context() -> Result[
     assert initial.lowering_context is not None, "the selection named no lowering context"
     assert resigned.lowering_context != initial.lowering_context, "a Rust-facet signature change kept the lowering context"
     assert removed.lowering_context != resigned.lowering_context, "a removed Rust-facet function kept the lowering context"
+    assert resigned.rust_facts_context != initial.rust_facts_context, "the checker kept a changed Rust ABI"
+    assert removed.rust_facts_context != resigned.rust_facts_context, "the checker kept a removed Rust function"
     return Ok(None)

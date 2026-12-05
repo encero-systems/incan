@@ -1,27 +1,40 @@
 """Select private callable products by complete source-independent semantic input equivalence."""
 
 from rust::std::cell import RefCell
+from rust::std::mem import take
 from rust::std::ops import DerefMut
 from rust::std::rc import Rc
 from rust::incan_loaf_names import artifact_stem
 from std.fs import Path
 from std.json import JsonValue
 from files import json_text, read_json
+from graph_queries import nested
 from home import loaf_build_dir, unit_ledger
-from json_fields import array_value, required_items, string_value
+from json_fields import array_value, required_items, required_text, string_value
 from loaf_local_graph import unique
 from manifest_vocabulary import manifest_vocabulary
-from observation import Ledger, SETTLE_SECONDS, load_ledger, trace
+from observation import Ledger, SETTLE_SECONDS, load_ledger, observe, trace
+from retained_readings import recall, retain
 from toolchain import NativeCrate, Toolchain
 from unit import UnitDescription, UnitLoaf
-from unit_freshness import ArtifactIdentities, compiler_fingerprint, fingerprint, toolchain_cache_identities
+from unit_sources import SourceGraph
+from unit_freshness import (
+    ArtifactIdentities,
+    compiler_fingerprint,
+    fingerprint,
+    linked_natives,
+    native_identities,
+    toolchain_cache_identities,
+)
 from frozen_inputs import observation as frozen_observation
 from native_references import NativeAnchors, anchored_reference, closure_reference, native_anchors
 from pub::incan_platform.trace import Operation
+from pub::incan_platform.error_text import io_result
 from jec import begin, record
 from error_text import json_result
 
 const CHECKED_DOMAIN: str = "incan.oven.checked-source/2"
+const PUBLIC_RUST_SURFACE: str = "public-rust-surface/1"
 
 
 pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) -> Result[UnitDescription, str]:
@@ -52,27 +65,48 @@ pub def retain_callable_products(unit: UnitDescription, toolchain: Toolchain) ->
     locations = resolved_loaves(unit)?
     anchors = native_anchors()?
     description = semantic_description(unit, identities, locations, anchors)?
-    interfaces = interface_inputs(unit, ledger, identities, locations, anchors)?
+    mut interfaces = interface_inputs(unit, ledger, identities, locations, anchors)?
     caches = toolchain_cache_identities(toolchain)?
-    native_search = native_search_inputs(unit, toolchain, identities, locations)?
+    installed = installed_toolchain_root(toolchain)?
+    native_search = native_search_inputs(unit, installed, identities, locations)?
+    artifacts, facades, searches_project = rust_fact_artifacts(unit, toolchain, installed, locations)?
+    # A bounded extraction from a project binding or stale provider ABI can follow types through its search closure.
+    search_digest = fingerprint(native_search)?
+    mut rust_inputs = [fingerprint(artifacts)?, fingerprint(interfaces.public_abi)?]
+    if searches_project or provider_abi_needs_extraction(interfaces.editable_public, toolchain.rust_abi)?:
+        rust_inputs.append(search_digest)
+    mut imported_abi = take(interfaces.imported_abi)
+    if provider_abi_needs_extraction(interfaces.editable_imported, toolchain.rust_abi)?:
+        imported_abi.append(search_digest)
     identities.verify()?
     parts = [
         CHECKED_DOMAIN,
         compiler_fingerprint(toolchain)?,
         fingerprint([description])?,
-        fingerprint(interfaces)?,
+        fingerprint(interfaces.complete)?,
         fingerprint(caches)?,
-        fingerprint(native_search)?,
+        search_digest,
     ]
     trace(f"{unit.package}: checked-source components {" ".join(parts)}")
     ledger.save()?
     # 3. Expanded nodes never enter scalar products; source bytes are checked by the item producer itself.
     mut selected = unit
     producer = fingerprint(parts)?
+    selected.rust_facts_context = fingerprint(rust_inputs)?
+    if len(imported_abi) > 0:
+        selected.rust_fact_imported_abi = fingerprint(imported_abi)?
+    selected.rust_fact_facades = facades
     selected.lowering_context = Some(producer)
     mut context = producer
     if len(unit.declared_features) > 0 or len(unit.active_features) > 0:
-        context = fingerprint(["incan.oven.checked-features/1", producer, fingerprint(unit.declared_features)?, fingerprint(unit.active_features)?])?
+        context = fingerprint(
+            [
+                "incan.oven.checked-features/1",
+                producer,
+                fingerprint(unit.declared_features)?,
+                fingerprint(unit.active_features)?,
+            ],
+        )?
     selected.checked_context = Some(context)
     selected.checked_products = Some(
         loaf_build_dir(unit.project_root, unit.package).joinpath(".products").joinpath(context).0,
@@ -133,30 +167,172 @@ def semantic_search(unit: UnitDescription, locations: LoafLocations, anchors: Na
     return Ok(paths)
 
 
+model InterfaceInputs:
+    """Whole callable-product inputs, and the provider caches visible through public or authored Rust imports."""
+
+    complete: list[str] = []
+    public_abi: list[str] = []
+    imported_abi: list[str] = []
+    editable_public: list[Path] = []
+    editable_imported: list[Path] = []
+
+
 def interface_inputs(
     unit: UnitDescription,
     mut ledger: Ledger,
     identities: ArtifactIdentities,
     locations: LoafLocations,
     anchors: NativeAnchors,
-) -> Result[list[str], str]:
-    """Witness semantic interfaces and native closure; separately requested tooling graphs are not checker inputs."""
-    mut inputs: list[str] = []
+) -> Result[InterfaceInputs, str]:
+    """Witness semantic interfaces and native closure, including a separate digest inventory of ABI exports."""
+    mut inputs = InterfaceInputs()
     for loaf in unit.loaves:
-        inputs.append(loaf.key)
-        inputs.append(loaf.name)
+        inputs.complete.extend([loaf.key, loaf.name])
+        directory = Path(loaf.dir)
+        stem = artifact_stem(loaf.name)
         for extension in ["incnlib", "incnbody", "rustabi"]:
-            path = Path(loaf.dir).joinpath(f"{loaf.name}.{extension}")
-            inputs.append(extension)
+            path = directory.joinpath(f"{stem}.{extension}")
+            inputs.complete.append(extension)
+            mut identity = "absent"
             match frozen_observation(path):
-                Some(stamp) => inputs.append(stamp)
+                Some(stamp) =>
+                    identity = stamp
+                    if extension == "rustabi":
+                        inputs.public_abi.extend([loaf.key, identity])
                 None =>
                     if path.is_file():
-                        inputs.append(ledger.digest(path)?)
-                    else:
-                        inputs.append("absent")
-        inputs = inputs + closure_inputs(loaf, unit, identities, locations, anchors)?
+                        identity = ledger.digest(path)?
+                        if extension == "rustabi":
+                            if publishes_rust_surface(directory.joinpath(f"{stem}.incnlib"))?:
+                                inputs.public_abi.extend([loaf.key, identity])
+                                inputs.editable_public.append(path)
+                            else:
+                                inputs.imported_abi.extend([loaf.key, identity])
+                                inputs.editable_imported.append(path)
+            inputs.complete.append(identity)
+        inputs.complete.extend(closure_inputs(loaf, unit, identities, locations, anchors)?)
     return Ok(inputs)
+
+
+def publishes_rust_surface(path: Path) -> Result[bool, str]:
+    """Retain whether the provider's checked interface can expose Rust facts through Incan imports."""
+    observed = observe(path)?
+    if let Some(value) = recall(path, PUBLIC_RUST_SURFACE, observed.stamp):
+        return Ok(value.as_str() != Some("no"))
+    manifest = read_json(path)?
+    exports = nested(manifest, "exports")
+    metadata = nested(manifest, "contract_metadata")
+    api = nested(metadata, "api")
+    identities = nested(metadata, "identity_graph")
+    public = (
+        api.is_null()
+        or identities.is_null()
+        or rust_surface(exports)
+        or rust_surface(api)
+        or rust_surface(identities)
+    )
+    label = match public:
+        true => "yes"
+        false => "no"
+
+    retain(path, PUBLIC_RUST_SURFACE, observed, JsonValue.string(label))
+    return Ok(public)
+
+
+def rust_surface(value: JsonValue) -> bool:
+    """Recognize the manifest's Rust type, canonical origin and projected target representations."""
+    if value.is_object():
+        if value.contains_key("RustPath") or nested(value, "kind").as_str() == Some("rust_crate"):
+            return true
+        if let Some(path) = nested(value, "target_path").as_array():
+            if len(path) > 0 and path[0].as_str() == Some("rust"):
+                return true
+        for child in value.values():
+            if rust_surface(child):
+                return true
+    if let Some(items) = value.as_array():
+        for child in items:
+            if rust_surface(child):
+                return true
+    return false
+
+
+def provider_abi_needs_extraction(providers: list[Path], installed: list[str]) -> Result[bool, str]:
+    """
+    A provider cache in the installed reader's format already supplies its facts by content. Other formats can
+    require extraction from native search inputs, so those inputs stay in the checking generation.
+    """
+    if len(providers) == 0:
+        return Ok(false)
+    if len(installed) == 0:
+        return Ok(true)
+    current = rust_abi_version(Path(installed[0]))?
+    for path in providers:
+        if rust_abi_version(path)? != current:
+            return Ok(true)
+    return Ok(false)
+
+
+def rust_abi_version(path: Path) -> Result[bytes, str]:
+    """Read the fixed-width version prefix of a Rust ABI cache without decoding or copying its payload."""
+    file = io_result(path.open("rb"))?
+    return io_result(file.read_bytes(4))
+
+
+pub def select_graph_rust_facts(unit: UnitDescription, graph: Option[SourceGraph]) -> Result[UnitDescription, str]:
+    """
+    Bind the facade artifacts and remaining provider ABI caches authored Rust imports can read. A complete graph
+    without Rust imports leaves the provider's private Rust ABI behind its Incan interface and call-shape records.
+    An incomplete collection leaves every candidate in reach.
+    """
+    if len(unit.rust_fact_facades) == 0 and unit.rust_fact_imported_abi == "":
+        return Ok(unit)
+    mut selected = unit
+    mut facades = take(selected.rust_fact_facades)
+    mut imported_abi = take(selected.rust_fact_imported_abi)
+    if let Some(collected) = graph:
+        if let Some(imports) = collected.imports:
+            requested = set([required_text(item, "crate")? for item in imports])
+            facades = [native for native in facades if native.name in requested]
+            if len(requested) == 0:
+                imported_abi = ""
+    mut inputs = [selected.rust_facts_context]
+    if imported_abi != "":
+        inputs.append(imported_abi)
+    if len(facades) > 0:
+        inputs.extend(native_identities(facades)?)
+    if len(inputs) > 1:
+        selected.rust_facts_context = fingerprint(inputs)?
+    return Ok(selected)
+
+
+def rust_fact_artifacts(
+    unit: UnitDescription,
+    toolchain: Toolchain,
+    installed_root: Path,
+    locations: LoafLocations,
+) -> Result[tuple[list[str], list[NativeCrate], bool], str]:
+    """
+    Identify native Rust bindings and defer the exact Incan facade bindings to the collected imports.
+    Installed bindings can contribute artifact identities without making the project search closure a checking input.
+    """
+    installed = set([(native.name, native.path) for native in toolchain.externs])
+    standard = set([loaf.name for loaf in unit.loaves if loaf.standard])
+    mut selected: list[NativeCrate] = []
+    mut facades: list[NativeCrate] = []
+    mut searches_project = false
+    for native in linked_natives(unit):
+        if (native.name, native.path) in installed:
+            continue
+        path = locations.physical(Path(native.path))?
+        if path.0 in locations.rlibs:
+            if locations.rlibs[path.0] not in standard or native.name in unit.rust_crates:
+                facades.append(native)
+        else:
+            selected.append(native)
+            if not within(path, installed_root):
+                searches_project = true
+    return Ok((native_identities(selected)?, facades, searches_project))
 
 
 def closure_inputs(
@@ -267,14 +443,13 @@ def located(directory: Path, path: str, anchors: NativeAnchors, locations: LoafL
 
 def native_search_inputs(
     unit: UnitDescription,
-    toolchain: Toolchain,
+    installed: Path,
     identities: ArtifactIdentities,
     locations: LoafLocations,
 ) -> Result[list[str], str]:
     """Witness project-selected native search artifacts outside the already-admitted frozen toolchain generation."""
     mut ledger = load_ledger(unit_ledger(unit.project_root, "checked-native"), SETTLE_SECONDS, "")
     providers = [locations.physical(Path(loaf.dir))?.0 for loaf in unit.loaves]
-    installed = installed_toolchain_root(toolchain)?
     mut inputs: list[str] = []
     directories = unique([locations.physical(Path(path))?.0 for path in unit.search])
     for path in directories:

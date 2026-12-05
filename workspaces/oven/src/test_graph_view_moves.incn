@@ -8,7 +8,7 @@ from scratch import scratch_directory
 from segment_store_fixtures import write_one
 from pub::incan_platform.store import (
     HOME_VIEW, PublicationOrder, Snapshot, SnapshotAdmission, Transaction, begin, begin_compared,
-    commit, get, stage_put,
+    commit, get, stage_delete, stage_put,
 )
 from pub::internal_models import ProducerRank, ProducerStage
 from pub::internal_models.checker_records import CHECKER_PROFILE
@@ -19,7 +19,7 @@ from pub::internal_models.records import (
 from store_path_conversion import snapshot, store_path
 from compiler_graph_records import output_index_key, prepare_evaluation, retire_output, reusable_evaluation
 from compiler_prepared_records import PreparedBodyRecordSource
-from compiler_source_projection import SourceProjectionRecord, raw_source_key
+from compiler_source_projection import SourceProjectionRecord, owner_source_key, raw_source_key
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from pub::incan_platform.error_text import store_result
 
@@ -118,6 +118,12 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     mut transaction = evaluated(base, stale, [changing])?
     rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
     _ = prepare_evaluation(transaction, "claim", rank, b"helper", receipt(base, held, [steady])?)?
+    dependent = key("body-ir", "function:dependent")
+    scope = ReadScope(snapshot=base.digest, profile=CHECKER_PROFILE)
+    mut staged = PreparedBodyRecordSource.open(scope)
+    staged.add(encode_record_key(stale)?, b"function:main")
+    prior = RecordRequest(key=stale, selection=RecordSelection.Field("value"))
+    _ = prepare_evaluation(transaction, "claim", rank, b"dependent", staged.receipt(scope, dependent, [prior])?)?
     _ = store_result(write_one(root, encode_record_key(changing.key)?, "after"))?
     mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
     current = store_result(order.home())?
@@ -131,6 +137,8 @@ pub def test_on_a_conflict_the_evaluations_that_hold_on_their_own_are_published(
     stale_slot = output_index_key(CHECKER_PROFILE, encode_record_key(stale)?)?
     assert store_result(get(published, held_slot))? is not None, "the evaluation that holds was not published"
     assert store_result(get(published, stale_slot))? is None, "the stale evaluation was published"
+    dependent_slot = output_index_key(CHECKER_PROFILE, encode_record_key(dependent)?)?
+    assert store_result(get(published, dependent_slot))? is None, "a reader of the stale output was published"
     assert reusable_evaluation(published, held, CHECKER_PROFILE)? is not None, "the independent evaluation needs work"
     rebuilt = store_result(commit(evaluated(published, stale, [changing])?))?
     assert reusable_evaluation(rebuilt, stale, CHECKER_PROFILE)? is not None, "the changed reader did not settle"
@@ -156,6 +164,80 @@ pub def test_an_output_another_request_retired_after_it_was_read_is_a_conflict()
     current = store_result(snapshot(root))?
     moved = settle_on_moved_view(base, current, transaction, unchanged(), nothing())?
     assert len(moved.stale) == 1, f"a retired output read left {moved.stale} stale"
+    return Ok(None)
+
+
+pub def test_a_real_change_preserves_cold_work_that_reads_its_own_staged_source() -> Result[None, str]:
+    """The independent helper in a new unit can survive a change to an external input its main function read."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    changing = dependency(root, "changing", "before")?
+    base = store_result(snapshot(root))?
+    stale = key("body-ir", "function:main")
+    helper = key("body-ir", "function:helper")
+    mut transaction = evaluated(base, stale, [changing])?
+
+    source = owner_source_key("origin", "src/main.incn", "function:helper")
+    evaluate_captured_source(base, transaction, helper, source, "cold helper")?
+    unread = raw_source_key("origin", "src/unread.incn")
+    unread_value = SourceProjectionRecord(key=unread, text="unread", start=0, end=0).encoded()?
+    stage_put(transaction, encode_record_key(unread)?, unread_value)
+
+    _ = store_result(write_one(root, encode_record_key(changing.key)?, "after"))?
+    mut order = store_result(PublicationOrder.acquire(SnapshotAdmission.for_store(store_path(root))))?
+    current = store_result(order.home())?
+    moved = settle_on_moved_view(base, current, transaction, [source], nothing())?
+    assert moved.stale == [encode_record_key(stale)?], "only the reader of the changed input is stale"
+    holding = match holding_evaluations(current, transaction)?:
+        Some(found) => found
+        None => return Err("the unrelated cold helper would be evaluated again")
+    published = store_result(order.commit([holding]))?.snapshot
+    assert reusable_evaluation(published, helper, CHECKER_PROFILE)? is not None, "the independent helper was lost"
+    assert store_result(get(published, encode_record_key(source)?))? is not None, "the helper's input was lost"
+    assert store_result(get(published, encode_record_key(unread)?))? is None, "an unread input was published"
+    return Ok(None)
+
+
+pub def test_a_captured_input_that_contradicts_the_view_is_not_kept() -> Result[None, str]:
+    """The retry cannot install a captured value over another publication's value or deletion."""
+    scratch = scratch_directory()?
+    root = scratch.path().joinpath("store")
+    _ = dependency(root, "steady", "before")?
+    base = store_result(snapshot(root))?
+    source = owner_source_key("origin", "src/main.incn", "function:helper")
+    source_key = encode_record_key(source)?
+    helper = key("body-ir", "function:helper")
+    mut transaction = begin_compared(base)
+    evaluate_captured_source(base, transaction, helper, source, "this request's value")?
+
+    mut other = begin(base)
+    other_value = SourceProjectionRecord(key=source, text="another request's value", start=0, end=0).encoded()?
+    stage_put(other, source_key, other_value)
+    current = store_result(commit(other))?
+    moved = settle_on_moved_view(base, current, transaction, [source], nothing())?
+    assert moved.stale == [source_key], "the captured record must conflict with the current one"
+    assert holding_evaluations(current, transaction)? is None, "the contradictory input's reader was kept"
+
+    mut deleting = begin(current)
+    stage_delete(deleting, source_key)
+    deleted = store_result(commit(deleting))?
+    assert holding_evaluations(deleted, transaction)? is None, "a deleted input's reader was kept"
+    return Ok(None)
+
+
+def evaluate_captured_source(
+    base: Snapshot, mut transaction: Transaction, output: RecordKey, source: RecordKey, text: str,
+) -> Result[None, str]:
+    """Stage an input and one checker evaluation that reads the exact staged value."""
+    source_key = encode_record_key(source)?
+    source_value = SourceProjectionRecord(key=source, text=text, start=0, end=0).encoded()?
+    stage_put(transaction, source_key, source_value)
+    scope = ReadScope(snapshot=base.digest, profile=CHECKER_PROFILE)
+    mut staged = PreparedBodyRecordSource.open(scope)
+    staged.add(source_key, source_value)
+    read = RecordRequest(key=source, selection=RecordSelection.Field("value"))
+    rank = ProducerRank(namespace=2, stage=ProducerStage.CheckBody, dependency=1)
+    _ = prepare_evaluation(transaction, "claim", rank, b"helper", staged.receipt(scope, output, [read])?)?
     return Ok(None)
 
 
