@@ -1,0 +1,18 @@
+"""Expose a reader whose path type comes from the standard library."""
+
+import std.fs as fs
+from std.fs import Path
+
+
+pub model Reader:
+    """Hold the text of the caller's path."""
+
+    pub text: str
+
+    pub def path(self) -> fs.Path:
+        """Return the caller's path.
+
+        Returns:
+            Path: The caller's path.
+        """
+        return Path(self.text)

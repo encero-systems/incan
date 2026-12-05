@@ -1,4 +1,4 @@
-# behavior: `incan tools metadata api PATH --format markdown` renders compact checked signatures (#3142), the type bounds that select overloads, and multiple bounds on one type parameter (#1033).
+# behavior: API Markdown renders checked module-qualified types (#3863), overload bounds, and multiple bounds (#1033)
 # cli-commands:
 #   tools metadata api src/main.incn --format markdown
 # expect-stdout:
@@ -13,6 +13,26 @@
 #   ```incan
 #   pub const LIMIT: int
 #   ```
+#
+#   ### `FALLBACK`
+#
+#   ```incan
+#   pub const FALLBACK: Option[Path]
+#   ```
+#
+#   ### `CandidatePath`
+#
+#   ```incan
+#   pub type CandidatePath = Path
+#   ```
+#
+#   ### `open_path`
+#
+#   ```incan
+#   pub def open_path(value: Path) -> Path
+#   ```
+#
+#   Return a path.
 #
 #   ### `Point`
 #
@@ -52,7 +72,17 @@
 
 """A small module for metadata."""
 
+import std.fs as fs
+
 pub const LIMIT: int = 3
+
+pub const FALLBACK: Option[fs.Path] = None
+
+pub type CandidatePath = fs.Path
+
+pub def open_path(value: fs.Path) -> fs.Path:
+    """Return a path."""
+    return value
 
 
 pub model Point:

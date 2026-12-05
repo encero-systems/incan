@@ -1,19 +1,27 @@
 //! Docstring parsing and validation against checked API declarations.
 
+use std::fmt::{self, Write};
+
+use super::type_names::{api_nominal_name, api_rust_type_name};
 use super::{
     ApiAlias, ApiDeclaration, ApiDocstring, ApiDocstringDiagnostic, ApiDocstringEntry, ApiDocstringReturn, ApiMethod,
     CallableDocFacts, CheckedApiMetadata, CompileError, DeclarationDocFacts, DecoratorMetadata, DocstringBuilder,
     DocstringSection, HashSet, SourceAnchor, SourceSpan, Span, TypeDocFacts, TypeRef,
 };
+use crate::typechecker::TypeCheckInfo;
 
-/// Validate parsed API docstrings across a checked metadata package.
-pub fn validate_checked_api_docstrings(package: &[CheckedApiMetadata]) -> Vec<ApiDocstringDiagnostic> {
+/// Validate parsed API docstrings across a package with the checked facts of each declaring module. A missing
+/// checked module is reported to the caller instead of comparing an internal name with authored documentation.
+pub fn validate_checked_api_docstrings<'a, E>(
+    package: &[CheckedApiMetadata],
+    checked_module: impl Fn(&[String]) -> Result<&'a TypeCheckInfo, E>,
+) -> Result<Vec<ApiDocstringDiagnostic>, E> {
     let aliases = package_aliases(package);
     let mut diagnostics = Vec::new();
     for module in package {
-        validate_module_docstrings(module, &aliases, &mut diagnostics);
+        validate_module_docstrings(module, checked_module(&module.module_path)?, &aliases, &mut diagnostics);
     }
-    diagnostics
+    Ok(diagnostics)
 }
 
 /// Parse a source docstring into structured API documentation.
@@ -119,6 +127,7 @@ pub(super) fn looks_like_type_spelling(text: &str) -> bool {
 /// Validate docstring coverage for declarations in one API metadata module.
 pub(super) fn validate_module_docstrings(
     module: &CheckedApiMetadata,
+    checked: &TypeCheckInfo,
     aliases: &[ApiAlias],
     diagnostics: &mut Vec<ApiDocstringDiagnostic>,
 ) {
@@ -132,6 +141,7 @@ pub(super) fn validate_module_docstrings(
                 CallableDocFacts {
                     params: &function.params,
                     return_type: &function.return_type,
+                    checked,
                     decorators: &function.decorators,
                     aliases: aliases_for_declaration(aliases, &module.module_path, &function.name),
                 },
@@ -207,6 +217,7 @@ pub(super) fn validate_module_docstrings(
                 CallableDocFacts {
                     params: &method.params,
                     return_type: &method.return_type,
+                    checked,
                     decorators: &method.decorators,
                     aliases: Vec::new(),
                 },
@@ -243,6 +254,7 @@ pub(super) fn validate_callable_docstring(
         declaration_name,
         docstring,
         facts.return_type,
+        facts.checked,
         diagnostics,
     );
     validate_decorator_entries(
@@ -339,6 +351,7 @@ pub(super) fn validate_return_docstring(
     declaration_name: &str,
     docstring: &ApiDocstring,
     return_type: &TypeRef,
+    checked: &TypeCheckInfo,
     diagnostics: &mut Vec<ApiDocstringDiagnostic>,
 ) {
     let Some(returns) = &docstring.returns else {
@@ -347,7 +360,7 @@ pub(super) fn validate_return_docstring(
     let Some(documented_type) = &returns.ty else {
         return;
     };
-    let checked_type = type_ref_doc_name(return_type);
+    let checked_type = type_ref_doc_name(return_type, checked);
     if documented_type != &checked_type {
         push_docstring_diagnostic(
             diagnostics,
@@ -553,51 +566,81 @@ pub(super) fn alias_targets_declaration(alias: &ApiAlias, module_path: &[String]
     false
 }
 
-/// Render a type reference as a docstring-facing type name.
-pub(super) fn type_ref_doc_name(ty: &TypeRef) -> String {
+/// Render a type reference in the established docstring syntax using checked declaration names for nominal keys.
+fn type_ref_doc_name(ty: &TypeRef, checked: &TypeCheckInfo) -> String {
+    fmt::from_fn(|f| write_type_ref_doc_name(f, ty, checked)).to_string()
+}
+
+/// Write nested type positions into one output, borrowing their checked nominal names from the declaring module.
+fn write_type_ref_doc_name(f: &mut fmt::Formatter<'_>, ty: &TypeRef, checked: &TypeCheckInfo) -> fmt::Result {
     match ty {
-        TypeRef::Named { name, .. } => name.clone(),
-        TypeRef::Trait { identity } => identity.declaration_name.clone(),
+        TypeRef::Named { name, .. } => f.write_str(api_nominal_name(name, checked)),
+        TypeRef::Trait { identity } => f.write_str(&identity.declaration_name),
         TypeRef::Applied { name, args, .. } => {
-            let args = args.iter().map(type_ref_doc_name).collect::<Vec<_>>().join(", ");
-            format!("{name}[{args}]")
+            write!(f, "{}[", api_nominal_name(name, checked))?;
+            write_type_ref_doc_list(f, args, ", ", checked)?;
+            f.write_char(']')
         }
         TypeRef::Function { params, return_type } => {
-            let params = params.iter().map(type_ref_doc_name).collect::<Vec<_>>().join(", ");
-            format!("({params}) -> {}", type_ref_doc_name(return_type))
+            f.write_char('(')?;
+            write_type_ref_doc_list(f, params, ", ", checked)?;
+            f.write_str(") -> ")?;
+            write_type_ref_doc_name(f, return_type, checked)
         }
-        TypeRef::TypeToken { inner } => format!("Type[{}]", type_ref_doc_name(inner)),
+        TypeRef::TypeToken { inner } => {
+            f.write_str("Type[")?;
+            write_type_ref_doc_name(f, inner, checked)?;
+            f.write_char(']')
+        }
         TypeRef::Tuple { elements } => {
-            let elements = elements.iter().map(type_ref_doc_name).collect::<Vec<_>>().join(", ");
-            format!("({elements})")
+            f.write_char('(')?;
+            write_type_ref_doc_list(f, elements, ", ", checked)?;
+            f.write_char(')')
         }
-        TypeRef::TypeParam { name } => name.clone(),
-        TypeRef::SelfType => "Self".to_string(),
+        TypeRef::TypeParam { name } => f.write_str(name),
+        TypeRef::SelfType => f.write_str("Self"),
         // RFC 164: a native reference reads as `Borrowed[T]` in every tool, and an exclusive one, published as a borrow
         // of a `mut`-marked type, as `BorrowedMut[T]`.
-        TypeRef::Ref { inner } => match inner.as_ref() {
-            TypeRef::MutParam { inner } => format!(
-                "{}[{}]",
-                incan_lang::lang::types::ownership::OwnershipMode::BorrowedMut.as_str(),
-                type_ref_doc_name(inner)
-            ),
-            inner => format!(
-                "{}[{}]",
-                incan_lang::lang::types::ownership::OwnershipMode::Borrowed.as_str(),
-                type_ref_doc_name(inner)
-            ),
-        },
-        TypeRef::MutParam { inner } => format!("mut {}", type_ref_doc_name(inner)),
-        TypeRef::Ownership { mode, inner } => format!("{}[{}]", mode.as_str(), type_ref_doc_name(inner)),
-        TypeRef::RustPath { path } => path.clone(),
-        TypeRef::NativeUnion(native) => native
-            .members
-            .iter()
-            .map(type_ref_doc_name)
-            .collect::<Vec<_>>()
-            .join(" | "),
-        TypeRef::Unknown => "Unknown".to_string(),
+        TypeRef::Ref { inner } => {
+            use incan_lang::lang::types::ownership::OwnershipMode;
+            let (mode, inner) = match inner.as_ref() {
+                TypeRef::MutParam { inner } => (OwnershipMode::BorrowedMut, inner.as_ref()),
+                inner => (OwnershipMode::Borrowed, inner),
+            };
+            write!(f, "{}[", mode.as_str())?;
+            write_type_ref_doc_name(f, inner, checked)?;
+            f.write_char(']')
+        }
+        TypeRef::MutParam { inner } => {
+            f.write_str("mut ")?;
+            write_type_ref_doc_name(f, inner, checked)
+        }
+        TypeRef::Ownership { mode, inner } => {
+            write!(f, "{}[", mode.as_str())?;
+            write_type_ref_doc_name(f, inner, checked)?;
+            f.write_char(']')
+        }
+        TypeRef::RustPath { path } => write!(f, "{}", api_rust_type_name(path, checked)),
+        TypeRef::NativeUnion(native) => write_type_ref_doc_list(f, &native.members, " | ", checked),
+        TypeRef::Unknown => f.write_str("Unknown"),
     }
+}
+
+/// Write child type references with the notation's separator and without intermediate strings.
+fn write_type_ref_doc_list(
+    f: &mut fmt::Formatter<'_>,
+    types: &[TypeRef],
+    separator: &str,
+    checked: &TypeCheckInfo,
+) -> fmt::Result {
+    if let Some((first, rest)) = types.split_first() {
+        write_type_ref_doc_name(f, first, checked)?;
+        for ty in rest {
+            f.write_str(separator)?;
+            write_type_ref_doc_name(f, ty, checked)?;
+        }
+    }
+    Ok(())
 }
 
 /// Build a source anchor for an API metadata span.

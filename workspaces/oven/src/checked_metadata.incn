@@ -123,7 +123,7 @@ pub def checked_metadata(request: MetadataRequest) -> Result[i32, str]:
     """Print the requested view; a model or registry the package does not hold is refused with the ones it does."""
     if request.view == MetadataView.Model:
         return print_model(request)
-    checked = checked_source(Path(request.path), request.view == MetadataView.Registry)?
+    checked = checked_source(Path(request.path), request.view == MetadataView.Api)?
     metadata = checked.metadata
     if request.view == MetadataView.Registry:
         match metadata.get("registry"):
@@ -226,10 +226,9 @@ pub model CheckedSource:
     pub registration: Option[JsonValue]
 
 
-def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
+def checked_source(path: Path, include_vocabulary: bool) -> Result[CheckedSource, str]:
     """
-    The library manifest of the package at or around `path`, as the compiler checks its source interface. An
-    inspection keeps the package's private registries, named by their source modules.
+    Inspect the checked source interface at or around `path`, including readable API types and the source's registries.
 
     1. Describe the source as a library unit and bind its exact dependencies.
     2. Read the checked source interface from this invocation's private directory.
@@ -249,12 +248,11 @@ def checked_source(path: Path, inspection: bool) -> Result[CheckedSource, str]:
         place_admitted_facts(ready.project_root, prepared.admitted, facts)?
     arguments = ["--source-interface", description.0, toolchain.sysroot, directory.0]
     mut check = arguments + ["--checked-metadata"]
-    vocabulary = ready.vocab_entry is not None and not inspection
+    vocabulary = include_vocabulary and ready.vocab_entry is not None
     claim = fingerprint(["checked-api-metadata", ready.package])?
-    if inspection:
-        check.append("--inspection")
-    elif vocabulary:
+    if vocabulary:
         check.extend(["--export-digest", claim])
+    check.append("--inspection")
     code = run_compiler(toolchain, check)?
     if code != 0:
         return Err(f"{unit.source}: the compiler could not check the source interface (exit {code})")

@@ -1,0 +1,9 @@
+[project]
+name = "refused_documented_newtype_return"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+path_reader = { path = "deps/path_reader" }

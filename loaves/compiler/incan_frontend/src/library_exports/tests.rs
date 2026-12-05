@@ -28,6 +28,7 @@ fn checked_foreign_generic_bound_retains_import_identity() {
             name: "Owned".to_string(),
             type_args: vec![],
         },
+        Vec::new(),
         &checker,
     );
     assert_eq!(bound.name, "::serde::de::DeserializeOwned");
