@@ -1,4 +1,4 @@
-# behavior: A subclass uses inherited constructor defaults and getters, and an inherited method dispatches its property reads on the child's receiver (#4021)
+# behavior: A subclass uses inherited constructor defaults and getters, preserves checked overloads, and dispatches inherited receiver aliases on the child (#4021)
 # expect-stdout:
 #   17
 #   20
@@ -9,6 +9,10 @@
 #   10
 #   12
 #   10
+#   10
+#   11
+#   23
+#   20
 
 class Parent:
     pub value: int
@@ -20,6 +24,12 @@ class Parent:
     pub def read(self) -> int:
         return self.reported
 
+    pub def read_if(self, enabled: bool) -> int:
+        if enabled:
+            alias = self
+            return alias.read()
+        return 0
+
     def adjusted(self) -> int:
         return self.offset
 
@@ -27,6 +37,15 @@ class Parent:
         match extra:
             Some(amount) => return [self.adjusted() + amount]
             None => return [self.adjusted()]
+
+    pub def read_with(self, amount: int) -> int:
+        return self.value + amount
+
+    pub def read_with(self, label: str) -> int:
+        return self.value + len(label)
+
+    pub def combined_read(self) -> int:
+        return self.read_with(3) + self.read_with("four")
 
     @staticmethod
     pub def increment() -> int:
@@ -42,6 +61,12 @@ class Child extends Parent:
 class Grandchild extends Child:
     pub property reported -> int:
         return self.value + self.tag + 13
+
+    pub def read_with(self, amount: int) -> int:
+        return self.value + self.tag + amount
+
+    pub def read_with(self, label: str) -> int:
+        return self.value + self.tag + len(label)
 
 @derive(Eq)
 class Forward extends Later:
@@ -71,3 +96,7 @@ def main() -> None:
     println(Child(value=0).readings()[0])
     println(Child(value=0).readings(Some(2))[0])
     println(Child.increment())
+    println(Child(value=7).read_with(3))
+    println(Child(value=7).read_with("four"))
+    println(Grandchild(value=7, tag=1).combined_read())
+    println(derived.read_if(true))

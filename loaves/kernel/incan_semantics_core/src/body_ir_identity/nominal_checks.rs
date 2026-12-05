@@ -5,7 +5,7 @@ use super::{
     IncanPrimitiveType, IncanType, NominalDeclaration, SemanticSourceTargetKind, SymbolNamespace, ValueEnumDeclaration,
     declares_member, nominal_receiver_type,
 };
-use crate::body_ir::{Body, LocalOrigin};
+use crate::body_ir::{Body, ClassMethodImplementation, LocalOrigin};
 
 /// A checked instance body participates in receiver dispatch. An associated callable keeps its declaration owner.
 fn class_receiver_member(body: &Body) -> Option<&CanonicalSymbolId> {
@@ -31,6 +31,31 @@ fn class_receiver_members<'a>(
         .chain(module.inherited_receiver_bodies.iter().map(std::sync::Arc::as_ref))
         .filter_map(class_receiver_member)
         .filter(|member| member.origin == owner.canonical.origin && declares_member(&owner.canonical, member))
+}
+
+/// Validate the check's exact overload identity in the nearest declaring class. When that class still owns the
+/// original slot, selecting a sibling overload would change what the checked call means.
+fn is_nearest_class_implementation(
+    chain: &[(&BodyIrModule, &NominalDeclaration)],
+    slot: &ClassMethodImplementation,
+) -> bool {
+    for (module, owner) in chain {
+        let mut declares_slot = false;
+        let mut retains_implementation = false;
+        for member in class_receiver_members(module, owner)
+            .filter(|member| member.kind == slot.method.kind && member.declaration_name == slot.method.declaration_name)
+        {
+            if member == &slot.method {
+                return slot.method == slot.implementation;
+            }
+            declares_slot = true;
+            retains_implementation |= member == &slot.implementation;
+        }
+        if declares_slot {
+            return retains_implementation;
+        }
+    }
+    false
 }
 
 impl BodyIrModule {
@@ -369,12 +394,7 @@ impl BodyIrModule {
             .all(|record| {
                 slots.contains(&record.method)
                     && recorded.insert(&record.method)
-                    && chain.iter().find_map(|(module, owner)| {
-                        class_receiver_members(module, owner).find(|member| {
-                            member.kind == record.method.kind
-                                && member.declaration_name == record.method.declaration_name
-                        })
-                    }) == Some(&record.implementation)
+                    && is_nearest_class_implementation(&chain, record)
                     && !chain.iter().any(|(module, _)| {
                         module.decorated_bindings.iter().any(|binding| {
                             binding.original_body.canonical.as_ref() == Some(&record.method)

@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet};
 use super::TypeChecker;
 use super::type_info::BodyIrClassInheritance;
 use crate::ast::{Declaration, Program};
-use crate::symbols::{ClassInfo, TypeInfo};
+use crate::symbols::{ClassInfo, MethodInfo, TypeInfo};
 use incan_semantics_core::SymbolOrigin;
 use incan_semantics_core::body_ir::{ClassInheritance, ClassMethodImplementation};
 
@@ -52,37 +52,16 @@ impl TypeChecker {
             if !inheritable_layout(info, ancestor) {
                 return None;
             }
-            for (slot, method) in &ancestor.methods {
-                if method.receiver.is_none() {
-                    continue;
+            for slot in ancestor.methods.keys() {
+                let methods = class_method_overloads(ancestor, slot)?;
+                let selected = class_method_overloads(info, slot)?;
+                for method in methods.iter().filter(|method| method.receiver.is_some()) {
+                    let implementation = self.inherited_class_overload(method, methods.len(), selected)?;
+                    members.insert(
+                        self.checked_receiver_method(slot, method)?,
+                        self.checked_receiver_method(slot, implementation)?,
+                    );
                 }
-                let selected = info.methods.get(slot)?;
-                if !method.has_body
-                    || method.alias_of.is_some()
-                    || method.params.iter().any(|param| param.is_partial_preset)
-                    || selected.receiver.is_none()
-                    || ancestor
-                        .method_overloads
-                        .get(slot)
-                        .is_some_and(|methods| methods.len() != 1)
-                    || info
-                        .method_overloads
-                        .get(slot)
-                        .is_some_and(|methods| methods.len() != 1)
-                    || self
-                        .type_info
-                        .declarations
-                        .decorated_method_bindings
-                        .contains_key(&(method.owner.as_deref()?.to_string(), slot.clone()))
-                    || self
-                        .type_info
-                        .declarations
-                        .decorated_method_bindings
-                        .contains_key(&(selected.owner.as_deref()?.to_string(), slot.clone()))
-                {
-                    return None;
-                }
-                members.insert(method.identity.as_ref()?, selected.identity.as_ref()?);
             }
             for (slot, property) in &ancestor.properties {
                 members.insert(
@@ -109,6 +88,54 @@ impl TypeChecker {
             field_identities,
         })
     }
+
+    /// Preserve the original overload when a class inherits the group and select a unique checked call shape when
+    /// the nearest class declares an overriding group. A lone override keeps the existing single-member rule.
+    fn inherited_class_overload<'a>(
+        &self,
+        method: &MethodInfo,
+        previous_count: usize,
+        selected: &'a [MethodInfo],
+    ) -> Option<&'a MethodInfo> {
+        if let Some(exact) = selected.iter().find(|candidate| candidate.identity == method.identity) {
+            return Some(exact);
+        }
+        if previous_count == 1 && selected.len() == 1 {
+            return selected.first();
+        }
+        let mut compatible = selected
+            .iter()
+            .filter(|candidate| self.method_overload_shapes_conflict(method, candidate));
+        let implementation = compatible.next()?;
+        compatible.next().is_none().then_some(implementation)
+    }
+
+    /// Only concrete receiver bodies with an original declaration can participate in inherited instance dispatch.
+    fn checked_receiver_method<'a>(
+        &self,
+        slot: &str,
+        method: &'a MethodInfo,
+    ) -> Option<&'a incan_semantics_core::CanonicalSymbolId> {
+        (method.receiver.is_some()
+            && method.has_body
+            && method.alias_of.is_none()
+            && !method.params.iter().any(|param| param.is_partial_preset)
+            && !self
+                .type_info
+                .declarations
+                .decorated_method_bindings
+                .contains_key(&(method.owner.as_deref()?.to_string(), slot.to_string())))
+        .then_some(method.identity.as_ref()?)
+    }
+}
+
+/// A checked method table records each overload's identity, including when a whole group is inherited unchanged.
+fn class_method_overloads<'a>(class: &'a ClassInfo, name: &str) -> Option<&'a [MethodInfo]> {
+    class
+        .method_overloads
+        .get(name)
+        .map(Vec::as_slice)
+        .or_else(|| class.methods.get(name).map(std::slice::from_ref))
 }
 
 /// The parent's storage must be the checked prefix of the child's layout with the original field identities.
