@@ -185,7 +185,9 @@ fn operand_type(operand: &bir::Operand, locals: &[bir::LocalDecl]) -> Option<Inc
         bir::Operand::Constant(value) => {
             let primitive = match value {
                 bir::Constant::Int(_) => IncanPrimitiveType::Int,
-                bir::Constant::Float(_) => IncanPrimitiveType::Float,
+                bir::Constant::Float(_) | bir::Constant::TypedNumeric(bir::TypedNumericConstant::F64 { .. }) => {
+                    IncanPrimitiveType::Float
+                }
                 bir::Constant::Bool(_) => IncanPrimitiveType::Bool,
                 bir::Constant::Str(_) => IncanPrimitiveType::Str,
                 bir::Constant::Bytes(_) => IncanPrimitiveType::Bytes,

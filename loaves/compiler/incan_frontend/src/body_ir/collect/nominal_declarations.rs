@@ -454,9 +454,9 @@ pub(super) fn checked_trait_adoptions(
 }
 
 /// Retain a newtype's checked carrier as one canonical tuple slot, with declaration-owned placeholders that only
-/// checked concrete uses may specialize. Integer primitive constraints retain a raw carrier layout while construction
-/// sites retain their validation. Source hooks retain canonical checked ingress, including on generic owners.
-/// String Deserialize hooks retain a separate reconstruction selection. Noninteger constraints remain refused.
+/// checked concrete uses may specialize. Constrained primitives retain a raw carrier layout while construction sites
+/// retain their validation. Source hooks retain canonical checked ingress, including on generic owners. String
+/// Deserialize hooks retain a separate reconstruction selection.
 pub(super) fn collect_plain_newtype(
     span: ast::Span,
     newtype: &ast::NewtypeDecl,
@@ -473,9 +473,6 @@ pub(super) fn collect_plain_newtype(
         return None;
     }
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, type_info, &facts.type_params);
-    if !facts.constraints.is_empty() && underlying != IncanType::Primitive(IncanPrimitiveType::Int) {
-        return None;
-    }
     let mut derives = facts.automatic_derives.clone();
     if matches!(
         underlying,
