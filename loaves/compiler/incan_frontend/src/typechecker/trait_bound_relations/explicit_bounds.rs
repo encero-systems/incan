@@ -76,7 +76,27 @@ impl TypeChecker {
         }
     }
 
-    /// Return whether a type satisfies one explicit bound, including generic trait arguments.
+    /// Check a boundary that requires declaration authority for body-supplied capabilities.
+    pub(in crate::typechecker) fn type_argument_satisfies_declared_bound_info(
+        &self,
+        ty: &ResolvedType,
+        bound: &TypeBoundInfo,
+        bindings: &HashMap<String, ResolvedType>,
+    ) -> bool {
+        if let Some(placeholder) = self.active_type_param_name(ty)
+            && (self.callable_body_bound_trait(bound).is_some()
+                || !bound.type_args.is_empty()
+                    && bound
+                        .module_path
+                        .as_deref()
+                        .and_then(|p| p.first())
+                        .is_some_and(|root| root == stdlib::STDLIB_ROOT))
+        {
+            return self.active_type_param_declares_bound_info(placeholder, bound, bindings);
+        }
+        self.type_satisfies_explicit_bound_info(ty, bound, bindings)
+    }
+
     ///
     /// An `Eq` or `Hash` bound the checker inferred from a callable's body (#1758) holds unless the derive relation
     /// knows the type lacks the derive.

@@ -472,11 +472,7 @@ impl TypeChecker {
             return Some((trait_info, Vec::new()));
         }
 
-        let resolved_args: Vec<ResolvedType> = bound
-            .type_args
-            .iter()
-            .map(|arg| self.resolve_type_checked(arg))
-            .collect();
+        let resolved_args = self.resolve_trait_application_arguments(trait_name, bound, adoption_span);
         if resolved_args.len() != trait_info.type_params.len() {
             self.errors.push(errors::trait_adoption_bound_arity_mismatch(
                 trait_name,

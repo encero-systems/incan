@@ -251,6 +251,191 @@ fn assert_applied_bound(check: &str) -> Result<(), Box<dyn std::error::Error>> {
 
 /// Reject an argument that does not adopt the required instantiation at this position (#3884).
 #[test]
+fn applied_bound_active_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"def receive[U](value: Holder[U]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_adoption() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub trait Parent[T with Payload[Path]]:
+    def marker(self) -> int
+
+pub model Adopter with Parent[DoesNotAdopt]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_alias_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub type Wrapped[T with Payload[Path]] = list[T]
+
+def receive(value: Wrapped[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_alias_target() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub type Wrapped = Holder[DoesNotAdopt]
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_applied_bound_argument() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub trait Parent[T with Payload[Path]]:
+    def marker(self) -> int
+
+pub def receive[T with Parent[DoesNotAdopt]](value: T) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_doubly_nested_bound() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub model Envelope[T with Payload[Path]]:
+    pub value: T
+
+def receive(value: list[list[Envelope[DoesNotAdopt]]]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_enum_payload() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub enum Choice:
+    Value(Holder[DoesNotAdopt])
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_explicit_class() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub class Boxed[T with Payload[Path]]:
+    pub value: T
+
+def main() -> None:
+    value = Boxed[DoesNotAdopt](value=DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_explicit_model() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+def main() -> None:
+    value = Holder[DoesNotAdopt](value=DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_explicit_newtype() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub type Wrapped[T with Payload[Path]] = newtype T
+
+def main() -> None:
+    value = Wrapped[DoesNotAdopt](DoesNotAdopt(value=1))
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_field() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub model Envelope:
+    pub value: Holder[DoesNotAdopt]
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
 fn applied_bound_inferred_class() -> Result<(), Box<dyn std::error::Error>> {
     assert_applied_bound(
         r#"pub model DoesNotAdopt:
@@ -295,6 +480,262 @@ def main() -> None:
     println(1)
 "#,
     )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_local_annotation() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+def main() -> None:
+    value: Option[Holder[DoesNotAdopt]] = None
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_nested() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub trait Parent[T]:
+    def marker(self) -> int
+
+pub model Outer[T with Parent[list[Holder[DoesNotAdopt]]]]:
+    pub value: T
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_newtype_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub type Wrapped[T with Payload[Path]] = newtype T
+
+def receive(value: Wrapped[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_newtype_underlying() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub type Wrapped = newtype Holder[DoesNotAdopt]
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+def receive(value: Holder[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_return() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+def create() -> Option[Holder[DoesNotAdopt]]:
+    return None
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_supertrait() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub trait Parent[T with Payload[Path]]:
+    def marker(self) -> int
+
+pub trait Child with Parent[DoesNotAdopt]:
+    def extra(self) -> int
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_written_class() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub class Boxed[T with Payload[Path]]:
+    pub value: T
+
+def receive(value: Boxed[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_written_enum() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"pub model DoesNotAdopt:
+    pub value: int
+
+pub enum Choice[T with Payload[Path]]:
+    Value(T)
+
+def receive(value: Choice[DoesNotAdopt]) -> None:
+    pass
+
+def main() -> None:
+    println(1)
+"#,
+    )
+}
+
+/// Reject an argument that does not adopt the required instantiation at this position (#3884).
+#[test]
+fn applied_bound_wrong_instantiation() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        r#"model DoesNotAdopt with Payload[int]:
+    value: int
+
+    def marker(self) -> int:
+        return self.value
+
+def reject(value: Holder[DoesNotAdopt]) -> None:
+    pass
+"#,
+    )
+}
+
+/// A union's normalized arm order leaves the diagnostic on the written argument in its own arm (#3884).
+#[test]
+fn applied_bound_in_union_arm() -> Result<(), Box<dyn std::error::Error>> {
+    assert_applied_bound(
+        "model DoesNotAdopt:\n    value: int\n\ndef reject(value: int | Holder[DoesNotAdopt]) -> None:\n    pass\n",
+    )
+}
+
+/// Module-qualified annotations and constructions use the bound of the selected declaration (#3884).
+#[test]
+fn module_qualified_instantiation_checks_the_provider_bound() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = parse(
+        r#"
+pub trait Payload[T]:
+    def marker(self) -> int
+
+pub model Holder[T with Payload[int]]:
+    pub value: T
+
+pub model Good with Payload[int]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+
+pub model Wrong with Payload[str]:
+    pub value: int
+
+    def marker(self) -> int:
+        return self.value
+"#,
+    )?;
+    let dependencies = [("provider", &provider)];
+    let accepts = parse(
+        "import provider as p\n\ndef take(value: p.Holder[p.Good]) -> None:\n    pass\n\ndef main() -> None:\n    take(p.Holder[p.Good](value=p.Good(value=1)))\n",
+    )?;
+    TypeChecker::new()
+        .check_test_program_with_imports(&accepts, &dependencies)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    for (checked, expected_span) in [
+        ("def take(value: p.Holder[p.Wrong]) -> None:\n    pass\n", "p.Wrong"),
+        (
+            "def main() -> None:\n    p.Holder[p.Wrong](value=p.Wrong(value=1))\n",
+            "p.Wrong",
+        ),
+        (
+            "def main() -> None:\n    p.Holder(value=p.Wrong(value=1))\n",
+            "p.Holder(value=p.Wrong(value=1))",
+        ),
+    ] {
+        let source = format!("import provider as p\n\n{checked}");
+        let error = one_type_error(&source, &dependencies)?;
+        assert!(error.message.contains("Payload[Int]"), "{}", error.message);
+        assert_eq!(source.get(error.span.start..error.span.end), Some(expected_span));
+    }
+    Ok(())
+}
+
+/// An applied bound substitutes an argument supplied to the same nominal's earlier parameter (#3884).
+#[test]
+fn nominal_bound_substitutes_a_sibling_parameter() -> Result<(), Box<dyn std::error::Error>> {
+    let declarations = r#"
+trait Payload[T]:
+    def marker(self) -> int
+
+model Holder[Item, Source with Payload[Item]]:
+    source: Source
+
+model Reading with Payload[int]:
+    def marker(self) -> int:
+        return 1
+"#;
+    let accepted = format!("{declarations}\ndef keep(value: Holder[int, Reading]) -> None:\n    pass\n");
+    TypeChecker::new()
+        .check_test_program(&parse(&accepted)?)
+        .map_err(|errors| format!("{errors:?}"))?;
+
+    let refused = format!("{declarations}\ndef reject(value: Holder[str, Reading]) -> None:\n    pass\n");
+    let error = one_type_error(&refused, &[])?;
+    assert!(error.message.contains("Payload[Str]"), "{}", error.message);
+    assert_eq!(refused.get(error.span.start..error.span.end), Some("Reading"));
+    Ok(())
 }
 
 /// An imported builtin bound and its ambient spelling prove the same requirement across declaration scopes.

@@ -1,0 +1,9 @@
+# behavior: A module-qualified construction honors the compiled Loaf's applied bound (#3884).
+# expect-diagnostic: INCAN-T0001
+
+import pub::provider as p
+
+
+def main() -> None:
+    """Supply an adopter of Payload[str] to a constructor requiring Payload[int]."""
+    _ = p.Holder[p.Wrong](value=p.Wrong(value=1))
