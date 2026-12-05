@@ -1,0 +1,7 @@
+def first() -> int:
+    """Record when the earlier argument reaches its source module."""
+    println("first")
+    return 1
+
+
+pub static FIRST: int = first()

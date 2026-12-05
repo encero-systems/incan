@@ -279,6 +279,7 @@ pub(in crate::body_ir) fn collect_type_aliases(
 /// Retain every static of this module: a primitive or primitive-collection literal, whose initialization has no
 /// user-visible effects, keeps its literal initializer; any other checked initializer is lowered as a computed body
 /// evaluated where legacy initializes the static (see [`bir::StaticInitializer::Computed`]).
+/// A function-valued static retains its declared signature, which also types every read of the storage.
 pub(in crate::body_ir) fn collect_statics(
     program: &ast::Program,
     lowering_facts: &BodyIrLoweringFacts<'_, '_>,
@@ -293,7 +294,15 @@ pub(in crate::body_ir) fn collect_statics(
             };
             let ty = registry_descriptions::initialization_type(storage, type_info)
                 .or_else(|| registry_effects::entry_type(storage, declaration.span, type_info))
-                .or_else(|| type_info.expr_type(storage.value.span).map(semantic_type_from_resolved))?;
+                .or_else(|| {
+                    let checked = type_info.expr_type(storage.value.span)?;
+                    let storage_type = if matches!(checked, ResolvedType::Function(..)) {
+                        type_info.value_destination_type(storage.value.span).unwrap_or(checked)
+                    } else {
+                        checked
+                    };
+                    Some(semantic_type_from_resolved(storage_type))
+                })?;
             let canonical = type_info
                 .declarations
                 .declaration_identities
