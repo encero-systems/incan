@@ -372,8 +372,9 @@ impl CompilationSession {
     }
 
     /// Checked metadata starts no native work: the paths no cache holds take the extraction a build of the project
-    /// admitted for the same request, from the facts index Oven placed beside the description. Without one, each crate
-    /// of those paths is marked as having no admitted facts, and the checker refuses its imported items.
+    /// admitted for the same request, from the facts index Oven placed beside the description. Bindings that only
+    /// identify the old build are withheld from lookup. Without an extraction, each uncovered crate is marked as
+    /// having no admitted facts, and the checker refuses its imported items.
     fn resolve_admitted_rust_facts(&mut self, paths: &BTreeSet<String>) -> CliResult<()> {
         let uncovered = self.uncovered_rust_paths(paths)?;
         if uncovered.is_empty() {
@@ -381,7 +382,12 @@ impl CompilationSession {
         }
         let loaves = Arc::make_mut(&mut self.loaves);
         match crate::rust_abi::admitted_path_facts(&self.unit, &uncovered) {
-            Some(cache) => loaves.add_rust_fact_cache(&uncovered, Arc::new(cache)),
+            Some(admitted) => {
+                for name in admitted.withheld {
+                    loaves.mark_unadmitted_rust(incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(&name));
+                }
+                loaves.add_rust_fact_cache(&uncovered, Arc::new(admitted.cache));
+            }
             None => {
                 for crate_name in uncovered.iter().filter_map(|path| path.split("::").next()) {
                     let missing = incan_frontend::unadmitted_rust::UnadmittedRustCrate::missing(crate_name);

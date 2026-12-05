@@ -143,7 +143,12 @@ pub struct UnitDescription {
     pub not_prepared_loaves: Vec<String>,
     /// Local Rust crates whose facts checked metadata may not read, each with why: Oven found no build of the project
     /// that admitted them, or an input of the crate's library changed since. The checker refuses their imported items.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        default,
+        rename = "rust_admission_refusals",
+        alias = "unadmitted_rust",
+        skip_serializing_if = "Vec::is_empty"
+    )]
     pub unadmitted_rust: Vec<incan_frontend::unadmitted_rust::UnadmittedRustCrate>,
     /// Stable missing-trust stop retained for editor presentation while code-free analysis continues.
     #[serde(default)]

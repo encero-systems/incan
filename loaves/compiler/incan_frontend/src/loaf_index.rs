@@ -1108,7 +1108,8 @@ impl LoafIndex {
     /// Resolve one projection through the common Rust-fact lookup order, without adding a parallel memo or provider
     /// traversal. A private indexed snapshot belongs to its producer's closure, where visible paths and
     /// implementations can differ from the unit's. For a crate the unit declares, only explicit dependency reexports
-    /// precede the unit's own caches and extraction.
+    /// precede the unit's own caches and extraction. A checked metadata extraction can attest current imports from
+    /// a build that also contained unavailable crates. Its contents cannot answer for those roots.
     fn resolve_rust_fact<T>(
         &self,
         canonical_path: &str,
@@ -1173,11 +1174,13 @@ impl LoafIndex {
                 return Some(item);
             }
         }
-        for cache in &self.rust_fact_caches {
-            if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
-                PathBuf::from("the bounded Rust facts cache")
-            }) {
-                return Some(item);
+        if !self.unadmitted_rust.contains_key(root) {
+            for cache in &self.rust_fact_caches {
+                if let Some(item) = self.cache_fact(read_cache(cache, canonical_path), || {
+                    PathBuf::from("the bounded Rust facts cache")
+                }) {
+                    return Some(item);
+                }
             }
         }
         #[cfg(test)]

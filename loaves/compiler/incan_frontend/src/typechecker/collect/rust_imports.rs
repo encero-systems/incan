@@ -143,24 +143,25 @@ impl TypeChecker {
         // rustc read the crate and found no public item at the path, so the import names nothing. The binding still
         // stands, so its uses are not also refused as unknown names, but it grants no callable, value or trait
         // authority.
-        let absent = info.metadata.is_none() && self.loaves.rust_path_is_absent(&info.path);
+        let unadmitted = info
+            .metadata
+            .is_none()
+            .then(|| self.loaves.unadmitted_rust(&info.crate_name))
+            .flatten();
+        let refused = unadmitted.is_some();
+        let absent = !refused && info.metadata.is_none() && self.loaves.rust_path_is_absent(&info.path);
         if absent {
             self.errors
                 .push(errors::rust_item_not_in_crate(&info.crate_name, &info.path, span));
         }
         // Checked metadata reads only the facts a build of the project admitted, so an item of a local crate it has
         // none for is refused with what to do instead. Its binding stands as an absent item's does.
-        let unadmitted = match (&info.metadata, info.binding) {
-            (None, kind) if !absent && kind != RustImportBindingKind::CrateRoot => {
-                self.loaves.unadmitted_rust(&info.crate_name).cloned()
-            }
-            _ => None,
-        };
-        if let Some(crate_facts) = &unadmitted {
+        if let Some(crate_facts) = unadmitted {
             self.errors.push(errors::rust_item_without_admitted_facts(
                 &info.crate_name,
                 &info.path,
                 &crate_facts.changed_inputs(),
+                &crate_facts.linked,
                 span,
             ));
         }
@@ -180,7 +181,7 @@ impl TypeChecker {
             }
         }
         let symbol_id = self.define_rust_import_symbol(name.clone(), info.clone(), span);
-        if absent || unadmitted.is_some() || !self.symbols.is_active_lookup_binding(symbol_id) {
+        if absent || refused || !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
         // An import with a declared method surface is a trait Rust method lookup can use. An import with no
