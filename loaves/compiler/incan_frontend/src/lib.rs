@@ -52,5 +52,6 @@ mod test_rows;
 pub mod testing_markers;
 pub mod trace_flags;
 pub mod typechecker;
+pub mod unadmitted_rust;
 pub mod vocab_ast_bridge;
 pub mod vocab_desugar_pass;

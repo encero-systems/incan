@@ -273,6 +273,39 @@ pub fn rust_item_not_in_crate(crate_name: &str, canonical_path: &str, span: Span
         .with_hint("Check the item's spelling, or select a crate version or feature that declares it")
 }
 
+/// A `rust::` import of a local crate checked metadata has no admitted facts for. Checked metadata starts no native
+/// work, so it reads only the facts a build of the project admitted. `changed` names what no longer matches the
+/// crate's build, in words; it is empty when no build admitted facts for the crate.
+pub fn rust_item_without_admitted_facts(
+    crate_name: &str,
+    canonical_path: &str,
+    changed: &str,
+    span: Span,
+) -> CompileError {
+    let item = canonical_path
+        .strip_prefix(crate_name)
+        .and_then(|rest| rest.strip_prefix("::"))
+        .unwrap_or(canonical_path);
+    let note = if changed.is_empty() {
+        format!(
+            "Checked metadata starts no native work: it reads the Rust facts a build of this project admitted, and no \
+             build admitted facts for crate `{crate_name}`"
+        )
+    } else {
+        format!(
+            "Checked metadata starts no native work: it reads the Rust facts a build of this project admitted, and \
+             {changed} changed since crate `{crate_name}` was built"
+        )
+    };
+    CompileError::new(
+        format!("Rust item `{item}` of crate `{crate_name}` has no admitted facts"),
+        span,
+    )
+    .with_stable_code("INCAN-T0138")
+    .with_note(note)
+    .with_hint("Build the project once, then ask for its metadata again")
+}
+
 /// Rust `core`/`alloc` imports are reserved for future no_std/target work.
 pub fn unsupported_rust_core_alloc(crate_name: &str, span: Span) -> CompileError {
     CompileError::new(

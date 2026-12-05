@@ -431,7 +431,8 @@ def test_readmission_asks_the_builder_for_the_rewritten_home() -> Result[None, s
 def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[None, str]:
     """
     A relinked installation names its driver and Rust ABI cache relative to the toolchain, as an installed one does, so
-    a copied or moved home uses and packs its own driver, never the one in the home it was relinked in.
+    a copied or moved home uses and packs its own driver, never the one in the home it was relinked in. It names the
+    unit schema the driver reads.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     toolchain = temporary.path().joinpath("home").joinpath(TOOLCHAIN_DIRECTORY)
@@ -457,7 +458,9 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     suffix = paired_driver_suffix(driver_digest, digest(linker)?)
     name = f"incan-rustc-driver-{suffix}"
     sysroot = fixture_sysroot(toolchain)?
-    _ = install_driver(toolchain, selected.executable, selected.companion, sysroot.0, fixture_standard_abi)?
+    _ = install_driver(
+        toolchain, selected.executable, selected.companion, sysroot.0, fixture_standard_abi, "unadmitted_rust",
+    )?
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
     driver = required_text(manifest, "driver")?
@@ -467,6 +470,8 @@ def test_a_relinked_manifest_names_its_driver_from_the_toolchain() -> Result[Non
     cache = json_result(caches[0].expect_str())?
     abi_digest = hexlify(sha256.digest(b"abi"))
     assert cache == f"rust-abi/std-{abi_digest}.rustabi", cache
+    schema = required_text(manifest, "unit_descriptor_schema")?
+    assert schema == "unadmitted_rust", schema
     return Ok(None)
 
 
@@ -491,6 +496,7 @@ def test_a_relink_drops_the_bundle_compiler_record_pin() -> Result[None, str]:
     text = read(toolchain.joinpath("toolchain.json"))?
     manifest = json_result(JsonValue.parse(text))?
     assert manifest.get("compiler_records") == None, text
+    assert manifest.get("unit_descriptor_schema") == None, text
     return Ok(None)
 
 

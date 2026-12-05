@@ -39,6 +39,7 @@ from std.fs import Path
 from std.encoding.hex import hexlify
 from std.hash import sha256
 from std.json import JsonValue
+from pub::internal_models.unit_document import unit_schema, unit_schema_fields
 from files import read_json
 from home_paths import TOOLCHAIN, home, toolchain_directory as selected_toolchain_directory
 from target_selection import cross_target
@@ -136,8 +137,28 @@ pub def toolchain_directory() -> Result[Path, str]:
 
 
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
-    """Select the compiler from the same admitted installation page every ordinary command reads."""
-    return Ok(installation(directory)?.toolchain.select())
+    """
+    Select the compiler from the same admitted installation page every ordinary command reads, refusing one that reads
+    a unit schema newer than this Oven's.
+    """
+    selected = installation(directory)?.toolchain.select()
+    require_known_unit_schema(directory, selected.unit_descriptor_schema)?
+    return Ok(selected)
+
+
+pub def require_known_unit_schema(directory: Path, schema: str) -> Result[None, str]:
+    """
+    Refuse a compiler that reads a unit schema newer than this Oven's, naming both: this Oven cannot write it, and
+    giving that compiler the JSON description would hide that the two are of different generations. A compiler that
+    names this Oven's schema, an earlier one or none is accepted.
+    """
+    if schema == "" or schema in unit_schema_fields():
+        return Ok(None)
+    return Err(
+        f"{directory.0}: its compiler reads the unit schema whose newest field is `{schema}`, newer than this Oven's, "
+        + f"whose newest field is `{unit_schema()}`; an Oven and a compiler of different generations cannot build "
+        + "together, so build Oven with this toolchain",
+    )
 
 
 pub def installation(directory: Path) -> Result[Installation, str]:
@@ -424,6 +445,7 @@ def toolchain_of(document: JsonValue, directory: Path) -> Result[Toolchain, list
             namespace_references=optional_flag(document, "namespace_references")?,
             retain_checked_modules=optional_flag(document, "retain_checked_modules")?,
             editor_document=optional_flag(document, "editor_document")?,
+            unit_descriptor_schema=optional_text(document, "unit_descriptor_schema")?,
             console="",
             worker_generation="",
             native_closures=NativeClosureInput(),

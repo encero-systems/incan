@@ -1,0 +1,53 @@
+"""
+Local Rust crates whose facts checked metadata may not read, as the unit description names them to the compiler. The
+compiler writes the refusal's words from these values; Oven never refuses on their account.
+"""
+
+from std.json import JsonValue
+
+
+pub enum UnadmittedReason(str):
+    """Why checked metadata may not read a local Rust crate's facts."""
+
+    # No build of the project admitted facts for the crate.
+    Missing = "missing"
+    # A build admitted facts, but an input of the crate's library changed since.
+    Stale = "stale"
+
+
+pub enum RustInputKind(str):
+    """A kind of input a local Rust library is built from, as its producer key names it, in the key's order."""
+
+    Compiler = "compiler"
+    Command = "command"
+    Sources = "sources"
+    Artifacts = "artifacts"
+    Environment = "environment"
+
+
+pub model UnadmittedRust:
+    """One local Rust crate checked metadata may not read the facts of, and why."""
+
+    pub crate_name: str
+    pub reason: UnadmittedReason
+    # For a stale crate, each kind of input that no longer matches its build.
+    pub changed: list[RustInputKind] = []
+
+    pub def to_json(self) -> JsonValue:
+        """The description's entry for this crate."""
+        return JsonValue.object({
+            "crate": JsonValue.string(self.crate_name),
+            "reason": JsonValue.string(self.reason.value()),
+            "changed": JsonValue.array([JsonValue.string(kind.value()) for kind in self.changed]),
+        })
+
+
+pub def input_kind(name: str) -> Option[RustInputKind]:
+    """The kind a producer key's part line names, or `None` for a kind the compiler does not describe."""
+    for kind in [
+        RustInputKind.Compiler, RustInputKind.Command, RustInputKind.Sources, RustInputKind.Artifacts,
+        RustInputKind.Environment,
+    ]:
+        if kind.value() == name:
+            return Some(kind)
+    return None

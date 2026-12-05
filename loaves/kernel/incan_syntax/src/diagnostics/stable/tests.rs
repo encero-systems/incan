@@ -285,6 +285,34 @@ fn made_private_import_refusal_keeps_code_and_explanation() -> Result<(), Box<dy
     Ok(())
 }
 
+/// A Rust item checked metadata has no admitted facts for keeps its stable code, explanation and stated cure.
+#[test]
+fn rust_item_without_admitted_facts_keeps_code_and_explanation() -> Result<(), Box<dyn std::error::Error>> {
+    let missing = errors::rust_item_without_admitted_facts("leafy", "leafy::value", "", Span::new(4, 13));
+    let changed = "the crate's sources";
+    let stale = errors::rust_item_without_admitted_facts("leafy", "leafy::value", changed, Span::new(4, 13));
+    assert_eq!(code_for_error(&missing, DiagnosticPhase::Typecheck), "INCAN-T0138");
+    assert_eq!(code_for_error(&stale, DiagnosticPhase::Typecheck), "INCAN-T0138");
+    assert!(
+        missing.message.contains("`value` of crate `leafy`"),
+        "{}",
+        missing.message
+    );
+    assert!(
+        stale.notes().iter().any(|note| note.contains("sources changed")),
+        "{:?}",
+        stale.notes()
+    );
+    let Some(entry) = explain("INCAN-T0138") else {
+        return Err("INCAN-T0138 must have a catalog explanation".into());
+    };
+    assert_eq!(
+        entry.fixes,
+        &["Build the project once, then ask for its metadata again."]
+    );
+    Ok(())
+}
+
 /// Checker refusal families retain distinct codes and the remedies attached by their owning catalog entries.
 #[test]
 fn checker_refusals_of_unbuildable_programs_use_distinct_stable_codes() -> Result<(), Box<dyn std::error::Error>> {

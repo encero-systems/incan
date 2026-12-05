@@ -148,6 +148,22 @@ impl TypeChecker {
             self.errors
                 .push(errors::rust_item_not_in_crate(&info.crate_name, &info.path, span));
         }
+        // Checked metadata reads only the facts a build of the project admitted, so an item of a local crate it has
+        // none for is refused with what to do instead. Its binding stands as an absent item's does.
+        let unadmitted = match (&info.metadata, info.binding) {
+            (None, kind) if !absent && kind != RustImportBindingKind::CrateRoot => {
+                self.loaves.unadmitted_rust(&info.crate_name).cloned()
+            }
+            _ => None,
+        };
+        if let Some(crate_facts) = &unadmitted {
+            self.errors.push(errors::rust_item_without_admitted_facts(
+                &info.crate_name,
+                &info.path,
+                &crate_facts.changed_inputs(),
+                span,
+            ));
+        }
         let mut trait_methods = HashSet::new();
         let mut trait_method_signatures = std::collections::HashMap::new();
         if let Some(metadata) = &info.metadata
@@ -164,7 +180,7 @@ impl TypeChecker {
             }
         }
         let symbol_id = self.define_rust_import_symbol(name.clone(), info.clone(), span);
-        if absent || !self.symbols.is_active_lookup_binding(symbol_id) {
+        if absent || unadmitted.is_some() || !self.symbols.is_active_lookup_binding(symbol_id) {
             return;
         }
         // An import with a declared method surface is a trait Rust method lookup can use. An import with no

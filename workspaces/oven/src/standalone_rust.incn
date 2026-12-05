@@ -144,8 +144,8 @@ def source_requests(unit: UnitDescription, toolchain: Toolchain) -> Result[list[
             return Ok(records)
     # 2. The compiler parses the source graph the description names.
     make_directory(directory)?
-    path = descriptor_path(directory, f"{unit.package}.imports", toolchain.unit_descriptor_crumb)
-    publish_unit_document(path, unit, toolchain.unit_descriptor_crumb)?
+    path = descriptor_path(directory, f"{unit.package}.imports", toolchain.typed_unit_descriptions())
+    publish_unit_document(path, unit, toolchain.typed_unit_descriptions())?
     output = rust_import_records(toolchain, path)?
     records = array(parse_json(decoded(output))?, []).map_err((_) => "invalid Rust import records")?
     # 3. An edit made while the compiler read the sources is read again next time. A record that cannot be written

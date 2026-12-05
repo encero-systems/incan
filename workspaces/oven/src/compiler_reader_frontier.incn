@@ -169,7 +169,7 @@ pub def evaluate_reader(
     # Only the final executable dispatch receives the native predecessor.
     selected = [page for page in pages if page.key != module_page and page.key != "native-link-predecessor.json"]
     write_selected_records(inputs, unit, selected)?
-    description = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.unit_descriptor_crumb)?
+    description = write_unit(unit, crate_name(unit), None, described_by(key), true, typed=toolchain.typed_unit_descriptions())?
     attempt = enter_producer("oven", "reader", demand.identity, reader.module)
     arguments = [
         "--check-ranked-reader", description.0, toolchain.sysroot, work.0, directory.0,

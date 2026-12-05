@@ -392,8 +392,9 @@ def obtain_record_program(
     """Keep the request's sidecars and native claim alive through the success or failure that consumes them."""
     let ready: Borrowed[UnitDescription] = request.unit
     let toolchain: Borrowed[Toolchain] = request.toolchain
-    report_parent = plan_record_report_path(ready, request.compiled_key, toolchain.unit_descriptor_crumb).parent()
-    body_output = graph_body_output_path(ready, request.compiled_key, toolchain.unit_descriptor_crumb, toolchain.graph_executable_crumb)
+    report_parent = plan_record_report_path(ready, request.compiled_key, toolchain.typed_unit_descriptions()).parent()
+    typed = toolchain.typed_unit_descriptions()
+    body_output = graph_body_output_path(ready, request.compiled_key, typed, toolchain.graph_executable_crumb)
     if request.compiled_key.refusal != "":
         return Err(request.compiled_key.refusal)
     # Diagnosis has a separate native identity: a normal successful unit is not proof that all bodies were rechecked.

@@ -1149,7 +1149,7 @@ def compile_rust_producer(
             return Ok(artifact)
 
 
-def library_artifact(directory: Path, crate_name: str, unit: str, kind: str) -> Result[Option[Path], str]:
+pub def library_artifact(directory: Path, crate_name: str, unit: str, kind: str) -> Result[Option[Path], str]:
     """Find the selected library kind before and after compilation, ignoring artifacts from a previous kind."""
     for candidate in directory.iterdir().map_err((error) => f"cannot {error.message()}")?:
         name = candidate.name()

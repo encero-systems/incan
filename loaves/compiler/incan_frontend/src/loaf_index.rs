@@ -422,6 +422,8 @@ pub struct LoafIndex {
     /// Paths the compiler asked rustc to describe that it described nothing at: no public item of the crate the unit
     /// selects has the path.
     absent_rust_paths: BTreeSet<String>,
+    /// Local Rust crates whose facts checked metadata may not read, by crate name.
+    unadmitted_rust: BTreeMap<String, crate::unadmitted_rust::UnadmittedRustCrate>,
     /// Items already resolved through the lookup order, decoded once and shared: the checker asks for the same
     /// items many times, and a trait's metadata carries every implementation it has.
     resolved_rust_items: Arc<Mutex<HashMap<String, Arc<RustItemMetadata>>>>,
@@ -472,6 +474,7 @@ impl LoafIndex {
             #[cfg(test)]
             rust_facts: BTreeMap::new(),
             absent_rust_paths: BTreeSet::new(),
+            unadmitted_rust: BTreeMap::new(),
             resolved_rust_items: Arc::default(),
             rust_abi_failure: Arc::default(),
         })
@@ -892,6 +895,18 @@ impl LoafIndex {
     /// is not absent: it has no facts either way.
     pub fn rust_path_is_absent(&self, canonical_path: &str) -> bool {
         self.absent_rust_paths.contains(canonical_path)
+    }
+
+    /// Mark a local Rust crate whose facts checked metadata may not read; a reason already recorded stays.
+    pub fn mark_unadmitted_rust(&mut self, unadmitted: crate::unadmitted_rust::UnadmittedRustCrate) {
+        self.unadmitted_rust
+            .entry(unadmitted.crate_name.clone())
+            .or_insert(unadmitted);
+    }
+
+    /// Why checked metadata may not read `crate_name`'s facts, when it may not.
+    pub fn unadmitted_rust(&self, crate_name: &str) -> Option<&crate::unadmitted_rust::UnadmittedRustCrate> {
+        self.unadmitted_rust.get(crate_name)
     }
 
     /// Drop resolved items after a source is added, so the lookup order decides again; this index gets its own
