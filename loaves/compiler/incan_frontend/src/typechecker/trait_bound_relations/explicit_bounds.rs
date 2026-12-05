@@ -138,6 +138,19 @@ impl TypeChecker {
         if is_rust_capability_bound(&bound.name) {
             return true;
         }
+        if let ResolvedType::Generic(name, arguments) = ty
+            && self.lookup_semantic_trait_info(name).is_some()
+        {
+            let supplied = TypeBoundInfo {
+                name: name.clone(),
+                source_name: self.trait_bound_source_name(name),
+                type_args: arguments.clone(),
+                module_path: self.trait_bound_module_path(name),
+                implementation_type_params: Vec::new(),
+                inferred: false,
+            };
+            return self.type_bound_implies_bound_info(&supplied, bound, &HashMap::new(), bindings);
+        }
         let expected_args = bound
             .type_args
             .iter()
@@ -150,13 +163,7 @@ impl TypeChecker {
             let expected = ResolvedType::Generic(builtin_traits::as_str(TraitId::Iterable).to_string(), expected_args);
             return self.types_compatible(ty, &expected);
         }
-        if builtin_traits::from_str(&bound.name).is_some() {
-            return self.type_satisfies_nominal_trait_bound_with_args(ty, &bound.name, &expected_args);
-        }
-        if self.lookup_semantic_trait_info(&bound.name).is_none() {
-            return self.type_satisfies_explicit_bound(ty, &bound.name);
-        }
-        self.type_satisfies_nominal_trait_bound_with_args(ty, &bound.name, &expected_args)
+        self.type_satisfies_nominal_trait_bound_with_args(ty, bound, &expected_args)
     }
 
     /// Return whether an open `Self` inside a trait default satisfies that trait with the same type arguments.
@@ -274,7 +281,7 @@ impl TypeChecker {
             .any(|method| method.receiver == Some(Receiver::Mutable))
     }
 
-    /// Keep a published plain trait bound in its declaring module rather than resolving its bare name in the
+    /// Keep a published trait bound in its declaring module rather than resolving its bare name in the
     /// consumer. Registry-owned builtin and Rust capability bounds retain their existing semantic relations.
     /// An admitted visible alias keeps its spelling when it names the same declaration; its public projection may
     /// be usable even when the declaration's canonical source module is private.
