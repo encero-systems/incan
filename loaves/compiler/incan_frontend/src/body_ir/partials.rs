@@ -258,6 +258,7 @@ fn forward_partial(
         PartialTarget::Function(target) => builder.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: target.name,
                 direct_call_id: Some(target.direct_call_id),
                 canonical: Some(target.canonical),

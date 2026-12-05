@@ -63,6 +63,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         Some(self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: display_name,
                 direct_call_id: None,
                 canonical: Some(canonical),
@@ -108,6 +109,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                     binding: bir::ArgumentBinding::resolved_positional(1),
                     canonical: crate::symbols::canonical_builtin_function_identity(BuiltinFnId::Int),
                     receiver_type: None,
+                    trait_arguments: None,
                 })),
                 vec![bir::ArgumentElement::One(value)],
                 IncanType::Primitive(IncanPrimitiveType::Int),

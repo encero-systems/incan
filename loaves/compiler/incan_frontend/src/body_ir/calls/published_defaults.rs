@@ -45,6 +45,7 @@ impl BodyBuilder<'_, '_> {
                 },
                 canonical: Some(canonical),
                 receiver_type: None,
+                trait_arguments: None,
             };
             let callee = bir::Callee::Function(bir::CallableTarget::Named(target));
             let value = self.push_call_temp(callee, Vec::new(), ty, scope, span, false, out);

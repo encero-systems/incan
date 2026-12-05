@@ -260,10 +260,11 @@ pub struct NamedCallableTarget {
     pub canonical: Option<CanonicalSymbolId>,
     /// The type an associated function is called on: `Point` in `Point.default()`, `T` in `T.default()`.
     ///
-    /// `None` for an ordinary function call. When [`Self::canonical`] is a trait's method, this is what selects the
-    /// implementation, as `<T as Default>::default()` does in Rust; for a type's own static method it repeats the
-    /// owner.
+    /// `None` for an ordinary function call. The receiver identifies the adopter of a trait method or the
+    /// declaring type of its own associated method.
     pub receiver_type: Option<IncanType>,
+    /// The checked source trait arguments, with the same meaning as [`MethodTarget::trait_arguments`].
+    pub trait_arguments: Option<Vec<IncanType>>,
 }
 
 /// Whether the provider owning an operation can be executed against in this compilation.

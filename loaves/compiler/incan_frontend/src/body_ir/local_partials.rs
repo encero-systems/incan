@@ -168,6 +168,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             result: self.checked_type(&result),
             callee: bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: None,
+                trait_arguments: None,
                 name: name.to_string(),
                 direct_call_id,
                 builtin: None,

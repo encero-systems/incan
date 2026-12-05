@@ -1,0 +1,51 @@
+# behavior: as_mut lends the existing Option payload from a parameter or local, preserving None (#3900)
+# expect-stdout:
+#   6
+#   7
+#   empty
+#   5
+#   true
+
+"""Mutate a payload without consuming its option."""
+
+
+model Meter:
+    """A reading whose mutation is observable after the match."""
+
+    reading: int
+
+    def bump(mut self) -> int:
+        """Advance the reading."""
+        self.reading += 1
+        return self.reading
+
+
+def raise_slot(mut slot: Option[Meter]) -> None:
+    """Change the payload in place when present."""
+    match slot.as_mut():
+        Some(meter) => println(meter.bump())
+        None => println("empty")
+
+
+def present[T](mut slot: Option[T]) -> bool:
+    """Observe whether a generic option lends a value."""
+    match slot.as_mut():
+        Some(_) => return true
+        None => return false
+
+
+def main() -> None:
+    """Observe loans from parameters, locals, and a generic frame."""
+    mut slot: Option[Meter] = Some(Meter(reading=5))
+    raise_slot(slot)
+    match slot.as_mut():
+        Some(meter) => println(meter.bump())
+        None => println("empty")
+    mut empty: Option[Meter] = None
+    raise_slot(empty)
+
+    mut number: Option[int] = Some(5)
+    match number.as_mut():
+        Some(value) => println(value)
+        None => println("empty")
+    println(present(number))

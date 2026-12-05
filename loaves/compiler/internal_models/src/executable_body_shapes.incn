@@ -836,7 +836,7 @@ def describe_method_target() -> Description:
     ])
 
 def describe_named_callable_target() -> Description:
-    """Retain the direct-call identity, type arguments, and binding of a named callable."""
+    """Retain the selected named callable, including the trait instantiation of an associated call."""
     return model_description(b"\x4c\x2a\x3a\xf4\x16\xf0\x00", "incan.graph.executable/1/NamedCallableTarget", [
         ModelField(identity=b"\x82\xa3\x53\x7f\xf0\xdb", name="name", storage="string", canonical=true),
         ModelField(identity=b"\x7e\x8f\x06\xe5\x05\xb0", name="direct_call_id", storage="option<record@18421a55ad93>", canonical=true),
@@ -845,6 +845,12 @@ def describe_named_callable_target() -> Description:
         ModelField(identity=b"\x80\xf7\x0a\xfe\xef\x3c", name="binding", storage="enum@2665e06e8510", canonical=true),
         ModelField(identity=b"\x0d\xee\xb8\xfa\x1d\xbb", name="canonical", storage="option<record@28cdd429f7ec>", canonical=true),
         ModelField(identity=b"\x58\xe4\x42\x11\x34\xca", name="receiver_type", storage="option<enum@b0e0f36c4c22>", canonical=true),
+        ModelField(
+            identity=b"\xad\x8f\x79\x57\x94\xaa",
+            name="trait_arguments",
+            storage="option<list<enum@b0e0f36c4c22>>",
+            canonical=true,
+        ),
     ])
 
 def describe_native_callable_parameter() -> Description:

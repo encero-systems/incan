@@ -7,7 +7,8 @@
 //!
 //! - a builtin `list`, `dict` or `set` method answers from its registry entry (`changes_receiver`);
 //! - a method of a `Generator` is an iterator method, and each one advances or consumes the generator;
-//! - the methods of a tuple, `Option`, `Result`, a frozen collection, a string, bytes or a number only read it;
+//! - `Option.as_mut` lends its receiver exclusively; other `Option` methods only read it;
+//! - the methods of a tuple, `Result`, a frozen collection, a string, bytes or a number only read it;
 //! - a method of a declared `model`, `class`, `enum` or newtype answers from its declarations: its own methods and
 //!   overloads, an alias resolved to its target, and when it declares none by that name, the methods of the traits it
 //!   adopts;
@@ -20,7 +21,7 @@
 use crate::ast::{Receiver, Span};
 use crate::symbols::{ResolvedType, TypeInfo};
 use crate::typechecker::helpers::collection_type_id;
-use incan_lang::lang::surface::{dict_methods, iterator_methods, list_methods, set_methods};
+use incan_lang::lang::surface::{dict_methods, iterator_methods, list_methods, option_methods, set_methods};
 use incan_lang::lang::types::collections::CollectionTypeId;
 
 use super::TypeChecker;
@@ -91,9 +92,11 @@ impl TypeChecker {
                 Some(CollectionTypeId::Generator) => {
                     ReceiverChange::from_registry(iterator_methods::from_str(method).map(|_| true))
                 }
+                Some(CollectionTypeId::Option) => ReceiverChange::from_registry(
+                    option_methods::from_str(method).map(|id| id == option_methods::OptionMethodId::AsMut),
+                ),
                 Some(
                     CollectionTypeId::Tuple
-                    | CollectionTypeId::Option
                     | CollectionTypeId::Result
                     | CollectionTypeId::FrozenList
                     | CollectionTypeId::FrozenDict

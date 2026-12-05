@@ -154,6 +154,7 @@ impl BodyBuilder<'_, '_> {
         self.push_call_temp(
             bir::Callee::Function(bir::CallableTarget::Named(bir::NamedCallableTarget {
                 receiver_type: Some(ty.clone()),
+                trait_arguments: None,
                 name: format!("{owner}.{hook_name}"),
                 direct_call_id,
                 canonical: Some(identity),

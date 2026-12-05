@@ -19,8 +19,8 @@ pub fn owner_method_implementation(
     owner_implementation(
         module,
         target.canonical.as_ref(),
-        &target.name,
-        target.trait_arguments.as_ref(),
+        Some(&target.name),
+        target.trait_arguments.as_deref(),
         owner,
     )
 }
@@ -33,24 +33,13 @@ pub struct SelectedImplementation {
     pub adoption: Option<Vec<TraitTypeArgument>>,
 }
 
-/// Select one concrete owner's retained implementation for instance and associated trait calls.
-pub fn owner_callable_identity(
-    module: &BodyIrModule,
-    checked: Option<&CanonicalSymbolId>,
-    name: &str,
-    trait_arguments: Option<&Vec<IncanType>>,
-    owner: &PlanType,
-) -> Result<CanonicalSymbolId, String> {
-    Ok(owner_implementation(module, checked, name, trait_arguments, owner)?.identity)
-}
-
 /// Select the checked implementation record of one concrete owner for a trait slot, at the slot arguments the call
 /// selected or, without them, at the adoption the receiver selects.
-fn owner_implementation(
+pub fn owner_implementation(
     module: &BodyIrModule,
     checked: Option<&CanonicalSymbolId>,
-    name: &str,
-    trait_arguments: Option<&Vec<IncanType>>,
+    declared_name: Option<&str>,
+    trait_arguments: Option<&[IncanType]>,
     owner: &PlanType,
 ) -> Result<SelectedImplementation, String> {
     let Some(checked) = checked else {
@@ -74,7 +63,7 @@ fn owner_implementation(
             continue;
         }
         let matches = match trait_arguments {
-            Some(arguments) => *arguments == implementation.slot_arguments,
+            Some(arguments) => arguments == implementation.slot_arguments,
             None => receiver_selects_slot_arguments(module, implementation, owner),
         };
         if !matches {
@@ -97,10 +86,11 @@ fn owner_implementation(
             adoption: Some(implementation.type_arguments.clone()),
         }),
         None => {
-            let declared = if trait_arguments.is_some() || method_belongs_to_owner(&canonical, &identity) {
-                None
-            } else {
-                declared_owner_method(module, &identity, name)?
+            let declared = match declared_name {
+                Some(name) if trait_arguments.is_none() && !method_belongs_to_owner(&canonical, &identity) => {
+                    declared_owner_method(module, &identity, name)?
+                }
+                _ => None,
             };
             Ok(SelectedImplementation {
                 identity: declared.unwrap_or(canonical),

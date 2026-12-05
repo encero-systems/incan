@@ -226,6 +226,7 @@ mod tests {
                             binding: bir::ArgumentBinding::resolved_positional(0),
                             canonical: Some(target),
                             receiver_type: None,
+                            trait_arguments: None,
                         })),
                         args: Vec::new(),
                         may_panic: false,
