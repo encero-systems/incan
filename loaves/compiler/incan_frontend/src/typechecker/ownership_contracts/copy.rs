@@ -42,7 +42,16 @@ impl TypeChecker {
             .explicit_input_calls
             .values()
             .filter(|call| call.owner.as_ref() == Some(owner))
-            .flat_map(|call| call.parameters.iter().map(|parameter| &parameter.ty));
+            .flat_map(|call| {
+                call.parameters.iter().map(|parameter| {
+                    if call.kind == super::InputCallKind::Indirect {
+                        self.function_input_mode(&parameter.ty)
+                            .map_or(&parameter.ty, |(_, value)| value)
+                    } else {
+                        &parameter.ty
+                    }
+                })
+            });
         let locals = self
             .type_info
             .protocols

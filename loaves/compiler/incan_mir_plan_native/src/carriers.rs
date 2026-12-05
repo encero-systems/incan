@@ -174,6 +174,9 @@ fn fold_layout(ty: &GenericLayoutType, remap: &mut NominalRemap) -> Result<Gener
         GenericLayoutType::FunctionPointer(types) => {
             GenericLayoutType::FunctionPointer(collect(types, |element| fold_layout(element, remap))?)
         }
+        GenericLayoutType::SharedReference(referent) => {
+            GenericLayoutType::SharedReference(Box::new(fold_layout(referent, remap)?))
+        }
         GenericLayoutType::Parameter(_) => ty.clone(),
     })
 }

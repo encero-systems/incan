@@ -768,9 +768,15 @@ impl TypeChecker {
             } else {
                 self.trait_method_entry_resolved_for_adoption(bound, method, call_site_span)
             };
-            if let Some(entry) = entry {
+            if let Some(mut entry) = entry {
                 if shared && entry.info.receiver == Some(Receiver::Mutable) {
                     continue;
+                }
+                if bound.type_args.iter().any(|ty| self.function_input_mode(ty).is_some())
+                    && self.callable_trait_for_bound(bound).is_some()
+                    && let std::borrow::Cow::Owned(values) = self.function_value_parameters(&entry.info.params)
+                {
+                    entry.info.params = values;
                 }
                 let dispatch = self.resolved_trait_dispatch(
                     &entry.origin_trait,

@@ -427,13 +427,17 @@ impl TypeCheckInfo {
             },
             IncanType::RefMut(inner) => IncanType::RefMut(Box::new(self.qualify_semantic_type(*inner))),
             IncanType::TypeToken(inner) => IncanType::TypeToken(Box::new(self.qualify_semantic_type(*inner))),
-            IncanType::Function {
-                mut params,
-                return_type,
-            } => {
-                for parameter in &mut params {
-                    parameter.ty = self.qualify_semantic_type(parameter.ty.clone());
-                }
+            IncanType::Function { params, return_type } => {
+                let params = params
+                    .into_iter()
+                    .map(|mut parameter| {
+                        parameter.ty = self.qualify_semantic_type(parameter.ty);
+                        if parameter.input_access == incan_semantics_core::IncanInputAccess::Inferred {
+                            (parameter.ty, parameter.input_access) = self.project_function_input(parameter.ty);
+                        }
+                        parameter
+                    })
+                    .collect();
                 IncanType::Function {
                     params,
                     return_type: Box::new(self.qualify_semantic_type(*return_type)),

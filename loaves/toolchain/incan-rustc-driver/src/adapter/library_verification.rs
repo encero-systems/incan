@@ -209,7 +209,19 @@ pub(super) fn verify_library_layout(
             )));
         }
         let opaque = i64::try_from(slot).is_ok_and(|slot| model.unavailable_native_fields.contains(&slot));
-        if !opaque && field.ty(tcx, arguments).skip_normalization() != crate::types::native_type(tcx, &planned.ty)? {
+        if opaque {
+            continue;
+        }
+        let native = field.ty(tcx, arguments).skip_normalization();
+        let expected = crate::types::native_type(tcx, &planned.ty)?;
+        // An elided lifetime in a published callback has the provider's binder name. Compare the same binder
+        // relationships after anonymization, as for an external function's parameter signature.
+        let matches = if matches!(planned.ty, PlanType::FunctionPointer(_)) {
+            tcx.erase_and_anonymize_regions(native) == tcx.erase_and_anonymize_regions(expected)
+        } else {
+            native == expected
+        };
+        if !matches {
             mismatched.push(slot);
         }
     }

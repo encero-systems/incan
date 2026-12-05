@@ -224,6 +224,8 @@ pub enum GenericLayoutType {
     Tuple(Vec<GenericLayoutType>),
     /// Declaration-order native inputs followed by the result; never an empty signature.
     FunctionPointer(Vec<GenericLayoutType>),
+    /// One shared callable input whose referent still contains the provider's layout binders.
+    SharedReference(Box<GenericLayoutType>),
 }
 
 /// One source field in a generic ADT, in declaration order and with its checked visibility.

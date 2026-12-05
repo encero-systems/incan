@@ -1,3 +1,7 @@
 pub def text_size(content: Borrowed[str]) -> int:
     """Count the characters of a shared text input."""
     return len(content)
+
+
+pub def apply(callback: Callable[Borrowed[str], int], content: Borrowed[str]) -> int:
+    return callback(content)

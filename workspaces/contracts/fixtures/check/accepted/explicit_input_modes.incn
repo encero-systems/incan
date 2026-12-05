@@ -1,4 +1,4 @@
-# behavior: Direct source inputs have checked access modes while their straight-line bodies retain a complete admission profile.
+# behavior: Direct and callable inputs retain checked ownership modes, including generic callable parameters (#2947).
 # expect-accepted:
 
 def consume(value: Owned[str]) -> None:
@@ -11,3 +11,11 @@ def inspect(value: Borrowed[str]) -> None:
 
 def update(mut value: BorrowedMut[str]) -> None:
     pass
+
+
+def forward[T](callback: (Owned[T]) -> None, value: Owned[T]) -> None:
+    callback(value)
+
+
+def measure(callback: Callable[Borrowed[str], int], value: Borrowed[str]) -> int:
+    return callback(value)

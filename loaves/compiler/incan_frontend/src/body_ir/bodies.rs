@@ -433,6 +433,7 @@ pub(super) fn lower_method_body(
     let mut builder = BodyBuilder::new(lowering_facts, owner_return_type.clone());
     if let Some(owner) = binding.and_then(|binding| binding.identity.as_ref()) {
         builder.input_body = lowering_facts.type_info.checked_input_body(owner);
+        builder.retain_callable_method_transfer_subjects(method);
     }
     builder.type_parameters = type_parameters;
     builder.retain_newtype_implementation(owner_name);

@@ -488,7 +488,7 @@ impl TypeChecker {
                     Expr::Ident(name) => name.as_str(),
                     _ => "the called value",
                 };
-                self.check_function_value_call(name, &params, &ret, call.selected())
+                self.check_function_value_call(name, &params, &ret, Some(callee), call.selected())
             }
             ty if self.is_user_operator_receiver(&ty)
                 && !matches!(
@@ -497,8 +497,14 @@ impl TypeChecker {
                 ) =>
             {
                 let arg_types = self.check_call_arg_types(args);
-                self.resolve_call_dunder(&ty, args, &arg_types, span)
-                    .unwrap_or(ResolvedType::Unknown)
+                let first_error = self.errors.len();
+                let result = self
+                    .resolve_call_dunder(&ty, args, &arg_types, span)
+                    .unwrap_or(ResolvedType::Unknown);
+                if self.errors.len() == first_error {
+                    self.retain_callable_bound_input_call(callee, span);
+                }
+                result
             }
             ResolvedType::Named(name) => {
                 self.check_call_args(args);
@@ -523,9 +529,10 @@ impl TypeChecker {
         name: &str,
         params: &[CallableParam],
         result: &ResolvedType,
+        expression: Option<&Spanned<Expr>>,
         call: ResolvedCallSite<'_>,
     ) -> ResolvedType {
-        self.bind_function_value_call(name, params, result, call, None, self.errors.len())
+        self.bind_function_value_call(name, params, result, expression, call, None)
     }
 
     /// Validate and publish the held call's slots only when evaluation reaches the call. A directly invoked
@@ -535,23 +542,27 @@ impl TypeChecker {
         name: &str,
         params: &[CallableParam],
         result: &ResolvedType,
+        expression: Option<&Spanned<Expr>>,
         call: ResolvedCallSite<'_>,
-        checked_args: Option<Vec<ResolvedType>>,
-        first_error: usize,
+        checked: Option<(Vec<ResolvedType>, usize)>,
     ) -> ResolvedType {
+        let (checked_args, first_error) = match checked {
+            Some((args, first_error)) => (Some(args), first_error),
+            None => (None, self.errors.len()),
+        };
         let mut type_bindings = std::collections::HashMap::new();
         if let Some(expected) = call.expected_return_ty {
             self.infer_type_param_bindings(result, expected, &mut type_bindings);
         }
         let resolved_params = Self::substitute_callable_params(params, &type_bindings);
-        let arg_types =
-            checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &resolved_params));
+        let value_params = self.function_value_parameters(&resolved_params);
+        let arg_types = checked_args.unwrap_or_else(|| self.check_call_arg_types_for_params(call.args, &value_params));
         if let Some(never) = Self::never_after_operands(&arg_types) {
             return never;
         }
         self.validate_callable_arg_bindings(
             "<callable>",
-            &resolved_params,
+            &value_params,
             call.args,
             &arg_types,
             &mut type_bindings,
@@ -570,7 +581,7 @@ impl TypeChecker {
         if self.errors.len() == first_error
             && let Some(callee_span) = call.callee_span
         {
-            self.record_indirect_input_call(callee_span, &final_params, call.span);
+            self.record_indirect_input_call(expression, callee_span, &final_params, call.span);
         }
         substitute_resolved_type(result, &type_bindings)
     }
@@ -599,6 +610,13 @@ impl TypeChecker {
         let ResolvedType::Function(params, result) = self.check_expr_with_expected(callee, Some(&expected)) else {
             return Some(ResolvedType::Unknown);
         };
-        Some(self.bind_function_value_call("the called value", &params, &result, call, Some(arg_types), first_error))
+        Some(self.bind_function_value_call(
+            "the called value",
+            &params,
+            &result,
+            Some(callee),
+            call,
+            Some((arg_types, first_error)),
+        ))
     }
 }

@@ -150,8 +150,11 @@ pub fn lower_local_assignment(
     if in_place_iteration_binding(builder, &target, value, span)? {
         return Ok(());
     }
-    if let Some((name, ty, declaration_name)) = source_function_item(module, builder, value, span)? {
-        return assign_function_item(builder, target, (name, ty, declaration_name), span);
+    if let Rvalue::Closure { params, .. } = value
+        && let Some(item) = source_function_item(module, builder, value, span)?
+    {
+        let item = crate::callable_adapters::adapt_item(builder, &target, item, params, span)?;
+        return assign_function_item(builder, target, item, span);
     }
     match value {
         Rvalue::Closure {

@@ -256,7 +256,9 @@ fn uses_parameter(ty: &GenericLayoutType, parameter: &str) -> bool {
         GenericLayoutType::Applied(_, arguments) | GenericLayoutType::Tuple(arguments) => {
             arguments.iter().any(|argument| uses_parameter(argument, parameter))
         }
-        GenericLayoutType::Concrete(_) | GenericLayoutType::FunctionPointer(_) => false,
+        GenericLayoutType::Concrete(_)
+        | GenericLayoutType::FunctionPointer(_)
+        | GenericLayoutType::SharedReference(_) => false,
     }
 }
 
@@ -284,6 +286,18 @@ pub(crate) fn layout_type(layout: &GenericLayoutType, span: Span) -> Box<ast::Ty
                 span,
             )
         }
+        GenericLayoutType::SharedReference(referent) => Box::new(ast::Ty {
+            id: ast::DUMMY_NODE_ID,
+            kind: ast::TyKind::Ref(
+                None,
+                ast::MutTy {
+                    ty: layout_type(referent, span),
+                    mutbl: ast::Mutability::Not,
+                },
+            ),
+            span,
+            tokens: None,
+        }),
         GenericLayoutType::Applied(name, arguments) => {
             let mut segments = name.split("::");
             let mut path = ast::Path::from_ident(ident(segments.next().unwrap_or_default(), span));

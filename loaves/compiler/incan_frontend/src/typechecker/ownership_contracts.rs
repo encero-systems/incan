@@ -10,6 +10,7 @@ use incan_semantics_core::{CanonicalSymbolId, SemanticSourceTargetKind, SymbolOr
 mod admission;
 pub(in crate::typechecker) mod appended_values;
 mod builtins;
+mod callable_inputs;
 mod checked;
 mod copy;
 pub(super) mod defaults;
@@ -232,8 +233,13 @@ impl TypeChecker {
         let requires_explicit_flow = requires_declared_flow
             || self.type_info.protocols.explicit_input_calls.values().any(|call| {
                 call.owner.as_ref() == Some(&identity)
-                    && call.kind == InputCallKind::Explicit
-                    && !self.refused_ownership_authorities.contains(&call.callee)
+                    && ((call.kind == InputCallKind::Explicit
+                        && !self.refused_ownership_authorities.contains(&call.callee))
+                        || (call.kind == InputCallKind::Indirect
+                            && call.parameters.iter().any(|parameter| {
+                                self.function_input_mode(&parameter.ty)
+                                    .is_some_and(|(access, _)| access == incan_semantics_core::IncanInputAccess::Owned)
+                            })))
             });
         let may_retain_lazy_result = self.lazy_result_bodies.remove(&identity);
         let may_replace_borrowed_iteration = self.iteration_replacement_bodies.remove(&identity);
@@ -498,7 +504,7 @@ impl TypeChecker {
         true
     }
 
-    /// Refuse explicit mode annotations at every nesting depth, including aliases, fields and callable signatures.
+    /// Refuse explicit modes outside their implemented binding and callable-input positions.
     ///
     /// The annotation retains its generic shape; this diagnostic prevents interpreting that shape as a value wrapper
     /// or turning it into a native reference before the contract's executable semantics exist.
@@ -535,7 +541,7 @@ impl TypeChecker {
             }
             Type::Function(parameters, result) => {
                 for parameter in parameters {
-                    self.refuse_unimplemented_ownership_annotation(parameter);
+                    self.refuse_unsupported_function_input(parameter);
                 }
                 self.refuse_unimplemented_ownership_annotation(result);
             }
@@ -543,6 +549,22 @@ impl TypeChecker {
                 self.refuse_unimplemented_ownership_annotation(inner);
             }
             _ => {}
+        }
+    }
+
+    /// A callable input owns its mode independently of the holder's type. Its referent and the callable result
+    /// still pass through the normal annotation checks.
+    pub(super) fn refuse_unsupported_function_input(&mut self, parameter: &Spanned<Type>) {
+        if let Type::Generic(name, arguments) = &parameter.node
+            && let [value] = arguments.as_slice()
+            && self
+                .explicit_ownership_mode(name)
+                .and_then(callable_inputs::function_input_access)
+                .is_some()
+        {
+            self.refuse_unimplemented_ownership_annotation(value);
+        } else {
+            self.refuse_unimplemented_ownership_annotation(parameter);
         }
     }
 }

@@ -40,6 +40,19 @@ impl BodyBuilder<'_, '_> {
         self.input_transfer_subjects = subjects.unwrap_or_default();
     }
 
+    /// Use the same path-local transfer policy for a method that invokes a callable with authored input modes.
+    pub(super) fn retain_callable_method_transfer_subjects(&mut self, method: &ast::MethodDecl) {
+        let subjects = self
+            .input_body
+            .as_ref()
+            .ok()
+            .and_then(|proof| proof.as_ref())
+            .and_then(|proof| proof.callable_method_transfer_subjects(method))
+            .and_then(Result::ok);
+        self.input_paths_checked = subjects.is_some();
+        self.input_transfer_subjects = subjects.unwrap_or_default();
+    }
+
     /// Include all existing canonical subject storage, including an owner already moved before this branch.
     /// A later replacement reestablishes that storage's lexical obligation on only the paths that initialize it.
     pub(super) fn input_subject_locals(&self) -> HashSet<bir::LocalId> {
