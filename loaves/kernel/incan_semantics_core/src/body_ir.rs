@@ -48,6 +48,7 @@ use incan_lang::lang::surface::string_methods::StringMethodId;
 use incan_lang::lang::types::collections::CollectionTypeId;
 use incan_lang::lang::types::numerics::NumericTypeId;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{
     AbiV0RuntimeRequirement, CanonicalSymbolId, CompilerNodeId, HirSourceSpan, IncanCallableParamKind, IncanType,
@@ -228,6 +229,7 @@ pub struct BodyIrModule {
 
 /// A compiled class publishes an inherited member under its own receiver ABI. Its original implementation keeps
 /// its source identity and ABI on its declaring class, while an authored override already owns the child's ABI.
+/// The generated member carries the original slot as provenance, so inherited overloads keep separate ABI entries.
 pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &CanonicalSymbolId) -> CanonicalSymbolId {
     if owner.origin == implementation.origin
         && owner.declaration_span.start <= implementation.declaration_span.start
@@ -235,7 +237,16 @@ pub fn class_callable_identity(owner: &CanonicalSymbolId, implementation: &Canon
     {
         return implementation.clone();
     }
-    owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone())
+    let mut member = owner.generated_member(implementation.declaration_name.clone(), implementation.kind.clone());
+    let mut digest = Sha256::new();
+    digest.update(b"incan.class-receiver-abi/1\0");
+    digest.update(crate::encode_incan_symbol_identity(implementation));
+    if let Some(expansion) = owner.declaration_span.expansion {
+        digest.update(b"\0owner-expansion\0");
+        digest.update(expansion);
+    }
+    member.declaration_span = member.declaration_span.with_expansion(Some(digest.finalize().into()));
+    member
 }
 
 impl BodyIrModule {

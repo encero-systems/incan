@@ -17,6 +17,12 @@ pub class Parent:
     pub def read(self) -> int:
         return self.reported
 
+    pub def with_offset(self, offset: int) -> int:
+        return self.hook() + offset
+
+    pub def with_offset(self, label: str) -> int:
+        return self.hook() + len(label)
+
 
 pub class Middle extends Parent:
     pub tag: int

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use incan_semantics_core::IncanType;
 use incan_semantics_core::body_ir::{
-    Body, BodyIrModule, LocalOrigin, NominalDeclaration, Operand, Rvalue, StatementKind,
+    Block, Body, BodyIrModule, LocalOrigin, NominalDeclaration, Operand, Rvalue, StatementKind,
 };
 
 /// Add one concrete receiver frame per inherited implementation after original module validation.
@@ -88,23 +88,46 @@ fn instantiate_body(body: &Body, receiver: &IncanType) -> Result<Body, String> {
 /// another value of the same nominal type has no receiver provenance.
 fn receiver_aliases(body: &Body) -> BTreeSet<usize> {
     let mut aliases = BTreeSet::from([0]);
-    for statement in &body.block.stmts {
-        let StatementKind::Assign {
-            place,
-            rvalue: Rvalue::Use(Operand::Place(read)),
-        } = &statement.kind
-        else {
-            continue;
-        };
-        if place.projection.is_empty()
-            && read.place.projection.is_empty()
-            && read.place.local_id().is_some_and(|id| aliases.contains(&id.index()))
-            && let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
-            && local.ty == body.locals[0].ty
-            && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
-        {
-            aliases.insert(local.id.index());
+    collect_receiver_aliases(body, &body.block, &mut aliases);
+    aliases
+}
+
+/// Collect receiver aliases in the frame's nested blocks. Their local identities carry lexical scope, including
+/// when two arms use the same source name. A nested callable has its own frame and is not visited here.
+fn collect_receiver_aliases(body: &Body, block: &Block, aliases: &mut BTreeSet<usize>) {
+    for statement in &block.stmts {
+        match &statement.kind {
+            StatementKind::Assign {
+                place,
+                rvalue: Rvalue::Use(Operand::Place(read)),
+            } if place.projection.is_empty()
+                && read.place.projection.is_empty()
+                && read.place.local_id().is_some_and(|id| aliases.contains(&id.index())) =>
+            {
+                if let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
+                    && local.ty == body.locals[0].ty
+                    && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
+                {
+                    aliases.insert(local.id.index());
+                }
+            }
+            StatementKind::If {
+                then_block, else_block, ..
+            } => {
+                collect_receiver_aliases(body, then_block, aliases);
+                if let Some(block) = else_block {
+                    collect_receiver_aliases(body, block, aliases);
+                }
+            }
+            StatementKind::Loop { body: nested } | StatementKind::UnsafeRegion { body: nested, .. } => {
+                collect_receiver_aliases(body, nested, aliases);
+            }
+            StatementKind::Race { arms, .. } => {
+                for arm in arms {
+                    collect_receiver_aliases(body, &arm.body, aliases);
+                }
+            }
+            _ => {}
         }
     }
-    aliases
 }

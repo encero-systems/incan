@@ -5,8 +5,16 @@
 #   18
 #   18
 #   20
+#   11
+#   12
+#   11
+#   12
+#   17
 
 from pub::parents import Middle, Parent
+
+class Plain extends Parent:
+    pub tag: int
 
 class Child extends Parent:
     pub tag: int
@@ -28,3 +36,9 @@ def main() -> None:
     println(child.read())
     println(Middle(value=7, tag=1).read())
     println(Leaf(value=7, tag=1, extra=2).read())
+    println(child.with_offset(3))
+    println(child.with_offset("four"))
+    middle = Middle(value=7, tag=1)
+    println(middle.with_offset(3))
+    println(middle.with_offset("four"))
+    println(Plain(value=7, tag=1).read())

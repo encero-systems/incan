@@ -291,7 +291,11 @@ impl TypeChecker {
     /// Declaration conflicts compare the shared positional-count range and its parameter types. Defaults widen that
     /// range, a positional rest parameter leaves it unbounded, and method type parameters compare by declaration
     /// position rather than spelling. Parameter names and return types deliberately take no part.
-    pub(super) fn method_overload_shapes_conflict(&self, left: &MethodInfo, right: &MethodInfo) -> bool {
+    pub(in crate::typechecker) fn method_overload_shapes_conflict(
+        &self,
+        left: &MethodInfo,
+        right: &MethodInfo,
+    ) -> bool {
         if left.receiver != right.receiver || left.type_params.len() != right.type_params.len() {
             return false;
         }
