@@ -18,6 +18,7 @@ and the next reconciliation hashes it again.
 
 from rust::std::fs import Metadata, metadata
 from rust::std::rc import Rc
+from rust::std::sync import Arc
 from rust::std::io import ErrorKind
 from rust::std::os::unix::fs import MetadataExt
 from rust::std::time import SystemTime, UNIX_EPOCH
@@ -128,6 +129,13 @@ pub model Observation:
     pub newest: int
 
 
+pub model FileDigest:
+    """The bytes a producer keyed and the filesystem observation used to select them."""
+
+    pub metadata: FileMetadata
+    pub digest: str
+
+
 pub model SourceReading:
     """An editable source read once for this request, with both identities its consumers need."""
 
@@ -174,6 +182,10 @@ pub model Ledger:
     pub extension: str = ".incn"
     # A records request already owns these readings and validates their observations before publication.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
+    # A native preparation can carry its exact named file proofs to the engine capture that consumes it.
+    pub retain_file_digests: bool = false
+    pub file_digests: Dict[str, FileDigest] = {}
+    pub captured_file_digests: Option[Arc[Dict[str, FileDigest]]] = None
     # Files hashed and directories listed since the ledger was loaded: the work reconciliation could not avoid.
     pub hashed: int = 0
     pub listed: int = 0
@@ -187,7 +199,25 @@ pub model Ledger:
             captured = readings.as_ref()
             if path.0 in captured:
                 return Ok(captured[path.0].raw_digest)
-        observed = observe(path)?
+        metadata = observed_metadata(path)?
+        observed = Observation(stamp=metadata.stamp(), newest=metadata.newest_second())
+        digest = match self.captured_digest(path.0, metadata):
+            Some(captured) => captured
+            None => self.digest_observed(path, observed)?
+        if self.retain_file_digests:
+            self.file_digests[path.0] = FileDigest(metadata=metadata, digest=digest)
+        return Ok(digest)
+
+    def captured_digest(self, path: str, metadata: FileMetadata) -> Option[str]:
+        """A capture covers these bytes only while this producer sees the same file observation."""
+        if let Some(readings) = self.captured_file_digests:
+            captured = readings.as_ref()
+            if path in captured and captured[path].metadata == metadata:
+                return Some(captured[path].digest)
+        return None
+
+    def digest_observed(mut self, path: Path, observed: Observation) -> Result[str, str]:
+        """Reuse matching ledger bytes or hash the exact file selected by the observation."""
         if path.0 in self.files and self.files[path.0].stamp == observed.stamp:
             return Ok(self.files[path.0].digest)
         trace(f"hashing {path.0}")
@@ -439,13 +469,19 @@ def read_file_bytes(path: Path) -> Result[bytes, str]:
 
 pub def observe(path: Path) -> Result[Observation, str]:
     """A file or directory's identity as the filesystem reports it, following symbolic links."""
+    info = observed_metadata(path)?
+    return Ok(Observation(stamp=info.stamp(), newest=info.newest_second()))
+
+
+def observed_metadata(path: Path) -> Result[FileMetadata, str]:
+    """Read metadata for an existing input and notify the diagnostic watch."""
     prefix = f"{path.0}: "
     clock = begin()
     found = metadata(path.0)
     record(Operation.FileStat, path.0, clock)
     info = described(found.map_err((error) => f"{prefix}{error}")?)
     WATCHED.note(path.0, Some(info))
-    return Ok(Observation(stamp=info.stamp(), newest=info.newest_second()))
+    return Ok(info)
 
 
 pub def file_metadata(path: Path, marker_only: bool = false) -> Result[Option[FileMetadata], str]:

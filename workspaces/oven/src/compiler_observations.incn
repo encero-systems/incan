@@ -1,0 +1,84 @@
+"""Compiler-only reads selected by native preparation for one engine request."""
+
+from rust::std::mem import take
+from rust::std::sync import Arc
+from observation import FileDigest
+
+
+pub model CompilerObservations:
+    """Exact file proofs and environment-value digests contributed by selected Rust producers."""
+
+    pub files: Dict[str, FileDigest] = {}
+    pub environment: Dict[str, str] = {}
+
+    pub def include(mut self, added: CompilerObservations) -> Result[None, str]:
+        """Merge selected producer proofs, refusing two digests for a path in one build."""
+        for path in added.files.keys():
+            file = added.files[path]
+            if path in self.files and self.files[path].digest != file.digest:
+                return Err(f"Rust producers observed different contents of {path}")
+            self.files[path] = file
+        for name in added.environment.keys():
+            self.environment[name] = added.environment[name]
+        return Ok(None)
+
+
+model Selection:
+    """A single activation's selected native reads, with no observations retained when idle."""
+
+    active: bool = false
+    observed: CompilerObservations = CompilerObservations()
+    captured: Option[Arc[Dict[str, FileDigest]]] = None
+
+    def begin(mut self, captured: Dict[str, FileDigest]) -> None:
+        """Collect evidence only for engine preparation that will publish a new capture."""
+        self.active = true
+        self.captured = Some(Arc.new(captured))
+
+    pub def captured_inputs(self) -> Option[Arc[Dict[str, FileDigest]]]:
+        """Lend the file proofs through a shared handle without copying their contents."""
+        let captured: Borrowed[Option[Arc[Dict[str, FileDigest]]]] = self.captured
+        if let Some(inputs) = captured:
+            return Some(inputs.clone())
+        return None
+
+    def selected(mut self, inputs: Option[CompilerObservations]) -> Result[None, str]:
+        """Add the evidence of the selected key, skipping speculative candidates."""
+        if self.active:
+            if let Some(proof) = inputs:
+                self.observed.include(proof)?
+        return Ok(None)
+
+    def finish(mut self) -> CompilerObservations:
+        """Move out the gathered evidence and release the request scope."""
+        self.active = false
+        self.captured = None
+        return CompilerObservations(files=take(self.observed.files), environment=take(self.observed.environment))
+
+
+static SELECTED: Selection = Selection()
+
+
+pub def begin_compiler_observations(captured: Dict[str, FileDigest]) -> None:
+    """Collect the observations of the following request's selected Rust units."""
+    SELECTED.begin(captured)
+
+
+pub def collecting_compiler_observations() -> bool:
+    """Whether a Rust key should carry the exact observations used to derive it."""
+    return SELECTED.active
+
+
+pub def captured_compiler_inputs() -> Option[Arc[Dict[str, FileDigest]]]:
+    """Share the capture's exact file digests with native keys for this activation."""
+    return SELECTED.captured_inputs()
+
+
+pub def select_compiler_observations(evidence: Option[CompilerObservations]) -> Result[None, str]:
+    """Contribute a native result's evidence only after it has been selected."""
+    return SELECTED.selected(evidence)
+
+
+pub def finish_compiler_observations() -> CompilerObservations:
+    """End observation collection even when a native preparation stopped early."""
+    return SELECTED.finish()

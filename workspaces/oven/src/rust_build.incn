@@ -17,6 +17,7 @@ from bakery_records import FactFile
 from codegen import rust_arguments, unit_metadata
 from driver_command import driver_command
 from request_directory import compiler_command
+from request_environment import rust_environment
 from git_store import GitStore
 from intake import ManifestReader
 from local_admission import unselected_reads
@@ -817,8 +818,10 @@ pub def invoke_rustc(
     mut command = compiler_command(rustc)?
     mut dual = false
     match driver:
-        Some(toolchain) => command = driver_command(toolchain)?
-        None => dual = cross_target() != "" and "--target" in arguments
+        Some(toolchain) => command = driver_command(toolchain, rust_request=true)?
+        None =>
+            rust_environment(command)
+            dual = cross_target() != "" and "--target" in arguments
     for argument in arguments:
         command.arg(argument)
     if dual:

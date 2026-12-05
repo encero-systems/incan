@@ -20,7 +20,8 @@ from engine_programs import (
 )
 from graph_view_moves import holding_evaluations, settle_on_moved_view
 from graph_read_demands import begin_graph_demands, finish_graph_demands, note_graph_demand
-from engine_epochs import CapturedRequest, after_projection, initial_program_epoch
+from engine_epochs import CapturedRequest, admit_compiler_inputs, after_projection, initial_program_epoch
+from compiler_observations import begin_compiler_observations, finish_compiler_observations
 from engine_capture import CaptureCounters, InputRole
 from engine_faults import FaultBoundary, fault_at
 from engine_proofs import retain, prepare_report
@@ -28,7 +29,7 @@ from pub::incan_platform.store import (
     Publication, PublicationOrder, SnapshotAdmission, Transaction, begin as begin_selection, commit,
     read_counts, measure_frame_reads, finish_frame_reads,
 )
-from observation import trace
+from observation import FileDigest, trace
 from jec import begin, record
 from pub::incan_platform.trace import Operation
 from installation_page import begin_command, end_command
@@ -337,7 +338,7 @@ def produce_program(
     Announce the selected epoch before using its exact handle, prepared unit and deferred receipt metadata. A request
     that runs again has announced its epoch already.
     """
-    prepared = prepare_initial_program(pending, console)?
+    prepared = prepare_captured_program(pending, console)?
     pending.handle = program_handle(pending.capture.identity, pending.producer, pending.view)?
     if announce:
         announce_capture(pending, channel)?
@@ -348,6 +349,24 @@ def produce_program(
         pending.producer, Some(pending.capture.selected), pending.unit_options, pending.records, pending.origin,
         pending.capture.readings, prepared, report_lowering=pending.proofs,
     )
+
+
+def prepare_captured_program(mut pending: BorrowedMut[Pending], console: str) -> Result[Option[PreparedProgram], str]:
+    """Prepare a changed Rust reach before it can name a replayable result."""
+    if not pending.capture.refresh_compiler_inputs:
+        return prepare_initial_program(pending, console)
+    let captured: Borrowed[CapturedRequest] = pending.capture
+    begin_compiler_observations({
+        item.path: FileDigest(metadata=item.metadata, digest=item.digest) for item in captured.epoch.inputs
+    })
+    prepared = prepare_program(
+        captured.epoch, pending.view, console, Some(captured.selected), pending.unit_options, pending.origin,
+        captured.readings, count_providers=pending.proofs,
+    )
+    observations = finish_compiler_observations()
+    ready = prepared?
+    admit_compiler_inputs(pending.capture, observations)?
+    return Ok(Some(ready))
 
 
 def prepare_initial_program(mut pending: BorrowedMut[Pending], console: str) -> Result[Option[PreparedProgram], str]:

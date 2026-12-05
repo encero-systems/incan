@@ -50,8 +50,8 @@ from installation_page import admitted_identity
 from unit import manifest_candidates
 from unit_sources import SourceGraph, recorded_linked_reach
 from workspace_inheritance import root_members
-from files import parse_json
 from error_text import intake_result
+from rust_freshness import environment_observation
 
 # The prefix that marks a declared Git dependency among the editable dependency roots a manifest declares.
 const GIT_ENTRY: str = "git\t"
@@ -62,23 +62,8 @@ const GIT_REVISION: int = 2
 const GIT_LOAF: int = 3
 const GIT_VERSION: int = 4
 const GIT_FIELDS: int = 5
-const EPOCH_SCHEMA: str = "incan.engine.build-epoch/2"
 # How many times a file that changes while it is read is read before it is reported unstable.
 pub const READ_ATTEMPTS: int = 3
-# Where each part of an epoch saved by earlier installations sits in its encoded array.
-const EPOCH_SCHEMA_PART: int = 0
-const EPOCH_ROOTS_PART: int = 1
-const EPOCH_SELECTION_PART: int = 2
-const EPOCH_INPUTS_PART: int = 3
-const EPOCH_ABSENT_PART: int = 4
-const EPOCH_LISTINGS_PART: int = 5
-const EPOCH_DECLARATIONS_PART: int = 6
-const EPOCH_ADMITTED_PART: int = 7
-# Where each part of what a manifest declares sits in the encoding of earlier installations.
-const DECLARED_MANIFEST_PART: int = 0
-const DECLARED_FILES_PART: int = 1
-const DECLARED_ROOTS_PART: int = 2
-const DECLARED_DEPENDENCIES_PART: int = 3
 # Where each part of a selection sits in its encoded tuple, in both epoch encodings.
 pub const SELECTION_COMMAND_PART: int = 0
 pub const SELECTION_PROFILE_PART: int = 1
@@ -126,6 +111,7 @@ pub enum InputRole(str):
     Vocabulary = "vocabulary"
     Declared = "declared"
     ToolchainPin = "toolchain-pin"
+    Compiler = "compiler"
 
 
 @derive(Eq)
@@ -260,13 +246,17 @@ pub model BuildEpoch:
     pub declarations: list[Declarations] = []
     # The admitted roots the toolchain pin names, derived when the pin was read and reused while it is unchanged.
     pub admitted: list[str] = []
+    # None denotes a capture made before native preparation attested its dep-info.
+    pub compiler_environment: Option[list[tuple[str, str]]] = None
 
     pub def identity(self) -> Result[str, str]:
         """The digest of the roots, the selection and what each path in reach held; metadata never enters it."""
+        mut inputs = [(item.path, item.role.value(), item.digest) for item in self.inputs]
+        if let Some(environment) = self.compiler_environment:
+            inputs.extend([(name, "compiler-environment", digest) for name, digest in environment])
         return capture_identity(
             self.roots, self.selection.command, self.selection.profile, self.selection.features,
-            [(item.path, item.role.value(), item.digest) for item in self.inputs],
-            [(item.path, item.role.value()) for item in self.absent],
+            inputs, [(item.path, item.role.value()) for item in self.absent],
         )
 
     pub def witnesses(self) -> list[LookupWitness]:
@@ -387,6 +377,8 @@ pub model CaptureResult:
     pub counters: CaptureCounters
     # Changed Incan text belongs to this request only, outside the durable epoch.
     pub readings: Option[Rc[Dict[str, SourceReading]]] = None
+    pub frozen: list[str] = []
+    pub rust_reach: bool = false
 
 
 pub def admitted_home() -> Result[AdmittedHome, str]:
@@ -467,8 +459,9 @@ pub def capture_with(
     # 3. A package's membership is listed with the compiler's collection rules; a graph's paths were checked by name.
     for source in membership:
         state.members(source)?
-    # 4. Recorded lookups are checked at their exact paths, and nowhere else.
+    # 4. Recorded graph lookups and compiler-only reads are checked by name.
     state.lookups(request.witnesses)?
+    state.compiler_inputs(previous)?
     # 5. The previous epoch is returned unchanged when nothing differs.
     return state.result(request, previous)
 
@@ -498,6 +491,8 @@ model Capture:
     recorded_listings: Dict[str, CapturedListing] = {}
     recorded_declarations: Dict[str, Declarations] = {}
     recorded_witnesses: list[str] = []
+    compiler_environment: Option[list[tuple[str, str]]] = None
+    rust_reach: bool = false
     # The Git pins of the capture's root lock, read once when a declared Git dependency is first walked.
     git: GitPins = GitPins()
     git_adopted: bool = false
@@ -635,6 +630,7 @@ model Capture:
                 _ = self.editable(item.path, item.role)?
         root = Path(path).parent()
         if let Some(tree) = rust_source_tree(root, self.declared[path].rust_source_root):
+            self.rust_reach = true
             self.members(SourceMembership(root=tree.0, extension=".rs"))?
         self.walk_dependencies(path)?
         return Ok(true)
@@ -676,6 +672,8 @@ model Capture:
                     _ => pass
                 if root not in self.frozen:
                     self.frozen.append(root)
+                # The pinned tree can still carry a Rust producer with caller-dependent environment values.
+                self.rust_reach = true
                 self.counters.frozen.inputs += 1
                 manifest = Path(directory).joinpath("loaf.toml").0
                 if manifest not in self.declared:
@@ -828,6 +826,19 @@ model Capture:
             _ = self.editable(path, InputRole.Resolved)?
         return Ok(None)
 
+    def compiler_inputs(mut self, previous: Option[BuildEpoch]) -> Result[None, str]:
+        """Reconcile the same settled dependency witnesses in both caller and engine capture."""
+        if let Some(epoch) = previous:
+            if let Some(environment) = epoch.compiler_environment:
+                self.compiler_environment = Some([(name, environment_observation(name)?) for name, _ in environment])
+                for item in epoch.inputs:
+                    if item.role == InputRole.Compiler and not self.is_frozen(item.path):
+                        _ = self.editable(item.path, InputRole.Compiler)?
+                for item in epoch.absent:
+                    if item.role == InputRole.Compiler and not self.is_frozen(item.path):
+                        _ = self.editable(item.path, InputRole.Compiler)?
+        return Ok(None)
+
     def editable(mut self, path: str, role: InputRole) -> Result[Admission, str]:
         """
         Check one editable input in reach, metadata first.
@@ -957,6 +968,7 @@ model Capture:
             readings = Some(Rc.new(take(self.readings)))
         return CaptureResult(
             outcome=outcome, epoch=epoch, unstable=sorted(self.unstable), counters=self.counters, readings=readings,
+            frozen=take(self.frozen), rust_reach=self.rust_reach,
         )
 
     def epoch(self, request: CaptureRequest) -> BuildEpoch:
@@ -969,6 +981,7 @@ model Capture:
             listings=[self.listed[path] for path in sorted([key for key in self.listed.keys()])],
             declarations=[self.declared[path] for path in sorted([key for key in self.declared.keys()])],
             admitted=self.pinned,
+            compiler_environment=self.compiler_environment,
         )
 
 
@@ -1107,118 +1120,6 @@ def texts(items: list[str]) -> JsonValue:
     return JsonValue.array([JsonValue.string(item) for item in items])
 
 
-pub def decoded_epoch(text: str) -> Result[BuildEpoch, str]:
-    """
-    An epoch from its encoding. Anything but a complete epoch of this schema is refused, so a damaged record is never
-    taken for an empty one.
-    """
-    parts = fields(parse_json(text)?, 8)?
-    if string_of(parts[EPOCH_SCHEMA_PART])? != EPOCH_SCHEMA:
-        return Err("not a build epoch of this schema")
-    selection = fields(parts[EPOCH_SELECTION_PART], 3)?
-    mut inputs: list[CapturedInput] = []
-    for value in elements(parts[EPOCH_INPUTS_PART])?:
-        inputs.append(decoded_input(value)?)
-    mut absent: list[InputPath] = []
-    for value in elements(parts[EPOCH_ABSENT_PART])?:
-        absent.append(decoded_path(value)?)
-    mut listings: list[CapturedListing] = []
-    for value in elements(parts[EPOCH_LISTINGS_PART])?:
-        listings.append(decoded_listing(value)?)
-    mut declarations: list[Declarations] = []
-    for value in elements(parts[EPOCH_DECLARATIONS_PART])?:
-        declarations.append(decoded_declarations(value)?)
-    return Ok(
-        BuildEpoch(
-            roots=strings_of(parts[EPOCH_ROOTS_PART])?,
-            selection=InputSelection(
-                command=string_of(selection[SELECTION_COMMAND_PART])?,
-                profile=string_of(selection[SELECTION_PROFILE_PART])?,
-                features=strings_of(selection[SELECTION_FEATURES_PART])?,
-            ),
-            inputs=inputs,
-            absent=absent,
-            listings=listings,
-            declarations=declarations,
-            admitted=strings_of(parts[EPOCH_ADMITTED_PART])?,
-        ),
-    )
-
-
-def decoded_input(value: JsonValue) -> Result[CapturedInput, str]:
-    """One captured input from its encoding."""
-    parts = fields(value, 5)?
-    return Ok(
-        CapturedInput(
-            path=string_of(parts[INPUT_PATH_PART])?,
-            role=role_of(string_of(parts[INPUT_ROLE_PART])?)?,
-            metadata=decoded_metadata(parts[INPUT_METADATA_PART])?,
-            digest=string_of(parts[INPUT_DIGEST_PART])?,
-            settled=bool_of(parts[INPUT_SETTLED_PART])?,
-        ),
-    )
-
-
-def decoded_declarations(value: JsonValue) -> Result[Declarations, str]:
-    """What one manifest declares, from its encoding."""
-    parts = fields(value, 4)?
-    mut files: list[InputPath] = []
-    for item in elements(parts[DECLARED_FILES_PART])?:
-        files.append(decoded_path(item)?)
-    mut source_root = ""
-    mut rust_source_root = ""
-    match parts[DECLARED_ROOTS_PART].as_str():
-        Some(legacy) => source_root = legacy
-        None =>
-            roots = fields(parts[DECLARED_ROOTS_PART], 2)?
-            source_root = string_of(roots[0])?
-            rust_source_root = string_of(roots[1])?
-    return Ok(
-        Declarations(
-            manifest=string_of(parts[DECLARED_MANIFEST_PART])?,
-            files=files,
-            source_root=source_root,
-            rust_source_root=rust_source_root,
-            dependencies=strings_of(parts[DECLARED_DEPENDENCIES_PART])?,
-        ),
-    )
-
-
-def decoded_listing(value: JsonValue) -> Result[CapturedListing, str]:
-    """One membership listing from its encoding."""
-    parts = fields(value, 5)?
-    return Ok(
-        CapturedListing(
-            path=string_of(parts[LISTING_PATH_PART])?,
-            metadata=decoded_metadata(parts[LISTING_METADATA_PART])?,
-            settled=bool_of(parts[LISTING_SETTLED_PART])?,
-            files=strings_of(parts[LISTING_FILES_PART])?,
-            directories=strings_of(parts[LISTING_DIRECTORIES_PART])?,
-        ),
-    )
-
-
-def decoded_path(value: JsonValue) -> Result[InputPath, str]:
-    """One path in reach from its encoding."""
-    parts = fields(value, 2)?
-    return Ok(InputPath(path=string_of(parts[0])?, role=role_of(string_of(parts[1])?)?))
-
-
-def decoded_metadata(value: JsonValue) -> Result[FileMetadata, str]:
-    """File metadata from their encoding."""
-    parts = fields(value, 6)?
-    return Ok(
-        FileMetadata(
-            device=int_of(parts[METADATA_DEVICE_PART])?,
-            inode=int_of(parts[METADATA_INODE_PART])?,
-            size=int_of(parts[METADATA_SIZE_PART])?,
-            mode=int_of(parts[METADATA_MODE_PART])?,
-            modified_ns=int_of(parts[METADATA_MODIFIED_PART])?,
-            changed_ns=int_of(parts[METADATA_CHANGED_PART])?,
-        ),
-    )
-
-
 pub def role_of(text: str) -> Result[InputRole, str]:
     """The role an encoding names."""
     roles = [
@@ -1231,52 +1132,9 @@ pub def role_of(text: str) -> Result[InputRole, str]:
         InputRole.Vocabulary,
         InputRole.Declared,
         InputRole.ToolchainPin,
+        InputRole.Compiler,
     ]
     for role in roles:
         if role.value() == text:
             return Ok(role)
     return Err(f"unknown input role `{text}`")
-
-
-def fields(value: JsonValue, count: int) -> Result[list[JsonValue], str]:
-    """An encoded record: an array of exactly `count` fields."""
-    found = elements(value)?
-    if len(found) != count:
-        return Err(f"expected {count} fields, found {len(found)}")
-    return Ok(found)
-
-
-def elements(value: JsonValue) -> Result[list[JsonValue], str]:
-    """An encoded list."""
-    match value.as_array():
-        Some(found) => return Ok(found)
-        None => return Err("expected an array")
-
-
-def string_of(value: JsonValue) -> Result[str, str]:
-    """An encoded string."""
-    match value.as_str():
-        Some(found) => return Ok(found)
-        None => return Err("expected a string")
-
-
-def strings_of(value: JsonValue) -> Result[list[str], str]:
-    """An encoded list of strings."""
-    mut found: list[str] = []
-    for item in elements(value)?:
-        found.append(string_of(item)?)
-    return Ok(found)
-
-
-def int_of(value: JsonValue) -> Result[int, str]:
-    """An encoded integer."""
-    match value.as_int():
-        Some(found) => return Ok(found)
-        None => return Err("expected an integer")
-
-
-def bool_of(value: JsonValue) -> Result[bool, str]:
-    """An encoded boolean."""
-    match value.as_bool():
-        Some(found) => return Ok(found)
-        None => return Err("expected a boolean")

@@ -3,7 +3,8 @@ Language-neutral v1 control-message models and their versioned, tagged binary bo
 never record payloads, and lengths are validated before each decode allocation.
 """
 
-from engine_wire import Decoder, MAX_PAYLOAD, Refusal, RefusalKind, joined, scalar, text, wide
+from engine_wire import Decoder, MAX_PAYLOAD, Refusal, RefusalKind, binary, joined, scalar, text, wide
+from request_environment import EnvironmentEntry
 
 
 pub model Hello:
@@ -129,28 +130,29 @@ pub model Submit:
     pub directory: str = ""
     # The canonical unit options the client parsed (`engine_unit_options`); empty for an ordinary unit.
     pub unit_options: str = ""
+    # This process environment is transient invocation context. Only rustc-reported names can enter a capture.
+    pub environment: Option[list[EnvironmentEntry]] = None
 
     pub def encode(self) -> Result[bytes, Refusal]:
-        """Encode Submit's ordered v1 fields."""
-        return Ok(
-            joined(
-                [
-                    scalar(1, 2),
-                    text(self.command)?,
-                    text(self.view)?,
-                    text(self.input_selection)?,
-                    text(self.requested_roots)?,
-                    text(self.options)?,
-                    text(self.observation_policy)?,
-                    text(self.directory)?,
-                    text(self.unit_options)?,
-                ],
-            ),
-        )
+        """Encode invocation context in Submit v2, with no change to other body schemas."""
+        mut fields = [
+            scalar(2, 2), text(self.command)?, text(self.view)?, text(self.input_selection)?,
+            text(self.requested_roots)?, text(self.options)?, text(self.observation_policy)?,
+            text(self.directory)?, text(self.unit_options)?,
+        ]
+        match self.environment:
+            None => fields.append(scalar(0, 1))
+            Some(entries) =>
+                fields.append(scalar(1, 1))
+                fields.append(scalar(len(entries), 4))
+                for entry in entries:
+                    fields.append(binary(entry.name)?)
+                    fields.append(binary(entry.value)?)
+        return Ok(joined(fields))
 
     @staticmethod
     pub def decode(mut reader: Decoder) -> Result[Self, Refusal]:
-        """Decode Submit's fields only after checking their declared lengths."""
+        """Decode Submit and refuse invalid Unix environment fields before they can reach Command."""
         command = reader.text()?
         view = reader.text()?
         input_selection = reader.text()?
@@ -159,6 +161,7 @@ pub model Submit:
         observation_policy = reader.text()?
         directory = reader.text()?
         unit_options = reader.text()?
+        environment = submit_environment(reader)?
         return Ok(
             Submit(
                 command=command,
@@ -169,8 +172,41 @@ pub model Submit:
                 observation_policy=observation_policy,
                 directory=directory,
                 unit_options=unit_options,
+                environment=environment,
             ),
         )
+
+
+def submit_environment(mut reader: BorrowedMut[Decoder]) -> Result[Option[list[EnvironmentEntry]], Refusal]:
+    """Decode bounded pairs of byte strings, rejecting duplicate names and malformed entries."""
+    present = reader.number(1)?
+    if present == 0:
+        return Ok(None)
+    if present != 1:
+        return Err(Refusal(kind=RefusalKind.Schema, detail="invalid Submit environment flag"))
+    count = int(reader.number(4)?)
+    if count > reader.remaining() // 9:
+        return Err(Refusal(kind=RefusalKind.ShortRead, detail="short Submit environment"))
+    mut seen: set[bytes] = set()
+    mut entries: list[EnvironmentEntry] = []
+    for _index in range(count):
+        name = reader.binary()?
+        value = reader.binary()?
+        if len(name) == 0 or invalid_environment_bytes(name, true) or invalid_environment_bytes(value, false):
+            return Err(Refusal(kind=RefusalKind.Schema, detail="invalid Submit environment entry"))
+        if name in seen:
+            return Err(Refusal(kind=RefusalKind.Schema, detail="duplicate Submit environment entry"))
+        seen.add(name)
+        entries.append(EnvironmentEntry(name=name, value=value))
+    return Ok(Some(entries))
+
+
+def invalid_environment_bytes(raw: bytes, name: bool) -> bool:
+    """Unix environment values cannot carry NUL; names also cannot carry the assignment delimiter."""
+    for octet in raw:
+        if octet == 0u8 or (name and octet == 61u8):
+            return true
+    return false
 
 
 pub model Accepted:
@@ -674,7 +710,10 @@ pub enum Message:
         if len(raw) > MAX_PAYLOAD:
             return Err(Refusal(kind=RefusalKind.Oversized, detail="engine body exceeds 65536 bytes"))
         mut reader = Decoder(raw=raw)
-        if reader.number(2)? != 1:
+        expected: u64 = match tag:
+            3 => 2
+            _ => 1
+        if reader.number(2)? != expected:
             return Err(Refusal(kind=RefusalKind.Version, detail="unsupported body schema version"))
         message = Message.from_reader(tag, reader)?
         reader.finish()?

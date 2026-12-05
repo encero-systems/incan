@@ -1,0 +1,214 @@
+"""Compiler dependency reports affect executable replay through the public build and run commands."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from files import make_directory, read, write
+from lowering_record_fixtures import command_proof, proof_count, stop_example_engine
+from scratch import scratch_directory
+
+
+pub def test_editing_a_direct_rust_environment_input_changes_the_executable() -> Result[None, str]:
+    """A directly imported Rust library consumes the caller's current compile-time environment."""
+    return rust_case("ambient_direct", 'env!("OVEN_REPORTED_READING")', None)
+
+
+pub def test_editing_a_linked_rust_environment_input_rebuilds_its_dependent() -> Result[None, str]:
+    """A Rust library that links the changed producer also gets a new native unit."""
+    return rust_case("ambient_linked", 'env!("OVEN_REPORTED_READING")', None, linked=true)
+
+
+pub def test_editing_rust_include_str_changes_the_executable() -> Result[None, str]:
+    """A string file omitted from authored source membership can invalidate the executable."""
+    return rust_case("included_text", 'include_str!("reading.txt")', Some("src/reading.txt"))
+
+
+pub def test_editing_rust_include_bytes_changes_the_executable() -> Result[None, str]:
+    """A byte file omitted from authored source membership can invalidate the executable."""
+    return rust_case(
+        "included_bytes", 'std::str::from_utf8(include_bytes!("reading.bin")).unwrap_or_default()',
+        Some("src/reading.bin"),
+    )
+
+
+pub def test_editing_a_rust_dep_info_file_outside_src_changes_the_executable() -> Result[None, str]:
+    """The compiler's exact reach includes files outside any authored source tree."""
+    return rust_case("outside_src", 'include_str!("../reading.txt")', Some("reading.txt"))
+
+
+pub def test_editing_a_private_c_header_changes_the_executable() -> Result[None, str]:
+    """A header declared only by the C compiler's depfile invalidates its Clove."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = oven_binary()
+    store = root.joinpath("bakery")
+    setup_clove(root)?
+    first = run(binary, root, store, "c-first", "7")?
+    write(root.joinpath("csrc/private.h"), "#define REPORTED_VALUE 8\n")?
+    edited = run(binary, root, store, "c-edited", "8")
+    stop_example_engine(binary, store)?
+    require_bake(first, "c-first")?
+    return require_bake(edited?, "c-edited")
+
+
+def oven_binary() -> str:
+    """Use the installed toolchain by default and honor the Oven test runner's binary selection."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+
+
+def rust_case(name: str, expression: str, input: Option[str], linked: bool = false) -> Result[None, str]:
+    """Give each test an empty private Bakery and retire its engine even when an assertion fails."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    binary = oven_binary()
+    store = root.joinpath("bakery")
+    changed = setup_rust(root, name, expression, input, linked)?
+    verified = verify_rust(binary, root.joinpath("app"), store, name, changed, linked)
+    if store.is_dir():
+        stop_example_engine(binary, store)?
+    return verified
+
+
+def verify_rust(
+    binary: str, app: Path, store: Path, name: str, changed: Option[Path], linked: bool,
+) -> Result[None, str]:
+    """Prove the engine and caller replay paths and the exact Rust rebuild set around one edit."""
+    first = run(binary, app, store, "first", "7")?
+    require_bake(first, "first")?
+    before = run(binary, app, store, "before", "7")?
+    require_replay(before, "before")?
+    local_run(binary, app, store, "before-local", "7", "old")?
+    if let Some(path) = changed:
+        write(path, "8")?
+    # No proof flag here. The caller must decline its own replay before the engine prepares a new native result.
+    local_run(binary, app, store, "edited", "8", "old", edit=true)?
+    trace = read(app.joinpath("edited.trace"))?
+    assert f"unit {name}_bridge rust: compiled identity=" in trace, trace
+    assert f"unit {name}_idle rust: compiled identity=" not in trace, trace
+    assert f"unit {name}_idle rust: reused identity=" in trace, trace
+    if linked:
+        assert f"unit {name}_leaf rust: compiled identity=" in trace, trace
+    after = run(binary, app, store, "after", "8", "new")?
+    require_replay(after, "after changing an unreported variable")?
+    return local_run(binary, app, store, "after-local", "8", "other")
+
+
+def setup_rust(
+    root: Path, name: str, expression: str, input: Option[str], linked: bool,
+) -> Result[Option[Path], str]:
+    """Write a workspace with a direct Rust dependency and an independent Rust producer."""
+    app = root.joinpath("app")
+    make_directory(app.joinpath("src"))?
+    mut members = '["app", "bridge", "idle"]'
+    mut bridge = expression
+    mut bridge_edges = ""
+    mut provider = root.joinpath("bridge")
+    if linked:
+        members = '["app", "bridge", "idle", "leaf"]'
+        provider = root.joinpath("leaf")
+        rust_library(root, "leaf", f"{name}_leaf", expression)?
+        bridge = f"{name}_leaf::value()"
+        bridge_edges = f'\n[dependencies]\n{name}_leaf = {{ loaf = "crates-io/{name}_leaf", path = "../leaf" }}\n'
+    rust_library(root, "bridge", f"{name}_bridge", bridge, bridge_edges)?
+    rust_library(root, "idle", f"{name}_idle", '"untouched"')?
+    write(root.joinpath("loaf.toml"), f"[workspace]\nmembers = {members}\n")?
+    mut app_manifest = f'[project]\nname = "{name}_program"\nversion = "0.1.0"\n'
+    app_manifest += '\n[project.scripts]\nmain = "src/main.incn"\n'
+    mut app_deps = f'\n[dependencies]\n{name}_bridge = {{ loaf = "crates-io/{name}_bridge", path = "../bridge" }}\n'
+    app_deps += f'{name}_idle = {{ loaf = "crates-io/{name}_idle", path = "../idle" }}\n'
+    write(app.joinpath("loaf.toml"), app_manifest + app_deps)?
+    imports = f"from rust::{name}_bridge import value\nfrom rust::{name}_idle import value as stable\n"
+    write(app.joinpath("src/main.incn"), imports + "\ndef main() -> None:\n    _ = stable()\n    println(value())\n")?
+    if let Some(relative) = input:
+        path = provider.joinpath(relative)
+        write(path, "7")?
+        return Ok(Some(path))
+    return Ok(None)
+
+
+def rust_library(root: Path, directory: str, name: str, expression: str, edges: str = "") -> Result[None, str]:
+    """Create one native library whose public value uses the selected observation."""
+    project = root.joinpath(directory)
+    make_directory(project.joinpath("src"))?
+    mut manifest = f'[project]\nname = "crates-io/{name}"\nversion = "0.1.0"\n'
+    manifest += f'\n[rust]\nname = "{name}"\ntype = "lib"\nedition = "2024"\n'
+    write(project.joinpath("loaf.toml"), manifest + edges)?
+    return write(project.joinpath("src/lib.rs"), "pub fn value() -> &'static str { " + expression + " }\n")
+
+
+def setup_clove(root: Path) -> Result[None, str]:
+    """Create one Clove whose public interface leaves the private header to dependency discovery."""
+    for directory in ["src", "include", "csrc"]:
+        make_directory(root.joinpath(directory))?
+    mut manifest = '[project]\nname = "reported_c"\nversion = "0.1.0"\n\n[project.scripts]\nmain = "src/main.incn"\n'
+    manifest += '\n[c]\nlibrary = "report"\npublic-headers = ["include/report.h"]\ninclude = ["include"]\n'
+    manifest += '\n[[c.compile]]\nsources = ["csrc/report.c"]\n'
+    write(root.joinpath("loaf.toml"), manifest)?
+    write(root.joinpath("include/report.h"), "int reported_value(void);\n")?
+    write(root.joinpath("csrc/private.h"), "#define REPORTED_VALUE 7\n")?
+    write(
+        root.joinpath("csrc/report.c"),
+        '#include "report.h"\n#include "private.h"\nint reported_value(void) { return REPORTED_VALUE; }\n',
+    )?
+    mut source = 'from std.interop import c\n\nbinding Report:\n    header = "include/report.h"\n'
+    source += '    link = c.loaf_library("reported_c")\n'
+    source += '    symbol value() -> c.i32:\n        native = "reported_value"\n'
+    source += "\ndef main() -> None:\n    unsafe:\n        println(Report.value())\n"
+    return write(root.joinpath("src/main.incn"), source)
+
+
+def command(binary: str, project: Path, store: Path, stage: str, value: str, ignored: str) -> Command:
+    """Select the same Bakery and vary only the request's named values."""
+    mut child = Command.new(binary)
+    child.arg("run").arg("src/main.incn").args(["--profile", "debug"]).current_dir(project.0)
+        .env("INCAN_BAKERY", store.0)
+        .env("OVEN_REPORTED_READING", value).env("OVEN_UNREPORTED_READING", ignored)
+        .env("OVEN_TRACE", project.joinpath(stage + ".trace").0)
+    if stage.startswith("c-"):
+        child.env("INCAN_C_COMPILER", "host")
+    else:
+        child.env_remove("INCAN_C_COMPILER")
+    return child
+
+
+def run(
+    binary: str, project: Path, store: Path, stage: str, expected: str, ignored: str = "old",
+) -> Result[JsonValue, str]:
+    """Collect the native program's output and the engine's work for this invocation."""
+    result = command(binary, project, store, stage, expected, ignored).arg("--engine-report").output().map_err(
+        (error) => str(error),
+    )?
+    output = from_utf8(result.stdout).map_err((error) => str(error))?
+    errors = from_utf8(result.stderr).map_err((error) => str(error))?
+    assert result.status.success() and output.endswith("\n" + expected + "\n"), f"{stage}: {output}\n{errors}"
+    return command_proof(result.stdout)
+
+
+def local_run(
+    binary: str, project: Path, store: Path, stage: str, expected: str, ignored: str, edit: bool = false,
+) -> Result[None, str]:
+    """Exercise the CLI's own replay decision without requesting a report from the engine."""
+    result = command(binary, project, store, stage, expected, ignored).output().map_err((error) => str(error))?
+    output = from_utf8(result.stdout).map_err((error) => str(error))?
+    errors = from_utf8(result.stderr).map_err((error) => str(error))?
+    assert result.status.success() and output == expected + "\n", f"{stage}: {output}\n{errors}"
+    trace = read(project.joinpath(stage + ".trace"))?
+    local = "engine local: encodings=0 publications=0 reads=0 hashes=0"
+    assert (local in trace) == (not edit), trace
+    return Ok(None)
+
+
+def require_bake(report: JsonValue, stage: str) -> Result[None, str]:
+    """One changed executable selection evaluates and bakes the program."""
+    assert proof_count(report, "unit_evaluations")? == 1, stage
+    assert proof_count(report, "native_bakes")? == 1, stage
+    return Ok(None)
+
+
+def require_replay(report: JsonValue, stage: str) -> Result[None, str]:
+    """A successful replay performs no input byte work and never evaluates or bakes the program."""
+    for counter in ["source_reads", "source_hashes", "unit_evaluations", "native_bakes"]:
+        assert proof_count(report, counter)? == 0, f"{stage}: {counter}"
+    return Ok(None)

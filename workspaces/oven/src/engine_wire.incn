@@ -150,12 +150,19 @@ pub class Decoder:
 
     pub def text(mut self) -> Result[str, Refusal]:
         """Read a length-prefixed strict UTF-8 field within the complete frame's byte bound."""
-        size = int(self.number(4)?)
-        raw = self.take(size)?
+        raw = self.binary()?
         return RustString
             .from_utf8(raw)
             .map((value) => str(value))
             .map_err((_) => Refusal(kind=RefusalKind.Schema, detail="engine text is not UTF-8"))
+
+    pub def binary(mut self) -> Result[bytes, Refusal]:
+        """Read a length-prefixed byte field within the complete frame's bound."""
+        return self.take(int(self.number(4)?))
+
+    pub def remaining(self) -> int:
+        """Return the bytes left in this frame."""
+        return len(self.raw) - self.offset
 
     pub def finish(self) -> Result[None, Refusal]:
         """Reject trailing fields; v1 does not negotiate optional extensions."""
@@ -166,9 +173,13 @@ pub class Decoder:
 
 pub def text(value: str) -> Result[bytes, Refusal]:
     """Encode one bounded UTF-8 field; whole-body encoding enforces the combined bound."""
-    raw = value.encode("utf-8")
+    return binary(value.encode("utf-8"))
+
+
+pub def binary(raw: bytes) -> Result[bytes, Refusal]:
+    """Encode one bounded byte field."""
     if len(raw) > MAX_PAYLOAD - 4:
-        return Err(Refusal(kind=RefusalKind.Oversized, detail="engine text exceeds frame bound"))
+        return Err(Refusal(kind=RefusalKind.Oversized, detail="engine field exceeds frame bound"))
     return Ok(joined([scalar(len(raw), 4), raw]))
 
 

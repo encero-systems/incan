@@ -23,6 +23,7 @@ from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind, zero_id
 from jec import begin as begin_work, record as record_work
 from observation import trace
+from request_environment import begin_environment, end_environment
 from store_path_conversion import store_path
 
 # Where each operand of the settlement role sits after its role flag, as `SettlementProgram.start` passes them.
@@ -128,6 +129,13 @@ pub class Settlement:
         return Ok(None)
 
     def settle(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
+        """Select the caller's transient environment through capture and compilation."""
+        begin_environment(submit.environment)
+        settled = self.settle_with_environment(request, submit)
+        end_environment()
+        return settled
+
+    def settle_with_environment(mut self, request: bytes, submit: Submit) -> Result[None, Refusal]:
         """
         1. Observe the request's inputs under its selected view and installation.
         2. Announce the authoritative capture, then produce and publish the selected result.
@@ -139,6 +147,7 @@ pub class Settlement:
         mut admission = SnapshotAdmission.for_store(store_path(self.store))
         captured = prepare_admitted_submit(
             admission, submit, discover_standalone=true, canonical_source=Some(Path(submit.requested_roots)),
+            defer_compiler_inputs=true,
         )
         record_work(Operation.EngineCapture, submit.requested_roots, capturing)
         match captured:
