@@ -1082,6 +1082,8 @@ def verify_rust_closure_debug_reproducibility(binary: str, root: Path) -> Result
     io_result(provider.joinpath("src").mkdir(true, true))?
     io_result(provider.joinpath("rust/src").mkdir(true, true))?
     io_result(app.joinpath("src").mkdir(true, true))?
+    # The provider is a member of the app's workspace, so its edits reach the app with no re-admission.
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"provider\"]\n")?
     write(
         provider.joinpath("loaf.toml"),
         "[project]\nname = \"debug_repro_provider\"\nversion = \"0.1.0\"\n\n[rust]\nname = \"debug_repro_native\"\ntype = \"lib\"\nedition = \"2024\"\n\n[rust.source]\nroot = \"rust\"\n",

@@ -1,0 +1,20 @@
+# The repository's own Loaves form one workspace: the compiler, the standard library, the toolchain, Oven and the
+# scripts that relink and release them are edited together, so each builds the others from their sources. Examples,
+# workbench and the fixtures are no members: each stands alone, as a user's project does.
+[workspace]
+members = [
+    "loaves/platform",
+    "loaves/compiler/*",
+    "loaves/kernel/*",
+    "loaves/stdlib/*",
+    "loaves/stdlib/derive/*",
+    "loaves/toolchain/*",
+    "scripts",
+    "scripts/archive_unpack",
+    "scripts/namespace_projection",
+    "workspaces/benchmarks/plan_spans",
+    "workspaces/comic-conformance",
+    "workspaces/contracts",
+    "workspaces/oven",
+    "workspaces/reflection-protocol",
+]

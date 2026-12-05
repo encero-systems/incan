@@ -1,0 +1,118 @@
+"""
+Admit a local Loaf that is no workspace member by copy, as a registry user would receive it (RFC 125).
+
+The files its facets select (`loaf_sources`) are placed in the Bakery's Git store under the digest of their canonical
+source archive, exactly as a fetched commit's tree is. The root's lock pins that digest, and the Bakery remembers it
+for the directory, so a consumer without a lock keeps the same admission. A build never admits again on its own: once
+an admission is remembered and the store holds the copy, the directory is not read again for it. `oven update NAME`
+admits the Loaf again. A workspace member is not admitted.
+"""
+
+from std.fs import Path
+from git_pins import GitPins, LocalPin
+from git_store import GitStore
+from loaf_sources import LoafSelection, loaf_archive_entries, loaf_sources, named_documents, source_root_for
+from manifest_intent import ManifestSnapshot, decoded_manifest, intent_from_snapshot
+from observation import trace
+from source_archive_codec import TarEntry, archive_digest
+from error_text import intake_result
+
+
+pub def held_copy(pins: Borrowed[GitPins], directory: str) -> Result[bool, str]:
+    """Whether the lock pins the local Loaf at `directory` and the store holds its copy, so nothing need be read."""
+    match pins.local_pin(directory):
+        None => return Ok(false)
+        Some(pin) => return Ok(GitStore.selected()?.admitted(pin.digest)? is not None)
+
+
+pub def admit_local(mut pins: GitPins, directory: Path, snapshot: ManifestSnapshot) -> Result[None, str]:
+    """
+    Admit the local Loaf at `directory`, whose manifest is `snapshot`, by copy, unless an admission already answers.
+
+    1. The lock's pin answers first, then the digest this Bakery admits the directory at, unless `oven update` moves
+       the Loaf. A remembered copy the store holds is used without reading the directory.
+    2. A remembered digest whose copy the store no longer holds admits the directory again only when its files still
+       have that digest; otherwise it is refused and names `oven update NAME`, as a Git pin whose tree changed is.
+    3. With nothing remembered the directory is admitted, unless the preparation runs locked, and one line says so.
+    """
+    selection = selection_of(directory, snapshot)?
+    name = selection.intent.name
+    store = GitStore.selected()?
+    # 1. A lock pins its own consumers; the Bakery remembers the admission for every consumer no lock pins.
+    mut remembered = pins.local_pin(directory.0)
+    mut recorder = "oven.lock"
+    if remembered is None and not pins.moves(name):
+        if let Some(digest) = store.current(directory.0)?:
+            if pins.runs_locked():
+                return Err(not_pinned(name, directory))
+            remembered = Some(LocalPin(name=name, directory=directory.0, digest=digest))
+            recorder = "this Bakery"
+    if let Some(pin) = remembered:
+        if store.admitted(pin.digest)? is not None:
+            pins.pin_local(pin, "")
+            return Ok(None)
+        # 2. The store lost the copy; the directory may still hold exactly the remembered files.
+        entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
+        digest = archive_digest(entries)?
+        if digest != pin.digest:
+            return Err(changed_refusal(pin, recorder, digest))
+        _ = store.admit(directory, entries)?
+        pins.pin_local(pin, "")
+        return Ok(None)
+    # 3. A first admission, or one `oven update` asked for.
+    if pins.runs_locked():
+        return Err(not_pinned(name, directory))
+    entries = loaf_archive_entries(directory, loaf_sources(selection)?)?
+    trace(f"local Loaf {name} at {directory.0}: {len(entries)} selected files")
+    digest = store.admit(directory, entries)?
+    line = admission_line(name, directory, entries, digest)
+    pins.pin_local(LocalPin(name=name, directory=directory.0, digest=digest), line)
+    return Ok(None)
+
+
+def not_pinned(name: str, directory: Path) -> str:
+    """Refuse to admit a local Loaf in a preparation that runs locked."""
+    return f"the local Loaf {name} at {directory.0} is not pinned in oven.lock; run `oven lock`"
+
+
+pub def loaf_entries(directory: Path) -> Result[list[TarEntry], str]:
+    """What admitting the Loaf at `directory` copies, selected from its manifest exactly as admission selects it."""
+    manifest = directory.joinpath("loaf.toml")
+    raw = manifest.read_bytes().map_err((error) => f"cannot {error.message()}")?
+    selection = selection_of(directory, intake_result(decoded_manifest(raw, manifest.0))?)?
+    return loaf_archive_entries(directory, loaf_sources(selection)?)
+
+
+def selection_of(directory: Path, snapshot: ManifestSnapshot) -> Result[LoafSelection, str]:
+    """What the Loaf's manifest says its sources are: its intent, source roots and named documents."""
+    intent = intake_result(intent_from_snapshot(snapshot))?
+    mut rust_root = ""
+    match snapshot.parsed.get_optional[str]("rust.source.root"):
+        Ok(Some(found)) => rust_root = found
+        _ => pass
+    return Ok(
+        LoafSelection(
+            root=directory,
+            intent=intent,
+            source_root=source_root_for(directory, intent),
+            rust_root=rust_root,
+            documents=named_documents(snapshot.parsed),
+        ),
+    )
+
+
+def admission_line(name: str, directory: Path, entries: list[TarEntry], digest: str) -> str:
+    """What was admitted from where: its name, directory, file count, size and digest."""
+    mut size = 0
+    for entry in entries:
+        size += len(entry.data)
+    return f"admitted the local Loaf {name} from {directory.0} by copy ({len(entries)} files, {size} bytes, {digest})"
+
+
+def changed_refusal(pin: LocalPin, recorder: str, found: str) -> str:
+    """Refuse a directory whose files are no longer the admitted ones, once the Bakery lost the admitted copy."""
+    return (
+        f"the local Loaf {pin.name} at {pin.directory}: the Bakery no longer holds its admitted copy {pin.digest}, "
+        + f"which {recorder} records, and the directory's files now have the digest {found}; run `oven update "
+        + f"{pin.name}` to admit it again"
+    )

@@ -1,0 +1,23 @@
+"""The workspace a copy of Oven forms with the repository's own Loaves, so it builds them from their sources."""
+
+from std.fs import Path
+from std.toml import TomlValue
+from check_support import read
+
+
+pub def oven_copy_workspace(repo: Path) -> Result[str, str]:
+    """
+    The workspace manifest written at the root of a copy of Oven whose `loaves/` links the repository's: the copy and
+    the repository's own members under `loaves/`, read from the repository's root manifest. Its dependencies are then
+    members, built from their sources as the repository's Oven builds them, never admitted by copy.
+    """
+    manifest = repo.joinpath("loaf.toml")
+    document = TomlValue.parse(read(manifest)?).map_err((error) => f"{manifest.0}: {error.message()}")?
+    workspace = document.as_table().map_err((error) => f"{manifest.0}: {error.message()}")?
+    if "workspace" not in workspace:
+        return Err(f"{manifest.0} declares no workspace")
+    declared = workspace["workspace"].get_optional[list[str]]("members")
+    listed = declared.map_err((error) => f"{manifest.0}: {error.message()}")?
+    members = ["workspaces/oven"] + [member for member in listed.unwrap_or([]) if member.startswith("loaves/")]
+    quoted = ", ".join([f"\"{member}\"" for member in members])
+    return Ok(f"[workspace]\nmembers = [{quoted}]\n")

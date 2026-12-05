@@ -20,8 +20,12 @@ from dependency_plans import (
     short_name_matches,
 )
 from files import read, write
+from git_pins import EVERY_LOCAL, local_key
 from git_sources import GitRequest
 from intake import ManifestReader
+from lock_format import lock_path, read_lock_text
+from workspace_inheritance import root_members
+from pub::incan_platform.error_text import io_result
 from manifest_intent import parse_document
 from project_lock import LockCommand, lock_project, locked_report, root_project
 from rust_registry import read_registry_units
@@ -139,21 +143,66 @@ pub def dependency_command(request: DependencyRequest) -> Result[list[str], str]
 def update_plan(name: str, original: str, manifest: str) -> Result[tuple[ManifestChange, list[str]], str]:
     """
     `oven update [NAME]`: a NAME that is a Git dependency moves that dependency's revision alone, which resolves again
-    instead of keeping its lock pin (RFC 117); any other NAME raises that registry requirement. Without a NAME every
-    registry requirement is raised and every Git revision moves.
+    instead of keeping its lock pin (RFC 117), and a NAME that is a local Loaf admitted by copy is admitted again from
+    its directory; any other NAME raises that registry requirement. Without a NAME every registry requirement
+    is raised, every Git revision moves and every admitted local Loaf is admitted again.
     """
     revisions = git_revisions(original, manifest)?
     if name in revisions:
         request = revisions[name]
         change = ManifestChange(text=original, report=[f"{name}: {request.spelled()} resolved again"])
         return Ok((change, [request.key()]))
+    admitted = admitted_locals(original, manifest)?
+    if name in admitted:
+        change = ManifestChange(text=original, report=[f"{name}: admitted again from {admitted[name]}"])
+        return Ok((change, [local_key(name)]))
     planned = planned_change(DependencyRequest(verb=DependencyVerb.Update, name=name), original, manifest)?
     if name != "":
         return Ok((planned, []))
     aliases = sorted([key for key in revisions.keys()])
+    loaves = sorted([key for key in admitted.keys()])
     moved = [f"{alias}: {revisions[alias].spelled()} resolved again" for alias in aliases]
-    report = planned.report + moved
-    return Ok((ManifestChange(text=planned.text, report=report), [request.key() for request in revisions.values()]))
+    readmitted = [f"{loaf}: admitted again from {admitted[loaf]}" for loaf in loaves]
+    report = planned.report + moved + readmitted
+    moving = [request.key() for request in revisions.values()] + [local_key(EVERY_LOCAL)]
+    return Ok((ManifestChange(text=planned.text, report=report), moving))
+
+
+def admitted_locals(original: str, manifest: str) -> Result[Dict[str, str], str]:
+    """
+    The local Loaves admitted by copy that `oven update NAME` can name, by name, each with its path from the root:
+    those the root's lock pins, and the path dependencies its manifest declares that are no workspace members, which a
+    consumer without a lock reaches through the Bakery's admission.
+    """
+    root = Path(manifest).parent()
+    mut found: Dict[str, str] = {}
+    path = lock_path(root)
+    if path.is_file():
+        for entry in read_lock_text(read(path)?, path.0)?.loaves:
+            if entry.origin == "path" and entry.checksum != "":
+                found[entry.name] = entry.path
+    members = intake_result(root_members(io_result(root.resolve())?))?
+    document = intake_result(parse_document(original.encode("utf-8"), manifest))?
+    for dependency in document.intent.dependencies:
+        if dependency.git is not None or dependency.path == "":
+            continue
+        directory = match root.joinpath(dependency.path).resolve():
+            Ok(found_directory) => found_directory
+            Err(_) => continue
+        if let Some(workspace) = members:
+            if workspace.holds(directory):
+                continue
+        # A dependency that cannot be read is refused by the lock that follows, which names why.
+        declared = directory.joinpath("loaf.toml")
+        text = match read(declared):
+            Ok(read_text) => read_text
+            Err(_) => continue
+        match parse_document(text.encode("utf-8"), declared.0):
+            Ok(document_read) =>
+                if document_read.intent.name not in found:
+                    found[document_read.intent.name] = dependency.path
+            Err(_) => pass
+    return Ok(found)
 
 
 def git_revisions(original: str, manifest: str) -> Result[Dict[str, GitRequest], str]:

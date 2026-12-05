@@ -53,6 +53,7 @@ from std.tempfile import TemporaryDirectory
 from pub::incan_platform.directory_retention import remove_retained_tree
 from shared_residents import shared_places, spared_members
 from check_support import compile_pattern, io_result, make_directory, read, repository_root, write, write_stderr
+from repository_workspace import oven_copy_workspace
 from release_support import (
     ReleaseMember,
     ReleaseSpan,
@@ -502,7 +503,8 @@ def isolated_oven_project(root: Path, evidence: Path, position: int) -> Result[P
 pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     """
     Copy the Oven sources, tests, and workbench into a worker checkout. Link the Loaves, examples, and shared
-    Contracts project fixtures at their checkout-relative paths. Return the Oven project.
+    Contracts project fixtures at their checkout-relative paths. The checkout's workspace makes the copy a member
+    with the linked Loaves, so it builds them from their sources as the repository does. Return the Oven project.
     """
     project = checkout.joinpath("workspaces/oven")
     make_directory(project)?
@@ -511,6 +513,7 @@ pub def oven_worker_project(root: Path, checkout: Path) -> Result[Path, str]:
     _ = io_result(root.joinpath("workspaces/oven/tests").copy(project.joinpath("tests"), true, false))?
     _ = io_result(root.joinpath("workbench").copy(checkout.joinpath("workbench"), true, false))?
     io_result(checkout.joinpath("loaves").symlink_to(root.joinpath("loaves")))?
+    write(checkout.joinpath("loaf.toml"), oven_copy_workspace(root)?)?
     # Tests read example projects as fixtures through the same relative path as in the checkout.
     io_result(checkout.joinpath("examples").symlink_to(root.joinpath("examples")))?
     contracts_fixtures = "workspaces/contracts/fixtures"
