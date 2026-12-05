@@ -153,11 +153,12 @@ def c_sources(selection: LoafSelection) -> Result[list[str], str]:
     return Ok(files)
 
 
-pub def loaf_archive_entries(root: Path, files: list[str]) -> Result[list[TarEntry], str]:
+pub def loaf_archive_entries(root: Path, files: list[str], manifest: bytes) -> Result[list[TarEntry], str]:
     """
     The selected files as archive entries, each relative to the Loaf's directory. A file outside that directory, a
     link and any entry that is not a regular file are refused by name, and so is a name a case-folding file system
-    takes for another (`checked_paths`), as the archive reader refuses them.
+    takes for another (`checked_paths`), as the archive reader refuses them. The manifest uses the byte snapshot
+    whose declarations selected the entries.
     """
     mut entries: list[TarEntry] = []
     for file in files:
@@ -169,7 +170,9 @@ pub def loaf_archive_entries(root: Path, files: list[str]) -> Result[list[TarEnt
             return Err(f"{root.0}: {relative} is a link; a Loaf's source archive holds regular files only")
         if not info.is_file():
             return Err(f"{root.0}: {relative} is not a regular file; a Loaf's source archive holds regular files only")
-        data = Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
+        data = match relative:
+            "loaf.toml" => manifest
+            _ => Path(file).read_bytes().map_err((error) => f"{root.0}: {relative}: {error.message()}")?
         entries.append(TarEntry(path=relative, executable=(int(info.mode()) & 73) != 0, data=data))
     return checked_paths(entries).map_err((reason) => f"{root.0}: {reason}")
 

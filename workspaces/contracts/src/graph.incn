@@ -69,7 +69,7 @@ pub def compare_graph(incan: str, selected: Path, header: Header) -> Result[list
         if outcome.code != Some(0):
             code = outcome.code
     # 2. The answers together, with the project path removed, meet the header's expectations.
-    for failure in compare("graph", header, Outcome(stdout=stdout, stderr=stderr, code=code)):
+    for failure in compare("graph", header, Outcome(stdout=stdout, stderr=stderr, code=code), project):
         failures.append(failure)
     if len(failures) > 0 and stderr.strip() != "":
         failures.append(stderr)
@@ -196,10 +196,15 @@ def check_documents(incan: str, project: Path, existing: list[str]) -> Result[li
     package = string_field(original_records[0].get("package").unwrap_or(JsonValue.null()), "name")
     coverage = match package:
         "relationships" => Some(CoverageFixture(covered="src/main.incn", unreported="src/provider.incn"))
-        "rust_relationships" => Some(CoverageFixture(
-            covered="src/lib.rs", unreported="deps/provider/src/lib.rs", provider_root=Some("deps/provider"),
-        ))
+        "rust_relationships" => Some(
+            CoverageFixture(
+                covered="src/lib.rs",
+                unreported="deps/provider/src/lib.rs",
+                provider_root=Some("deps/provider"),
+            ),
+        )
         _ => None
+
     check_process(incan, project, coverage)?
     check_relocation(incan, project)?
     return Ok(failures)

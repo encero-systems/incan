@@ -1,0 +1,67 @@
+"""Reconcile Rust library inputs with the symbol policy recorded by their producer."""
+
+from std.fs import Path
+from files import read
+from loaf_local_graph import LocalFacet
+from rust_build import RustBuild, extern_artifacts, native_compiler_fingerprint, native_library_compiler_fingerprint
+from rust_freshness import library_key, producer_arguments
+from rust_publisher_inputs import publisher_paths
+from toolchain import Toolchain
+from unit_freshness import Key, fingerprint
+
+pub const COMPLETE_SYMBOLS: str = "symbols incan.oven.rust-library/1"
+
+
+pub def installed_complete_symbols(directory: Path) -> Result[bool, str]:
+    """Read the selected artifact's symbol policy from its producer proof. Seed proofs predate the symbol field."""
+    for name in ["library.portable-inputs", "library.oven-inputs"]:
+        proof = directory.joinpath(name)
+        if proof.is_file():
+            return Ok(COMPLETE_SYMBOLS in read(proof)?.split("\n"))
+    return Ok(true)
+
+
+pub def rust_library_producer_key(
+    facet: LocalFacet,
+    directory: Path,
+    arguments: list[str],
+    environment: Dict[str, str],
+    request: RustBuild,
+    toolchain: Toolchain,
+    complete_symbols: bool = true,
+) -> Result[Key, str]:
+    """
+    Reconcile a Rust library against the actual compiler and exact inputs, independently of installed Incan Loaves.
+
+    The symbol policy is a producer input. A new library derives its identity-derived namespace from the complete
+    native key. An iteration build keeps the namespace `codegen.rust_metadata` gives it, which is stable across
+    edits so rustc can reuse its incremental work.
+    An installed seed's proof is reconciled with its recorded policy so an exact match keeps its original artifact.
+    """
+    mut compiler = request.native_compiler
+    if compiler == "":
+        compiler = native_compiler_fingerprint(request.rustc)?
+    compiler = native_library_compiler_fingerprint(library_kind(arguments)?, request.rustc, compiler)?
+    mut key = library_key(
+        Path(facet.project),
+        directory,
+        directory.joinpath("library.d"),
+        producer_arguments(arguments) + [f"domain={facet.domain.value()}"],
+        environment,
+        publisher_paths(extern_artifacts(arguments), request.publisher),
+        toolchain,
+        compiler,
+    )?
+    if complete_symbols and key.digest != "":
+        key.digest = "sha256:" + fingerprint([COMPLETE_SYMBOLS, key.digest])?
+        key.codegen = key.digest
+        key.parts.append(COMPLETE_SYMBOLS)
+    return Ok(key)
+
+
+def library_kind(arguments: list[str]) -> Result[str, str]:
+    """Read the crate type from the library compiler invocation."""
+    for index in range(len(arguments) - 1):
+        if arguments[index] == "--crate-type":
+            return Ok(arguments[index + 1])
+    return Err("Rust library compiler arguments have no crate type")

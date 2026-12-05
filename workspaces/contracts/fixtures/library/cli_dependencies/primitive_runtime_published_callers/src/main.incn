@@ -1,4 +1,5 @@
 # behavior: primitive callers preserve copies, checked positions, output failures and generated lists (#2501)
+# fresh-project:
 # expect-stdout:
 #   primitive stdout
 #   checked access refused
@@ -7,6 +8,7 @@
 #   output failure retained
 #   5
 # expect-stderr:
+#   incan run: admitted the local Loaf runtime_foundations from <project>/deps/runtime_foundations by copy (2 files, 2890 bytes, sha256:3d59cea60782744626ff7be72e87635c3d5ee1bf08772a4cd3097f74742e2610); later edits to it reach consumers after `oven update runtime_foundations`, while a workspace member builds from its sources
 #   primitive stderr
 
 """Exercise runtime foundations through a separately compiled primitive-only standard-package provider."""

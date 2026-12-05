@@ -37,6 +37,10 @@ from unit_freshness import artifact_files, record, unit_key
 from codegen import compiled_arguments
 from native_driver_facts import retain_release_driver_facts
 from error_text import json_result
+from toolchain_support_plan import support_facets, support_runtime
+pub from toolchain_support_plan import retain_support_facet
+from toolchain_source_identity import production_source_records
+from source_identity_inputs import LIBRARY_SOURCES, SourceReads
 
 # Where each operand sits on the command line `toolchain_native REPOSITORY [PACKAGE PROFILE]`.
 const REPOSITORY_ARGUMENT: int = 1
@@ -162,14 +166,18 @@ def publish_support(repository: Path) -> Result[None, str]:
     toolchain = load_toolchain()?
     require_fresh_generation(toolchain)?
     rustc = rust_compiler(toolchain)
-    facets = support_facets(repository, rustc)?
+    packages = standard_packages()?
+    facets = support_facets(repository, rustc, packages)?
     registry = selected_registry(read_registry_units(Path(toolchain.registry_units))?, facets, "release")?
+    mut sources = SourceReads()
+    records = production_source_records(repository, facets, registry, packages, sources)?
     # 2. These are the runtime and its Rust support crates, never compiled Incan standard facades.
     externs, directories = build_support(repository, rustc, registry, facets)?
     # 3. No artifact or directory from the builder's runtime or standard packages enters this closure.
     manifest = toolchain_file()?
     mut document = read_json(manifest)?
     json_result(document.set("externs", JsonValue.array([native.to_json() for native in externs])))?
+    json_result(document.set(LIBRARY_SOURCES, records))?
     searched = JsonValue.array([JsonValue.string(path) for path in unique(directories + registry.search)])
     json_result(document.set("search", searched))?
     return publish(manifest, json_text(document)?)
@@ -315,43 +323,6 @@ def require_fresh_generation(toolchain: Toolchain) -> Result[None, str]:
     return Ok(None)
 
 
-def support_facets(repository: Path, rustc: str) -> Result[list[LocalFacet], str]:
-    """
-    Select each native facet once from source manifests, refusing divergent feature demands: the standard packages'
-    facets and the Rust native runtime's, which every compiled program and standard provider links.
-    """
-    configuration = target_configuration(rustc)?
-    mut session = local_facet_session(configuration)
-    mut facets: Dict[str, LocalFacet] = {}
-    mut native: Dict[str, bool] = {}
-    runtime = repository.joinpath("loaves").joinpath("compiler").joinpath("incan_native_runtime")
-    roots = [package.root for package in standard_packages()?] + [runtime.0]
-    for root in roots:
-        demand = LocalDemand(project=root, domain=DependencyDomain.Target, features=[], defaults=true)
-        for facet in session.facets(demand)?:
-            if not native_support_owner(native, facet.project)?:
-                continue
-            retain_support_facet(facets, facet)?
-    return ordered([facets[key] for key in sorted([key for key in facets.keys()])])
-
-
-pub def retain_support_facet(mut facets: Dict[str, LocalFacet], facet: LocalFacet) -> Result[None, str]:
-    """Retain already classified native facets only for identical features; never union independent roots."""
-    if facet.key() in facets and facets[facet.key()].features != facet.features:
-        return Err(f"support facet {facet.project} requires unified features")
-    facets[facet.key()] = facet
-    return Ok(None)
-
-
-def native_support_owner(mut native: Dict[str, bool], project: str) -> Result[bool, str]:
-    """Validate each source manifest's native classification once within this fixed support generation."""
-    if let Some(selected) = native.get(project):
-        return Ok(selected)
-    selected = rust_facet(project)?.kind != "incan"
-    native[project] = selected
-    return Ok(selected)
-
-
 def build_support(
     repository: Path,
     rustc: str,
@@ -383,7 +354,7 @@ def build_support(
         externs.append(NativeCrate(name=unit.crate_name, path=unit.artifact))
         println(f"{unit.crate_name} {unit.artifact}")
     # 2. Runtime registry bindings consult the completed inventory without rescanning its units.
-    runtime = repository.joinpath("loaves").joinpath("compiler").joinpath("incan_native_runtime")
+    runtime = support_runtime(repository)
     demand = LocalDemand(project=runtime.0, domain=DependencyDomain.Target, features=[], defaults=true)
     configuration = target_configuration(rustc)?
     for facet in local_facets(demand, configuration)?:

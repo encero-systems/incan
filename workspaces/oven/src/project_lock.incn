@@ -78,6 +78,32 @@ pub model LockResult:
     pub difference: str = ""
     # One line for each local Loaf this lock admitted by copy from its directory.
     pub admitted: list[str] = []
+    # A source query needs today's selection even if the existing lock already agrees with it.
+    pub sources: Option[SourceLock] = None
+
+
+pub model SourceLock:
+    """The resolved lock and the actual source directories of its local entries, in lock order."""
+
+    pub lock: OvenLock
+    pub local: list[str]
+
+
+pub def resolve_source_lock(
+    path: Path, profile: str, request: FeatureRequest, substitutes: Dict[str, str], reader: ManifestReader,
+    locked: bool,
+) -> Result[SourceLock, str]:
+    """Resolve the same lock as a build without publishing it, retaining the source locations the build selects."""
+    if not path.exists():
+        return Err(f"{path.0}: no such source file or Loaf directory")
+    root = match root_project(path)?:
+        Some(found) => found
+        None => return Err(f"{path.0}: no root loaf.toml")
+    mut admission = ClientStoreAdmission()
+    result = reconcile(root, profile, request, substitutes, reader, "", locked, false, admission, sources=true)?
+    match result.sources:
+        Some(selected) => return Ok(selected)
+        None => return Err("source lock resolution returned no selection")
 
 
 pub def locked_report(result: LockResult) -> list[str]:
@@ -295,6 +321,7 @@ def reconcile(
     locked: bool,
     write: bool,
     mut admission: BorrowedMut[ClientStoreAdmission],
+    sources: bool = false,
 ) -> Result[LockResult, str]:
     """
     Resolve today's local and shipped-unit graph, retain valid pins, then compare or publish the generated lock.
@@ -346,6 +373,13 @@ def reconcile(
     changed = existing is None or not same_resolution(existing, generated)
     if locked and changed:
         return Err(f"{path.0} would change at {difference(existing, generated)}; run `oven lock`")
+    if sources:
+        return Ok(
+            LockResult(
+                name=root_entry.name, version=root_entry.version, mode=mode, changed=changed,
+                sources=Some(SourceLock(lock=generated, local=[facet.project for facet in facets])),
+            ),
+        )
     mut resolved: Option[OvenLock] = None
     mut changed_at = ""
     if changed:

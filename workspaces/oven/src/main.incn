@@ -20,7 +20,7 @@ from store_status import parse_status, status_command
 from store_path_conversion import ClientStoreAdmission
 from home import dependency_artifact_dir
 from intake import admission_lines, read_project, source_root_of, entry_source
-from files import read
+from files import json_text, read
 from manifest_tolerance import tolerated_warnings
 from unit import describe, project_root_of, retired_refusal, with_c_abi_target
 from unit_rust import compile_incan_library, describe_native, prepare_native, toolchain_for
@@ -81,6 +81,8 @@ from doctor import doctor, parse_tools
 from feature_inspection import inspect_features, parse_features
 from checked_metadata import checked_metadata, parse_metadata, parse_registry
 from build_report import parse_report, reported_build
+from project_source_identity import ProjectSourceIdentity, project_source_identity
+from source_identity_inputs import SOURCE_OPTION, SOURCE_UNAVAILABLE
 from pub::incan_platform.trace import WorkObserver
 from pub::incan_platform.store.files import observe_work
 from trace_adapter import finish as finish_trace, notice_former_compiler_variables
@@ -179,6 +181,9 @@ def targeted_run(request: TargetRequest) -> Result[i32, str]:
 
 def dispatch(command: str, rest: list[str]) -> None:
     """Execute one command, preserving syntax status two separately from runtime failures."""
+    if command == "build" and SOURCE_OPTION in rest:
+        describe_build_sources(rest)
+        return
     if command in ["new", "init"] or (command == "version" and len(rest) > 0):
         project_command(command, rest)
         return
@@ -611,6 +616,37 @@ def records_command(command: str, arguments: list[str]) -> None:
                 from_directory,
             )
             finish(command, records_library_graph(command, options, source, built), format)
+
+
+def describe_build_sources(arguments: list[str]) -> None:
+    """Answer the build's source question before selecting a compilation route or starting the records engine."""
+    own, passed = program_arguments(arguments)
+    remaining = [argument for argument in own if argument != SOURCE_OPTION]
+    if len(own) != len(remaining) + 1 or len(passed) > 0:
+        syntax_error("build", f"give {SOURCE_OPTION} once, with build selection options")
+    match parse_options(remaining, "."):
+        Err(reason) => syntax_error("build", reason)
+        Ok(parsed) =>
+            if (
+                parsed.direct or parsed.unattended or parsed.argv0 is not None or len(parsed.program_entries) > 0
+                or parsed.codegraph or parsed.engine_report or parsed.interop_target != ""
+            ):
+                syntax_error(
+                    "build", f"{SOURCE_OPTION} accepts project, profile, feature, substitution and lock options",
+                )
+            match command_admission("build", remaining):
+                Err(reason) => fail(f"{invoked()} build: {reason}", 1)
+                Ok(_) => pass
+            begin_installation_command()
+            options = validated("build", located("build", parsed))
+            match project_source_identity(options):
+                Err(reason) => fail(f"{invoked()} build: {reason}", 1)
+                Ok(ProjectSourceIdentity.Unavailable(loaf)) =>
+                    fail(f"{invoked()} build: source identity unavailable for Loaf `{loaf}`", SOURCE_UNAVAILABLE)
+                Ok(ProjectSourceIdentity.Available(identity)) =>
+                    match json_text(identity):
+                        Err(reason) => fail(f"{invoked()} build: {reason}", 1)
+                        Ok(text) => println(text)
 
 
 def records_validated(command: str, options: Options) -> Options:

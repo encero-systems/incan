@@ -1,0 +1,65 @@
+"""Whole-stream and substring expectations see the same project paths, and stderr uses the stdout line matcher."""
+
+from std.fs import Path
+from compare import compare
+from header import parse_header
+from run import Outcome
+
+
+def test_exact_stderr_matches_placeholders_line_for_line() -> Result[None, str]:
+    """A library run matches the same placeholders in both streams and refuses extra, missing or reordered lines."""
+    header = parse_header(
+        "\n".join(
+            [
+                "# behavior: compare whole streams",
+                "# expect-stdout:",
+                "#   finished in <duration>",
+                "# expect-stderr:",
+                "#   from <project>/leaf",
+                "#   finished in <duration>",
+                "#   version <version>",
+            ],
+        ),
+    )?
+    project = Path("/example/project")
+    source = f"from {project.0}/leaf\n"
+    duration = "finished in 0.02s\n"
+    version = "version 0.6.0-dev.14\n"
+    outcome = Outcome(stdout=duration, stderr=source + duration + version, code=Some(0))
+    assert compare("library", header, outcome, project) == []
+
+    wrong_streams = [
+        duration + source + version,
+        source + duration,
+        outcome.stderr + "extra\n",
+        source + duration + "version ???\n",
+    ]
+    for wrong in wrong_streams:
+        changed = Outcome(stdout=duration, stderr=wrong, code=Some(0))
+        failures = compare("library", header, changed, project)
+        assert len(failures) == 1 and failures[0].startswith("stderr differs"), wrong
+    return Ok(None)
+
+
+def test_stderr_substrings_use_the_substituted_project_path() -> Result[None, str]:
+    """The contains and once directives both search the substituted stream and once still rejects duplicates."""
+    header = parse_header(
+        "\n".join(
+            [
+                "# behavior: compare stderr substrings",
+                "# expect-stderr-contains:",
+                "#   from <project>/leaf",
+                "# expect-stderr-once:",
+                "#   at <project>/root",
+            ],
+        ),
+    )?
+    project = Path("/example/project")
+    leaf = f"from {project.0}/leaf\n"
+    root = f"at {project.0}/root\n"
+    outcome = Outcome(stdout="", stderr=leaf + root, code=Some(0))
+    assert compare("behavior", header, outcome, project) == []
+
+    repeated = Outcome(stdout="", stderr=leaf + root + root, code=Some(0))
+    assert compare("behavior", header, repeated, project) == ["stderr contains `at <project>/root` 2 times, not once"]
+    return Ok(None)

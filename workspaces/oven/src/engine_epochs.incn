@@ -128,8 +128,14 @@ def prepare_capture(
     admitted = selected.admitted
     # Checks and editor saves need the source bodies. Other builds and runs can select a declared shared provider.
     project_library = submit.command != "check" and not is_editor_view(submit.view)
+    # Earlier heads cached manifest declarations without Rust facet edges. Reobserve those inputs once on upgrade.
     inputs = [
-        "settled-source-observation/4", str(project_library), submit.view, source.0, submit.input_selection, admitted.pin,
+        "settled-source-observation/5",
+        str(project_library),
+        submit.view,
+        source.0,
+        submit.input_selection,
+        admitted.pin,
     ]
     head = f"incan.engine.capture-head\t{fingerprint(inputs)?}"
     before = store_result(admission.open(submit.view))?

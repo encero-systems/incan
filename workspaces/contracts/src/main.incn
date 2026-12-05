@@ -398,7 +398,10 @@ def family_work_order(settings: Settings, families: list[str]) -> list[str]:
         # Discovery refusal belongs to a supervised worker, just like the other families' refusals.
         Err(_) => return ["graph"] + work_order(families, [])
         Ok(fixtures) =>
-            cases = [fixture.case_name() for fixture in fixtures if selected_case(fixture.case_name(), settings.selectors)]
+            cases = [fixture.case_name() for fixture in fixtures if selected_case(
+                fixture.case_name(),
+                settings.selectors,
+            )]
             return work_order(families, cases)
 
 
@@ -418,9 +421,7 @@ def worker_runner(settings: Settings) -> Result[ProtocolRunner, str]:
         flags.extend(["--timeout", str(seconds)])
     # A worker records its own work where the runner does; its case commands run untraced.
     own = [f"INCAN_ENGINE_TRACE={get_or("INCAN_ENGINE_TRACE", "")}"]
-    return Ok(
-        ProtocolRunner(program=f"{executable.display()}", incan=incan, root=root.0, flags=flags, environment=own),
-    )
+    return Ok(ProtocolRunner(program=f"{executable.display()}", incan=incan, root=root.0, flags=flags, environment=own))
 
 
 def protocol_outcomes(settings: Settings, scratch: Path, selected: list[Fixture]) -> dict[str, Result[Outcome, str]]:
@@ -470,12 +471,7 @@ def family_requests(settings: Settings, scratch: Path, families: list[str], jobs
     return Ok(requests)
 
 
-def forward_graph(
-    order: list[str],
-    results: list[Result[Outcome, str]],
-    mut total: Tally,
-    mut units: Units,
-) -> int:
+def forward_graph(order: list[str], results: list[Result[Outcome, str]], mut total: Tally, mut units: Units) -> int:
     """Restore canonical case order and one summary per graph area after independent workers finish."""
     mut area = ""
     mut tally = Tally(passed=0, failed=0, pending=0)
@@ -577,9 +573,7 @@ def family_outcomes(
     """
     mut outcomes: dict[str, Result[Outcome, str]] = {}
     # A case restricted to other hosts is never run here; comparing it reports it skipped.
-    runnable = [
-        fixture for fixture in selected if runs_on_this_host(fixture) and fixture.case_name() not in protocols
-    ]
+    runnable = [fixture for fixture in selected if runs_on_this_host(fixture) and fixture.case_name() not in protocols]
     if not settings.isolated:
         mut hint: Option[Path] = None
         if settings.use_hints and len(selected) == len(fixtures):
@@ -780,7 +774,7 @@ def case_failures(
         match result:
             Err(reason) => failures.append(reason)
             Ok(outcome) =>
-                failures = compare(fixture.family, header, outcome)
+                failures = compare(fixture.family, header, outcome, project)
                 if len(failures) > 0 and outcome.stderr.strip() != "":
                     failures.append(f"stderr:\n{tail(outcome.stderr)}")
     return failures

@@ -1,0 +1,47 @@
+"""Select the local native library facets that a toolchain supplies to compiled programs."""
+
+from std.fs import Path
+from home import StandardPackage
+from loaf_local_graph import LocalDemand, LocalFacet, local_facet_session
+from rust_activation import DependencyDomain
+from rust_build import ordered
+from rust_manifest import rust_facet
+from rust_target import target_configuration
+
+
+pub def support_runtime(repository: Path) -> Path:
+    """The runtime Loaf whose code every native program receives."""
+    return repository.joinpath("loaves/compiler/incan_native_runtime")
+
+
+pub def support_facets(repository: Path, rustc: str, packages: list[StandardPackage]) -> Result[list[LocalFacet], str]:
+    """Select the runtime and standard packages' native facets once, refusing divergent feature demands."""
+    configuration = target_configuration(rustc)?
+    mut session = local_facet_session(configuration)
+    mut facets: Dict[str, LocalFacet] = {}
+    mut native: Dict[str, bool] = {}
+    roots = [package.root for package in packages] + [support_runtime(repository).0]
+    for root in roots:
+        demand = LocalDemand(project=root, domain=DependencyDomain.Target, features=[], defaults=true)
+        for facet in session.facets(demand)?:
+            if not native_support_owner(native, facet.project)?:
+                continue
+            retain_support_facet(facets, facet)?
+    return ordered([facets[key] for key in sorted([key for key in facets.keys()])])
+
+
+pub def retain_support_facet(mut facets: Dict[str, LocalFacet], facet: LocalFacet) -> Result[None, str]:
+    """Retain already classified native facets only for identical features; never union independent roots."""
+    if facet.key() in facets and facets[facet.key()].features != facet.features:
+        return Err(f"support facet {facet.project} requires unified features")
+    facets[facet.key()] = facet
+    return Ok(None)
+
+
+def native_support_owner(mut native: Dict[str, bool], project: str) -> Result[bool, str]:
+    """Validate each source manifest's native classification once within this fixed support generation."""
+    if let Some(selected) = native.get(project):
+        return Ok(selected)
+    selected = rust_facet(project)?.kind != "incan"
+    native[project] = selected
+    return Ok(selected)
