@@ -1,0 +1,2 @@
+pub def marker() -> None:
+    println("marker")

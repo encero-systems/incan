@@ -1,5 +1,8 @@
 //! Copy and clone classification, fresh values, and call-site `Self` substitution.
 
+use incan_lang::lang::surface::constructors;
+use incan_semantics_core::{SemanticSourceTargetKind, SymbolOrigin};
+
 use super::{
     CallArg, CallableParam, CollectionTypeId, DeriveId, DeriveSupport, Expr, ImplementationTraitBoundInfo,
     ImplementationTypeParamInfo, MethodInfo, ResolvedType, Spanned, SurfaceTypeId, TraitId, TypeChecker, TypeInfo,
@@ -118,14 +121,10 @@ impl TypeChecker {
     /// Return whether `expr` builds a new value without taking anything out of an existing place, so storing it moves
     /// the value and needs no copy (#1821).
     ///
-    /// A literal and an f-string are new values. A call, a method call and a constructor are new values only when
-    /// every argument, and a method call's receiver, is itself a new value by this rule or has a `Copy` or `Clone`
-    /// type: `spawn(work(n))` qualifies, while `Some(handle)`, `maybe.unwrap()` and `holder.get()` over a place whose
-    /// type is not `Clone` do not, since building them would move or copy out of that place. A name, a field, an
-    /// element, `self` and every other shape read a place the program may use again, so those are never new values;
-    /// whether an appended local binding is given up there is decided when its body ends (`appended_values`).
-    /// Parentheses and `?` yield the value of the expression they wrap. The call's own callee is not a part of the
-    /// value and is not inspected.
+    /// Literals and owned call results produce new storage. A call's inputs are checked against its own signature
+    /// and do not determine whether its result can be moved. A constructor exposes its payloads to ownership
+    /// checking, so each payload must itself be new or copyable. A read of a stored value is never fresh. The body
+    /// decides separately whether an appended local binding is given up at that read (`appended_values`).
     pub(super) fn is_fresh_value(&self, expr: &Spanned<Expr>) -> bool {
         let arguments_are_fresh_or_copyable = |args: &[CallArg]| {
             args.iter().all(|arg| match arg {
@@ -136,9 +135,27 @@ impl TypeChecker {
         match &expr.node {
             Expr::Literal(_) | Expr::FString(_) => true,
             Expr::Paren(inner) | Expr::Try(inner) => self.is_fresh_value(inner),
-            Expr::Call(_, _, args) | Expr::Constructor(_, args) => arguments_are_fresh_or_copyable(args),
-            Expr::MethodCall(receiver, _, _, args) => {
-                self.is_fresh_or_copyable_value(receiver) && arguments_are_fresh_or_copyable(args)
+            Expr::Constructor(_, args) => arguments_are_fresh_or_copyable(args),
+            Expr::Call(_, _, args) | Expr::MethodCall(_, _, _, args) => {
+                if self.type_info.resolved_identity(expr.span).is_some_and(|identity| {
+                    matches!(
+                        identity.kind,
+                        SemanticSourceTargetKind::Variant
+                            | SemanticSourceTargetKind::Model
+                            | SemanticSourceTargetKind::Class
+                            | SemanticSourceTargetKind::Newtype
+                    ) || identity.origin == SymbolOrigin::Builtin
+                        && constructors::from_str(&identity.declaration_name).is_some()
+                }) || self.type_info.calls.constructor_field_bindings.contains_key(&expr.span)
+                {
+                    return arguments_are_fresh_or_copyable(args);
+                }
+                self.type_info.expr_type(expr.span).is_some_and(|ty| {
+                    !matches!(
+                        ty,
+                        ResolvedType::Ref(_) | ResolvedType::RefMut(_) | ResolvedType::Unknown
+                    )
+                })
             }
             _ => false,
         }

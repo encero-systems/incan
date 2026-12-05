@@ -1,0 +1,19 @@
+# behavior: Rust metadata mode uses u32 arithmetic and compares against a typed const at the same width (#3501)
+# expect-stdout:
+#   private mode retained
+
+from rust::std::fs import Permissions, set_permissions, symlink_metadata, write
+from rust::std::os::unix::fs import MetadataExt, PermissionsExt
+
+const PRIVATE_MODE: u32 = 384
+
+def main() -> Result[None, str]:
+    path = "private-file"
+    write(path, b"x").map_err((error) => str(error))?
+    set_permissions(path, Permissions.from_mode(384u32)).map_err((error) => str(error))?
+    named = symlink_metadata(path).map_err((error) => str(error))?
+    assert named.mode() % 4096u32 == PRIVATE_MODE
+    assert named.mode() % 4096 == PRIVATE_MODE
+    assert (named.mode() & 4095u32) == PRIVATE_MODE
+    println("private mode retained")
+    return Ok(None)

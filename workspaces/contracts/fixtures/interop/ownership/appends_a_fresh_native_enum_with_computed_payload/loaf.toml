@@ -1,0 +1,9 @@
+[project]
+name = "appends_a_fresh_native_enum_with_computed_payload"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+defect_probe = { loaf = "defect_probe", path = "rust/defect_probe" }

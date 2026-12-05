@@ -1,0 +1,14 @@
+# behavior: A sibling local module cannot shadow a standard library import with its suffix (#3460)
+# expect-stdout:
+#   marker
+#   marker
+#   graph import resolved
+
+import case_std_graph
+import other_std_hash
+import reader
+
+def main() -> None:
+    case_std_graph.marker()
+    other_std_hash.marker()
+    reader.probe()

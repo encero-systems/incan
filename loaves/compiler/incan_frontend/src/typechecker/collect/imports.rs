@@ -81,7 +81,7 @@ impl TypeChecker {
     }
 
     /// Return whether `path` is spelled from the `std` root: a standard-library path rather than a source module.
-    pub(super) fn is_standard_path(path: &ImportPath) -> bool {
+    pub(in crate::typechecker) fn is_standard_path(path: &ImportPath) -> bool {
         path.parent_levels == 0
             && !path.is_absolute
             && path.segments.first().map(String::as_str) == Some(stdlib::STDLIB_ROOT)

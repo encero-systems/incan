@@ -1,0 +1,7 @@
+from std.graph import NodeId
+from std.hash import sha256
+
+pub def probe() -> None:
+    assert NodeId(1) == NodeId(1)
+    assert len(sha256.digest(b"sample")) == 32
+    println("graph import resolved")
