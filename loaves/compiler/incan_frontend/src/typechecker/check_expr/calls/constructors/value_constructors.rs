@@ -307,7 +307,13 @@ impl TypeChecker {
         }
         let mut type_bindings = std::collections::HashMap::new();
         self.infer_type_param_bindings(&newtype.underlying, &value_ty, &mut type_bindings);
-        self.refuse_unsatisfied_nominal_type_arguments(type_name, &type_bindings, TypeArgumentOrigin::Inferred, span);
+        self.refuse_unsatisfied_nominal_type_arguments(
+            type_name,
+            &type_bindings,
+            TypeArgumentOrigin::Inferred,
+            &[],
+            span,
+        );
         if self.errors.len() == errors_before_payload {
             self.retain_body_ir_newtype_payload(type_name, newtype, value, &type_bindings, span);
         }
