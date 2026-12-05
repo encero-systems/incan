@@ -323,6 +323,24 @@ pub fn local_partial_type_param_unfixed(target: &str, type_param: &str, span: Sp
     ))
 }
 
+/// Type error for a call whose callee is a value of a type that cannot be called (#3847).
+///
+/// `value` is the callee as the program spells it (`LIMIT`, `self.limit`, `helpers.LIMIT`); a callee with no such
+/// spelling, such as the result of another call, is named by its type alone.
+pub fn value_not_callable(value: Option<&str>, type_name: &str, span: Span) -> CompileError {
+    let message = match value {
+        Some(value) => format!("'{value}' has type '{type_name}', which cannot be called"),
+        None => format!("A value of type '{type_name}' cannot be called"),
+    };
+    CompileError::type_error(message, span).with_hint("Remove the parentheses to use the value, or call a function")
+}
+
+/// Type error for a call whose callee is a module: a module is a namespace, not a value (#3847).
+pub fn module_not_callable(module: &str, span: Span) -> CompileError {
+    CompileError::type_error(format!("'{module}' is a module, which cannot be called"), span)
+        .with_hint(format!("Call a function the module declares: {module}.name(...)"))
+}
+
 /// Type error for using a type-like name in value position.
 pub fn type_name_used_as_value(name: &str, span: Span) -> CompileError {
     CompileError::type_error(format!("Cannot use type '{name}' as a value"), span)

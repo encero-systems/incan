@@ -1,0 +1,41 @@
+# behavior: an augmented assignment to a dict entry evaluates its key once, then the value (#3886)
+# expect-stdout:
+#   key
+#   value
+#   3
+
+
+def key(label: str) -> str:
+    """
+    Print `label` and return it.
+
+    Args:
+        label: The text to print.
+
+    Returns:
+        The label.
+    """
+    println(label)
+    return label
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+def main() -> None:
+    """Add to an entry selected by a computed key."""
+    mut totals = {"key": 1}
+    totals[key("key")] += note("value", 2)
+    println(totals["key"])

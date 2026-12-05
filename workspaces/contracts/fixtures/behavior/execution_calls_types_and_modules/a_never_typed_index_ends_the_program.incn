@@ -24,6 +24,5 @@ def note(label: str, value: int) -> int:
 
 def main() -> None:
     """Index a computed list with a value that does not return."""
-    items = [note("items", 1)]
-    value = items[exit(3)]
+    value = [note("items", 1)][exit(3)]
     println(value)
