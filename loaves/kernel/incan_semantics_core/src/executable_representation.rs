@@ -18,6 +18,7 @@ mod linked_layout_codec;
 mod module_codec;
 mod namespace_codec;
 mod publication;
+mod source_locations;
 mod surface_build;
 mod surface_reading;
 
@@ -30,9 +31,11 @@ use module_codec::{append_trait_fields, restore_trait_fields};
 pub use namespace_codec::{
     decode_namespace_module, encode_namespace_module, executable_owner_scopes, executable_scope_directory,
 };
+pub use source_locations::{ExecutableDiagnosticFacts, PublicationSource, PublishedSource};
 use surface_build::malformed;
 pub use surface_build::{
-    LinkedLayoutProducer, PreparedSurface, SurfaceFragments, build_surface, prepare_surface, prepare_surface_fragments,
+    LinkedLayoutProducer, PreparedSurface, PublicationRefusal, SurfaceFragments, build_surface, prepare_surface,
+    prepare_surface_fragments,
 };
 
 use crate::CanonicalSymbolId;
@@ -108,7 +111,9 @@ use crate::body_ir::{
 /// Version 59 records on each method body the trait instantiations it implements. A body built under version 58
 /// records none, so two methods of one signature that implement two instantiations of one trait could not differ.
 /// Version 60 preserves the trait instantiation of an associated method call, independently of its method binders.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 60;
+/// Version 61 adds producer source coordinates to portable callable fragments. Version 60 has no source trailer.
+/// Version 62 distinguishes compiler-provided declarations from refused executable coverage in the surface index.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 62;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -228,6 +233,19 @@ pub enum CoverageReason {
     NoExecutableDeclaration,
 }
 
+impl std::fmt::Display for CoverageReason {
+    /// Explain the producer's recorded reason without disclosing compiler internals or private names.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::UnsupportedConstruct => "the publisher could not compile a form in its body",
+            Self::PrivateDependency => "its body requires an unavailable private declaration",
+            Self::UnresolvedReference => "its body has a reference or type the publisher could not retain",
+            Self::RequiredDeclarationUnavailable => "its body requires another unpublished declaration",
+            Self::NoExecutableDeclaration => "the publisher could not retain an executable declaration",
+        })
+    }
+}
+
 /// One individually decodable execution declaration. Only public index entries are importable roots.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ExecutableDeclaration {
@@ -308,7 +326,27 @@ pub enum ExecutableDeclaration {
     EnumWithTraits(EnumDeclaration, Vec<crate::body_ir::TraitImplementation>),
 }
 
+/// One selected executable declaration and its independently carried diagnostic coordinates.
+pub struct PublishedDeclaration {
+    /// Checked declaration authenticated against the index.
+    pub declaration: ExecutableDeclaration,
+    /// Producer source coordinates when included by the publisher.
+    pub source: Option<PublishedSource>,
+}
+
 impl ExecutableDeclaration {
+    /// The authored callable whose executable statements a consumer may compile.
+    fn portable_body(&self) -> Option<&Body> {
+        match self {
+            Self::Body(body)
+            | Self::NativeBody { body, .. }
+            | Self::DecoratedBody { body, .. }
+            | Self::GenericDecoratedBody { body, .. }
+            | Self::InvocationDecoratedBody { body, .. } => Some(body),
+            _ => None,
+        }
+    }
+
     /// The nominal layout this fragment carries, whichever of the three nominal forms publishes it.
     pub fn nominal(&self) -> Option<&NominalDeclaration> {
         match self {
@@ -442,6 +480,18 @@ pub enum DeclarationCoverage {
         /// Canonical checked type declaration that owns this member.
         owner: CanonicalSymbolId,
     },
+    /// The compiler supplies execution from checked facts outside this representation. No payload is required.
+    CompilerProvided,
+}
+
+impl DeclarationCoverage {
+    /// Return the recorded reason that prevents a consumer from executing this declaration.
+    pub fn refusal_reason(&self) -> Option<CoverageReason> {
+        match self {
+            Self::Uncovered(reason) => Some(*reason),
+            Self::Covered { .. } | Self::TypeContext { .. } | Self::CompilerProvided => None,
+        }
+    }
 }
 
 /// Small version-specific index, decoded only after the stable envelope version is accepted.

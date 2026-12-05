@@ -632,3 +632,88 @@ const COVERAGE_BODY_CASES: &[SourceMutRow<Body>] = &[
         },
     },
 ];
+
+/// A refused form is reported once at its own position after the private execution closure is pruned.
+#[test]
+fn publication_reports_one_public_refusal_at_the_audited_statement() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::executable_representation::prepare_surface;
+
+    let mut exported = body("exported", 1);
+    let helper = body("private_helper", 2);
+    let site = HirSourceSpan::new(145, 153);
+    exported.block.stmts.push(call(identity("private_helper", 2)));
+    exported.block.stmts.push(Statement {
+        span: site,
+        kind: StatementKind::Unsupported {
+            description: "test audit refusal".into(),
+        },
+    });
+    let public_id = identity("exported", 1);
+    let mut carrier = identity("RustCarrier", 3);
+    carrier.kind = crate::SemanticSourceTargetKind::Rusttype;
+    let source = module(vec![exported, helper]);
+    let prepared = prepare_surface(
+        &[source],
+        "probe",
+        "1.2.3",
+        &BTreeSet::from([public_id.clone(), carrier.clone()]),
+        &BTreeSet::new(),
+        true,
+        None,
+    )?;
+    assert_eq!(prepared.uncovered.len(), 1);
+    assert_eq!(prepared.uncovered[0].identity, public_id);
+    assert_eq!(prepared.uncovered[0].span, site);
+    assert_eq!(prepared.uncovered[0].reason, CoverageReason::UnsupportedConstruct);
+    let reader = SurfaceReader::open(&prepared.bytes)?;
+    assert!(
+        !reader
+            .index()
+            .implementation
+            .contains_key(&identity("private_helper", 2))
+    );
+    assert_eq!(
+        reader.index().coverage(&public_id)?.refusal_reason(),
+        Some(prepared.uncovered[0].reason)
+    );
+    let carrier_coverage = reader.index().coverage(&carrier)?;
+    assert_eq!(carrier_coverage, &DeclarationCoverage::CompilerProvided);
+    assert_eq!(carrier_coverage.refusal_reason(), None);
+    Ok(())
+}
+
+/// The governed fragment retains the producer's path and byte coordinates alongside the unchanged checked body.
+#[test]
+fn portable_body_coordinates_round_trip_in_its_selected_range() -> Result<(), Box<dyn std::error::Error>> {
+    use crate::executable_representation::{PublicationSource, prepare_surface_fragments};
+    use std::collections::BTreeMap;
+
+    let public_id = identity("exported", 1);
+    let module = module(vec![body("exported", 1)]);
+    let owner = crate::canonical_module_identity(&public_id).ok_or("missing source owner")?;
+    let text = format!("{}\n{}\n    bad_form", " ".repeat(99), " ".repeat(9));
+    let sources = BTreeMap::from([(
+        owner.as_str(),
+        PublicationSource {
+            file: "src/lib.incn",
+            text: &text,
+        },
+    )]);
+    let public = BTreeSet::from([public_id.clone()]);
+    let prepared = prepare_surface_fragments(&[module], "probe", &public, &BTreeSet::new(), true)?
+        .encode("probe", "1.2.3", &public, None, &sources)?;
+    let reader = SurfaceReader::open(&prepared.bytes)?;
+    let DeclarationCoverage::Covered { offset, length, .. } = reader.index().coverage(&public_id)? else {
+        return Err("portable template should be covered".into());
+    };
+    let start = usize::try_from(*offset)?;
+    let end = start + usize::try_from(*length)?;
+    let selected = reader
+        .index()
+        .decode_published_declaration(&public_id, &reader.payload()[start..end])?;
+    let source = selected.source.ok_or("missing producer positions")?;
+    assert_eq!(source.file, "src/lib.incn");
+    assert_eq!(source.location(114), Some((3, 5)));
+    assert_eq!(selected.declaration.identity(), Some(&public_id));
+    Ok(())
+}

@@ -20,8 +20,9 @@ use sha2::{Digest, Sha256};
 
 use incan_semantics_core::body_ir::{BodyIrModule, LoafCallable, StaticInitializer};
 use incan_semantics_core::executable_representation::{
-    AdmittedLayoutFrame, DeclarationCoverage, ExecutableDeclaration, ExecutableRepresentationError,
-    LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, SurfaceIndex, require_supported_version,
+    AdmittedLayoutFrame, CoverageReason, DeclarationCoverage, ExecutableDeclaration, ExecutableDiagnosticFacts,
+    ExecutableRepresentationError, LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES, PublishedDeclaration,
+    SurfaceIndex, require_supported_version,
 };
 use incan_semantics_core::{CanonicalSymbolId, SymbolOrigin, canonical_module_identity};
 
@@ -37,6 +38,13 @@ const RETAINED_LAYOUT_BYTES: u64 = 4 * 1024 * 1024;
 /// A package requirement that cannot be satisfied before execution. No variant authorizes a fallback route.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ExecutableResolutionError {
+    /// The canonical declaration that refused and the checked requirement through which it was reached.
+    #[error("{}", required_message(declaration, source))]
+    Required {
+        declaration: Box<CanonicalSymbolId>,
+        root: Box<CanonicalSymbolId>,
+        source: Box<ExecutableResolutionError>,
+    },
     /// A demanded manifest could not be read or changed since its inventory was admitted.
     #[error(transparent)]
     Artifact(#[from] LoafIndexError),
@@ -66,6 +74,14 @@ pub enum ExecutableResolutionError {
         library: String,
         version: String,
         declaration: String,
+    },
+    /// The declaring Loaf authorized this declaration but could not publish an executable body.
+    #[error("package `{library}` version {version} cannot execute `{declaration}`: {reason}")]
+    Uncovered {
+        library: String,
+        version: String,
+        declaration: String,
+        reason: CoverageReason,
     },
     /// A version, coverage or structural contract is unusable for this execution route.
     #[error("package `{library}` version {version} cannot satisfy the executable representation requirement: {source}")]
@@ -114,6 +130,8 @@ pub struct ResolvedExecutableModules {
     pub content_bytes_verified: u64,
     /// Package versions bound to the returned module identities for preflight refusal diagnostics.
     pub package_versions: BTreeMap<String, String>,
+    /// Producer diagnostic positions and known refusals from the selected coverage index.
+    pub diagnostics: ExecutableDiagnosticFacts,
     /// Why each reached package is reached: for every declaration that entered it from a requested root or from
     /// another package, its requester chain from that root. A package selected only by an explicitly uncovered root
     /// has no entry.
@@ -341,89 +359,127 @@ fn resolve_from_catalog(
                 declaration: identity.declaration_name.clone(),
             });
         };
-        let package = demand_package(loaves, catalog, &mut packages, library, &identity, &parents)?;
-        // A checked module binding selects an admitted package namespace; it has no executable body. Calls and
-        // type uses retain their own canonical requirements and must still resolve from the selected artifact.
-        if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Module {
-            continue;
-        }
-        if !opened.contains_key(library) {
-            let surface = OpenSurface::open(package, &identity)?;
-            resolved.content_bytes_verified += surface.content_bytes_verified;
-            opened.insert(library.clone(), surface);
-        }
-        resolved
-            .package_versions
-            .insert(library.clone(), package.surface.version.clone());
-        let surface = opened
-            .get_mut(library)
-            .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
-        // Every incoming edge is authorized before deduplication. An explicit private root must refuse even if
-        // another public root already loaded that implementation through a same-package dependency.
-        surface.admit_range(loaves, package, &identity)?;
-        let coverage = if implementation_allowed {
-            surface.index.execution_coverage(&identity)
-        } else {
-            surface.index.coverage(&identity)
-        }
-        .map_err(|error| package.unusable(error))?;
-        // Context discovery omits only an explicitly uncovered requested root after ordinary admission. Do not
-        // mark it visited: a later dependency edge to the same declaration must still require executable coverage.
-        if optional_root && matches!(coverage, DeclarationCoverage::Uncovered(_)) {
-            continue;
-        }
-        if !visited.insert(identity.clone()) {
-            continue;
-        }
-        if let DeclarationCoverage::TypeContext { owner } = coverage {
-            retain_dependency_parent(&mut parents, required, owner, &identity);
-            pending.insert((owner.clone(), true, false));
-            continue;
-        }
-        let DeclarationCoverage::Covered {
-            offset,
-            length,
-            requirements,
-        } = coverage
-        else {
-            return Err(package.unusable(ExecutableRepresentationError::DeclarationNotCovered {
-                declaration: identity.declaration_name.clone(),
-            }));
-        };
-        pending.extend(requirements.iter().map(|dependency| {
-            retain_dependency_parent(&mut parents, required, dependency, &identity);
-            let same_package =
-                matches!(&dependency.origin, SymbolOrigin::Package { library: owner, .. } if owner == library);
-            (dependency.clone(), same_package, false)
-        }));
-        let (offset, length) = (*offset, *length);
-        let (declaration, range_read) = surface.read(
-            package,
-            &identity,
-            offset,
-            length,
-            earlier,
-            &mut resolved.layout_admissions,
-        )?;
-        package.require_producer_storage(&declaration)?;
-        if range_read {
-            resolved.payload_bytes_read += length;
-            if package.range_head.is_some() {
-                resolved.content_bytes_verified += length;
+        let step = (|| {
+            let package = demand_package(loaves, catalog, &mut packages, library, &identity, &parents)?;
+            // A checked module binding selects an admitted package namespace; it has no executable body. Calls and
+            // type uses retain their own canonical requirements and must still resolve from the selected artifact.
+            if identity.kind == incan_semantics_core::SemanticSourceTargetKind::Module {
+                return Ok(());
             }
-        }
-        queue_lazy_defaults(&mut pending, &mut parents, required, &declaration, &identity);
-        let owner = canonical_module_identity(&identity)
-            .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
-        let module = modules
-            .entry(owner.clone())
-            .or_insert_with(|| BodyIrModule::declarations_only(owner));
-        retain_declaration(module, declaration);
-        resolved.decoded_declarations += 1;
+            if !opened.contains_key(library) {
+                let surface = OpenSurface::open(package, &identity)?;
+                resolved.content_bytes_verified += surface.content_bytes_verified;
+                opened.insert(library.clone(), surface);
+            }
+            resolved
+                .package_versions
+                .insert(library.clone(), package.surface.version.clone());
+            let surface = opened
+                .get_mut(library)
+                .ok_or_else(|| package.unusable(malformed("opened surface missing")))?;
+            // Every incoming edge is authorized before deduplication. An explicit private root must refuse even if
+            // another public root already loaded that implementation through a same-package dependency.
+            surface.admit_range(loaves, package, &identity)?;
+            let coverage = if implementation_allowed {
+                surface.index.execution_coverage(&identity)
+            } else {
+                surface.index.coverage(&identity)
+            }
+            .map_err(|error| package.unusable(error))?;
+            // Context discovery omits only an explicitly uncovered requested root after ordinary admission. Do not
+            // mark it visited: a later dependency edge to the same declaration must still require executable coverage.
+            if let Some(reason) = coverage.refusal_reason() {
+                if optional_root {
+                    resolved.diagnostics.uncovered.insert(identity.clone(), reason);
+                    return Ok(());
+                }
+                return Err(ExecutableResolutionError::Uncovered {
+                    library: package.surface.name.clone(),
+                    version: package.surface.version.clone(),
+                    declaration: identity.declaration_name.clone(),
+                    reason,
+                });
+            }
+            if matches!(coverage, DeclarationCoverage::CompilerProvided) {
+                return Ok(());
+            }
+            if !visited.insert(identity.clone()) {
+                return Ok(());
+            }
+            if let DeclarationCoverage::TypeContext { owner } = coverage {
+                retain_dependency_parent(&mut parents, required, owner, &identity);
+                pending.insert((owner.clone(), true, false));
+                return Ok(());
+            }
+            let DeclarationCoverage::Covered {
+                offset,
+                length,
+                requirements,
+            } = coverage
+            else {
+                return Err(package.unusable(ExecutableRepresentationError::DeclarationNotCovered {
+                    declaration: identity.declaration_name.clone(),
+                }));
+            };
+            pending.extend(requirements.iter().map(|dependency| {
+                retain_dependency_parent(&mut parents, required, dependency, &identity);
+                let same_package =
+                    matches!(&dependency.origin, SymbolOrigin::Package { library: owner, .. } if owner == library);
+                (dependency.clone(), same_package, false)
+            }));
+            let declaration = surface.read_selected(package, &identity, (*offset, *length), earlier, &mut resolved)?;
+            queue_lazy_defaults(&mut pending, &mut parents, required, &declaration, &identity);
+            let owner = canonical_module_identity(&identity)
+                .ok_or_else(|| package.unusable(malformed("declaration has no module owner")))?;
+            let module = modules
+                .entry(owner.clone())
+                .or_insert_with(|| BodyIrModule::declarations_only(owner));
+            retain_declaration(module, declaration);
+            Ok(())
+        })();
+        step.map_err(|source| required_refusal(identity, &parents, source))?;
     }
     resolved.entries = package_entries(&resolved.package_versions, &visited, &parents);
     resolved.modules = published_modules(modules);
     Ok(resolved)
+}
+
+/// Carry only the failing declaration and its checked source requirement across the diagnostic boundary.
+fn required_refusal(
+    declaration: CanonicalSymbolId,
+    parents: &BTreeMap<CanonicalSymbolId, CanonicalSymbolId>,
+    source: ExecutableResolutionError,
+) -> ExecutableResolutionError {
+    let root = dependency_chain(&declaration, parents)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| declaration.clone());
+    ExecutableResolutionError::Required {
+        declaration: Box::new(declaration),
+        root: Box::new(root),
+        source: Box::new(source),
+    }
+}
+
+/// Name the checked package and authored declaration even if artifact admission failed before yielding a version.
+fn required_message(declaration: &CanonicalSymbolId, source: &ExecutableResolutionError) -> String {
+    match (source, &declaration.origin) {
+        (
+            ExecutableResolutionError::NoPublishedRepresentation { .. }
+            | ExecutableResolutionError::MissingProducerStorage { .. }
+            | ExecutableResolutionError::Uncovered { .. }
+            | ExecutableResolutionError::UnknownPackage { .. },
+            _,
+        ) => source.to_string(),
+        (ExecutableResolutionError::Artifact(_), SymbolOrigin::Package { library, .. }) => format!(
+            "cannot select `{}` from Loaf `{library}`: {source}",
+            declaration.declaration_name
+        ),
+        _ => format!(
+            "cannot select executable declaration `{}`: {source}",
+            declaration.declaration_name
+        ),
+    }
 }
 
 /// Queue a loaded nominal's lazy trait defaults. They are declaration requirements, even when the consumer never
@@ -611,6 +667,37 @@ struct OpenSurface {
 }
 
 impl OpenSurface {
+    /// Read one admitted declaration and retain its range accounting and producer diagnostic positions.
+    fn read_selected(
+        &mut self,
+        package: &PackageArtifact,
+        identity: &CanonicalSymbolId,
+        (offset, length): (u64, u64),
+        earlier: Option<&LinkedLayoutAdmissions>,
+        resolved: &mut ResolvedExecutableModules,
+    ) -> Result<ExecutableDeclaration, ExecutableResolutionError> {
+        let (PublishedDeclaration { declaration, source }, range_read) = self.read(
+            package,
+            identity,
+            offset,
+            length,
+            earlier,
+            &mut resolved.layout_admissions,
+        )?;
+        package.require_producer_storage(&declaration)?;
+        if range_read {
+            resolved.payload_bytes_read += length;
+            if package.range_head.is_some() {
+                resolved.content_bytes_verified += length;
+            }
+        }
+        if let Some(source) = source {
+            resolved.diagnostics.sources.insert(identity.clone(), source);
+        }
+        resolved.decoded_declarations += 1;
+        Ok(declaration)
+    }
+
     /// Accept only the stable version prefix before reading a bounded index, then compare it with the manifest.
     fn open(package: &PackageArtifact, requested: &CanonicalSymbolId) -> Result<Self, ExecutableResolutionError> {
         let path = package.bodies.clone();
@@ -831,7 +918,7 @@ impl OpenSurface {
         length: u64,
         earlier: Option<&LinkedLayoutAdmissions>,
         additional: &mut LinkedLayoutAdmissions,
-    ) -> Result<(ExecutableDeclaration, bool), ExecutableResolutionError> {
+    ) -> Result<(PublishedDeclaration, bool), ExecutableResolutionError> {
         let absolute = self
             .payload_offset
             .checked_add(offset)
@@ -890,7 +977,7 @@ impl OpenSurface {
             self.index.decode_retaining_layout(identity, bytes)
         } else {
             self.index
-                .decode_declaration(identity, &bytes)
+                .decode_published_declaration(identity, &bytes)
                 .map(|declaration| (declaration, None))
         }
         .map_err(|error| package.unusable(error))?;
@@ -906,7 +993,7 @@ impl OpenSurface {
                 },
             );
         }
-        if let Some(witness) = declaration.linked_layout_witness() {
+        if let Some(witness) = declaration.declaration.linked_layout_witness() {
             tracing::trace!(
                 target: "incan::invocation", phase = "linked_layout_read", declaration = %identity.render_compact(),
                 version = %witness.1, bytes = LINKED_LAYOUT_WITNESS_BYTES, fragment_bytes = length,
@@ -940,7 +1027,12 @@ fn validate_range(
         {
             Ok(())
         }
-        (DeclarationCoverage::TypeContext { .. } | DeclarationCoverage::Uncovered(_), None) => Ok(()),
+        (
+            DeclarationCoverage::TypeContext { .. }
+            | DeclarationCoverage::Uncovered(_)
+            | DeclarationCoverage::CompilerProvided,
+            None,
+        ) => Ok(()),
         _ => Err(malformed("sealed coverage has an invalid address or digest")),
     }
 }
@@ -993,7 +1085,11 @@ mod tests {
             Ok(_) => return Err("absent provider unexpectedly resolved".into()),
         };
         let rendered = error.to_string();
-        match error {
+        let ExecutableResolutionError::Required { source, root, .. } = error else {
+            return Err("missing provider lost its checked request".into());
+        };
+        assert_eq!(*root, wanted);
+        match *source {
             ExecutableResolutionError::UnknownPackage {
                 library,
                 declaration,

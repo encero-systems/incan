@@ -115,6 +115,7 @@ impl<'a> PublicationAudit<'a> {
 
         // ---- Context: package and type auditing ----
         Self {
+            refusal_site: None,
             current_callable: None,
             replacement_bindings,
             original_callables,
@@ -576,7 +577,10 @@ impl<'a> PublicationAudit<'a> {
     /// Traverse the complete statement vocabulary; unsupported nodes cannot become coverage merely by encoding.
     pub(super) fn statements(&mut self, statements: &mut [Statement]) -> Result<(), CoverageReason> {
         for statement in statements {
-            self.statement(statement)?;
+            if let Err(reason) = self.statement(statement) {
+                self.refusal_site.get_or_insert(statement.span);
+                return Err(reason);
+            }
         }
         Ok(())
     }
