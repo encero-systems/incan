@@ -53,7 +53,7 @@
     
       <link rel="stylesheet" href="../../../stylesheets/pygments.css">
     
-      <link rel="stylesheet" href="/shared/incapunk/incapunk.css?v=20261014-whats-new-1">
+      <link rel="stylesheet" href="/shared/incapunk/incapunk.css?v=20261113-1">
     
     <script>__md_scope=new URL("../../..",location),__md_hash=e=>[...e].reduce(((e,_)=>(e<<5)-e+_.charCodeAt(0)),0),__md_get=(e,_=localStorage,t=__md_scope)=>JSON.parse(_.getItem(t.pathname+"."+e)),__md_set=(e,_,t=localStorage,a=__md_scope)=>{try{t.setItem(a.pathname+"."+e,JSON.stringify(_))}catch(e){}}</script>
     
@@ -336,7 +336,7 @@
   
     
   
-  What's New
+  Release notes
 
         </a>
       </li>
@@ -2865,10 +2865,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#keep-the-binding-local-and-expose-a-facade" class="md-nav__link">
+  <a href="#create-the-source-layout" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Keep the binding local and expose a façade
+        Create the source layout
       
     </span>
   </a>
@@ -2876,10 +2876,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#start-with-the-binding-package-scaffold" class="md-nav__link">
+  <a href="#declare-exact-native-types" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Start with the binding-package scaffold
+        Declare exact native types
       
     </span>
   </a>
@@ -2887,10 +2887,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#choose-exact-c-types" class="md-nav__link">
+  <a href="#wrap-the-raw-call" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Choose exact C types
+        Wrap the raw call
       
     </span>
   </a>
@@ -2898,10 +2898,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#pass-a-bounded-caller-owned-buffer" class="md-nav__link">
+  <a href="#declare-package-headers" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Pass a bounded caller-owned buffer
+        Declare package headers
       
     </span>
   </a>
@@ -2909,10 +2909,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#associate-one-release-operation-with-an-opaque-resource" class="md-nav__link">
+  <a href="#verify-against-a-declared-target" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Associate one release operation with an opaque resource
+        Verify against a declared target
       
     </span>
   </a>
@@ -2920,10 +2920,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#use-output-positions-only-through-compiler-managed-storage" class="md-nav__link">
+  <a href="#link-a-package-owned-static-archive" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Use output positions only through compiler-managed storage
+        Link a package-owned static archive
       
     </span>
   </a>
@@ -2931,10 +2931,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#convert-text-at-the-boundary-not-to-a-raw-pointer" class="md-nav__link">
+  <a href="#stage-bundled-libraries-for-android-or-ios" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Convert text at the boundary, not to a raw pointer
+        Stage bundled libraries for Android or iOS
       
     </span>
   </a>
@@ -2942,10 +2942,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#declare-constants-and-a-plain-layout" class="md-nav__link">
+  <a href="#build-and-link-your-own-c" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Declare constants and a plain layout
+        Build and link your own C
       
     </span>
   </a>
@@ -2953,65 +2953,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#freeze-oven-interop-requirements-for-a-target" class="md-nav__link">
+  <a href="#diagnose-a-refusal" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Freeze Oven interop requirements for a target
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#check-a-declared-mobile-abi-target" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Check a declared mobile ABI target
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#inspect-a-locked-platform-handoff" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Inspect a locked platform handoff
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#interpret-common-failures" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Interpret common failures
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#review-the-checked-declaration" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Review the checked declaration
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#decide-whether-c-is-the-right-boundary" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Decide whether C is the right boundary
+        Diagnose a refusal
       
     </span>
   </a>
@@ -3071,6 +3016,12 @@
   
     
     
+      
+        
+      
+        
+      
+        
       
         
       
@@ -3280,6 +3231,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../reference/explicit_ownership/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Explicit ownership
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../reference/functions/" class="md-nav__link">
         
   
@@ -3288,6 +3267,34 @@
     
   
     Functions and calls
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/field_metadata/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Field metadata
   
 
     
@@ -3672,6 +3679,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../reference/source_security/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Source security
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../reference/reflection/" class="md-nav__link">
         
   
@@ -3786,6 +3821,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -3797,7 +3836,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_21" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_24" >
         
           
           <div class="md-nav__link md-nav__container">
@@ -3819,14 +3858,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_3_4_21" id="__nav_3_4_21_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_3_4_24" id="__nav_3_4_24_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_21_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_3_4_21">
+        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_24_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_4_24">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4181,6 +4220,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../reference/stdlib/crumb/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    std.primitives.crumb
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../reference/stdlib/interop/" class="md-nav__link">
         
   
@@ -4385,6 +4452,34 @@
     
   
     std.uuid
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../reference/stdlib/vocab/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    std.vocab
   
 
     
@@ -4612,7 +4707,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_22" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_25" >
         
           
           <div class="md-nav__link md-nav__container">
@@ -4634,14 +4729,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_3_4_22" id="__nav_3_4_22_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_3_4_25" id="__nav_3_4_25_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_22_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_3_4_22">
+        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_25_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_4_25">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -4889,10 +4984,10 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_23" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_4_26" >
         
           
-          <label class="md-nav__link" for="__nav_3_4_23" id="__nav_3_4_23_label" tabindex="0">
+          <label class="md-nav__link" for="__nav_3_4_26" id="__nav_3_4_26_label" tabindex="0">
             
   
   
@@ -4910,8 +5005,8 @@
             <span class="md-nav__icon md-icon"></span>
           </label>
         
-        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_23_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_3_4_23">
+        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_4_26_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_4_26">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -5172,6 +5267,8 @@
       
         
       
+        
+      
     
     
     
@@ -5258,6 +5355,34 @@
     
   
     Why not just Rust?
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../explanation/ownership_declarations/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Ownership declarations
   
 
     
@@ -5971,7 +6096,7 @@
       
         
         
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5_27" >
+        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_3_5_28" >
         
           
           <div class="md-nav__link md-nav__container">
@@ -5993,14 +6118,14 @@
             </a>
             
               
-              <label class="md-nav__link " for="__nav_3_5_27" id="__nav_3_5_27_label" tabindex="0">
+              <label class="md-nav__link " for="__nav_3_5_28" id="__nav_3_5_28_label" tabindex="0">
                 <span class="md-nav__icon md-icon"></span>
               </label>
             
           </div>
         
-        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_5_27_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_3_5_27">
+        <nav class="md-nav" data-md-level="3" aria-labelledby="__nav_3_5_28_label" aria-expanded="false">
+          <label class="md-nav__title" for="__nav_3_5_28">
             <span class="md-nav__icon md-icon"></span>
             
   
@@ -6516,6 +6641,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -6678,6 +6807,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../tooling/how-to/macos_first_launch/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    macOS first-launch delays
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../tooling/how-to/editor_setup/" class="md-nav__link">
         
   
@@ -6769,7 +6926,7 @@
   <span class="md-ellipsis">
     
   
-    SDK components and package features
+    Package features
   
 
     
@@ -6826,6 +6983,34 @@
     
   
     Testing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../tooling/how-to/move_from_0_5/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Move a project from 0.5 to 0.6
   
 
     
@@ -6925,7 +7110,7 @@
   <span class="md-ellipsis">
     
   
-    The Oven ecosystem
+    Oven and Loaves
   
 
     
@@ -6981,7 +7166,7 @@
   <span class="md-ellipsis">
     
   
-    Compiled SDK provider flow
+    Standard-package flow
   
 
     
@@ -7118,6 +7303,10 @@
       
         
       
+        
+      
+        
+      
     
     
     
@@ -7196,6 +7385,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../tooling/reference/lock_file/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lock file
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../tooling/reference/binding_inspection_schema/" class="md-nav__link">
         
   
@@ -7203,7 +7420,7 @@
   <span class="md-ellipsis">
     
   
-    Binding inspection JSON schema
+    Binding inspection schema
   
 
     
@@ -7252,6 +7469,34 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../tooling/reference/agent_context_cli/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Agent context CLI and MCP
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../tooling/reference/agent_docs_surfaces/" class="md-nav__link">
         
   
@@ -7259,7 +7504,7 @@
   <span class="md-ellipsis">
     
   
-    Agent and tooling docs surfaces
+    Documentation and inspection surfaces
   
 
     
@@ -7343,7 +7588,7 @@
   <span class="md-ellipsis">
     
   
-    Package executable representation
+    Library artifact sets
   
 
     
@@ -7392,14 +7637,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../../tooling/reference/sdk_components_and_package_features/" class="md-nav__link">
+      <a href="../../../tooling/reference/vocabulary/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    SDK components and package features
+    Vocabulary entries
   
 
     
@@ -7420,14 +7665,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../../tooling/reference/interop_deployment_plans/" class="md-nav__link">
+      <a href="../../../tooling/reference/sdk_components_and_package_features/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Oven interop deployment plans
+    Standard packages and features
   
 
     
@@ -7495,8 +7740,6 @@
       
         
           
-        
-      
         
       
         
@@ -7987,6 +8230,8 @@
       
         
       
+        
+      
     
     
     
@@ -8065,42 +8310,14 @@
   
   
     <li class="md-nav__item">
-      <a href="../../../contributing/how-to/authoring_vocab_crates/" class="md-nav__link">
+      <a href="../../../contributing/how-to/authoring_vocabularies/" class="md-nav__link">
         
   
   
   <span class="md-ellipsis">
     
   
-    Author library DSLs with incan_vocab
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/how-to/auditing_generated_rust/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Auditing generated Rust
+    Author a vocabulary in Incan
   
 
     
@@ -8157,6 +8374,62 @@
     
   
     Trace compiler invocations
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/how-to/profile-native-compilation/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Profile native compilation
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/how-to/build-a-release-locally/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Build and verify a release locally
   
 
     
@@ -8291,6 +8564,20 @@
       
         
       
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
     
     
     
@@ -8369,90 +8656,6 @@
   
   
     <li class="md-nav__item">
-      <a href="../../../contributing/explanation/duckborrowing/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Duckborrowing
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/explanation/generated_rust_quality/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Generated Rust quality
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/explanation/rust_source_backend_deprecation/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Rust-source backend deprecation
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
       <a href="../../../contributing/explanation/layering/" class="md-nav__link">
         
   
@@ -8509,6 +8712,258 @@
   
   
     <li class="md-nav__item">
+      <a href="../../../contributing/explanation/build_engine_architecture/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Build engine architecture
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/bakery_storage_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Bakery storage design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/native_driver_identity_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native driver identity verification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/loaf_artifact_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Loaf artifacts and consumer indexing
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/oven_unit_bootstrap_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Oven unit boundary and bootstrap
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/rust_metadata_cache_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Rust metadata cache design
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/toolchain_release_design/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Toolchain packaging and release qualification
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/lowering_and_plan_structure/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Lowering and plan structure
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/development-linking/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Native linkage during development
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
       <a href="../../../contributing/explanation/postmortem_v051/" class="md-nav__link">
         
   
@@ -8545,6 +9000,34 @@
     
   
     Incapunk docs theme
+  
+
+    
+  </span>
+  
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../contributing/explanation/readable-incan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    Readable Incan
   
 
     
@@ -8622,216 +9105,6 @@
 
               
             
-              
-                
-  
-  
-  
-  
-    
-    
-      
-        
-      
-        
-      
-        
-      
-        
-      
-        
-      
-    
-    
-    
-      
-      
-    
-    
-    <li class="md-nav__item md-nav__item--nested">
-      
-        
-        
-        <input class="md-nav__toggle md-toggle " type="checkbox" id="__nav_6_6" >
-        
-          
-          <label class="md-nav__link" for="__nav_6_6" id="__nav_6_6_label" tabindex="0">
-            
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Reference
-  
-
-    
-  </span>
-  
-  
-
-            <span class="md-nav__icon md-icon"></span>
-          </label>
-        
-        <nav class="md-nav" data-md-level="2" aria-labelledby="__nav_6_6_label" aria-expanded="false">
-          <label class="md-nav__title" for="__nav_6_6">
-            <span class="md-nav__icon md-icon"></span>
-            
-  
-    Reference
-  
-
-          </label>
-          <ul class="md-nav__list" data-md-scrollfix>
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/reference/backend_behavior_inventory/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Backend behavior inventory
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/reference/test_corpus_inventory/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Test corpus inventory
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/reference/generated_rust_stdlib_coverage/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Generated Rust stdlib coverage
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/reference/hees_ai_v05_dependency_inventory/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Hees.ai v0.5 dependency inventory
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../contributing/reference/rust_source_backend_deprecation/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Rust-source backend migration notes and freeze
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-          </ul>
-        </nav>
-      
-    </li>
-  
-
-              
-            
           </ul>
         </nav>
       
@@ -8886,7 +9159,7 @@
   <span class="md-ellipsis">
     
   
-    What's New
+    Release notes
   
 
     
@@ -8908,7 +9181,7 @@
             <span class="md-nav__icon md-icon"></span>
             
   
-    What's New
+    Release notes
   
 
           </label>
@@ -9223,6 +9496,30 @@
       
         
       
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
+        
+      
     
     
     
@@ -9485,6 +9782,426 @@
 
               
             
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0006_rust_interop_on_the_direct_route/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0006: Rust interop on the direct route
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0007_loaf_artifacts/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0007: Loaf artifacts
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0008_one_oven_in_incan/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0008: One Oven, written in Incan
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0009_rust_facts_from_rustc_metadata/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0009: Rust facts from rustc metadata
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0010_released_toolchains_for_ci_and_development/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0010: Released toolchains for CI and development
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0012_incremental_compilation_over_a_semantic_store/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0012: Incremental compilation over a semantic store
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0013_the_incan_build_engine/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0013: The Incan build engine
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0014_resolved_project_lock/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0014: Resolved project lock
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0016_signed_toolchain_releases/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0016: Signed toolchain releases
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0015_compiler_producer_map/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0015: The compiler producer map
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0017_compile_time_code_trust/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0017: Compile-time code trust
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Accepted"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
+              
+                
+  
+  
+  
+  
+    <li class="md-nav__item">
+      <a href="../../../design_records/0018_drop_elaboration_and_plan_records/" class="md-nav__link">
+        
+  
+  
+  <span class="md-ellipsis">
+    
+  
+    DD-0018: Drop elaboration by rustc and directly serialized plan records
+  
+
+    
+  </span>
+  
+  
+    
+  
+  
+    <span class="md-status md-status--Draft"></span>
+  
+
+  
+
+      </a>
+    </li>
+  
+
+              
+            
           </ul>
         </nav>
       
@@ -9648,7 +10365,7 @@
   <span class="md-ellipsis">
     
   
-    Ship the loaf, not the recipe: why Incan and Rust need incan.pub
+    Ship the loaf, not the recipe: why Incan and Rust need loaves.pub
   
 
     
@@ -9685,8 +10402,6 @@
   
     
     
-      
-        
       
         
       
@@ -9748,34 +10463,6 @@
     
   
     Overview
-  
-
-    
-  </span>
-  
-  
-
-      </a>
-    </li>
-  
-
-              
-            
-              
-                
-  
-  
-  
-  
-    <li class="md-nav__item">
-      <a href="../../../project/v0_6_delivery/" class="md-nav__link">
-        
-  
-  
-  <span class="md-ellipsis">
-    
-  
-    Incan 0.6 delivery
   
 
     
@@ -9915,10 +10602,10 @@
     <ul class="md-nav__list" data-md-component="toc" data-md-scrollfix>
       
         <li class="md-nav__item">
-  <a href="#keep-the-binding-local-and-expose-a-facade" class="md-nav__link">
+  <a href="#create-the-source-layout" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Keep the binding local and expose a façade
+        Create the source layout
       
     </span>
   </a>
@@ -9926,10 +10613,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#start-with-the-binding-package-scaffold" class="md-nav__link">
+  <a href="#declare-exact-native-types" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Start with the binding-package scaffold
+        Declare exact native types
       
     </span>
   </a>
@@ -9937,10 +10624,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#choose-exact-c-types" class="md-nav__link">
+  <a href="#wrap-the-raw-call" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Choose exact C types
+        Wrap the raw call
       
     </span>
   </a>
@@ -9948,10 +10635,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#pass-a-bounded-caller-owned-buffer" class="md-nav__link">
+  <a href="#declare-package-headers" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Pass a bounded caller-owned buffer
+        Declare package headers
       
     </span>
   </a>
@@ -9959,10 +10646,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#associate-one-release-operation-with-an-opaque-resource" class="md-nav__link">
+  <a href="#verify-against-a-declared-target" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Associate one release operation with an opaque resource
+        Verify against a declared target
       
     </span>
   </a>
@@ -9970,10 +10657,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#use-output-positions-only-through-compiler-managed-storage" class="md-nav__link">
+  <a href="#link-a-package-owned-static-archive" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Use output positions only through compiler-managed storage
+        Link a package-owned static archive
       
     </span>
   </a>
@@ -9981,10 +10668,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#convert-text-at-the-boundary-not-to-a-raw-pointer" class="md-nav__link">
+  <a href="#stage-bundled-libraries-for-android-or-ios" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Convert text at the boundary, not to a raw pointer
+        Stage bundled libraries for Android or iOS
       
     </span>
   </a>
@@ -9992,10 +10679,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#declare-constants-and-a-plain-layout" class="md-nav__link">
+  <a href="#build-and-link-your-own-c" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Declare constants and a plain layout
+        Build and link your own C
       
     </span>
   </a>
@@ -10003,65 +10690,10 @@
 </li>
       
         <li class="md-nav__item">
-  <a href="#freeze-oven-interop-requirements-for-a-target" class="md-nav__link">
+  <a href="#diagnose-a-refusal" class="md-nav__link">
     <span class="md-ellipsis">
       
-        Freeze Oven interop requirements for a target
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#check-a-declared-mobile-abi-target" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Check a declared mobile ABI target
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#inspect-a-locked-platform-handoff" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Inspect a locked platform handoff
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#interpret-common-failures" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Interpret common failures
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#review-the-checked-declaration" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Review the checked declaration
-      
-    </span>
-  </a>
-  
-</li>
-      
-        <li class="md-nav__item">
-  <a href="#decide-whether-c-is-the-right-boundary" class="md-nav__link">
-    <span class="md-ellipsis">
-      
-        Decide whether C is the right boundary
+        Diagnose a refusal
       
     </span>
   </a>
@@ -10089,9 +10721,11 @@
 
 
 <h1 id="work-with-checked-c-bindings">Work with checked C bindings<a class="headerlink" href="#work-with-checked-c-bindings" title="Permanent link">&para;</a></h1>
-<p>Use this guide when you already understand the first checked C binding tutorial and need to model a small C header, keep the raw boundary private, or diagnose a rejected declaration.</p>
-<h2 id="keep-the-binding-local-and-expose-a-facade">Keep the binding local and expose a façade<a class="headerlink" href="#keep-the-binding-local-and-expose-a-facade" title="Permanent link">&para;</a></h2>
-<p>Do not publish a raw binding merely because it has a useful native name. Leave the binding unexported, keep the direct call in a private bridge, and export only ordinary Incan functions or models that give the C API application meaning:</p>
+<p>Keep the raw foreign boundary private and expose ordinary Incan functions to application code.</p>
+<h2 id="create-the-source-layout">Create the source layout<a class="headerlink" href="#create-the-source-layout" title="Permanent link">&para;</a></h2>
+<p>Create an ordinary manifest as in <a href="../../../tooling/tutorials/getting_started/">Getting started</a>. Put binding declarations under <code>src/native/</code>, private raw calls in a bridge module, and public Incan functions in a facade.</p>
+<h2 id="declare-exact-native-types">Declare exact native types<a class="headerlink" href="#declare-exact-native-types" title="Permanent link">&para;</a></h2>
+<p>Import the vocabulary in the declaring module:</p>
 <div class="language-incan highlight"><pre><span></span><code><span class="kn">from</span><span class="w"> </span><span class="nn">std.interop</span><span class="w"> </span><span class="kn">import</span> <span class="n">c</span>
 
 <span class="n">binding</span> <span class="nc">LibC</span><span class="p">:</span>
@@ -10100,297 +10734,101 @@
 
     <span class="n">symbol</span> <span class="n">absolute</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">:</span>
         <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;abs&quot;</span>
-
-<span class="k">def</span><span class="w"> </span><span class="nf">absolute_bridge</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+</code></pre></div>
+<p>Use the C scalar type declared by the header. Fixed-width values and platform C types are different contracts. Do not replace unsupported pointers, views or ownership with integers merely to get a declaration accepted.</p>
+<h2 id="wrap-the-raw-call">Wrap the raw call<a class="headerlink" href="#wrap-the-raw-call" title="Permanent link">&para;</a></h2>
+<div class="language-incan highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">absolute_bridge</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Call the checked native symbol at one private boundary.&quot;&quot;&quot;</span>
     <span class="n">unsafe</span><span class="p">:</span>
         <span class="k">return</span> <span class="nc">LibC</span><span class="o">.</span><span class="n">absolute</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
 
 <span class="k">pub</span> <span class="k">def</span><span class="w"> </span><span class="nf">magnitude</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">&quot;&quot;&quot;Return the native absolute value.&quot;&quot;&quot;</span>
     <span class="k">return</span> <span class="n">absolute_bridge</span><span class="p">(</span><span class="n">value</span><span class="p">)</span>
 </code></pre></div>
-<p>The <code>binding</code> vocabulary desugars to a <code>@c.binding(...)</code> declaration class extending <code>BindingDeclaration</code>. That is an implementation detail with a useful consequence: normal module visibility rules still apply, and no special compiler rule turns every native name into public API.</p>
-<p>The compiler emits one advisory when a <code>pub def</code> directly contains a checked C call. It does not reject that low-level form, but a package that promises a safe API should follow the private-bridge shape above. A declaration-only binding package remains supported because it has no public direct raw call to warn about.</p>
-<h2 id="start-with-the-binding-package-scaffold">Start with the binding-package scaffold<a class="headerlink" href="#start-with-the-binding-package-scaffold" title="Permanent link">&para;</a></h2>
-<p>Create an ordinary project with <code>incan new</code>, then keep the C boundary in the following source layout. The paths are a recommended scaffold, not magic package metadata: imports and the checked descriptor remain authoritative.</p>
-<div class="language-text highlight"><pre><span></span><code>src/
-  native/
-    contract.incn  # `binding` declarations only
-    bridge.incn    # private `unsafe:` raw calls and boundary conversion
-    api.incn       # public Incan models, errors, and facades
-  main.incn        # imports the public API only
-interop/
-  include/         # package-owned headers
-  src/             # governed C/C++ shims when needed
-  lib/             # declared package-owned static or bundled artifacts
-</code></pre></div>
-<p>Keep public application code out of <code>contract.incn</code> and <code>bridge.incn</code>. Put target files under <code>[interop.c]</code>, run <code>incan lock</code>, and use the binding-use receipt when an audit needs to join checked raw use to a selected target. This layout supports intentionally low-level packages too: they may expose the contract deliberately, but should document that they do not provide a safe facade.</p>
-<h2 id="choose-exact-c-types">Choose exact C types<a class="headerlink" href="#choose-exact-c-types" title="Permanent link">&para;</a></h2>
-<p>Use the C namespace in the raw declaration, even when a type looks similar to Incan <code>int</code>:</p>
-<table>
-<thead>
-<tr>
-<th>C declaration need</th>
-<th>Binding type</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td>Exact signed or unsigned width</td>
-<td><code>c.i8</code> through <code>c.i64</code>, or <code>c.u8</code> through <code>c.u64</code>; the matching Incan carrier is the same-width numeric type</td>
-</tr>
-<tr>
-<td>Target-verified 128-bit extension</td>
-<td><code>c.i128</code> or <code>c.u128</code>; available only when the selected Clang target accepts <code>__int128</code></td>
-</tr>
-<tr>
-<td>Exact binary float</td>
-<td><code>c.f32</code> or <code>c.f64</code>; the matching Incan carrier is <code>f32</code> or <code>f64</code></td>
-</tr>
-<tr>
-<td>C <code>int</code></td>
-<td><code>c.c_int</code></td>
-</tr>
-<tr>
-<td>C <code>char</code></td>
-<td><code>c.c_char</code></td>
-</tr>
-<tr>
-<td>Target-sized byte count</td>
-<td><code>c.Size</code>, carried as Incan <code>usize</code></td>
-</tr>
-<tr>
-<td>Required immutable or mutable pointer</td>
-<td><code>c.ConstPtr[T]</code> or <code>c.MutPtr[T]</code></td>
-</tr>
-<tr>
-<td>NUL-terminated text input</td>
-<td><code>c.cstr(value)?</code>, then <code>text.as_const_ptr()</code> inside <code>unsafe:</code> for an exact <code>c.ConstPtr[c.c_char]</code> parameter</td>
-</tr>
-<tr>
-<td>Temporary <code>const char *</code> text result</td>
-<td><code>view.copy_utf8(max_bytes=&lt;positive int&gt;)</code> inside the same <code>unsafe:</code> region</td>
-</tr>
-<tr>
-<td>Opaque resource consumed by the native call</td>
-<td><code>c.Owned[Handle]</code></td>
-</tr>
-<tr>
-<td>Call-scoped shared or exclusive resource access</td>
-<td><code>c.Borrowed[Handle]</code> or <code>c.BorrowedMut[Handle]</code></td>
-</tr>
-<tr>
-<td>Native-written or caller-initialized output storage</td>
-<td><code>c.Out[T]</code> or <code>c.InOut[T]</code></td>
-</tr>
-</tbody>
-</table>
-<p>The executable subset admits exact scalar calls, opaque resource calls, scalar or owned-resource output positions, bounded typed spans, caller-owned output buffers, and the bounded text bridge. Pointer and by-value structure declarations are still useful because the compiler verifies their declared shape, but calls that would require pointer arithmetic, arbitrary dereference, a raw view that can escape, or an unimplemented representation rule remain rejected.</p>
-<h2 id="pass-a-bounded-caller-owned-buffer">Pass a bounded caller-owned buffer<a class="headerlink" href="#pass-a-bounded-caller-owned-buffer" title="Permanent link">&para;</a></h2>
-<p>Use a typed span only where the binding declares the matching pointer and count or capacity parameter through <code>bounds</code>. The span owns no raw pointer in source: it produces the paired argument from one compiler-tracked allocation, and a mutable span returns the original allocation only after a native-written count is within the declared capacity.</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Vector</span><span class="p">:</span>
-    <span class="n">header</span> <span class="o">=</span> <span class="s2">&quot;vector.h&quot;</span>
-    <span class="n">link</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">system_library</span><span class="p">(</span><span class="s2">&quot;vector&quot;</span><span class="p">)</span>
-
-    <span class="n">symbol</span> <span class="nb">sum</span><span class="p">(</span><span class="nb">values</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">ConstPtr</span><span class="p">[</span><span class="n">c</span><span class="o">.</span><span class="kt">f32</span><span class="p">],</span> <span class="n">value_count</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">Size</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="kt">f32</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;vector_sum_f32&quot;</span>
-        <span class="n">bounds</span> <span class="o">=</span> <span class="p">{</span> <span class="nb">values</span><span class="p">:</span> <span class="n">value_count</span> <span class="p">}</span>
-
-    <span class="n">symbol</span> <span class="n">fill</span><span class="p">(</span><span class="n">destination</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">MutPtr</span><span class="p">[</span><span class="n">c</span><span class="o">.</span><span class="kt">f32</span><span class="p">],</span> <span class="n">destination_capacity</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">Size</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="nc">Size</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;vector_fill_f32&quot;</span>
-        <span class="n">bounds</span> <span class="o">=</span> <span class="p">{</span> <span class="n">destination</span><span class="p">:</span> <span class="n">destination_capacity</span> <span class="p">}</span>
-
-<span class="k">def</span><span class="w"> </span><span class="nf">sum</span><span class="p">(</span><span class="nb">values</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="kt">f32</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kt">f32</span><span class="p">:</span>
-    <span class="n">source</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">f32_span</span><span class="p">(</span><span class="nb">values</span><span class="p">)</span>
-    <span class="n">unsafe</span><span class="p">:</span>
-        <span class="k">return</span> <span class="nc">Vector</span><span class="o">.</span><span class="nb">sum</span><span class="p">(</span><span class="n">source</span><span class="o">.</span><span class="n">as_const_ptr</span><span class="p">(),</span> <span class="n">source</span><span class="o">.</span><span class="n">element_count</span><span class="p">())</span>
-
-<span class="k">def</span><span class="w"> </span><span class="nf">fill</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kt">Result</span><span class="p">[</span><span class="nb">list</span><span class="p">[</span><span class="kt">f32</span><span class="p">],</span> <span class="nb">str</span><span class="p">]:</span>
-    <span class="k">mut</span> <span class="n">destination</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">mutable_f32_span</span><span class="p">([</span><span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">,</span> <span class="mf">0.0</span><span class="p">])</span>
-    <span class="n">unsafe</span><span class="p">:</span>
-        <span class="n">written</span> <span class="o">=</span> <span class="nc">Vector</span><span class="o">.</span><span class="n">fill</span><span class="p">(</span><span class="n">destination</span><span class="o">.</span><span class="n">as_mut_ptr</span><span class="p">(),</span> <span class="n">destination</span><span class="o">.</span><span class="n">element_capacity</span><span class="p">())</span>
-        <span class="k">return</span> <span class="n">destination</span><span class="o">.</span><span class="n">into_f32s</span><span class="p">(</span><span class="n">written</span><span class="p">)</span>
-</code></pre></div>
-<p>Use <code>c.bytes_span(value)</code> and <code>c.mutable_bytes_span(value)</code> for a <code>c.u8</code> buffer. The byte-length methods are named <code>byte_length</code>, <code>byte_capacity</code>, and <code>into_bytes</code>; the <code>f32</code> methods use element counts. Mixing a span pointer with the count from another allocation, omitting the declared pairing, reusing a mutable span, or allowing it to escape the <code>unsafe:</code> region is rejected. The current bounded representation is intentionally byte and <code>f32</code> only; it is not a generic raw-pointer escape hatch.</p>
-<h2 id="associate-one-release-operation-with-an-opaque-resource">Associate one release operation with an opaque resource<a class="headerlink" href="#associate-one-release-operation-with-an-opaque-resource" title="Permanent link">&para;</a></h2>
-<p>Declare a resource once, name the exact native opaque type, and associate it with the binding symbol that consumes it:</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Fixture</span><span class="p">:</span>
-    <span class="n">header</span> <span class="o">=</span> <span class="s2">&quot;fixture.h&quot;</span>
-    <span class="n">link</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">system_library</span><span class="p">(</span><span class="s2">&quot;fixture&quot;</span><span class="p">)</span>
-
-    <span class="n">resource</span> <span class="nc">Handle</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;fixture_handle&quot;</span>
-        <span class="n">release</span> <span class="o">=</span> <span class="n">close</span>
-
-    <span class="n">symbol</span> <span class="n">close</span><span class="p">(</span><span class="n">handle</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">Owned</span><span class="p">[</span><span class="nc">Handle</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;fixture_close&quot;</span>
-
-    <span class="n">symbol</span> <span class="nb">inspect</span><span class="p">(</span><span class="n">handle</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">Borrowed</span><span class="p">[</span><span class="nc">Handle</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;fixture_inspect&quot;</span>
-</code></pre></div>
-<p><code>c.Owned[Handle]</code> moves into <code>close</code>, so use after that call is a type error and generated Rust disarms the last-resort guard before invoking the native release function. <code>c.Borrowed[Handle]</code> and <code>c.BorrowedMut[Handle]</code> are selected from the parameter declaration at the call site; wrapper authors do not write Rust-shaped borrow calls. A mutable local is required for <code>c.BorrowedMut[Handle]</code>.</p>
-<h2 id="use-output-positions-only-through-compiler-managed-storage">Use output positions only through compiler-managed storage<a class="headerlink" href="#use-output-positions-only-through-compiler-managed-storage" title="Permanent link">&para;</a></h2>
-<p>The declaration owns the pointer level, while the bridge owns only the ordinary slot value:</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Fixture</span><span class="p">:</span>
-    <span class="k">enum</span> <span class="nc">Status</span><span class="p">:</span>
-        <span class="nc">OK</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span> <span class="o">=</span> <span class="nc">FIXTURE_OK</span>
-
-    <span class="n">symbol</span> <span class="nb">open</span><span class="p">(</span><span class="n">output</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">Out</span><span class="p">[</span><span class="n">c</span><span class="o">.</span><span class="nc">Owned</span><span class="p">[</span><span class="nc">Handle</span><span class="p">]],</span> <span class="n">attempts</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="nc">InOut</span><span class="p">[</span><span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;fixture_open&quot;</span>
-
-        <span class="n">outcome</span> <span class="nc">Status</span><span class="o">.</span><span class="nc">OK</span><span class="p">:</span>
-            <span class="n">initializes</span> <span class="o">=</span> <span class="p">[</span><span class="n">output</span><span class="p">]</span>
-            <span class="n">updates</span> <span class="o">=</span> <span class="p">[</span><span class="n">attempts</span><span class="p">]</span>
-</code></pre></div>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">unsafe</span><span class="p">:</span>
-    <span class="n">output</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">out</span><span class="p">[</span><span class="n">c</span><span class="o">.</span><span class="nc">Owned</span><span class="p">[</span><span class="nc">Handle</span><span class="p">]]()</span>
-    <span class="n">attempts</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">inout</span><span class="p">(</span><span class="mi">0</span><span class="kt">i32</span><span class="p">)</span>
-    <span class="n">status</span> <span class="o">=</span> <span class="nc">Fixture</span><span class="o">.</span><span class="n">open</span><span class="p">(</span><span class="n">output</span><span class="p">,</span> <span class="n">attempts</span><span class="p">)</span>
-    <span class="k">if</span> <span class="n">status</span> <span class="o">==</span> <span class="nc">Fixture</span><span class="o">.</span><span class="nc">Status</span><span class="o">.</span><span class="nc">OK</span><span class="p">:</span>
-        <span class="n">handle</span> <span class="o">=</span> <span class="n">output</span><span class="o">.</span><span class="nb">take</span><span class="p">()</span>
-        <span class="nc">Fixture</span><span class="o">.</span><span class="n">close</span><span class="p">(</span><span class="n">handle</span><span class="p">)</span>
-    <span class="n">updated_attempts</span> <span class="o">=</span> <span class="n">attempts</span><span class="o">.</span><span class="nb">take</span><span class="p">()</span>
-</code></pre></div>
-<p><code>c.Out[...]</code> can be read only on an outcome that declares it initialized. <code>c.InOut[...]</code> begins initialized and is readable after a call unless an outcome explicitly invalidates it. Neither slot can be returned from a safe façade or reused for a second raw call.</p>
-<h2 id="convert-text-at-the-boundary-not-to-a-raw-pointer">Convert text at the boundary, not to a raw pointer<a class="headerlink" href="#convert-text-at-the-boundary-not-to-a-raw-pointer" title="Permanent link">&para;</a></h2>
-<p>Use <code>c.cstr(value)?</code> when a checked declaration takes exactly <code>c.ConstPtr[c.c_char]</code>. It rejects interior NUL values and the compiler keeps its private storage alive across the raw call:</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="k">def</span><span class="w"> </span><span class="nf">sqlite_version</span><span class="p">()</span> <span class="o">-&gt;</span> <span class="kt">Result</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]:</span>
-    <span class="n">unsafe</span><span class="p">:</span>
-        <span class="n">view</span> <span class="o">=</span> <span class="nc">SQLite</span><span class="o">.</span><span class="n">library_version</span><span class="p">()</span>
-        <span class="k">return</span> <span class="n">view</span><span class="o">.</span><span class="n">copy_utf8</span><span class="p">(</span><span class="n">max_bytes</span><span class="o">=</span><span class="mi">256</span><span class="p">)</span>
-</code></pre></div>
-<p>A <code>c.ConstPtr[c.c_char]</code> result is a scoped view. It has no public pointer API: call <code>copy_utf8(max_bytes=...)</code> on it inside the same <code>unsafe:</code> region to receive an owned <code>str</code>. The argument must be named and positive, and the conversion validates a terminator and UTF-8 within that bound. The compiler refuses a view that is returned, stored, captured by a closure, or passed on, so keep <code>view</code> in the one local you copy it from.</p>
-<h2 id="declare-constants-and-a-plain-layout">Declare constants and a plain layout<a class="headerlink" href="#declare-constants-and-a-plain-layout" title="Permanent link">&para;</a></h2>
-<p>Use a binding enum for a C macro or named constant. Every variant uses the same explicit C scalar carrier:</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Fixture</span><span class="p">:</span>
-    <span class="n">header</span> <span class="o">=</span> <span class="s2">&quot;fixture.h&quot;</span>
-    <span class="n">link</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">system_library</span><span class="p">(</span><span class="s2">&quot;fixture&quot;</span><span class="p">)</span>
-
-    <span class="k">enum</span> <span class="nc">Status</span><span class="p">:</span>
-        <span class="nc">OK</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span> <span class="o">=</span> <span class="nc">FIXTURE_OK</span>
-        <span class="nc">Retry</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span> <span class="o">=</span> <span class="nc">FIXTURE_RETRY</span>
-</code></pre></div>
-<p>Use a binding structure only for a named plain C layout whose native spelling and fields you can state exactly:</p>
-<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Fixture</span><span class="p">:</span>
-    <span class="n">header</span> <span class="o">=</span> <span class="s2">&quot;fixture.h&quot;</span>
-    <span class="n">link</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">system_library</span><span class="p">(</span><span class="s2">&quot;fixture&quot;</span><span class="p">)</span>
-
-    <span class="n">struct</span> <span class="nc">Pair</span><span class="p">:</span>
-        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;fixture_pair&quot;</span>
-        <span class="n">left</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span> <span class="o">=</span> <span class="n">left</span>
-        <span class="n">right</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span> <span class="o">=</span> <span class="n">right</span>
-</code></pre></div>
-<p>Clang checks each requested field offset, size, and alignment for the selected host target. It does not infer omitted fields or discover a structure from the header. By-value structure and pointer calls are deliberately unavailable in this slice, so do not use a structure declaration as an assertion that you can already pass it across the boundary.</p>
-<h2 id="freeze-oven-interop-requirements-for-a-target">Freeze Oven interop requirements for a target<a class="headerlink" href="#freeze-oven-interop-requirements-for-a-target" title="Permanent link">&para;</a></h2>
-<p>The binding remains the authority for the Incan-facing ABI. When a package needs physical interop inputs, declare its target-specific requirements under <code>[interop.c]</code> in the package's <code>loaf.toml</code>. The declaration names only package-owned files and compatible toolchain or SDK capabilities; it never claims that Oven has selected a local installation or asks the compiler to search the host for headers, libraries, or a C++ installation.</p>
-<div class="language-toml highlight"><span class="filename">loaf.toml</span><pre><span></span><code><span class="k">[interop.c]</span>
-<span class="n">schema</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">1</span>
+<p>The raw bridge stays private. Public callers use the ordinary function. For resources and initialized outputs, follow the ownership and outcome rules in <a href="../../reference/stdlib/interop/"><code>std.interop</code></a>.</p>
+<h2 id="declare-package-headers">Declare package headers<a class="headerlink" href="#declare-package-headers" title="Permanent link">&para;</a></h2>
+<p>Package-owned header paths are project-relative:</p>
+<div class="language-toml highlight"><pre><span></span><code><span class="k">[interop.c]</span>
 
 <span class="k">[[interop.c.targets]]</span>
+<span class="n">target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;aarch64-apple-darwin&quot;</span>
+<span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;interop/include/bridge.h&quot;</span><span class="p">]</span>
+</code></pre></div>
+<p>Check the binding source:</p>
+<div class="language-sh highlight"><pre><span></span><code>incan<span class="w"> </span>check<span class="w"> </span>src/main.incn<span class="w"> </span>--format<span class="w"> </span>json
+</code></pre></div>
+<p>A successful check verifies the supported source contract against the host; it does not establish an Android or iOS package.</p>
+<h2 id="verify-against-a-declared-target">Verify against a declared target<a class="headerlink" href="#verify-against-a-declared-target" title="Permanent link">&para;</a></h2>
+<p>Declare what another target requires next to its headers: the compatible toolchain and SDK capabilities, the preprocessor definitions, and, for Android or iOS, the platform's version fact:</p>
+<div class="language-toml highlight"><pre><span></span><code><span class="k">[[interop.c.targets]]</span>
 <span class="n">target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;aarch64-apple-ios&quot;</span>
-<span class="n">toolchain</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">capability</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;apple-clang&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">version</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;&gt;=17, &lt;18&quot;</span><span class="w"> </span><span class="p">}</span>
-<span class="n">sdk</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">capability</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;iphoneos&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">version</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;&gt;=18, &lt;19&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">toolchain</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">capability</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;apple-clang&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">version</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;&gt;=17&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">sdk</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">capability</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;iphoneos&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">version</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;&gt;=18&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">platform</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">kind</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;ios&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">deployment-target</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;13.0&quot;</span><span class="w"> </span><span class="p">}</span>
 <span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;interop/include/bridge.h&quot;</span><span class="p">]</span>
-<span class="n">definitions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;FIXTURE=1&quot;</span><span class="p">]</span>
-
-<span class="k">[interop.c.targets.platform]</span>
-<span class="n">kind</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;ios&quot;</span>
-<span class="n">deployment-target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;13.0&quot;</span>
-
-<span class="k">[[interop.c.targets.artifacts]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;fixture&quot;</span>
+<span class="n">definitions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;BRIDGE_MOBILE=1&quot;</span><span class="p">]</span>
+</code></pre></div>
+<p>Check the bindings against that target instead of the host:</p>
+<div class="language-sh highlight"><pre><span></span><code>incan<span class="w"> </span>check<span class="w"> </span>--interop-target<span class="w"> </span>aarch64-apple-ios<span class="w"> </span>src/main.incn
+</code></pre></div>
+<p>The check verifies each binding's signatures, layouts and enum values with Clang for that target and its definitions; a layout that differs on that target is refused. It refuses a target the package does not declare, and a <code>toolchain</code> or <code>sdk</code> requirement the selected C toolchain or SDK does not meet, by name. On macOS the selected toolchain is Xcode's Clang with the target's SDK; <code>INCAN_C_ABI_CLANG</code> selects another Clang explicitly, as an Android NDK Clang for <code>aarch64-linux-android</code>, whose NDK supplies the <code>android-ndk</code> toolchain and <code>android</code> SDK capabilities. <code>build</code>, <code>test</code> and <code>run</code> accept the same option; the program is still built for the host, and nothing is cross-compiled.</p>
+<h2 id="link-a-package-owned-static-archive">Link a package-owned static archive<a class="headerlink" href="#link-a-package-owned-static-archive" title="Permanent link">&para;</a></h2>
+<p>Declare a prebuilt <code>lib&lt;name&gt;.a</code> for the target, and relate the binding to it explicitly:</p>
+<div class="language-toml highlight"><pre><span></span><code><span class="k">[[interop.c.targets.artifacts]]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;bridge&quot;</span>
 <span class="n">kind</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;static&quot;</span>
-<span class="n">path</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;interop/lib/libfixture.a&quot;</span>
-<span class="n">origin</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">source</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;https://example.invalid/fixture&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">revision</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;v1.0.0&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">license</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;MIT&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">path</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;interop/lib/libbridge.a&quot;</span>
+
+<span class="k">[[interop.c.targets.bindings]]</span>
+<span class="n">module</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;main&quot;</span><span class="p">]</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;Bridge&quot;</span>
+<span class="n">artifacts</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;bridge&quot;</span><span class="p">]</span>
+</code></pre></div>
+<p>The binding names the archive's link name with <code>link = c.system_library("bridge")</code>. A build for that target links the archive statically. See <a href="../../../tooling/reference/project_configuration/#interopc"><code>[interop.c]</code></a> for <code>dependencies</code> and <code>origin</code>.</p>
+<h2 id="stage-bundled-libraries-for-android-or-ios">Stage bundled libraries for Android or iOS<a class="headerlink" href="#stage-bundled-libraries-for-android-or-ios" title="Permanent link">&para;</a></h2>
+<p>Declare a dynamic library or framework the application ships as a <code>bundled</code> artifact of its mobile target:</p>
+<div class="language-toml highlight"><pre><span></span><code><span class="k">[[interop.c.targets]]</span>
+<span class="n">target</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;aarch64-linux-android&quot;</span>
+<span class="n">sdk</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">capability</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;android&quot;</span><span class="w"> </span><span class="p">}</span>
+<span class="n">platform</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">{</span><span class="w"> </span><span class="n">kind</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="s2">&quot;android&quot;</span><span class="p">,</span><span class="w"> </span><span class="n">api-level</span><span class="w"> </span><span class="p">=</span><span class="w"> </span><span class="mi">24</span><span class="w"> </span><span class="p">}</span>
 
 <span class="k">[[interop.c.targets.artifacts]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;foundation&quot;</span>
-<span class="n">kind</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;system&quot;</span>
-<span class="n">capability</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;apple.framework.Foundation&quot;</span>
+<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;bridge_runtime&quot;</span>
+<span class="n">kind</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;bundled&quot;</span>
+<span class="n">path</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;interop/android/libbridge_runtime.so&quot;</span>
+<span class="n">runtime-name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;libbridge_runtime.so&quot;</span>
+<span class="n">placement</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;jniLibs/arm64-v8a&quot;</span>
+<span class="n">minimum-platform</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;24&quot;</span>
+</code></pre></div>
+<p>Stage it for the platform's packager:</p>
+<div class="language-sh highlight"><pre><span></span><code>oven<span class="w"> </span>interop<span class="w"> </span>stage<span class="w"> </span>--target<span class="w"> </span>aarch64-linux-android<span class="w"> </span>--adapter<span class="w"> </span>android<span class="w"> </span>--output<span class="w"> </span>build/android-stage
+</code></pre></div>
+<p>The new directory holds <code>jniLibs/arm64-v8a/libbridge_runtime.so</code> and <code>incan-interop-adapter.json</code>, which records each file's digest and declared placement; <code>--adapter ios</code> stages <code>Frameworks/&lt;runtime-name&gt;</code> for <code>aarch64-apple-ios</code> or <code>aarch64-apple-ios-sim</code>. Point Gradle or Xcode at that directory. Staging refuses an existing output directory, so stage into a new one each time.</p>
+<h2 id="build-and-link-your-own-c">Build and link your own C<a class="headerlink" href="#build-and-link-your-own-c" title="Permanent link">&para;</a></h2>
+<p>Declare the C library in the same <code>loaf.toml</code> with a <a href="../../../tooling/reference/project_configuration/#c"><code>[c]</code> facet</a>, which makes the Loaf a Clove:</p>
+<div class="language-toml highlight"><pre><span></span><code><span class="k">[c]</span>
+<span class="n">library</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;shim&quot;</span>
+<span class="n">public-headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;include/shim.h&quot;</span><span class="p">]</span>
+<span class="n">include</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;include&quot;</span><span class="p">]</span>
 
-<span class="k">[[interop.c.targets.shims]]</span>
-<span class="n">name</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;fixture_bridge&quot;</span>
-<span class="n">language</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;c&quot;</span>
-<span class="n">sources</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;interop/src/bridge.c&quot;</span><span class="p">]</span>
-<span class="n">headers</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;interop/include/bridge.h&quot;</span><span class="p">]</span>
-<span class="n">output</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s2">&quot;fixture_bridge&quot;</span>
+<span class="k">[[c.compile]]</span>
+<span class="n">sources</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="p">[</span><span class="s2">&quot;csrc/*.c&quot;</span><span class="p">]</span>
 </code></pre></div>
-<p><code>static</code> artifacts name a package-owned archive. <code>bundled</code> artifacts name a package-owned dynamic library or framework and must also specify its <code>runtime-name</code>, <code>placement</code>, and <code>minimum-platform</code>. Static and bundled artifacts may record an upstream HTTPS source, exact revision, and license in <code>origin</code>; that provenance is sealed with the selected plan, but it is not a download instruction or publication admission. <code>system</code> artifacts instead name a required toolchain or SDK capability. Shims may be authored in C or C++, but Oven exposes C++ only behind the shim's bounded C contract. The explicit Oven Alpha baker seals locked static inputs and selected C/C++ shim output archives into one direct-<code>rustc</code> plan, retaining bundled artifacts and selected system/framework capabilities in its immutable provenance.</p>
-<p>The target triple still names the CPU and operating-system identity. A mobile <code>platform</code> table supplies the additional version constraint that later ABI verification and a platform packager require. <code>kind = "android"</code> is valid only for <code>aarch64-linux-android</code>; it requires the <code>android</code> SDK capability and an <code>api-level</code> of 21 or later. <code>kind = "ios"</code> is valid only for <code>aarch64-apple-ios</code>; it requires the <code>iphoneos</code> SDK capability and a numeric <code>major.minor</code> <code>deployment-target</code>. These are package requirements, not paths or a record of the concrete SDK that Oven has selected.</p>
-<p>Every declared package file must be a regular, normalized relative path. Running <code>incan lock</code> hashes the exact header, artifact, and shim-source bytes into the semantic lock state with the target, compatibility requirements, definitions, and capability requirements. Changing any declared input makes the lock stale; relocating an unchanged package does not change these package-relative entries.</p>
-<p>The locked mobile profile records a package target constraint, not a local-toolchain selection. It preserves the Android API level or iOS deployment target that the explicit Oven selection must use without embedding an NDK directory, Xcode path, Gradle configuration, or signing credential in the package.</p>
-<h2 id="check-a-declared-mobile-abi-target">Check a declared mobile ABI target<a class="headerlink" href="#check-a-declared-mobile-abi-target" title="Permanent link">&para;</a></h2>
-<p><code>incan check</code> verifies checked C declarations against the compiler host by default. Pass <code>--interop-target</code> to select exactly one target declared by the current package instead:</p>
-<div class="language-sh highlight"><pre><span></span><code><span class="nv">INCAN_C_ABI_CLANG</span><span class="o">=</span>/path/to/aarch64-linux-android34-clang<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>incan<span class="w"> </span>check<span class="w"> </span>--interop-target<span class="w"> </span>aarch64-linux-android<span class="w"> </span>.
+<p>Link it from a binding by the Loaf's name:</p>
+<div class="language-incan highlight"><pre><span></span><code><span class="n">binding</span> <span class="nc">Shim</span><span class="p">:</span>
+    <span class="n">header</span> <span class="o">=</span> <span class="s2">&quot;include/shim.h&quot;</span>
+    <span class="n">link</span> <span class="o">=</span> <span class="n">c</span><span class="o">.</span><span class="n">loaf_library</span><span class="p">(</span><span class="s2">&quot;my_project&quot;</span><span class="p">)</span>
+
+    <span class="n">symbol</span> <span class="n">scale</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">c</span><span class="o">.</span><span class="kt">i32</span><span class="p">:</span>
+        <span class="n">native</span> <span class="o">=</span> <span class="s2">&quot;shim_scale&quot;</span>
 </code></pre></div>
-<p>The selected target's <code>definitions</code> are passed to both the signature/layout probe and the enum-value probe. The command rejects a target that is not declared by the package. It also keeps the boundary narrow: this checks the source-owned C ABI against that target profile, but it does not cross-compile generated Rust, link declared artifacts, build shims, stage a mobile package, or attest that a compatible <code>toolchain</code> or <code>sdk</code> requirement matches an installed binary. <code>INCAN_C_ABI_CLANG</code> provisions the executable for this invocation; it does not replace the manifest as ABI or target authority.</p>
-<h2 id="inspect-a-locked-platform-handoff">Inspect a locked platform handoff<a class="headerlink" href="#inspect-a-locked-platform-handoff" title="Permanent link">&para;</a></h2>
-<p>After locking, inspect the same target requirements as a deterministic platform handoff:</p>
-<div class="language-sh highlight"><pre><span></span><code>incan<span class="w"> </span>inspect<span class="w"> </span>interop-plan<span class="w"> </span>--target<span class="w"> </span>aarch64-linux-android<span class="w"> </span>--format<span class="w"> </span>json
+<p>Build with the host compiler:</p>
+<div class="language-sh highlight"><pre><span></span><code><span class="nv">INCAN_C_COMPILER</span><span class="o">=</span>host<span class="w"> </span>incan<span class="w"> </span>run<span class="w"> </span>src/main.incn
 </code></pre></div>
-<p>The plan gives an Oven, Gradle, or Xcode adapter consistent target, artifact, shim, and placement facts without freezing either adapter's task protocol. It is not an Oven resolution receipt or a deployable application: it contains no local SDK path, selected compiler executable, generated artifact, signing identity, license admission, or credential.</p>
-<p>Use the explicit v0.5 baker after the package lock is current. First materialize the package's sealed base runtime Loafs; this writes the release receipt without selecting an interop execution receipt, so it is the required first half of an interop bake:</p>
-<div class="language-sh highlight"><pre><span></span><code>incan<span class="w"> </span>oven<span class="w"> </span>bake<span class="w"> </span>--project<span class="w"> </span>.
-</code></pre></div>
-<p>Then bake the checked package inputs against that release receipt:</p>
-<div class="language-sh highlight"><pre><span></span><code>incan<span class="w"> </span>oven<span class="w"> </span>interop<span class="w"> </span>bake<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--project<span class="w"> </span>.<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--target<span class="w"> </span>aarch64-linux-android<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--base-receipt<span class="w"> </span>.incan/oven/receipt.json<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--c-compiler<span class="w"> </span>/path/to/aarch64-linux-android-clang<span class="w"> </span><span class="se">\</span>
-<span class="w">  </span>--archiver<span class="w"> </span>/path/to/llvm-ar
-</code></pre></div>
-<p>The baker does not download artifacts, discover a system library, or define a Gradle/Xcode handover protocol. It verifies locked package-owned inputs, compiles C/C++ shims, seals static link archives, and retains bundled runtime files, declared artifact provenance, and explicit system capabilities in its selected receipt-bound plan. A subsequent <code>incan oven interop stage</code> creates only a fixed consumer layout; final application assembly, signing, provenance admission, and license policy remain outside this command boundary.</p>
-<h2 id="interpret-common-failures">Interpret common failures<a class="headerlink" href="#interpret-common-failures" title="Permanent link">&para;</a></h2>
-<table>
-<thead>
-<tr>
-<th>Failure</th>
-<th>What to check</th>
-</tr>
-</thead>
-<tbody>
-<tr>
-<td><code>@c.binding requires from std.interop import c</code></td>
-<td>Import <code>c</code> in the declaring module. An alias is allowed; a global activation is not.</td>
-</tr>
-<tr>
-<td>C symbol has an unsupported parameter or return type</td>
-<td>Use the current scalar, opaque-resource, or output forms. Do not weaken an unsupported pointer or view contract into an integer.</td>
-</tr>
-<tr>
-<td>Clang rejects the signature or layout</td>
-<td>Compare the header's exact spelling, calling shape, field order, and scalar category with the binding. Do not change the declaration to make generated Rust compile.</td>
-</tr>
-<tr>
-<td>Native enum carrier mismatch</td>
-<td>Keep one declared <code>c.*</code> carrier for all variants and verify what the header exposes after macro expansion.</td>
-</tr>
-<tr>
-<td><code>take()</code> is rejected</td>
-<td>For <code>Out</code>, guard the read with the binding outcome that names the initialized parameter. For <code>InOut</code>, ensure the selected outcome has not invalidated the slot.</td>
-</tr>
-<tr>
-<td>C resource was transferred or requires a mutable borrow</td>
-<td>Do not reuse a resource passed as <code>c.Owned[...]</code>; bind it as <code>mut</code> before a call declared <code>c.BorrowedMut[...]</code>.</td>
-</tr>
-<tr>
-<td><code>copy_utf8</code> is rejected</td>
-<td>Keep it inside the owning <code>unsafe:</code> region and write a named positive bound, for example <code>view.copy_utf8(max_bytes=4096)</code>.</td>
-</tr>
-<tr>
-<td>Missing system library at final link</td>
-<td><code>c.system_library("name")</code> records a logical system capability; this slice does not download, vendor, or lock a library for you.</td>
-</tr>
-</tbody>
-</table>
-<h2 id="review-the-checked-declaration">Review the checked declaration<a class="headerlink" href="#review-the-checked-declaration" title="Permanent link">&para;</a></h2>
-<p>Run <code>incan inspect bindings</code> after the declaration checks successfully to review the compiler-owned binding contract without reading generated Rust. The text report is suitable for a human review; <code>--format json</code> emits a schema-versioned projection for tools.</p>
-<p>The command inspects the selected source graph, so pass the same feature and SDK-profile options used by the build when declarations are conditional. Follow the <a href="../../../tooling/how-to/inspect_checked_c_bindings/">binding inspection how-to</a> for entrypoint selection, JSON use, and failure handling.</p>
-<h2 id="decide-whether-c-is-the-right-boundary">Decide whether C is the right boundary<a class="headerlink" href="#decide-whether-c-is-the-right-boundary" title="Permanent link">&para;</a></h2>
-<p>Choose this surface when the library's supported boundary is a compact C ABI and the part you need fits the verified scalar and opaque-resource subset. Prefer <a href="../rust_interop/">Rust interop</a> when a maintained Rust crate already offers the safe, resource, callback, or asynchronous API you need. A C ABI may still be the right eventual boundary for a library implemented in another language; the implementation language is not the deciding factor.</p>
-<p>If the header depends on callbacks, variadics, unions, bitfields, macros that cannot be represented as constants, or nontrivial lifetime rules, do not fake a scalar declaration. Write a C or C++ shim that exposes a compact C ABI over that part, declare its sources as a shim under <a href="../../../tooling/reference/project_configuration/#interopc"><code>[interop.c]</code></a> in <code>loaf.toml</code>, and bind the shim's functions instead.</p>
-<p>See <a href="../../explanation/checked_c_interop/">how checked C interop is structured</a> for the source-of-truth and toolchain boundary, the <a href="../../../tooling/reference/binding_inspection_schema/">binding inspection JSON schema</a> for tool integration, and the <a href="../../reference/stdlib/interop/"><code>std.interop</code> reference</a> for precise accepted syntax.</p>
+<p>The build compiles the C into <code>libshim.a</code> and links it; an unchanged library is reused. A path dependency that carries a <code>[c]</code> table is linked the same way, by its own Loaf name. <code>INCAN_C_COMPILER=host</code> is a local development override: the archive depends on the host compiler and is never published. No C toolchain release is installed with the Incan toolchain yet, so the override is currently the only way to compile a Clove.</p>
+<h2 id="diagnose-a-refusal">Diagnose a refusal<a class="headerlink" href="#diagnose-a-refusal" title="Permanent link">&para;</a></h2>
+<p>Compare the source's native symbol, scalar types, field order and resource contracts with the header. Keep errors explicit at the facade boundary. Missing native artifacts require a compatible installed closure; there is no automatic package or SDK discovery.</p>
 
 
 
@@ -10453,7 +10891,7 @@ interop/
       
         <script src="../../../shared/incapunk/incus-library/manifest.js?v=20260810-learning-refresh-1"></script>
       
-        <script src="../../../_snippets/javascripts/incan_docs_components.js?v=20260824-v06-roadmap-6"></script>
+        <script src="../../../_snippets/javascripts/incan_docs_components.js?v=20261113-1"></script>
       
         <script src="../../../_snippets/javascripts/incan_mermaid.js?v=20260824-v06-roadmap-9"></script>
       
@@ -10462,8 +10900,6 @@ interop/
         <script src="../../../_snippets/javascripts/tablesort.js"></script>
       
         <script src="../../../_snippets/javascripts/rfc_table_filter.js"></script>
-      
-        <script src="../../../_snippets/javascripts/incan_whats_new.js?v=20261014-1"></script>
       
     
   </body>
