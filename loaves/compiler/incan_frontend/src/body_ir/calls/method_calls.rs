@@ -171,7 +171,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         {
             return Some(lowered);
         }
-        if let Some(lowered) = self.lower_module_qualified_call(recv, name, type_args, args, span, scope, out) {
+        if let Some(lowered) = self.lower_module_qualified_call(recv, name, span, call, out) {
             return Some(lowered);
         }
         if let Some(value) = self.lower_type_member_metadata(recv, type_args, args, span, scope, out) {
@@ -566,8 +566,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         call: &CallLoweringSite<'_>,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
-        let (type_args, args, span, scope, hir_span_value) =
-            (call.type_args, call.args, call.span, call.scope, call.hir_span);
+        let (type_args, args, span, scope) = (call.type_args, call.args, call.span, call.scope);
         while let ast::Expr::Paren(inner) = &expression.node {
             expression = inner;
         }
@@ -575,7 +574,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         if matches!(self.resolve_ty(expression.span), IncanType::Never) {
             return self.lower_expr_to_operand(expression, scope, out);
         }
-        if let Some(value) = self.lower_held_call_with_never_argument(expression, call, out) {
+        if let Some(value) = self.lower_held_call_with_never_argument(call, out, |builder, out| {
+            builder.lower_unconsumed_call_operand(expression, scope, out);
+        }) {
             return value;
         }
         if type_args.is_empty() {
@@ -589,6 +590,22 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             }
         }
         let ty = self.resolve_ty(expression.span);
+        self.lower_materialized_callable_call(ty, expression.span, call, out, |builder, _, out| {
+            builder.lower_expr_to_operand(expression, scope, out)
+        })
+    }
+
+    /// Evaluate a function value once and invoke its materialized place with the checked argument slots.
+    pub(super) fn lower_materialized_callable_call(
+        &mut self,
+        ty: IncanType,
+        value_span: ast::Span,
+        call: &CallLoweringSite<'_>,
+        out: &mut Vec<bir::Statement>,
+        evaluate: impl FnOnce(&mut Self, &IncanType, &mut Vec<bir::Statement>) -> bir::Operand,
+    ) -> bir::Operand {
+        let (type_args, args, span, scope, hir_span_value) =
+            (call.type_args, call.args, call.span, call.scope, call.hir_span);
         let IncanType::Function { params, .. } = &ty else {
             return self.unsupported_operand(
                 "callable expression without a checked function signature".to_string(),
@@ -623,8 +640,8 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         };
 
         // ---- Context: freeze the callable before evaluating its arguments ----
-        let callable = self.lower_expr_to_operand(expression, scope, out);
-        let callable = self.push_assign_temp(bir::Rvalue::Use(callable), ty, scope, hir_span(expression.span), out);
+        let callable = evaluate(self, &ty, out);
+        let callable = self.push_assign_temp(bir::Rvalue::Use(callable), ty, scope, hir_span(value_span), out);
         let bir::Operand::Place(operand) = callable else {
             return self.unsupported_operand(
                 "callable expression without a retained value".to_string(),
