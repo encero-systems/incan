@@ -1,0 +1,44 @@
+"""Stage source projection records into one body publication, readable by the receipts it prepares."""
+
+from pub::incan_platform.store import Transaction, stage_put
+from pub::internal_models.records import encode_record_key
+from compiler_prepared_records import PreparedBodyRecordSource
+from compiler_source_projection import SourceProjection, SourceProjectionRecord
+from compiler_projection_cache import (
+    cached_editable_dependency_header_record,
+    cached_editable_dependency_signature_record,
+    cached_editable_dependency_span_record,
+)
+
+
+pub def stage_source_record(
+    mut prepared: Transaction,
+    mut source: PreparedBodyRecordSource,
+    record: SourceProjectionRecord,
+) -> Result[None, str]:
+    """Stage one source projection record and make the same bytes readable by prepared receipts."""
+    key = encode_record_key(record.key)?
+    value = record.encoded()?
+    stage_put(prepared, key, value)
+    source.add(key, value)
+    return Ok(None)
+
+
+pub def stage_editable_dependency(
+    mut prepared: Transaction,
+    mut source: PreparedBodyRecordSource,
+    projections: Borrowed[Dict[str, SourceProjection]],
+    package: str,
+    module: str,
+    name: str,
+    identity: str,
+) -> Result[None, str]:
+    """
+    Stage one editable-package declaration's signature, its span, as bodies name it by its span, and the header of the
+    module that declares it.
+    """
+    signature = cached_editable_dependency_signature_record(projections, package, module, name, identity)?
+    stage_source_record(prepared, source, signature)?
+    span = cached_editable_dependency_span_record(projections, package, module, name, identity)?
+    stage_source_record(prepared, source, span)?
+    return stage_source_record(prepared, source, cached_editable_dependency_header_record(projections, package, module))

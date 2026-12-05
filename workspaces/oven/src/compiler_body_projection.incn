@@ -5,7 +5,7 @@ from std.fs import Path
 from std.environ import get_or
 from compiler_executable_metadata import predecessor_owner_metadata, selected_owner_metadata_reader, typed_owner_metadata
 from pub::incan_platform.store import Snapshot, get
-from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyValue
+from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyFallback, CompiledBodyValue
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
 from compiler_body_keys import body_key, project_declaration_slot
 from compiler_body_values import SelectedBodyRecord
@@ -21,6 +21,7 @@ from compiler_source_projection import (
     signature_record,
 )
 from compiler_projection_cache import (
+    cached_editable_dependency_header_record,
     cached_editable_dependency_signature_record,
     cached_editable_dependency_span_record,
     cached_project_signature_record,
@@ -201,30 +202,17 @@ def dependency_owner_record(
     return Err(f"compiled body output dependency module is absent: {package}:{module}")
 
 
-pub def dependency_read_key(
+pub def dependency_read_keys(
     projections: Borrowed[Dict[str, SourceProjection]],
     unit: UnitDescription,
     origin: str,
     dependency: CompiledBodyDependencyRead,
     editable_packages: list[str],
-) -> Result[Option[RecordKey], str]:
-    """Select the producer declaration for a project read or the existing editable-package source witness."""
+) -> Result[list[RecordKey], str]:
+    """Select the producer declaration for a project read, or what an editable package's declaration offers."""
     match dependency.package:
-        Some(package) =>
-            if package in editable_packages:
-                return Ok(
-                    Some(
-                        cached_editable_dependency_signature_record(
-                            projections,
-                            package,
-                            dependency.module,
-                            dependency.name,
-                            dependency.identity,
-                        )?.key,
-                    ),
-                )
-            return Ok(None)
-        None => return Ok(Some(project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)))
+        Some(_) => return dependency_interface_keys(projections, dependency, editable_packages)
+        None => return Ok([project_declaration_slot(origin, dependency.module, dependency.name, dependency.identity)])
 
 
 pub def dependency_span_key(
@@ -254,10 +242,38 @@ pub def dependency_span_key(
         None => return Ok(None)
 
 
+pub def dependency_interface_keys(
+    projections: Borrowed[Dict[str, SourceProjection]],
+    dependency: CompiledBodyDependencyRead,
+    editable_packages: list[str],
+) -> Result[list[RecordKey], str]:
+    """
+    What an editable dependency's declaration offers the body that reads it: its signature, and the header of the
+    module that declares it, which binds the names that signature uses. A change to that declaration, or to what its
+    module imports, rechecks the body; a change to another declaration of the Loaf does not. Two trees whose
+    dependencies offer a body different declarations under one name differ here, so the body is checked in each.
+    """
+    match dependency.package:
+        Some(package) =>
+            if package in editable_packages:
+                signature = cached_editable_dependency_signature_record(
+                    projections,
+                    package,
+                    dependency.module,
+                    dependency.name,
+                    dependency.identity,
+                )?
+                header = cached_editable_dependency_header_record(projections, package, dependency.module)
+                return Ok([signature.key, header.key])
+            return Ok([])
+        None => return Ok([])
+
+
 pub model NamespaceDependencyReads:
     """
-    The dependency spans and provider shapes read by each namespace's checked owners, and the prior span bytes
-    needed by retained owners. Provider shapes already belong to this request's selected inputs.
+    The dependency spans, interfaces and provider shapes read by each namespace's checked owners, and the prior span,
+    signature and header bytes needed by retained owners. Provider shapes already belong to this request's selected
+    inputs.
     """
 
     pub modules: Dict[str, list[RecordKey]] = {}
@@ -267,6 +283,7 @@ pub model NamespaceDependencyReads:
 pub def namespace_dependency_reads(
     projections: Borrowed[Dict[str, SourceProjection]],
     values: list[CompiledBodyValue],
+    fallbacks: list[CompiledBodyFallback],
     retained: list[SelectedBodyRecord],
     restored_owners: Borrowed[set[str]],
     selected: Option[Snapshot],
@@ -280,18 +297,26 @@ pub def namespace_dependency_reads(
     """
     Gather the imports a namespace's Body IR uses. A rechecked module can include restored owners: their selected
     Local receipts still supply shape reads. A refused candidate leaves only the reads its fresh sidecar confirms.
-    Preserve the existing positioned-span projection for the selected bodies.
+    Preserve the existing positioned-span projection for the selected bodies. A fallback owner's body is held by its
+    namespace alone, so the namespace reads what that body names as it reads what a checked owner's body names.
     """
     mut modules: Dict[str, list[RecordKey]] = {}
     mut prior_values: Dict[str, bytes] = {}
     if len(editable_packages) == 0 and len(provider_shapes.values) == 0 and len(provider_shapes.uncaptured) == 0:
         return Ok(NamespaceDependencyReads())
+    mut named: list[tuple[str, list[CompiledBodyDependencyRead]]] = []
     for value in values:
-        for dependency in value.dependency_reads:
+        named.append((value.module, value.dependency_reads))
+    for fallback in fallbacks:
+        named.append((fallback.module, fallback.dependency_reads))
+    for module, reads in named:
+        for dependency in reads:
             if let Some(key) = dependency_span_key(projections, dependency, editable_packages)?:
-                add_namespace_read(modules, value.module, key)
+                add_namespace_read(modules, module, key)
+            for key in dependency_interface_keys(projections, dependency, editable_packages)?:
+                add_namespace_read(modules, module, key)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
-                add_namespace_read(modules, value.module, key)
+                add_namespace_read(modules, module, key)
     if let Some(prior) = selected:
         reader = selected_owner_metadata_reader(typed and len(retained) > 0)?
         for record in retained:
@@ -310,11 +335,11 @@ pub def namespace_dependency_reads(
             for witness in local.as_ref().witnesses:
                 if let ReadWitness.Found(found, _) = witness:
                     key = found.request.key
-                    if key.family == "owner-span":
+                    if key.family == "owner-span" or (key.origin != origin and key.family in interface_families()):
                         slot = encode_record_key(key)?
                         match store_result(get(prior, slot))?:
                             Some(stored) => prior_values[slot] = stored
-                            None => return Err("a retained owner's dependency span is absent")
+                            None => return Err(f"a retained owner's dependency {key.family} is absent")
                         add_namespace_read(modules, module, key)
                     elif key.family == SourceFamily.ProviderCallShape.value() and record.identity in restored_owners:
                         slot = encode_record_key(key)?
@@ -322,6 +347,11 @@ pub def namespace_dependency_reads(
                             return Err("a retained owner's provider shape is outside the selected request: " + slot)
                         add_namespace_read(modules, module, key)
     return Ok(NamespaceDependencyReads(modules=modules, retained=prior_values))
+
+
+def interface_families() -> list[str]:
+    """The families of a dependency declaration's interface a retained owner's Local receipt read."""
+    return [SourceFamily.DeclarationSignature.value(), SourceFamily.Header.value()]
 
 
 def add_namespace_read(mut modules: Dict[str, list[RecordKey]], module: str, key: RecordKey) -> None:

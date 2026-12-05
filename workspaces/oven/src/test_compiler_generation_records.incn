@@ -4,21 +4,26 @@ compiler generation, so after a toolchain update over the same Bakery the first 
 the next one reuses what the new compiler wrote.
 """
 
-from pub::incan_platform.store import begin
+from pub::incan_platform.store import begin, commit
 from pub::incan_platform.store import snapshot as store_snapshot
 from pub::incan_platform.store.memory import root as memory_root
-from pub::internal_models import CompiledBodyOutputs, CompiledBodyValue, encode_compiled_body_rows
+from pub::internal_models import (
+    CompiledBodyDependencyRead,
+    CompiledBodyOutputs,
+    CompiledBodyValue,
+    encode_compiled_body_rows,
+)
 from pub::internal_models.checker_records import CHECKER_PROFILE, CheckedFamily
 from std.fs import Path
 from checker_record_fixtures import empty_checker_record
-from compiler_body_publication import prepare_captured_source_inputs, publish_compiled_bodies
+from compiler_body_publication import prepare_captured_source_inputs, prepare_compiled_bodies, publish_compiled_bodies
 from compiler_body_values import body_owners_reading
 from compiler_source_projection import compiler_generation_record
 from engine_capture import CapturedInput, InputRole
 from observation import file_digest, file_metadata
 from publication import publish_binary
 from scratch import scratch_directory
-from unit import UnitDescription
+from unit import UnitDescription, UnitLoaf
 from pub::incan_platform.error_text import io_result, store_result
 
 
@@ -80,6 +85,67 @@ pub def test_a_checked_record_is_withdrawn_once_under_another_compiler() -> Resu
     assert generation in edited.keys, "a changed Rust generation reported no checking input change"
     assert body_owners_reading(published.snapshot, edited.keys, CHECKER_PROFILE)? == [identity]
     return Ok(None)
+
+
+pub def test_dependency_interfaces_change_with_a_signature_and_not_with_a_body() -> Result[None, str]:
+    """
+    A checked body's receipt reads what the dependency declarations it names offer it: their signatures and the headers
+    of the modules that declare them. A changed signature of the declaration it names withdraws it; an edit inside the
+    declaration's function body, which no checked reader sees, does not.
+    """
+    scratch = scratch_directory()?
+    root = scratch.path()
+    source = root.joinpath("project").joinpath("src").joinpath("main.incn")
+    library = root.joinpath("provider").joinpath("src").joinpath("lib.incn")
+    for path in [source, library]:
+        io_result(path.parent().mkdir(true, true))?
+    edit(source, "from pub::provider import value\n\ndef main() -> int:\n    return value()\n")?
+    edit(library, "pub def value() -> int:\n    return 1\n")?
+    unit = UnitDescription(
+        source=source.0, project_root=root.joinpath("project").0, source_root=source.parent().0, package="app",
+        version="0.1.0", profile="debug", declared_features=[], active_features=[], rust_crates=[],
+        loaves=[UnitLoaf(key="provider", name="provider", dir=root.joinpath("provider").0, standard=false,
+            source_root=Some(library.parent().0))],
+        contract_models=[], c_headers=[],
+    )
+    empty = store_result(store_snapshot(memory_root()))?
+    first = prepare_captured_source_inputs(empty, begin(empty), unit, captured(source)? + captured(library)?)?
+    output = scratch.path().joinpath("compiled-body-output")
+    write_output(output, CompiledBodyOutputs(namespaces=[], values=[main_value()?], fallbacks=[]))?
+    staged = prepare_compiled_bodies(first.transaction, unit, output)?
+    assert staged.bodies == 1, "the checked owner was not published against what its dependency offers"
+    selected = store_result(commit(staged.transaction))?
+    reader = ["app|module:main|main|function|module|0|() -> int"]
+    edit(library, "pub def value() -> int:\n    return 2\n")?
+    body = prepare_captured_source_inputs(selected, begin(selected), unit, captured(source)? + captured(library)?)?
+    withdrawn = body_owners_reading(selected, body.keys, CHECKER_PROFILE)?
+    assert withdrawn == [], f"a dependency's body edit withdrew {withdrawn}"
+    edit(library, "pub def value(step: int = 0) -> int:\n    return 1\n")?
+    signature = prepare_captured_source_inputs(selected, begin(selected), unit, captured(source)? + captured(library)?)?
+    readers = body_owners_reading(selected, signature.keys, CHECKER_PROFILE)?
+    assert readers == reader, f"a dependency's changed signature withdrew {readers}"
+    return Ok(None)
+
+
+def main_value() -> Result[CompiledBodyValue, str]:
+    """The checked records of `main` in `src/main.incn`, which names the provider's `value`."""
+    identity = "app|module:main|main|function|module|0|() -> int"
+    read = CompiledBodyDependencyRead(
+        package=Some("provider"), module="lib", name="value",
+        identity="provider|module:lib|value|function|module|0|() -> int", reference_subject="expr:main#40..47",
+    )
+    return Ok(CompiledBodyValue(
+        module="src/main.incn", name="main", identity=identity,
+        declaration=empty_checker_record(identity, CheckedFamily.Declaration)?,
+        local=empty_checker_record(identity, CheckedFamily.Local)?,
+        final=empty_checker_record(identity, CheckedFamily.Final)?,
+        body_ir=b"owner-frame", dependency_reads=[read],
+    ))
+
+
+def edit(path: Path, text: str) -> Result[None, str]:
+    """Write a source file's whole text."""
+    return io_result(path.write_text(text, "utf-8", "strict", None))
 
 
 def captured(path: Path) -> Result[list[CapturedInput], str]:

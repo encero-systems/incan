@@ -2,7 +2,7 @@
 
 from std.fs import Path
 from rust::std::mem import take
-from pub::internal_models import CompiledBodyOutputs
+from pub::internal_models import CompiledBodyDependencyRead, CompiledBodyOutputs
 from compiler_source_projection import (
     SourceProjection,
     SourceProjectionRecord,
@@ -26,13 +26,17 @@ pub def projection_cache(
         modules.add(namespace.module)
         for dependency in namespace.dependencies:
             modules.add(dependency)
+    # A fallback owner's reads are its namespace's, so they are projected beside a checked owner's.
+    mut reads: list[CompiledBodyDependencyRead] = []
     for value in outputs.values:
         modules.add(value.module)
-        for dependency in value.dependency_reads:
-            if dependency.package is None:
-                modules.add(project_dependency_module(unit, dependency.module)?)
+        reads.extend(value.dependency_reads)
     for fallback in outputs.fallbacks:
         modules.add(fallback.module)
+        reads.extend(fallback.dependency_reads)
+    for dependency in reads:
+        if dependency.package is None:
+            modules.add(project_dependency_module(unit, dependency.module)?)
 
     for module in modules:
         if module in projections:
@@ -42,15 +46,14 @@ pub def projection_cache(
     mut roots: Dict[str, str] = {}
     for dependency in dependency_source_roots(unit):
         roots[dependency[0]] = dependency[1]
-    for value in outputs.values:
-        for dependency in value.dependency_reads:
-            match dependency.package:
-                Some(package) =>
-                    if package in roots:
-                        key = editable_dependency_projection_key(package, dependency.module)
-                        if key not in projections:
-                            projections[key] = editable_dependency_projection(roots[package], package, dependency.module)?
-                None => pass
+    for dependency in reads:
+        match dependency.package:
+            Some(package) =>
+                if package in roots:
+                    key = editable_dependency_projection_key(package, dependency.module)
+                    if key not in projections:
+                        projections[key] = editable_dependency_projection(roots[package], package, dependency.module)?
+            None => pass
     return Ok(take(projections))
 
 
@@ -82,6 +85,19 @@ pub def cached_editable_dependency_span_record(
     key = editable_dependency_projection_key(package, module)
     owner = compiled_owner_source(projections[key], module, name, identity)?
     return Ok(projections[key].spans[owner.key.facet])
+
+
+pub def cached_editable_dependency_header_record(
+    projections: Borrowed[Dict[str, SourceProjection]],
+    package: str,
+    module: str,
+) -> SourceProjectionRecord:
+    """
+    Select the header of the editable dependency module that declares a read declaration: what its imports bind. A
+    declaration's signature names other declarations by the names its module binds, so the signature alone does not
+    say what it offers: `-> Label` is another type when the module imports `Label` instead of declaring it.
+    """
+    return projections[editable_dependency_projection_key(package, module)].header
 
 
 def editable_dependency_projection(root: str, package: str, module: str) -> Result[SourceProjection, str]:

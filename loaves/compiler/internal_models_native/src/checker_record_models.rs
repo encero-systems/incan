@@ -184,12 +184,15 @@ pub struct CompiledBodyFallback {
     pub name: String,
     pub identity: Option<String>,
     pub reason: String,
+    /// The declarations the owner's body names, resolved before it fell back; its namespace record reads them.
+    pub dependency_reads: Vec<CompiledBodyDependencyRead>,
 }
 crate::incan_debug::incan_debug!(CompiledBodyFallback {
     module,
     name,
     identity,
-    reason
+    reason,
+    dependency_reads
 });
 
 /// The executable declaration that supplies one positional access contract.

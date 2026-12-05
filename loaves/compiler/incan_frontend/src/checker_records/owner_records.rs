@@ -138,7 +138,8 @@ impl OwnerRecordContext<'_> {
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
-            return Ok(self.fallback_with_refusals(name, span, Some(identity), reason, refusals));
+            let refused = (reason, refusals);
+            return Ok(self.fallback_with_refusals(name, span, Some(identity), refused, dependency_reads));
         }
         let Some(declaration_record) = checker.available_declaration_record(span).cloned() else {
             return Err(CheckedRecordError::DeclarationDisappeared);
@@ -226,17 +227,18 @@ impl OwnerRecordContext<'_> {
         identity: Option<String>,
         reason: String,
     ) -> CheckedOwnerRecordOutput {
-        self.fallback_with_refusals(name, span, identity, reason, Vec::new())
+        self.fallback_with_refusals(name, span, identity, (reason, Vec::new()), Vec::new())
     }
 
-    /// A fallback that also names the body artifacts the checker refused.
+    /// A fallback that also names the body artifacts the checker refused, and the declarations its body names when
+    /// they were resolved before the owner fell back.
     fn fallback_with_refusals(
         &self,
         name: &str,
         span: crate::ast::Span,
         identity: Option<String>,
-        reason: String,
-        artifact_refusals: Vec<String>,
+        (reason, artifact_refusals): (String, Vec<String>),
+        dependency_reads: Vec<CheckedOwnerDependencyRead>,
     ) -> CheckedOwnerRecordOutput {
         self.checker.record_body_check_outcome(span, "fallback");
         CheckedOwnerRecordOutput::Fallback(CheckedOwnerRecordFallback {
@@ -244,6 +246,7 @@ impl OwnerRecordContext<'_> {
             identity,
             reason,
             artifact_refusals,
+            dependency_reads,
         })
     }
 }

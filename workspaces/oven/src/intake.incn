@@ -266,12 +266,18 @@ model ManifestStore:
         reading on, reads the one copy and the graph holds it once. The preparation's root is read in place, and a
         directory without a manifest is left to the graph's refusal of the edge, which names why. A Loaf the lock pins
         and whose copy the store holds is not read again.
+
+        The copy's own manifest is read at once, which admits the local Loaves its path edges reach in turn: whoever
+        first meets a Loaf admits its whole local closure, so a capture never reads one of them in place and then, after
+        an admission in between, from its copy.
         """
         if not awaiting or directory.0 == self.root or not directory.joinpath("loaf.toml").is_file():
             return Ok(None)
         snapshot = self.snapshot(directory)?
         pin = admit_local(self.git, directory, snapshot).map_err((reason) => edge_refusal(evidence, field, reason))?
-        return Ok(Some(self.git.admitted_source_of(pin).map_err((reason) => edge_refusal(evidence, field, reason))?))
+        copy = self.git.admitted_source_of(pin).map_err((reason) => edge_refusal(evidence, field, reason))?
+        _ = self.project(copy, self.snapshot(copy)?)?
+        return Ok(Some(copy))
 
     def contained(self, root: Path, intent: ProjectIntent, evidence: ManifestEvidence) -> Result[None, IntakeError]:
         """A path dependency of a Loaf read from a Git tree stays inside that tree (RFC 117)."""

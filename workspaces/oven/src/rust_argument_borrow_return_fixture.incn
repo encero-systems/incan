@@ -678,6 +678,21 @@ pub def require_retained_dependency_reader(
     return Err("dependency edit did not issue its application unit")
 
 
+pub def rechecked_application_owners(
+    trace: Path, pid: int, command: str, app: Path, allowed: Dict[str, str],
+) -> Result[list[str], str]:
+    """The program owners one request checked again in its issued program compile, or none when it issued none."""
+    request = client_request(trace, pid, app, command)?
+    window = settlement_window(trace, request)?
+    workers = compiler_activations(trace, request)?
+    source = app.joinpath("src/main.incn")
+    match dependency_compile(window, workers, app, source, "program")?:
+        Some(selected) =>
+            owners = app_statement_owners(selected.activation.invocations, source, allowed)?
+            return Ok(sorted(owners.keys()))
+        None => return Ok([])
+
+
 model DependencyCompile:
     """One completed worker activation and its descriptor's package identity."""
 

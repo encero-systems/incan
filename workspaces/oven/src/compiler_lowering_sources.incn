@@ -14,7 +14,7 @@ from compiler_body_fallbacks import (
 from compiler_body_keys import body_key
 from compiler_executable_metadata import predecessor_owner_metadata
 from compiler_executable_scopes import ExecutableScopeInputs
-from compiler_body_projection import dependency_read_key, dependency_signature_key, dependency_span_key, root
+from compiler_body_projection import dependency_read_keys, dependency_signature_key, dependency_span_key, root
 from compiler_graph_records import EditCutoff
 from compiler_lowering_order import LoweringOrder, LoweringOrders
 from compiler_prepared_records import PreparedBodyRecordSource, member_plan_inputs, prepared_product_request
@@ -69,9 +69,7 @@ pub def add_fresh_lowering_witnesses(
         for feature in projections[value.module].feature_inputs:
             signatures.append(feature.key)
         for dependency in value.dependency_reads:
-            match dependency_read_key(projections, unit, origin, dependency, editable_packages)?:
-                Some(key) => signatures.append(key)
-                None => pass
+            signatures.extend(dependency_read_keys(projections, unit, origin, dependency, editable_packages)?)
             if let Some(key) = dependency_call_shape_key(provider_shapes, origin, dependency)?:
                 signatures.append(key)
             match dependency_span_key(projections, dependency, editable_packages)?:
