@@ -2,12 +2,13 @@
 
 from rust::std::time import Instant
 from std.fs import Path
+from pub::incan_platform.toolchain_location import GENERATION_PREFIX, OVEN_MEMBER, TOOLCHAINS, selector_target
 from check_support import git, io_result, make_directory
 from reference_cache import CensusInputs
 from release import PreparedInstallation, installed_verification
 from release_helpers import manifest_string
 from release_run import ReleaseRun, release_paths
-from release_support import TOOLCHAIN_DIRECTORY, ReleaseTrace, digest, parse_release_options
+from release_support import ReleaseTrace, digest, parse_release_options
 from release_verification import verified_installation
 
 
@@ -75,12 +76,17 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     ])?
     sha = git(source, ["rev-parse", "HEAD"])?.strip()
     tree = git(source, ["rev-parse", "HEAD^{tree}"])?.strip()
-    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    generation = f"{TOOLCHAINS}/{GENERATION_PREFIX}fixture"
+    toolchain = home.joinpath(generation)
     manifest = toolchain.joinpath("toolchain.json")
     sysroot = home.parent().joinpath("relocated-rust")
     lsp = home.joinpath("bin/incan-lsp")
     make_directory(sysroot)?
-    make_directory(toolchain)?
+    member = toolchain.joinpath(OVEN_MEMBER)
+    make_directory(member.parent())?
+    entry = home.joinpath(OVEN_MEMBER)
+    _ = io_result(entry.move(member))?
+    io_result(entry.symlink_to(Path(selector_target(generation))))?
     io_result(toolchain.joinpath("sysroot").symlink_to(sysroot))?
     write(manifest, "{\"sysroot\":\"sysroot\"}\n")?
     write(lsp, "language server fixture\n")?
@@ -92,7 +98,7 @@ def assert_verified_installation_receipt(home: Path, source: Path, log: Path, wr
     assert manifest_string(receipt, "schema")? == "incan.verified-installation/1"
     assert manifest_string(receipt, "source_sha")? == sha and manifest_string(receipt, "source_tree")? == tree
     assert manifest_string(receipt, "home")? == "verification-home"
-    assert manifest_string(receipt, "manifest")? == f"verification-home/{TOOLCHAIN_DIRECTORY}/toolchain.json"
+    assert manifest_string(receipt, "manifest")? == f"verification-home/{generation}/toolchain.json"
     assert manifest_string(receipt, "manifest_sha256")? == inputs.manifest
     assert manifest_string(receipt, "launcher_sha256")? == inputs.oven and manifest_string(receipt, "lsp_sha256")? == inputs.lsp
     assert manifest_string(receipt, "contracts_log")? == "ci/run.fixture/contracts.log"

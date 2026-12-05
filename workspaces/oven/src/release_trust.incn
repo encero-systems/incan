@@ -136,6 +136,14 @@ pub def record(verified: Option[Verified], stage: Path, home: Path) -> Result[bo
     return copied(stage.joinpath(CARRIED_TRUST), home.joinpath(CARRIED_TRUST))
 
 
+pub def prepare_record(verified: Option[Verified], stage: Path, previous: Path, destination: Path) -> Result[None, str]:
+    """Prepare the new generation's trust record, keeping the previous verified signer if no new one was admitted."""
+    destination.mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+    if not record(verified, stage, destination)?:
+        _ = copied(previous.joinpath(CARRIED_TRUST), destination.joinpath(CARRIED_TRUST))?
+    return Ok(None)
+
+
 def copied(source: Path, target: Path) -> Result[bool, str]:
     """Replace `target` with a signer file that reads as one; report false, and change nothing, when there is none."""
     if not source.is_file():

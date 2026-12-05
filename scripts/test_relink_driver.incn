@@ -155,6 +155,29 @@ def test_standard_provider_refresh_rebinds_and_readmits_the_compiler_home() -> R
     assert root.joinpath("final").0 in compiler_text, compiler_text
     assert root.joinpath("seed").0 not in compiler_text, compiler_text
     require_moved_compiler_runtime(io_result(temporary.path().resolve())?, builder, requests)?
+    require_switched_compiler_trees(installed, compiler, builder)?
+    return Ok(None)
+
+
+def require_switched_compiler_trees(installed: Path, compiler: Path, builder: Path) -> Result[None, str]:
+    """Refresh the compiler home's own derived links after selection retires their targets."""
+    legacy = installed.joinpath(TOOLCHAIN_DIRECTORY)
+    next = installed.joinpath("toolchains/.generation-proof")
+    for member in ["loaves", "native", "registry"]:
+        make_directory(legacy.joinpath(member))?
+        make_directory(next.joinpath(member))?
+    refresh_compiler_home(builder.0, installed, compiler, [], true)?
+    make_directory(installed.joinpath("bin"))?
+    write_manifest(next, "{\"driver\":\"bin/incan-rustc-driver-b\",\"sysroot\":\"sysroot\",\"externs\":[]}")?
+    io_result(installed.joinpath("bin/incan").symlink_to(Path("../toolchains/.generation-proof/bin/incan")))?
+    io_result(legacy.remove_tree())?
+
+    assert prepare_compiler_home(installed, compiler, true)?
+    for member in ["loaves", "native", "registry"]:
+        alias = compiler.joinpath(TOOLCHAIN_DIRECTORY).joinpath(member)
+        assert io_result(alias.resolve())?.0 == io_result(next.joinpath(member).resolve())?.0
+    refresh_compiler_home(builder.0, installed, compiler, [], true)?
+    assert not prepare_compiler_home(installed, compiler, true)?
     return Ok(None)
 
 

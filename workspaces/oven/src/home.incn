@@ -4,7 +4,7 @@ standard packages come from.
 
 - The home is `INCAN_HOME`, else `.incan` under `HOME` (`USERPROFILE` on Windows).
 - A standard package's artifacts live in the home, under the toolchain that built them:
-  `<home>/toolchains/<toolchain>/loaves/<package>/<profile>`.
+  `loaves/<package>/<profile>` within the generation the home's `bin/incan` selects.
 - A path dependency's artifacts live in the target directory of the root project that reaches it, so one graph's
   unified features build it once: `<root>/target/incan/loaves/<package>/<profile>`.
 - The standard packages are the packages of the toolchain's standard-library directory, `INCAN_STDLIB` when set,
@@ -16,7 +16,7 @@ from std.fs import Path
 from intake import load_project, ManifestReader
 from manifest_intent import ProjectIntent
 from toolchain import installation
-# The toolchain this Oven belongs to; it names the home's toolchain directory.
+# The version this Oven belongs to, which also names the directory in an earlier home.
 pub from home_paths import TOOLCHAIN, home
 from error_text import intake_result
 from home_paths import toolchain_directory

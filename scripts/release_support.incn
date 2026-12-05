@@ -19,6 +19,7 @@ from std.json import JsonValue
 from std.regex import Regex
 from pub::incan_platform.probes import ProcessResource, process_table
 from pub::incan_platform.directory_retention import portable_tree_digest
+from pub::incan_platform.toolchain_location import selected_generation
 from check_support import compile_pattern, io_result, json_result, make_directory, read, write
 from proc_identities import linux_identity_rows
 
@@ -550,14 +551,12 @@ pub def seed_toolchain_directory(seed_home: Path) -> Result[str, str]:
 
     A seed of the previous dev line builds the next one, so the two names differ exactly when the line's version moved.
     """
-    toolchains = seed_home.joinpath("toolchains")
-    entries = io_result(toolchains.iterdir())?
-    versions = sorted([entry.name() for entry in entries if entry.joinpath("toolchain.json").is_file()])
-    if len(versions) == 0:
-        return Err(f"no installed toolchain in the seed home {seed_home.0}")
-    if len(versions) > 1:
-        return Err(f"the seed home {seed_home.0} installs more than one toolchain: {", ".join(versions)}")
-    return Ok(f"toolchains/{versions[0]}")
+    return selected_generation(seed_home.0, "")
+
+
+pub def installed_toolchain(home: Path) -> Result[Path, str]:
+    """Locate what this line's installed or candidate home selects, including seed-written homes."""
+    return Ok(home.joinpath(selected_generation(home.0, TOOLCHAIN_VERSION)?))
 
 
 pub def builder_bakery(configured: str, builder_home: Path) -> str:
@@ -576,7 +575,7 @@ pub def installed_builder_bakery(configured: str, builder_home: Path, installed_
     installation's own bakery otherwise.
     """
     built = native_generations(builder_home.joinpath(TOOLCHAIN_DIRECTORY))?
-    carried = native_generations(installed_home.joinpath(TOOLCHAIN_DIRECTORY))?
+    carried = native_generations(installed_toolchain(installed_home)?)?
     for generation in built:
         if generation not in carried:
             return Ok(installed_home.joinpath("bakery").0)
