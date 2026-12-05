@@ -90,13 +90,16 @@ fn append_specialized_bodies(
             result.push(body.clone());
             continue;
         }
-        // One default can fill several slots of one adopter; the adopter still receives a single instantiation.
+        // One default can fill several slots of one adoption; each adoption of an adopter receives one instantiation.
         let mut instantiated: Vec<&TraitImplementation> = Vec::new();
         for implementation in implementations {
             if body.canonical.as_ref() != Some(&implementation.implementation) {
                 continue;
             }
-            if !first_instantiation(&instantiated, implementation)? {
+            if instantiated
+                .iter()
+                .any(|retained| same_adoption(retained, implementation))
+            {
                 continue;
             }
             instantiated.push(implementation);
@@ -134,18 +137,19 @@ fn deferred_shadowed_default(body: &Body, concrete: &IncanType, arguments: &[Tra
     false
 }
 
-/// Whether this adopter has no instantiation of the default yet; a conflicting second one refuses.
-fn first_instantiation(retained: &[&TraitImplementation], candidate: &TraitImplementation) -> Result<bool, String> {
-    for implementation in retained {
-        if implementation.owner != candidate.owner {
-            continue;
-        }
-        if implementation.type_arguments != candidate.type_arguments {
-            return Err("unsupported Body IR trait default at several instantiations for one adopter".into());
-        }
-        return Ok(false);
+/// Whether two records of one default are one adoption: the same adopter at the same checked trait arguments.
+/// `Tag[int]` and `Tag[str]` on one adopter are two adoptions, and each receives its own instance of the default.
+fn same_adoption(retained: &TraitImplementation, candidate: &TraitImplementation) -> bool {
+    retained.owner == candidate.owner && retained.type_arguments == candidate.type_arguments
+}
+
+/// Whether a body is the instance of the checked adoption a call selected. A specialized default carries the trait
+/// arguments it was instantiated at; any other body, or a call no adoption record selected, carries none to compare.
+pub fn instantiated_for_adoption(body: &Body, adoption: Option<&[TraitTypeArgument]>) -> bool {
+    match (adoption, &body.trait_default_instantiation) {
+        (Some(arguments), Some(instantiation)) => instantiation.arguments == arguments,
+        _ => true,
     }
-    Ok(true)
 }
 
 /// Instantiate a trait default for one adopter: same statements and identities, Self and type parameters closed.
@@ -285,6 +289,9 @@ pub fn append_default_type_bindings(
         {
             continue;
         }
+        if !carries_adoption(body, implementation, names, arguments)? {
+            continue;
+        }
         match selected {
             Some(previous) => {
                 if previous.type_arguments != implementation.type_arguments {
@@ -299,6 +306,34 @@ pub fn append_default_type_bindings(
         Some(implementation) => merge_default_type_bindings(body, &implementation.type_arguments, names, arguments),
         None => Ok(()),
     }
+}
+
+/// Whether an implementation record is the adoption a default frame was instantiated for. Each adoption of one
+/// adopter has its own instance of the default, which carries that adoption's trait arguments; a closed owner instance
+/// carries them closed, so the record is closed in the frame's bindings before the two are compared.
+fn carries_adoption(
+    body: &Body,
+    implementation: &TraitImplementation,
+    names: &[String],
+    arguments: &[IncanType],
+) -> Result<bool, String> {
+    let Some(instantiation) = &body.trait_default_instantiation else {
+        return Ok(true);
+    };
+    if instantiation.arguments == implementation.type_arguments {
+        return Ok(true);
+    }
+    if instantiation.arguments.len() != implementation.type_arguments.len() {
+        return Ok(false);
+    }
+    for (carried, recorded) in instantiation.arguments.iter().zip(&implementation.type_arguments) {
+        if carried.parameter != recorded.parameter
+            || carried.argument != substitute(&recorded.argument, names, arguments)?
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The retained declaration identity a model or source enum receiver owner fills its trait slots under.
