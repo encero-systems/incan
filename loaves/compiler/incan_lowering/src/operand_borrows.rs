@@ -181,7 +181,7 @@ fn borrow_string(builder: &mut Builder, owner: incan_mir_plan_native::Place, spa
     read_place(reference, false, span)
 }
 
-/// Bind the retained string-helper identity to shared operands and transfer its owned text or list result.
+/// Bind the retained string-helper identity and reuse a loop's scalar count when it already indexes this receiver.
 pub fn lower_text_helper(
     builder: &mut Builder,
     name: &str,
@@ -203,7 +203,16 @@ pub fn lower_text_helper(
             None => return Err("unsupported Body IR spread string helper argument".into()),
         }
     }
-    let text = emit_text_helper(builder, name, result.clone(), parameters, operands, span);
+    let mut helper = name;
+    if name == "length_text"
+        && let Some(receiver) = arguments.first().and_then(ArgumentElement::as_one)
+        && let Some(positions) = crate::text_positions::borrow_source(builder, receiver, span)
+    {
+        parameters.push(crate::text_positions::reference_type());
+        operands.push(positions);
+        helper = "length_text_cached";
+    }
+    let text = emit_text_helper(builder, helper, result.clone(), parameters, operands, span);
     // Literal arguments belong to this call, including when its source branch is skipped elsewhere.
     drop_borrowed_text_temporaries(builder, &incoming, text.local, span);
     match destination {

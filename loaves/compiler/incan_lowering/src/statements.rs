@@ -36,6 +36,7 @@ use crate::operand_borrows::lower_discarded_operand;
 use crate::plan_indices::{plan_index, table_position};
 use crate::races::lower_native_race;
 use crate::result_carriers::lower_try_propagation;
+use crate::text_positions;
 use crate::tuples::tuple_has_owners;
 
 /// Identify nominal, generator, zip, and tuple values whose owned payloads require transfer or destruction.
@@ -157,7 +158,10 @@ pub fn lower_statement(
             if !acknowledgment.matches_region(&builder.module_identity, &statement.span, body.scope) {
                 return Err("unsupported Body IR invalid unsafe acknowledgment receipt".into());
             }
-            lower_block(module, builder, body)
+            let enclosing = std::mem::replace(&mut builder.in_unsafe_region, true);
+            let result = lower_block(module, builder, body);
+            builder.in_unsafe_region = enclosing;
+            result
         }
         SourceStatementKind::If {
             cond,
@@ -394,8 +398,9 @@ fn constant_boolean(builder: &Builder, operand: &Operand) -> Option<bool> {
     }
 }
 
-/// Lower a normalized loop: a header block that the body jumps back to, and an `after` block for `break`.
+/// Lower a normalized loop, retaining invariant scalar checkpoints across backedges and releasing them on exit.
 fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: &SourceSpan) -> Result<(), String> {
+    let enclosing_positions = text_positions::enter(builder, body, span);
     let header = builder.new_block(span);
     let after = builder.new_block(span);
     builder.finish(TerminatorKind::Goto(header), span);
@@ -435,7 +440,9 @@ fn lower_loop(module: &BodyIrModule, builder: &mut Builder, body: &Block, span: 
         }
     }
     // A loop nothing leaves (`loop:` or `while true:` without `break`) never falls through to what follows it.
-    builder.closed[table_position(after)] = !exits_to(&builder.blocks, header, after);
+    let reachable = exits_to(&builder.blocks, header, after);
+    builder.closed[table_position(after)] = !reachable;
+    text_positions::leave(builder, enclosing_positions, reachable, span);
     Ok(())
 }
 
