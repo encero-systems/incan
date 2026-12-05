@@ -75,10 +75,14 @@ pub struct DeclarationArtifacts {
     /// not have consumer-side AST declarations, so lowering must consume this checked layout instead of rediscovering
     /// inherited fields from syntax.
     pub class_layouts: HashMap<String, ClassLayoutInfo>,
-    /// Compiler-checked construction semantics for local newtypes.
+    /// Compiler-checked construction semantics for every newtype the module declares or reaches, keyed by the
+    /// declaration's canonical identity.
     ///
-    /// Lowering consumes this snapshot instead of rediscovering newtypes from tuple-struct shape or raw decorators.
-    pub newtype_construction: HashMap<String, NewtypeConstructionInfo>,
+    /// A construction reads its facts by the identity its checked call resolved, whether the program names the
+    /// newtype by an imported name, a local name or through its module path (#3852), so a same-named declaration
+    /// elsewhere can never answer. Lowering consumes this snapshot instead of rediscovering newtypes from
+    /// tuple-struct shape or raw decorators.
+    pub newtype_construction: BTreeMap<CanonicalSymbolId, NewtypeConstructionInfo>,
     /// Module-local function declarations keyed by source name after annotation resolution.
     ///
     /// Lowering consumes this instead of re-lowering raw AST annotations so aliases such as `type Expr = Union[...]`

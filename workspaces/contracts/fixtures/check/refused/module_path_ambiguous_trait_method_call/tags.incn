@@ -1,0 +1,21 @@
+"""Values tagged for two instantiations of one trait."""
+
+
+pub trait Tag[T]:
+    """Anything tagged."""
+
+    def label(self) -> str: ...
+
+
+pub model Boxed with (Tag[int], Tag[str]):
+    """A value with one `label` method of one signature for each instantiation."""
+
+    pub n: int = 0
+
+    def label(self) -> str:
+        """The int tag."""
+        return "int"
+
+    def label(self) -> str:
+        """The str tag."""
+        return "str"

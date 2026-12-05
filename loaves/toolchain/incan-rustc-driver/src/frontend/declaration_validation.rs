@@ -146,7 +146,11 @@ pub(super) fn validate_declarations(
                 continue;
             }
             Declaration::Newtype(newtype)
-                if incan_frontend::body_ir::is_direct_replacement_checked_newtype(newtype, type_info) =>
+                if incan_frontend::body_ir::is_direct_replacement_checked_newtype(
+                    declaration.span,
+                    newtype,
+                    type_info,
+                ) =>
             {
                 continue;
             }

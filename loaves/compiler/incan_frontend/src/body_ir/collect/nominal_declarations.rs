@@ -465,18 +465,18 @@ pub(super) fn collect_plain_newtype(
     module_identity: &str,
     type_info: &TypeCheckInfo,
 ) -> Option<bir::NominalDeclaration> {
-    if !is_direct_replacement_checked_newtype(newtype, type_info) {
+    if !is_direct_replacement_checked_newtype(span, newtype, type_info) {
         return None;
     }
-    let facts = type_info.declarations.newtype_construction.get(&newtype.name)?;
-    let checked_deserialize = checked_json::checked_deserialize_selection(newtype, type_info);
+    let canonical = type_info.declarations.declaration_identities.get(&span)?.clone();
+    let facts = type_info.declarations.newtype_construction.get(&canonical)?;
+    let checked_deserialize = checked_json::checked_deserialize_selection(newtype, &canonical, type_info);
     if facts.checked_constructor.is_some()
         && ((!facts.type_params.is_empty() && checked_deserialize.is_none())
             || facts.checked_constructor_identity.is_none())
     {
         return None;
     }
-    let canonical = type_info.declarations.declaration_identities.get(&span)?.clone();
     let underlying = parameter_types::checked_parameter_type(&facts.underlying, type_info, &facts.type_params);
     if !facts.constraints.is_empty() && underlying != IncanType::Primitive(IncanPrimitiveType::Int) {
         return None;

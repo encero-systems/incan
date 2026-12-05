@@ -1,0 +1,9 @@
+[project]
+name = "label_consumer"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+labels = { path = "deps/labels" }

@@ -1,0 +1,14 @@
+# behavior: a newtype constructed through its module path runs its checked constructor hook, which refuses an invalid value (#3852)
+# expect-stdout:
+#   0.5
+# expect-exit: 101
+# expect-stderr-contains:
+#   percent out of range
+
+import measures
+
+
+def main() -> None:
+    println(measures.Percent(0.5).0)
+    println(measures.Percent(1.5).0)
+    println("unreachable")

@@ -132,7 +132,7 @@ pub(super) fn collect_owners<'source>(
             };
             let span = declaration.span;
             let identity = info.declarations.declaration_identities.get(&span)?;
-            let construction = info.declarations.newtype_construction.get(&source.name)?;
+            let construction = info.declarations.newtype_construction.get(identity)?;
             let parameter = source.type_params.first()?;
             let frame = OwnerFrame {
                 span,

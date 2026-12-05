@@ -1,0 +1,24 @@
+# behavior: newtypes with a constraint, a checked constructor hook, derives and a string payload construct through their module path as through their imported names (#3852)
+# expect-stdout:
+#   2
+#   0.5
+#   true
+#   x
+#   2
+#   0.5
+#   true
+#   x
+
+import measures
+from measures import Code, Percent, Positive, Tag
+
+
+def main() -> None:
+    println(measures.Positive(2).0)
+    println(measures.Percent(0.5).0)
+    println(measures.Tag("t") == measures.Tag("t"))
+    println(measures.Code("x").0)
+    println(Positive(2).0)
+    println(Percent(0.5).0)
+    println(Tag("t") == Tag("t"))
+    println(Code("x").0)

@@ -24,11 +24,7 @@ impl TypeChecker {
             type_info,
         } = context;
         if let Some(ret) = self.check_type_constructor_hook_call(type_name, type_info, type_args, args, span) {
-            self.record_expr_type(callee_span, ret.clone());
-            self.type_info
-                .expressions
-                .ident_kinds
-                .insert(callee_span, IdentKind::TypeName);
+            self.record_module_constructor_callee(span, callee_span, &ret);
             return ret;
         }
 
@@ -49,20 +45,7 @@ impl TypeChecker {
         let errors_before_constructor = self.errors.len();
         let constructor_ty = match type_info {
             TypeInfo::Newtype(newtype) => {
-                let [CallArg::Positional(value)] = args else {
-                    self.check_call_args(args);
-                    self.errors.push(errors::newtype_constructor_shape(display_name, span));
-                    return explicit_ty.unwrap_or_else(|| self.constructor_result_type(type_name));
-                };
-                let value_ty = self.check_expr_with_expected(value, Some(&newtype.underlying));
-                if !self.types_compatible(&value_ty, &newtype.underlying) {
-                    self.errors.push(errors::type_mismatch(
-                        &self.diagnostic_type(&newtype.underlying),
-                        &self.diagnostic_type(&value_ty),
-                        value.span,
-                    ));
-                }
-                self.constructor_result_type(type_name)
+                self.check_newtype_constructor_call(display_name, type_name, newtype, args, span)
             }
             TypeInfo::Model(model) => {
                 let mut fields = model.fields.clone();
@@ -103,12 +86,28 @@ impl TypeChecker {
         }
         let result = explicit_ty.unwrap_or(constructor_ty);
         let result = self.retain_module_constructor_owner(span, result);
-        self.record_expr_type(callee_span, result.clone());
-        self.type_info
-            .expressions
-            .ident_kinds
-            .insert(callee_span, IdentKind::TypeName);
+        self.record_module_constructor_callee(span, callee_span, &result);
         result
+    }
+
+    /// Record the callee of a module constructor call as the type it names.
+    ///
+    /// A constructor written as a method call (`labels.Label("a")`) has no callee expression of its own: its span is
+    /// the construction itself, whose declaration the call's resolved identity records (#3852). It is never marked
+    /// as a type name, so a member read or call on the constructed value sees an instance receiver.
+    pub(in crate::typechecker::check_expr) fn record_module_constructor_callee(
+        &mut self,
+        span: Span,
+        callee_span: Span,
+        ty: &ResolvedType,
+    ) {
+        self.record_expr_type(callee_span, ty.clone());
+        if callee_span != span {
+            self.type_info
+                .expressions
+                .ident_kinds
+                .insert(callee_span, IdentKind::TypeName);
+        }
     }
 
     /// Preserve the selected module constructor's exact nominal owner in its checked result and Body IR projection.

@@ -95,7 +95,7 @@ impl BodyBuilder<'_, '_> {
             return operands;
         }
         let type_info = self.type_info;
-        let Some(facts) = type_info.declarations.newtype_construction.get(name) else {
+        let Some(facts) = type_info.declarations.newtype_construction.get(identity) else {
             return operands;
         };
         if facts.constraints.is_empty() || facts.checked_constructor.is_some() || operands.len() != 1 {

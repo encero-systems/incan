@@ -1,0 +1,17 @@
+"""Newtypes a program constructs through their module path."""
+
+
+pub type Label = newtype str:
+    """A label."""
+
+    pub def text(self) -> str:
+        """Its text."""
+        return self.0
+
+
+pub type Count = newtype int:
+    """A count."""
+
+    pub def doubled(self) -> int:
+        """Twice the count."""
+        return self.0 * 2

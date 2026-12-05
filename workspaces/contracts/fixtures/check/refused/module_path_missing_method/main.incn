@@ -1,0 +1,8 @@
+# behavior: a call of a method that a type does not declare, on a value built through the type's module path, is refused as the same call on a value of the imported name is (#3843)
+# expect-diagnostic: INCAN-T0001
+
+import single
+
+
+def main() -> None:
+    println(single.Single().missing())
