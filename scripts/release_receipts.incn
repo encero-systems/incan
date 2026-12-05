@@ -1,0 +1,135 @@
+"""
+The release receipt, `receipt.json`: a phase's running receipt before its work starts, the refusal of the phase a run
+stopped in, and the passed receipt a finished run writes.
+"""
+
+from std.fs import Path
+from std.json import JsonValue
+from check_support import json_result, required_text
+from portable_driver_pair import DriverReceipts
+from release_helpers import read_json
+from release_run import ReleaseRun
+from release_support import Counts, counts_json, digest, record_tree_sample, write_json
+
+# The origin of a reused reference census, kept beside the release evidence and named in the receipt.
+pub const REFERENCE_ORIGIN: str = "reference-origin.json"
+# The receipt's outcome while its phase works: a run that died leaves it, which no live release process explains.
+const RUNNING: str = "running"
+const REFUSED: str = "refused"
+
+
+pub def release_receipt(
+    source_sha: str,
+    host: str,
+    outcome: str,
+    phase: str,
+    exit_code: Option[int],
+    elapsed_seconds: int,
+    tree_bytes: JsonValue,
+    artifacts: Dict[str, JsonValue],
+    compiler_build: str,
+    contracts: JsonValue,
+    oven_tests: JsonValue,
+    baseline_parity: JsonValue,
+    reference: JsonValue = JsonValue.null(),
+) -> JsonValue:
+    """
+    Build the stable `incan.release-rehearsal/1` receipt without reading process or filesystem state. A running
+    receipt has no exit code.
+    """
+    mut code = JsonValue.null()
+    if let Some(value) = exit_code:
+        code = JsonValue.int(value)
+    return JsonValue.object(
+        {
+            "schema": JsonValue.string("incan.release-rehearsal/1"),
+            "source_sha": JsonValue.string(source_sha),
+            "host": JsonValue.string(host),
+            "outcome": JsonValue.string(outcome),
+            "phase": JsonValue.string(phase),
+            "exit_code": code,
+            "elapsed_seconds": JsonValue.int(elapsed_seconds),
+            "tree_bytes": tree_bytes,
+            "sha256": JsonValue.object(artifacts),
+            "compiler_build": JsonValue.string(compiler_build),
+            "contracts": contracts,
+            "oven_tests": oven_tests,
+            "baseline_parity": baseline_parity,
+            "reference": reference,
+        },
+    )
+
+
+pub def phase(run: ReleaseRun, name: str) -> Result[None, str]:
+    """Publish a running receipt naming the phase before any of its work starts."""
+    _ = record_tree_sample(run.paths.output, run.paths.output.joinpath("tree-samples.tsv"), f"before-{name}")?
+    run.trace.phase(name)?
+    return write_receipt(run, name, RUNNING, None, None, JsonValue.null(), JsonValue.null())
+
+
+pub def refused(run: ReleaseRun, message: str) -> str:
+    """The run's refusal `message`, once the receipt names it as the refusal of the phase it stopped in."""
+    match refuse_phase(run):
+        Ok(_) => return message
+        Err(reason) => return f"{message}\nthe refused receipt was not written: {reason}"
+
+
+def refuse_phase(run: ReleaseRun) -> Result[None, str]:
+    """Replace the running receipt with its phase's refusal; a run that stopped before its first phase has none."""
+    receipt = run.paths.output.joinpath("receipt.json")
+    if not receipt.is_file():
+        return Ok(None)
+    stopped = required_text(read_json(receipt)?, "phase")?
+    return write_receipt(run, stopped, REFUSED, Some(1), None, JsonValue.null(), JsonValue.null())
+
+
+pub def write_receipt(
+    run: ReleaseRun,
+    phase_name: str,
+    outcome: str,
+    code: Option[int],
+    counts: Option[Counts],
+    oven_tests: JsonValue,
+    measured_bytes: JsonValue,
+    verification: JsonValue = JsonValue.null(),
+    driver_evidence: Option[DriverReceipts] = None,
+) -> Result[None, str]:
+    """Write the stable release rehearsal receipt, retaining partial artifact evidence on refusal."""
+    mut artifacts: Dict[str, JsonValue] = {}
+    for name in ["toolchain.tar.zst", "incan", "incan-lsp"]:
+        path = run.paths.bundle.joinpath(name)
+        if path.is_file():
+            artifacts[name] = JsonValue.string(digest(path)?)
+    mut contracts = JsonValue.null()
+    if let Some(observed) = counts:
+        contracts = counts_json(observed)
+    mut compiler_build = "native"
+    if run.options.prove_fixed_point:
+        compiler_build = "native-fixed-point"
+    mut parity = JsonValue.null()
+    if outcome == "passed":
+        parity = JsonValue.bool(true)
+    mut reference = JsonValue.null()
+    origin = run.paths.output.joinpath(REFERENCE_ORIGIN)
+    if origin.is_file():
+        reference = JsonValue.object({"reused_from": read_json(origin)?})
+    mut value = release_receipt(
+        run.options.source_sha,
+        run.target,
+        outcome,
+        phase_name,
+        code,
+        run.started.elapsed().as_secs().saturating_resize[int](),
+        measured_bytes,
+        artifacts,
+        compiler_build,
+        contracts,
+        oven_tests,
+        parity,
+        reference,
+    )
+    if not verification.is_null():
+        json_result(value.set("verification", verification))?
+    if let Some(evidence) = driver_evidence:
+        evidence.attach(value)?
+    return write_json(run.paths.output.joinpath("receipt.json"), value)

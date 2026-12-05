@@ -1087,8 +1087,11 @@ pub def parse_bakery(arguments: list[str]) -> Result[int, str]:
     return Ok(int(rest[1]))
 
 
-pub def bakery_command(request: int) -> Result[i32, str]:
-    """Verify every unit's bytes, or collect the bakery, and say what was found or done."""
+pub def bakery_command(request: int, installed: list[Path] = []) -> Result[i32, str]:
+    """
+    Verify every unit's bytes, or collect the bakery, keeping what the `installed` libraries need, and say what was
+    found or done.
+    """
     store = bakery()?
     if request == VERIFY:
         damaged = verify_all(store)?
@@ -1098,7 +1101,7 @@ pub def bakery_command(request: int) -> Result[i32, str]:
         if len(damaged) > 0:
             return Ok(1)
         return Ok(0)
-    collected = collect(store, request)?
+    collected = collect(store, request, installed)?
     if retire_export_views()?:
         trace("bakery: removed the retired export views under cache/codegraph-exports")
     println(
