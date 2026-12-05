@@ -44,16 +44,19 @@ fn field_default_frame(
 
     // ---- Canonical field slots and deferred computations ----
     let mut params = Vec::new();
-    for (field, ty) in fields.iter().zip(&declaration.field_types) {
-        let local = builder.declare_new_local(field.node.name.clone(), ty.clone(), scope, hir_span(field.span), &[]);
+    let inherited = declaration.fields.len().saturating_sub(fields.len());
+    for (slot, (name, ty)) in declaration.fields.iter().zip(&declaration.field_types).enumerate() {
+        let field = slot.checked_sub(inherited).and_then(|own_slot| fields.get(own_slot));
+        let field_span = field.map_or(span, |field| hir_span(field.span));
+        let local = builder.declare_new_local(name.clone(), ty.clone(), scope, field_span, &[]);
         builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
         params.push(bir::CallableParam {
             local,
             kind: IncanCallableParamKind::Normal,
-            name: field.node.name.clone(),
+            name: name.clone(),
             ty: ty.clone(),
-            span: hir_span(field.span),
-            default: builder.lower_callable_default(field.node.default.as_ref(), scope),
+            span: field_span,
+            default: builder.lower_callable_default(field.and_then(|field| field.node.default.as_ref()), scope),
             mutable: false,
             input_access: incan_semantics_core::IncanInputAccess::Inferred,
             native_owned: false,

@@ -3,7 +3,8 @@
 use incan_mir_plan_native::{Constant, Local, Operand, OperandKind, PlanType, SourceSpan};
 use incan_semantics_core::IncanInputAccess;
 use incan_semantics_core::body_ir::{
-    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, Operand as SourceOperand,
+    ArgumentBinding, ArgumentElement, Body, BodyIrModule, CallableParamDefault, LoafCallable, NominalDeclaration,
+    Operand as SourceOperand,
 };
 
 use crate::call_arguments::call_argument_operand;
@@ -16,7 +17,7 @@ use crate::lists::is_list;
 use crate::plan_indices::plan_index;
 use crate::statements::lower_statement;
 
-/// Use the retained constructor frame only when checked field slots are omitted.
+/// Evaluate each omitted field in the frame that declares it. Parent-first layout preserves the slot on that frame.
 pub fn model_default_arguments(
     module: &BodyIrModule,
     builder: &mut Builder,
@@ -27,15 +28,6 @@ pub fn model_default_arguments(
 ) -> Result<Vec<Operand>, String> {
     let program = builder.program.clone();
     let declaration = &program.nominals[index];
-    let Some(body) = &declaration.field_default_body else {
-        return Err(format!(
-            "unsupported Body IR unavailable field defaults on {}",
-            declaration.name
-        ));
-    };
-    if body.canonical.as_ref() != Some(&declaration.canonical) || body.params.len() != declaration.fields.len() {
-        return Err("invalid Body IR model default frame".into());
-    }
     let mut types = Vec::with_capacity(declaration.field_types.len());
     for ty in &declaration.field_types {
         types.push(native_source_type(
@@ -48,12 +40,43 @@ pub fn model_default_arguments(
             "",
         )?);
     }
-    let call = DefaultCall {
-        body,
-        parameter_offset: 0,
-        owned: true,
+    let mut operands = written_operands(builder, binding, elements, &types, span, true, &[])?;
+    for slot in omitted_slots(binding, types.len())? {
+        let body = field_default_frame(program.nominals.as_slice(), declaration, slot)?
+            .ok_or_else(|| format!("unsupported Body IR unavailable field default on {}", declaration.name))?;
+        operands[slot] = evaluate_default(module, builder, body, slot, &types[slot], span, true)?;
+    }
+    Ok(operands)
+}
+
+/// Find the original declaration that owns a defaulted storage slot. Only the checked parent edge and matching
+/// canonical field identity admit a parent frame. The parent slot stays at the same index throughout the chain.
+pub(crate) fn field_default_frame<'a>(
+    declarations: &'a [NominalDeclaration],
+    mut owner: &'a NominalDeclaration,
+    slot: usize,
+) -> Result<Option<&'a Body>, String> {
+    let field = owner
+        .field_identities
+        .get(slot)
+        .ok_or("invalid Body IR field default slot")?;
+    while let Some(inheritance) = &owner.class_inheritance {
+        let parent = declarations
+            .iter()
+            .find(|parent| parent.canonical == inheritance.parent)
+            .ok_or("invalid Body IR parent field default owner")?;
+        if parent.field_identities.get(slot) != Some(field) {
+            break;
+        }
+        owner = parent;
+    }
+    let Some(body) = owner.field_default_body.as_deref() else {
+        return Ok(None);
     };
-    default_arguments(module, builder, binding, elements, &types, &call, span)
+    if body.canonical.as_ref() != Some(&owner.canonical) || body.params.len() != owner.fields.len() {
+        return Err("invalid Body IR model default frame".into());
+    }
+    Ok((!matches!(body.params[slot].default, CallableParamDefault::Required)).then_some(body))
 }
 
 /// The declaration frame that owns a call's defaults, the slots its receiver takes, and the passing policy.

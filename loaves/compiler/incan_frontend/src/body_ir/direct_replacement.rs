@@ -362,8 +362,8 @@ pub fn is_direct_replacement_checked_newtype(
 /// deferred computations models use, and
 /// builtin `@staticmethod` and `@classmethod` markers the checker's method facts, and method partials deferred preset
 /// frames and computed properties getter bodies, as on models; lint suppressions change nothing at run time.
-/// Local concrete instance inheritance uses checked parent, field and nearest-dispatch facts; other inheritance stays
-/// refused. Checked nongeneric method replacement chains retain originals and initialized bindings.
+/// Instance inheritance uses checked parent, field and nearest-dispatch identities. Checked nongeneric method
+/// replacement chains retain originals and initialized bindings.
 pub fn is_direct_replacement_checked_class(class: &ast::ClassDecl, type_info: &TypeCheckInfo) -> bool {
     has_checked_native_derives(
         &class.decorators,

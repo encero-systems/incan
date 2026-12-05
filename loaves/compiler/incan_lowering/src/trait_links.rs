@@ -25,13 +25,13 @@ pub fn validate_project_implementation(
     if module.is_well_formed_trait_implementation(implementation) {
         return Ok(());
     }
-    if !module.trait_arguments_are_owner_bound(implementation) {
+    if !module.trait_arguments_are_project_owner_bound(implementation, modules) {
         return Err("invalid Body IR trait implementation arguments".into());
     }
     if !fills_its_slot(implementation) {
         return Err("invalid Body IR trait implementation slot filling".into());
     }
-    if !retains_owner(module, &implementation.owner) {
+    if !retains_owner(module, &implementation.owner, modules) {
         return Err("invalid Body IR trait implementation owner".into());
     }
     let filled = &implementation.implementation;
@@ -113,14 +113,12 @@ fn adopted_rust_slot(module: &BodyIrModule, implementation: &TraitImplementation
 }
 
 /// Whether this module retains the adopter's well-formed model, class or enum layout.
-fn retains_owner(module: &BodyIrModule, owner: &CanonicalSymbolId) -> bool {
-    module
-        .nominal_declarations
-        .iter()
-        .any(|declaration| declaration.canonical == *owner && module.is_well_formed_nominal_declaration(declaration))
-        || module.enum_declarations.iter().any(|declaration| {
-            declaration.canonical == *owner && module.is_well_formed_native_enum_declaration(declaration)
-        })
+fn retains_owner(module: &BodyIrModule, owner: &CanonicalSymbolId, modules: &[BodyIrModule]) -> bool {
+    module.nominal_declarations.iter().any(|declaration| {
+        declaration.canonical == *owner && module.is_well_formed_nominal_declaration_in_project(declaration, modules)
+    }) || module.enum_declarations.iter().any(|declaration| {
+        declaration.canonical == *owner && module.is_well_formed_native_enum_declaration(declaration)
+    })
 }
 
 /// Whether any of the modules declares, as its own trait, the trait whose span encloses the slot.
@@ -154,16 +152,16 @@ fn retained_declares_slot(retained: &BodyIrModule, slot: &CanonicalSymbolId) -> 
 
 /// Whether any of the modules retains a checked body or compiled Loaf declaration that implements the slot.
 fn retains_body(modules: &[BodyIrModule], identity: &CanonicalSymbolId) -> bool {
-    modules.iter().any(|module| module_retains_body(module, identity))
+    modules
+        .iter()
+        .any(|module| module_retains_body(module, identity, modules))
 }
 
 /// Whether one module retains a checked body or the exact compiled Loaf declaration that implements the slot.
-fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId) -> bool {
-    if module
-        .bodies
-        .iter()
-        .any(|body| body.canonical.as_ref() == Some(identity) && module.body_has_canonical_direct_call_id(body))
-    {
+fn module_retains_body(module: &BodyIrModule, identity: &CanonicalSymbolId, modules: &[BodyIrModule]) -> bool {
+    if module.bodies.iter().any(|body| {
+        body.canonical.as_ref() == Some(identity) && module.body_has_canonical_direct_call_id_in_project(body, modules)
+    }) {
         return true;
     }
     for declaration in &module.loaf_callables {
@@ -190,7 +188,7 @@ fn retained_body(retained: &BodyIrModule, identity: &CanonicalSymbolId) -> bool 
         .bodies
         .iter()
         .any(|body| body.canonical.as_ref() == Some(identity))
-        || module_retains_body(retained, identity)
+        || module_retains_body(retained, identity, std::slice::from_ref(retained))
 }
 
 /// Whether the owner's declaration span encloses the member's; callers compare origins, as spans of files nest.

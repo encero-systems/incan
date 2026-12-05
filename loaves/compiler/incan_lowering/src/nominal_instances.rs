@@ -117,7 +117,6 @@ pub fn specialize_nominals_with_instances(
     module: &mut BodyIrModule,
     enum_layouts: &[EnumDeclaration],
 ) -> Result<Vec<NominalInstance>, String> {
-    let inherited = specialize_classes(module)?;
     let mut instances: Vec<NominalInstance> = Vec::new();
     let mut selected: Vec<SelectedMember> = Vec::new();
     collect_declared_instances(constructors, module, enum_layouts, &mut instances)?;
@@ -198,6 +197,7 @@ pub fn specialize_nominals_with_instances(
         replacements.push((index, frames));
     }
     let retained_bodies = module.bodies.len() - replacements.len();
+    let inherited = specialize_classes(module, &declarations)?;
     replace_template_bodies(module, inherited, replacements);
     if crate::trace_channel::tracing_products() {
         let row = serde_json::json!({

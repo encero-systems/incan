@@ -1,57 +1,103 @@
 //! Instantiate checked inherited instance bodies while preserving their original source identities.
 
-use incan_semantics_core::body_ir::{Body, BodyIrModule, LocalOrigin, NominalDeclaration};
-use incan_semantics_core::{CanonicalSymbolId, IncanType};
+use std::collections::{BTreeMap, BTreeSet};
+
+use incan_semantics_core::IncanType;
+use incan_semantics_core::body_ir::{
+    Body, BodyIrModule, LocalOrigin, NominalDeclaration, Operand, Rvalue, StatementKind,
+};
 
 /// Add one concrete receiver frame per inherited implementation after original module validation.
-pub fn specialize_classes(module: &BodyIrModule) -> Result<Vec<Body>, String> {
+pub fn specialize_classes(module: &BodyIrModule, declarations: &[NominalDeclaration]) -> Result<Vec<Body>, String> {
+    if !declarations
+        .iter()
+        .any(|declaration| declaration.class_inheritance.is_some())
+    {
+        return Ok(Vec::new());
+    }
+    let mut frames = BTreeMap::<_, Vec<_>>::new();
+    for body in &module.bodies {
+        if let Some(identity) = body.canonical.as_ref() {
+            frames.entry(identity).or_default().push(body);
+        }
+    }
     let mut result = Vec::new();
-    for declaration in &module.nominal_declarations {
+    for declaration in declarations {
         let Some(inheritance) = &declaration.class_inheritance else {
             continue;
         };
-        let mut instantiated: Vec<CanonicalSymbolId> = Vec::new();
+        let receiver = if declaration.native_type_arguments.is_empty() {
+            IncanType::Named(declaration.carrier_name())
+        } else {
+            IncanType::Generic {
+                base: declaration.template_carrier_name(),
+                args: declaration.native_type_arguments.clone(),
+            }
+        };
+        let mut instantiated = BTreeSet::new();
         for record in &inheritance.methods {
-            if instantiated.contains(&record.implementation) {
+            if !instantiated.insert(&record.implementation) {
                 continue;
             }
-            instantiated.push(record.implementation.clone());
-            let mut found = false;
-            for body in &module.bodies {
-                if body.canonical.as_ref() != Some(&record.implementation) {
+            let bodies = frames
+                .get(&record.implementation)
+                .ok_or("unsupported Body IR inherited class implementation without source body")?;
+            for body in bodies {
+                if owns_member(declaration, &record.implementation) {
                     continue;
                 }
-                found = true;
-                if body.locals.is_empty() {
-                    return Err("unsupported Body IR inherited class receiver frame".into());
-                }
-                if body.locals[0].ty == IncanType::Named(declaration.name.clone()) {
-                    continue;
-                }
-                result.push(instantiate_body(body, declaration)?);
-            }
-            if !found {
-                return Err("unsupported Body IR inherited class implementation without source body".into());
+                result.push(instantiate_body(body, &receiver)?);
             }
         }
     }
     Ok(result)
 }
 
-/// Close only the explicit receiver; other ancestor-typed self values remain a named unsupported boundary.
-fn instantiate_body(body: &Body, owner: &NominalDeclaration) -> Result<Body, String> {
-    if body.locals.is_empty() || body.params.is_empty() || !body.type_parameters.is_empty() || body.is_async {
+/// A checked override runs in the child's own frame, which nominal instantiation already specializes.
+fn owns_member(owner: &NominalDeclaration, member: &incan_semantics_core::CanonicalSymbolId) -> bool {
+    owner.canonical.origin == member.origin
+        && owner.canonical.declaration_span.start <= member.declaration_span.start
+        && member.declaration_span.end <= owner.canonical.declaration_span.end
+}
+
+/// Retarget the receiver and its local aliases. Ordinary parameters and values of the parent type keep their
+/// original contracts, so passing the child to a function requiring the parent still cannot bind that argument.
+fn instantiate_body(body: &Body, receiver: &IncanType) -> Result<Body, String> {
+    if body.locals.is_empty() || body.params.is_empty() {
         return Err("unsupported Body IR inherited class receiver frame".into());
     }
     if !matches!(body.locals[0].origin, LocalOrigin::Receiver { .. }) {
         return Err("unsupported Body IR inherited class method without instance receiver".into());
     }
-    if body.locals[1..].iter().any(|local| local.ty == body.locals[0].ty) {
-        return Err("unsupported Body IR inherited class self value beyond the receiver".into());
-    }
     let mut result = body.clone();
-    let receiver = IncanType::Named(owner.name.clone());
-    result.locals[0].ty = receiver.clone();
-    result.params[0].ty = receiver;
+    for local in receiver_aliases(body) {
+        result.locals[local].ty = receiver.clone();
+    }
+    result.params[0].ty = receiver.clone();
     Ok(result)
+}
+
+/// Track inferred locals initialized directly from the receiver or an earlier alias. A declared parameter or
+/// another value of the same nominal type has no receiver provenance.
+fn receiver_aliases(body: &Body) -> BTreeSet<usize> {
+    let mut aliases = BTreeSet::from([0]);
+    for statement in &body.block.stmts {
+        let StatementKind::Assign {
+            place,
+            rvalue: Rvalue::Use(Operand::Place(read)),
+        } = &statement.kind
+        else {
+            continue;
+        };
+        if place.projection.is_empty()
+            && read.place.projection.is_empty()
+            && read.place.local_id().is_some_and(|id| aliases.contains(&id.index()))
+            && let Some(local) = place.local_id().and_then(|id| body.locals.get(id.index()))
+            && local.ty == body.locals[0].ty
+            && matches!(local.origin, LocalOrigin::UserBinding | LocalOrigin::Temporary)
+        {
+            aliases.insert(local.id.index());
+        }
+    }
+    aliases
 }

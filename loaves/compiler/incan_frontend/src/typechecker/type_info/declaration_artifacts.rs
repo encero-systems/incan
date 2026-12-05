@@ -25,7 +25,7 @@ pub struct DeclarationArtifacts {
     pub native_trait_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
     /// Authored bodies that fill implicit standard slots. This authorizes dispatch through the source body.
     pub authored_standard_implementations: Vec<incan_semantics_core::body_ir::TraitImplementation>,
-    /// Body IR-only checked local inheritance and ordered ancestor field identities; legacy class layouts stay intact.
+    /// Checked inheritance and ordered ancestor field identities used by native lowering.
     pub body_ir_class_inheritance: HashMap<String, BodyIrClassInheritance>,
     /// Body IR-only source trait slots adopted by checked derive bundles, keyed by the adopting declaration.
     pub body_ir_derived_methods: HashMap<String, Vec<BodyIrDerivedMethod>>,
@@ -234,10 +234,10 @@ pub struct BodyIrDecoratorStaticReceiver {
     pub ty: ResolvedType,
 }
 
-/// Checked local inheritance facts for direct execution, without changing the legacy class or symbol tables.
+/// Checked inheritance facts authorizing receiver dispatch and constructor layout in the native unit.
 #[derive(Debug, Clone)]
 pub struct BodyIrClassInheritance {
-    /// Canonical parent edge and nearest inherited source-method implementations.
+    /// Canonical parent edge and nearest inherited receiver-member implementations.
     pub inheritance: incan_semantics_core::body_ir::ClassInheritance,
     /// Parent-first physical field identities, preserving each field's declaring class.
     pub field_identities: Vec<CanonicalSymbolId>,
