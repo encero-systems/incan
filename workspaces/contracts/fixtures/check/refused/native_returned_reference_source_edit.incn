@@ -1,0 +1,17 @@
+# behavior: editing the source before the last use of a returned reference payload is refused (#2947)
+# expect-diagnostic: INCAN-T0126
+
+from rust::std::collections import HashMap
+
+
+def lookup(payload: Borrowed[HashMap[int, int]]) -> Option[Borrowed[int]] from payload:
+    return payload.get(1)
+
+
+def change(mut payload: BorrowedMut[HashMap[int, int]]) -> int:
+    result = lookup(payload)
+    match result:
+        Some(value) =>
+            payload.insert(1, 7)
+            return value
+        None => return 0

@@ -7,7 +7,8 @@ use super::{
 };
 
 impl TypeChecker {
-    /// Check a return statement against the active function context, including an authenticated native usize result.
+    /// Check a return against its active function context. A declared native reference payload keeps the Rust
+    /// carrier type selected by checking the call, including reference payloads with trivially Copy referents.
     pub(super) fn check_return(&mut self, expr: Option<&Spanned<Expr>>, span: Span) {
         if matches!(self.current_yield_context, super::YieldContext::Generator { .. }) {
             if let Some(expr) = expr {
@@ -23,7 +24,14 @@ impl TypeChecker {
         }
         let return_ty = if let Some(e) = expr {
             let expected_return_ty = self.symbols.current_return_type().cloned();
-            self.check_expr_with_expected(e, expected_return_ty.as_ref())
+            let checked = self.check_expr_with_expected(e, expected_return_ty.as_ref());
+            if let Some(expected) = expected_return_ty
+                && self.matches_declared_native_carrier(e, &expected)
+            {
+                expected
+            } else {
+                checked
+            }
         } else {
             ResolvedType::Unit
         };

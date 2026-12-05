@@ -83,7 +83,8 @@ impl TypeChecker {
         if had_generics && !base.contains("::") {
             return None;
         }
-        if base.is_empty() || base.contains(['{', '}', '(', ')', '[', ']', ',', ' ']) {
+        let principal = base.strip_prefix("dyn ").unwrap_or(base);
+        if principal.is_empty() || principal.contains(['{', '}', '(', ')', '[', ']', ',', ' ']) {
             return None;
         }
         Some(base)

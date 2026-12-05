@@ -160,7 +160,7 @@ class Customer:
         return self.address
 ```
 
-The source must be the receiver or a `Borrowed[T]` or `BorrowedMut[T]` parameter. `Reference[T]` requires exclusive access: a `mut self` receiver or a `BorrowedMut[T]` parameter. An `Owned[T]` parameter, an ordinary parameter and a shared source for `Reference[T]` produce `INCAN-T0124`. `T` must equal the type of the source place.
+The source must be the receiver or a `Borrowed[T]` or `BorrowedMut[T]` parameter. `Reference[T]` requires exclusive access from a `mut self` receiver or a `BorrowedMut[T]` parameter. An `Owned[T]` parameter, an ordinary parameter and a shared source for `Reference[T]` produce `INCAN-T0124`. A view of the source place uses that place's type as `T`. An `Option` or `Result` can also carry a native reference to a different type, as described below.
 
 Every `return` in the body must return exactly the source place, an alias of it, or a call that returns a view of exactly that place. Returning another place or a value created in the body produces `INCAN-T0124`. The body can use the whole source while it runs; only the declared place stays borrowed after the call.
 
@@ -224,17 +224,19 @@ class SampleBuffer:
         return Ok(self)
 ```
 
-Every `Ok(...)` return must carry exactly the source place, an alias of it, or a view of that place taken out of a carried call with `?`. A value created in the body produces `INCAN-T0124`. Returning a call that carries a view of the same place passes its carrier on.
+For a view of the source place, every `Ok(...)` return must carry that place, an alias of it, or a view of that place taken out of a carried call with `?`. Returning a call that carries a view of the same place passes its carrier on.
 
-At a call site, `?` takes the view out of the carrier. On success, the expression is a returned view of the caller's substituted place. On an error, the body leaves with the error, and the loan ends there; the caller's source is usable again after the call.
+When the payload's referent type differs from the declared source place's type, the carrier stores the returned native reference. The Rust signature must tie the reference to the declared source, and the declared carrier must match the native result, including the reference's access and referent type. A fresh value or a reference to an unrelated source produces `INCAN-T0124` at the return.
 
-A `match` on a carried call also takes the view out. In an `Ok(name)` or `Some(name)` arm, `name` is a view of the caller's substituted place for the arm, and the call's loan lasts while the arm uses it; like any pattern binding it follows the place it binds, so a `Reference[T]` view writes through it. An `Err` or `None` arm holds no view, so it can use or change the source. A carried call written as a statement runs for its effects and drops its carrier.
+At a call site, `?` takes the view out of the carrier. On success, the expression uses the caller's substituted place for a view of that place and the stored reference for a native projection. On an error, the body leaves with the error and the success loan ends.
+
+A `match` on a carried call also takes the view out. In an `Ok(name)` or `Some(name)` arm, `name` uses the caller's substituted place for a view of that place and reads the stored reference for a native projection. The call's loan lasts through the arm's last dependent use. A `Reference[T]` view writes through the place it binds. An `Err` or `None` arm holds no success view and can use or change the source when it holds no other loan. A carried call written as a statement runs for its effects and drops its carrier.
 
 A carried call can be bound to a local. The local holds the call's loan until its last use, and a `?` or `match` on the local takes the view out, exactly as on the call, and consumes the local. Each branch of an `if` or a `match` can take the view out of the same local; after the branches join, the view counts as taken out if any continuing branch took it. Taking the view out of a local bound before a loop inside that loop is refused: every iteration would take it again. A carried call bound inside the loop body gives a fresh view on each iteration.
 
 An `Option[Borrowed[T]]` or `Option[Reference[T]]` result with a source clause is checked the same way, with `Some(...)` in place of `Ok(...)` and `None` carrying nothing.
 
-A `Result[T, Borrowed[E]]` or `Result[T, Reference[E]]` result with a source clause carries the view in its error payload. Every `Err(...)` return must carry exactly the source place, an alias of it, or a call that carries an error view of the same place; a value created in the body produces `INCAN-T0124`.
+A `Result[T, Borrowed[E]]` or `Result[T, Reference[E]]` result with a source clause carries the view in its error payload. The same source and referent rules apply to `Err`. The match arm that binds the error holds the loan through its last dependent use.
 
 ```incan
 class Account:

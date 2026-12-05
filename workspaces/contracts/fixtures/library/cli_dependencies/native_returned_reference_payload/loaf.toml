@@ -1,0 +1,10 @@
+[project]
+name = "native_returned_reference_payload"
+version = "0.1.0"
+private = true
+
+[project.scripts]
+main = "src/main.incn"
+
+[dependencies]
+views = { path = "deps/views" }

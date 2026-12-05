@@ -119,6 +119,9 @@ impl BodyBuilder<'_, '_> {
                 (Some(CheckedInputSource::CarriedLocal), _) => {
                     return Err("explicit method receiver cannot use a retained carrier local proof".into());
                 }
+                (Some(CheckedInputSource::NativeReference(_)), _) => {
+                    return Err("explicit method receiver needs its own native reference proof".into());
+                }
             };
             let (operands, binding) = self.lower_explicit_input_args(invocation, arguments, scope, out)?;
             Ok((receiver, operands, binding))
@@ -190,6 +193,9 @@ impl BodyBuilder<'_, '_> {
                 Some(CheckedInputSource::CarriedLocal) => {
                     return Err("explicit input argument cannot use a retained carrier local proof".into());
                 }
+                Some(CheckedInputSource::NativeReference(producer)) => {
+                    self.lower_native_reference_input(expression, producer, &ty, argument.access, scope, out)?
+                }
                 Some(CheckedInputSource::Temporary) | None => {
                     let value = self.lower_boundary_value(expression, Some(&ty), scope, out);
                     self.explicit_temporary_operand(value, ty, argument.access, expression.span, scope, out)?
@@ -233,6 +239,45 @@ impl BodyBuilder<'_, '_> {
             }
         };
         Ok((operands, binding))
+    }
+
+    /// Evaluate a native reference once and lend its referent. The checked invocation already tracks the native
+    /// loan's original source, so only the materialized reference and its exact referent type belong in this slot.
+    fn lower_native_reference_input(
+        &mut self,
+        expression: &ast::Spanned<ast::Expr>,
+        producer: ast::Span,
+        ty: &IncanType,
+        access: IncanInputAccess,
+        scope: bir::ScopeId,
+        out: &mut Vec<bir::Statement>,
+    ) -> Result<bir::Operand, String> {
+        let mut call = expression;
+        while let ast::Expr::Paren(inner) = &call.node {
+            call = inner;
+        }
+        if call.span != producer {
+            return Err("explicit input expression differs from its checked native reference producer".into());
+        }
+        let place = self.lower_expr_to_place(expression, scope, out);
+        let reference = place
+            .local_id()
+            .filter(|_| place.projection.is_empty())
+            .and_then(|local| self.locals.get(local.index()))
+            .map(|local| &local.ty);
+        let inner = match (access, reference) {
+            (IncanInputAccess::Shared | IncanInputAccess::InferredShared, Some(IncanType::Ref(inner)))
+            | (
+                IncanInputAccess::Shared | IncanInputAccess::InferredShared | IncanInputAccess::Exclusive,
+                Some(IncanType::RefMut(inner)),
+            ) => inner,
+            _ => return Err("explicit input requires a compatible native reference".into()),
+        };
+        if inner.as_ref() != ty {
+            return Err("explicit input native reference differs from the declared referent type".into());
+        }
+        let place = self.through_borrow_local(place, access);
+        self.explicit_place_operand(place, ty, access, expression)
     }
 
     /// The physical local and every stored field must name the checked source place; similar names or layouts do

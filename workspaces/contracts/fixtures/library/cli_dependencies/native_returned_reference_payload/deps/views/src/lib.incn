@@ -1,0 +1,6 @@
+from rust::std::any import Any
+
+
+pub def original[E](payload: Borrowed[Any]) -> Option[Borrowed[E]] from payload:
+    """Borrow the payload when its Rust type matches E."""
+    return payload.downcast_ref[E]()
