@@ -230,13 +230,13 @@ impl TypeChecker {
             .or_else(|| self.standard_trait(&adoption.name))
     }
 
-    /// Resolve a trait property visible through an adopted trait, including transitive supertraits.
+    /// Resolve a visible trait property with the declaring trait, which can be a transitive supertrait.
     pub(in crate::typechecker) fn trait_property_info_resolved_for_adoption(
         &mut self,
         adoption: &TypeBoundInfo,
         property: &str,
         ambiguity_span: Span,
-    ) -> Option<PropertyInfo> {
+    ) -> Option<(String, PropertyInfo)> {
         let root = self.lookup_trait_adoption_info(adoption)?.clone();
         let root_info = if adoption.type_args.is_empty() {
             root
@@ -258,26 +258,22 @@ impl TypeChecker {
             .map(|(_, origin, info)| (origin, info))
             .collect();
         let filtered = self.filter_supertrait_dominated_property_entries(matching);
-        match filtered.as_slice() {
-            [] => None,
-            [(_, info)] => Some(info.clone()),
-            rest => {
-                let exp0 = &rest[0].1;
-                let all_mutually_compat = rest.iter().all(|(_, e)| {
-                    self.types_compatible(&exp0.return_type, &e.return_type)
-                        && self.types_compatible(&e.return_type, &exp0.return_type)
-                });
-                if !all_mutually_compat {
-                    self.errors.push(errors::trait_property_conflict(
-                        &rest[0].0,
-                        &rest[1].0,
-                        property,
-                        ambiguity_span,
-                    ));
-                    return None;
-                }
-                Some(exp0.clone())
+        let ((origin, selected), remaining) = filtered.split_first()?;
+        if let Some((other_origin, _)) = remaining.first() {
+            let compatible = remaining.iter().all(|(_, other)| {
+                self.types_compatible(&selected.return_type, &other.return_type)
+                    && self.types_compatible(&other.return_type, &selected.return_type)
+            });
+            if !compatible {
+                self.errors.push(errors::trait_property_conflict(
+                    origin,
+                    other_origin,
+                    property,
+                    ambiguity_span,
+                ));
+                return None;
             }
         }
+        filtered.into_iter().next()
     }
 }

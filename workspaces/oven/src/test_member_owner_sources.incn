@@ -1,0 +1,134 @@
+"""Verify that member reads use their declaring source and reach the current native program."""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from compiler_source_projection import compiled_owner_source, project_source, signature_record
+from files import make_directory, write
+from lowering_record_fixtures import stop_example_engine
+from scratch import scratch_directory
+
+
+const SHAPES: str = """pub model Square:
+    pub side: int
+    sides_count: int = 4
+
+    pub property perimeter -> int:
+        return self.side * self.sides_count
+
+
+pub def area(square: Square) -> int:
+    return square.side * square.side
+
+
+pub def sides(square: Square) -> list[int]:
+    return [square.side, square.side, square.side, square.side]
+"""
+
+const ENTRIES: str = """[project]
+name = "member_source_app"
+version = "0.1.0"
+
+[project.scripts]
+main = "src/main.incn"
+second = "src/second.incn"
+"""
+
+
+pub def test_members_select_their_exact_declaring_source() -> Result[None, str]:
+    """Same-named members bind to their own nominal, preserving granular stored field and default sources."""
+    path = "src/shapes.incn"
+    mut source = SHAPES + "\n\npub model Other:\n    property perimeter -> int:\n        return 17\n"
+    source += "\n\ndef perimeter() -> int:\n    return 23\n"
+    projection = project_source("member_source_app", path, source)?
+    for member, identity, facet in [
+        ("perimeter", "member/property:shapes::perimeter#in(model:shapes::Square)[0]", "model:Square"),
+        ("perimeter", "member/property:shapes::perimeter#in(model:shapes::Other)[0]", "model:Other"),
+        ("side", "member/field:shapes::side#in(model:shapes::Square)[0]", "field:model:Square:side"),
+        (
+            "sides_count",
+            "member/field:shapes::sides_count#in(model:shapes::Square)[0]",
+            "default:model:Square:sides_count",
+        ),
+    ]:
+        owner = compiled_owner_source(projection, "shapes", member, identity)?
+        assert owner.key.facet == facet, f"{identity} selected {owner.key.facet}"
+    missing = "member/property:shapes::perimeter#in(model:shapes::Missing)[0]"
+    assert compiled_owner_source(projection, "shapes", "perimeter", missing).is_err()
+
+    identity = "member/property:shapes::perimeter#in(model:shapes::Square)[0]"
+    original = compiled_owner_source(projection, "shapes", "perimeter", identity)?
+    unrelated = project_source("member_source_app", path, source.replace("return 17", "return 18"))?
+    edited = project_source("member_source_app", path, source.replace("self.side *", "self.side +"))?
+    for projected, changed in [(unrelated, false), (edited, true)]:
+        owner = compiled_owner_source(projected, "shapes", "perimeter", identity)?
+        assert (signature_record(owner).digest() != signature_record(original).digest()) == changed
+    return Ok(None)
+
+
+pub def test_property_owner_edits_reach_native_readers() -> Result[None, str]:
+    """Two entry points use a shared provider, and its property edits and removal reach the second in one Bakery."""
+    scratch = scratch_directory()?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    for boundary in ["project", "path"]:
+        root = scratch.path().joinpath(boundary)
+        store = root.joinpath("bakery")
+        app, shapes = property_project(root, boundary == "path")?
+        result = property_edits(binary, app, store, shapes)
+        stopped = stop_example_engine(binary, store)
+        result?
+        stopped?
+    return Ok(None)
+
+
+def property_project(root: Path, path_dependency: bool) -> Result[tuple[Path, Path], str]:
+    """Write the same two readers against an internal project library or a workspace member Loaf."""
+    app = root.joinpath("app")
+    make_directory(app.joinpath("src"))?
+    mut manifest = f"{ENTRIES}"
+    mut source = app.joinpath("src/shapes.incn")
+    mut module = "shapes"
+    if path_dependency:
+        library = root.joinpath("shapes")
+        make_directory(library.joinpath("src"))?
+        write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"shapes\"]\n")?
+        write(library.joinpath("loaf.toml"), "[project]\nname = \"shapes\"\nversion = \"0.1.0\"\n")?
+        manifest += "\n[dependencies]\nshapes = { path = \"../shapes\" }\n"
+        source = library.joinpath("src/lib.incn")
+        module = "pub::shapes"
+    write(app.joinpath("loaf.toml"), manifest)?
+    write(source, SHAPES)?
+    write(
+        app.joinpath("src/main.incn"),
+        f"from {module} import Square, area\n\n\ndef main() -> None:\n    println(str(area(Square(side=3))))\n",
+    )?
+    write(
+        app.joinpath("src/second.incn"),
+        f"from {module} import Square, sides\n\n\ndef main() -> None:\n"
+        + "    square = Square(side=2)\n    println(str(sides(square)))\n    println(str(square.perimeter))\n",
+    )?
+    return Ok((app, source))
+
+
+def property_edits(binary: str, app: Path, store: Path, shapes: Path) -> Result[None, str]:
+    """Compare native output after replacing the property body, then require a fresh diagnostic after removal."""
+    assert run_reader(binary, app, store, "src/main.incn")? == "9\n"
+    assert run_reader(binary, app, store, "src/second.incn")? == "[2, 2, 2, 2]\n8\n"
+    edited = SHAPES.replace("self.side *", "self.side +")
+    write(shapes, edited)?
+    assert run_reader(binary, app, store, "src/second.incn")? == "[2, 2, 2, 2]\n6\n"
+    write(shapes, edited.replace("property perimeter", "property around"))?
+    match run_reader(binary, app, store, "src/second.incn"):
+        Err(reason) => assert "has no field 'perimeter'" in reason, reason
+        Ok(output) => return Err(f"a removed property still printed {output}")
+    return Ok(None)
+
+
+def run_reader(binary: str, app: Path, store: Path, entry: str) -> Result[str, str]:
+    """Run one entry against the same captured-source Bakery and return its exact native output."""
+    outcome = Command.new(binary).current_dir(app.0).env("INCAN_BAKERY", store.0)
+        .args(["run", entry]).output().map_err((error) => str(error))?
+    if not outcome.status.success():
+        return Err(from_utf8(outcome.stderr).map_err((error) => str(error))?)
+    return from_utf8(outcome.stdout).map_err((error) => str(error))

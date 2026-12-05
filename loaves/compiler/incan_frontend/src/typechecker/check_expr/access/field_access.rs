@@ -197,7 +197,7 @@ impl TypeChecker {
         None
     }
 
-    /// Resolve a declared computed property on a nominal user-defined type, applying generic substitutions.
+    /// Resolve a computed property with the nominal source owner its checked reference must retain.
     pub(super) fn resolve_nominal_property_type(
         &mut self,
         type_name: &str,
@@ -222,9 +222,6 @@ impl TypeChecker {
         } else {
             info.return_type.clone()
         };
-        if let Some(identity) = identity {
-            self.type_info.record_resolved_identity(span, identity);
-        }
         if inaccessible {
             self.errors.push(errors::private_property(
                 self.diagnostic_nominal_name(type_name),
@@ -232,6 +229,9 @@ impl TypeChecker {
                 span,
             ));
             return Some(ResolvedType::Unknown);
+        }
+        if let Some(identity) = identity {
+            self.record_nominal_member_identity(type_name, span, identity);
         }
         self.type_info
             .record_computed_property_access(span, type_name, property);
@@ -260,7 +260,7 @@ impl TypeChecker {
         }
     }
 
-    /// Resolve a computed property on an active generic placeholder bound (`T with Trait[...]`).
+    /// Resolve a property on an active generic bound and retain the trait requirement as the source owner.
     pub(super) fn resolve_generic_placeholder_property(
         &mut self,
         placeholder_name: &str,
@@ -272,9 +272,10 @@ impl TypeChecker {
             .map(<[TypeBoundInfo]>::to_vec)
             .unwrap_or_default();
         for bound in &active_bounds {
-            if let Some(info) = self.trait_property_info_resolved_for_adoption(bound, property, span) {
-                if let Some(identity) = info.identity.clone() {
-                    self.type_info.record_resolved_identity(span, identity);
+            if let Some((declaring_trait, info)) = self.trait_property_info_resolved_for_adoption(bound, property, span)
+            {
+                if let Some(identity) = info.identity {
+                    self.record_nominal_member_identity(&declaring_trait, span, identity);
                 }
                 self.type_info
                     .record_computed_property_access(span, &bound.name, property);
