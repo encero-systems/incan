@@ -1,0 +1,45 @@
+"""
+The journals in which a home records each request that did not go as planned. A release's installed verification
+refuses a verification home that has an entry in either: a release passes because nothing went wrong, not because
+something recovered.
+"""
+
+from std.fs import Path
+from home_paths import home
+
+# Each request a client submitted again after its engine went away.
+pub const RESUBMISSION_JOURNAL: str = "engine-resubmissions"
+# Each request an engine ran again because a record its edit cutoff trusted no longer held.
+pub const STALE_RETRY_JOURNAL: str = "engine-stale-retries"
+# A journal keeps only its newest entries, so a home's record stays bounded.
+pub const RESUBMISSION_ENTRIES: int = 64
+
+
+pub class HomeJournal:
+    """
+    One journal in a home's owners directory. It keeps its newest `RESUBMISSION_ENTRIES` entries, and every writer
+    appends under the journal's lock, so an append that drops the oldest entries never loses one that another writer is
+    adding at the same moment.
+    """
+
+    pub path: Path
+
+    pub def record(self, store: Path, cause: str) -> Result[None, str]:
+        """Append one entry for `store` under the journal's lock, dropping the oldest past the bound."""
+        self.path.parent().mkdir(true, true).map_err((error) => f"cannot {error.message()}")?
+        held = self.path.lock_exclusive().map_err((error) => f"cannot {error.message()}")?
+        mut entries: list[str] = []
+        if self.path.is_file():
+            text = self.path.read_text("utf-8", "strict").map_err((error) => f"cannot {error.message()}")?
+            entries = [entry for entry in text.split("\n") if entry != ""]
+        entries.append(f"{store.0}\t{cause}")
+        kept = entries[max([0, len(entries) - RESUBMISSION_ENTRIES]):]
+        # `held` keeps the lock until the rewrite has returned.
+        return self.path.write_text("\n".join(kept) + "\n", "utf-8", "strict", None).map_err(
+            (error) => f"cannot {error.message()}",
+        )
+
+
+pub def home_journal(name: str) -> Result[HomeJournal, str]:
+    """This home's journal `name`, in its owners directory."""
+    return Ok(HomeJournal(path=home()?.joinpath("owners").joinpath(name)))

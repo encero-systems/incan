@@ -19,7 +19,8 @@ from engine_endpoint import HANDSHAKE_SECONDS, endpoint, handshake, owner_uid, c
 from engine_service import greet
 from engine_channel import Channel, is_control
 from engine_messages import Hello, Submit
-from engine_client import RESUBMISSION_ENTRIES, RequestDelivery, ResubmissionJournal
+from engine_client import RequestDelivery
+from home_journal import RESUBMISSION_ENTRIES, HomeJournal
 from engine_replies import send_refusal
 from engine_state import Identity, ServiceState
 from scratch import scratch_directory
@@ -382,7 +383,7 @@ pub def test_a_coordinator_ended_under_a_live_settlement_leaves_the_store_whole(
     return Ok(None)
 
 
-def linked_home(home: Path) -> Result[Path, str]:
+pub def linked_home(home: Path) -> Result[Path, str]:
     """
     A home of the test's own: each entry links to the installed home's entry of the same name, except `owners`, which
     is its own, so the engines, compiler workers and resubmission journal of its commands are its own.
@@ -419,7 +420,7 @@ def resubmitted_run(
     return Ok((command_proof(outcome.stdout)?, "\n".join(output.split("\n")[1:])))
 
 
-def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
+pub def owner_stop(binary: str, home: Path, store: Path) -> Result[None, str]:
     """
     `oven owner stop` for `home` and `store`, through the `oven` beside `binary`: the engines serving `store` stop and
     the home's compiler workers retire. Naming the store keeps the stop off every other store's engines.
@@ -730,7 +731,7 @@ pub def test_a_client_whose_engine_goes_away_submits_once_more() -> Result[None,
     )
     listener = listen(selected.socket, true)?
     leaving = spawn(() => leave_requests(listener, identity, store, ["", "", "the probe engine refuses this request"]))
-    kept = ResubmissionJournal(path=journal)
+    kept = HomeJournal(path=journal)
     mut lost = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
     twice = lost.answered(submit, connect_with(store, identity, binary).map_err(detail)?)
     mut refused = RequestDelivery(store=store, identity=identity, executable=binary, journal=kept)
@@ -832,7 +833,7 @@ pub def test_clients_recording_at_once_keep_every_entry_of_a_full_journal() -> R
 
 def record_resubmissions(path: Path, client: str) -> Result[None, str]:
     """Record `CONCURRENT_ENTRIES` resubmissions for the store `/client`, one after another."""
-    journal = ResubmissionJournal(path=path)
+    journal = HomeJournal(path=path)
     for index in range(CONCURRENT_ENTRIES):
         journal.record(Path(f"/{client}"), f"lost {index}")?
     return Ok(None)
