@@ -1,6 +1,7 @@
 """
 The installed verifier's teardown leaves no compiler worker of the verification home alive: `oven owner stop` retires
-them, and one that outlives the stop is ended and named in the release's refusal.
+them, and one that outlives the stop is ended and named in the release's refusal. A request a client had to submit again
+because its engine went away refuses the release too.
 """
 
 from rust::std::process import Command, Stdio
@@ -16,7 +17,8 @@ from release_verifier_teardown import finish_installed_verifier
 def test_a_compiler_worker_that_outlives_the_owner_stop_is_ended_and_named() -> Result[None, str]:
     """
     A verification home without workers returns the step's outcome. A process started from the home's toolchains that
-    `oven owner stop` does not retire is ended, and the teardown refuses naming its process and program.
+    `oven owner stop` does not retire is ended, and the teardown refuses naming its process and program. So does an
+    entry in the home's resubmission journal.
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = io_result(temporary.path().resolve())?
@@ -26,6 +28,13 @@ def test_a_compiler_worker_that_outlives_the_owner_stop_is_ended_and_named() -> 
     installed = Path(get_or("INCAN", get_or("INCAN_HOME", "") + "/bin/incan"))
     _ = io_result(installed.copy(oven, true, true))?
     assert finish_installed_verifier(oven.0, Ok(7))? == 7
+    journal = home.joinpath("owners/engine-resubmissions")
+    make_directory(journal.parent())?
+    io_result(journal.write_text("/store\tcannot read frame\n", "utf-8", "strict", None))?
+    match finish_installed_verifier(oven.0, Ok(7)):
+        Ok(_) => return Err("a verification with a resubmitted request passed the teardown")
+        Err(message) => assert "1 request(s) again" in message and "cannot read frame" in message, message
+    io_result(journal.unlink())?
     worker = home.joinpath("toolchains/0.0.0/bin/incan-rustc-driver-test")
     make_directory(worker.parent())?
     # A link, not a copy: macOS refuses to run a copied system program, and the command still names the home's file.

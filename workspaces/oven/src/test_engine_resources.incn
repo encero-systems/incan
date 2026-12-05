@@ -3,12 +3,18 @@ Children run under an enforced grant and end in one typed terminal, settled once
 selects its budget from the host and charges, reports and settles each reservation once.
 """
 
-from rust::std::process import Child, Command
+from rust::std::os::fd import OwnedFd
+from rust::std::os::unix::net import UnixStream
+from rust::std::process import Child, Command, Stdio
 from rust::std::thread import sleep
 from rust::std::time import Duration
 from pub::incan_platform.children import ChildGrant, ChildTerminal, OwnedChild
+from pub::incan_platform.ipc import Connection
 from pub::incan_platform.probes import DeploymentMemory, MemoryPressure, process_table, process_tree_usage
 from core_process import Process
+from engine_channel import Channel
+from engine_slot import Slot
+from engine_wire import zero_id
 from engine_resources import (
     Admission,
     BudgetSettings,
@@ -31,6 +37,8 @@ const POLL_MS: u64 = 5
 const STEP_MS: int = 5
 # Long enough for a child that was told to exit to have exited, before it is reaped.
 const EXIT_SETTLE_MS: u64 = 300
+# A retiring settlement's deadline on the test's clock, in milliseconds.
+const RETIRE_DEADLINE_MS: int = 1000
 
 
 pub def test_a_granted_child_is_ended_at_its_limit() -> Result[None, str]:
@@ -94,6 +102,30 @@ pub def test_a_child_terminal_names_how_that_child_ended() -> Result[None, str]:
     sleep(Duration.from_millis(EXIT_SETTLE_MS))
     assert finished.cancel()?.describe() == "exited 0"
     assert finished.poll()? == Some(true)
+    return Ok(None)
+
+
+pub def test_a_retiring_settlement_that_ignores_its_closed_stream_is_ended_at_its_deadline() -> Result[None, str]:
+    """
+    A retiring settlement is left to exit on its own once its command stream closes. One that ignores the closed
+    stream and sleeps is still running just before its deadline on the coordinator's clock, is ended at the deadline,
+    and is reaped once: its end is the cancellation.
+    """
+    here, peer = UnixStream.pair().map_err((error) => str(error))?
+    stubborn = Command.new("/bin/sleep").arg("30").stdin(Stdio.from(OwnedFd.from(peer))).spawn()
+    mut slot = Slot(
+        identity=zero_id(),
+        process=Process.from_child(stubborn.map_err((error) => str(error))?),
+        channel=Channel(transport=Connection.from_stream(here)),
+    )
+    slot.retire(RETIRE_DEADLINE_MS)
+    sleep(Duration.from_millis(EXIT_SETTLE_MS))
+    if let Some(early) = slot.retired(RETIRE_DEADLINE_MS - 1)?:
+        return Err(f"a settlement that ignores its closed stream ended before its deadline: {early.describe()}")
+    match slot.retired(RETIRE_DEADLINE_MS)?:
+        Some(terminal) => assert terminal.describe() == "cancelled", f"the deadline ended it as {terminal.describe()}"
+        None => return Err("a retiring settlement still ran at its deadline")
+    assert described(slot.process.settle()?) == "cancelled"
     return Ok(None)
 
 

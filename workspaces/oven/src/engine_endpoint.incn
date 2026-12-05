@@ -210,6 +210,11 @@ pub def transport(detail: str) -> Refusal:
     return Refusal(kind=RefusalKind.Transport, detail=detail)
 
 
+pub def engine_gone(root: Path, identity: Identity) -> Result[bool, Refusal]:
+    """Whether the engine of `root` for `identity` has exited: no process holds its lifetime lock."""
+    return service_available(endpoint(root, identity)?.lock)
+
+
 def service_available(path: str) -> Result[bool, Refusal]:
     """Probe and release the lifetime lock before spawning a child that must acquire it itself."""
     available = Path(path).try_lock_exclusive().map_err((error) => transport(error.message()))?

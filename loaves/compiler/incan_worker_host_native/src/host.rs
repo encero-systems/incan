@@ -3,21 +3,21 @@
 //!
 //! A retiring worker withdraws its socket before it sends its last reply, so no later request dials it; it then answers
 //! every request that connected before the withdrawal, each reply marked retired, unless the process is unsafe or its
-//! caller required teardown after one activation. Between requests the worker polls its socket and decides for itself:
-//! it retires once it has been idle for its idle period, or once nothing can reach it any more.
+//! caller required teardown after one activation. Between requests the worker waits on its socket without polling and
+//! decides for itself: it retires once it has been idle for its idle period, or once nothing can reach it any more.
 
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use incan_worker_host_bindings::{
     Clock, Connection, Emitter, Listener, SocketFile, bound_reads, bound_writes, close_connection,
     connection_descriptor, dial, emit_activation, listen, open_emitter, peer_uid, poll_listener, reachable,
-    receive_frame, send_frame, socket_file, socket_owner, trace_begin, withdraw,
+    receive_frame, send_frame, socket_file, socket_owner, trace_begin, wait_for_caller, withdraw,
 };
 
 use crate::endpoint::CallerWatch;
 use crate::lifecycle::{
-    ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, IDLE_SECONDS, Lifecycle, Retirement, lifecycle,
+    ActivationOutcome, Bounds, FOOTPRINT_CEILING, FOOTPRINT_MARGIN, IDLE_SECONDS, Lifecycle, RELEASE_IDLE_MILLIS,
+    Retirement, lifecycle,
 };
 use crate::protocol::{Admission, CompileRequest, MISMATCH, Reply, WorkerCommand, admit, ready_frame, reply_frame};
 use crate::record_protocol::{RecordAdmission, RecordMessage, accept_record_reply, admit_record, record_frame};
@@ -25,12 +25,12 @@ use crate::record_protocol::{RecordAdmission, RecordMessage, accept_record_reply
 /// The seconds a connected caller has to send its request, and to take the reply.
 const READ_SECONDS: u64 = 5;
 const WRITE_SECONDS: u64 = 10;
-/// A test-only setting that lowers, and never raises, the footprint ceiling.
+/// Lower-only bounds for tests and constrained machines, both read once by [`lowered`] when the worker starts: each
+/// shortens its bound and never lengthens it. The footprint ceiling, in bytes.
 const FOOTPRINT_SETTING: &str = "INCAN_WORKER_FOOTPRINT_BOUND";
-/// How long a waiting worker sleeps before it looks for a caller again.
-const POLL_MILLIS: u64 = 2;
-/// Wait more quietly after ordinary idleness while an editor still owns the warm state.
-const RETAINED_POLL_MILLIS: u64 = 32;
+/// The release window, in milliseconds.
+const RELEASE_SETTING: &str = "INCAN_WORKER_RELEASE_BOUND_MILLIS";
+/// How often a waiting worker checks that its socket still reaches it.
 const REACHABILITY_MILLIS: u128 = 1000;
 
 /// What a worker host starts with.
@@ -63,6 +63,16 @@ pub enum Phase {
 pub enum WorkerActivation {
     Compile(CompileRequest),
     Record(RecordMessage),
+    /// The ordinary idle period has passed while retained work keeps the worker: drop what it keeps for the next
+    /// request and keep the process. Handed out once per idle period; nothing is answered.
+    Idle,
+}
+
+/// What waiting for a caller ended with.
+enum Waited {
+    Caller(Connection),
+    Idle,
+    Closed,
 }
 
 /// One worker's socket, its policy state and the activation it is running, if any.
@@ -83,6 +93,8 @@ pub struct WorkerHost {
     active_record_build: bool,
     observer: Option<Emitter>,
     activation_clock: Option<Clock>,
+    /// Whether this idle period's idle turn was handed out; the next activation starts a new period.
+    idle_released: bool,
 }
 
 impl WorkerHost {
@@ -104,8 +116,9 @@ impl WorkerHost {
         }
         while self.phase != Phase::Ended {
             match self.connection() {
-                None => self.phase = Phase::Ended,
-                Some(caller) => {
+                Waited::Closed => self.phase = Phase::Ended,
+                Waited::Idle => return Some(WorkerActivation::Idle),
+                Waited::Caller(caller) => {
                     if let Some(request) = self.receive(caller) {
                         return Some(request);
                     }
@@ -146,6 +159,7 @@ impl WorkerHost {
     /// sent, then send the reply and close the activation.
     fn settle(&mut self, outcome: ActivationOutcome, footprint: i64, live: i64) {
         self.finish_observation();
+        self.idle_released = false;
         // A saved build that handed rustc off completed checking and lowering; rustc runs in its caller's process.
         let succeeded = match &outcome {
             ActivationOutcome::Exited(code) => Some(*code == 0),
@@ -174,6 +188,7 @@ impl WorkerHost {
     /// Apply ordinary worker lifetime policy, then send the already validated record reply.
     fn settle_record(&mut self, reply: RecordMessage, footprint: i64, live: i64) {
         self.finish_observation();
+        self.idle_released = false;
         let settled = self.policy.settle(ActivationOutcome::Exited(0), footprint, false, live);
         if let Some(reason) = settled.retirement {
             self.retire(reason);
@@ -215,28 +230,41 @@ impl WorkerHost {
         })
     }
 
-    /// The next caller: wait for one while serving, retiring once idle or unreachable; take only those already queued
-    /// while draining.
-    fn connection(&mut self) -> Option<Connection> {
+    /// The next caller: wait for one while serving, retiring once idle or unreachable, and handing out the idle turn
+    /// once the release window passes while retained work keeps the worker; take only those already queued while
+    /// draining.
+    fn connection(&mut self) -> Waited {
         let mut reachability = Instant::now();
         while self.phase == Phase::Serving {
             match poll_listener(&mut self.listener) {
-                Ok(Some(found)) => return Some(found),
+                Ok(Some(found)) => return Waited::Caller(found),
                 Ok(None) => {}
                 Err(_) => {
                     // A listener that cannot accept serves nobody; retiring lets the next request start a worker.
                     self.retire(Retirement::Unsafe);
-                    return None;
+                    return Waited::Closed;
                 }
             }
-            let pause = if self.policy.past_ordinary_idle() {
-                RETAINED_POLL_MILLIS
-            } else {
-                POLL_MILLIS
-            };
-            sleep(Duration::from_millis(pause));
+            // Sleep until a caller arrives, the next idle boundary or the next reachability check, so a waiting worker
+            // uses no CPU.
+            let to_check = REACHABILITY_MILLIS.saturating_sub(reachability.elapsed().as_millis());
+            let mut wait = self
+                .policy
+                .until_idle()
+                .min(i64::try_from(to_check).unwrap_or(i64::MAX));
+            if !self.idle_released {
+                wait = wait.min(self.policy.until_release());
+            }
+            if wait_for_caller(&self.listener, wait).is_err() {
+                self.retire(Retirement::Unsafe);
+                return Waited::Closed;
+            }
             if self.policy.idle() {
                 self.retire(Retirement::Idle);
+            } else if !self.idle_released && self.policy.past_release_idle() {
+                // Retained work keeps the process past its release window, but not what the requests left behind.
+                self.idle_released = true;
+                return Waited::Idle;
             } else if reachability.elapsed().as_millis() >= REACHABILITY_MILLIS {
                 reachability = Instant::now();
                 if !reachable(&self.socket) {
@@ -244,10 +272,12 @@ impl WorkerHost {
                 }
             }
         }
-        if self.phase == Phase::Draining {
-            return poll_listener(&mut self.listener).ok().flatten();
+        if self.phase == Phase::Draining
+            && let Ok(Some(found)) = poll_listener(&mut self.listener)
+        {
+            return Waited::Caller(found);
         }
-        None
+        Waited::Closed
     }
 
     /// The request one caller sends, admitted, or `None` when the caller was refused or answered. Only the worker's
@@ -388,7 +418,14 @@ pub fn start(arguments: &[String]) -> Result<WorkerHost, String> {
         ready: arguments[2].clone(),
         home: arguments[3].clone(),
         snapshot_authority: authority,
-        bounds: Bounds::new(IDLE_SECONDS * 1000, FOOTPRINT_MARGIN, footprint_ceiling()),
+        bounds: Bounds {
+            release_idle_millis: lowered(RELEASE_SETTING, RELEASE_IDLE_MILLIS),
+            ..Bounds::new(
+                IDLE_SECONDS * 1000,
+                FOOTPRINT_MARGIN,
+                lowered(FOOTPRINT_SETTING, FOOTPRINT_CEILING),
+            )
+        },
         owner: None,
     })
 }
@@ -425,6 +462,7 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
         active_record_build: false,
         observer: worker_observer(),
         activation_clock: None,
+        idle_released: false,
     };
     // A worker that cannot announce itself is never sent a request.
     if !settings.ready.is_empty() {
@@ -441,13 +479,17 @@ pub fn host_for(settings: &HostSettings) -> Result<WorkerHost, String> {
 /// The next compile request for the compiler entry, or `None` once the worker has retired; a record request here is
 /// a protocol fault.
 pub fn next_request(host: &mut WorkerHost) -> Option<CompileRequest> {
-    match host.next() {
-        Some(WorkerActivation::Compile(request)) => Some(request),
-        Some(WorkerActivation::Record(_)) => {
-            host.protocol_fault();
-            None
+    loop {
+        match host.next() {
+            Some(WorkerActivation::Compile(request)) => return Some(request),
+            Some(WorkerActivation::Record(_)) => {
+                host.protocol_fault();
+                return None;
+            }
+            // A caller that serves compile requests alone keeps nothing for an idle turn to drop.
+            Some(WorkerActivation::Idle) => {}
+            None => return None,
         }
-        None => None,
     }
 }
 
@@ -491,17 +533,22 @@ fn worker_observer() -> Option<Emitter> {
     )
 }
 
-/// The footprint ceiling, lowered by the test-only setting when it is a smaller decimal number of bytes.
-fn footprint_ceiling() -> i64 {
-    let text = environment_or(FOOTPRINT_SETTING);
+/// A bound, lowered by its lower-only `setting` (see [`FOOTPRINT_SETTING`]).
+fn lowered(setting: &str, bound: i64) -> i64 {
+    lowered_bound(&environment_or(setting), bound)
+}
+
+/// `bound`, or the smaller decimal number `text` spells; zero is such a number. Empty, non-numeric and larger values
+/// leave the bound as it is.
+pub(crate) fn lowered_bound(text: &str, bound: i64) -> i64 {
     if !text.is_empty()
         && text.bytes().all(|byte| byte.is_ascii_digit())
-        && let Ok(bound) = text.parse::<i64>()
-        && bound < FOOTPRINT_CEILING
+        && let Ok(lower) = text.parse::<i64>()
+        && lower < bound
     {
-        return bound;
+        return lower;
     }
-    FOOTPRINT_CEILING
+    bound
 }
 
 /// An environment value, or empty when it is unset or not text.

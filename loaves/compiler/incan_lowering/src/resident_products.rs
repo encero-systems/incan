@@ -307,6 +307,20 @@ pub(crate) fn resident_placed(
     Ok((placed, false))
 }
 
+/// Drop every lowering page, placement and restored product this worker keeps, as an idle worker does; the next
+/// request reads its pages again.
+pub fn release_resident() {
+    if let Ok(mut guard) = PLACED.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = PAGES.lock() {
+        *guard = None;
+    }
+    if let Ok(mut guard) = FULL_PAGES.lock() {
+        *guard = None;
+    }
+}
+
 /// What this worker keeps between requests, store by store: the values kept and the bytes they were read from (a
 /// restored product is read from its page's bytes, so it adds none of its own).
 pub fn resident_inventory() -> Vec<(&'static str, usize, u64)> {

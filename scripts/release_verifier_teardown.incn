@@ -18,6 +18,9 @@ const PID_FIELD: int = 0
 const PARENT_FIELD: int = 1
 const STATE_FIELD: int = 2
 const STARTED_FIELD: int = 3
+# The journal in which an Oven client records each request it submitted again because its engine went away
+# (`RESUBMISSION_JOURNAL` in `workspaces/oven/src/engine_client.incn`), in the home's owners directory.
+const RESUBMISSION_JOURNAL: str = "engine-resubmissions"
 
 
 model ProcessRow:
@@ -34,6 +37,8 @@ pub def finish_installed_verifier[T](oven: str, outcome: Result[T, str]) -> Resu
     before returning the step's outcome. `oven` is the verification home's `bin/incan`.
     """
     mut failures: list[str] = []
+    if let Err(message) = require_no_resubmissions(Path(oven).parent().parent()):
+        failures.append(message)
     if let Err(message) = stop_verifier_workers(Path(oven)):
         failures.append(message)
     if let Err(message) = retire_home_workers(Path(oven)):
@@ -44,6 +49,22 @@ pub def finish_installed_verifier[T](oven: str, outcome: Result[T, str]) -> Resu
     match outcome:
         Ok(_) => return Err(message)
         Err(reason) => return Err(reason + "\n" + message)
+
+
+def require_no_resubmissions(home: Path) -> Result[None, str]:
+    """
+    Refuse a verification during which a client submitted a request again because its engine went away: a release
+    passes because nothing ends an engine, not because a client survived it.
+    """
+    journal = home.joinpath("owners").joinpath(RESUBMISSION_JOURNAL)
+    if not journal.is_file():
+        return Ok(None)
+    entries = [line for line in io_result(journal.read_text("utf-8", "strict"))?.split("\n") if line != ""]
+    if len(entries) == 0:
+        return Ok(None)
+    listed = "; ".join(entries)
+    count = len(entries)
+    return Err(f"the installed verification submitted {count} request(s) again after their engine went away: {listed}")
 
 
 def stop_verifier_workers(oven: Path) -> Result[None, str]:

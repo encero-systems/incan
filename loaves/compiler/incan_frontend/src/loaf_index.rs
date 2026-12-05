@@ -42,6 +42,13 @@ pub fn release_retained_loaves() {
     settle_retained_loaves(false);
 }
 
+/// Release every Loaf reading this process keeps, Rust ABI indexes included, and its installed record groups: an idle
+/// worker holds nothing between requests.
+pub fn release_every_loaf_reading() {
+    retained::release_all();
+    compiler_record_set::release_admitted_groups();
+}
+
 /// Release request-owned installed record groups. A continuing worker can keep bounded, generation-guarded path
 /// manifest and executable surface views for its next request.
 pub fn settle_retained_loaves(keep_path_artifacts: bool) {
