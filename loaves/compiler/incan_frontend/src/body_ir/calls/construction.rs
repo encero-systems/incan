@@ -2,9 +2,9 @@
 //! arguments.
 
 use super::{
-    BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, HashSet, IncanType,
-    SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, defaults, fixed_elements,
-    hir_span, nominal_argument_expressions, parameter_types,
+    BodyBuilder, CanonicalSymbolId, CompilerNodeId, DeclaredSlot, DirectCallDeclaration, IncanType,
+    SemanticSourceTargetKind, ValidatedNewtypeCoercionInfo, ast, bir, canonical_builtin, fixed_elements, hir_span,
+    nominal_argument_expressions, parameter_types,
 };
 
 impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
@@ -261,71 +261,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
             self.type_info.declarations.named_type_identities.get(&owner).cloned()
         }
     }
-
-    /// Whether field `slot` of the source-local model or class `owner` declares an effect-free fresh value.
-    ///
-    /// Literal construction is admitted directly. A zero-argument local nominal construction is admitted only when
-    /// every field it omits has the same proof recursively. Missing fields, supplied arguments, cycles, imported
-    /// owners and ordinary calls stay observable and therefore cannot cross a supplied argument's evaluation.
-    pub(super) fn field_default_is_effect_free(&self, owner: &str, slot: usize) -> bool {
-        let Some(declaration) = self.local_nominal_declarations.get(owner) else {
-            return false;
-        };
-        self.function_default_sources
-            .get(owner)
-            .filter(|fields| fields.len() == declaration.fields.len())
-            .and_then(|fields| fields.get(slot))
-            .and_then(|field| field.default.as_ref())
-            .is_some_and(|default| self.default_source_is_effect_free(default, &mut HashSet::new()))
-    }
-
-    /// Prove fresh default construction from source declarations without executing a user callable. A fieldless or
-    /// value enum variant the checker resolved, such as `Kind.Plain`, calls nothing either.
-    fn default_source_is_effect_free(&self, value: &ast::Spanned<ast::Expr>, visiting: &mut HashSet<String>) -> bool {
-        if value.is_literal_construction(&|span| self.type_info.resolved_collection_constructor(span).is_some()) {
-            return true;
-        }
-        if let ast::Expr::Field(base, variant) = &value.node
-            && (self
-                .local_fieldless_enum_variant_target(base, variant, value.span)
-                .is_some()
-                || self.local_value_enum_variant_target(base, value.span).is_some())
-        {
-            return true;
-        }
-        let (owner, arguments) = match &value.node {
-            ast::Expr::Constructor(owner, arguments) => (owner, arguments.as_slice()),
-            ast::Expr::Call(callee, type_arguments, arguments) if type_arguments.is_empty() => {
-                let ast::Expr::Ident(owner) = &callee.node else {
-                    return false;
-                };
-                (owner, arguments.as_slice())
-            }
-            _ => return false,
-        };
-        if !arguments.is_empty() || !visiting.insert(owner.clone()) {
-            return false;
-        }
-        let proven = self
-            .local_nominal_declarations
-            .get(owner)
-            .and_then(|declaration| {
-                self.function_default_sources
-                    .get(owner)
-                    .filter(|fields| fields.len() == declaration.fields.len())
-            })
-            .is_some_and(|fields| {
-                fields.iter().all(|field| {
-                    field
-                        .default
-                        .as_ref()
-                        .is_some_and(|default| self.default_source_is_effect_free(default, visiting))
-                })
-            });
-        visiting.remove(owner);
-        proven
-    }
-
     /// Lower a value the checker coerces into a newtype where it is used (RFC 017).
     ///
     /// Source-local nongeneric chains evaluate the input once and retain every selected hook or predicate before its
@@ -338,41 +273,6 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
         self.lower_newtype_ingress(expr, coercion, scope, out)
-    }
-
-    /// Refuse a supplied computation that would precede an observable omitted default. Canonically matched local
-    /// literal defaults and declaration-owned literal construction have no source effect to reorder.
-    /// The checked local source or declaring frame supplies this evidence; absent or unproven defaults stay refused.
-    pub(super) fn construction_interleaves_default_effects(
-        &self,
-        canonical: Option<&CanonicalSymbolId>,
-        owner: &str,
-        supplied_slots: &[usize],
-        planned: &[(usize, &ast::Spanned<ast::Expr>)],
-    ) -> bool {
-        if supplied_slots.windows(2).any(|pair| pair[0] > pair[1]) {
-            return false;
-        }
-        let declaration = canonical.and_then(|identity| {
-            self.local_nominal_declarations
-                .values()
-                .find(|value| &value.canonical == identity)
-        });
-        let defaults = declaration.and_then(|declaration| declaration.field_default_body.as_deref());
-        let local_source = self
-            .local_nominal_declarations
-            .get(owner)
-            .filter(|source| Some(&source.canonical) == canonical);
-        planned.iter().any(|(slot, expression)| {
-            !matches!(expression.node, ast::Expr::Literal(_))
-                && (0..*slot).any(|prior| {
-                    !supplied_slots.contains(&prior)
-                        && !(local_source.is_some() && self.field_default_is_effect_free(owner, prior))
-                        && defaults
-                            .and_then(|frame| frame.params.get(prior))
-                            .is_none_or(|parameter| !defaults::is_literal_default(&parameter.default))
-                })
-        })
     }
 
     /// Lower a `model`/`class` or plain-newtype construction into a [`bir::AggregateKind::Constructor`] aggregate.
@@ -447,20 +347,10 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         let planned: Vec<(usize, &ast::Spanned<ast::Expr>)> =
             argument_slots.iter().copied().zip(written_exprs).collect();
         let canonical = self.constructed_declaration_identity(callee_span, span);
-        // A native record evaluates the defaults it publishes after the written arguments, as Rust evaluates a struct
-        // update. Elsewhere supplied operands precede deferred defaults; only retained effect-free defaults may cross
-        // that boundary.
+        // A construction evaluates its supplied arguments in the order written, then the defaults of its omitted
+        // fields in declaration order (RFC 122). Body IR records the omitted slots; every consumer evaluates them after
+        // the supplied operands, and a native record evaluates the defaults it publishes the same way.
         let native_owner = self.native_construction_owner(span);
-        if native_owner.is_none()
-            && self.construction_interleaves_default_effects(canonical.as_ref(), name, argument_slots, &planned)
-        {
-            return self.unsupported_operand(
-                format!("model field-default evaluation interleaved with supplied arguments on `{name}`"),
-                scope,
-                hir_span_value,
-                out,
-            );
-        }
         let contextual_types = self.retain_constructor_argument_carriers(canonical.as_ref(), field_count, &planned);
         let single_field =
             self.single_checked_field_ingress(canonical.as_ref(), &planned, field_count, scope, hir_span_value, out);

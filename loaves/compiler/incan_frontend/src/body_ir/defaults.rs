@@ -1,67 +1,9 @@
 //! Lowering a declared parameter default into the form a direct consumer can supply for an omitted argument.
 
 use super::{
-    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, HashSet, HirSourceSpan, IncanCallableParamKind,
-    IncanType, SemanticSourceTargetKind, ast, bir, hir_span, lower_method_body, method_partial_target,
+    AbiV0RuntimeRequirement, BodyBuilder, BodyIrLoweringFacts, HirSourceSpan, IncanCallableParamKind, IncanType,
+    SemanticSourceTargetKind, ast, bir, hir_span, lower_method_body, method_partial_target,
 };
-
-/// Prove that a declaration-owned default constructs only fresh literal data, including checked enum variants.
-/// Publication preserves this proof without source syntax; calls, parameter reads and writes to existing storage
-/// cannot cross a supplied argument's observable evaluation.
-pub(super) fn is_literal_default(default: &bir::CallableParamDefault) -> bool {
-    let bir::CallableParamDefault::Source(computation) = default else {
-        return false;
-    };
-    let mut initialized = HashSet::new();
-    for statement in &computation.stmts {
-        let bir::StatementKind::Assign { place, rvalue } = &statement.kind else {
-            return false;
-        };
-        let bir::PlaceRoot::Local(local) = place.root else {
-            return false;
-        };
-        if !place.projection.is_empty() || initialized.contains(&local) || !literal_default_rvalue(rvalue, &initialized)
-        {
-            return false;
-        }
-        initialized.insert(local);
-    }
-    literal_default_operand(&computation.result, &initialized)
-}
-
-/// Admit literal containers and checked enum variants whose payloads refer only to constants or fresh temporaries.
-/// Variant construction has no user callable; retained enum targets supply its declaration-owned layout.
-fn literal_default_rvalue(value: &bir::Rvalue, initialized: &HashSet<bir::LocalId>) -> bool {
-    match value {
-        bir::Rvalue::Use(operand) => literal_default_operand(operand, initialized),
-        bir::Rvalue::FieldlessEnumVariant(_) | bir::Rvalue::ValueEnumVariant(_) => true,
-        bir::Rvalue::Aggregate(
-            bir::AggregateKind::List
-            | bir::AggregateKind::Set
-            | bir::AggregateKind::Tuple
-            | bir::AggregateKind::EnumVariant(_),
-            elements,
-        ) => elements.iter().all(|element| {
-            matches!(element, bir::ArgumentElement::One(operand) if literal_default_operand(operand, initialized))
-        }),
-        bir::Rvalue::Dict(entries) => entries.iter().all(|entry| {
-            matches!(entry, bir::DictEntry::Pair(key, value)
-                if literal_default_operand(key, initialized) && literal_default_operand(value, initialized))
-        }),
-        _ => false,
-    }
-}
-
-/// Accept immutable constant data and fresh whole temporaries, excluding parameter reads and projections.
-fn literal_default_operand(value: &bir::Operand, initialized: &HashSet<bir::LocalId>) -> bool {
-    match value {
-        bir::Operand::Constant(_) => true,
-        bir::Operand::Place(value) => {
-            value.place.projection.is_empty()
-                && matches!(value.place.root, bir::PlaceRoot::Local(local) if initialized.contains(&local))
-        }
-    }
-}
 
 /// Retain each admitted model or class's field defaults in a declaration-owned frame, evaluated only for omitted slots.
 pub(super) fn attach_nominal_field_defaults(
@@ -78,80 +20,87 @@ pub(super) fn attach_nominal_field_defaults(
         let Some(declaration) = declarations.iter_mut().find(|value| value.name == *name) else {
             continue;
         };
-        if !declaration.has_field_defaults {
-            continue;
+        if declaration.has_field_defaults {
+            declaration.field_default_body = Some(field_default_frame(source.span, fields, declaration, facts));
         }
-
-        // ---- Declaration-local frame ----
-        let span = hir_span(source.span);
-        let mut builder = BodyBuilder::new(
-            facts,
-            IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit),
-        );
-        builder.type_parameters = declaration.type_parameters.clone();
-        let scope = builder.new_scope(None, span);
-
-        // ---- Canonical field slots and deferred computations ----
-        let mut params = Vec::new();
-        for (field, ty) in fields.iter().zip(&declaration.field_types) {
-            let local =
-                builder.declare_new_local(field.node.name.clone(), ty.clone(), scope, hir_span(field.span), &[]);
-            builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
-            params.push(bir::CallableParam {
-                local,
-                kind: IncanCallableParamKind::Normal,
-                name: field.node.name.clone(),
-                ty: ty.clone(),
-                span: hir_span(field.span),
-                default: builder.lower_callable_default(field.node.default.as_ref(), scope),
-                mutable: false,
-                input_access: incan_semantics_core::IncanInputAccess::Inferred,
-                native_owned: false,
-            });
-        }
-
-        // ---- Owned frame metadata; construction selects computations, never this empty block ----
-        if builder
-            .locals
-            .iter()
-            .any(|local| !local.ty.abi_v0_facts().ownership.is_trivially_copy())
-        {
-            builder.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
-        }
-        let named_type_identities =
-            builder.finish_type_identities(super::parameter_types::shared_declared_type_identities(facts.type_info));
-        declaration.field_default_body = Some(Box::new(bir::Body {
-            trait_default_instantiation: None,
-            nominal_instantiation: Vec::new(),
-            type_parameters: Vec::new(),
-            decl_id: declaration.direct_declaration_id.clone(),
-            direct_call_id: declaration.direct_declaration_id.clone(),
-            canonical: Some(declaration.canonical.clone()),
-            implements: Vec::new(),
-            name: declaration.name.clone(),
-            span,
-            return_type: IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit),
-            // Field slots carry no checker callable-representation proof, so consumers refuse function-typed fields.
-            checked_input_profile: None,
-            explicit_input_bindings: Vec::new(),
-            returned_view: None,
-            callable_representation: None,
-            named_type_identities,
-            param_locals: params.iter().map(|param| param.local).collect(),
-            params,
-            locals: builder.locals,
-            scopes: builder.scopes,
-            block: bir::Block {
-                scope,
-                stmts: Vec::new(),
-            },
-            runtime_requirements: builder.runtime_requirements,
-            panic_facts: builder.panic_facts,
-            is_async: false,
-            retired_rust_facade_wire: None,
-            native_attributes: Vec::new(),
-        }));
     }
+}
+
+/// Lower the declaration-local frame whose parameters are the canonical field slots and their deferred defaults.
+fn field_default_frame(
+    source_span: ast::Span,
+    fields: &[ast::Spanned<ast::FieldDecl>],
+    declaration: &bir::NominalDeclaration,
+    facts: &BodyIrLoweringFacts<'_, '_>,
+) -> Box<bir::Body> {
+    // ---- Declaration-local frame ----
+    let span = hir_span(source_span);
+    let mut builder = BodyBuilder::new(
+        facts,
+        IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit),
+    );
+    builder.type_parameters = declaration.type_parameters.clone();
+    let scope = builder.new_scope(None, span);
+
+    // ---- Canonical field slots and deferred computations ----
+    let mut params = Vec::new();
+    for (field, ty) in fields.iter().zip(&declaration.field_types) {
+        let local = builder.declare_new_local(field.node.name.clone(), ty.clone(), scope, hir_span(field.span), &[]);
+        builder.locals[local.index()].origin = bir::LocalOrigin::Parameter;
+        params.push(bir::CallableParam {
+            local,
+            kind: IncanCallableParamKind::Normal,
+            name: field.node.name.clone(),
+            ty: ty.clone(),
+            span: hir_span(field.span),
+            default: builder.lower_callable_default(field.node.default.as_ref(), scope),
+            mutable: false,
+            input_access: incan_semantics_core::IncanInputAccess::Inferred,
+            native_owned: false,
+        });
+    }
+
+    // ---- Owned frame metadata; construction selects computations, never this empty block ----
+    if builder
+        .locals
+        .iter()
+        .any(|local| !local.ty.abi_v0_facts().ownership.is_trivially_copy())
+    {
+        builder.record_runtime_requirement(AbiV0RuntimeRequirement::Allocator);
+    }
+    let named_type_identities =
+        builder.finish_type_identities(super::parameter_types::shared_declared_type_identities(facts.type_info));
+    Box::new(bir::Body {
+        trait_default_instantiation: None,
+        nominal_instantiation: Vec::new(),
+        type_parameters: Vec::new(),
+        decl_id: declaration.direct_declaration_id.clone(),
+        direct_call_id: declaration.direct_declaration_id.clone(),
+        canonical: Some(declaration.canonical.clone()),
+        implements: Vec::new(),
+        name: declaration.name.clone(),
+        span,
+        return_type: IncanType::Primitive(incan_semantics_core::IncanPrimitiveType::Unit),
+        // Field slots carry no checker callable-representation proof, so consumers refuse function-typed fields.
+        checked_input_profile: None,
+        explicit_input_bindings: Vec::new(),
+        returned_view: None,
+        callable_representation: None,
+        named_type_identities,
+        param_locals: params.iter().map(|param| param.local).collect(),
+        params,
+        locals: builder.locals,
+        scopes: builder.scopes,
+        block: bir::Block {
+            scope,
+            stmts: Vec::new(),
+        },
+        runtime_requirements: builder.runtime_requirements,
+        panic_facts: builder.panic_facts,
+        is_async: false,
+        retired_rust_facade_wire: None,
+        native_attributes: Vec::new(),
+    })
 }
 
 /// Retain each admitted model or class's method partials as frames of their target methods whose defaults are the
@@ -255,7 +204,9 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     /// source read, every explicitly unsupported Body-IR form, and a default without a usable canonical type fact
     /// refuse at the default expression's own span. The final condition is deliberately fail-closed: Body IR may
     /// not make an unchecked source default executable by reconstructing source semantics. This leaves a direct
-    /// consumer no reason to consult AST/HIR/typechecker state or legacy execution.
+    /// consumer no reason to consult AST/HIR/typechecker state or legacy execution. `Unknown` is that missing fact;
+    /// `Never` is a checked type, the type of a default that does not return (`code: int = exit(3)`), and lowers
+    /// like any other call: the construction or call that omits it ends there (#3848).
     pub(super) fn lower_callable_default(
         &mut self,
         default_expr: Option<&ast::Spanned<ast::Expr>>,
@@ -312,11 +263,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
                 })
             })
             .or_else(|| {
-                matches!(
-                    self.resolve_ty(default_expr.span),
-                    IncanType::Unknown | IncanType::Never
-                )
-                .then(|| {
+                matches!(self.resolve_ty(default_expr.span), IncanType::Unknown).then(|| {
                     (
                         hir_span(default_expr.span),
                         "default expression lacks a usable typecheck fact".to_string(),

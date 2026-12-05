@@ -1,0 +1,38 @@
+# behavior: a construction that omits a field whose default has type Never evaluates its supplied arguments, then the omitted defaults in declaration order up to that one, and ends there (RFC 122, #3848)
+# expect-stdout:
+#   d supplied
+#   a default
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+def note(label: str, value: int) -> int:
+    """
+    Print `label` and return `value`.
+
+    Args:
+        label: The text to print.
+        value: The value to return.
+
+    Returns:
+        The value.
+    """
+    println(label)
+    return value
+
+
+model Order:
+    """Two defaults with an effect around one that does not return, before a field a caller supplies."""
+
+    a: int = note("a default", 1)
+    code: int = exit(3)
+    c: int = note("c default", 3)
+    d: int
+
+
+def main() -> None:
+    """Construct the model with `d` supplied from a computation."""
+    order = Order(d=note("d supplied", 4))
+    println(order.c)

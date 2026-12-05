@@ -1,0 +1,18 @@
+# behavior: a model field default whose type is Never runs when a construction omits the field, and the program ends there with that call's exit status (#3848)
+# expect-stdout:
+# expect-exit: 3
+
+
+from rust::std::process import exit
+
+
+model Settings:
+    """A field whose default does not return."""
+
+    code: int = exit(3)
+
+
+def main() -> None:
+    """Construct the model with the default omitted; nothing after the construction runs."""
+    settings = Settings()
+    println(settings.code)
