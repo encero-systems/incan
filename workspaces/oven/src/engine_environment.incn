@@ -1,0 +1,109 @@
+"""Transfer a request's invocation environment in bounded, disposable engine pages."""
+
+from engine_channel import Channel
+from engine_messages import EnvironmentPage, EnvironmentRequest, Message
+from engine_replies import send
+from engine_wire import ENVIRONMENT_PAGE_BYTES, Decoder, Refusal, RefusalKind, joined, scalar
+from request_environment import EnvironmentEntry, caller_environment
+
+# Exceeds macOS ARG_MAX and Linux's 6 MiB exec limit, including the length fields instead of envp pointers.
+const ENVIRONMENT_LIMIT: int = 8 * 1024 * 1024
+
+
+pub model EnvironmentReply:
+    """Keep the caller's byte stream only while the settlement is requesting pages."""
+
+    encoded: bytes = b""
+    offset: int = 0
+    done: bool = false
+
+    pub def next(mut self, request: EnvironmentRequest) -> Result[EnvironmentPage, Refusal]:
+        """Answer exactly the next grant, collecting invocation bytes only on the first grant."""
+        if self.done or request.offset != self.offset:
+            return Err(environment_order())
+        if self.offset == 0:
+            self.encoded = encode_entries(caller_environment())
+        end = min([self.offset + ENVIRONMENT_PAGE_BYTES, len(self.encoded)])
+        self.done = end == len(self.encoded)
+        page = EnvironmentPage(offset=self.offset, last=self.done, data=self.encoded[self.offset:end])
+        self.offset = end
+        if self.done:
+            self.encoded = b""
+        return Ok(page)
+
+
+pub def receive_environment(mut channel: Channel, request: bytes) -> Result[Option[list[EnvironmentEntry]], Refusal]:
+    """
+    1. Grant one page at a time, keeping both hops within their data credits.
+    2. Bound the total before appending each page, then decode the complete stream once.
+    """
+    mut encoded: list[u8] = []
+    while true:
+        # 1. A page is solicited for this activation alone.
+        offset = len(encoded)
+        send(channel, request, Message.EnvironmentRequest(EnvironmentRequest(offset=offset)))?
+        match receive_page(channel, request)?:
+            None => return Ok(None)
+            Some(page) =>
+                # 2. Only a final page can be short, including the empty environment.
+                if page.offset != offset or (not page.last and len(page.data) != ENVIRONMENT_PAGE_BYTES):
+                    return Err(environment_order())
+                if len(page.data) > ENVIRONMENT_LIMIT - offset:
+                    return Err(Refusal(kind=RefusalKind.Oversized, detail="environment exceeds the invocation limit"))
+                for byte in page.data:
+                    octet: u8 = byte.wrapping_resize()
+                    encoded.append(octet)
+                if page.last:
+                    return Ok(Some(decode_entries(encoded)?))
+
+
+def receive_page(mut channel: Channel, request: bytes) -> Result[Option[EnvironmentPage], Refusal]:
+    """Consume the exact page or the coordinator's withdrawal of this activation."""
+    while true:
+        frame = channel.receive()?
+        if frame.header.request != request:
+            return Err(environment_order())
+        match frame.message:
+            Message.Ack(_) => pass
+            Message.Cancel(_) => return Ok(None)
+            Message.EnvironmentPage(page) =>
+                channel.acknowledge(frame)?
+                return Ok(Some(page))
+            _ => return Err(environment_order())
+
+
+pub def encode_entries(entries: list[EnvironmentEntry]) -> bytes:
+    """Keep every pair in platform order, including repeated names and non-Unicode bytes."""
+    mut fields: list[bytes] = []
+    for entry in entries:
+        fields.append(scalar(len(entry.name), 4))
+        fields.append(entry.name)
+        fields.append(scalar(len(entry.value), 4))
+        fields.append(entry.value)
+    return joined(fields)
+
+
+pub def decode_entries(encoded: bytes) -> Result[list[EnvironmentEntry], Refusal]:
+    """Check lengths before slicing and retain the ordered pairs through Rust preparation."""
+    mut reader = Decoder(raw=encoded)
+    mut entries: list[EnvironmentEntry] = []
+    while reader.remaining() > 0:
+        name = reader.binary()?
+        value = reader.binary()?
+        if has_nul(name) or has_nul(value):
+            return Err(Refusal(kind=RefusalKind.Schema, detail="NUL in invocation environment"))
+        entries.append(EnvironmentEntry(name=name, value=value))
+    return Ok(entries)
+
+
+def has_nul(raw: bytes) -> bool:
+    """NUL cannot occur inside a Unix environment entry."""
+    for octet in raw:
+        if octet == 0u8:
+            return true
+    return false
+
+
+pub def environment_order() -> Refusal:
+    """A page must belong to the activation and offset the settlement granted."""
+    return Refusal(kind=RefusalKind.Sequence, detail="unexpected invocation environment page or grant")

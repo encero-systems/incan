@@ -8,7 +8,7 @@ from std.environ import get_or
 from apple_sdk import sdk_paths, selected_sdk
 from compiler_facts import admit_fact, fact_identity
 from frozen_inputs import observation as admitted_observation
-from observation import file_metadata
+from observation import file_metadata, trace
 from std.fs import Path
 from view_lock import project_view_paths, read_view_locks
 from std.hash import sha256
@@ -837,7 +837,9 @@ pub def invoke_rustc(
         Ok(result) =>
             if result.status.success():
                 return Ok(None)
+            trace(f"Rust compile failed: unit={unit}")
             detail = decoded(result.stderr)
             # A read the admitted copy cannot answer says which file the Loaf's facets left out.
             notes = "".join([f"{line}\n" for line in unselected_reads(detail)?])
-            return Err(f"rustc failed for {unit}:\n{GitStore.authored_spelling(detail)?}{notes}")
+            diagnostic = GitStore.authored_spelling(detail)? + notes
+            return Err(f"rustc failed for {unit}:\n{diagnostic}")

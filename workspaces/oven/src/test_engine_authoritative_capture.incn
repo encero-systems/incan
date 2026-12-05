@@ -10,11 +10,12 @@ from pub::incan_platform.store import Lookup, Snapshot, begin, commit, keys_with
 from engine_capture import BuildEpoch
 from engine_channel import Channel
 from engine_client import service_generation, service_identity
+from engine_environment import EnvironmentReply
 from engine_epoch_records import read_epoch, read_head
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Submit
 from engine_programs import program_handle, selected_program
 from engine_protocol_fixtures import await_exit, await_service, detail, json_text_is, launch_service, release_service_result
-from engine_replies import refusal_code
+from engine_replies import refusal_code, send
 from engine_wire import RefusalKind, joined, scalar
 from files import make_directory, parse_json, read, write
 from git_fixtures import GitFixture, route
@@ -95,18 +96,18 @@ def verify_rust_program(binary: str, root: Path, dependency: bool) -> Result[Non
 def rust_requests(mut channel: Channel, store: Path, source: Path, library: Path, value: int) -> Result[None, str]:
     """Verify that a settled replay notices Rust-only edits and selects the new executable exactly once."""
     write(library, f"pub fn value() -> i64 {{ {value} }}\n")?
-    _ = completed_request(channel, store, source, 1, f"{value}\n".encode("utf-8"))?
-    warm, selected = completed_request(channel, store, source, 2, f"{value}\n".encode("utf-8"))?
+    _ = completed_request(channel, store, source, 1, f"{value}\n".encode("utf-8"), native=true)?
+    warm, selected = completed_request(channel, store, source, 2, f"{value}\n".encode("utf-8"), native=true)?
     assert warm.input(library.0) is not None
     write(library, f"pub fn value() -> i64 {{ {value + 1} }}\n")?
-    edited, rebuilt = completed_request(channel, store, source, 3, f"{value + 1}\n".encode("utf-8"))?
+    edited, rebuilt = completed_request(channel, store, source, 3, f"{value + 1}\n".encode("utf-8"), native=true)?
     assert edited.identity()? != warm.identity()? and rebuilt.digest != selected.digest
-    repeated, replayed = completed_request(channel, store, source, 4, f"{value + 1}\n".encode("utf-8"))?
+    repeated, replayed = completed_request(channel, store, source, 4, f"{value + 1}\n".encode("utf-8"), native=true)?
     assert repeated == edited and replayed.digest == rebuilt.digest
     extra = library.parent().joinpath("extra.rs")
     write(extra, f"pub fn next() -> i64 {{ {value + 2} }}\n")?
     write(library, "mod extra;\npub fn value() -> i64 { extra::next() }\n")?
-    extended, _ = completed_request(channel, store, source, 5, f"{value + 2}\n".encode("utf-8"))?
+    extended, _ = completed_request(channel, store, source, 5, f"{value + 2}\n".encode("utf-8"), native=true)?
     assert extended.input(extra.0) is not None
     return Ok(None)
 
@@ -178,13 +179,15 @@ def submitted(mut channel: Channel, source: Path, turn: int) -> Result[bytes, st
 
 
 def completed_request(
-    mut channel: Channel, store: Path, source: Path, turn: int, stdout: bytes,
+    mut channel: Channel, store: Path, source: Path, turn: int, stdout: bytes, native: bool = false,
 ) -> Result[tuple[BuildEpoch, Snapshot], str]:
     """Correlate the one wire capture with the durable selected epoch and pinned program result."""
     request = submitted(channel, source, turn)?
     mut accepted = false
     mut capture_identity = ""
-    for _index in range(8):
+    mut reply = EnvironmentReply()
+    mut saw_environment = false
+    while true:
         frame = channel.receive().map_err(detail)?
         channel.acknowledge(frame).map_err(detail)?
         assert frame.header.request == request
@@ -192,17 +195,22 @@ def completed_request(
             Message.Accepted(_) =>
                 assert not accepted
                 accepted = true
+            Message.EnvironmentRequest(grant) =>
+                assert accepted and native and capture_identity == "", "source-only request asked for invocation values"
+                page = reply.next(grant).map_err(detail)?
+                send(channel, request, Message.EnvironmentPage(page)).map_err(detail)?
+                saw_environment = true
             Message.Captured(value) =>
                 assert accepted and capture_identity == "" and value.snapshot != ""
                 capture_identity = value.epoch
             Message.Complete(value) =>
                 assert capture_identity != ""
+                assert saw_environment == native
                 selected = check_selected(store, capture_identity, value, stdout)
                 release_service_result(channel, request)?
                 return selected
             Message.Refused(value) => return Err(value.detail)
             _ => pass
-    return Err("named-project request did not complete")
 
 
 def check_selected(store: Path, capture_identity: str, complete: Complete, stdout: bytes) -> Result[tuple[BuildEpoch, Snapshot], str]:

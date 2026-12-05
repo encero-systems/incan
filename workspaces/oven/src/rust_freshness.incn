@@ -449,6 +449,11 @@ pub def environment_observation(name: str) -> Result[str, str]:
     return environment_digest(environment_value(name)?)
 
 
+pub def refresh_environment(witnesses: list[tuple[str, str]]) -> Result[list[tuple[str, str]], str]:
+    """Refresh only the names reported by the selected compiler inputs."""
+    return Ok([(name, environment_observation(name)?) for name, _ in witnesses])
+
+
 def environment_digest(value: Option[str]) -> Result[str, str]:
     """Keep the original diagnostic-witness format and distinguish absence from an empty value."""
     match value:

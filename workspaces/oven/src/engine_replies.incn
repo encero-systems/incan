@@ -37,11 +37,11 @@ pub def send_request_refusal(
     body_size = 14 + len(command.encode("utf-8")) + len(detail)
     if body_size <= MAX_PAYLOAD:
         return send_refusal(channel, request, reason, command)
-    prefix = store.joinpath("engine/console").joinpath(f"{hexlify(request)}-refusal").0
+    prefix = refusal_console(store, request)
     Path(f"{prefix}.err")
         .write_text(reason.detail, "utf-8", "strict", None)
-        .map_err((error) => transport(f"cannot retain engine refusal: {error.message()}"))?
-    send(channel, request, Message.Event(Event(status="Console", trace_handle=prefix)))?
+        .map_err((error) => transport(f"cannot spool engine refusal: {error.message()}"))?
+    send(channel, request, Message.Event(Event(status="RefusalConsole", trace_handle=prefix)))?
     return send_refusal(
         channel,
         request,
@@ -51,6 +51,11 @@ pub def send_request_refusal(
         ),
         command,
     )
+
+
+pub def refusal_console(store: Path, request: bytes) -> str:
+    """The request-local console prefix for a refusal too large for a control frame."""
+    return store.joinpath("engine/console").joinpath(f"{hexlify(request)}-refusal").0
 
 
 pub def refusal_code(kind: RefusalKind) -> int:

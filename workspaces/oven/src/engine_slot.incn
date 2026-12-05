@@ -71,6 +71,8 @@ pub class Slot:
     pub process: Process
     pub channel: Channel
     pub active: Option[Activation] = None
+    # A settlement that has reached Rust preparation grants one page at a time.
+    pub environment_offset: Option[int] = None
     pub releasing: Option[LeaseRelease] = None
     pub closed: bool = false
     # The reservation its active unit holds, returned when the unit or the process ends, whichever is first.

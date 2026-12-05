@@ -4,6 +4,7 @@ from rust::std::string import String as RustString
 
 pub const HEADER_SIZE: int = 64
 pub const MAX_PAYLOAD: int = 65536
+pub const ENVIRONMENT_PAGE_BYTES: int = MAX_PAYLOAD - 11
 pub const DATA_CREDITS: int = 8
 pub const CONTROL: int = 1
 const MAGIC: str = "INCENG01"

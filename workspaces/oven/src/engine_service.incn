@@ -24,6 +24,8 @@ from engine_endpoint import (
     transport,
     withdraw_endpoint,
 )
+from engine_environment import environment_order
+from engine_messages import Cancel, EnvironmentPage, EnvironmentRequest
 from engine_messages import Accepted, Cancelled, Event, Message, Refused, BindingOutcome, EffectDisposition
 from engine_state import Identity, Interest, ServiceState, records_generation
 from engine_slot import Activation, Lease, LeaseRelease, Queued, Slot
@@ -31,7 +33,7 @@ from engine_settlement import SettlementProgram
 from engine_programs import read_program
 from engine_messages import Resolve, Resolution
 from engine_messages import Submit
-from engine_replies import send, send_refusal
+from engine_replies import refusal_console, send, send_refusal
 pub from engine_replies import refusal_code
 from engine_resources import (
     Admission,
@@ -67,13 +69,36 @@ const COMPILER_GENERATION_ARGUMENT: int = 4
 const IDLE_SECONDS_ARGUMENT: int = 5
 
 
+pub model RefusalConsole:
+    """A delivered refusal console held until the caller acknowledges or disconnects."""
+
+    pub sequence: u64
+    pub prefix: str
+
+
 pub class Client:
-    """A client's bounded volatile interests; disconnect releases exactly these reader pins and requests."""
+    """A client's bounded interests, pins, and pending refusal consoles."""
 
     pub channel: Channel
     pub pending: list[Interest] = []
     pub pins: list[Lease] = []
+    # Oversized refusal consoles await consumption, bounded by the channel's outstanding data credits.
+    pub refusal_consoles: list[RefusalConsole] = []
     pub closed: bool = false
+
+    pub def consume_refusal_console(mut self, sequence: u64) -> None:
+        """Withdraw a refusal spool once its console frame is acknowledged."""
+        for console in self.refusal_consoles:
+            if console.sequence == sequence:
+                discard_file(Path(f"{console.prefix}.err"))
+                self.refusal_consoles = [pending for pending in self.refusal_consoles if pending.sequence != sequence]
+                return
+
+    pub def discard_refusal_consoles(mut self) -> None:
+        """Withdraw any refusal spools the caller left unread."""
+        for console in self.refusal_consoles:
+            discard_file(Path(f"{console.prefix}.err"))
+        self.refusal_consoles = []
 
 
 class Greeting:
@@ -358,7 +383,11 @@ class Coordinator:
             mut slot = self.slots[index]
             end = self.retire_slot(slot)
             self.settle_charge(slot, end)
+            if let Some(active) = slot.active:
+                self.discard_unrelayed_refusal(active.request)
             self.slots[index] = slot
+        for index in range(len(self.clients)):
+            self.clients[index].discard_refusal_consoles()
 
     def retire_slot(mut self, mut slot: Slot) -> ReservationEnd:
         """Wait for a retiring slot's child to end on its own, ending it at its deadline, and return that end."""
@@ -407,8 +436,11 @@ class Coordinator:
         """Handle public lifecycle controls and verify that requests and pins belong to this client."""
         request = frame.header.request
         match frame.message:
-            Message.Ack(_) => return Ok(None)
+            Message.Ack(ack) =>
+                client.consume_refusal_console(ack.sequence)
+                return Ok(None)
             Message.Submit(submit) => return self.accept(client, request, submit)
+            Message.EnvironmentPage(page) => return self.forward_environment(client.channel.session, request, page)
             Message.Cancel(cancel) => return self.cancel(client, request, cancel.interest_token)
             Message.Pin(pin) =>
                 for held in client.pins:
@@ -477,6 +509,7 @@ class Coordinator:
         if token not in [item.token for item in client.pending]:
             return Err(Refusal(kind=RefusalKind.Identity, detail="interest belongs to another client or is complete"))
         self.detach(client, request, token)?
+        self.abandon_environment(client.channel.session, request)
         self.resources.detached(token)
         mut effects = EffectDisposition.Pending
         if token in [work.token for work in self.waiting]:
@@ -503,12 +536,14 @@ class Coordinator:
         """Drop queued work and send releases for this client without waiting for another unit to finish."""
         for pending in client.pending:
             _ = self.state.detach(pending.request, pending.token)
+            self.abandon_environment(client.channel.session, pending.request)
             self.resources.detached(pending.token)
         self.waiting = [work for work in self.waiting if work.session != client.channel.session]
         for held in client.pins:
             self.releases.append(LeaseRelease(lease=held))
         client.pending = []
         client.pins = []
+        client.discard_refusal_consoles()
         client.closed = true
         _ = client.channel.transport.close()
 
@@ -675,6 +710,7 @@ class Coordinator:
                 match frame.message:
                     Message.Complete(value) =>
                         slot.active = None
+                        slot.environment_offset = None
                         self.settle_charge(slot, ReservationEnd.Completed)
                         if value.binding_outcome == BindingOutcome.Selected:
                             lease = Some(
@@ -688,23 +724,78 @@ class Coordinator:
                             )
                     Message.Refused(_) =>
                         slot.active = None
+                        slot.environment_offset = None
                         self.settle_charge(slot, ReservationEnd.Refused)
+                    Message.EnvironmentRequest(grant) => return self.grant_environment(slot, active, grant)
                     Message.Captured(_) => fault_at(FaultBoundary.Relaying)
                     Message.Event(_) => pass
                     _ => return Err(transport("unexpected settlement reply"))
                 self.relay_to_client(active, frame.message, lease, slot.active is None)
                 return Ok(None)
 
-    def relay_to_client(mut self, active: Activation, message: Message, lease: Option[Lease], terminal: bool) -> None:
-        """Discard a detached reply and release its lock, or finish the connected client's exact interest."""
+    def grant_environment(
+        mut self, mut slot: Slot, active: Activation, grant: EnvironmentRequest,
+    ) -> Result[None, Refusal]:
+        """Forward a private grant only to its still-attached caller."""
+        if slot.environment_offset is not None:
+            return Err(environment_order())
         if let Some(index) = self.client_index(active.work.session):
             mut client = self.clients[index]
             if active.work.token in [item.token for item in client.pending]:
+                reply = Message.EnvironmentRequest(grant)
+                if send(client.channel, active.work.request, reply).is_ok():
+                    slot.environment_offset = Some(grant.offset)
+                    self.clients[index] = client
+                    return Ok(None)
+                self.close_client(client)
+                self.clients[index] = client
+        return send(slot.channel, active.request, Message.Cancel(Cancel(interest_token=active.work.token)))
+
+    def forward_environment(mut self, session: bytes, request: bytes, page: EnvironmentPage) -> Result[None, Refusal]:
+        """Relay a granted page immediately; the coordinator never retains the invocation bytes."""
+        for index in range(len(self.slots)):
+            mut slot = self.slots[index]
+            if let Some(active) = slot.active:
+                if active.work.session == session and active.work.request == request:
+                    if slot.environment_offset != Some(page.offset):
+                        return Err(environment_order())
+                    send(slot.channel, active.request, Message.EnvironmentPage(page))?
+                    slot.environment_offset = None
+                    self.slots[index] = slot
+                    return Ok(None)
+        return Err(environment_order())
+
+    def abandon_environment(mut self, session: bytes, request: bytes) -> None:
+        """Wake a settlement that needs a page whose caller cancelled or disconnected."""
+        for index in range(len(self.slots)):
+            mut slot = self.slots[index]
+            if slot.environment_offset is None:
+                continue
+            if let Some(active) = slot.active:
+                if active.work.session == session and active.work.request == request:
+                    _ = send(slot.channel, active.request, Message.Cancel(Cancel(interest_token=active.work.token)))
+                    slot.environment_offset = None
+                    self.slots[index] = slot
+                    return
+
+    def relay_to_client(mut self, active: Activation, message: Message, lease: Option[Lease], terminal: bool) -> None:
+        """Discard a detached reply and release its lock, or finish the connected client's exact interest."""
+        mut console = ""
+        if let Message.Event(event) = message:
+            if event.status == "RefusalConsole":
+                console = event.trace_handle
+        if let Some(index) = self.client_index(active.work.session):
+            mut client = self.clients[index]
+            if active.work.token in [item.token for item in client.pending]:
+                if console != "":
+                    client.refusal_consoles.append(RefusalConsole(sequence=client.channel.sent, prefix=console))
                 delivered = self.reply(client, active.work, message, lease, terminal)
                 if delivered.is_err():
                     self.close_client(client)
                 self.clients[index] = client
                 return
+        if console != "":
+            discard_file(Path(f"{console}.err"))
         if let Some(held) = lease:
             self.releases.append(LeaseRelease(lease=held, admitted=false))
 
@@ -751,6 +842,7 @@ class Coordinator:
         _ = flush_trace()
         self.settle_charge(slot, end)
         if let Some(active) = take(slot.active):
+            self.discard_unrelayed_refusal(active.request)
             self.relay_to_client(active, refusal_reply(reason), None, true)
         if let Some(pending) = take(slot.releasing):
             self.released(pending)
@@ -761,6 +853,15 @@ class Coordinator:
                     _ = self.state.release(held.token)
             client.pins = [pin for pin in client.pins if pin.slot != slot.identity]
             self.clients[index] = client
+
+    def discard_unrelayed_refusal(self, request: bytes) -> None:
+        """Recover a refusal spool whose settlement stopped before it could hand it off."""
+        console = refusal_console(self.state.store, request)
+        for client in self.clients:
+            for pending in client.refusal_consoles:
+                if pending.prefix == console:
+                    return
+        discard_file(Path(f"{console}.err"))
 
     def client_index(self, session: bytes) -> Option[int]:
         """Look up a live client by its authenticated session, never by an untrusted request id alone."""

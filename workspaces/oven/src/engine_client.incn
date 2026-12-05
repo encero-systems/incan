@@ -15,12 +15,13 @@ from core_process import executable
 from compiler_worker import collect_console, relay_console
 from engine_channel import Channel, SendOutcome
 from engine_endpoint import connect, connect_with, engine_gone, owner_uid
+from engine_environment import EnvironmentReply
 from engine_epochs import probe_submit
-from request_environment import caller_environment
 from engine_messages import BindingOutcome, Complete, CompletionStatus, Message, Release, Submit
 from engine_lowering_evidence import ProofSelection
 from engine_programs import read_program, program_handle, selected_program, restore_program
 from engine_proofs import report
+from engine_replies import send as report_send
 from engine_state import Identity
 pub from engine_state import service_generation
 from engine_wire import Refusal, RefusalKind
@@ -111,7 +112,6 @@ pub def submit_check(
         options="json",
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
-        environment=Some(caller_environment()),
     )
     send(channel, request, Message.Submit(submit))?
     console_capture["capturing"] = "yes"
@@ -261,7 +261,6 @@ def execute_in(
         observation_policy=policy,
         directory=working_directory().unwrap_or(""),
         unit_options=unit_options,
-        environment=Some(caller_environment()),
     )
     # 2. Execution is impossible before a real captured epoch and a successful selected native result.
     mut delivery = RequestDelivery(
@@ -524,6 +523,8 @@ def await_answer(mut channel: Channel, request: bytes) -> Result[tuple[Complete,
     """
     mut interest = ""
     mut captured = false
+    mut refusal_console: Option[str] = None
+    mut environment = EnvironmentReply()
     while true:
         frame = channel.receive().map_err(stream_lost)?
         if frame.header.request != request:
@@ -537,8 +538,16 @@ def await_answer(mut channel: Channel, request: bytes) -> Result[tuple[Complete,
                 if interest == "" or value.epoch == "" or value.snapshot == "":
                     return Err(Lost(detail="engine captured without accepted inputs"))
                 captured = true
+            Message.EnvironmentRequest(grant) =>
+                if interest == "" or captured:
+                    return Err(Lost(detail="engine requested invocation values outside native preparation"))
+                page = environment.next(grant).map_err(stream_lost)?
+                report_send(channel, request, Message.EnvironmentPage(page)).map_err(stream_lost)?
             Message.Event(event) =>
-                if event.status == "Console":
+                if event.status == "RefusalConsole":
+                    streams = collect_console(event.trace_handle).map_err(answer)?
+                    refusal_console = Some(streams[1])
+                elif event.status == "Console":
                     if console_capture.get("capturing", "") == "yes":
                         streams = collect_console(event.trace_handle).map_err(answer)?
                         console_capture["captured"] = console_capture.get("captured", "") + streams[0]
@@ -560,7 +569,7 @@ def await_answer(mut channel: Channel, request: bytes) -> Result[tuple[Complete,
                     if note != "":
                         trace(note)
                 return Ok((value, interest))
-            Message.Refused(value) => return Err(Lost(detail=value.detail))
+            Message.Refused(value) => return Err(Lost(detail=refusal_console.unwrap_or(value.detail)))
             Message.Ack(_) => pass
             _ => return Err(Lost(detail="unexpected engine reply while awaiting completion"))
         channel.acknowledge(frame).map_err(stream_lost)?
