@@ -5,15 +5,18 @@ use super::{
     BTreeMap, BTreeSet, BodyIrModule, CanonicalSymbolId, CheckedProgram, CliDiagnosticFailure, CompilationAnalysis,
     CompilationSession, LibraryManifest, LoafCallable, LoafIndex, NominalDeclaration, ParsedModule, Path, PathBuf,
     PublicationFacts, RefusalReceipt, RootOrigin, RuntimeRequirement, RustFactsSetup, SemanticSourceTargetKind,
-    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_library_modules_detailed_with_session,
-    collect_modules_detailed_with_session, graph_body_output, load_loaf_modules, lower_authored_modules,
-    required_loaf_identities, validate_module_declarations,
+    SymbolOrigin, UnitDescription, UnitKind, callable_products, collect_modules_detailed_with_session,
+    graph_body_output, load_loaf_modules, lower_authored_modules, required_loaf_identities,
+    validate_module_declarations,
 };
 
 mod attempt;
+mod library_sources;
 mod resident_layouts;
+mod source_metadata;
 use attempt::{AttemptRequest, CheckedAttempt, checked_attempt};
 use resident_layouts::{AuthoredRustLayouts, ReturnedRustLayouts, take_rust_layouts};
+pub(super) use source_metadata::{CheckedSourceMetadata, checked_source_metadata};
 
 /// Recover the declaration that supplies each generated member reachable from the program.
 ///
@@ -365,6 +368,7 @@ pub(super) fn checked_modules(
         graph_body_output,
         collect_codegraph,
         inspection,
+        checked_metadata: false,
     };
     let mut prior_body_evaluations = 0usize;
     loop {

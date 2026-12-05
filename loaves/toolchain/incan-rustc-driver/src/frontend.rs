@@ -13,7 +13,7 @@ use incan_driver::diagnostics::{CliDiagnosticFailure, capture_warning_output};
 use incan_driver::loaf_publication::{
     PublicationFacts, prepare_executable_surface, prepare_loaf_publication, publish_native_unions, write_loaf,
 };
-use incan_driver::modules::{collect_library_modules_detailed_with_session, collect_modules_detailed_with_session};
+use incan_driver::modules::collect_modules_detailed_with_session;
 use incan_driver::session::{CompilationAnalysis, CompilationSession, RustFactsSetup};
 use incan_driver::unit::{UnitDescription, UnitKind};
 use incan_frontend::ast::{DecoratorArg, DecoratorArgValue, Expr, Literal};

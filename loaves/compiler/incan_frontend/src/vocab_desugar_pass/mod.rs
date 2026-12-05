@@ -9,5 +9,5 @@ mod runtime;
 mod surface;
 
 pub use errors::VocabDesugarPassError;
-pub use rewrite::desugar_program_vocab_blocks_with_runtime;
+pub use rewrite::{desugar_program_vocab_blocks_with_runtime, retain_unexpanded_vocab_blocks};
 pub use runtime::NativeDesugarerRuntime;

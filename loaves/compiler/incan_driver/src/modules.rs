@@ -4,7 +4,7 @@
 //! Collection reads the program's own source files only; every other module it imports belongs to a compiled Loaf.
 //! Dependencies are sorted before dependents so typechecking sees imported types resolved.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -12,9 +12,9 @@ use incan_lang::lang::standard_packages::StandardPackageNamespacePolicy;
 use incan_lang::lang::stdlib;
 
 use crate::diagnostics::{CliDiagnosticFailure, render_module_warnings};
-use crate::error::{CliError, CliResult};
+use crate::error::CliResult;
 use crate::session::CompilationSession;
-use crate::sources::{collect_incan_source_files, read_captured_source, read_source_for_diagnostics};
+use crate::sources::{read_captured_source, read_source_for_diagnostics};
 use incan_frontend::ast::{Declaration, ImportKind, ImportPath, Program};
 use incan_frontend::module::{
     MissingSourceModule, SourceModuleImportResolution, SourceModuleRef, canonicalize_source_module_segments,
@@ -23,6 +23,10 @@ use incan_frontend::module::{
 };
 use incan_frontend::parsed_module::ParsedModule;
 use incan_frontend::{diagnostics, typechecker};
+
+mod library_seeds;
+
+pub use library_seeds::library_source_seeds;
 
 /// Collect one source graph through an already-resolved compilation session, preserving the entry's logical module
 /// identity (see [`entry_module_segments`]).
@@ -160,7 +164,18 @@ pub fn collect_library_modules_detailed_with_session(
     path: PathBuf,
     session: &CompilationSession,
 ) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
-    let seeds = library_source_seeds(&path, session).map_err(CliDiagnosticFailure::from)?;
+    collect_library_modules_detailed_with_vocabulary_source(path, session, None)
+}
+
+/// Collect the library through the same source graph, including a selected vocabulary registration if supplied.
+///
+/// The caller provides the validated canonical source it will use for checked registration capture.
+pub fn collect_library_modules_detailed_with_vocabulary_source(
+    path: PathBuf,
+    session: &CompilationSession,
+    selected_vocabulary_source: Option<&Path>,
+) -> Result<Vec<ParsedModule>, CliDiagnosticFailure> {
+    let seeds = library_source_seeds(&path, session, selected_vocabulary_source).map_err(CliDiagnosticFailure::from)?;
     let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let seeds = seeds
         .into_iter()
@@ -186,62 +201,6 @@ pub fn collect_library_modules_detailed_with_session(
         modules.push(entry);
     }
     Ok(modules)
-}
-
-/// Build the single validated source set used by checked and unprojected library publication.
-///
-/// A standard package publishes only the modules under the `std.*` roots its policy assigns it.
-pub fn library_source_seeds(
-    path: &Path,
-    session: &CompilationSession,
-) -> CliResult<Vec<(PathBuf, String, Vec<String>)>> {
-    let mut source_files = Vec::new();
-    collect_incan_source_files(&session.source_root, &mut source_files).map_err(|error| {
-        CliError::failure(format!(
-            "failed to discover library source modules under {}: {error}",
-            session.source_root.display()
-        ))
-    })?;
-    source_files.sort();
-
-    let entry_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    let own_roots = session
-        .own_standard_package()
-        .map(|policy| policy.namespace_roots.as_slice());
-    // A project's shared library omits the sources its description excludes: the project's test modules.
-    let excluded = session
-        .unit()
-        .excluded_sources
-        .iter()
-        .map(|source| source.canonicalize().unwrap_or_else(|_| source.clone()))
-        .collect::<BTreeSet<_>>();
-    let mut logical_sources = BTreeMap::<Vec<String>, PathBuf>::new();
-    let mut seeds = vec![(path.to_path_buf(), "main".to_string(), vec!["main".to_string()])];
-    for source_file in source_files {
-        let canonical = source_file.canonicalize().unwrap_or_else(|_| source_file.clone());
-        if canonical == entry_path || excluded.contains(&canonical) {
-            continue;
-        }
-        let Some(path_segments) = logical_module_segments_from_file(&session.source_root, &source_file) else {
-            continue;
-        };
-        if is_unselected_package_entrypoint(&session.source_root, &source_file, &entry_path) {
-            continue;
-        }
-        if own_roots.is_some_and(|roots| path_segments.first().is_none_or(|root| !roots.contains(&root.as_str()))) {
-            continue;
-        }
-        if let Some(existing) = logical_sources.insert(path_segments.clone(), canonical.clone()) {
-            return Err(CliError::failure(format!(
-                "{} and {} both resolve to library module `{}`; use either a module file or a directory entrypoint",
-                existing.display(),
-                canonical.display(),
-                path_segments.join(".")
-            )));
-        }
-        seeds.push((canonical, path_segments.join("_"), path_segments));
-    }
-    Ok(seeds)
 }
 
 /// Return whether a root `main.incn` or `lib.incn` is the package entrypoint not selected by this build.
