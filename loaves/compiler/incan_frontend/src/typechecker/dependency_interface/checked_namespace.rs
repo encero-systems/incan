@@ -3,17 +3,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    Arc, CanonicalSymbolId, Declaration, DependencyMemberReexport, ExportedSymbol, FieldInfo, FunctionOverloadInfo,
-    HashMap, ImportPath, MethodInfo, ModuleDependencyInterface, Program, PropertyInfo, PublicLibraryTypeIdentity,
-    SemanticSourceTargetKind, Symbol, SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, identity_owned_by,
-    ownership_contracts, provider_input_contract, provider_transitive_semantics,
+    Arc, CanonicalSymbolId, Declaration, DependencyMemberReexport, ExportedSymbol, FunctionOverloadInfo, HashMap,
+    ImportPath, ModuleDependencyInterface, Program, PublicLibraryTypeIdentity, SemanticSourceTargetKind, Symbol,
+    SymbolKind, SymbolOrigin, TypeChecker, TypeInfo, identity_owned_by, ownership_contracts, provider_input_contract,
+    provider_transitive_semantics,
 };
 #[cfg(test)]
 use super::{CompileError, ResolvedType};
 use crate::loaf_index::LoafIdentity;
 use crate::numeric_conversions::table_position;
 
+mod member_identities;
 mod wire;
+use member_identities::NamespaceMemberIdentities;
 pub use wire::executable_frames;
 pub use wire::{
     CheckedNamespaceError, NamespaceCell, NamespaceCrumb, executable_body_value, executable_module_value,
@@ -65,21 +67,9 @@ struct NamespaceCompiledType {
     selected_provider: Option<u32>,
 }
 
-/// The canonical identities of one declaration's members, by member name, as the cold checker recorded them.
-///
-/// A consumer checked against the installed namespace records the same member identities a cold check of both
-/// modules records, so its Body IR selects an imported enum variant, field or method by identity in a warm build too.
-#[derive(Clone, Debug, Default)]
-struct NamespaceMemberIdentities {
-    variants: std::collections::BTreeMap<String, CanonicalSymbolId>,
-    fields: std::collections::BTreeMap<String, CanonicalSymbolId>,
-    properties: std::collections::BTreeMap<String, CanonicalSymbolId>,
-    methods: std::collections::BTreeMap<String, CanonicalSymbolId>,
-}
-
 impl CheckedNamespaceInterface {
     /// Schema of the compiler-owned checked declaration root and its identity projection.
-    pub const SCHEMA: u32 = 9;
+    pub const SCHEMA: u32 = 10;
 
     /// Capture one complete installable public namespace from an accepted editable module.
     ///
@@ -124,6 +114,7 @@ impl CheckedNamespaceInterface {
         }
         let mut identities = std::collections::BTreeMap::new();
         let mut members = std::collections::BTreeMap::new();
+        let method_keys = member_identities::published_method_keys(checker).map_err(CheckedNamespaceError::Invalid)?;
         if api
             .declarations
             .iter()
@@ -148,7 +139,7 @@ impl CheckedNamespaceInterface {
                 return Ok(None);
             }
             if let Some(symbol) = checker.symbols.get(symbol_id) {
-                let declared = NamespaceMemberIdentities::of(&symbol.kind);
+                let declared = NamespaceMemberIdentities::of(&symbol.kind, &method_keys);
                 if !declared.is_empty() {
                     members.insert(name.to_owned(), declared);
                 }
@@ -338,13 +329,10 @@ impl CheckedNamespaceInterface {
                 *names.entry(&method.name).or_insert(0) += 1;
             }
             for method in methods {
-                let Some(id) = declared.methods.get(&method.name) else {
+                let Some(id) = declared.method(method) else {
                     continue;
                 };
-                if names.get(&method.name) != Some(&1)
-                    || id.declaration_span != method.anchor.span
-                    || id.kind != SemanticSourceTargetKind::Method
-                {
+                if names.get(&method.name) != Some(&1) || id.kind != SemanticSourceTargetKind::Method {
                     continue;
                 }
                 let context = StableDeclarationContext {
@@ -430,7 +418,7 @@ impl CheckedNamespaceInterface {
             };
             converter.remap_checked_namespace_aliases(&mut kind, &self.nominal_scope, &foreign_aliases);
             if let Some(members) = self.members.get(name) {
-                members.restore(&mut kind);
+                members.restore(&mut kind, declaration);
             }
             symbols.insert(name.to_owned(), kind.clone());
             symbol_rows.push((
@@ -458,6 +446,12 @@ impl CheckedNamespaceInterface {
             registry_definitions: None,
             registry_consts: Arc::default(),
             const_witnesses: Arc::default(),
+            member_keys: Arc::new(
+                self.members
+                    .values()
+                    .flat_map(|members| members.method_keys.iter().cloned())
+                    .collect(),
+            ),
             member_partial_projections: Arc::default(),
             direct_member_symbols: symbols,
             direct_member_type_aliases: Arc::default(),
@@ -624,8 +618,7 @@ impl CheckedNamespaceInterface {
                     let id = self
                         .members
                         .get(declaration.name())
-                        .and_then(|group| group.methods.get(&method.name))
-                        .filter(|id| id.declaration_span == method.anchor.span);
+                        .and_then(|group| group.method(method));
                     add(&method.name, id, SemanticSourceTargetKind::Method, contract)?;
                 }
             }
@@ -704,156 +697,6 @@ impl CheckedNamespaceInterface {
             }
         }
         Ok(())
-    }
-}
-
-impl NamespaceMemberIdentities {
-    /// Read the member identities a checked declaration's symbol carries.
-    fn of(kind: &SymbolKind) -> Self {
-        let mut members = Self::default();
-        match kind {
-            SymbolKind::Type(TypeInfo::Enum(info)) => {
-                members.variants = info
-                    .variant_identities
-                    .iter()
-                    .map(|(name, identity)| (name.clone(), identity.clone()))
-                    .collect();
-                members.methods = method_identities(&info.methods);
-            }
-            SymbolKind::Type(TypeInfo::Model(info)) => {
-                members.fields = field_identities(&info.fields);
-                members.properties = property_identities(&info.properties);
-                members.methods = method_identities(&info.methods);
-            }
-            SymbolKind::Type(TypeInfo::Class(info)) => {
-                members.fields = field_identities(&info.fields);
-                members.properties = property_identities(&info.properties);
-                members.methods = method_identities(&info.methods);
-            }
-            SymbolKind::Type(TypeInfo::Newtype(info)) => members.methods = method_identities(&info.methods),
-            SymbolKind::Trait(info) => {
-                members.properties = property_identities(&info.properties);
-                members.methods = method_identities(&info.methods);
-            }
-            _ => {}
-        }
-        members
-    }
-
-    /// Whether the declaration has no member identity to keep.
-    fn is_empty(&self) -> bool {
-        self.variants.is_empty() && self.fields.is_empty() && self.properties.is_empty() && self.methods.is_empty()
-    }
-
-    /// Give an installed declaration's members the identities their API rows could not carry. A member the
-    /// installed symbol does not have, or one that already has an identity, is left as it is.
-    fn restore(&self, kind: &mut SymbolKind) {
-        match kind {
-            SymbolKind::Type(TypeInfo::Enum(info)) => {
-                for (name, identity) in &self.variants {
-                    if info.variants.contains(name) || info.variant_aliases.contains_key(name) {
-                        info.variant_identities
-                            .entry(name.clone())
-                            .or_insert_with(|| identity.clone());
-                    }
-                }
-                restore_methods(&self.methods, &mut info.methods, &mut info.method_overloads);
-            }
-            SymbolKind::Type(TypeInfo::Model(info)) => {
-                restore_fields(&self.fields, &mut info.fields);
-                restore_properties(&self.properties, &mut info.properties);
-                restore_methods(&self.methods, &mut info.methods, &mut info.method_overloads);
-            }
-            SymbolKind::Type(TypeInfo::Class(info)) => {
-                restore_fields(&self.fields, &mut info.fields);
-                restore_properties(&self.properties, &mut info.properties);
-                restore_methods(&self.methods, &mut info.methods, &mut info.method_overloads);
-            }
-            SymbolKind::Type(TypeInfo::Newtype(info)) => {
-                restore_methods(&self.methods, &mut info.methods, &mut info.method_overloads);
-            }
-            SymbolKind::Trait(info) => {
-                restore_properties(&self.properties, &mut info.properties);
-                let mut overloads = HashMap::new();
-                restore_methods(&self.methods, &mut info.methods, &mut overloads);
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Each field's identity, by field name.
-fn field_identities(fields: &HashMap<String, FieldInfo>) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
-    fields
-        .iter()
-        .filter_map(|(name, field)| Some((name.clone(), field.identity.clone()?)))
-        .collect()
-}
-
-/// Each property's identity, by property name.
-fn property_identities(
-    properties: &HashMap<String, PropertyInfo>,
-) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
-    properties
-        .iter()
-        .filter_map(|(name, property)| Some((name.clone(), property.identity.clone()?)))
-        .collect()
-}
-
-/// Each method's identity, by method name.
-fn method_identities(methods: &HashMap<String, MethodInfo>) -> std::collections::BTreeMap<String, CanonicalSymbolId> {
-    methods
-        .iter()
-        .filter_map(|(name, method)| Some((name.clone(), method.identity.clone()?)))
-        .collect()
-}
-
-/// Give each installed field without an identity its kept one.
-fn restore_fields(
-    identities: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-    fields: &mut HashMap<String, FieldInfo>,
-) {
-    for (name, identity) in identities {
-        if let Some(field) = fields.get_mut(name)
-            && field.identity.is_none()
-        {
-            field.identity = Some(identity.clone());
-        }
-    }
-}
-
-/// Give each installed property without an identity its kept one.
-fn restore_properties(
-    identities: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-    properties: &mut HashMap<String, PropertyInfo>,
-) {
-    for (name, identity) in identities {
-        if let Some(property) = properties.get_mut(name)
-            && property.identity.is_none()
-        {
-            property.identity = Some(identity.clone());
-        }
-    }
-}
-
-/// Give each installed method without an identity its kept one, and a single overload of that name the same.
-fn restore_methods(
-    identities: &std::collections::BTreeMap<String, CanonicalSymbolId>,
-    methods: &mut HashMap<String, MethodInfo>,
-    overloads: &mut HashMap<String, Vec<MethodInfo>>,
-) {
-    for (name, identity) in identities {
-        if let Some(method) = methods.get_mut(name)
-            && method.identity.is_none()
-        {
-            method.identity = Some(identity.clone());
-        }
-        if let Some(group) = overloads.get_mut(name)
-            && let [method] = group.as_mut_slice()
-            && method.identity.is_none()
-        {
-            method.identity = Some(identity.clone());
-        }
     }
 }
 

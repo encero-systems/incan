@@ -186,10 +186,14 @@ pub(super) fn project_compiled_frame(
         }
         locals.push(local);
     }
-    // The implemented traits name the frame; a private trait does not keep its implementer's frame unpublished.
+    // The implemented traits name the frame and its key; a private trait does not keep its implementer's frame
+    // unpublished. Their arguments are audited like the frame's own types, so the key reads their declarations.
     let mut implements = source.implements.clone();
     for implemented in &mut implements {
         audit.rebase(&mut implemented.trait_identity);
+        for argument in &implemented.arguments {
+            audit.ty(argument)?;
+        }
     }
     let frame = Body {
         nominal_instantiation: source.nominal_instantiation.clone(),

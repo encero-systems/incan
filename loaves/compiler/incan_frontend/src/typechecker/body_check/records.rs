@@ -148,6 +148,8 @@ struct Positions {
     rust_reads: BTreeMap<String, Option<CanonicalSymbolId>>,
     caller: Option<super::super::type_info::CBindingRawCallOwner>,
     type_identities: BTreeMap<String, CanonicalSymbolId>,
+    /// The key each method's module gave it, by method: a body record names a method by it.
+    member_keys: HashMap<CanonicalSymbolId, String>,
     /// The origin of the body's own module: a member of its own nominals that these positions do not bind is
     /// compiler generated, while a sibling module's may be a declared member they cannot see.
     origin: incan_semantics_core::SymbolOrigin,
@@ -221,7 +223,7 @@ impl Positions {
             }
         }
         // Restore imported member references against the current physical declaration in the checked nominal table.
-        identities.extend(imported_members::identities(checker));
+        let member_keys = imported_members::bind(checker, &mut identities);
         let type_identities = admitted_type_identities(checker, &origin);
         let nested = checker
             .checked_body(owner)
@@ -282,6 +284,7 @@ impl Positions {
             rust_reads,
             caller,
             type_identities,
+            member_keys,
             origin,
         })
     }
@@ -548,7 +551,21 @@ impl Positions {
         canonical: &CanonicalSymbolId,
         context: &incan_semantics_core::CanonicalStableDeclarationContext,
     ) -> Result<String, NodeBindingError> {
-        stable_member_identity(canonical, &context.owner, context.binding_ordinal)
+        self.member_identity(canonical, &context.owner, context.binding_ordinal)
+    }
+
+    /// The key a body record names a member by: the key its module's own check gave a method, which tells overloads
+    /// of one name apart, else the member's name within its declaring nominal.
+    fn member_identity(
+        &self,
+        member: &CanonicalSymbolId,
+        owner: &CanonicalSymbolId,
+        binding_ordinal: u32,
+    ) -> Result<String, NodeBindingError> {
+        match self.member_keys.get(member) {
+            Some(key) => Ok(key.clone()),
+            None => stable_member_identity(member, owner, binding_ordinal),
+        }
     }
 
     /// Current scope indices and spans are supplied by this activation's binding map, never parsed from a key.
@@ -1098,7 +1115,7 @@ fn restore_identity_context(
     };
     if canonical.declaration_name != name
         || canonical.kind != kind
-        || stable_member_identity(&canonical, &owner, binding_ordinal)? != identity
+        || positions.member_identity(&canonical, &owner, binding_ordinal)? != identity
         || record_identities
             .get(&identity)
             .is_some_and(|previous| previous != &canonical)
