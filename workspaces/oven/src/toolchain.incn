@@ -136,6 +136,16 @@ pub def toolchain_directory() -> Result[Path, str]:
     return selected_toolchain_directory()
 
 
+pub def installed_libraries() -> Result[list[Path], str]:
+    """
+    The native libraries the selected installation links into builds, which collection keeps whatever project
+    registered them; a home with nothing installed links none.
+    """
+    if not toolchain_directory()?.joinpath("toolchain.json").is_file():
+        return Ok([])
+    return Ok([Path(native.path) for native in load_toolchain()?.externs])
+
+
 pub def load_toolchain_at(directory: Path) -> Result[Toolchain, str]:
     """
     Select the compiler from the same admitted installation page every ordinary command reads, refusing one that reads

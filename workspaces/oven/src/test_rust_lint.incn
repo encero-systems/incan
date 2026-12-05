@@ -4,7 +4,7 @@ from rust::std::process import Command
 from std.fs import Path
 from files import make_directory, read, write
 from rust_build import RustBuild
-from rust_lint import finding_counts, lint_rust
+from rust_lint import finding_counts, lint_rust, missing_clippy
 from rust_registry import read_registry_units
 from scratch import scratch_directory
 from toolchain import load_toolchain, rust_compiler
@@ -93,3 +93,16 @@ pub def test_clippy_summary_lines_are_not_findings() -> None:
     text = "warning: unneeded `return` statement\n  --> src/lib.rs:2:5\nerror: unused variable\n"
     summary = "error: aborting due to 1 previous error\nwarning: 1 warning emitted\n"
     assert finding_counts(text + summary) == (1, 1)
+
+
+pub def test_a_missing_clippy_names_the_steps_that_add_it() -> None:
+    """
+    An installation keeps the copy of the pinned Rust toolchain it took when it was installed, so the refusal for a
+    missing clippy names both steps that add it: clippy for the pinned Rust toolchain, then the toolchain installed
+    again.
+    """
+    refusal = missing_clippy(Path("/toolchains/0.6.0-dev.14/sysroot/bin/clippy-driver"))
+    steps = ["rustup component add --toolchain 1.98.0 clippy", "incan toolchain install"]
+    named = ["clippy-driver does not exist"] + steps
+    for part in named + ["the copy of the pinned Rust toolchain it took when it was installed"]:
+        assert part in refusal, refusal

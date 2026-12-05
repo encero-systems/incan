@@ -17,11 +17,14 @@ from relink_driver import (
     prepare_compiler_home,
     readmit,
     refresh_compiler_home,
+    relink_arguments,
     release_seed_manifest,
     run,
     selected_driver_build,
+    standard_context,
     withdraw_installed_providers,
 )
+from relink_home import require_one_generation
 from release_support import TOOLCHAIN_DIRECTORY, digest
 from check_support import io_result, json_result, make_directory, read, required_items, required_text, write
 
@@ -568,23 +571,7 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     """
     temporary = io_result(TemporaryDirectory.try_new())?
     root = temporary.path()
-    repo = root.joinpath("repo")
-    oven = repo.joinpath("workspaces/oven")
-    sources = oven.joinpath("src")
-    make_directory(sources)?
-    write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"workspaces/oven\"]\n")?
-    io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
-    io_result(sources.joinpath("toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
-    _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
-    for generation in ["seed", "candidate"]:
-        for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
-            package = repo.joinpath(loaf)
-            make_directory(package)?
-            io_result(package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")))?
-        _ = fixture_git(repo, ["add", "."])?
-        _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", generation])?
-    seed = fixture_git(repo, ["rev-parse", "HEAD^"])?.strip()
-    assert len(seed) == 40, seed
+    repo, seed = seeded_repository(root)?
     builder = root.joinpath("builder")
     executable(builder, RELINK_OBSERVER)?
     home = root.joinpath("home")
@@ -610,6 +597,31 @@ def test_a_standard_relink_builds_its_helper_again_in_the_same_lane() -> Result[
     return Ok(None)
 
 
+def seeded_repository(root: Path) -> Result[tuple[Path, str], str]:
+    """
+    A repository under `root` whose two commits are the seed and the candidate generation of the native crates a
+    relink reads, with the root workspace manifest a copy of Oven reads its members from; it and the seed's commit.
+    """
+    repo = root.joinpath("repo")
+    oven = repo.joinpath("workspaces/oven")
+    make_directory(oven.joinpath("src"))?
+    write(repo.joinpath("loaf.toml"), "[workspace]\nmembers = [\"workspaces/oven\"]\n")?
+    io_result(oven.joinpath("loaf.toml").write_bytes(b"[project]\nname = \"oven\"\n"))?
+    io_result(oven.joinpath("src/toolchain_native.incn").write_bytes(b"def main() -> None:\n    pass\n"))?
+    _ = fixture_git(repo, ["init", "--quiet", "--template=", "--object-format=sha1"])?
+    for generation in ["seed", "candidate"]:
+        for loaf in ["loaves/kernel/incan_lang", "loaves/toolchain/incan-rustc-driver"]:
+            package = repo.joinpath(loaf)
+            make_directory(package)?
+            io_result(package.joinpath("relink-marker").write_bytes(generation.encode("utf-8")))?
+        _ = fixture_git(repo, ["add", "."])?
+        _ = fixture_git(repo, ["commit", "--quiet", "--no-gpg-sign", "-m", generation])?
+    seed = fixture_git(repo, ["rev-parse", "HEAD^"])?.strip()
+    if len(seed) != 40:
+        return Err(f"the fixture's seed is no commit: {seed}")
+    return Ok((repo, seed))
+
+
 def observed_relink(repo: Path, lane: Path, home: Path, builder: Path, seed: str) -> Relink:
     """A standard release relink of the fixture repository that runs every child through the observer."""
     return Relink(
@@ -624,6 +636,170 @@ def observed_relink(repo: Path, lane: Path, home: Path, builder: Path, seed: str
         helper_home=home.0,
         seed_source=seed,
     )
+
+
+# The home's own Oven in a home relink. It builds the helper and a driver whose `--unit-schema` names DRIVER_SCHEMA and
+# whose identity check fails, so a relink that reaches the driver's installation stops there. It refuses to build this
+# tree's Oven, so a relink that needs it stops there. Each request is recorded with the sources it read.
+const HOME_OVEN_OBSERVER: str = """#!/usr/bin/ruby
+require "fileutils"
+
+action, entry, flag, profile = ARGV
+unless action == "build" && flag == "--profile" && profile == "release"
+  abort "unexpected home Oven invocation: #{ARGV.inspect}"
+end
+
+def record(observation)
+  File.open(File.join(__dir__, "requests"), "ab") { |requests| requests.puts(observation.join(":")) }
+end
+
+if entry.end_with?("/src/toolchain_native.incn")
+  language = File.binread("../../loaves/kernel/incan_lang/relink-marker")
+  FileUtils.mkdir_p("target/incan/release/bin")
+  File.binwrite("target/incan/release/bin/oven", language)
+  record(["helper", language])
+elsif entry == "loaves/toolchain/incan-rustc-driver"
+  built = File.join(__dir__, "built")
+  FileUtils.mkdir_p(built)
+  driver = File.join(built, "incan-rustc-driver")
+  answer = ["#!/bin/sh", '[ "$1" = --unit-schema ] && echo DRIVER_SCHEMA && exit 0', "exit 1", ""]
+  File.binwrite(driver, answer.join(10.chr))
+  FileUtils.chmod(0755, driver)
+  File.binwrite(File.join(built, "incan-link"), "linker")
+  record(["driver", File.binread("loaves/kernel/incan_lang/relink-marker")])
+  puts "binary: #{driver}"
+  puts "binary: #{File.join(built, "incan-link")}"
+elsif entry.end_with?("/workspaces/oven")
+  record(["oven", File.binread(File.join(entry, "../../loaves/kernel/incan_lang/relink-marker"))])
+  abort "the fixture builds no Oven"
+else
+  abort "unexpected home Oven entry: #{entry}"
+end
+"""
+
+
+def test_a_home_relink_builds_this_trees_oven_before_the_driver_changes_when_the_schema_moves() -> Result[None, str]:
+    """
+    When the relinked driver reads a unit schema the home's manifest does not name, the home's own Oven builds this
+    tree's Oven after the driver and before the driver changes, from the seed's tool source as a release's seed builds
+    its first Oven. A relink that cannot build it stops with the home unchanged.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    home = observed_home(root, "")?
+    match run(observed_home_relink(root, home, "unadmitted_rust")?):
+        Ok(_) => assert false, "the fixture's home Oven builds no Oven"
+        Err(reason) =>
+            assert reason.startswith("relink stopped before the driver changed, and the home is unchanged"), reason
+            assert "`unadmitted_rust`" in reason, reason
+    observed = read(root.joinpath("requests"))?
+    assert observed == "helper:seed\ndriver:candidate\noven:seed\n", observed
+    driver = manifest_path(home.joinpath(TOOLCHAIN_DIRECTORY), "driver")?
+    assert driver.endswith("bin/incan-rustc-driver-a"), driver
+    assert io_result(home.joinpath("bin/incan").read_bytes())? == b"earlier oven", "a stopped relink replaced the Oven"
+    return Ok(None)
+
+
+def test_a_home_relink_keeps_the_homes_oven_when_the_schema_does_not_move() -> Result[None, str]:
+    """
+    When the relinked driver reads the unit schema the home's manifest names, the relink builds no Oven and goes on to
+    install the driver with the home's own Oven, here as far as the fixture driver's identity check.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    home = observed_home(root, "unadmitted_rust")?
+    match run(observed_home_relink(root, home, "unadmitted_rust")?):
+        Ok(_) => assert false, "the fixture driver passes no identity check"
+        Err(reason) => assert reason.startswith("standard Rust ABI driver identity failed"), reason
+    observed = read(root.joinpath("requests"))?
+    assert observed == "helper:seed\ndriver:candidate\n", observed
+    return Ok(None)
+
+
+def observed_home(root: Path, schema: str) -> Result[Path, str]:
+    """A home whose manifest names `schema` for its compiler, or none when it is empty, with an Oven of its own."""
+    home = root.joinpath("home")
+    toolchain = home.joinpath(TOOLCHAIN_DIRECTORY)
+    make_directory(toolchain)?
+    mut named = ""
+    if schema != "":
+        named = f"\"unit_descriptor_schema\":\"{schema}\","
+    write_manifest(toolchain, MANIFEST_HEAD + named + "\"search\":[]}")?
+    _ = fixture_sysroot(toolchain)?
+    make_directory(home.joinpath("bin"))?
+    io_result(home.joinpath("bin/incan").write_bytes(b"earlier oven"))?
+    return Ok(home)
+
+
+def observed_home_relink(root: Path, home: Path, schema: str) -> Result[Relink, str]:
+    """A home relink of a fixture repository through the observing home Oven, whose driver reads `schema`."""
+    repo, seed = seeded_repository(root)?
+    builder = root.joinpath("builder")
+    executable(builder, HOME_OVEN_OBSERVER.replace("DRIVER_SCHEMA", schema))?
+    mut relink = observed_relink(repo, root.joinpath("lane"), home, builder, seed)
+    relink.install = true
+    return Ok(relink)
+
+
+def test_the_round_trip_runs_the_homes_oven_and_names_both_generations_when_refused() -> Result[None, str]:
+    """
+    The round trip runs one program with the home's own Oven, its installed standard library and a Bakery of its own.
+    Its refusal names the Oven by its bytes and the compiler by its driver generation, the commit both were built from,
+    the reader's own reason, and the step to run.
+    """
+    temporary = io_result(TemporaryDirectory.try_new())?
+    root = temporary.path()
+    home = root.joinpath("home")
+    lane = root.joinpath("lane")
+    make_directory(home.joinpath("bin"))?
+    make_directory(lane)?
+    relink = Relink(
+        repo=root,
+        bootstrap=lane.joinpath("bootstrap"),
+        toolchain_home=home,
+        builder="",
+        stdlib="",
+        profile="release",
+        log=lane.joinpath("evidence/driver.log"),
+    )
+    context = standard_context(relink)?
+    oven = home.joinpath("bin/incan")
+    observed = root.joinpath("observed")
+    # 1. An Oven of the compiler's generation runs the program.
+    record = "#!/bin/sh\nprintf '%s %s %s\\n' \"${INCAN_STDLIB-unset}\" \"$INCAN_HOME\" \"$1\" > " + observed.0 + "\n"
+    executable(oven, record)?
+    require_one_generation(context, "c0ffee", "/toolchain/bin/incan-rustc-driver-abc", "kept")?
+    seen = read(observed)?
+    assert seen == f"unset {home.0} run\n", seen
+    # 2. An Oven of another generation is refused, and both are named.
+    refusing = "#!/bin/sh\necho 'description_mismatch: whose newest field is `unadmitted_rust`' >&2\nexit 1\n"
+    executable(oven, refusing)?
+    identity = digest(oven)?
+    match require_one_generation(context, "c0ffee", "/toolchain/bin/incan-rustc-driver-abc", "built by this relink"):
+        Ok(_) => assert false, "an Oven that cannot build with the home's compiler passed the round trip"
+        Err(reason) =>
+            named = [oven.0, f"sha256 {identity[:12]}", "incan-rustc-driver-abc", "c0ffee", "`unadmitted_rust`"]
+            for part in named + ["built by this relink", "Relink the home again"]:
+                assert part in reason, reason
+    return Ok(None)
+
+
+def test_a_relink_that_installs_its_driver_needs_standard() -> Result[None, str]:
+    """
+    A relink that installs its driver without `--standard` is refused, since the home would keep an Oven and standard
+    Loaves of another compiler; a build-only relink may leave it out.
+    """
+    match relink_arguments(["--release"], true):
+        Ok(_) => assert false, "a relink installed its driver without --standard"
+        Err(reason) => assert "needs --standard" in reason and "INCAN_DRIVER_INSTALL=0" in reason, reason
+    profile, standard = relink_arguments(["--release"], false)?
+    assert profile == "release" and not standard
+    profile_again, standard_again = relink_arguments(["--standard", "--release"], true)?
+    assert profile_again == "release" and standard_again
+    match relink_arguments(["--lowering"], false):
+        Ok(_) => assert false, "an unknown option was read"
+        Err(reason) => assert reason == "unknown option: --lowering", reason
+    return Ok(None)
 
 
 def fixture_git(repo: Path, arguments: list[str]) -> Result[str, str]:

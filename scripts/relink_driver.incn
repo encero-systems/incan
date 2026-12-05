@@ -31,6 +31,7 @@ from native_build import (
 from oven_tests import default_jobs, host_memory, shared_memory
 from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
 from release_support import TOOLCHAIN_DIRECTORY, digest
+from relink_home import build_conductor, install_release_home, place_tool, require_one_generation, stopped_after_driver
 
 const DRIVER_LOAF: str = "loaves/toolchain/incan-rustc-driver"
 const LOCAL_RUNTIME_CACHE: str = "cache/installed-rust"
@@ -61,6 +62,28 @@ pub model Relink:
     # The seed generation's commit. With one, a standard relink builds its support helper from the seed's tool source,
     # as a release with `--seed-source` does; the driver and the standard Loaves still build the candidate's sources.
     pub seed_source: str = ""
+    # Leave the home what a release install holds, its Oven and compiler of one generation: the home is installed from
+    # the release's own archive of it, and when the unit schema moves the home's own pair first builds this tree's Oven.
+    # A release installs its bundle itself, so only a standalone standard relink asks.
+    pub install: bool = false
+
+    pub def built_by(self, builder: Path) -> Relink:
+        """This relink with every later step run by `builder`."""
+        return Relink(
+            repo=self.repo,
+            bootstrap=self.bootstrap,
+            toolchain_home=self.toolchain_home,
+            builder=builder.0,
+            stdlib=self.stdlib,
+            profile=self.profile,
+            log=self.log,
+            trace_directory=self.trace_directory,
+            readmit=self.readmit,
+            standard=self.standard,
+            helper_home=self.helper_home,
+            seed_source=self.seed_source,
+            install=self.install,
+        )
 
 
 pub model DriverBuild:
@@ -87,16 +110,8 @@ def main() -> None:
 
 def options() -> Result[Relink, str]:
     """Read `--release` and `--standard` and the lane's environment."""
-    mut profile = "debug"
-    mut standard = false
     arguments = [argument for argument in args()]
-    for argument in arguments[1:]:
-        if argument == "--release":
-            profile = "release"
-        elif argument == "--standard":
-            standard = true
-        else:
-            return Err(f"unknown option: {argument}")
+    profile, standard = relink_arguments(arguments[1:], get_or("INCAN_DRIVER_INSTALL", "1") != "0")?
     lane_text = get_or("DEV8_LANE", "")
     if lane_text == "":
         return Err("set DEV8_LANE to the bootstrap lane directory")
@@ -116,36 +131,118 @@ def options() -> Result[Relink, str]:
             standard=standard,
             helper_home=get_or("SELFBUILD_HELPER_HOME", home),
             seed_source=get_or("SELFBUILD_SEED_SOURCE", ""),
+            install=standard,
         ),
     )
 
 
+pub def relink_arguments(arguments: list[str], installs: bool) -> Result[tuple[str, bool], str]:
+    """
+    Read `--release` and `--standard` as the profile and whether to relink the standard Loaves. A relink that installs
+    its driver needs `--standard`: without it the home would keep an Oven and standard Loaves of another compiler.
+    """
+    mut profile = "debug"
+    mut standard = false
+    for argument in arguments:
+        if argument == "--release":
+            profile = "release"
+        elif argument == "--standard":
+            standard = true
+        else:
+            return Err(f"unknown option: {argument}")
+    if installs and not standard:
+        return Err(
+            "a relink that installs its driver needs --standard: without it the home would keep an Oven and standard "
+            + "Loaves of another compiler; set INCAN_DRIVER_INSTALL=0 to build the driver only",
+        )
+    return Ok((profile, standard))
+
+
 pub def run(relink: Relink) -> Result[DriverBuild, str]:
-    """Build and install one selected driver and linker pair, then return both producer views."""
+    """
+    Build and install one selected driver and linker pair, then return both producer views.
+
+    A home relink (`install`) leaves the home holding what a release install holds, its Oven and compiler of one
+    generation:
+
+    1. Build the driver with the home's own Oven, as every relink does.
+    2. When the driver reads a unit schema the home's manifest does not name, the home's Oven cannot drive it. While
+       the home's Oven and compiler still agree, they build this tree's Oven, as a release's seed builds its first one.
+    3. Install the driver, and that Oven as the home's at once. A relink that moves no schema keeps the home's Oven.
+    4. Rebuild the support crates and the standard Loaves with the relinked compiler.
+    5. Pack the home's toolchain with the release's own pack and install the archive into the home with its own
+       install, then build and run one program through the home's Oven and compiler.
+    """
     started = Instant.now()
     toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
     sysroot = absolute(manifest_text(read_manifest(toolchain)?, "sysroot")?, toolchain.0)
+    mut tools: Option[NativeContext] = None
     mut helper: Option[Path] = None
     if relink.standard:
         # As a release builds it with its seed: the relinked compiler would read the standard Loaves it replaces.
-        helper = Some(build_support_tool(helper_context(relink)?, Path(relink.helper_home))?)
+        context = helper_context(relink)?
+        helper = Some(build_support_tool(context, Path(relink.helper_home))?)
+        tools = Some(context)
     compiler_home = relink.toolchain_home.joinpath("compiler-build")
     # The compiler home selects the installation's current driver; its admitted page may still name the earlier one.
     refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
     prepared = started.elapsed().as_secs_f64()
+    # 1. The driver, by the home's own Oven.
     built = build_driver(relink, sysroot, compiler_home, relink.log)?
     compiled = started.elapsed().as_secs_f64()
     println(f"{relink.profile} driver built: {built.executable.0}")
     if get_or("INCAN_DRIVER_INSTALL", "1") == "0":
         return Ok(built)
     schema = driver_unit_schema(built.executable)?
+    # 2. This tree's Oven, only when the schema moves.
+    mut conductor: Option[Path] = None
+    if relink.install and schema != installed_unit_schema(read_manifest(toolchain)?):
+        context = match tools:
+            Some(selected) => selected
+            None => helper_context(relink)?
+        conductor = Some(build_conductor(context, schema)?)
+    # 3. The driver, and the Oven that reads its schema.
     driver = install_driver(toolchain, built.executable, built.companion, sysroot, standard_abi, schema)?
     println(f"{relink.profile} driver installed: {driver.0}")
+    if not relink.install:
+        finish_relink(relink, helper, compiler_home, None)?
+    else:
+        mut finishing = relink.built_by(Path(relink.builder))
+        if let Some(oven) = conductor:
+            place_tool(oven, relink.toolchain_home.joinpath("bin/incan"))?
+            finishing = relink.built_by(oven)
+        finished = finish_relink(finishing, helper, compiler_home, conductor)
+        finished.map_err((reason) => stopped_after_driver(reason, conductor))?
+    ended = started.elapsed().as_secs_f64()
+    report_relink_timing(
+        relink.trace_directory,
+        [("setup", prepared), ("compilation", compiled - prepared), ("install", ended - compiled), ("total", ended)],
+    )
+    return Ok(built)
+
+
+def installed_unit_schema(manifest: JsonValue) -> str:
+    """The unit schema an installed manifest names; a compiler from before schemas were named names none."""
+    match manifest.get("unit_descriptor_schema"):
+        Some(value) => return value.as_str().unwrap_or("")
+        None => return ""
+
+
+def finish_relink(
+    relink: Relink, helper: Option[Path], compiler_home: Path, conductor: Option[Path],
+) -> Result[None, str]:
+    """
+    Readmit the homes for the installed driver, rebuild the standard providers with it, and for a home relink install
+    the home from the release's own archive of it and require one round trip through its Oven and compiler; the
+    `conductor`, when the schema moved, is the Oven this relink built for the home.
+    """
+    toolchain = relink.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
     if relink.readmit:
         # The refreshed homes select the new generation. A retained reader can still use the prior pair.
         readmit(relink.builder, relink.toolchain_home, [])?
         refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], true)?
     if let Some(built_helper) = helper:
+        # 4. The support crates and the standard Loaves, with the relinked compiler.
         rebuild_standard(standard_context(relink)?, built_helper)?
         # The support helper admitted the providers using its own installation-page format. The consumer may
         # still select its earlier page until it observes the completed provider generation with its own reader.
@@ -155,12 +252,20 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
         # compiler home to that final manifest too, so a copied relink never keeps the seed home's externs and search
         # roots after the installed home has moved to the relinked providers.
         refresh_compiler_home(relink.builder, relink.toolchain_home, compiler_home, [], relink.readmit)?
-    ended = started.elapsed().as_secs_f64()
-    report_relink_timing(
-        relink.trace_directory,
-        [("setup", prepared), ("compilation", compiled - prepared), ("install", ended - compiled), ("total", ended)],
-    )
-    return Ok(built)
+    if not relink.install:
+        return Ok(None)
+    # 5. The home's toolchain, as a release installs it, then the round trip.
+    context = standard_context(relink)?
+    install_release_home(context)?
+    oven = relink.toolchain_home.joinpath("bin/incan").0
+    # The installation names its natives inside the toolchain now; the compiler home follows it.
+    refresh_compiler_home(oven, relink.toolchain_home, compiler_home, [], relink.readmit)?
+    commit = command_text("git", ["-C", relink.repo.0, "rev-parse", "--verify", "HEAD^{commit}"])?.strip()
+    driver = absolute(manifest_text(read_manifest(toolchain)?, "driver")?, toolchain.0)
+    mut origin = "kept from before this relink, which moved no unit schema"
+    if conductor is not None:
+        origin = f"built by this relink from {commit} before the driver changed"
+    return require_one_generation(context, commit, driver, origin)
 
 
 pub def standard_context(relink: Relink) -> Result[NativeContext, str]:
