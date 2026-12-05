@@ -299,8 +299,8 @@ impl TypeChecker {
                     if let Some(fixed) = self.fix_open_rust_binding_by_destination(expr, expected) {
                         ty = fixed;
                     }
-                    if self.refuse_held_owned_input_mismatch(expr.span, &ty, expected)
-                        || self.contextual_function_item(expr.span, &ty, expected)
+                    if self.contextual_function_item(expr.span, &ty, expected)
+                        || self.contextual_held_function(expr, &ty, expected)
                     {
                         return expected.clone();
                     }
@@ -309,6 +309,17 @@ impl TypeChecker {
             }
         };
 
+        self.retain_expected_expression(expr, ty, expected, errors_before)
+    }
+
+    /// Record the checked expression and retain its conversion and value destination for Body IR.
+    fn retain_expected_expression(
+        &mut self,
+        expr: &Spanned<Expr>,
+        ty: ResolvedType,
+        expected: Option<&ResolvedType>,
+        errors_before: usize,
+    ) -> ResolvedType {
         // A literal whose elements already failed to check is not refused a second time for its open type.
         if matches!(expr.node, Expr::List(_) | Expr::Dict(_) | Expr::Tuple(_)) && self.errors.len() == errors_before {
             self.refuse_collection_literal_without_one_member(&ty, expected, expr.span);
@@ -317,6 +328,13 @@ impl TypeChecker {
         self.retain_body_ir_result_value(expr, &ty);
         self.retain_body_ir_value_destination(expr, &ty, expected);
         self.refuse_capturing_callables_held_in(expr);
+        if self.errors.len() == errors_before
+            && let Some(expected) = expected
+            && !matches!(expr.node, Expr::Closure(..))
+            && self.contextual_held_function(expr, &ty, expected)
+        {
+            return expected.clone();
+        }
         self.retain_declared_conversion(expr, &ty, expected)
     }
 
