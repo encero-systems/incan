@@ -564,16 +564,36 @@ pub fn report_uncovered_declarations(
 pub fn prepare_loaf_publication(
     dir: &Path,
     mut manifest: LibraryManifest,
-    surface: Vec<u8>,
+    prepared_surface: PreparedSurface,
     closure: &LoafNativeClosure,
     anchors: &NativeAnchors,
     graph: Option<&[u8]>,
     install: Option<&LoafInstallRecord>,
 ) -> CliResult<PreparedLoafPublication> {
     let name = manifest.name.clone();
+    let PreparedSurface {
+        mut bytes,
+        receiver_bytes,
+        ..
+    } = prepared_surface;
+    let receiver_section = if receiver_bytes.is_empty() {
+        None
+    } else {
+        let offset = u64::try_from(bytes.len())
+            .map_err(|error| CliError::failure(format!("executable declaration section is too large: {error}")))?;
+        let section = incan_frontend::library_manifest::ClassReceiverSectionExport {
+            offset,
+            declaration_digest: hex::encode(Sha256::digest(&bytes)),
+            receiver_digest: hex::encode(Sha256::digest(&receiver_bytes)),
+        };
+        bytes.extend(receiver_bytes);
+        Some(section)
+    };
+    let surface = bytes;
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: EXECUTABLE_REPRESENTATION_VERSION,
         content_digest: hex::encode(Sha256::digest(&surface)),
+        receiver_section,
     });
     let index_reexports = install.is_some();
     let rust_abi = prepare_rust_abi_cache(&mut manifest, index_reexports)?;
@@ -615,7 +635,7 @@ pub fn write_loaf(
     graph: Option<&[u8]>,
 ) -> CliResult<()> {
     let surface = prepare_executable_surface(&manifest, bodies, false)?;
-    prepare_loaf_publication(dir, manifest, surface.bytes, closure, anchors, graph, None)?.write(dir)
+    prepare_loaf_publication(dir, manifest, surface, closure, anchors, graph, None)?.write(dir)
 }
 
 /// Publish native facts through the indexed ABI codec. An install sidecar lets a consumer select explicit Rust

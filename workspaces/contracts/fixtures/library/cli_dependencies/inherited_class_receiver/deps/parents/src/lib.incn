@@ -1,0 +1,14 @@
+pub class Parent:
+    pub value: int
+
+    def adjusted(self) -> int:
+        return self.hook() + 10
+
+    pub def hook(self) -> int:
+        return self.value
+
+    pub property reported -> int:
+        return self.adjusted()
+
+    pub def read(self) -> int:
+        return self.reported

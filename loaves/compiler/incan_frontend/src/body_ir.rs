@@ -638,6 +638,7 @@ mod trait_partials;
 
 mod async_;
 
+mod class_inheritance;
 mod literals;
 mod liveness;
 mod nominal_carriers;

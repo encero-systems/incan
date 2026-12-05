@@ -647,6 +647,7 @@ fn canonical_value(family: RecordFamily, value: &[u8]) -> Result<Vec<u8>, Librar
     };
     if let Some(Value::Object(descriptor)) = descriptor {
         descriptor.remove(BODIES_DIGEST_FIELD);
+        descriptor.remove("receiver_section");
     }
     if family == RecordFamily::InstallRecord
         && let Value::Object(fields) = &mut decoded

@@ -220,6 +220,10 @@ pub struct BodyIrModule {
     pub published_callables: Vec<CanonicalSymbolId>,
     /// One [`Body`] per lowered function/method declaration in the module.
     pub bodies: Vec<Body>,
+    /// Authenticated receiver templates admitted for subclassing this provider, separate from ordinary executable
+    /// bodies because the provider's original receiver still calls its compiled item.
+    #[serde(skip)]
+    pub inherited_receiver_bodies: Vec<std::sync::Arc<Body>>,
 }
 
 impl BodyIrModule {
@@ -247,6 +251,7 @@ impl BodyIrModule {
             fieldless_enum_declarations: Vec::new(),
             value_enum_declarations: Vec::new(),
             bodies: Vec::new(),
+            inherited_receiver_bodies: Vec::new(),
         }
     }
 

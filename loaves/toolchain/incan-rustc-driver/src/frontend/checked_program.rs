@@ -12,6 +12,7 @@ use super::{
 
 mod attempt;
 pub(super) mod executable_diagnostics;
+mod inheritance;
 mod library_sources;
 mod resident_layouts;
 mod source_metadata;

@@ -73,8 +73,17 @@ pub(super) fn checked_attempt(
     let mut requested = required_loaf_identities(&modules, &analysis, package_identity)?;
     let checked_local = checked_local_identities(manifest.as_ref());
     let (runtime_callable_bindings, runtime_binding_scopes) = runtime_declarations(&session, manifest.as_ref())?;
-    let resolved = load_loaf_modules(session.loaves(), &requested, &checked_local, &Default::default())
-        .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
+    let inherited = incan_driver::body_ir::required_loaf_inheritance(&modules, &analysis, package_identity);
+    requested.extend(inherited.iter().cloned());
+    let resolved = incan_frontend::executable_resolution::resolve_loaf_declarations_for_inheritance(
+        session.loaves(),
+        &requested,
+        &inherited,
+        &checked_local,
+        &Default::default(),
+    )
+    .map_err(incan_driver::body_ir::BodyIrError::LoafDeclaration)
+    .map_err(|error| super::executable_diagnostics::checked_requirement(error, &modules, &analysis, &[], entry))?;
     drop(body_ir_inputs_invocation);
 
     let mut program = ProgramBodies::reaching(resolved, unit, entry);
@@ -572,7 +581,9 @@ impl ProgramBodies {
         let mut authored = self.bodies.split_off(self.loaf_modules);
         let authored_files = self.files.split_off(self.loaf_modules);
         self.entry = self.entry - self.loaf_modules + resolved.modules.len();
-        self.bodies = resolved.modules;
+        let mut dependency_modules = resolved.modules;
+        super::inheritance::retain_provider_receivers(&mut self.bodies, &mut dependency_modules);
+        self.bodies = dependency_modules;
         self.loaf_modules = self.bodies.len();
         self.files = self
             .bodies

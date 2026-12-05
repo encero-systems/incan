@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
+mod class_receivers;
 mod linked_layout_codec;
 mod module_codec;
 mod namespace_codec;
@@ -22,6 +23,7 @@ mod source_locations;
 mod surface_build;
 mod surface_reading;
 
+pub use class_receivers::ClassReceiverBodies;
 pub use linked_layout_codec::{LINKED_LAYOUT_DIGEST_BYTES, LINKED_LAYOUT_WITNESS_BYTES};
 pub use module_codec::{
     MAX_OWNER_COORDINATES, append_owner_coordinates, decode_module, decode_owner, encode_graph_owner, encode_module,
@@ -113,7 +115,8 @@ use crate::body_ir::{
 /// Version 60 preserves the trait instantiation of an associated method call, independently of its method binders.
 /// Version 61 adds producer source coordinates to portable callable fragments. Version 60 has no source trailer.
 /// Version 62 distinguishes compiler-provided declarations from refused executable coverage in the surface index.
-pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 62;
+/// Version 63 admits a separately authenticated section of caller-instantiable class receiver bodies.
+pub const EXECUTABLE_REPRESENTATION_VERSION: u32 = 63;
 
 /// Only the binding-aware combined layout is admitted. Missing input authority cannot be reconstructed from a
 /// native ABI, and a prior layout cannot silently omit initializer transfers, explicit local obligations, returned
@@ -324,6 +327,8 @@ pub enum ExecutableDeclaration {
     /// A normal enum layout with its checker-proven concrete trait dispatch slots, so a consumer dispatches an
     /// adoption's methods, such as the comparison dunders of `with Ord`, to the enum's own implementations.
     EnumWithTraits(EnumDeclaration, Vec<crate::body_ir::TraitImplementation>),
+    /// Governed receiver frames reachable only by the checked inheritance edge to the public class.
+    ClassReceiverBodies(ClassReceiverBodies),
 }
 
 /// One selected executable declaration and its independently carried diagnostic coordinates.
@@ -434,6 +439,7 @@ impl ExecutableDeclaration {
             }
             Self::Constant(value) => Some(&value.canonical),
             Self::TypeAlias(value) => Some(&value.canonical),
+            Self::ClassReceiverBodies(bodies) => bodies.identity(),
             Self::Static(value) => {
                 if let crate::body_ir::StaticInitializer::Linked(accessors) = &value.initial
                     && (!matches!(

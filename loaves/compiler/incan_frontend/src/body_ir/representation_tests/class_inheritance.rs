@@ -40,3 +40,64 @@ fn forward_class_keeps_the_parent_field_and_getter() -> Result<(), Box<dyn std::
     );
     Ok(())
 }
+
+/// Editing a member changes its receiver section while its ordinary compiled declaration frame stays equal.
+#[test]
+fn class_receiver_publication_preserves_the_compiled_declaration() -> Result<(), Box<dyn std::error::Error>> {
+    use incan_semantics_core::executable_representation::{ExecutableDeclaration, SurfaceReader, prepare_surface};
+    use std::collections::BTreeSet;
+
+    let source = include_str!(
+        "../../../../../../workspaces/contracts/fixtures/library/cli_dependencies/inherited_class_receiver/deps/parents/src/lib.incn"
+    );
+    let publish = |source| -> Result<_, Box<dyn std::error::Error>> {
+        let tokens = crate::lexer::lex(source).map_err(|error| format!("{error:?}"))?;
+        let program = crate::parser::parse(&tokens).map_err(|error| format!("{error:?}"))?;
+        let mut checker = crate::typechecker::TypeChecker::new();
+        checker.set_current_package_identity(Some("parents".into()));
+        checker
+            .check_test_program(&program)
+            .map_err(|error| format!("{error:?}"))?;
+        let facts = checker.into_type_info();
+        let providers = super::ProviderOperationCatalog::new();
+        let context = super::BodyIrContext {
+            modules: crate::body_ir::ContextModules::default(),
+            provider_operations: &providers,
+            registry_package: None,
+            library_package: Some("parents"),
+            include_inline_tests: false,
+        };
+        let module = super::build_body_ir_module(&program, &[], &facts, &context);
+        let owner = module
+            .nominal_declarations
+            .first()
+            .ok_or("missing class")?
+            .canonical
+            .clone();
+        let read = module
+            .bodies
+            .iter()
+            .find(|body| body.name == "read")
+            .and_then(|body| body.canonical.clone())
+            .ok_or("missing public read method")?;
+        let public = BTreeSet::from([owner.clone(), read.clone()]);
+        let prepared = prepare_surface(&[module], "parents", "0.1.0", &public, &BTreeSet::new(), true, None)?;
+        Ok((owner, read, prepared))
+    };
+    let changed = source.replace("+ 10", "+ 20");
+    let (parent, read, initial) = publish(source)?;
+    let (_, _, edited) = publish(&changed)?;
+    let visible = SurfaceReader::open(&initial.bytes)?;
+    assert!(matches!(
+        visible.fragment(&read)?,
+        ExecutableDeclaration::CompiledCallableFrame { .. }
+    ));
+    assert_eq!(initial.bytes, edited.bytes);
+    assert_ne!(initial.receiver_bytes, edited.receiver_bytes);
+    let receivers = SurfaceReader::open(&initial.receiver_bytes)?;
+    let ExecutableDeclaration::ClassReceiverBodies(bundle) = receivers.fragment(&parent)? else {
+        return Err("missing governed receiver section".into());
+    };
+    assert!(bundle.bodies.iter().any(|body| body.name == "adjusted"));
+    Ok(())
+}

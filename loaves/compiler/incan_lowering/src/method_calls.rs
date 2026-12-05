@@ -163,6 +163,7 @@ fn special_method_route(
     if let Some(owner) = receiver_owner(module, builder, receiver, span)? {
         let selected = owner_method_identity(module, target, &owner)?;
         if Some(&selected) != target.canonical.as_ref()
+            && !class_fills_source_slot(module, &owner, target)
             && let Some(index) = compiled_callable_index(module, &selected)
         {
             return Ok(MethodRoute::Library(
@@ -489,10 +490,27 @@ fn receiver_fills_source_slot(
     if !source {
         return Ok(false);
     }
+    if class_fills_source_slot(module, &owner, target) {
+        return Ok(true);
+    }
     let identity = owner_identity(module, &owner)?;
     Ok(module.trait_implementations.iter().any(|implementation| {
         implementation.owner == identity && Some(&implementation.method) == target.canonical.as_ref()
     }))
+}
+
+/// A checked child dispatch edge selects its receiver-specialized body before any ABI callable for the parent.
+fn class_fills_source_slot(module: &BodyIrModule, owner: &PlanType, target: &MethodTarget) -> bool {
+    let PlanType::Model(index, _) = owner else { return false };
+    module
+        .nominal_declarations
+        .get(table_position(*index))
+        .and_then(|declaration| declaration.class_inheritance.as_ref())
+        .is_some_and(|edge| {
+            edge.methods
+                .iter()
+                .any(|slot| Some(&slot.method) == target.canonical.as_ref())
+        })
 }
 
 /// Select one concrete owner's retained implementation identity for an instance trait call.

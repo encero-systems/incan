@@ -584,6 +584,39 @@ pub fn required_loaf_identities(
     Ok(requested)
 }
 
+/// Select only compiled parent identities referenced by the unit's checked inheritance edges. A replay uses the
+/// same edge in its authenticated nominal declaration, before the transient checker tables are discarded.
+pub fn required_loaf_inheritance(
+    modules: &[ParsedModule],
+    analysis: &CompilationAnalysis,
+    package_identity: &str,
+) -> BTreeSet<CanonicalSymbolId> {
+    let mut inherited = BTreeSet::new();
+    for module in modules {
+        if let Some(retained) = analysis.namespace_body_for_path(&module.file_path) {
+            inherited.extend(
+                retained
+                    .nominal_declarations
+                    .iter()
+                    .filter_map(|declaration| declaration.class_inheritance.as_ref().map(|edge| edge.parent.clone())),
+            );
+        } else if let Some(checked) = analysis.type_info_for_path(&module.file_path) {
+            inherited.extend(
+                checked
+                    .declarations
+                    .body_ir_class_inheritance
+                    .values()
+                    .map(|facts| facts.inheritance.parent.clone()),
+            );
+        }
+    }
+    inherited.retain(|identity| {
+        matches!(&identity.origin,
+        SymbolOrigin::Package { library, .. } if library != package_identity)
+    });
+    inherited
+}
+
 /// Project the checked roots before a namespace discards its transient type information. Publication
 /// and ordinary dependency resolution use the same semantic facts and compiler-specific requirements.
 pub fn checked_package_roots(

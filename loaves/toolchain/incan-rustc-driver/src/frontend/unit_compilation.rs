@@ -355,7 +355,7 @@ fn library_publication(
     let prepared = prepare_loaf_publication(
         &directory,
         manifest,
-        surface.ok_or("library plan has no prepared executable surface")?.bytes,
+        surface.ok_or("library plan has no prepared executable surface")?,
         &closure,
         anchors,
         program.graph.as_deref(),

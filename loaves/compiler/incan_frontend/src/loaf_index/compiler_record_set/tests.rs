@@ -148,6 +148,7 @@ fn surfaced_library_for(name: &str, source: &str) -> Result<LibraryManifest, Box
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: 1,
         content_digest: content_name(b"prices bodies"),
+        receiver_section: None,
     });
     Ok(manifest)
 }
@@ -199,6 +200,7 @@ fn sealed_ranges_read_only_the_requested_trait_and_refuse_changed_bytes_and_wron
     manifest.contract_metadata.executable_representation = Some(ExecutableRepresentationExport {
         representation_version: representation_version(&bytes)?,
         content_digest: content_name(&bytes),
+        receiver_section: None,
     });
     let path = dir.join("prices.incnbody");
     fs::write(&path, &bytes)?;

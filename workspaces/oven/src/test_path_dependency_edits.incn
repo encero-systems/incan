@@ -508,3 +508,41 @@ def records_run(binary: str, app: Path, store: Path, trace: Option[Path] = None)
     report = command_proof(outcome.stdout)?
     lines = output.split("\n")
     return Ok(FixtureRun(report=report, output="\n".join(lines[1:]), pid=pid))
+
+
+pub def test_editing_a_class_body_reaches_its_child_without_rechecking_its_caller() -> Result[None, str]:
+    """Edit one parent method and compare the extending program with the ordinary linked caller."""
+    scratch = scratch_directory()?
+    root = scratch.path()
+    provider = (
+        "pub class Parent:\n    pub value: int\n\n"
+        + "    pub def read(self) -> int:\n        return self.hook() + 10\n\n"
+        + "    pub def hook(self) -> int:\n        return self.value\n"
+    )
+    child = (
+        "from pub::pathlib import Parent\n\nclass Child extends Parent:\n    pub tag: int\n\n"
+        + "    pub def hook(self) -> int:\n        return self.value + self.tag\n\n"
+        + "def main() -> None:\n    println(Child(value=7, tag=1).read())\n"
+    )
+    app = write_path_dependency(root, provider, child)?
+    caller = root.joinpath("caller")
+    io_result(caller.joinpath("src").mkdir(true, true))?
+    write(root.joinpath("loaf.toml"), "[workspace]\nmembers = [\"app\", \"caller\", \"lib\"]\n")?
+    write(caller.joinpath("loaf.toml"), read(app.joinpath("loaf.toml"))?.replace("pathapp", "pathcaller"))?
+    write(
+        caller.joinpath("src/main.incn"),
+        "from pub::pathlib import Parent\n\n" + "def main() -> None:\n    println(Parent(value=7).read())\n",
+    )?
+    binary = get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
+    store = root.joinpath("store")
+    assert records_run(binary, app, store)?.output == "18\n"
+    assert records_run(binary, caller, store)?.output == "17\n"
+    edit_library(root, "+ 10", "+ 20")?
+    extended = records_run(binary, app, store)?
+    ordinary = records_run(binary, caller, store)?
+    stop_example_engine(binary, store)?
+    assert extended.output == "28\n", extended.output
+    assert ordinary.output == "27\n", ordinary.output
+    assert proof_count(extended.report, "unit_evaluations")? >= 1
+    assert proof_count(ordinary.report, "body_evaluations")? == 0, json_text(ordinary.report)?
+    return Ok(None)

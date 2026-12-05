@@ -13,7 +13,7 @@ This is the artifact/index design supporting the accepted record. [DD-0013](../.
 | File | Contents |
 |---|---|
 | `<name>.incnlib` | the library manifest: public exports, vocabulary, soft keywords, contract metadata, the Rust ABI of its Rust facet |
-| `<name>.incnbody` | the governed bodies: the executable representation of every body a caller instantiates (functions with type parameters) |
+| `<name>.incnbody` | checked declarations and the governed bodies that a caller instantiates |
 | `lib<name>.rlib` | the library unit: every other body, compiled once, with a crate-root export for each public name |
 | `<name>.native.json` | the unit's native closure (`incan.native-closure/2`): the rlibs and search paths it links, each named from the Loaf's directory, the selected toolchain or the bakery, so every home that shares the bakery resolves it |
 | `<name>.incngraph` | the Loaf's checked declarations, references, calls and imports, with span-free identities and Loaf-relative paths in a versioned indexed-postcard artifact |
@@ -32,7 +32,7 @@ A consumer names declarations without redeclaring them; every type and compiled 
 
 The checked, unambiguous nongeneric callable and nominal names at a package root also alias their canonical Loaf items for Rust consumers; these facade aliases add no layout or implementation. Explicit Rust item reexports retain their checked Rust targets, including target-owned type parameters.
 
-Every public callable's `.incnbody` declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments; the driver verifies calls against rlib metadata. Compiled callables publish declarations only: their implementation dependencies stay in the rlib, while functions with type parameters and open trait defaults retain governed bodies.
+Every public callable's `.incnbody` declaration supplies parameters, default computations, and type parameters for consumer call checking and omitted arguments. The driver verifies compiled calls against rlib metadata. Functions with type parameters, open trait defaults, and inheritable class members retain governed bodies. An inheritance edge selects the bodies the child can instantiate for its receiver, including private helpers those bodies reach on `self`. An ordinary call on the declaring class uses its compiled declaration frame and links the provider's implementation.
 
 Published unions retain checked semantic carriers, public native owners, canonical nominal payload identities, and physical variant order; consumers use that representation for construction, narrowing, and tests, refusing conflicting owners instead of inventing wrappers or import-dependent order.
 

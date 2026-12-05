@@ -231,6 +231,11 @@ impl<'bytes> SurfaceReader<'bytes> {
         &self.index
     }
 
+    /// Transfer the verified index when a reader plans to retain independent backing bytes for range selection.
+    pub fn into_index(self) -> SurfaceIndex {
+        self.index
+    }
+
     /// Canonical identities with covered declaration fragments; uncovered exports remain visible through the index.
     pub fn covered_identities(&self) -> impl Iterator<Item = &CanonicalSymbolId> {
         self.index.declarations.iter().filter_map(|(identity, coverage)| {
