@@ -1,15 +1,27 @@
-"""Withdraw current output slots for free functions whose source was removed or whose checked signature was replaced."""
+"""
+Withdraw the output slots of free functions and methods whose source was removed or whose signature was replaced,
+and of every evaluation that read a record a request changed or removed and that the request neither wrote nor kept.
+"""
 
 from pub::incan_platform.store import Snapshot, Transaction, get, stage_delete
+from pub::incan_platform.store.codec import KIND_TOMBSTONE
 from pub::internal_models import CompiledBodyOutputs
 from pub::internal_models.checker_records import CHECKER_PROFILE
 from pub::internal_models.records import ReadWitness, RecordKey, encode_record_key
-from pub::internal_models.source_value_records import source_value
+from pub::internal_models.source_value_records import SOURCE_PROFILE, source_value
 from compiler_body_keys import IDENTITY_PROFILE, body_identity_profile
-from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, readers_of, retire_output, reusable_evaluation
+from compiler_graph_records import (
+    InputReaders, OutputSlots, decode_record_key, family_outputs, output_index_key, readers_of, retire_output,
+    reusable_evaluation, select_edit_readers,
+)
 from compiler_plan_values import LOWERING_PROFILE
 from compiler_source_projection import SourceProjection, owner_placement_key, owner_source_key, signature_key
 from pub::incan_platform.error_text import store_result
+
+# The kinds of declaration whose methods are checked against its source.
+const ENCLOSING_KINDS: FrozenList[str] = ["model", "class", "trait", "enum", "newtype", "rusttype"]
+# The output families of one owner, which follow from its check together.
+pub const OWNER_FAMILIES: FrozenList[str] = ["local", "final", "body-ir", "lowering-demand", "plan-function"]
 
 
 pub def retire_missing_functions(
@@ -82,16 +94,79 @@ pub def retire_missing_functions(
                                 owners.append(read.request.key)
                     if owners == [source]:
                         retired.add(reader.identity)
+    return retire_owners(selected, transaction, origin, retired)
+
+
+pub def retire_missing_methods(
+    selected: Snapshot, mut transaction: Transaction, origin: str, changes: Borrowed[list[RecordKey]],
+    outputs: Borrowed[CompiledBodyOutputs],
+) -> Result[None, str]:
+    """
+    Withdraw the output slots of methods whose enclosing declaration's source changed and that the compile no longer
+    reports. Every method of such a declaration reads its source, so each was checked afresh in this request: one the
+    compile does not name was removed, and its records stay as history, never again as a retained owner.
+    """
+    mut changed: list[str] = []
+    for key in changes:
+        if key.origin == origin and key.family == "owner-source" and key.facet.split(":")[0] in ENCLOSING_KINDS:
+            changed.append(f"{key.identity}\t{key.facet}")
+    if len(changed) == 0:
+        return Ok(None)
+    mut named: set[str] = set([value.identity for value in outputs.values])
+    for fallback in outputs.fallbacks:
+        match fallback.identity:
+            Some(identity) => named.add(identity)
+            # A fallback without an identity cannot certify which methods are gone.
+            None => return Ok(None)
+    slots = OutputSlots(origin=origin, identity_profile=body_identity_profile("local"))
+    mut retired: set[str] = set()
+    for output in family_outputs(selected, "local", CHECKER_PROFILE, Some(slots))?:
+        identity = decode_record_key(output)?.identity
+        if identity.startswith("member/method:") and identity not in named:
+            for declared in changed:
+                fields = declared.split("\t")
+                if encloses(fields[0], fields[1], identity):
+                    retired.add(identity)
+    return retire_owners(selected, transaction, origin, retired)
+
+
+def encloses(path: str, facet: str, identity: str) -> bool:
+    """Whether a method's stable identity names the declaration `facet` of the module at `path` as its enclosure."""
+    context = identity.split("#in(")
+    if len(context) != 2:
+        return false
+    enclosure = context[1].split(")")[0]
+    kind = enclosure.split(":")[0]
+    qualified = enclosure[len(kind) + 1:]
+    parts = qualified.split("::")
+    if len(parts) < 2 or facet != kind + ":" + parts[len(parts) - 1]:
+        return false
+    module = "/".join(parts[:len(parts) - 1]) + ".incn"
+    return path == module or path.endswith("/" + module)
+
+
+def retire_owners(
+    selected: Snapshot, mut transaction: Transaction, origin: str, retired: set[str], lowering_only: bool = false,
+) -> Result[None, str]:
+    """
+    Take every body and lowering output of the `retired` owners out of their output indexes, or with `lowering_only`
+    their lowering outputs alone. A slot this transaction writes again holds a fresh output and stays.
+    """
     if len(retired) == 0:
         return Ok(None)
     owners = Some(sorted([owner for owner in retired]))
-    for family in ["local", "final", "body-ir", "lowering-demand", "plan-function"]:
+    written = set([write.key for write in transaction.writes if write.kind != KIND_TOMBSTONE])
+    for family in OWNER_FAMILIES:
+        lowering = family in ["lowering-demand", "plan-function"]
+        if lowering_only and not lowering:
+            continue
         mut profile = CHECKER_PROFILE
-        if family in ["lowering-demand", "plan-function"]:
+        if lowering:
             profile = LOWERING_PROFILE
         slots = OutputSlots(origin=origin, identity_profile=body_identity_profile(family), included=owners)
         for output in family_outputs(selected, family, profile, Some(slots))?:
-            retire_output(transaction, profile, decode_record_key(output)?)?
+            if output_index_key(profile, output)? not in written:
+                retire_output(transaction, profile, decode_record_key(output)?)?
     return Ok(None)
 
 
@@ -101,3 +176,53 @@ def name_counts(names: list[str]) -> Dict[str, int]:
     for name in names:
         counts[name] = counts.get(name, 0) + 1
     return counts
+
+
+pub def retire_stale_readers(
+    selected: Snapshot, mut transaction: Transaction, direct: Borrowed[list[InputReaders]], kept: Borrowed[set[str]],
+) -> Result[int, str]:
+    """
+    Retire every evaluation that read a record this request changed or removed and that the request neither wrote again
+    nor kept, whichever unit it belongs to, so no later request's cutoff trusts it: an evaluation is trusted without
+    validation only while nothing it read has changed or gone since it was last validated. A stale body evaluation
+    retires every output of its owner, as a removed function's are retired, so no record that follows from the owner's
+    check is used before the owner is checked again; a stale lowering evaluation retires the owner's lowering outputs.
+    Returns how many evaluations were retired.
+    """
+    mut inputs = [input for input in direct]
+    removed = removed_source_records(transaction)?
+    if len(removed) > 0:
+        inputs.extend(select_edit_readers(selected, removed, [CHECKER_PROFILE, LOWERING_PROFILE], false)?.direct)
+    written = set([write.key for write in transaction.writes if write.kind != KIND_TOMBSTONE])
+    mut retired: set[str] = set()
+    # The owners of stale readers, under their profile and origin.
+    mut owners: Dict[str, list[str]] = {}
+    for input in inputs:
+        for reader in input.readers:
+            if reader.profile == CHECKER_PROFILE and reader.output.identity in kept:
+                continue
+            slot = output_index_key(reader.profile, encode_record_key(reader.output)?)?
+            if slot in written or slot in retired:
+                continue
+            stage_delete(transaction, slot)
+            retired.add(slot)
+            if reader.output.family in OWNER_FAMILIES:
+                scope = f"{reader.profile}\t{reader.output.origin}"
+                if scope not in owners:
+                    owners[scope] = []
+                owners[scope].append(reader.output.identity)
+    for scope in sorted([name for name in owners.keys()]):
+        fields = scope.split("\t")
+        lowering_only = fields[0] == LOWERING_PROFILE
+        retire_owners(selected, transaction, fields[1], set(owners[scope]), lowering_only=lowering_only)?
+    return Ok(len(retired))
+
+
+def removed_source_records(transaction: Borrowed[Transaction]) -> Result[list[RecordKey], str]:
+    """The source records this request's transaction removes, as removing a name from a module does."""
+    mut removed: list[RecordKey] = []
+    for write in transaction.writes:
+        fields = write.key.split("\t")
+        if write.kind == KIND_TOMBSTONE and len(fields) == 6 and fields[1] == SOURCE_PROFILE:
+            removed.append(decode_record_key(write.key)?)
+    return Ok(removed)

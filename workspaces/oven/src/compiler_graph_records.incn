@@ -1096,12 +1096,22 @@ pub def evaluation_record_key(profile: str, output: str) -> str:
     return "incan.engine.evaluation\t" + identity
 
 
-def output_index_key(profile: str, output: str) -> Result[str, str]:
+pub def output_index_key(profile: str, output: str) -> Result[str, str]:
     """
     Where one profile's current output of a slot is indexed: under the slot, not the output's evaluated context, so the
     next evaluation of the slot writes its entry over the earlier one's. The entry's value is the output's record key.
     """
     return Ok("incan.engine.output/2\t" + profile + "\t" + record_slot(output)?)
+
+
+pub def evaluation_keys(receipt_key: str, receipt: ReadReceipt) -> Result[list[str], str]:
+    """Every key `prepare_evaluation` writes for the evaluation whose receipt is staged under `receipt_key`."""
+    profile = receipt.scope.profile
+    value_key = encode_record_key(receipt.preparation.output)?
+    mut written = [value_key, receipt_key, evaluation_record_key(profile, value_key)]
+    written.append(output_index_key(profile, value_key)?)
+    written.extend(incoming_keys(forward_reads(value_key, profile, normalized_edges(receipt.witnesses)?))?)
+    return Ok(written)
 
 
 pub def decode_record_key(encoded: str) -> Result[RecordKey, str]:
@@ -1163,14 +1173,21 @@ def current_reader(selected: Snapshot, profile: str, reader: str) -> Result[Opti
         None => return Ok(None)
 
 
-def witnesses_validate(
+pub def witnesses_validate(
     selected: Snapshot,
     receipt_root: str,
     receipt: ReadReceipt,
     mut verified: Dict[str, tuple[RecordRequest, str]],
+    outside: Option[set[str]] = None,
 ) -> Result[bool, str]:
-    """Authenticate each exact dependency request in the pinned view and compare its invalidation meaning."""
+    """
+    Authenticate each exact dependency request in the pinned view and compare its invalidation meaning. With `outside`,
+    a read of a record whose key it holds is left to the transaction that writes that record.
+    """
     scope = ReadScope(snapshot=selected.digest, profile=receipt.scope.profile)
+    mut skipped: set[str] = set()
+    if let Some(keys) = outside:
+        skipped = keys
     mut roots: list[str] = []
     for witness in receipt.witnesses:
         roots.append(encode_record_key(witness_request(witness).key)?)
@@ -1179,6 +1196,8 @@ def witnesses_validate(
         witness = receipt.witnesses[index]
         request = witness_request(witness)
         key = roots[index]
+        if key in skipped:
+            continue
         if let ReadWitness.Found(expected, _) = witness:
             if key in verified:
                 known = verified[key]
@@ -1220,7 +1239,7 @@ def witnesses_validate(
     return Ok(true)
 
 
-def witness_request(witness: ReadWitness) -> RecordRequest:
+pub def witness_request(witness: ReadWitness) -> RecordRequest:
     """Return the exact request retained by one typed witness."""
     match witness:
         ReadWitness.Found(found, _) => return found.request

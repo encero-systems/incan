@@ -28,7 +28,7 @@ from pub::internal_models.records import (
 )
 from pub::internal_models.source_value_records import source_value
 from pub::internal_models.namespace_order import encode_checking_basis
-from compiler_owner_retirement import retire_missing_functions
+from compiler_owner_retirement import retire_missing_functions, retire_missing_methods
 from compiler_owner_records import encode_body_frame, encode_eligibility, read_body_frame
 from store_selection_records import encode_binding
 from compiler_graph_records import EditCutoff, prepare_evaluation, reusable_evaluation
@@ -76,6 +76,7 @@ from compiler_body_values import CoveredBodyOwners, SelectedBodyRecord
 from compiler_selected_body_roots import BodyRootSelection
 from compiler_lowering_settlement import settle_reported_lowering
 from engine_lowering_evidence import LoweredFunction, PlanRefusalReport, SelectedBodyRoot
+from stale_retention import StaleKind, StaleRetention
 from selected_provider_call_shapes import ProviderCallShapeSelection, dependency_call_shape_key
 from compiler_source_projection import (
     SourceFamily,
@@ -137,6 +138,8 @@ pub model PreparedCompiledBodies:
     pub lowering_demands: LoweringDemandWork = LoweringDemandWork()
     pub selected_body_roots: Option[list[SelectedBodyRoot]] = None
     pub lowered_functions: list[LoweredFunction] = []
+    # A retained record the compile was handed that no longer satisfies the build: nothing above is staged for commit.
+    pub stale: Option[StaleRetention] = None
 
 
 model StagedCompiledBodySources:
@@ -247,7 +250,7 @@ pub def prepare_compiled_bodies(
     )?
     record_work(Operation.EngineGraphStaging, "compiled-body-staging", staging_bodies)
     staging_lowering = begin_work()
-    lowering_demands, selected_roots, lowered_functions = prepare_optional_lowering_records(
+    lowering = prepare_optional_lowering_records(
         staged.transaction,
         staged.source,
         staged.projections,
@@ -272,6 +275,13 @@ pub def prepare_compiled_bodies(
     )?
     record_work(Operation.EngineGraphStaging, "compiled-lowering-staging", staging_lowering)
     record_work(Operation.EngineGraphStaging, output.0, staging)
+    lowering_demands, selected_roots, lowered_functions = match lowering:
+        Ok(stage) => stage
+        Err(stale) =>
+            return Ok(PreparedCompiledBodies(
+                transaction=staged.transaction, bodies=0, fallbacks=0, checking_evaluations=0, body_ir_evaluations=0,
+                stale=Some(stale),
+            ))
     return Ok(
         PreparedCompiledBodies(
             transaction=staged.transaction,
@@ -305,6 +315,7 @@ def stage_compiled_scope_and_namespaces(
             staged_certificates.add(position.evidence)
     if let Some(prior) = selected:
         retire_missing_functions(prior, staged.transaction, origin, changed_sources, staged.projections, staged.rechecked, authenticated.outputs)?
+        retire_missing_methods(prior, staged.transaction, origin, changed_sources, authenticated.outputs)?
     executable = staged.source.stage_call_contracts(staged.transaction, origin, authenticated.outputs.namespaces)?
     mut local_receipts = PublicationLocalReceipts.open(selected, has_plan)
     dependencies = namespace_dependency_reads(
@@ -525,6 +536,10 @@ def namespace_record(namespace: CompiledNamespaceValue) -> Result[bytes, str]:
     ).map_err((error) => f"compiled namespace output refused: {error:?}")
 
 
+# One activation's lowering demands, its reported Body roots and the functions it lowered.
+type LoweringStage = tuple[LoweringDemandWork, Option[list[SelectedBodyRoot]], list[LoweredFunction]]
+
+
 def prepare_optional_lowering_records(
     mut prepared: Transaction,
     mut source: PreparedBodyRecordSource,
@@ -547,8 +562,11 @@ def prepare_optional_lowering_records(
     plan_admissions: Option[PlanModuleAdmissions],
     completed_plan_events: Option[CompletedPlanEvents], mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
-) -> Result[tuple[LoweringDemandWork, Option[list[SelectedBodyRoot]], list[LoweredFunction]], str]:
-    """Stage lowering records only when this compiler activation requested a plan report."""
+) -> Result[Result[LoweringStage, StaleRetention], str]:
+    """
+    Stage lowering records only when this compiler activation requested a plan report. A demanded owner the graph
+    cannot rescue, or a retained owner whose witnessed input is gone, is a stale retention for the engine to retry.
+    """
     if let Some(report) = plan_output:
         no_refusals: Option[PlanRefusalReport] = None
         events, refusals = match completed_plan_events:
@@ -571,11 +589,18 @@ def prepare_optional_lowering_records(
             selected, origin, demanded, covered, plan_modules, admissions, retained, fresh, scopes.typed, cutoff=cutoff,
         )?
         if len(rescued) != len(demanded):
-            return Err("partially restored plan did not retain its demanded checked owner")
-        witnesses = lowering_witnesses(
+            found = set([record.identity for record in rescued])
+            missing = [owner for owner in demanded if owner not in found]
+            mut others = ""
+            if len(missing) > 1:
+                others = f" and {len(missing) - 1} more"
+            return Ok(Err(StaleRetention(kind=StaleKind.UnrescuedOwner, owner=missing[0], detail=others)))
+        witnesses = match lowering_witnesses(
             projections, outputs.values, retained + rescued, source, selected, unit, origin, orders, scopes,
             local_receipts, cutoff, body_roots, provider_shapes,
-        )?
+        )?:
+            Ok(found) => found
+            Err(stale) => return Ok(Err(stale))
         selected_roots = body_roots.selected()
         functions: list[LoweredFunction] = match (selected_roots, refusals):
             (Some(roots), Some(observed)) => settle_reported_lowering(
@@ -602,8 +627,8 @@ def prepare_optional_lowering_records(
             cutoff,
             admissions, refusals,
         )?
-        return Ok((work, selected_roots, functions))
-    return Ok((LoweringDemandWork(), body_roots.selected(), []))
+        return Ok(Ok((work, selected_roots, functions)))
+    return Ok(Ok((LoweringDemandWork(), body_roots.selected(), [])))
 
 
 def stage_compiled_body_sources(
@@ -848,7 +873,7 @@ def lowering_witnesses(
     local_receipts: Borrowed[PublicationLocalReceipts],
     cutoff: EditCutoff, mut body_roots: BorrowedMut[BodyRootSelection],
     provider_shapes: Borrowed[ProviderCallShapeSelection],
-) -> Result[list[LoweringBody], str]:
+) -> Result[Result[list[LoweringBody], StaleRetention], str]:
     """
     Carry only graph-selected inputs with unchanged current owner/header bytes; never invent fresh checker facts. A
     retained owner the edit's `cutoff` leaves valid by the snapshot is not validated again.
@@ -914,7 +939,10 @@ def lowering_witnesses(
                     ]:
                         encoded = encode_record_key(input)?
                         value = match store_result(get(prior, encoded))?:
-                            None => return Err("retained lowering signature input is absent")
+                            None =>
+                                return Ok(Err(
+                                    StaleRetention(kind=StaleKind.AbsentInput, owner=record.identity, detail=encoded),
+                                ))
                             Some(value) => value
 
                         source.add(encoded, value)
@@ -937,7 +965,7 @@ def lowering_witnesses(
         )
         witnessed.add(record.identity)
         body_roots.retained(key, decoded.name, decoded.source, decoded.symbol)
-    return Ok(witnesses)
+    return Ok(Ok(witnesses))
 
 
 def retained_sources_current(

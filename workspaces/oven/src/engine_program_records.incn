@@ -3,10 +3,18 @@
 from rust::std::str import from_utf8
 from std.primitives.crumb.descriptions import Description
 from std.primitives.crumb.values import Value
-from pub::incan_platform.store import Snapshot, get
+from rust::std::rc import Rc
+from std.primitives.locking import LockGuard
+from pub::incan_platform.store import FrameRead, Snapshot, Transaction, get
 from pub::internal_models.crumb_rows import ModelField, model_description, required_value
+from pub::internal_models.records import RecordKey
 from pub::internal_models.graph_crumb_fields import decode_graph_row, encode_graph_row, text
+from bakery_records import Fact
+from compiler_refusals import PreparedWarnings
+from engine_lowering_evidence import LoweringWork
+from graph_read_demands import GraphDemand
 from json_fields import required_text
+from stale_retention import StaleRetention
 from files import parse_json
 from pub::incan_platform.error_text import store_result
 
@@ -169,3 +177,85 @@ pub def program_view(handle: str) -> Result[str, str]:
 pub def program_key(handle: str) -> str:
     """The one record family that maps captured program inputs to a finalized native descriptor."""
     return f"incan.engine.native-unit\t{handle}"
+
+
+pub model SealedProgram:
+    """A baked executable's fact, the path of its view and whether it was linked against shared carriers."""
+
+    pub fact: Fact
+    pub binary: str
+    pub shared: bool
+
+
+pub model ProgramOutcome:
+    """One caller's selection and the whole-unit producer work performed for it."""
+
+    pub code: i32
+    pub unit: Option[NativeUnit] = None
+    pub evaluations: int = 0
+    pub body_evaluations: int = 0
+    pub incomplete_provider_proof: str = ""
+    # Checked bodies the compiler restored from the request view's records instead of checking them, as it reports.
+    pub body_reuses: int = 0
+    # Checked-body pages the request selected, encoded and wrote; and restored pages the compiler had to decode.
+    pub body_page_writes: int = 0
+    pub body_page_decodes: int = 0
+    pub body_ir_evaluations: int = 0
+    pub native_bakes: int = 0
+    pub plan_function_evaluations: int = 0
+    pub plan_function_reuses: int = 0
+    pub lowering_demand_evaluations: int = 0
+    pub lowering_demand_reuses: int = 0
+    pub native_interface_evaluations: int = 0
+    # Modules whose functions the compiler restored from their module plan records, lowering none of their bodies.
+    pub plan_module_reuses: int = 0
+    pub reusable_declarations: int = 0
+    pub all_declarations: int = 0
+    pub checker_reuse: str = "0/0 reusable declarations"
+    pub artifact_refusals: Dict[str, int] = {}
+    pub console: str = ""
+    pub epoch_reads: int = 0
+    # Index pages this engine read and keys it listed while producing the unit, before the request commits.
+    pub index_pages: int = 0
+    pub keys_listed: int = 0
+    pub store_frames_read: int = 0
+    pub store_frame_bytes: int = 0
+    pub store_decoded_bytes: int = 0
+    pub store_metadata_bytes_copied: int = 0
+    pub store_index_bytes_checked: int = 0
+    pub store_digest_only_payload_bytes: int = 0
+    pub store_digest_only_reads: int = 0
+    pub frame_reads: list[FrameRead] = []
+    pub graph_demands: list[GraphDemand] = []
+    # Present only when the reported activation can prove the complete lowering cohort.
+    pub lowering_work: Option[LoweringWork] = None
+    pub transaction: Option[Transaction] = None
+    # Source and checked-body records for an editor overlay or a library-linked executable in its own graph view.
+    pub view_transaction: Option[Transaction] = None
+    pub claim: Option[Rc[LockGuard]] = None
+    pub prepared_warnings: Option[PreparedWarnings] = None
+    # The executable this request baked, whose view waits for the request's commit: see `view_sealed`.
+    pub sealed: Option[SealedProgram] = None
+    # Why the records producer gave this unit no per-declaration records, when the engine compiled it whole.
+    pub whole_unit: str = ""
+    # A library build, which succeeds with no native descriptor to select.
+    pub library: bool = false
+    pub restored_selection: Option[RestoredProgramSelection] = None
+    # A retained record the compile was handed that no longer satisfied the build; the engine runs the request again.
+    pub stale: Option[StaleRetention] = None
+    # Requests run again because a retained record was stale: at most one, and never in a fresh home.
+    pub stale_retries: int = 0
+    # Evaluations of any unit that read a record this request changed or removed, retired with its publication.
+    pub stale_readers_retired: int = 0
+    # Whether this request validated its unit in full because no request had yet, which marks the unit trusted.
+    pub unit_validations: int = 0
+    # The shared graph view this request selected, the source records it changed there and the owners it kept, for a
+    # publication that finds the view moved on.
+    pub graph_base: Option[Snapshot] = None
+    pub changed_records: list[RecordKey] = []
+    pub kept_bodies: list[str] = []
+    # Publications that found the shared graph view moved, the evaluations validated against it then, and the times
+    # the request ran again because one of them read a record that no longer held.
+    pub graph_view_moves: int = 0
+    pub graph_view_validations: int = 0
+    pub graph_conflict_reruns: int = 0

@@ -1,0 +1,136 @@
+"""
+Records a Bakery kept from earlier trees of a project hold history, not commitments: a retained record that no longer
+satisfies what a build demands is a miss, and the build compiles what it needs instead of refusing.
+"""
+
+from rust::std::process import Command
+from rust::std::str import from_utf8
+from std.environ import get_or
+from std.fs import Path
+from std.json import JsonValue
+from pub::incan_platform.store import begin, commit, get, stage_delete
+from pub::incan_platform.error_text import io_result, store_result
+from pub::internal_models.records import encode_record_key
+from pub::incan_mir_plan import PLAN_MODULE_FAMILY
+from compiler_body_keys import IDENTITY_PROFILE
+from compiler_graph_records import OutputSlots, decode_record_key, family_outputs, retire_output
+from compiler_plan_values import LOWERING_PROFILE
+from compiler_source_projection import signature_key
+from files import make_directory, write
+from json_fields import required_int
+from lowering_record_fixtures import command_proof
+from scratch import scratch_directory
+from store_path_conversion import snapshot
+from test_engine_connections import linked_home, owner_stop
+
+
+pub def test_a_removed_method_reading_a_removed_field_leaves_no_refusal_behind() -> Result[None, str]:
+    """
+    A model's method reads one of its fields. An edit removes both, and a later edit changes only another module, so
+    the model's module is taken as it was captured. The removed method's slots were retired with it, so no retained
+    record reads the removed field: the program runs, and no request runs again.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=2, dropped=1).total()"))?
+    assert run(app, home, store)?.value == "3", "the first tree"
+    write(app.joinpath("src/ledger.incn"), ledger(false))?
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=4).kept"))?
+    assert run(app, home, store)?.value == "4", "the tree without the method and its field"
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=5).kept"))?
+    edited = run(app, home, store)?
+    assert edited.value == "5", "an edit to another module"
+    assert required_int(edited.report, "stale_retries")? == 0, "a removed method's record was retained"
+    return owner_stop(binary(), home, store)
+
+
+pub def test_a_retained_record_whose_input_is_gone_is_compiled_fresh_after_one_retry() -> Result[None, str]:
+    """
+    A record a retained method read is withdrawn from the store, as a request that changed it without retiring its
+    readers would leave it, and the module's plans are withdrawn so the method is lowered again. The next build meets
+    the method's retained record, runs once more with every record validated, and prints what the program computes;
+    the report counts one retry, and the home's journal names it. The fresh record replaces the stale one, so the build
+    after that runs once.
+    """
+    scratch = scratch_directory()?
+    home = linked_home(scratch.path().joinpath("home"))?
+    app = project(scratch.path().joinpath("app"))?
+    store = scratch.path().joinpath("store")
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=2, dropped=1).total()"))?
+    assert run(app, home, store)?.value == "3", "the first build"
+    graph = store_result(snapshot(store))?
+    field = encode_record_key(signature_key("history", "src/ledger.incn", "default:model:Ledger:dropped"))?
+    assert store_result(get(graph, field))?.is_some(), "the method's field is not where the test removes it from"
+    mut removal = begin(graph)
+    stage_delete(removal, field)
+    slots = OutputSlots(origin="history", identity_profile=IDENTITY_PROFILE)
+    for output in family_outputs(graph, PLAN_MODULE_FAMILY, LOWERING_PROFILE, Some(slots))?:
+        retire_output(removal, LOWERING_PROFILE, decode_record_key(output)?)?
+    _ = store_result(commit(removal))?
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=3, dropped=1).total()"))?
+    retried = run(app, home, store)?
+    assert retried.value == "4", f"the retried build printed {retried.value}"
+    assert required_int(retried.report, "stale_retries")? == 1, "the report counts another number of retries"
+    journal = io_result(home.joinpath("owners/engine-stale-retries").read_text("utf-8", "strict"))?
+    entries = [entry for entry in journal.split("\n") if entry != ""]
+    assert len(entries) == 1 and "absent-input" in entries[0], f"the home's journal records {entries}"
+    write(app.joinpath("src/main.incn"), program("Ledger(kept=4, dropped=1).total()"))?
+    after = run(app, home, store)?
+    assert after.value == "5" and required_int(after.report, "stale_retries")? == 0, "the stale record was kept"
+    return owner_stop(binary(), home, store)
+
+
+def project(app: Path) -> Result[Path, str]:
+    """The project `history`: a ledger module with a model, and a program that prints from it."""
+    make_directory(app.joinpath("src"))?
+    manifest = "[project]\nname = \"history\"\nversion = \"0.1.0\"\n\n[project.scripts]\nmain = \"src/main.incn\"\n"
+    write(app.joinpath("loaf.toml"), manifest)?
+    write(app.joinpath("src/ledger.incn"), ledger(true))?
+    return Ok(app)
+
+
+def ledger(with_total: bool) -> str:
+    """A model with a kept count, and, in the first tree, a dropped count and a method that reads both."""
+    mut source = "pub model Ledger:\n    \"\"\"Counts.\"\"\"\n\n    pub kept: int = 0\n"
+    if with_total:
+        source = source + "    pub dropped: int = 0\n\n    pub def total(self) -> int:\n"
+        source = source + "        \"\"\"Both counts.\"\"\"\n"
+        source = source + "        return self.kept + self.dropped\n"
+    return source
+
+
+def program(value: str) -> str:
+    """The program, printing `value`."""
+    return f"from ledger import Ledger\n\n\ndef main() -> None:\n    println({value})\n"
+
+
+model Ran:
+    """One build's engine report and what its program printed."""
+
+    pub report: JsonValue
+    pub value: str
+
+
+def run(app: Path, home: Path, store: Path) -> Result[Ran, str]:
+    """Run the program in release from `home`, as the lowering records are published, with an engine report."""
+    outcome = Command
+        .new(binary())
+        .args(["run", "src/main.incn", "--profile", "release", "--engine-report"])
+        .current_dir(app.0)
+        .env("INCAN_HOME", home.0)
+        .env("INCAN_BAKERY", store.0)
+        .env_remove("INCAN_ENGINE_TRACE")
+        .output()
+        .map_err((error) => str(error))?
+    printed = str(from_utf8(outcome.stdout).map_err((error) => str(error))?)
+    if not outcome.status.success():
+        return Err(f"run failed: {printed}{str(from_utf8(outcome.stderr).map_err((error) => str(error))?)}")
+    lines = printed.split("\n")
+    return Ok(Ran(report=command_proof(outcome.stdout)?, value="\n".join(lines[1:]).strip()))
+
+
+def binary() -> str:
+    """The Oven these tests run: the engine under test, or the installed one."""
+    return get_or("OVEN_ENGINE_BINARY", f"{get_or("INCAN_HOME", "")}/bin/incan")
