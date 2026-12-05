@@ -1,0 +1,5 @@
+# behavior: Borrowing a generic value does not supply a missing Error method contract (#2947).
+# expect-diagnostic: INCAN-T0001
+
+def render[E](value: Borrowed[E]) -> str:
+    return value.message()

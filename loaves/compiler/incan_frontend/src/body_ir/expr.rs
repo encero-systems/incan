@@ -369,6 +369,23 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
     ) -> bir::Operand {
         self.retain_result_scalar_context(expr);
         let span = hir_span(expr.span);
+        if let Some((actual, expected)) = self.type_info.held_callable_conversion(expr) {
+            let actual = self.checked_type(actual);
+            let destination = self
+                .type_info
+                .held_callable_forwarding(expr)
+                .then(|| self.checked_type(expected));
+            let prior = self.type_overrides.insert(expr.span, actual);
+            let value = self.lower_expression_form(expr, scope, span, out);
+            self.type_overrides.remove(&expr.span);
+            if let Some(prior) = prior {
+                self.type_overrides.insert(expr.span, prior);
+            }
+            return match destination {
+                Some(destination) => self.push_assign_temp(bir::Rvalue::Use(value), destination, scope, span, out),
+                None => value,
+            };
+        }
         if let Some(value) = self.lower_checked_expression_value(expr, scope, span, out) {
             return value;
         }

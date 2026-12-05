@@ -360,6 +360,13 @@ impl TypeChecker {
         if self.checks_standard_library_source() {
             return None;
         }
+        if self.type_info.held_callable_forwarding(expr) {
+            let subject = match &expr.node {
+                Expr::Ident(name) | Expr::Field(_, name) => format!("'{name}'"),
+                _ => "This function value".to_string(),
+            };
+            return Some(format!("{subject}, with its adapted input contract,"));
+        }
         match &expr.node {
             Expr::Paren(inner) => self.capturing_callable_description(inner),
             Expr::Closure(..) if self.capturing_callables.capturing_closures.contains(&expr.span) => {

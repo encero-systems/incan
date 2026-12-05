@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 
+use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_lang::lang::types::ownership::{self, OwnershipMode};
 use incan_semantics_core::{
     CanonicalSymbolId, IncanInputAccess, IncanType, SemanticSourceTargetKind, SymbolNamespace, SymbolOrigin,
@@ -138,7 +139,6 @@ impl TypeChecker {
     }
 
     /// Keep a named function's declaration type for authentication and record the contextual ABI for its value.
-    /// A held value has no statically selected item to forward to, so it must implement the destination directly.
     pub(in crate::typechecker) fn contextual_function_item(
         &mut self,
         span: Span,
@@ -207,38 +207,112 @@ impl TypeChecker {
         }
     }
 
-    /// Do not let permissive Rust value compatibility erase an `Owned` input on a function value. A named item
-    /// still has its declaration and its established item-conversion rules. A held value has only its checked type.
-    pub(in crate::typechecker) fn refuse_held_owned_input_mismatch(
+    /// Check a held function using only its public input and result types. Keep both types for Body IR so the
+    /// original environment and the destination's argument contract can be lowered independently.
+    pub(in crate::typechecker) fn contextual_held_function(
         &mut self,
-        span: Span,
+        expression: &Spanned<Expr>,
         actual: &ResolvedType,
         expected: &ResolvedType,
     ) -> bool {
-        let (ResolvedType::Function(source, _), ResolvedType::Function(destination, _)) = (actual, expected) else {
+        let (ResolvedType::Function(source, source_result), ResolvedType::Function(destination, result)) =
+            (actual, expected)
+        else {
             return false;
         };
-        if self.type_info.resolved_identity(span).is_some_and(|target| {
-            target.kind == SemanticSourceTargetKind::Function && target.namespace == SymbolNamespace::OrdinaryLexical
-        }) {
+        let span = expression.span;
+        if matches!(expression.node, Expr::Ident(_) | Expr::Field(..) | Expr::Paren(_))
+            && self.type_info.resolved_identity(span).is_some_and(|target| {
+                target.kind == SemanticSourceTargetKind::Function
+                    && target.namespace == SymbolNamespace::OrdinaryLexical
+            })
+        {
             return false;
         }
-        let owns = |slot: &CallableParam| {
-            self.function_input_mode(&slot.ty)
-                .is_some_and(|(access, _)| access == IncanInputAccess::Owned)
-        };
-        if !source.iter().zip(destination).any(|(from, to)| owns(from) != owns(to)) {
+        if source.len() != destination.len()
+            || !self.nested_types_compatible(source_result, result)
+            || !source
+                .iter()
+                .zip(destination)
+                .any(|(from, to)| self.held_input_contract(&from.ty).0 != self.held_input_contract(&to.ty).0)
+        {
             return false;
         }
-        self.errors.push(
-            crate::diagnostics::errors::type_mismatch(
+        for (index, (from, to)) in source.iter().zip(destination).enumerate() {
+            if let Some(error) = self.held_input_conversion_error(expression, index, from, to, actual, expected) {
+                self.errors.push(error);
+                return true;
+            }
+        }
+        self.type_info
+            .expressions
+            .body_ir_expr_types
+            .insert(span, expected.clone());
+        true
+    }
+
+    /// Classify both spellings of a checked reference as access boundaries rather than plain value inputs.
+    fn held_input_contract<'a>(&self, ty: &'a ResolvedType) -> (IncanInputAccess, &'a ResolvedType) {
+        match ty {
+            ResolvedType::Ref(value) => (IncanInputAccess::Shared, value),
+            ResolvedType::RefMut(value) => (IncanInputAccess::Exclusive, value),
+            _ => self.function_input_mode(ty).unwrap_or((IncanInputAccess::Inferred, ty)),
+        }
+    }
+
+    /// The caller can lend an owner to a shared callee or materialize an independent value for a plain callee.
+    /// Reject changes to keyword, default or mutability contracts alongside a mode conversion.
+    fn held_input_conversion_error(
+        &self,
+        expression: &Spanned<Expr>,
+        index: usize,
+        from: &CallableParam,
+        to: &CallableParam,
+        actual: &ResolvedType,
+        expected: &ResolvedType,
+    ) -> Option<crate::diagnostics::CompileError> {
+        use IncanInputAccess::{Inferred, Owned, Shared};
+        let (source, value) = self.held_input_contract(&from.ty);
+        let (destination, provided) = self.held_input_contract(&to.ty);
+        let compatible = from.kind == to.kind
+            && from.is_mut == to.is_mut
+            && !from.has_default
+            && !to.has_default
+            && to.name.as_ref().is_none_or(|name| from.name.as_ref() == Some(name))
+            && self.nested_types_compatible(value, provided);
+        let span = expression.span;
+        if !compatible
+            || (source != destination
+                && (to.kind != crate::ast::ParamKind::Normal
+                    || to.is_mut
+                    || !matches!((source, destination), (Shared | Inferred, Owned) | (Inferred, Shared))))
+        {
+            return Some(crate::diagnostics::errors::type_mismatch(
                 &self.diagnostic_type(expected),
                 &self.diagnostic_type(actual),
                 span,
-            )
-            .with_note("A held function keeps the input mode of its type"),
-        );
-        true
+            ));
+        }
+        if (source, destination) == (Inferred, Shared)
+            && !self.type_info.plain_callable_input_lends(value)
+            && !self.input_copy_value(value)
+            && !self.is_clone_type(value)
+        {
+            let value = self.diagnostic_type(value);
+            let subject = match &expression.node {
+                Expr::Ident(name) | Expr::Field(_, name) => format!(" of '{name}'"),
+                _ => String::new(),
+            };
+            let parameter = from
+                .name
+                .as_ref()
+                .map_or_else(|| format!("Input {}", index + 1), |name| format!("Parameter '{name}'"));
+            return Some(
+                crate::diagnostics::errors::borrowed_value_without_clone(&self.diagnostic_type(&to.ty), &value, span)
+                    .with_primary_label(format!("{parameter}{subject} needs its own value")),
+            );
+        }
+        None
     }
 
     /// Collect open clone requirements from contextual named items. Ordinary types and other holders do not need
@@ -397,6 +471,71 @@ impl TypeChecker {
             Some(_) => Some(self.callable_clone_diagnostic(requirement)),
             None => Some(Self::unproved_callable_clone(requirement)),
         }
+    }
+}
+
+impl TypeCheckInfo {
+    /// Locate the original and contextual types of a held conversion. A named function's contextual type describes
+    /// its existing item conversion, so its original declaration remains the authority for selecting its frame.
+    pub(crate) fn held_callable_conversion(
+        &self,
+        expression: &Spanned<Expr>,
+    ) -> Option<(&ResolvedType, &ResolvedType)> {
+        let span = expression.span;
+        if matches!(expression.node, Expr::Ident(_) | Expr::Field(..) | Expr::Paren(_))
+            && self.resolved_identity(span).is_some_and(|target| {
+                target.kind == SemanticSourceTargetKind::Function
+                    && target.namespace == SymbolNamespace::OrdinaryLexical
+            })
+        {
+            return None;
+        }
+        let actual = self.expr_type(span)?;
+        let expected = self.expressions.body_ir_expr_types.get(&span)?;
+        let (ResolvedType::Function(from, _), ResolvedType::Function(to, _)) = (actual, expected) else {
+            return None;
+        };
+        let access = |ty: &ResolvedType| match ty {
+            ResolvedType::Ref(_) => IncanInputAccess::Shared,
+            ResolvedType::RefMut(_) => IncanInputAccess::Exclusive,
+            _ => self
+                .checked_function_input(ty)
+                .map_or(IncanInputAccess::Inferred, |(access, _)| access),
+        };
+        from.iter()
+            .zip(to)
+            .any(|(from, to)| access(&from.ty) != access(&to.ty))
+            .then_some((actual, expected))
+    }
+
+    /// Determine whether the checked conversion changes a by-value slot to a reference slot or vice versa.
+    /// The ordinary calling convention already lends builtin mutable collections.
+    pub(crate) fn held_callable_forwarding(&self, expression: &Spanned<Expr>) -> bool {
+        let Some((ResolvedType::Function(from, _), ResolvedType::Function(to, _))) =
+            self.held_callable_conversion(expression)
+        else {
+            return false;
+        };
+        let lends = |ty: &ResolvedType| match self.checked_function_input(ty) {
+            Some((access, _)) => access == IncanInputAccess::Shared,
+            None => matches!(ty, ResolvedType::Ref(_)) || self.plain_callable_input_lends(ty),
+        };
+        from.iter().zip(to).any(|(from, to)| lends(&from.ty) != lends(&to.ty))
+    }
+
+    /// Check whether an ordinary held input uses the existing shared ABI for a canonical mutable collection.
+    fn plain_callable_input_lends(&self, ty: &ResolvedType) -> bool {
+        let ResolvedType::Generic(base, _) = ty else {
+            return false;
+        };
+        matches!(
+            collections::from_str(base),
+            Some(CollectionTypeId::List | CollectionTypeId::Set | CollectionTypeId::Dict)
+        ) && self
+            .declarations
+            .named_type_identities
+            .get(base)
+            .is_none_or(|identity| identity.origin == SymbolOrigin::Builtin)
     }
 }
 

@@ -1,0 +1,31 @@
+# behavior: Held callables can lend an owned argument or copy a shared input into a plain value slot (#2947).
+# expect-stdout:
+#   true
+
+from rust::std::sync import Mutex
+
+@derive(Clone)
+model Token:
+    number: int
+
+model Holder:
+    callback: (Token) -> bool
+
+def use_owned(callback: (Owned[Mutex[int]]) -> bool) -> bool:
+    return callback(Mutex.new(7))
+
+def use_borrowed(callback: (Borrowed[Token]) -> bool) -> bool:
+    return callback(Token(number=7))
+
+def use_owned_int(callback: (Owned[int]) -> bool) -> bool:
+    return callback(7)
+
+def forward(held: (Borrowed[Mutex[int]]) -> bool) -> bool:
+    return use_owned(held)
+
+def main() -> None:
+    assert forward((value) => not value.is_poisoned())
+    holder = Holder(callback=(value) => value.number == 7)
+    assert use_borrowed(holder.callback)
+    plain: (int) -> bool = (value) => value == 7
+    println(use_owned_int(plain))

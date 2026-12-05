@@ -181,6 +181,9 @@ pub fn lower_local_assignment(
         Rvalue::Use(operand) => {
             let ty = place_type(&builder.locals, &target);
             if callable_copy_type(&ty) || is_owned_callable(&ty) {
+                if crate::callable_adapters::adapt_held(builder, &target, operand, span)? {
+                    return Ok(());
+                }
                 let callable = stored_callable(builder, operand, span)?;
                 return match value_type(builder, &callable)? {
                     PlanType::NativeClosure(signature, send, sync) => {
