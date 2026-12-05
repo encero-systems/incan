@@ -7,6 +7,7 @@ use super::{
     magic_methods, result_methods, substitute_resolved_type, surface_accepts_unknown_methods, surface_types,
     trait_bounds,
 };
+use crate::typechecker::check_expr::uncallable_values::callee_spelling;
 
 impl TypeChecker {
     /// Resolve the receiver's declared methods and carry the selected declaration into missing-method checking.
@@ -591,18 +592,19 @@ impl TypeChecker {
             ResolvedType::Generic(name, args) => (name.clone(), args.clone()),
             _ => return None,
         };
-        let stores_callable = match self.lookup_semantic_type_info(&type_name) {
-            Some(TypeInfo::Model(model)) => model
-                .fields
-                .get(call.method)
-                .is_some_and(|field| matches!(field.ty, ResolvedType::Function(..))),
-            Some(TypeInfo::Class(class)) => class
-                .fields
-                .get(call.method)
-                .is_some_and(|field| matches!(field.ty, ResolvedType::Function(..))),
-            _ => false,
-        };
-        if !stores_callable || !call.type_args.is_empty() {
+        let stored = match self.lookup_semantic_type_info(&type_name) {
+            Some(TypeInfo::Model(model)) => model.fields.get(call.method).map(|field| field.ty.clone()),
+            Some(TypeInfo::Class(class)) => class.fields.get(call.method).map(|field| field.ty.clone()),
+            _ => None,
+        }?;
+        if !matches!(stored, ResolvedType::Function(..)) {
+            // A field whose type cannot be called is refused as a call of that field (#3847).
+            let field = callee_spelling(&call.base.node).map(|base| format!("{base}.{}", call.method));
+            return self
+                .refuse_uncallable_value(field.as_deref(), &stored, call.span)
+                .then_some(ResolvedType::Unknown);
+        }
+        if !call.type_args.is_empty() {
             return None;
         }
         let ResolvedType::Function(params, result) =

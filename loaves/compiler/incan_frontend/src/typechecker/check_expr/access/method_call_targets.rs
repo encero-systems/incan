@@ -476,7 +476,7 @@ impl TypeChecker {
                 )
             }
             (SymbolKind::RustItem(info), _) => self.check_module_rust_function_call(&info, call),
-            _ => ResolvedType::Unknown,
+            (member, _) => self.check_module_member_value_call(callable, &member, call.args, call.span),
         }
     }
 

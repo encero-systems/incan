@@ -1,0 +1,7 @@
+# behavior: indexing an `int` is refused at the index; a check that passes leaves no index untyped (#3885)
+# expect-diagnostic: INCAN-T0001
+
+def main() -> None:
+    n = len([1])
+    value = n[0]
+    println("after")
