@@ -1,5 +1,7 @@
 //! Call lowering entry points and named, intrinsic, local-callable and declared calls, and display arguments.
 
+use crate::typechecker::CheckedCallTarget;
+
 use super::{
     AbiV0RuntimeRequirement, BodyBuilder, BoundNamedCall, BuiltinFnId, CallLoweringSite, CollectionTypeId,
     DeclaredSlot, DirectCallDeclaration, IncanCallableParamKind, IncanPrimitiveType, IncanType, ResolvedOperatorKind,
@@ -35,6 +37,13 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         scope: bir::ScopeId,
         out: &mut Vec<bir::Statement>,
     ) -> bir::Operand {
+        let (callee, type_args) = match self.type_info.checked_call_target(callee) {
+            CheckedCallTarget::Direct(callee) => (callee, type_args),
+            CheckedCallTarget::Indexed(callee) => (callee, &[][..]),
+            CheckedCallTarget::Method(receiver, name) => {
+                return self.lower_method_call(receiver, name, type_args, args, span, scope, out);
+            }
+        };
         let call = CallLoweringSite {
             type_args,
             args,

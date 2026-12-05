@@ -23,7 +23,11 @@ impl TypeChecker {
                 self.collect_static_initializer_static_writes_from_expr(left, current_static, visiting_functions);
                 self.collect_static_initializer_static_writes_from_expr(right, current_static, visiting_functions);
             }
-            Expr::Unary(_, inner) | Expr::Try(inner) | Expr::Paren(inner) | Expr::Yield(Some(inner)) => {
+            Expr::Unary(_, inner)
+            | Expr::Try(inner)
+            | Expr::Paren(inner)
+            | Expr::Yield(Some(inner))
+            | Expr::BracketCallee(inner) => {
                 self.collect_static_initializer_static_writes_from_expr(inner, current_static, visiting_functions);
             }
             Expr::Call(func, _type_args, args) => {

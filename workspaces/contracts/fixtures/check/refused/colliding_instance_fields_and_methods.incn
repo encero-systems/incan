@@ -1,0 +1,36 @@
+# behavior: A stored field and a receiver method occupy one instance spelling, including when a trait or automatic derive supplies the method (#3881)
+# expect-diagnostic: INCAN-T0001
+
+model FieldFirst:
+    callback: () -> int
+
+    def callback(self) -> int:
+        return 7
+
+
+class MethodFirst:
+    def callback(self) -> int:
+        return 7
+
+    callback: () -> int
+
+
+trait ProvidesCallback:
+    def callback(self) -> int:
+        return 7
+
+
+model TraitMethod with ProvidesCallback:
+    callback: () -> int
+
+
+model DerivedMethod:
+    clone: int
+
+
+trait ProvidesClone:
+    def clone(self) -> int:
+        return 7
+
+
+type CompetingClone = newtype int with ProvidesClone

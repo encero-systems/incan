@@ -150,31 +150,66 @@ impl TypeChecker {
                     self.record_member_declaration_identity(&name, kind, span);
                 }
                 BindingRegistration::Collision {
-                    existing: (previous_kind, _),
-                } if matches!(
-                    (previous_kind, kind),
-                    (MemberBindingKind::Field, MemberBindingKind::Method)
-                        | (MemberBindingKind::Method, MemberBindingKind::Field)
-                ) =>
-                {
-                    // A stored selection and method invocation are distinct source forms: `value.name` versus
-                    // `value.name()`. Both declarations therefore remain active even when their spellings match. If
-                    // the field appears second, retain it as the registry sentinel so a later duplicate field or
-                    // field-like declaration still collides with storage rather than being mistaken for another
-                    // callable coexistence case.
-                    self.record_member_declaration_identity(&name, kind, span);
-                    if kind == MemberBindingKind::Field {
-                        seen.insert((name, surface), (kind, span));
-                    }
-                }
-                BindingRegistration::Collision {
                     existing: (previous_kind, previous_span),
                 } => {
-                    self.rejected_member_bindings.insert(span);
-                    self.record_member_name_collision(owner, &name, previous_kind, previous_span, kind, span);
+                    self.reject_member_name_collision(owner, &name, (previous_kind, previous_span), (kind, span));
                 }
             }
         }
+    }
+
+    /// Check the auto-derived instance method with the same spelling as a stored field. A written instance method
+    /// already occupies the same slot and has its collision reported by the authored registry.
+    pub(super) fn validate_automatic_clone_field(
+        &mut self,
+        owner: &str,
+        owner_span: Span,
+        fields: &[Spanned<FieldDecl>],
+        methods: &[Spanned<MethodDecl>],
+    ) {
+        use incan_lang::lang::surface::methods::clone_methods::{self, CloneMethodId};
+        let name = clone_methods::as_str(CloneMethodId::Clone);
+        if let Some(field) = fields.iter().find(|field| field.node.name == name)
+            && !methods.iter().any(|method| {
+                method.node.name == name
+                    && MemberBindingSurface::for_method(&method.node) == MemberBindingSurface::Instance
+            })
+        {
+            self.validate_provided_field_collision(owner, field, owner_span);
+        }
+    }
+
+    /// Check an already selected instance method supplied by the owning type or an adoption against its stored field.
+    /// The source of a provided method is the type header or adoption that brings it onto the instance surface.
+    pub(super) fn validate_provided_field_collision(
+        &mut self,
+        owner: &str,
+        field: &Spanned<FieldDecl>,
+        method_span: Span,
+    ) {
+        if !self.member_binding_is_active(field.span) {
+            return;
+        }
+        let field_binding = (MemberBindingKind::Field, field.span);
+        let method_binding = (MemberBindingKind::Method, method_span);
+        let (first, second) = if method_span.start <= field.span.start {
+            (method_binding, field_binding)
+        } else {
+            (field_binding, method_binding)
+        };
+        self.reject_member_name_collision(owner, &field.node.name, first, second);
+    }
+
+    /// Refuse the later binding in a source-ordered collision and give both declarations to the common diagnostic.
+    fn reject_member_name_collision(
+        &mut self,
+        owner: &str,
+        name: &str,
+        (first_kind, first_span): (MemberBindingKind, Span),
+        (kind, span): (MemberBindingKind, Span),
+    ) {
+        self.rejected_member_bindings.insert(span);
+        self.record_member_name_collision(owner, name, first_kind, first_span, kind, span);
     }
 
     /// Return whether one member declaration survived the shared first-wins registry.
@@ -234,5 +269,45 @@ impl TypeChecker {
                 "First declaration span: {}..{}",
                 previous_span.start, previous_span.end
             )));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::typechecker::TypeChecker;
+
+    /// A declaration keeps one instance member per spelling and labels the second written binding.
+    #[test]
+    fn stored_fields_and_receiver_methods_collide_in_source_order() -> Result<(), Box<dyn std::error::Error>> {
+        let cases = [
+            (
+                "model",
+                "    callback: int\n\n    def callback(self) -> int:\n        return 7",
+                "def callback",
+                "field and method",
+            ),
+            (
+                "class",
+                "    def callback(self) -> int:\n        return 7\n\n    callback: int",
+                "callback: int",
+                "method and field",
+            ),
+        ];
+        for (kind, body, second, names) in cases {
+            let source = format!("{kind} Operation:\n{body}\n");
+            let tokens = crate::lexer::lex(&source).map_err(|errors| format!("{errors:?}"))?;
+            let program = crate::parser::parse(&tokens).map_err(|errors| format!("{errors:?}"))?;
+            let errors = TypeChecker::new()
+                .check_test_program(&program)
+                .err()
+                .ok_or("accepted both instance members")?;
+            let error = errors.first().ok_or("missing collision")?;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(error.message.contains(names), "{error:?}");
+            assert!(error.message.contains("Operation.callback"), "{error:?}");
+            let second_start = source.find(second).ok_or("bad source fixture")?;
+            assert_eq!(error.span.start, second_start, "{error:?}");
+        }
+        Ok(())
     }
 }

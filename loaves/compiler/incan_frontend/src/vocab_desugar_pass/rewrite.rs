@@ -413,6 +413,7 @@ impl Rewrite<'_> {
             ast::Expr::Unary(_, inner)
             | ast::Expr::Try(inner)
             | ast::Expr::Paren(inner)
+            | ast::Expr::BracketCallee(inner)
             | ast::Expr::Yield(Some(inner)) => self.expr(inner),
             ast::Expr::Call(callee, _, args) => {
                 self.expr(callee);

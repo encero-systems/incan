@@ -9,12 +9,14 @@ use crate::typechecker::ResolvedNamespaceMemberKind;
 
 impl TypeChecker {
     /// Resolve a source or Loaf module qualifier and check the member on its selected call route.
-    /// A qualifier that denotes a type or value is left to ordinary receiver resolution.
+    /// A qualifier that denotes a type or value is left to ordinary receiver resolution. A subscript belongs to a
+    /// selected value member; declarations accept only the type reading.
     pub(in crate::typechecker::check_expr) fn check_module_call(
         &mut self,
         base: &Spanned<Expr>,
         member: &str,
         call: ResolvedCallSite<'_>,
+        subscript: Option<&Spanned<Expr>>,
     ) -> Option<ResolvedType> {
         let (module_name, module_path) = self.imported_module_for_expr(base)?;
         self.record_module_namespace_reference(base.span, &module_path);
@@ -28,6 +30,22 @@ impl TypeChecker {
                 return Some(ResolvedType::Unknown);
             }
         };
+        if let Some(subscript) = subscript {
+            if let ResolvedNamespaceMemberKind::Symbol(
+                SymbolKind::Variable(_) | SymbolKind::Static(_) | SymbolKind::Field(_) | SymbolKind::Property(_),
+            ) = &resolved.kind
+            {
+                return Some(self.check_indexed_call(subscript, call));
+            }
+            if call.type_args.is_empty() {
+                let nongeneric = match &resolved.kind {
+                    ResolvedNamespaceMemberKind::Symbol(kind) => Self::bracket_target_is_nongeneric(kind),
+                    ResolvedNamespaceMemberKind::Method(method) => method.type_params.is_empty(),
+                    ResolvedNamespaceMemberKind::SurfaceType(_) => true,
+                };
+                return Some(self.refuse_expression_as_type_argument(member, nongeneric, subscript.span, call));
+            }
+        }
         let callee_span = call.callee_span.unwrap_or(call.span);
         let callable = format!("{module_name}.{member}");
         let kind = match resolved.kind {

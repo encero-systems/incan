@@ -604,18 +604,69 @@ impl TypeChecker {
         span: Span,
         expected_return_ty: Option<&ResolvedType>,
     ) -> ResolvedType {
-        self.type_info.traits.inferred_method_identities.remove(&span);
-        let call = MethodCallSite {
+        self.check_method_call_site(
+            MethodCallSite {
+                base,
+                method,
+                type_args,
+                args,
+                span,
+                expected_return_ty,
+            },
+            None,
+        )
+    }
+
+    /// Resolve a bracketed member on the same receiver path as an ordinary method. A stored or computed member
+    /// supplies the base of an ordinary subscript instead of a method signature.
+    pub(in crate::typechecker::check_expr) fn check_bracket_member_call(
+        &mut self,
+        base: &Spanned<Expr>,
+        method: &str,
+        subscript: &Spanned<Expr>,
+        call: ResolvedCallSite<'_>,
+    ) -> ResolvedType {
+        let ResolvedCallSite {
+            type_args,
+            args,
+            span,
+            expected_return_ty,
+            ..
+        } = call;
+        self.check_method_call_site(
+            MethodCallSite {
+                base,
+                method,
+                type_args,
+                args,
+                span,
+                expected_return_ty,
+            },
+            Some(subscript),
+        )
+    }
+
+    /// Check one member call, selecting an indexed value or the method once its receiver is checked.
+    fn check_method_call_site(&mut self, call: MethodCallSite<'_>, subscript: Option<&Spanned<Expr>>) -> ResolvedType {
+        let MethodCallSite {
             base,
             method,
             type_args,
             args,
             span,
             expected_return_ty,
-        };
+        } = call;
+        self.type_info.traits.inferred_method_identities.remove(&span);
 
         // ---- Receiver and declaration-selected forms ----
         if let Some(result) = self.check_compiler_known_method_call(&call) {
+            if let Some(subscript) = subscript
+                && type_args.is_empty()
+            {
+                self.errors
+                    .push(errors::explicit_call_site_type_args_not_supported(subscript.span));
+                return ResolvedType::Unknown;
+            }
             return result;
         }
         if let Some(result) = self.check_module_call(
@@ -628,10 +679,63 @@ impl TypeChecker {
                 span,
                 expected_return_ty,
             },
+            subscript,
         ) {
             return result;
         }
         let (base_ty, receiver_surface) = self.check_method_receiver(&call);
+        if let Some(subscript) = subscript {
+            if receiver_surface == MemberBindingSurface::Instance
+                && self.bracket_member_is_value(base, &base_ty, method)
+            {
+                let saved = self.prepared_bracket_receiver.replace((base.span, base_ty));
+                let ty = self.check_indexed_call(
+                    subscript,
+                    ResolvedCallSite {
+                        callee_span: Some(subscript.span),
+                        type_args: &[],
+                        args,
+                        span,
+                        expected_return_ty,
+                    },
+                );
+                self.prepared_bracket_receiver = saved;
+                return ty;
+            }
+            if type_args.is_empty() && !matches!(base_ty, ResolvedType::Unknown | ResolvedType::Never) {
+                let nongeneric = self.declared_member_is_nongeneric(&base_ty, method);
+                return self.refuse_expression_as_type_argument(
+                    method,
+                    nongeneric,
+                    subscript.span,
+                    ResolvedCallSite {
+                        callee_span: None,
+                        type_args,
+                        args,
+                        span,
+                        expected_return_ty,
+                    },
+                );
+            }
+        }
+        self.check_method_on_receiver(&call, base_ty, receiver_surface)
+    }
+
+    /// Bind and validate arguments after bracket selection has established an ordinary method invocation.
+    fn check_method_on_receiver(
+        &mut self,
+        call: &MethodCallSite<'_>,
+        base_ty: ResolvedType,
+        receiver_surface: MemberBindingSurface,
+    ) -> ResolvedType {
+        let MethodCallSite {
+            method,
+            type_args,
+            args,
+            span,
+            ..
+        } = *call;
+
         // RFC 164: a builtin list, dict or set method reaches through a borrow to the value it names, as the explicit
         // spelling's value type did; changing that value still needs an exclusive borrow bound `mut`. Any other method
         // keeps the borrow as its receiver, so a native method of the borrowed value still resolves on it.
@@ -647,26 +751,26 @@ impl TypeChecker {
             self.check_call_args(args);
             return never;
         }
-        self.check_method_receiver_use(&call, reached.as_ref().unwrap_or(&base_ty));
+        self.check_method_receiver_use(call, reached.as_ref().unwrap_or(&base_ty));
 
-        if let Some(result) = self.check_registry_method_call(&call, &base_ty) {
+        if let Some(result) = self.check_registry_method_call(call, &base_ty) {
             return result;
         }
 
-        if Self::is_borrowed_list_copy_call(&call, &base_ty)
+        if Self::is_borrowed_list_copy_call(call, &base_ty)
             && let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = base_ty
         {
             return *inner;
         }
         let base_ty = reached.unwrap_or(base_ty);
 
-        if let Some(result) = self.resolve_source_method_before_arguments(&call, &base_ty, receiver_surface) {
+        if let Some(result) = self.resolve_source_method_before_arguments(call, &base_ty, receiver_surface) {
             return result;
         }
 
         // ---- Arguments and native method resolution ----
-        let argument_context = self.prepare_method_argument_context(&call, &base_ty);
-        let arg_types = self.check_method_argument_types(&call, &base_ty, &argument_context);
+        let argument_context = self.prepare_method_argument_context(call, &base_ty);
+        let arg_types = self.check_method_argument_types(call, &base_ty, &argument_context);
         let MethodArgumentContext {
             rust_receiver_path,
             enum_variant_construction,
@@ -674,26 +778,26 @@ impl TypeChecker {
             ..
         } = argument_context;
 
-        if let Some(result) = self.check_receiver_protocol_call(&call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_receiver_protocol_call(call, &base_ty, &arg_types) {
             return result;
         }
 
-        if let Some(result) = self.check_native_method_receiver(&call, &arg_types, rust_receiver_path) {
+        if let Some(result) = self.check_native_method_receiver(call, &arg_types, rust_receiver_path) {
             return result;
         }
 
-        if let Some(ret) = self.check_numeric_helper_method(&call, &base_ty, &arg_types) {
+        if let Some(ret) = self.check_numeric_helper_method(call, &base_ty, &arg_types) {
             return ret;
         }
         // ---- Declared and builtin members ----
-        if let Some(result) = self.check_trait_self_method_call(&call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_trait_self_method_call(call, &base_ty, &arg_types) {
             return result;
         }
-        if let Some(result) = self.check_nominal_reflection_method_call(&call, &base_ty) {
+        if let Some(result) = self.check_nominal_reflection_method_call(call, &base_ty) {
             return result;
         }
         if let Some(result) = self.check_enum_method_call(
-            &call,
+            call,
             &base_ty,
             &arg_types,
             enum_variant_construction,
@@ -705,19 +809,44 @@ impl TypeChecker {
         if let Some(ret) = self.clone_builtin_value(&base_ty, method, type_args, args, span) {
             return ret;
         }
-        if let Some(result) = self.check_builtin_receiver_method_call(&call, &base_ty, &arg_types) {
+        if let Some(result) = self.check_builtin_receiver_method_call(call, &base_ty, &arg_types) {
             return result;
         }
 
-        if let Some(ret) = self.check_reference_or_union_clone(&call, &base_ty, &arg_types) {
+        if let Some(ret) = self.check_reference_or_union_clone(call, &base_ty, &arg_types) {
             return ret;
         }
 
-        if let Some(result) = self.resolve_receiver_trait_method(&call, &base_ty, receiver_surface, &arg_types) {
+        if let Some(result) = self.resolve_receiver_trait_method(call, &base_ty, receiver_surface, &arg_types) {
             return result;
         }
 
-        self.check_nominal_receiver_method(&call, &base_ty, receiver_surface, &arg_types)
+        self.check_nominal_receiver_method(call, &base_ty, receiver_surface, &arg_types)
+    }
+
+    /// Query source method parameters for an expression-only bracket operand that cannot enter type argument binding.
+    fn declared_member_is_nongeneric(&self, receiver: &ResolvedType, method: &str) -> bool {
+        let mut receiver = receiver;
+        while let ResolvedType::Ref(inner) | ResolvedType::RefMut(inner) = receiver {
+            receiver = inner;
+        }
+        let (ResolvedType::Named(owner) | ResolvedType::Generic(owner, _)) = receiver else {
+            return false;
+        };
+        let (methods, overloads) = match self.lookup_semantic_type_info(owner) {
+            Some(TypeInfo::Class(info)) => (&info.methods, &info.method_overloads),
+            Some(TypeInfo::Model(info)) => (&info.methods, &info.method_overloads),
+            Some(TypeInfo::Newtype(info)) => (&info.methods, &info.method_overloads),
+            Some(TypeInfo::Enum(info)) => (&info.methods, &info.method_overloads),
+            _ => return false,
+        };
+        if let Some(candidates) = overloads.get(method) {
+            candidates.iter().all(|candidate| candidate.type_params.is_empty())
+        } else {
+            methods
+                .get(method)
+                .is_some_and(|candidate| candidate.type_params.is_empty())
+        }
     }
 
     /// Check a numeric resize method or an integer overflow helper on a numeric receiver.

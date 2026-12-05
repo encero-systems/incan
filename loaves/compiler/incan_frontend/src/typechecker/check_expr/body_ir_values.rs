@@ -2,6 +2,7 @@
 
 use crate::ast::{AssignmentStmt, CallArg, DictEntry, Expr, ListEntry, Literal, Pattern, Span, Spanned};
 use crate::symbols::{CallableParam, ResolvedType, canonical_builtin_member_identity};
+use crate::typechecker::CheckedCallTarget;
 use incan_lang::lang::surface::result_methods::{self, ResultMethodId};
 use incan_lang::lang::types::collections::{self, CollectionTypeId};
 use incan_semantics_core::{CanonicalSymbolId, body_ir::nominal_carrier_key};
@@ -293,8 +294,10 @@ impl TypeChecker {
         expression: &Spanned<Expr>,
         recorded: &ResolvedType,
     ) {
-        if matches!(expression.node, Expr::MethodCall(..))
-            && self.expr_is_async_call_realization(expression)
+        if matches!(
+            self.type_info.checked_expr_call_target(&expression.node),
+            Some(CheckedCallTarget::Method(..))
+        ) && self.expr_is_async_call_realization(expression)
             && let Some(identity) = self.type_info.resolved_identity(expression.span).cloned()
             && identity.kind == incan_semantics_core::SemanticSourceTargetKind::Method
         {

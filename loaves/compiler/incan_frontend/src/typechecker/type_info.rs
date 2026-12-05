@@ -27,6 +27,42 @@ use incan_semantics_core::{
 
 use super::{ConstValue, const_eval, ownership_contracts};
 
+/// Checked projection of the callee in a source `Call` expression.
+pub(crate) enum CheckedCallTarget<'a> {
+    /// A declaration or value that continues through ordinary call binding.
+    Direct(&'a Spanned<Expr>),
+    /// A subscript checked as the callable value. Apparent type arguments are index operands.
+    Indexed(&'a Spanned<Expr>),
+    /// A dotted declaration that uses the ordinary member-call route.
+    Method(&'a Spanned<Expr>, &'a str),
+}
+
+impl TypeCheckInfo {
+    /// Expose the checked call shape independently of whether the source wrote brackets.
+    pub(crate) fn checked_expr_call_target<'a>(&self, expression: &'a Expr) -> Option<CheckedCallTarget<'a>> {
+        match expression {
+            Expr::Call(callee, _, _) => Some(self.checked_call_target(callee)),
+            Expr::MethodCall(receiver, name, _, _) => Some(CheckedCallTarget::Method(receiver, name)),
+            _ => None,
+        }
+    }
+
+    /// Project the written call head using the checker's ordinary subscript fact. Owning-body replay
+    /// restores that same fact, so every consumer sees one selected callee and the usual operand order.
+    pub(crate) fn checked_call_target<'a>(&self, callee: &'a Spanned<Expr>) -> CheckedCallTarget<'a> {
+        let Some((subscript, head)) = callee.bracket_callee() else {
+            return CheckedCallTarget::Direct(callee);
+        };
+        if self.expr_type(subscript.span).is_some() {
+            CheckedCallTarget::Indexed(subscript)
+        } else if let Expr::Field(receiver, name) = &head.node {
+            CheckedCallTarget::Method(receiver, name)
+        } else {
+            CheckedCallTarget::Direct(head)
+        }
+    }
+}
+
 mod binding_facts;
 mod c_abi_facts;
 mod call_facts;

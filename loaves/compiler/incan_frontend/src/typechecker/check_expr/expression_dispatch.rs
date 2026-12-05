@@ -25,6 +25,10 @@ impl TypeChecker {
             Expr::SelfExpr => self.check_self(expr.span),
             Expr::Binary(left, op, right) => self.check_binary(left, *op, right, expr.span),
             Expr::Unary(op, operand) => self.check_unary(*op, operand, expr.span),
+            Expr::Call(callee, type_args, args) if callee.bracket_callee().is_some() => self
+                .check_bracketed_call(callee, type_args, args, expr.span, None)
+                .unwrap_or(ResolvedType::Unknown),
+            Expr::BracketCallee(inner) => self.check_expr(inner),
             Expr::Call(callee, type_args, args) => {
                 let errors_before = self.errors.len();
                 let ty = self.check_call(callee, type_args, args, expr.span);
@@ -126,6 +130,14 @@ impl TypeChecker {
 
     /// Type-check an expression used as a type-owned receiver, such as `Type.method()` or `Enum.Variant`.
     pub fn check_type_receiver_expr(&mut self, expr: &Spanned<Expr>) -> ResolvedType {
+        if self
+            .prepared_bracket_receiver
+            .as_ref()
+            .is_some_and(|(span, _)| *span == expr.span)
+            && let Some((_, ty)) = self.prepared_bracket_receiver.take()
+        {
+            return ty;
+        }
         self.type_receiver_spans.push(expr.span);
         let ty = self.check_expr(expr);
         self.type_receiver_spans.pop();
@@ -239,6 +251,9 @@ impl TypeChecker {
                 self.check_unary_with_expected(*op, operand, expr.span, Some(expected_ty))
             }
             (Expr::Try(inner), Some(expected_ty)) => self.check_try_with_expected(inner, expr.span, Some(expected_ty)),
+            (Expr::Call(callee, type_args, args), Some(expected_ty)) if callee.bracket_callee().is_some() => self
+                .check_bracketed_call(callee, type_args, args, expr.span, Some(expected_ty))
+                .unwrap_or(ResolvedType::Unknown),
             (Expr::Call(callee, type_args, args), Some(expected_ty)) => {
                 self.check_call_with_contextual_facts(expr, callee, type_args, args, expected_ty)
             }

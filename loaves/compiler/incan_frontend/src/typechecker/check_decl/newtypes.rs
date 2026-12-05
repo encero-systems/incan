@@ -103,12 +103,12 @@ impl TypeChecker {
         self.check_method_partials(&nt.name, &nt.method_partials);
 
         if let Some(TypeInfo::Newtype(info)) = self.lookup_type_info(&nt.name).cloned() {
-            let method_spans = Self::method_decl_spans_by_name(&nt.methods);
             self.validate_multi_instantiation_trait_surface(
                 &nt.name,
                 &resolved_trait_adoptions,
                 &info.method_overloads,
-                &method_spans,
+                &[],
+                &nt.methods,
             );
         }
         if !nt.is_rusttype {

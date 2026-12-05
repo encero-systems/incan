@@ -249,7 +249,7 @@ impl<'type_info, 'source> BodyBuilder<'type_info, 'source> {
         generator_scope: bir::ScopeId,
         span: HirSourceSpan,
     ) -> (Vec<bir::Operand>, Vec<bir::LocalId>) {
-        let free_names = free_vars_in_generator_deferred_body(generator);
+        let free_names = free_vars_in_generator_deferred_body(generator, self.type_info);
         let mut captured_operands = Vec::with_capacity(free_names.len());
         let mut capture_locals = Vec::with_capacity(free_names.len());
         for name in &free_names {

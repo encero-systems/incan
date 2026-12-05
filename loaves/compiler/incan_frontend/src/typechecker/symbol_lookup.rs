@@ -400,14 +400,18 @@ impl TypeChecker {
         info: &NewtypeInfo,
     ) -> Vec<TypeBoundInfo> {
         let clone = builtin_derives::as_str(DeriveId::Clone);
-        let automatic_clone = (!info.is_rusttype
-            && self.derive_support(&ResolvedType::Named(name.to_string()), DeriveId::Clone)
-                == derive_requirements::DeriveSupport::Supported)
-            .then_some(clone);
+        let automatic_clone = self.newtype_has_automatic_clone(name, info).then_some(clone);
         self.with_derive_trait_adoptions(
             &info.trait_adoptions,
             info.derives.iter().map(String::as_str).chain(automatic_clone),
         )
+    }
+
+    /// Return whether a newtype exposes the automatic Clone method used by nominal method lookup.
+    pub(super) fn newtype_has_automatic_clone(&self, name: &str, info: &NewtypeInfo) -> bool {
+        !info.is_rusttype
+            && self.derive_support(&ResolvedType::Named(name.to_string()), DeriveId::Clone)
+                == derive_requirements::DeriveSupport::Supported
     }
 
     /// Append to `adopted` each derive in `derives` that names a trait in scope, once, as a trait adoption.

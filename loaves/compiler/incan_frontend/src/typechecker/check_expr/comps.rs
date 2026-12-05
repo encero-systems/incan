@@ -207,6 +207,7 @@ impl TypeChecker {
         self.enter_mut_param_closure();
         let return_ty = self.check_expr(body);
         self.exit_mut_param_closure();
+        self.retain_checked_bracket_captures(params, body, span);
         // A side the body's `Ok(...)` or `Err(...)` leaves open is built with a type all the same (#1561).
         let return_ty = self.settle_open_closure_result_side(body, return_ty, None);
         self.current_return_error_type = prev_return_error_type;
@@ -295,6 +296,7 @@ impl TypeChecker {
         let return_ty = self.check_expr_with_expected(body, Some(expected_ret));
         let executable_return = self.body_ir_checked_value_type(body.span).unwrap_or(&return_ty).clone();
         self.exit_mut_param_closure();
+        self.retain_checked_bracket_captures(params, body, span);
         if !matches!(return_ty, ResolvedType::Unknown) && !self.types_compatible(&return_ty, expected_ret) {
             self.errors.push(errors::type_mismatch(
                 &self.diagnostic_type(&expected_ret),

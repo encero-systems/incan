@@ -16,3 +16,15 @@ pub model Counter:
     @staticmethod
     pub def start() -> Counter:
         return Counter(value=1)
+
+
+pub static HANDLERS: list[() -> int] = [three]
+
+
+pub def select[T](value: T) -> T:
+    return value
+
+
+pub async def select_async[T](value: T) -> T:
+    """Return the chosen value when the call is awaited."""
+    return value

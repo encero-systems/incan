@@ -1,4 +1,4 @@
-# behavior: Imported, local, and computed function values execute along with the existing call, type, and module programs (#3865, #3861).
+# behavior: Indexed function values and explicit generic calls keep their checked callees inside expressions and async operations (#3865, #3861, #3880, #3917).
 # expect-stdout:
 #  49
 #  3
@@ -20,6 +20,26 @@
 #  1
 #  3
 #  true
+#  3
+#  3
+#  3
+#  3
+#  3
+#  table
+#  slot
+#  argument
+#  4
+#  3
+#  3
+#  3
+#  operations
+#  slot
+#  argument
+#  4
+#  7
+#  3
+#  3
+#  3
 #  42
 #  absent
 #  3
@@ -82,6 +102,7 @@ import facade_chain_shares_one_declaration
 import parity_names_reached_locally_imported_aliased_and_reexported
 import typed_list_in_a_callee_module
 import held_function_values
+import bracket_calls
 import module_member_calls
 
 
@@ -90,6 +111,7 @@ async def main() -> None:
     a_function_passed_as_a_value.main()
     held_function_values.main()
     module_member_calls.main()
+    await bracket_calls.main()
     a_shadow_request_does_not_alter_replacement_execution.main()
     assert_is_none_passes_on_an_absent_option.main()
     checked_nominal_target_refuses_at_its_retained_reference_span.main()

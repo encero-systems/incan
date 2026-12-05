@@ -253,7 +253,13 @@ const PRICE = 19.99d
             };
             match &return_expr.node {
                 Expr::Call(callee, type_args, args) => {
-                    assert!(matches!(callee.node, Expr::Ident(ref name) if name == "id"));
+                    let (subscript, base) = callee
+                        .bracket_callee()
+                        .ok_or_else(|| test_failure("expected undecided brackets"))?;
+                    assert!(matches!(&base.node, Expr::Ident(name) if name == "id"));
+                    assert!(
+                        matches!(&subscript.node, Expr::Index(_, index) if matches!(&index.node, Expr::Ident(name) if name == "int"))
+                    );
                     assert_eq!(type_args.len(), 1);
                     assert!(matches!(type_args[0].node, Type::Simple(ref name) if name == "int"));
                     assert_eq!(args.len(), 1);
@@ -276,8 +282,14 @@ const PRICE = 19.99d
                 _ => return Err(test_failure("Expected return expression")),
             };
             match &return_expr.node {
-                Expr::MethodCall(base, method, type_args, args) => {
-                    assert!(matches!(base.node, Expr::Ident(ref name) if name == "box"));
+                Expr::Call(callee, type_args, args) => {
+                    let (_, field) = callee
+                        .bracket_callee()
+                        .ok_or_else(|| test_failure("expected undecided brackets"))?;
+                    let Expr::Field(base, method) = &field.node else {
+                        return Err(test_failure("expected member as bracket base"));
+                    };
+                    assert!(matches!(&base.node, Expr::Ident(name) if name == "box"));
                     assert_eq!(method, "get");
                     assert_eq!(type_args.len(), 1);
                     assert!(matches!(type_args[0].node, Type::Simple(ref name) if name == "int"));

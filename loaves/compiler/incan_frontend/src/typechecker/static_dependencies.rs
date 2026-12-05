@@ -121,7 +121,21 @@ impl TypeChecker {
                 self.collect_static_dependencies_from_expr(&inner.node, deps, visiting_functions);
             }
             Expr::Yield(None) => {}
-            Expr::Call(func, _type_args, args) => {
+            Expr::BracketCallee(subscript) => {
+                self.collect_static_dependencies_from_expr(&subscript.node, deps, visiting_functions);
+            }
+            Expr::Call(func, type_args, args) => {
+                let func = match func.bracket_callee() {
+                    Some((_, head))
+                        if !type_args.is_empty()
+                            && matches!(&head.node, Expr::Ident(name) if self.lookup_symbol(name).is_some_and(|symbol| {
+                                matches!(symbol.kind, crate::symbols::SymbolKind::Function(_) | crate::symbols::SymbolKind::FunctionOverloads(_) | crate::symbols::SymbolKind::Type(_))
+                            })) =>
+                    {
+                        head
+                    }
+                    _ => func,
+                };
                 self.collect_static_dependencies_from_expr(&func.node, deps, visiting_functions);
                 self.collect_static_dependencies_from_call_args(args, deps, visiting_functions);
                 self.collect_local_function_static_dependencies(&func.node, deps, visiting_functions);

@@ -8,8 +8,8 @@ use crate::diagnostics::errors;
 use crate::symbols::{ResolvedType, ScopeKind, Symbol, SymbolKind, TypeInfo, VariableInfo, union_ty};
 
 use super::TypeChecker;
-use crate::typechecker::LoopContextKind;
 use crate::typechecker::helpers::result_ty;
+use crate::typechecker::{CheckedCallTarget, LoopContextKind};
 use incan_lang::interop::RustItemKind;
 use incan_lang::lang::surface::types::{self as surface_types, SurfaceTypeId};
 use incan_lang::lang::traits::{self as builtin_traits, TraitId};
@@ -100,21 +100,22 @@ impl TypeChecker {
         self.await_output_type_from_type(ty)
     }
 
-    /// Return whether this expression is a direct async call, the shape `await` and a task argument both admit.
+    /// Recognize the same checked async call under grouping and propagation that a task argument or await admits.
     pub(in crate::typechecker::check_expr) fn expr_is_async_call_realization(&mut self, expr: &Spanned<Expr>) -> bool {
         if self.type_info.rust.async_call_realizations.contains(&expr.span) {
             return true;
         }
-        match &expr.node {
-            Expr::Call(callee, _, _) => self.call_expr_is_async(callee),
-            // `time.sleep(...)` through a module binding is a call of the module's function, which the parser spells
-            // as a method call on the binding (#1561).
-            Expr::MethodCall(base, method, _, _) if self.imported_module_for_expr(base).is_some() => {
+        if let Expr::Paren(inner) | Expr::Try(inner) = &expr.node {
+            return self.expr_is_async_call_realization(inner);
+        }
+        match self.type_info.checked_expr_call_target(&expr.node) {
+            Some(CheckedCallTarget::Direct(callee)) => self.call_expr_is_async(callee),
+            // A member of an imported module follows the module's function declaration (#1561).
+            Some(CheckedCallTarget::Method(base, method)) if self.imported_module_for_expr(base).is_some() => {
                 self.module_function_member_is_async(base, method)
             }
-            Expr::MethodCall(base, method, _, _) => self.method_call_expr_is_async(base, method),
-            Expr::Paren(inner) | Expr::Try(inner) => self.expr_is_async_call_realization(inner),
-            _ => false,
+            Some(CheckedCallTarget::Method(base, method)) => self.method_call_expr_is_async(base, method),
+            Some(CheckedCallTarget::Indexed(_)) | None => false,
         }
     }
 

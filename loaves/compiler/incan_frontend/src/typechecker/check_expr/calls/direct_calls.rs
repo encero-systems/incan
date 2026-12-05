@@ -92,7 +92,7 @@ impl TypeChecker {
             return result;
         }
         if let Expr::Field(base, member) = &callee.node
-            && let Some(result) = self.check_module_call(base, member, call.selected())
+            && let Some(result) = self.check_module_call(base, member, call.selected(), None)
         {
             return result;
         }
