@@ -1,7 +1,8 @@
 # behavior: a prepared Rust dependency without the requested feature is refused before the program runs
 # expect-exit: 1
 # expect-stderr-contains:
-#   no compiled registry unit of crates-io/libm satisfies 0.2 with features
+#   crates-io/libm 0.2 with features ["not_a_feature"]
+#   is outside the toolchain's declared registry supply
 
 def main() -> None:
     """A program whose dependency requires the unavailable Rust feature."""

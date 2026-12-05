@@ -11,16 +11,14 @@ from home_paths import bakery
 from jec import begin as begin_work, record as record_work
 from pub::incan_platform.trace import Operation
 from observation import Observation, SETTLE_SECONDS, now_seconds, observe
-from registry_codec import Catalog, decode, encode
+from registry_codec import Catalog, REGISTRY_PAGE_SCHEMA as PROFILE, decode, encode
+from pub::incan_registry_contract.declared_supply import RegistryOffer
 from registry_units import RegistryUnit, sole_library
 from sealed_set import Profile, Record, SetSpec, admit, export_set, mapped_value
 from pub::incan_platform.store import begin, commit, get, put
 from store_path_conversion import ClientStoreAdmission, snapshot
 from frozen_inputs import admit_observations
 from pub::incan_platform.error_text import store_result
-
-const PROFILE: str = "incan.registry-page/2"
-
 
 pub def question(path: Path, observed: Observation, compiler: str) -> Result[str, str]:
     """Name an observed closure and compiler generation; locators are observations, never native unit identity."""
@@ -84,6 +82,7 @@ pub def retain_catalog(
     units: list[RegistryUnit],
     listings: list[str],
     artifacts: list[str],
+    offers: list[RegistryOffer],
 ) -> Result[None, str]:
     """
     Admit a complete page only while the closure and producer observations still describe the inputs read.
@@ -97,7 +96,7 @@ pub def retain_catalog(
     # 1. Directory observations bracket metadata completion; artifacts vouch for their own generations.
     if now_seconds() < observed.newest + SETTLE_SECONDS or observe(path)?.stamp != observed.stamp:
         return Ok(None)
-    catalog = Catalog(units=units, listings=listings, artifacts=artifacts)
+    catalog = Catalog(units=units, listings=listings, artifacts=artifacts, offers=offers)
     if not current(catalog):
         return Ok(None)
     data = encode(catalog)?

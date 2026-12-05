@@ -10,6 +10,8 @@ from registry_units import RegistryDemand, RegistrySelection, RegistryUnit, Regi
 from toolchain_native import retain_support_facet
 from error_text import intake_result, json_result
 from pub::incan_platform.error_text import io_result
+from pub::incan_registry_contract.declared_supply import RegistryOffer
+from pub::incan_registry_contract.registry_offers import index_offers
 
 
 def root(defaults: bool) -> Result[LocalDemand, str]:
@@ -60,6 +62,30 @@ pub def test_local_graph_selects_features_and_host_transitives() -> Result[None,
             defaults = json_result(facet.registry[0].require("default-features"))?
             assert not json_result(defaults.expect_bool())?
     registry_closure_controls()?
+    declarations_control_registry_supply()?
+    return Ok(None)
+
+
+def declarations_control_registry_supply() -> Result[None, str]:
+    """Unrelated units and surplus features do not change the answer an authored registry offer gives."""
+    offered = RegistrySelection(loaf="crates-io/serde", requirement="1", features=["derive"])
+    demand = RegistryDemand(selection=offered, domain="target")
+    unavailable = RegistryDemand(
+        selection=RegistrySelection(loaf=offered.loaf, requirement="1", features=["derive", "alloc"]),
+        domain="target",
+    )
+    declaration = RegistryOffer(request=offered, version="1.0.0", defines_default=true)
+    supply = Some(index_offers([declaration])?)
+    ready = registry_fixture("serde", "serde-direct", [], ["derive", "default"])
+    mut augmented = ready
+    augmented.features = ["derive", "default", "alloc"]
+    extra = registry_fixture("serde_core", "serde-transitive", [], ["alloc"])
+    for units in [[ready], [augmented, extra]]:
+        catalog = RegistryUnits(units=units, search=[], offers=supply)
+        assert catalog.select([demand])?.bindings[demand.key()] == "serde-direct"
+        match catalog.select([unavailable]):
+            Ok(_) => return Err("surplus compiled features admitted an undeclared registry request")
+            Err(reason) => assert "declared registry supply" in reason and "alloc" in reason
     return Ok(None)
 
 

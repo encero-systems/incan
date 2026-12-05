@@ -8,6 +8,7 @@ memory_budget = "memory_budget.incn"
 
 [dependencies]
 incan_platform = { path = "../loaves/platform" }
+incan_registry_contract = { path = "../loaves/toolchain/incan_registry_contract" }
 
 [envs.test.dependencies]
 internal_models = { path = "../loaves/compiler/internal_models" }

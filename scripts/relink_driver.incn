@@ -31,6 +31,7 @@ from native_build import (
     standard_profiles,
 )
 from oven_tests import default_jobs, host_memory, shared_memory
+from registry_checksums import prepare_candidate_registry
 from release_helpers import SEED_GENERATION_SOURCES, command_text, require_commit
 from release_support import TOOLCHAIN_DIRECTORY, digest
 from relink_home import (
@@ -240,10 +241,6 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
                 Some(selected) => selected
                 None => helper_context(relink)?
             conductor = Some(build_conductor(context)?)
-        identity: JsonValue = match (decision.identity, conductor):
-            (Some(found), _) => found
-            (None, Some(oven)) => require_oven_sources(standard_context(relink)?, oven)?
-            (None, None) => return Err("the candidate Oven has no source identity")
         relinked = InstalledRelink(
             built=built,
             sysroot=sysroot,
@@ -251,7 +248,7 @@ pub def run(relink: Relink) -> Result[DriverBuild, str]:
             conductor=conductor,
             helper=helper,
             compiler_home=compiler_home,
-            source_identity=identity,
+            source_identity=decision.identity,
         )
         relink_installed_home(relink, relinked)?
     else:
@@ -299,7 +296,7 @@ pub model InstalledRelink:
     pub helper: Option[Path]
     pub compiler_home: Path
     # The source rule and digest that identify the Oven selected for the candidate.
-    pub source_identity: JsonValue
+    pub source_identity: Option[JsonValue]
 
 
 def relink_installed_home(relink: Relink, relinked: InstalledRelink) -> Result[None, str]:
@@ -326,6 +323,7 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
     archive (steps 3 to 5 of `run`); return the archive.
     """
     toolchain = building.toolchain_home.joinpath(TOOLCHAIN_DIRECTORY)
+    _ = prepare_candidate_registry(toolchain, building.repo, building.repo)?
     driver = install_driver(
         toolchain, relinked.built.executable, relinked.built.companion, relinked.sysroot, standard_abi, relinked.schema,
     )?
@@ -341,7 +339,10 @@ def build_candidate(building: Relink, relinked: InstalledRelink) -> Result[Path,
             readmit(building.builder, building.toolchain_home, [])?
     # 5. The candidate's archive, installed and run in the candidate before anything reaches the home.
     context = standard_context(building)?
-    record_oven_source(context, relinked.source_identity)?
+    identity = match relinked.source_identity:
+        Some(found) => found
+        None => require_oven_sources(context, Path(building.builder))?
+    record_oven_source(context, identity)?
     archive = building.toolchain_home.joinpath(CANDIDATE_ARCHIVE)
     pack_release_home(context, archive)?
     install_release_archive(context, archive, "relink-candidate-install")?

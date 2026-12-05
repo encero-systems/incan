@@ -1,0 +1,64 @@
+"""A toolchain's checked offers at the package versions selected by its release pins."""
+
+from std.json import JsonError, JsonValue
+from registry_request import RegistryRequest
+
+pub const DECLARED_SUPPLY: str = "declared_supply"
+pub const DEFINES_DEFAULT: str = "defines_default"
+
+
+pub model RegistryOffer:
+    """One toolchain declaration at an authenticated package version with the package's default-feature fact."""
+
+    pub request: RegistryRequest
+    pub version: str
+    pub defines_default: bool
+
+    pub def covers(self, requested: RegistryRequest) -> Result[bool, str]:
+        """Accept only a request this declaration supplies at the selected version."""
+        if not requested.accepts_version(self.version)?:
+            return Ok(false)
+        features = self.request.effective_features(self.defines_default)
+        return Ok(requested.features_covered_by(features, self.defines_default))
+
+    pub def to_json(self) -> JsonValue:
+        """Write one additive closure row without projecting the default flag into authored features."""
+        return JsonValue.object({
+            "loaf": JsonValue.string(self.request.loaf),
+            "req": JsonValue.string(self.request.requirement),
+            "features": JsonValue.array([JsonValue.string(feature) for feature in self.request.features]),
+            "default-features": JsonValue.bool(self.request.default_features),
+            "version": JsonValue.string(self.version),
+            DEFINES_DEFAULT: JsonValue.bool(self.defines_default),
+        })
+
+
+pub def read_offer(value: JsonValue) -> Result[RegistryOffer, str]:
+    """Decode an authored declaration and its exact version and default-feature evidence."""
+    items = json(value.require("features").and_then((entry) => entry.expect_array()))?
+    features = [json(item.expect_str())? for item in items]
+    version = text(value, "version")?
+    request = RegistryRequest(
+        loaf=text(value, "loaf")?,
+        requirement=text(value, "req")?,
+        features=features,
+        default_features=flag(value, "default-features")?,
+    )
+    if not request.accepts_version(version)?:
+        return Err(f"declared registry supply has an invalid version for {request.loaf} {request.description()}")
+    return Ok(RegistryOffer(request=request, version=version, defines_default=flag(value, DEFINES_DEFAULT)?))
+
+
+def text(value: JsonValue, name: str) -> Result[str, str]:
+    """Read a required string in a closure offer."""
+    return json(value.require(name).and_then((entry) => entry.expect_str()))
+
+
+def flag(value: JsonValue, name: str) -> Result[bool, str]:
+    """Read a required flag in a closure offer."""
+    return json(value.require(name).and_then((entry) => entry.expect_bool()))
+
+
+def json[T](result: Result[T, JsonError]) -> Result[T, str]:
+    """Preserve the exact JSON diagnostic without coupling the shared reader to Oven or scripts."""
+    return result.map_err((error) => error.message())

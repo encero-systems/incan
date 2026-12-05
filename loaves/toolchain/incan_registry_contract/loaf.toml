@@ -1,0 +1,4 @@
+[project]
+name = "incan_registry_contract"
+version = "0.6.0-dev.14"
+description = "Registry request semantics shared by Oven and toolchain preparation"

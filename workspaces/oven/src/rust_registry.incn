@@ -15,7 +15,7 @@ from std.fs import Path
 from std.json import JsonValue
 from bakery import bakery, claim
 from files import read_json
-from json_fields import array_value, field, required_items, required_text, string_value, strings
+from json_fields import array_value, field, required_flag, required_items, required_text, string_value, strings
 from intake import ManifestReader, resolved_lock_text
 from home_paths import TOOLCHAIN
 from lock_format import OvenLock, lock_path, read_lock, read_lock_text, recorded_bindings
@@ -36,6 +36,8 @@ from registry_units import sole_library as registry_artifact
 from frozen_inputs import REGISTRY_COMPLETION
 from error_text import json_result
 from target_link import foreign_host_units
+from pub::incan_registry_contract.declared_supply import DECLARED_SUPPLY, RegistryOffer, read_offer
+from pub::incan_registry_contract.registry_offers import RegistryOffers, index_offers
 
 # The schema of the registry closure a toolchain ships.
 const CLOSURE_SCHEMA: str = "incan.oven.closure/1"
@@ -72,7 +74,7 @@ pub def read_registry_units_with_admission(
         None => return read_closure_units(path, project, reader, use_project_lock, admission)
         Some(hosts) =>
             own = read_closure_units(path, "", reader, false, admission)?
-            hosted = read_closure_units(hosts, "", reader, false, admission)?
+            hosted = read_closure_units(hosts, "", reader, false, admission, host_products=true)?
             return project_registry(own.with_host_units(hosted), project, reader, use_project_lock)
 
 
@@ -82,6 +84,7 @@ def read_closure_units(
     reader: ManifestReader,
     use_project_lock: bool,
     mut admission: BorrowedMut[ClientStoreAdmission],
+    host_products: bool = false,
 ) -> Result[RegistryUnits, str]:
     """
     Registry units from a closure result (`incan.oven.closure/1`): every compiled unit and its store directory.
@@ -102,6 +105,9 @@ def read_closure_units(
     else:
         observed = observe(path)?
         selection = completion_selection(rust_compiler(toolchain))?
+    if host_products:
+        # A foreign host listing supplies products. The primary closure alone supplies their declaration policy.
+        selection += ":host-products"
     key = question(path, observed, selection)?
     if let Some(catalog) = recall_catalog_with_admission(key, admission)?:
         record_work(Operation.RegistryIndex, path.0, clock)
@@ -109,22 +115,29 @@ def read_closure_units(
         completion_clock = begin()
         if frozen or catalog_current(catalog):
             record_work(Operation.RegistryCompletion, path.0, completion_clock)
-            return project_registry(catalog_registry(catalog.units, path)?, project, reader, use_project_lock)
+            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
+            return project_registry(registry, project, reader, use_project_lock)
     # 3. Only one caller completes a missing generation; waiters recheck after taking its claim.
     held = claim(bakery()?, f"registry/catalog/{key}")?
     if let Some(catalog) = recall_catalog_with_admission(key, admission)?:
         if frozen or catalog_current(catalog):
-            return project_registry(catalog_registry(catalog.units, path)?, project, reader, use_project_lock)
-    return project_registry(read_registry_catalog(path, key, observed)?, project, reader, use_project_lock)
+            registry = catalog_registry(catalog.units, catalog.offers, path, host_products)?
+            return project_registry(registry, project, reader, use_project_lock)
+    registry = read_registry_catalog(path, key, observed, host_products)?
+    return project_registry(registry, project, reader, use_project_lock)
 
 
-def read_registry_catalog(path: Path, key: str, observed: Observation) -> Result[RegistryUnits, str]:
+def read_registry_catalog(path: Path, key: str, observed: Observation, host_products: bool) -> Result[RegistryUnits, str]:
     """Complete a missing generation under its claim, bracketing producer observations before sealing its typed page."""
     clock = begin()
     document = read_json(path)?
     schema = required_text(document, "schema")?
     if schema != CLOSURE_SCHEMA:
         return Err(f"{path.0}: expected {CLOSURE_SCHEMA}, found {schema}")
+    mut offers: list[RegistryOffer] = []
+    if not host_products:
+        rows = required_items(document, DECLARED_SUPPLY).map_err((error) => f"{path.0}: {error}")?
+        offers = [read_offer(row)? for row in rows]
     # 2. The store keeps all its entries side by side, so one extern's artifact path locates them all.
     entries = entries_directory(document, path)?
     # 3. Each unit knows its own artifact directory, and every such directory is searched for dependencies.
@@ -139,20 +152,26 @@ def read_registry_catalog(path: Path, key: str, observed: Observation) -> Result
     artifacts = artifact_stamps(units)
     completed = complete_legacy(units)?
     record_work(Operation.RegistryCompletion, path.0, completion_clock)
-    retain_catalog(key, path, observed, completed, listings, artifacts)?
-    return catalog_registry(completed, path)
+    retain_catalog(key, path, observed, completed, listings, artifacts, offers)?
+    return catalog_registry(completed, offers, path, host_products)
 
 
-def catalog_registry(units: list[RegistryUnit], path: Path) -> Result[RegistryUnits, str]:
+def catalog_registry(
+    units: list[RegistryUnit], offers: list[RegistryOffer], path: Path, host_products: bool,
+) -> Result[RegistryUnits, str]:
     """Bind installation preferences separately from the page so project-specific locks never leak into shared facts."""
     mut search: list[str] = []
     for unit in units:
         if unit.directory not in search:
             search.append(unit.directory)
+    mut authority: Option[RegistryOffers] = None
+    if not host_products:
+        authority = Some(index_offers(offers)?)
     return Ok(
         RegistryUnits(
             units=units,
             search=search,
+            offers=authority,
             anchors=[],
             installation_bindings=recorded_registry_bindings(units, path)?,
         ),
@@ -351,4 +370,10 @@ pub def registry_selection(selected: JsonValue) -> Result[RegistrySelection, str
     """What one registry request of a facet asks for: its Loaf, its version requirement and its features."""
     loaf = required_text(selected, "loaf")?
     requirement = required_text(selected, "req")?
-    return Ok(RegistrySelection(loaf=loaf, requirement=requirement, features=registry_features(selected)?))
+    mut defaults = true
+    if selected.get("default-features") is not None:
+        defaults = required_flag(selected, "default-features")?
+    return Ok(RegistrySelection(
+        loaf=loaf, requirement=requirement, features=registry_features(selected)?,
+        default_features=defaults,
+    ))
