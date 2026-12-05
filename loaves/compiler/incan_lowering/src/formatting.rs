@@ -13,16 +13,18 @@ use incan_semantics_core::body_ir::{
 
 use crate::checked_values::{clone_nominal_operand, scalar_place};
 use crate::collections::{is_collection, is_owned_collection};
+use crate::display_projections::{SharedDisplayPath, structured_display_type};
 use crate::element_places::{element_place_type, is_element_place};
-use crate::enum_display::{borrowed_enum_debug, display_enum_operand, native_enum_owner, native_enum_text};
+use crate::enum_display::{borrowed_enum_debug, display_enum_place, native_enum_owner, native_enum_text};
 use crate::frame::{
     Builder, dereferenced_place, drop_owned, forget_owned, place_type, read_place, temporary, terminate_call,
     value_type,
 };
+use crate::list_methods::materialized_receiver;
 use crate::list_values::{element_read, value_operand};
 use crate::lists::{is_list, is_owned_list};
 use crate::model_construction::lower_string_field_assignment;
-use crate::model_values::{debug_model_operand, display_model_operand};
+use crate::model_values::{debug_model_operand, display_model_place};
 use crate::numerics::{has_sized_numeric, numeric_carrier, numeric_name};
 use crate::option_tests::is_union_carrier;
 use crate::options::{clone_tuple_operand, format_carrier};
@@ -32,7 +34,7 @@ use crate::static_observations::{StaticObservation, borrow_observed_place};
 use crate::text_plan::{
     clone_text, clone_text_reference, format_parts, owned_borrowed_text, owned_literal, owned_slice_text,
 };
-use crate::tuples::{display_tuple, is_tuple_type, tuple_debug_formatted};
+use crate::tuples::{display_tuple, flat_tuple_display, tuple_debug_formatted};
 use crate::validation_errors::{display_validation_error, validation_error_reference};
 use crate::value_enum_methods::{select_value_enum_raw, value_enum_raw_type};
 
@@ -140,24 +142,6 @@ fn debug_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan
     Err("unsupported Body IR nonmodel FormatStyle.Debug".into())
 }
 
-/// Display a whole local tuple while leaving global statics and other carriers on their existing paths.
-fn display_tuple_place(builder: &mut Builder, value: &SourcePlace, span: &SourceSpan) -> Result<Option<Place>, String> {
-    if value.local_id().is_none() || !value.projection.is_empty() {
-        return Ok(None);
-    }
-    let target = scalar_place(builder, value, span)?;
-    let ty = place_type(&builder.locals, &target);
-    if !is_tuple_type(&ty) {
-        return Ok(None);
-    }
-    if tuple_debug_formatted(&ty) {
-        // A list or carrier element has no flat formatter; Debug of a snapshot spells the whole tuple as legacy does.
-        let snapshot = clone_tuple_operand(builder, target, span)?;
-        return Ok(Some(debug_plan_operand(builder, snapshot, span)?));
-    }
-    Ok(Some(display_tuple(builder, target, span)?))
-}
-
 /// Produce an owned `String` holding a value's display text, honoring the value's ownership fact.
 pub fn display_operand(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
     display_value_operand(builder, value, span, false)
@@ -180,28 +164,31 @@ fn display_value_operand(
     if let Some(text) = format_static_place(builder, value, style, span)? {
         return Ok(text);
     }
-    if let Some(text) = display_model_operand(builder, value, span)? {
-        return Ok(text);
-    }
-    if let Some(text) = display_enum_operand(builder, value, span)? {
-        return Ok(text);
-    }
-    // Indexed collection reads come first: their places are not model places, so the carrier check below cannot map
-    // them.
     if let SourceOperand::Place(read) = value {
-        // Retained globals are scalar-only and have no frame-local slot for carrier inspection.
+        // A global outside a native cell gets its existing value access instead of a frame place.
         if read.place.global().is_some() {
             let operand = value_operand(builder, value, span)?;
             return display_plan_value(builder, operand, span, type_parameter);
         }
+        if is_element_place(builder, &read.place)?
+            && structured_display_type(&element_place_type(builder, &read.place)?)
+        {
+            let place = match SharedDisplayPath::local(builder, &read.place, span)? {
+                Some(place) => place,
+                // A slice (as opposed to an element) produces a new value.
+                None => materialized_receiver(builder, &read.place, span)?,
+            };
+            return display_observed_value(builder, place, type_parameter, span);
+        }
         if let Some(item) = element_read(builder, &read.place, span)? {
             return display_plan_value(builder, item, span, type_parameter);
         }
-        if let Some(text) = display_tuple_place(builder, &read.place, span)? {
-            return Ok(text);
-        }
         let place = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &place);
+        let whole = read.place.projection.is_empty().then_some(read.fact);
+        if let Some(text) = display_structured_place(builder, &place, &ty, whole, span)? {
+            return Ok(text);
+        }
         // A lent slice displays a copy of its elements, as a lent vector does.
         if is_list(&ty) || is_collection(&ty) || slice_element(&ty).is_some() {
             let operand = value_operand(builder, value, span)?;
@@ -215,20 +202,6 @@ fn display_value_operand(
             }
             PlanType::ValidationError | PlanType::ValidationErrorRef => {
                 return display_validation_error(builder, place, span);
-            }
-            PlanType::Enum(owner, _) => {
-                if *owner >= plan_index(builder.enums().len())
-                    && builder.intrinsics[table_position(carrier_position(*owner))].carrier != Carrier::Declared
-                {
-                    let result = format_carrier(builder, place.clone(), span)?;
-                    if read.fact == OwnershipFact::Move {
-                        drop_owned(builder, place.local, span);
-                    }
-                    return Ok(result);
-                }
-                if let Ok(value_enum) = usize::try_from(value_enum_owner(builder, *owner)) {
-                    return display_value_enum(builder, value_enum, place, span);
-                }
             }
             _ => {}
         }
@@ -257,50 +230,121 @@ fn format_static_place(
         return Ok(None);
     };
     let Some(observation) = StaticObservation::for_place(builder, &read.place, span)? else {
+        if !matches!(style, FormatStyle::Debug) {
+            return SharedDisplayPath::with_static(builder, &read.place, span, |frame, place| {
+                display_observed_value(frame, place, matches!(style, FormatStyle::TypeParameterDisplay), span)
+            });
+        }
         return Ok(None);
     };
     let output = observation.emit(builder, PlanType::String, Vec::new(), span, |frame, source| {
-        let text = format_borrowed_static(frame, source, style, span)?;
+        let text = if matches!(style, FormatStyle::Debug) {
+            let reference = borrow_observed_place(frame, source, span)?;
+            debug_plan_operand(frame, reference, span)?
+        } else {
+            display_observed_value(frame, source, matches!(style, FormatStyle::TypeParameterDisplay), span)?
+        };
         Ok(read_place(text, true, span))
     })?;
     Ok(Some(output))
 }
 
-/// Dispatch retained formatting on a borrowed place using the same display style as an ordinary source value.
-fn format_borrowed_static(
+/// Display selected storage without moving it. Only the resulting string leaves the observation.
+fn display_observed_value(
     builder: &mut Builder,
     source: Place,
-    style: FormatStyle,
+    type_parameter: bool,
     span: &SourceSpan,
 ) -> Result<Place, String> {
     let ty = place_type(&builder.locals, &source);
-    let debug = matches!(style, FormatStyle::Debug);
-    let generic = matches!(style, FormatStyle::TypeParameterDisplay);
-    if !debug
-        && let PlanType::Enum(owner, _) = &ty
-        && *owner >= plan_index(builder.enums().len())
-        && builder.intrinsics[table_position(carrier_position(*owner))].carrier != Carrier::Declared
-    {
-        return format_carrier(builder, source, span);
+    if let Some(text) = display_structured_place(builder, &source, &ty, None, span)? {
+        return Ok(text);
     }
-    if !debug
-        && let PlanType::Enum(owner, _) = &ty
-        && let Ok(value_enum) = usize::try_from(value_enum_owner(builder, *owner))
-    {
-        return display_value_enum(builder, value_enum, source, span);
-    }
-    if !debug && ty == PlanType::String {
+    if ty == PlanType::String {
         return clone_text(builder, source, span);
     }
-    let debug = debug || is_owned_list(&ty) || is_owned_collection(&ty) || tuple_debug_formatted(&ty);
-    if debug || generic || matches!(ty, PlanType::Enum(..) | PlanType::Model(..)) {
-        let reference = borrow_observed_place(builder, source, span)?;
-        return native_format_text(builder, reference, debug, span);
+    display_plan_value(builder, read_place(source, false, span), span, type_parameter)
+}
+
+/// Format structured storage from its retained place. Only a whole local can transfer ownership according to its read
+/// fact. Keep the existing whole-local formatting plan where it already supplies the required text.
+fn display_structured_place(
+    builder: &mut Builder,
+    source: &Place,
+    ty: &PlanType,
+    whole: Option<OwnershipFact>,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    let text = match ty {
+        PlanType::Model(..) => display_model_place(builder, source.clone(), span)?,
+        PlanType::Enum(owner, name) => return display_enum_storage(builder, source, *owner, name, whole, span),
+        PlanType::EnumRef(owner, _) if native_enum_owner(builder, *owner) => {
+            native_format_text(builder, read_place(source.clone(), false, span), false, span)?
+        }
+        PlanType::Tuple(_) if flat_tuple_display(ty) => display_tuple(builder, source.clone(), span)?,
+        PlanType::Tuple(_) if whole.is_some() && tuple_debug_formatted(ty) => {
+            let snapshot = clone_tuple_operand(builder, source.clone(), span)?;
+            debug_plan_operand(builder, snapshot, span)?
+        }
+        PlanType::FrozenCollection(..)
+            if whole.is_some_and(|fact| !matches!(fact, OwnershipFact::Clone | OwnershipFact::Borrow)) =>
+        {
+            return Ok(None);
+        }
+        PlanType::FrozenCollection(..) => {
+            let argument = borrow_observed_place(builder, source.clone(), span)?;
+            debug_plan_operand(builder, argument, span)?
+        }
+        PlanType::FrozenCollectionRef(..) | PlanType::TupleRef(_) => {
+            debug_plan_operand(builder, read_place(source.clone(), false, span), span)?
+        }
+        PlanType::TupleMutRef(elements) => {
+            let referent = dereferenced_place(source, PlanType::Tuple(elements.clone()), span)?;
+            let argument = borrow_observed_place(builder, referent, span)?;
+            debug_plan_operand(builder, argument, span)?
+        }
+        PlanType::Tuple(_) => {
+            let argument = borrow_observed_place(builder, source.clone(), span)?;
+            debug_plan_operand(builder, argument, span)?
+        }
+        _ if whole.is_none() && (is_list(ty) || is_collection(ty)) => {
+            let argument = if is_owned_list(ty) || is_owned_collection(ty) {
+                borrow_observed_place(builder, source.clone(), span)?
+            } else {
+                read_place(source.clone(), false, span)
+            };
+            debug_plan_operand(builder, argument, span)?
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(text))
+}
+
+/// Retain the enum's selected derived, native, declared-value or intrinsic-carrier display contract.
+fn display_enum_storage(
+    builder: &mut Builder,
+    source: &Place,
+    owner: i64,
+    name: &str,
+    whole: Option<OwnershipFact>,
+    span: &SourceSpan,
+) -> Result<Option<Place>, String> {
+    if let Some(text) = display_enum_place(builder, source, owner, name, span)? {
+        return Ok(Some(text));
     }
-    if is_tuple_type(&ty) {
-        return display_tuple(builder, source, span);
+    if is_carrier_index(owner)
+        && builder.intrinsics[table_position(carrier_position(owner))].carrier != Carrier::Declared
+    {
+        let result = format_carrier(builder, source.clone(), span)?;
+        if whole == Some(OwnershipFact::Move) {
+            drop_owned(builder, source.local, span);
+        }
+        return Ok(Some(result));
     }
-    display_plan_value(builder, read_place(source, false, span), span, generic)
+    if let Ok(value_enum) = usize::try_from(value_enum_owner(builder, owner)) {
+        return Ok(Some(display_value_enum(builder, value_enum, source.clone(), span)?));
+    }
+    Ok(None)
 }
 
 /// Read literal bytes for text observation without discarding the constant's retained storage identity.

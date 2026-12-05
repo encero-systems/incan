@@ -24,6 +24,7 @@ use crate::closure_lifting::{lifted_frame, synthesize};
 use crate::comparison_methods::{source_equality_value, standard_comparison_slot};
 use crate::decls::{library_enum_item, library_item};
 use crate::defaults::{DefaultCall, default_arguments};
+use crate::derived_methods::is_derived_display;
 use crate::element_borrows::{element_method_owner, element_method_receiver};
 use crate::element_places::{element_place_type, is_element_place};
 use crate::explicit_arguments::parameter_accesses;
@@ -134,6 +135,14 @@ fn special_method_route(
     span: &SourceSpan,
 ) -> Result<MethodRoute, String> {
     let receiver = &arguments[0];
+    // The standard Display slot observes the receiver's value, including through a static guard.
+    // A checked source override still takes the ordinary method route.
+    if matches!(receiver.as_one(), Some(SourceOperand::Place(read)) if read.place.global().is_some())
+        && is_derived_display(target)
+        && lower_standard_slot(module, builder, target, arguments, destination, span)?
+    {
+        return Ok(MethodRoute::Lowered);
+    }
     if lower_global_method(module, builder, target, arguments, destination, span)? {
         return Ok(MethodRoute::Lowered);
     }

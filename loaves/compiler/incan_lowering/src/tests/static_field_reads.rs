@@ -8,7 +8,7 @@ use std::sync::Arc;
 use incan_lang::lang::surface::dict_methods::DictMethodId;
 use incan_mir_plan_native::{
     BasicBlock, CalleeKind, Function, ListLeaf, Local, OperandKind, PlanType, Projection, RvalueKind, SourceSpan,
-    StatementKind, TerminatorKind, source_span,
+    StatementKind, TerminatorKind, TupleElement, source_span,
 };
 use incan_semantics_core::body_ir::{
     ArgumentElement, BinOp, BodyIrModule, Constant as CheckedConstant, GlobalPlace, GlobalWritePolicy, LocalId,
@@ -21,6 +21,7 @@ use incan_semantics_core::{
 
 use super::bodies::empty_body;
 use crate::checked_values::place_read;
+use crate::formatting::display_operand;
 use crate::frame::{Builder, place_type};
 use crate::hashed_collections::{collection_contains, dictionary_method};
 use crate::list_iteration::list_root_place;
@@ -259,6 +260,51 @@ fn accessed_slots(accessor: &Function) -> Vec<i64> {
 #[test]
 fn static_field_module_cases() {
     run_mut_rows(STATIC_FIELD_MODULE_CASES, module);
+}
+
+/// Display an indexed tuple through one shared lookup under its static guard, without a tuple or dictionary copy.
+#[test]
+fn display_lends_a_tuple_in_guarded_dictionary_storage() -> Result<(), String> {
+    let mut module = module();
+    let tuple = generic("Tuple", vec![text(), IncanType::Primitive(IncanPrimitiveType::Int)]);
+    module.nominal_declarations[0] = model("Selection", 0, &[("records", generic("Dict", vec![text(), tuple]))]);
+    let mut selected = selected_field(&module, "records");
+    selected
+        .projection
+        .push(PlaceElem::Index(Box::new(CheckedOperand::Constant(
+            CheckedConstant::Str("k".into()),
+        ))));
+    let displayed = CheckedOperand::place(selected, OwnershipFact::Borrow, false);
+    let mut builder = frame(&module, PlanType::Unit);
+    display_operand(&mut builder, &displayed, &span())?;
+    let accessor = only_accessor(&builder, 0)?;
+    let tuple = vec![TupleElement::String, TupleElement::Int];
+    assert!(matches!(
+        callees(&accessor.blocks).as_slice(),
+        [CalleeKind::Instantiated(path, _), CalleeKind::External(text), CalleeKind::External(number), ..]
+            if path == "incan_std_primitives::collections::dict_get"
+                && text == "incan_native_runtime::debug_text"
+                && number == "incan_native_runtime::debug_int"
+    ));
+    assert!(
+        accessor
+            .locals
+            .iter()
+            .any(|local| local.ty == PlanType::TupleRef(tuple.clone()))
+    );
+    assert!(
+        !accessor
+            .locals
+            .iter()
+            .any(|local| local.ty == PlanType::Tuple(tuple.clone()))
+    );
+    assert!(
+        !accessor
+            .locals
+            .iter()
+            .any(|local| matches!(local.ty, PlanType::Dict(..)))
+    );
+    Ok(())
 }
 
 /// An owned Option read clones the selected field; inspecting its discriminant touches the field under the same guard.

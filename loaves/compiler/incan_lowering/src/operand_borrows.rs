@@ -66,6 +66,11 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
         _ => {}
     }
     let reference = borrow_text_operand(builder, value, span)?;
+    Ok(string_reference_slice(builder, reference, span))
+}
+
+/// Narrow a checked shared String to its native string slice without copying its text.
+pub fn string_reference_slice(builder: &mut Builder, reference: Operand, span: &SourceSpan) -> Operand {
     let output = temporary(builder, PlanType::StrRef, span);
     external_call(
         builder,
@@ -76,7 +81,7 @@ pub fn borrow_str_operand(builder: &mut Builder, value: &SourceOperand, span: &S
         output.clone(),
         span,
     );
-    Ok(read_place(output, false, span))
+    read_place(output, false, span)
 }
 
 /// Borrow owned text or reuse a checked shared String reference without transferring its owner or adding a reference
@@ -518,7 +523,10 @@ pub fn lower_display_str(
 
 /// Select the display rendering for one borrowed receiver.
 fn display_receiver(builder: &mut Builder, value: &SourceOperand, span: &SourceSpan) -> Result<Place, String> {
-    if let SourceOperand::Place(read) = value {
+    if let SourceOperand::Place(read) = value
+        && read.place.global().is_none()
+        && !is_element_place(builder, &read.place)?
+    {
         let place = scalar_place(builder, &read.place, span)?;
         let ty = place_type(&builder.locals, &place);
         if numeric_carrier(&ty) || ty == PlanType::Bool {

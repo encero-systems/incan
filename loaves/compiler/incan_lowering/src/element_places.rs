@@ -77,7 +77,7 @@ pub fn element_prefix_type(builder: &Builder, source: &SourcePlace, count: usize
 }
 
 /// Select one step's carrier: an indexed Unicode scalar string, collection element, slice, field or tuple element.
-fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Result<PlanType, String> {
+pub(crate) fn projected_type(builder: &Builder, ty: PlanType, projection: &PlaceElem) -> Result<PlanType, String> {
     let source = match ty {
         PlanType::FrozenCollectionRef(name, elements) => PlanType::FrozenCollection(name, elements),
         other => other,

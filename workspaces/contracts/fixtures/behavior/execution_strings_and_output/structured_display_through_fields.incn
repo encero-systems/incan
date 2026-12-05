@@ -1,0 +1,50 @@
+# behavior: Fields and tuple elements display with the same structure as locals in each display position (#4011)
+# expect-stdout:
+#   (Some("old"), 7)
+#   (10, 20)
+#   ("old", 100.0)
+#   (Some("old"), 7)
+#   [1, 2] {3} {"x": 4}
+#   [[1, 2]]
+#   Red
+#   (Some("old"), 7) Red
+
+const NUMBERS: FrozenList[int] = [1, 2]
+const TAGS: FrozenSet[int] = {3}
+const VALUES: FrozenDict[str, int] = {"x": 4}
+const NESTED: FrozenList[FrozenList[int]] = [[1, 2]]
+
+@derive(Display)
+enum Color:
+    Red
+
+model State:
+    value: tuple[Option[str], int] = (Some("old"), 7)
+    coordinates: tuple[int, int] = (10, 20)
+    text: tuple[str, float] = ("old", 100.0)
+    color: Color = Color.Red
+
+model Box:
+    inner: State
+    numbers: FrozenList[int]
+    tags: FrozenSet[int]
+    values: FrozenDict[str, int]
+    nested: FrozenList[FrozenList[int]]
+
+def show_coordinates(state: Borrowed[State]) -> None:
+    """Display a tuple through a borrowed model parameter."""
+    println(str(state.coordinates))
+
+def main() -> None:
+    """Read the same structured storage through fields and tuple elements."""
+    state = State()
+    box = Box(inner=state, numbers=NUMBERS, tags=TAGS, values=VALUES, nested=NESTED)
+    println(f"{box.inner.value}")
+    show_coordinates(box.inner)
+    print(box.inner.text)
+    record = ((Some("old"), 7), 9)
+    println(record.0)
+    println(str(box.numbers), box.tags, f"{box.values}")
+    println(box.nested)
+    println(f"{box.inner.color}")
+    println(box.inner.value, box.inner.color)

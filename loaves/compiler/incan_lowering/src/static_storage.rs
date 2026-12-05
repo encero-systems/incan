@@ -694,6 +694,10 @@ pub fn computed_static_type(builder: &Builder, value: &SourcePlace, global: &Glo
                 ty = list_element(&leaf, depth);
                 continue;
             }
+            PlaceElem::Index(_) if matches!(ty, PlanType::FrozenCollection(..) | PlanType::FrozenCollectionRef(..)) => {
+                ty = crate::element_places::projected_type(builder, ty, projection)?;
+                continue;
+            }
             PlaceElem::Slice { .. } if is_list(&ty) => continue,
             _ => {}
         }

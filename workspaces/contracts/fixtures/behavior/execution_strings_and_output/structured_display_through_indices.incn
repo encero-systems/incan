@@ -1,0 +1,66 @@
+# behavior: Indexed and guarded fields display in place and keep their stored values readable (#4011)
+# expect-stdout:
+#   (10, 20) Some(1)
+#   (Some("old"), 7)
+#   Err("bad")
+#   Point(x=1) Red warn
+#   Point(x=1)
+#   (Some("old"), 7)
+#   (Some("old"), 7)
+#   (Some("old"), 7)
+#   1 (Some("old"), 7) Err("bad")
+#   [30, 40] [2] Point(x=2)
+
+@derive(Display)
+model Point:
+    x: int
+
+@derive(Display)
+enum Color:
+    Red
+
+enum Level(str):
+    WARN = "warn"
+
+const FROZEN_RECORDS: FrozenList[FrozenList[int]] = [[30, 40]]
+const FROZEN_ENTRIES: FrozenDict[str, FrozenList[int]] = {"x": [2]}
+const FROZEN_POINTS: FrozenList[Point] = [Point(x=2)]
+
+model State:
+    points: list[tuple[Option[str], int]] = [(Some("old"), 7)]
+    keyed: dict[str, tuple[Option[str], int]] = {"x": (Some("old"), 7)}
+    pair: tuple[tuple[Option[str], int], int] = ((Some("old"), 7), 8)
+    point: Point = Point(x=1)
+    key: str = "x"
+
+static STATE: State = State()
+static index_calls: int = 0
+
+def index() -> int:
+    """Count the source index evaluation before looking into the static."""
+    index_calls += 1
+    return 0
+
+def stored_key() -> str:
+    """Read the key from the same static before using it as a lookup argument."""
+    return STATE.key
+
+def main() -> None:
+    """Display through list and dictionary accessors as well as a guard."""
+    tuples: list[tuple[int, int]] = [(10, 20)]
+    options: list[Option[int]] = [Some(1)]
+    keyed: dict[str, Result[int, str]] = {"x": Err("bad")}
+    points: dict[str, Point] = {"x": Point(x=1)}
+    colors: list[Color] = [Color.Red]
+    levels: list[Level] = [Level.WARN]
+    println(tuples[0], options[0])
+    println(f"{STATE.points[index()]}")
+    print(keyed["x"])
+    println(points["x"], str(colors[0]), levels[0])
+    println(STATE.point)
+    key = stored_key()
+    println(str(STATE.keyed[key]))
+    println(STATE.pair[0])
+    println(STATE.points[0])
+    println(index_calls, STATE.keyed["x"], keyed["x"])
+    println(FROZEN_RECORDS[-1], FROZEN_ENTRIES["x"], FROZEN_POINTS[0])
